@@ -298,6 +298,32 @@ test("feed collection filters survive reload and Back, and clearing restores the
   await page.close();
 });
 
+test("Back discards a pending feed filter when only the list view changes", async () => {
+  const page = await browser.newPage({ baseURL });
+  await page.goto("/feeds");
+  const table = page.getByRole("table", { name: "Feeds", exact: true });
+  await table.getByRole("link", { name: "HaGeZi Light", exact: true }).waitFor();
+  const rows = table.getByRole("row");
+  const allRows = await rows.count();
+  const show = page.getByRole("combobox", { name: "Which feeds to show" });
+  await show.click();
+  await page.getByRole("option", { name: "Manual lists" }).click();
+  await page.waitForURL(url => url.searchParams.get("show") === "manual");
+
+  const input = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
+  // Navigate in the same input event, before the debounce and without blurring the field.
+  await input.evaluate(el => el.addEventListener("input", () => queueMicrotask(() => history.back()), { once: true }));
+  await input.fill("ha");
+  await page.waitForURL(url => url.pathname === "/feeds" && !url.search);
+  await show.getByText("All feeds", { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await rows.count(), allRows);
+  await page.goForward();
+  await show.getByText("Manual lists", { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), "");
+  await page.close();
+});
+
 test("feed filters wait for IME composition to finish", async () => {
   const page = await browser.newPage({ baseURL });
   await page.goto("/feeds");
