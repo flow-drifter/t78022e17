@@ -12,9 +12,11 @@ export function time(us: number) {
 }
 
 export function axisLimit(end: number) {
-  const magnitude = 10 ** Math.floor(Math.log10(Math.max(1, end)));
-  const step = Math.max(1, magnitude / 2);
-  return 2 * Math.ceil(Math.max(1, end) / (2 * step)) * step;
+  // Four equal intervals, with readable tick labels even when the end just crosses a decade.
+  const quarter = Math.max(1, end / 4);
+  const magnitude = 10 ** Math.floor(Math.log10(quarter));
+  const step = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(n => n * magnitude >= quarter) ?? 10;
+  return 4 * step * magnitude;
 }
 
 export function Axis({ scale, origin, column }: { scale: number; origin: string; column: string }) {
