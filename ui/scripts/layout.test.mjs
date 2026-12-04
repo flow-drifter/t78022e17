@@ -312,6 +312,14 @@ test("linked Settings tabs stay visible and the source-address choice labels bot
       return tab.left >= list.left - 1 && tab.right <= list.right + 1;
     }), "selected tab at " + width);
   }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.reload();
+  await page.getByRole("heading", { name: "Export configuration", exact: true }).waitFor();
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.waitForFunction(() => {
+    const tab = document.querySelector('[role="tab"][aria-selected="true"]');
+    return tab && tab.getBoundingClientRect().right <= tab.parentElement.getBoundingClientRect().right + 1;
+  });
   await page.goto("/settings?tab=dnssec");
   const mode = page.getByRole("combobox", { name: "Addresses core's lookups come from", exact: true });
   assert.ok(await mode.getAttribute("aria-describedby"));
@@ -352,6 +360,7 @@ test("the Queues demo opens a queue detail using the selected drop window", asyn
   await table.getByRole("link", { name: "Heavy lane" }).click();
   const detail = page.getByRole("dialog", { name: "Heavy lane" });
   await detail.getByRole("heading", { name: "Heavy jobs" }).waitFor();
+  await detail.getByText("Over the last 6.0 h.", { exact: true }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("window"), "6h");
   await page.keyboard.press("Escape");
   await detail.waitFor({ state: "hidden" });

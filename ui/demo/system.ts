@@ -22,24 +22,42 @@ const page = <T>(items: T[]) => ({ items, next_cursor: null });
 
 const QUEUE_WINDOWS = new Map([["1h", 3600], ["6h", 21600], ["24h", 86400], ["72h", 259200]]);
 
-const QUEUE_ROWS: Omit<components["schemas"]["QueueRow"], "dropped">[] = [
-  { id: "lookup", name: "Async lookups", lane: "light", ready: 0, delayed: 0, in_flight: 0, oldest_ready_s: null, status: { state: "idle", waiting_reason: null } },
-  { id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1, oldest_ready_s: null, status: { state: "running", waiting_reason: null } },
+type Queue = Omit<components["schemas"]["QueueRow"], "dropped">;
+
+function lightQueue(id: string, name: string, ready: number): Queue {
+  return {
+    id, name, lane: "light", ready, delayed: 0, in_flight: 0, oldest_ready_s: ready ? 2 : null,
+    status: { state: ready ? "ready" : "idle", waiting_reason: null },
+  };
+}
+
+const RUNNING_JOB = {
+  kind: "feed_ingest", name: "Feed ingest", target: "hagezi-tif", priority: 1, base_priority: 1,
+  phase: "Read feed entries", completed_steps: 2, wait_ms: 5,
+};
+const HEAVY_LANE: Queue = {
+  id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1,
+  oldest_ready_s: null, status: { state: "running", waiting_reason: null },
+};
+const QUEUE_ROWS: Queue[] = [
+  lightQueue("light", "Light lane", 2), HEAVY_LANE,
+  lightQueue("crosscheck", "Cross-check", 0), lightQueue("dnssec", "DNSSEC validation", 6),
+  lightQueue("lookup", "Async lookups", 0), lightQueue("attribution", "Log analysis", 14),
+  { ...HEAVY_LANE, id: RUNNING_JOB.kind, name: RUNNING_JOB.name },
 ];
 
-function queues(window: string, id?: string): Answer {
-  const row = QUEUE_ROWS.find(queue => queue.id === id);
+function queues(window: string, now: number, id?: string): Answer {
+  const rows = QUEUE_ROWS.map(queue => queue.id === "attribution" ? { ...queue, sampled_at: iso(now) } : queue);
+  const row = rows.find(queue => queue.id === id);
   if (id !== undefined && !row) return refuse(404, "not_found", "unknown queue");
   const seconds = QUEUE_WINDOWS.get(window);
   if (seconds === undefined) return refuse(400, "bad_request", "window is 1h, 6h, 24h or 72h");
   const dropped = { window_s: seconds, by_reason: {} };
-  if (!row) return ok(QUEUE_ROWS.map(queue => ({ ...queue, dropped })));
+  if (!row) return ok(rows.map(queue => ({ ...queue, dropped })));
   const detail: components["schemas"]["QueueDetail"] = {
-    ...row, dropped, retries: 0, next_retry: null, wait_ms: 5, run_ms: 30,
-    heavy: id === "heavy" ? {
-      running: { kind: "bundle_build", name: "Bundle builds and compaction", target: "block-common", priority: 1, base_priority: 1, phase: "Build bundle", completed_steps: 2, wait_ms: 5 },
-      waiting: [], waiting_total: 0,
-    } : null,
+    ...row, dropped, retries: 0, next_retry: null,
+    wait_ms: row.lane === "heavy" ? RUNNING_JOB.wait_ms : null, run_ms: null,
+    heavy: row.lane === "heavy" ? { running: RUNNING_JOB, waiting: [], waiting_total: 0 } : null,
   };
   return ok(detail);
 }
@@ -192,7 +210,8 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number) => ReturnTyp
         ["skipped", "unavailable", 1],
       ] as const
     ).map(([result, reason, base], k) => line("attribution_self_checks", { result, reason }, q, now, base, flat(0.3, k))),
-  queue_depth: (q, now) => ["attribution", "dnssec", "crosscheck", "ingest"].map((queue, k) => line("queue_depth", { queue }, q, now, [14, 6, 0, 3][k], flat(0.8, k))),
+  queue_depth: (q, now) => QUEUE_ROWS.filter(row => row.lane === "light" || row.id === "heavy")
+    .map((row, k) => line("queue_depth", { queue: row.id }, q, now, row.ready + row.in_flight, flat(0.8, k))),
   "job_ms.p50": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p50", { kind }, q, now, [900, 2_400][k], flat(0.2, k))),
   "job_ms.p99": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p99", { kind }, q, now, [3_800, 9_500][k], flat(0.3, k))),
   // The totals Overview computes, in proportion to each other.
@@ -230,7 +249,7 @@ export function withSystem(inner: Inner): Inner {
     };
 
     if (method === "GET") {
-      if (seg[0] === "queues" && seg.length <= 2) return queues(q.get("window") ?? "24h", seg[1]);
+      if (seg[0] === "queues" && seg.length <= 2) return queues(q.get("window") ?? "24h", now, seg[1]);
       if (path === "/secrets") {
         const items = st.secrets.map((secret): SecretView => ({
           ...secret,
@@ -244,7 +263,7 @@ export function withSystem(inner: Inner): Inner {
       if (path === "/config/issues") {
         return ok(page([{ severity: "warning", entity: "profile", id: "guests", field: null, code: "unused", message: "no client entry uses this profile, so it filters nothing" }]));
       }
-      if (path === "/jobs") return ok({ light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: "feed_ingest:hagezi-tif" });
+      if (path === "/jobs") return ok({ light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
       if (path === "/dnssec/queue") return ok({ items: [], depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
       if (path === "/config/export") {
         const captured = s.fixtures["GET /config/export"] as { configuration: Rec } & Rec;

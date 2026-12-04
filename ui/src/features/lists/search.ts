@@ -40,15 +40,23 @@ export function parseSafetyChecksSearch(s: Record<string, unknown>): SafetyCheck
   return { bundle: str(s.bundle, 128) };
 }
 
-export const FEED_LIST_VIEWS = ["attention", "unused", "manual", "provider"] as const;
-export type FeedListView = (typeof FEED_LIST_VIEWS)[number];
+export const FEED_LIST_VIEWS = [
+  { value: "attention", label: "Needing attention" },
+  { value: "unused", label: "In no bundle" },
+  { value: "manual", label: "Manual lists" },
+  { value: "provider", label: "From a provider" },
+] as const;
 
-export function parseProviderListSearch(s: Record<string, unknown>): { q?: string } {
+export function feedListView(value: unknown) {
+  return FEED_LIST_VIEWS.find(option => option.value === value)?.value;
+}
+
+export function parseListFilterSearch(s: Record<string, unknown>): { q?: string } {
   return { q: str(s.q) };
 }
 
-export function parseFeedListSearch(s: Record<string, unknown>): { q?: string; show?: FeedListView } {
-  return { ...parseProviderListSearch(s), show: FEED_LIST_VIEWS.find(view => view === s.show) };
+export function parseFeedListSearch(s: Record<string, unknown>): { q?: string; show?: (typeof FEED_LIST_VIEWS)[number]["value"] } {
+  return { ...parseListFilterSearch(s), show: feedListView(s.show) };
 }
 
 export const FEED_TABS = ["file", "entries", "settings", "updates", "advanced"] as const;
