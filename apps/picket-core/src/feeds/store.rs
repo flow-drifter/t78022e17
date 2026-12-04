@@ -748,6 +748,10 @@ pub struct RunRow {
     pub resolution: Option<Resolution>,
 }
 
+/// SQL predicate matching source runs (`download`, `save`, `reingest`, excluding imports,
+/// expiry sweeps, and rebuilds).
+pub(super) const SOURCE_KINDS_SQL: &str = "coalesce(kind, 'download') IN ('download', 'save', 'reingest')";
+
 impl RunRow {
     pub(super) fn replay_from(&self) -> Option<u64> {
         self.params.as_ref()?.replay_from
@@ -760,6 +764,9 @@ impl RunRow {
             })
     }
 
+    /// True when this run left entries from another format or effective `domains_as` setting.
+    /// Pre-release: rows without `params_json` predate only `strict_hostnames`, so `None` is
+    /// treated as matching the current format.
     pub(super) fn retains_other_format_settings(&self, want: &IngestParams) -> bool {
         self.total.total() > 0
             && self
@@ -931,12 +938,14 @@ pub(super) fn blob_to_reingest(
     c: &Connection,
     feed: &str,
     want: &IngestParams,
-) -> rusqlite::Result<Option<String>> {
+) -> anyhow::Result<Option<String>> {
     let Some(source) = latest_applied_blob(c, feed)? else {
         return Ok(None);
     };
     let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
-    if changed || latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)) {
+    let has_open = open_totals(c, feed)?.total() > 0;
+    if changed || (has_open && latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)))
+    {
         Ok(source.blob)
     } else {
         Ok(None)
@@ -946,11 +955,7 @@ pub(super) fn blob_to_reingest(
 /// The latest applied source run (feeds.md §5: the change ratio's previous total; never an
 /// import's or a sweep's).
 pub fn latest_applied_source(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
-    one_run(
-        c,
-        "status = 'accepted' AND coalesce(kind, 'download') IN ('download', 'save', 'reingest')",
-        feed,
-    )
+    one_run(c, &format!("status = 'accepted' AND {SOURCE_KINDS_SQL}"), feed)
 }
 
 /// The feed's latest applied run: the one whose parameters its entries were read with.
@@ -967,8 +972,7 @@ pub fn latest_change(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunR
 /// an import doesn't count, feeds.md §5).
 pub fn has_applied(c: &Connection, feed: &str) -> rusqlite::Result<bool> {
     Ok(c.query_row(
-        "SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'
-           AND coalesce(kind, 'download') IN ('download', 'save', 'reingest') LIMIT 1",
+        &format!("SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted' AND {SOURCE_KINDS_SQL} LIMIT 1"),
         [feed],
         |_| Ok(()),
     )

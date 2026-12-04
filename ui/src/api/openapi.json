@@ -5605,6 +5605,10 @@
               "null"
             ]
           },
+          "mixed_format_settings": {
+            "description": "True when the exported feed's active entries span more than one format or effective\n`domains_as` setting from incremental imports before a full source update reconciled them.",
+            "type": "boolean"
+          },
           "name": {
             "default": "",
             "type": "string"

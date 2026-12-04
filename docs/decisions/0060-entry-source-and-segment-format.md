@@ -206,17 +206,24 @@ Decision: a rebuild keeps everything it can still read, then replays what downlo
    entry wins, and the entries open in what was read are the starting state. An `aggregate`
    entry the head download no longer lists survives when its block is intact, with its id,
    first-seen time, last-seen run and dropped mark.
-2. **Replay.** The downloads the feed's applied runs still keep are applied to that state in
-   run order, each once, under the feed's current parameters and without gates. Every replay
-   writes under the rebuild's own run.
-   - The newest download that is not an import's is the feed's **listing**. It is applied as a
-     full listing, as a re-ingest reads it: for a `replace` type it decides what is open, as
-     0003 says.
-   - Every other download is applied as a **recovery** (`Listing::Recover`): an entry of an
-     `aggregate` type that the state lacks comes back; nothing the state has is changed, and a
-     `replace` type takes nothing from it. The first design applied each one as a full
-     listing. That would close the `replace` entries of a newer run the intact files still
-     hold and open them again one replay later, with new ids.
+2. **Replay.** The downloads and imports the feed's applied runs still keep since the last full
+   replacement are applied to that state in run order, each once per effective parse, mode, and
+   rule-policy configuration, without gates. Every replay writes under the rebuild's own run.
+   - The newest accepted source run (`download`, `save`, or `reingest`) is the feed's **listing**
+     when its blob is still retained (`Listing::Full`, as a re-ingest reads it: for a `replace`
+     type it decides what is open, as 0003 says). If the newest source run's blob is missing,
+     older retained source blobs replay only as `Listing::Recover` so salvaged state stays
+     authoritative.
+   - Accepted imports recorded after the newest accepted source run—or all accepted imports on
+     an import-only feed—replay as `Listing::RecoverImport` with their original run reference
+     and timestamp, preserving both their undropped state and their `first_seen_at` /
+     `last_seen_*` timestamps across partial and full segment loss.
+   - Every other retained file replays as a **recovery** (`Listing::Recover`): an entry of an
+     `aggregate` type that the state lacks comes back using that file's recorded run timestamp
+     as default `first_seen_at`; nothing the state already holds is changed, and a `replace`
+     type takes nothing from it. The first design applied each one as a full listing. That would
+     close the `replace` entries of a newer run the intact files still hold and open them again
+     one replay later, with new ids.
    - A kept download that is gone, damaged, or not a document of its format is passed over
      with a warning. A replay that fails for any other reason (its rules cannot be staged, a
      read fails for a reason of the moment) fails the rebuild, which is tried again: going on
@@ -228,8 +235,8 @@ Decision: a rebuild keeps everything it can still read, then replays what downlo
    the listing gives back is first seen at that run's time, so it was never last seen before
    it was first seen.
 
-   An entry a damaged block lost comes back if a download lists it, with a new id and a
-   first-seen time of the rebuild (or its own date, for a feed that dates its entries).
+   An entry a damaged block lost comes back if a retained download or import lists it, with a
+   new id and its recorded date (or the replayed run's timestamp when no explicit date is set).
 3. **What is lost is named.** The rebuild's run (kind `rebuild`, status `applied`, no download
    of its own, the version of the feed's latest change) records why the store was damaged, how
    many records the segment rows promised and how many were read, how many entries were open

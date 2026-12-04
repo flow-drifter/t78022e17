@@ -685,6 +685,11 @@ struct Run {
     /// The held run this one replaces (status → rejected).
     supersede: Option<i64>,
     new_held_since: Option<Timestamp>,
+    /// Live open-entry count observed on the view before this run joined.
+    live_open_before: u64,
+    /// Parameters of the previous accepted run, kept so a no-op import does not overwrite
+    /// the stored view's format/mixed metadata.
+    prev_params: Option<IngestParams>,
 }
 
 enum Phase {
@@ -962,6 +967,8 @@ impl IngestJob {
             stale_import,
             supersede: None,
             new_held_since: None,
+            live_open_before: 0,
+            prev_params: None,
         });
         Ok(true)
     }
@@ -1084,7 +1091,8 @@ impl IngestJob {
             Some(v) => v,
             None => Arc::new(FeedView::empty(run.dir, &self.feed)),
         };
-        let listing = self.listing(run).await?;
+        let live_open: u64 = view.open.iter().fold(0u64, |n, o| n.saturating_add(*o));
+        let listing = self.listing(run, live_open).await?;
         let plan = Plan {
             run: RunRef {
                 id: u64::try_from(run.run_id)?,
@@ -1318,7 +1326,7 @@ impl IngestJob {
 
     /// Only a full listing can replace the old set. An import keeps the parse settings of the
     /// surviving entries alongside its own, including across later imports and restarts.
-    async fn listing(&mut self, run: &mut Run) -> Result<Listing> {
+    async fn listing(&mut self, run: &mut Run, live_open: u64) -> Result<Listing> {
         if matches!(self.work, Work::Expire) {
             return Ok(Listing::Expire {
                 cutoffs: expiry_cutoffs(&run.params, crate::util::now()),
@@ -1330,14 +1338,18 @@ impl IngestJob {
             .db
             .read(move |c| Ok::<_, anyhow::Error>(store::latest_applied(c, &feed)?))
             .await?;
+        run.live_open_before = live_open;
+        run.prev_params = latest.as_ref().and_then(|r| r.params.clone());
         run.params.replay_from = latest.as_ref().and_then(RunRow::replay_from);
         if matches!(self.work, Work::Import { .. }) {
-            run.params.mixed_hostname_policies = latest
-                .as_ref()
-                .is_some_and(|r| r.retains_other_hostname_policy(run.params.strict_hostnames));
-            run.params.mixed_format_settings = latest
-                .as_ref()
-                .is_some_and(|r| r.retains_other_format_settings(&run.params));
+            if live_open > 0 {
+                run.params.mixed_hostname_policies = latest
+                    .as_ref()
+                    .is_some_and(|r| r.retains_other_hostname_policy(run.params.strict_hostnames));
+                run.params.mixed_format_settings = latest
+                    .as_ref()
+                    .is_some_and(|r| r.retains_other_format_settings(&run.params));
+            }
             return Ok(Listing::Import);
         }
         let replace_all = replaces(latest.as_ref(), &run.params, run.parse.misp_type.as_deref());
@@ -1460,6 +1472,20 @@ impl IngestJob {
             saved_at: event_saved_at,
             source_run: run.existing.as_ref().filter(|_| applied).map(|r| r.id),
         };
+        // An empty or wholly skipped import changes no stored entries, so preserve the
+        // existing open view's format and mixed-setting metadata instead of marking it mixed.
+        if applied
+            && matches!(self.work, Work::Import { .. })
+            && changes.records == 0
+            && run.live_open_before > 0
+            && let Some(prev) = &run.prev_params
+        {
+            run.params.format = prev.format;
+            run.params.domains_as = prev.domains_as;
+            run.params.strict_hostnames = prev.strict_hostnames;
+            run.params.mixed_hostname_policies = prev.mixed_hostname_policies;
+            run.params.mixed_format_settings = prev.mixed_format_settings;
+        }
         let params_json = serde_json::to_string(&run.params)?;
         let mut parse = run.parse.clone();
         if matches!(self.work, Work::Import { .. }) {

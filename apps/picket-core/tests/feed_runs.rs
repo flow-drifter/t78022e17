@@ -3541,9 +3541,44 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
             ("example.two".to_string(), subs),
         ]
     );
-    // Mixing only `domains_as` must not clear `strict_hostnames` on export.
-    let (_, export, _, _) = visible(&c, "ag-mix-dl").await;
+    // Mixing only `domains_as` must not clear `strict_hostnames` on export, and must surface
+    // `mixed_format_settings: true` in both export forms while refusing silent broadening on re-import.
+    let raw_export = client()
+        .get(common::feeds::url(&c, "/feeds/ag-mix-dl/export"))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    let export: Value = serde_json::from_slice(&raw_export).unwrap();
+    let (_, _, file_export, _) = visible(&c, "ag-mix-dl").await;
     assert_eq!(export["feed"]["format_options"]["strict_hostnames"], true);
+    assert_eq!(export["feed"]["mixed_format_settings"], true);
+    assert!(
+        file_export.contains("! mixed_format_settings: true\n"),
+        "file export must flag mixed format settings: {file_export}"
+    );
+    let r = ui(&c, Method::POST, "/feeds/import?id=mixed-json-copy")
+        .header("content-type", "application/json")
+        .body(raw_export)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let err_json = r.text().await.unwrap();
+    assert!(err_json.contains("mixed_format_settings"), "{err_json}");
+    let r = ui(&c, Method::POST, "/feeds/import?id=mixed-file-copy")
+        .header("content-type", "text/plain")
+        .body(file_export)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let err_file = r.text().await.unwrap();
+    assert!(err_file.contains("mixed_format_settings"), "{err_file}");
 
     // Another import under the new setting and a rebuild must preserve the mixed marker.
     import("ag-mix-dl", "three.example\n", 3).await;
@@ -3571,6 +3606,31 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
         reconciled,
         "full download must replace earlier exact-mode imports"
     );
+    // Once reconciled, export clears `mixed_format_settings` and round-trips exact `(key, flags)`.
+    let raw_clean_export = client()
+        .get(common::feeds::url(&c, "/feeds/ag-mix-dl/export"))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    let clean_export: Value = serde_json::from_slice(&raw_clean_export).unwrap();
+    assert!(clean_export["feed"].get("mixed_format_settings").is_none());
+    let r = ui(&c, Method::POST, "/feeds/import?id=reconciled-copy")
+        .header("content-type", "application/json")
+        .body(raw_clean_export)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    wait_until("reconciled export copy", || async {
+        runs(&c, "reconciled-copy").await == 1 && !c.state.feeds.is_busy("reconciled-copy")
+    })
+    .await;
+    assert_eq!(open_rules("reconciled-copy"), reconciled);
 
     // Losing only the replacement delta (salvaging older exact segments) must still close them
     // via `replayed_replacement`, and a full-loss rebuild must not resurrect pre-replacement
@@ -3623,8 +3683,8 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
         ]
     );
 
-    // Part B: editing back to the source blob's format after a mixed-format import still triggers
-    // `blob_to_reingest` and replaces the mismatched imported entries.
+    // Part B: `mixed_format_settings` itself triggers `blob_to_reingest` even when the source
+    // run, latest accepted import, and current feed definition all share identical format settings.
     let mut re_def = json!({
         "id": "ag-mix-re",
         "name": "AG Mixed Reingest",
@@ -3633,7 +3693,7 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
         "format": "adblock",
         "format_options": {},
         "modes": {"dns": {"mode": "aggregate"}},
-        "update_gates": {"max_parse_error_ratio": 0.0}
+        "update_gates": {"max_parse_error_ratio": 0.0, "min_entries": 1}
     });
     create_feed(&c, re_def.clone()).await;
     first_run(&c, "ag-mix-re").await;
@@ -3655,11 +3715,43 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
         vec![("example.a".to_string(), subs), ("example.b".to_string(), exact)]
     );
 
+    // Revert format to `adblock` while gating re-ingest with `min_entries: 2`, then import an
+    // `adblock` rule so source D1, latest accepted import Run 5, and `def` all read alike;
+    // only `mixed_format_settings` on Run 5 distinguishes the mixed view.
     re_def["format"] = json!("adblock");
     re_def["format_options"] = json!({});
-    update_feed(&c, "ag-mix-re", re_def).await;
-    wait_until("the reconciling reingest", || async {
+    re_def["update_gates"] = json!({"max_parse_error_ratio": 0.0, "min_entries": 2});
+    update_feed(&c, "ag-mix-re", re_def.clone()).await;
+    wait_until("the entries-gated adblock reingest", || async {
         runs(&c, "ag-mix-re").await == 4
+            && newest_run(&c, "ag-mix-re").await["gate"] == "entries"
+            && !c.state.feeds.is_busy("ag-mix-re")
+    })
+    .await;
+
+    import("ag-mix-re", "||c.example^\n", 5).await;
+    assert_eq!(
+        open_rules("ag-mix-re"),
+        vec![
+            ("example.a".to_string(), subs),
+            ("example.b".to_string(), exact),
+            ("example.c".to_string(), subs),
+        ]
+    );
+
+    // Lower `min_entries` back to 1 (format unchanged) and trigger a rebuild so `after_rebuild`
+    // runs `maybe_reingest`: `blob_to_reingest` must trigger solely because of `mixed_format_settings`.
+    re_def["update_gates"] = json!({"max_parse_error_ratio": 0.0, "min_entries": 1});
+    update_feed(&c, "ag-mix-re", re_def).await;
+    let gen_after = *c.state.config.subscribe().borrow();
+    wait_until("the gate edit", || async {
+        c.state.feeds.config_seen().get() >= gen_after
+    })
+    .await;
+    let dir = testkit::view(&c.state, "ag-mix-re").unwrap().dir;
+    assert!(c.state.entries.registry().mark_damaged(dir, "trigger after_rebuild reingest"));
+    wait_until("the reconciling reingest after rebuild", || async {
+        runs(&c, "ag-mix-re").await == 7
             && newest_run(&c, "ag-mix-re").await["kind"] == "reingest"
             && newest_run(&c, "ag-mix-re").await["status"] == "accepted"
             && !c.state.feeds.is_busy("ag-mix-re")
@@ -3668,6 +3760,352 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
     assert_eq!(
         open_rules("ag-mix-re"),
         vec![("example.a".to_string(), subs)],
-        "reverting format must re-ingest the source blob and close the mismatched plain import"
+        "mixed_format_settings alone must trigger blob_to_reingest and close mismatched imports"
     );
+}
+
+/// Covers rebuild edge cases identified in review:
+/// 1. Imports skipped under `replace` mode neither backdate intact entries nor resurrect rules.
+/// 2. Missing newest source blob never promotes an older source download to `Listing::Full`.
+/// 3. Dropped-and-refreshed imports keep original `first_seen_at` without expiry and adopt the
+///    new `first_seen_at` after expiry closes the entry.
+/// 4. No-op/empty imports and post-expiry empty stores do not spuriously mark a view mixed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing_lifetime() {
+    use picket_core::feeds::testkit;
+    use picket_rules::flags::Flags;
+
+    let dl_bodies: Arc<Mutex<std::collections::HashMap<String, Option<String>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let dl_srv = dl_bodies.clone();
+    let srv = TestServer::start(&[HOST], move |req: &Seen| {
+        match dl_srv.lock().unwrap().get(&req.path).and_then(|v| v.clone()) {
+            Some(body) => Reply::ok(body),
+            None => Reply::status(404),
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    c.state.clock.pin(true);
+
+    let set_body = |path: &str, body: Option<&str>| {
+        dl_bodies
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), body.map(str::to_string));
+    };
+    let import = |feed: &'static str, text: &'static str, want_runs: i64| {
+        let c = &c;
+        async move {
+            let r = ui(c, Method::POST, &format!("/feeds/{feed}/import?mode=merge"))
+                .header("content-type", "text/plain")
+                .body(text)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            wait_until("the import", || async {
+                runs(c, feed).await == want_runs && !c.state.feeds.is_busy(feed)
+            })
+            .await;
+        }
+    };
+    let rebuild = |feed: &'static str, want_runs: i64| {
+        let c = &c;
+        async move {
+            let dir = testkit::view(&c.state, feed).unwrap().dir;
+            assert!(c.state.entries.registry().mark_damaged(dir, "test rebuild"));
+            wait_until("the rebuild", || async {
+                runs(c, feed).await == want_runs
+                    && newest_run(c, feed).await["kind"] == "rebuild"
+                    && !c.state.feeds.is_busy(feed)
+            })
+            .await;
+        }
+    };
+    let open_snapshot = |feed: &str| {
+        let mut got: Vec<(String, u16, String, u64, String, Option<String>)> =
+            common::feeds::stored(&c, feed)
+                .into_iter()
+                .filter(|r| r.is_open())
+                .map(|r| {
+                    (
+                        r.key,
+                        r.flags,
+                        r.first_seen_at,
+                        r.last_seen_run,
+                        r.last_seen_at,
+                        r.dropped_at,
+                    )
+                })
+                .collect();
+        got.sort_unstable();
+        got
+    };
+
+    // 1. Import skipped under `replace` mode must neither backdate nor resurrect on rebuild.
+    let mut elig_def = json!({
+        "id": "ag-elig",
+        "name": "AG Eligibility",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/elig.txt")},
+        "format": "plain",
+        "format_options": {"domains_as": "exact"},
+        "modes": {"dns": {"mode": "replace"}}
+    });
+    create_feed(&c, elig_def.clone()).await;
+    import("ag-elig", "x.example\n", 1).await;
+    import("ag-elig", "skipped.example\n", 2).await;
+    assert!(open_snapshot("ag-elig").is_empty());
+
+    elig_def["modes"] = json!({"dns": {"mode": "aggregate"}});
+    update_feed(&c, "ag-elig", elig_def).await;
+    let gen_after = *c.state.config.subscribe().borrow();
+    wait_until("the mode edit", || async {
+        c.state.feeds.config_seen().get() >= gen_after
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    import("ag-elig", "x.example\n", 3).await;
+    let before_elig = open_snapshot("ag-elig");
+    assert_eq!(before_elig.len(), 1);
+    assert_eq!(before_elig[0].0, "example.x");
+    assert_eq!(before_elig[0].2, before_elig[0].4, "first_seen must equal Run 3");
+
+    // Intact forced rebuild must not backdate `x.example` to Run 1 or resurrect `skipped.example`.
+    rebuild("ag-elig", 4).await;
+    assert_eq!(open_snapshot("ag-elig"), before_elig);
+    // Total segment loss must match too.
+    let view = testkit::view(&c.state, "ag-elig").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild("ag-elig", 5).await;
+    assert_eq!(open_snapshot("ag-elig"), before_elig);
+
+    // 2. Missing newest source blob must not promote an older source download to `Full`.
+    for (id, mode) in [("miss-agg", "aggregate"), ("miss-rep", "replace")] {
+        let path = format!("/{id}.txt");
+        set_body(&path, Some("d1.example\n"));
+        create_feed(
+            &c,
+            json!({
+                "id": id,
+                "name": id,
+                "provider": "http",
+                "provider_config": {"url": format!("https://{HOST}{path}")},
+                "format": "plain",
+                "format_options": {"domains_as": "exact"},
+                "modes": {"dns": {"mode": mode}}
+            }),
+        )
+        .await;
+        first_run(&c, id).await;
+        set_body(&path, Some("d2.example\n"));
+        check_now(&c, id).await;
+        wait_until("second download", || async {
+            runs(&c, id).await == 2 && !c.state.feeds.is_busy(id)
+        })
+        .await;
+        let d2_id = newest_run(&c, id).await["id"].as_i64().unwrap();
+        let before = open_snapshot(id);
+        set_body(&path, None);
+        c.state
+            .db
+            .write(move |db| {
+                db.execute("UPDATE feed_runs SET blob = NULL WHERE id = ?1", [d2_id])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        rebuild(id, 3).await;
+        assert_eq!(
+            open_snapshot(id),
+            before,
+            "{id}: missing newest source blob must not promote D1 to Full"
+        );
+    }
+
+    // 3a. Dropped-and-refreshed entry WITHOUT expiry keeps original `first_seen_at` on full loss.
+    create_feed(
+        &c,
+        json!({
+            "id": "life-no-exp",
+            "name": "Life No Expire",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/life1.txt")},
+            "format": "plain",
+            "format_options": {"domains_as": "exact"},
+            "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}}
+        }),
+    )
+    .await;
+    import("life-no-exp", "x.example\n", 1).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    set_body("/life1.txt", Some("y.example\n"));
+    check_now(&c, "life-no-exp").await;
+    wait_until("listing drops x", || async {
+        runs(&c, "life-no-exp").await == 2 && !c.state.feeds.is_busy("life-no-exp")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    import("life-no-exp", "x.example\n", 3).await;
+    let before_no_exp = open_snapshot("life-no-exp");
+    let x_no_exp = before_no_exp.iter().find(|r| r.0 == "example.x").unwrap();
+    assert!(x_no_exp.2 < x_no_exp.4 && x_no_exp.5.is_none());
+    set_body("/life1.txt", None);
+    let view = testkit::view(&c.state, "life-no-exp").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild("life-no-exp", 4).await;
+    assert_eq!(
+        open_snapshot("life-no-exp"),
+        before_no_exp,
+        "drop-and-refresh without expiry must preserve original first_seen_at across full loss"
+    );
+
+    // 3b. Dropped, EXPIRED, then re-imported entry gets the new `first_seen_at` on full loss.
+    create_feed(
+        &c,
+        json!({
+            "id": "life-exp",
+            "name": "Life Expire",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/life2.txt")},
+            "format": "plain",
+            "format_options": {"domains_as": "exact"},
+            "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}}
+        }),
+    )
+    .await;
+    import("life-exp", "x.example\n", 1).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    set_body("/life2.txt", Some("y.example\n"));
+    check_now(&c, "life-exp").await;
+    wait_until("listing drops x", || async {
+        runs(&c, "life-exp").await == 2 && !c.state.feeds.is_busy("life-exp")
+    })
+    .await;
+    common::feeds::age_dropped(&c, "life-exp", "2020-01-01T00:00:00.000000Z").await;
+    picket_core::feeds::sweep_expired(&c.state);
+    wait_until("expiry closes x", || async {
+        runs(&c, "life-exp").await == 3 && !c.state.feeds.is_busy("life-exp")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    import("life-exp", "x.example\n", 4).await;
+    let before_exp = open_snapshot("life-exp");
+    let x_exp = before_exp.iter().find(|r| r.0 == "example.x").unwrap();
+    assert_eq!(x_exp.2, x_exp.4, "re-import after expiry starts a new first_seen_at");
+    set_body("/life2.txt", None);
+    let view = testkit::view(&c.state, "life-exp").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild("life-exp", 5).await;
+    let after_exp = open_snapshot("life-exp");
+    assert_eq!(
+        after_exp.iter().find(|r| r.0 == "example.x"),
+        Some(x_exp),
+        "re-import after expiry must keep the post-expiry first_seen_at across full loss"
+    );
+    assert!(after_exp.iter().any(|r| r.0 == "example.y" && r.5.is_none()));
+
+    // 4a. An empty import under setting B must not mark an A-only view mixed.
+    let mut noop_def = json!({
+        "id": "noop-mix",
+        "name": "Noop Mix",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/noop.txt")},
+        "format": "plain",
+        "format_options": {"domains_as": "exact"},
+        "modes": {"dns": {"mode": "aggregate"}}
+    });
+    create_feed(&c, noop_def.clone()).await;
+    import("noop-mix", "a.example\n", 1).await;
+    noop_def["format_options"] = json!({"domains_as": "subdomains"});
+    update_feed(&c, "noop-mix", noop_def.clone()).await;
+    let gen_after = *c.state.config.subscribe().borrow();
+    wait_until("edit to subdomains", || async {
+        c.state.feeds.config_seen().get() >= gen_after
+    })
+    .await;
+    import("noop-mix", "", 2).await;
+    let (_, export, _, _) = visible(&c, "noop-mix").await;
+    assert!(export["feed"].get("mixed_format_settings").is_none());
+    assert_eq!(export["feed"]["format_options"]["domains_as"], "exact");
+    noop_def["format_options"] = json!({"domains_as": "exact"});
+    update_feed(&c, "noop-mix", noop_def).await;
+    let gen_after = *c.state.config.subscribe().borrow();
+    wait_until("edit back to exact", || async {
+        c.state.feeds.config_seen().get() >= gen_after
+    })
+    .await;
+    set_body("/noop.txt", Some("b.example\n"));
+    check_now(&c, "noop-mix").await;
+    wait_until("exact download after noop import", || async {
+        runs(&c, "noop-mix").await == 3 && !c.state.feeds.is_busy("noop-mix")
+    })
+    .await;
+    let exact = Flags::B_EXACT.bits();
+    let mut keys: Vec<(String, u16)> = common::feeds::stored(&c, "noop-mix")
+        .into_iter()
+        .filter(|r| r.is_open())
+        .map(|r| (r.key, r.flags))
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![("example.a".to_string(), exact), ("example.b".to_string(), exact)],
+        "empty import under B must not cause a later A download to wipe A aggregate entries"
+    );
+
+    // 4b. Importing under setting B after `Expire` emptied the store must not mark mixed even
+    // when `latest_applied` still records the pre-expiry non-zero total.
+    let mut exp_def = json!({
+        "id": "exp-empty",
+        "name": "Expire Empty",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/exp-empty.txt")},
+        "format": "plain",
+        "format_options": {"domains_as": "exact"},
+        "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}},
+        "update_gates": {"min_entries": 0}
+    });
+    create_feed(&c, exp_def.clone()).await;
+    import("exp-empty", "old.example\n", 1).await;
+    set_body("/exp-empty.txt", Some("! empty\n"));
+    check_now(&c, "exp-empty").await;
+    wait_until("empty listing drops old", || async {
+        runs(&c, "exp-empty").await == 2
+            && newest_run(&c, "exp-empty").await["status"] == "accepted"
+            && !c.state.feeds.is_busy("exp-empty")
+    })
+    .await;
+    set_body("/exp-empty.txt", None);
+    common::feeds::age_dropped(&c, "exp-empty", "2020-01-01T00:00:00.000000Z").await;
+    picket_core::feeds::sweep_expired(&c.state);
+    wait_until("expiry empties store", || async {
+        runs(&c, "exp-empty").await == 3 && !c.state.feeds.is_busy("exp-empty")
+    })
+    .await;
+    assert!(open_snapshot("exp-empty").is_empty());
+    // Gate the empty source re-ingest so `latest_applied` remains Run 2 (`exact`, total = 1)
+    // while the live store has `open = 0`.
+    exp_def["format_options"] = json!({"domains_as": "subdomains"});
+    exp_def["update_gates"] = json!({"min_entries": 1});
+    update_feed(&c, "exp-empty", exp_def).await;
+    wait_until("gated empty reingest rejects", || async {
+        runs(&c, "exp-empty").await == 4
+            && newest_run(&c, "exp-empty").await["gate"] == "entries"
+            && !c.state.feeds.is_busy("exp-empty")
+    })
+    .await;
+    import("exp-empty", "fresh.example\n", 5).await;
+    let (_, export, _, _) = visible(&c, "exp-empty").await;
+    assert!(export["feed"].get("mixed_format_settings").is_none());
 }

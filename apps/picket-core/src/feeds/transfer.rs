@@ -84,6 +84,10 @@ pub struct ExportSettings {
     /// A `misp-warninglist` feed's list `type`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub misp_type: Option<String>,
+    /// True when the exported feed's active entries span more than one format or effective
+    /// `domains_as` setting from incremental imports before a full source update reconciled them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_format_settings: bool,
 }
 
 impl ExportSettings {
@@ -92,7 +96,7 @@ impl ExportSettings {
     /// `format_options` edit and before the run that re-reads the feed in it is applied, the
     /// entries are still the previous format's lines, and an export says so; a `misp-warninglist`
     /// run's list `type` likewise.
-    fn of(def: &FeedDef, run: Option<&super::store::RunRow>) -> Self {
+    fn of(def: &FeedDef, run: Option<&super::store::RunRow>, has_open: bool) -> Self {
         let params = run.and_then(|r| r.params.as_ref());
         let (format, mut format_options) = match params {
             Some(p) if p.format_changed(&super::types::IngestParams::of(def)) => (
@@ -105,9 +109,10 @@ impl ExportSettings {
             _ => (def.format, def.format_options.clone()),
         };
         // Compatible mode can read entries accepted by either hostname policy.
-        if params.is_some_and(|p| p.mixed_hostname_policies) {
+        if has_open && params.is_some_and(|p| p.mixed_hostname_policies) {
             format_options.strict_hostnames = false;
         }
+        let mixed_format_settings = has_open && params.is_some_and(|p| p.mixed_format_settings);
         let misp_type = (format == FeedFormat::MispWarninglist)
             .then(|| {
                 run.and_then(|r| r.parse.as_ref())
@@ -125,6 +130,7 @@ impl ExportSettings {
             category: def.category,
             safety_check_against: def.safety_check_against.clone(),
             misp_type,
+            mixed_format_settings,
         }
     }
 }
@@ -232,7 +238,8 @@ pub async fn export(
                 Some(v) => super::store::accepted_run_at(&conn, &feed, v.head_run).map_err(|_| ())?,
                 None => None,
             };
-            let settings = ExportSettings::of(&def, run.as_ref());
+            let has_open = view.as_ref().is_some_and(|v| v.open.iter().any(|&n| n > 0));
+            let settings = ExportSettings::of(&def, run.as_ref(), has_open);
             let format = settings.format;
             let head = match (as_file, format) {
                 (false, _) => ("application/json", format!("{feed}.json")),
@@ -361,6 +368,9 @@ fn header_lines(c: &str, s: &ExportSettings, now: &str) -> String {
     h.push_str(&format!("{c} exported_at: {now}\n"));
     h.push_str(&format!("{c} format: {}\n", enum_str(&s.format)));
     h.push_str(&format!("{c} format_options: {}\n", j(&s.format_options)));
+    if s.mixed_format_settings {
+        h.push_str(&format!("{c} mixed_format_settings: true\n"));
+    }
     h.push_str(&format!("{c} rule_policy: {}\n", j(&s.rule_policy)));
     h.push_str(&format!("{c} category: {}\n", s.category.as_str()));
     h.push_str(&format!(
@@ -406,7 +416,7 @@ pub fn read_header<R: BufRead>(r: R) -> Option<Value> {
             "name" | "provider" | "format" | "category" | "exported_at" => {
                 m.insert(k.into(), Value::String(v.into()));
             }
-            "format_options" | "rule_policy" | "safety_check_against" => {
+            "format_options" | "rule_policy" | "safety_check_against" | "mixed_format_settings" => {
                 if let Ok(x) = serde_json::from_str::<Value>(v) {
                     m.insert(k.into(), x);
                 }
@@ -617,6 +627,13 @@ fn from_export(
     let format = m.fmt.unwrap_or(FeedFormat::Adblock);
     if format == FeedFormat::MispWarninglist {
         m.misp_start().map_err(werr)?;
+        // Record the effective type written by `misp_start` so `same_format` validates it
+        // even when a JSON export omitted `misp_type`.
+        if let Some(s) = m.settings.as_mut()
+            && s.misp_type.is_none()
+        {
+            s.misp_type = Some("hostname".into());
+        }
         m.w.write(b"],\"picket_first_seen\":{").map_err(werr)?;
         let map = m.map.finish().map_err(anyhow::Error::from)?;
         copy(map.path(), &mut m.w, max)?;
@@ -1284,6 +1301,13 @@ pub async fn import(
     })
     .await
     .map_err(|e| anyhow::anyhow!("the import failed: {e}"))??;
+    if made.settings.as_ref().is_some_and(|s| s.mixed_format_settings) {
+        return Err(invalid(
+            "this export contains entries accepted under mixed format or format_options.domains_as settings \
+             and cannot be imported as a single format; review the exported lines and import them as a \
+             plain file or remove mixed_format_settings after confirming how they should be read",
+        ));
+    }
     match (target, existing) {
         (
             Target::NewManual {
@@ -1687,6 +1711,7 @@ mod tests {
             },
             category: Category::Security,
             safety_check_against: Some(vec!["warn-common".into()]),
+            mixed_format_settings: true,
             ..Default::default()
         };
         let h = header_lines("!", &s, "2026-11-23T04:00:00Z");
@@ -1698,6 +1723,7 @@ mod tests {
         assert_eq!(b.format_options.domains_as, Some(DomainsAs::Subdomains));
         assert_eq!(b.category, Category::Security);
         assert_eq!(b.safety_check_against, Some(vec!["warn-common".to_string()]));
+        assert!(b.mixed_format_settings);
         assert!(
             read_header("a.example\n".as_bytes()).is_none(),
             "a plain list has no header"
