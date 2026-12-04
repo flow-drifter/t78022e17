@@ -1,0 +1,225 @@
+# 0220. Shared DNS configuration and live defaults
+
+Issues: #11 (shared configuration), #12 (live defaults and provenance). Related: #14 and PR #38
+(outbound proxies, decision record 0210 there), #5 (UI), #7 (edge interfaces), #9 (protection
+scope).
+
+This record is the first phase of both issues. It settles the contracts they share and delivers
+one focused slice of each:
+
+- **#11:** DNS consumers reference shared upstream groups.
+- **#12:** lookup providers store their intent and inherit live defaults.
+
+It also records adopt, defer or reject decisions for everything else the issues list. Both issues
+stay open for the later phases.
+
+## Upgrading
+
+`core.db` goes from schema 21 to 22: `lookup_providers.intent_json`. As before (README, Existing
+installs), nothing is migrated: start from a fresh data directory and restore a configuration
+export.
+
+The export format stays 1. It gains one optional field, `configuration.lookup_provider_intents`,
+which a release without it ignores.
+
+A document written before this release still restores:
+
+- An inline `resolver` (an encrypted server by address) becomes an upstream and a one-member
+  `failover` group named `core-resolver`. The upstream's operator is the TLS name's registrable
+  domain, and it keeps the resolver's trust store.
+- An inline `crosscheck.resolver` becomes the upstream and group `crosscheck`, with the
+  resolver's operator.
+- Lookup providers without intents store every field they hold (see "Adoption" below).
+
+Ids that are already taken get a numeric suffix.
+
+## Part 1: references to shared upstream groups (#11)
+
+### The model
+
+Upstreams stay the building blocks: one endpoint by IP, with its TLS name, path, trust store and
+operator. Upstream groups are the shared, named object that consumers reference.
+
+| Consumer | Before | Now |
+| --- | --- | --- |
+| Core's resolver (feed downloads, SQS, HTTP lookup providers on core) | `resolver`: `system` or one inline DoT/DoH server | `resolver`: `"system"` or `{"group": "<id>"}` |
+| `dns` lookup provider verdict queries | `config.servers`: an inline list | `config.servers`: an inline list, or `{"group": "<id>"}` |
+| Cross-check | `crosscheck.resolver`: one inline server and an operator | `crosscheck.group`: `"<id>"` |
+| Edge forwarding, forward zones | groups | unchanged |
+
+The inline forms of `resolver` and `crosscheck.resolver` are gone. Keeping them would leave two
+ways to define the same endpoint, and an inline copy has no "Used by" entry and no trust or
+route propagation. The explicit `system` resolver stays. A `dns` provider keeps its inline
+`servers` list. That list is the module's own configuration and is what presets fill, and it can
+name plain servers on public addresses (with the plain-DNS warning) that an upstream object
+refuses (`plain_public`).
+
+References are resolved on core, by the pure functions in `config::shared`. Validation, the edge
+renderer, core's lookup clients and the published snapshot all use those same functions.
+Management references never reach an edge. An edge receives the members themselves, with each
+member's protocol, TLS name, path and trust store, so it activates and restarts without core.
+
+`config::refs` reports each reference with its own role:
+
+- `core_resolver` (`settings.resolver`)
+- `crosscheck` (`settings.crosscheck.group`)
+- `verdict_servers` (a lookup provider's `config.servers.group`)
+
+Each appears in "Used by", and deleting a group that is still referenced is refused
+(`unknown_upstream_group`).
+
+### What each consumer takes from a group
+
+A group's membership and order are shared. Its execution behaviour is not shared blindly. Each
+consumer keeps what its job needs:
+
+| | Core's resolver | `dns` verdict queries | Cross-check |
+| --- | --- | --- | --- |
+| Members | DoT/DoH only (`group_not_encrypted`) | all plain or all encrypted, each with its own protocol | DoT/DoH only |
+| Size | 1 to 8 (`group_size`) | 1 to 8 (`lookup_group`) | 1 to 8 |
+| Order | `failover`: the group's order. `fastest`: the lowest smoothed answer time first, unmeasured members before measured ones | the group's order | the group's order |
+| Failure | a member that failed is skipped for 30 s; every member is tried before a lookup fails | the module's own 30 s skip and per-server deadline split | a member that timed out is passed over for 30 s; each query takes one `max_per_minute` token |
+| Not applied | `optimistic`, hedging, breakers | strategy, `optimistic` | strategy, `optimistic` |
+| Trust | one hickory resolver per member with its own roots: one member's private CA never vouches for another member's name | per server | per member (it was always the Mozilla roots before) |
+
+Groups may hold 16 upstreams. The limit of 8 for these consumers bounds the time one name can
+take, because each member is tried in turn (README §2 Bounded). The `dns` module already had that
+bound.
+
+**Verdict queries** keep the module's query construction: A or AAAA, RD set, DO and CD clear, no
+ECS, and RFC 8467 padding when encrypted. They also keep its answer checks and rules.
+`transport` doesn't apply to a group. The provider's kind follows the members, so an encrypted
+group stays encrypted. Plain and encrypted servers never mix in one provider. The module now
+checks this for inline lists too, now that a server can name its own `transport`.
+
+**Cross-check independence** is checked for each member against the upstreams that forward
+queries: the members of every profile's group and of the groups its forward zones use. A member
+may not be one of those upstreams (`crosscheck_forwards`). It also may not share an operator
+(`crosscheck_operator`), an IP (`crosscheck_ip`) or a registrable TLS domain
+(`crosscheck_domain`) with one of them. Upstreams that only sit in the registry don't count, so
+the checker's own upstreams never conflict with themselves. Every profile counts, the system
+DNSSEC validator profile included. The check is conservative on purpose: what core judges is the
+answers of forwarding groups.
+
+The alert names the group and the member that answered, from the snapshot the query used. An edit
+made while a query is in flight therefore never relabels its answer, and a group edit stops the
+checks that a turn has not started yet.
+
+### Propagation
+
+An edit to an upstream or a group is an edit to every consumer's effective configuration:
+
+- **Core's resolver and the cross-check.** After each commit, whatever entity it touched, the
+  config writer reads the shared references again and publishes a snapshot (`ConfigStore::refs`).
+  The feed HTTP client, the lookup clients' options and the SQS connector are keyed on the
+  *resolved* member list, not the reference, so a membership or endpoint edit rebuilds them. A
+  group that disappears, holds a plain member or exceeds the size resolves to no member: the
+  client refuses to build. Core never silently falls back to the host's resolver.
+- **`dns` providers.** Core's lookup clients compare the expanded config, and edges render it.
+  A group edit is therefore a config change for both. On core the provider's per-provider state
+  starts over (`ServerHealth`, pool), exactly as for a direct edit, and its self-test runs, as on
+  a save. On edges the config id changes and the edge activates the new servers.
+- **Verdict caches** are kept, as for a direct edit of the servers without **Clear cached
+  verdicts on save**. A verdict that the old servers gave is used until it expires. In-flight
+  lookups finish on the servers they started with. A verdict cached before the edit can't be told
+  from one cached after, which is the same as for a direct edit today.
+- Runtime state is never merged across consumers. Each provider keeps its own breaker, token
+  bucket, `ServerHealth` and pool, core's resolver keeps its own member health, and the
+  cross-check keeps its own skip list.
+
+## Part 2: live defaults and provenance (#12)
+
+### The model
+
+An object that adopts live defaults stores its **intent**: the fields the admin set, and an
+optional preset reference with its parameters. Core resolves what it runs with on every read,
+from three layers:
+
+1. **Code defaults**, as this release ships them.
+2. **The preset**, built by this release from the reference and its parameters.
+3. **The object's overrides.**
+
+`config::layers` holds the shared mechanism, with these merge rules:
+
+- Objects merge key by key, at any depth.
+- Strings, numbers, booleans, `null` and arrays are leaves. A leaf is replaced whole, and so is
+  a value of another JSON type. For example, `servers` as a list or as `{"group": …}` is one
+  choice either way, and preset rules never merge item by item with the admin's rules.
+- A missing key inherits. A present key is an override, even when it equals the inherited value.
+  `false`, `0`, `""`, `[]` and `null` are values: `recheck.max_per_day: null` means no daily cap,
+  and `config.self_test: null` turns a preset's self-test off. Resetting a field removes its key.
+  This is the opposite of a settings patch, where `null` resets a key, and the API descriptions
+  say so.
+- Identity, relationships, secret values, runtime state and computed values are **managed** and
+  never come from a layer.
+
+`resolve` returns three things: the effective value, the inherited value (layers 1 and 2, which
+is what Reset brings back), and each leaf's provenance (`default`, `preset` with the preset's id,
+or `override` with the inherited value beside it).
+
+### Lookup providers (this phase)
+
+- **Managed:** `id`, `name`, `module`, `cache_generation`, `preset` (the reference),
+  `last_self_test`.
+- **Code defaults:** `LookupSettings`' defaults, `category: security`, and an empty module config.
+  The module applies its own defaults to the fields it isn't given.
+- **Preset:** `preset: {"id", "params"}`. The layer is the module config that preset builds and
+  the category it suggests. Naming a preset is a live reference, not a copy. Installing one has
+  no other side effect, which keeps installation separate from inheritance. A preset id the
+  module doesn't have, or parameters that don't build, are refused (`bad_preset`).
+- **Storage:** `lookup_providers.intent_json` holds the overrides. The typed columns hold the
+  effective definition and are rewritten with every save and at every start
+  (`config::store::refresh_effective`). SQL readers of those columns, such as verdict retention's
+  `cache_json`, therefore follow a release's new defaults too.
+- **API:** `POST` and `PUT lookup-providers` take the intent. A field left out inherits, and a
+  full object sets every field, which is how an older client behaves. `GET lookup-providers/{id}`
+  returns the effective definition, as before. `GET lookup-providers/{id}/resolved` and
+  `POST lookup-providers/resolve` (for a draft) return:
+  - `stored`
+  - `inherited`
+  - `effective`
+  - `provenance`, by dotted path
+  - `chain`, with each layer's revision: the release for the defaults, and the release plus a
+    digest of the preset's build for the preset
+  - `preset_problem`
+
+  This is UI need A-11's shape. Credentials typed into a module config are masked throughout, as
+  everywhere else.
+- **Runtime:** core's lookup clients and the edges read the effective definition. A release that
+  changes a default or a preset changes every provider that inherits it at its first start, with
+  no save, and never a field a provider set itself. The edges get a new config id. Core's clients
+  are new at start; the change doesn't trigger a self-test of its own, and the next scheduled one
+  runs.
+- **Export:** `lookup_providers` keeps the effective definitions, and `lookup_provider_intents`
+  adds each provider's intent. A restore stores the intent and resolves it with the restoring
+  release's defaults and presets.
+- **UI:** the provider form reads `/resolved` and shows each field as "Default", "From preset …"
+  or "Set here", with the inherited value and **Reset**. It sends only the overrides, so saving
+  unrelated edits never turns an inherited value into an override. The page shows the chain
+  (Defaults → preset → this provider). This replaces "The preset changed / Take the preset's
+  settings": a preset's changes now arrive on their own.
+
+### Adoption of earlier data
+
+Matching an old default doesn't prove that a value was inherited. A provider with no recorded
+intent therefore stores every field it holds as an override, so none of its settings is silently
+replaced. This applies to a document from before this release, or to a row written without one.
+The admin resets fields one by one, or removes the provider's config overrides, to inherit again.
+After that, later default and preset changes reach whatever it inherits.
+
+## What else the issues list
+
+| Item | Decision |
+| --- | --- |
+| **Named trust stores** (#11 core scope, and the HTTPS-proxy comment) | **Adopt, next phase.** The contract is a named object of trust anchors only: PEM certificates, never secrets, credentials or certificate-and-key identities. Whether custom anchors replace or augment the system roots is an explicit field. Replacing stays the default for DNS endpoints, as an upstream's `trust_store` does today. Consumers: upstreams (DoT/DoH), and so core's resolver, `dns` providers and the cross-check through their groups; HTTPS feed and lookup endpoints; HTTPS proxies (#38). A proxy's CA verifies the proxy's certificate against its TLS name or IP SAN, separately from the destination's certificate inside the tunnel. It never becomes a trusted issuer for destinations. The store gets references, "Used by", and deletion refused while referenced. A rotation refreshes the pools that use it. Edges receive only the anchors their config needs, inline, and restart offline. It needs a new entity kind, a table and a UI page, plus #38's proxy object, so it is its own change. |
+| **Proxy routes through groups** (#11 and #12 comments, #14, PR #38) | **Contract set, implemented in #14.** A group carries a route (direct or a named proxy). Connection identity is (group, member, route, trust). The same endpoint in two groups with different proxies gets two connections, two pools and two health records. Core's resolver already builds one resolver per member, per resolved group, and the expanded `dns` config keeps `group` and each server's `upstream`, so #14 needs no wire change for identity. The edge pool, keyed by upstream id today, keys routed members by (group, upstream). UDP members are refused in a proxied group. DoT and DoH dial through the route and keep the destination TLS name and trust. A provider's HTTP route stays independent of its DNS group's route. The API, export and picker distinguish an inherited route, explicit direct, and a named proxy, with provenance (#12). An offline proxy fails its consumer with no direct query. |
+| **DNSSEC audit resolver** (#11 discussion) | **Defer, direction set.** Auditing still goes through an edge's DoH listener, with its listener, NAT and LAN CA dependencies. The direction is to resolve from core through a selected encrypted group, as the cross-check now does. That needs a decision on network perspective (core's view against the answering edge's) and coordination with LAN CA rotation, so it is not changed here. |
+| **Browser-list rebuild pacing** (`lists.profile_recheck_interval`) | **Keep it global.** It bounds aggregate rebuild work for the installation. A per-profile override waits for settings to adopt #12's provenance, and one must never remove the installation-wide bound. |
+| **Feed redirect destinations** | **No change, boundary recorded.** Redirects stay HTTPS-only and bounded, credential headers go with the first request only, and private or loopback destinations are accepted, so deliberately configured LAN feeds keep working. A connect-time destination policy belongs with the trust-store and proxy work, because the resolver path, rebinding and custom trust decide what it can check. Neither those nor this change widens the boundary. |
+| Portable listeners, edge-local assignments (#7) | **Defer** to #7's interface work. |
+| Stable client identity, typed selectors (#9) | **Defer** to #9. |
+| Reusable connection, credential and TLS settings | **Defer.** Trust stores come first, then the secrets-management work. |
+| Reusable schedules, single-consumer SQS fan-out | **Reject for now.** Adaptive scheduling and history are per source, and no repeated configuration justifies it yet. |
+| Shared metadata, flat policies, templates | **Defer.** An upstream's `operator` is already shared through the upstream object. |
+| **Feed providers' live defaults** (#12 phase 2) | **Next.** `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
+| Other areas (#12 phase 3) | Candidates, each to be reviewed before adoption: feed parsing and update gates, profile behaviour, upstream settings, edge cache, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). |

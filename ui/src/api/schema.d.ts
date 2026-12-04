@@ -1713,6 +1713,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/lookup-providers/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The same view for a draft provider (managed fields and overrides only); changes nothing */
+        post: operations["resolveLookupProviderDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/lookup-providers/{id}": {
         parameters: {
             query?: never;
@@ -1743,6 +1760,23 @@ export interface paths {
         put?: never;
         /** Flush the provider on every edge and core: its cache_generation moves on */
         post: operations["flushLookupProvider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/lookup-providers/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The provider's stored intent (managed fields and overrides), what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers with their revisions (#12) */
+        get: operations["getLookupProviderResolved"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3345,6 +3379,15 @@ export interface components {
             forward_zones?: components["schemas"]["ForwardZoneDef"][];
             /** @default [] */
             listeners?: components["schemas"]["ListenerDef"][];
+            /**
+             * @description Each lookup provider's stored intent, by id (#12, `config::live`): the overrides it
+             *     stores, without what it inherits from the code defaults and its preset. `lookup_providers`
+             *     keeps the effective definitions (what a release without live defaults reads). A provider
+             *     left out (a document from before #12) stores every field its definition holds.
+             */
+            lookup_provider_intents?: {
+                [key: string]: unknown;
+            };
             /** @default [] */
             lookup_providers?: components["schemas"]["LookupProviderDef"][];
             /** @default [] */
@@ -3405,14 +3448,20 @@ export interface components {
             /** @default false */
             enabled?: boolean;
             /**
+             * @description The upstream group that answers the cross-check: all DoT or DoH members, asked in the
+             *     group's order. Each member must be independent of every upstream that forwards queries
+             *     (a profile's or a forward zone's group): another operator, IP and registrable TLS domain,
+             *     and not one of them (core.md §8).
+             * @default null
+             */
+            group?: string | null;
+            /**
              * Format: uint32
              * @default 60
              */
             max_per_minute?: number;
             /** @default true */
             negative?: boolean;
-            /** @default null */
-            resolver?: components["schemas"]["CrosscheckResolver"] | null;
             /** @default true */
             sinkhole?: boolean;
         };
@@ -3445,20 +3494,6 @@ export interface components {
             qtype: string;
             /** @description When it was queued (or stamped, for an item queued before the clock was synchronised). */
             queued_at: string;
-        };
-        CrosscheckResolver: {
-            /** Format: ip */
-            ip: string;
-            /** @description Who runs the resolver; it must differ from every upstream's operator (core.md §8). */
-            operator: string;
-            path?: string | null;
-            /**
-             * Format: uint16
-             * @default 853
-             */
-            port?: number;
-            protocol: components["schemas"]["EncryptedProtocol"];
-            tls_host: string;
         };
         /**
          * @description The records of a message in presentation format (decoded with `domain`; bounded).
@@ -4271,8 +4306,6 @@ export interface components {
         };
         /** @description An empty JSON object, ignored: the operation takes no input. */
         Empty: Record<string, never>;
-        /** @enum {string} */
-        EncryptedProtocol: "dot" | "doh";
         /**
          * @description The kinds of entity the UI API edits generically.
          * @enum {string}
@@ -5184,6 +5217,11 @@ export interface components {
         };
         /** @description Where a grant stands. */
         GrantState: "requested" | "made" | "refused" | "expired" | "revoked";
+        /** @description A shared upstream group by id. */
+        GroupRef: {
+            /** @description The upstream group's id. */
+            group: string;
+        };
         /** @enum {string} */
         GroupStrategy: "fastest" | "failover";
         HeavyQueue: {
@@ -5664,6 +5702,20 @@ export interface components {
             listeners: components["schemas"]["ListenerCertView"][];
             /** @description `lanca.zones`: the zones the current root signs names under. */
             zones: string[];
+        };
+        /** @description One layer of a provider's chain, first to last. */
+        Layer: {
+            /** @description The preset's or the provider's id. */
+            id?: string | null;
+            /** @description `defaults` (the release's code defaults), `preset` or `provider` (its own overrides). */
+            layer: string;
+            /**
+             * @description Which revision gave the values: the release for the defaults, the release and a digest
+             *     of what the preset builds for a preset (a release that changes a preset changes it).
+             */
+            revision?: string | null;
+            /** @description The preset's title. */
+            title?: string | null;
         };
         /** @description Precedence levels inside one bundle, highest first (rules.md §4, urlfilter `IsHigherPriority`). */
         Level: "important_allow" | "important_block" | "allow" | "block";
@@ -6265,7 +6317,9 @@ export interface components {
             /** @default  */
             name?: string;
             /**
-             * @description The preset id and parameters the config was built from, if any.
+             * @description The preset the provider inherits from, `{"id", "params"}` (#12): its module config and
+             *     suggested category apply wherever the provider doesn't set its own, as this release builds
+             *     them; null for none.
              * @default null
              */
             preset?: unknown;
@@ -6306,6 +6360,8 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
+        /** @description A lookup provider as a save would send it: its managed fields (id, name, module, preset) and its overrides only. */
+        LookupProviderDraft: Record<string, never>;
         /** @description A provider's status on core (core.md §12 Lookup providers: status, queue). */
         LookupProviderStatus: {
             /** Format: int64 */
@@ -7318,6 +7374,17 @@ export interface components {
             observed: components["schemas"]["Observed"][];
             range: components["schemas"]["RangeUsed"];
         };
+        /** @description One field's provenance. */
+        Provenance: {
+            /**
+             * @description What the field would be without the object's override (layers 1 and 2): the value Reset
+             *     brings back. Left out where nothing is inherited.
+             */
+            inherited?: unknown;
+            /** @description The preset's id, when `source` is `preset`. */
+            preset?: string | null;
+            source: components["schemas"]["Source"];
+        };
         /** @description One provider check. */
         ProviderCheckView: {
             /** @description Why an archive was refused, when `error` reports an archive refusal. */
@@ -7914,26 +7981,8 @@ export interface components {
             /** @description The ids resolved by this request (open before it). */
             resolved: number[];
         };
-        Resolver: components["schemas"]["ResolverName"] | components["schemas"]["ResolverUpstream"];
+        Resolver: components["schemas"]["ResolverName"] | components["schemas"]["GroupRef"];
         ResolverName: "system";
-        ResolverUpstream: {
-            /** Format: ip */
-            ip: string;
-            /** @description DoH path, default `/dns-query`. */
-            path?: string | null;
-            /**
-             * Format: uint16
-             * @default 853
-             */
-            port?: number;
-            protocol: components["schemas"]["EncryptedProtocol"];
-            tls_host: string;
-            /**
-             * @description PEM text; null = the Mozilla roots.
-             * @default null
-             */
-            trust_store?: string | null;
-        };
         /**
          * @description How a kind's alerts resolve. Any alert can also be resolved by hand (`POST
          *     alerts/{id}/resolve`); a later raise of the same key reopens it.
@@ -8541,9 +8590,9 @@ export interface components {
              *       "block_page_ips": [],
              *       "dedupe_window": "1d",
              *       "enabled": false,
+             *       "group": null,
              *       "max_per_minute": 60,
              *       "negative": true,
-             *       "resolver": null,
              *       "sinkhole": true
              *     }
              */
@@ -8620,8 +8669,8 @@ export interface components {
              */
             metrics?: components["schemas"]["MetricsSettings"];
             /**
-             * @description Core's own resolver for feed and provider hostnames: `system`, or an upstream by IP over
-             *     DoT or DoH (README §3).
+             * @description Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or
+             *     `{"group": "<id>"}`, a shared upstream group whose members are all DoT or DoH (README §3).
              * @default system
              */
             resolver?: components["schemas"]["Resolver"];
@@ -8930,6 +8979,8 @@ export interface components {
             items: components["schemas"]["SkippedFile"][];
             next_cursor?: string | null;
         };
+        /** @description Where a field's effective value comes from. */
+        Source: "default" | "preset" | "override" | "managed";
         /** @description A span in which the provider wasn't checking as usual. */
         StateSpan: {
             from: string;
@@ -9633,6 +9684,37 @@ export interface components {
             items: components["schemas"]["VersionView"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
+        };
+        /**
+         * @description `GET lookup-providers/{id}/resolved` and `POST lookup-providers/resolve` (#12, UI need A-11):
+         *     a provider's intent, what it inherits, what it runs with, and where each field comes from.
+         *     Credentials typed into a module config are masked throughout, as in any entity the UI reads.
+         */
+        View: {
+            /** @description The layers, first to last. */
+            chain: components["schemas"]["Layer"][];
+            /** @description The definition it runs with. */
+            effective: unknown;
+            /**
+             * @description What it would run with without its overrides (the code defaults, then its preset): the
+             *     value Reset brings back, field by field.
+             */
+            inherited: unknown;
+            /** @description Why the preset it names isn't applied (no such preset, parameters that don't build), if so. */
+            preset_problem?: string | null;
+            /**
+             * @description Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists
+             *     are leaves. Managed fields are left out.
+             */
+            provenance: {
+                [key: string]: components["schemas"]["Provenance"];
+            };
+            /**
+             * @description What the provider stores: its managed fields (`id`, `name`, `module`, `preset`, …) and
+             *     its overrides. A save sends this form: a field it leaves out inherits; a field it holds
+             *     is set here, even when its value equals the inherited one.
+             */
+            stored: unknown;
         };
         /** @description What waits for a person without being an alert. */
         Waiting: {
@@ -14567,6 +14649,42 @@ export interface operations {
             };
         };
     };
+    resolveLookupProviderDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LookupProviderDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     getLookupProviders: {
         parameters: {
             query?: never;
@@ -14702,6 +14820,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LookupFlushed"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getLookupProviderResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
                 };
             };
             401: components["responses"]["Unauthenticated"];

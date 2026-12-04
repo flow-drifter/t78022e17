@@ -2048,7 +2048,7 @@ fn stored_literal_credentials_are_masked_and_never_saved_again() {
         .unwrap();
     c.conn
         .execute(
-            "UPDATE lookup_providers SET config_json = ?1 WHERE id = 'lp'",
+            "UPDATE lookup_providers SET config_json = ?1, intent_json = json_set(intent_json, '$.config', json(?1)) WHERE id = 'lp'",
             [leaked_lp.to_string()],
         )
         .unwrap();

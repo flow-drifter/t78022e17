@@ -298,7 +298,8 @@ async fn doh_paths_stored_before_the_path_rule_are_config_issues() {
         .write(|db| {
             db.execute("UPDATE upstreams SET path = '/dns-query?x=1' WHERE id = 'old-doh'", [])?;
             db.execute(
-                "UPDATE lookup_providers SET config_json = replace(config_json, '/dns-query', '/a/../dns-query')
+                "UPDATE lookup_providers SET config_json = replace(config_json, '/dns-query', '/a/../dns-query'),
+                    intent_json = replace(intent_json, '/dns-query', '/a/../dns-query')
                  WHERE id = 'old-dns'",
                 [],
             )?;

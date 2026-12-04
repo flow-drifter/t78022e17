@@ -2779,6 +2779,11 @@
             },
             "type": "array"
           },
+          "lookup_provider_intents": {
+            "additionalProperties": true,
+            "description": "Each lookup provider's stored intent, by id (#12, `config::live`): the overrides it\nstores, without what it inherits from the code defaults and its preset. `lookup_providers`\nkeeps the effective definitions (what a release without live defaults reads). A provider\nleft out (a document from before #12) stores every field its definition holds.",
+            "type": "object"
+          },
           "lookup_providers": {
             "default": [],
             "items": {
@@ -2898,6 +2903,15 @@
             "default": false,
             "type": "boolean"
           },
+          "group": {
+            "default": null,
+            "description": "The upstream group that answers the cross-check: all DoT or DoH members, asked in the\ngroup's order. Each member must be independent of every upstream that forwards queries\n(a profile's or a forward zone's group): another operator, IP and registrable TLS domain,\nand not one of them (core.md §8).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket-ref": "upstream_group"
+          },
           "max_per_minute": {
             "default": 60,
             "format": "uint32",
@@ -2907,17 +2921,6 @@
           "negative": {
             "default": true,
             "type": "boolean"
-          },
-          "resolver": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/CrosscheckResolver"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
           },
           "sinkhole": {
             "default": true,
@@ -2961,44 +2964,6 @@
           "attempts",
           "next_at",
           "queued_at"
-        ],
-        "type": "object"
-      },
-      "CrosscheckResolver": {
-        "properties": {
-          "ip": {
-            "format": "ip",
-            "type": "string"
-          },
-          "operator": {
-            "description": "Who runs the resolver; it must differ from every upstream's operator (core.md §8).",
-            "type": "string"
-          },
-          "path": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "port": {
-            "default": 853,
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "protocol": {
-            "$ref": "#/components/schemas/EncryptedProtocol"
-          },
-          "tls_host": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "protocol",
-          "ip",
-          "tls_host",
-          "operator"
         ],
         "type": "object"
       },
@@ -4764,13 +4729,6 @@
       "Empty": {
         "description": "An empty JSON object, ignored: the operation takes no input.",
         "type": "object"
-      },
-      "EncryptedProtocol": {
-        "enum": [
-          "dot",
-          "doh"
-        ],
-        "type": "string"
       },
       "EntityKind": {
         "description": "The kinds of entity the UI API edits generically.",
@@ -6795,6 +6753,21 @@
           }
         ]
       },
+      "GroupRef": {
+        "additionalProperties": false,
+        "description": "A shared upstream group by id.",
+        "properties": {
+          "group": {
+            "description": "The upstream group's id.",
+            "type": "string",
+            "x-picket-ref": "upstream_group"
+          }
+        },
+        "required": [
+          "group"
+        ],
+        "type": "object"
+      },
       "GroupStrategy": {
         "enum": [
           "fastest",
@@ -7847,6 +7820,40 @@
           "download",
           "listeners",
           "clock_synced"
+        ],
+        "type": "object"
+      },
+      "Layer": {
+        "description": "One layer of a provider's chain, first to last.",
+        "properties": {
+          "id": {
+            "description": "The preset's or the provider's id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "layer": {
+            "description": "`defaults` (the release's code defaults), `preset` or `provider` (its own overrides).",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Which revision gave the values: the release for the defaults, the release and a digest\nof what the preset builds for a preset (a release that changes a preset changes it).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "The preset's title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "layer"
         ],
         "type": "object"
       },
@@ -9263,7 +9270,7 @@
           },
           "preset": {
             "default": null,
-            "description": "The preset id and parameters the config was built from, if any."
+            "description": "The preset the provider inherits from, `{\"id\", \"params\"}` (#12): its module config and\nsuggested category apply wherever the provider doesn't set its own, as this release builds\nthem; null for none."
           },
           "recheck": {
             "$ref": "#/components/schemas/Recheck",
@@ -9321,6 +9328,10 @@
           "items",
           "next_cursor"
         ],
+        "type": "object"
+      },
+      "LookupProviderDraft": {
+        "description": "A lookup provider as a save would send it: its managed fields (id, name, module, preset) and its overrides only.",
         "type": "object"
       },
       "LookupProviderStatus": {
@@ -13214,6 +13225,28 @@
         ],
         "type": "object"
       },
+      "Provenance": {
+        "description": "One field's provenance.",
+        "properties": {
+          "inherited": {
+            "description": "What the field would be without the object's override (layers 1 and 2): the value Reset\nbrings back. Left out where nothing is inherited."
+          },
+          "preset": {
+            "description": "The preset's id, when `source` is `preset`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
       "ProviderCheckView": {
         "description": "One provider check.",
         "properties": {
@@ -14826,7 +14859,8 @@
             "$ref": "#/components/schemas/ResolverName"
           },
           {
-            "$ref": "#/components/schemas/ResolverUpstream"
+            "$ref": "#/components/schemas/GroupRef",
+            "description": "An upstream group whose members are all DoT or DoH: core asks them in the group's order\n(`failover`) or fastest first (`fastest`), skipping one that failed for 30 s."
           }
         ]
       },
@@ -14838,48 +14872,6 @@
             "type": "string"
           }
         ]
-      },
-      "ResolverUpstream": {
-        "properties": {
-          "ip": {
-            "format": "ip",
-            "type": "string"
-          },
-          "path": {
-            "description": "DoH path, default `/dns-query`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "port": {
-            "default": 853,
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "protocol": {
-            "$ref": "#/components/schemas/EncryptedProtocol"
-          },
-          "tls_host": {
-            "type": "string"
-          },
-          "trust_store": {
-            "default": null,
-            "description": "PEM text; null = the Mozilla roots.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "protocol",
-          "ip",
-          "tls_host"
-        ],
-        "type": "object"
       },
       "ResolvesView": {
         "description": "How a kind's alerts resolve. Any alert can also be resolved by hand (`POST\nalerts/{id}/resolve`); a later raise of the same key reopens it.",
@@ -16430,9 +16422,9 @@
               "block_page_ips": [],
               "dedupe_window": "1d",
               "enabled": false,
+              "group": null,
               "max_per_minute": 60,
               "negative": true,
-              "resolver": null,
               "sinkhole": true
             }
           },
@@ -16513,7 +16505,7 @@
           "resolver": {
             "$ref": "#/components/schemas/Resolver",
             "default": "system",
-            "description": "Core's own resolver for feed and provider hostnames: `system`, or an upstream by IP over\nDoT or DoH (README §3)."
+            "description": "Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or\n`{\"group\": \"<id>\"}`, a shared upstream group whose members are all DoT or DoH (README §3)."
           },
           "retention": {
             "$ref": "#/components/schemas/RetentionSettings",
@@ -16628,9 +16620,9 @@
                   "block_page_ips": [],
                   "dedupe_window": "1d",
                   "enabled": false,
+                  "group": null,
                   "max_per_minute": 60,
                   "negative": true,
-                  "resolver": null,
                   "sinkhole": true
                 }
               },
@@ -16937,7 +16929,7 @@
               {
                 "$ref": "#/components/schemas/Resolver",
                 "default": "system",
-                "description": "Core's own resolver for feed and provider hostnames: `system`, or an upstream by IP over\nDoT or DoH (README §3)."
+                "description": "Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or\n`{\"group\": \"<id>\"}`, a shared upstream group whose members are all DoT or DoH (README §3)."
               },
               {
                 "type": "null"
@@ -17600,6 +17592,31 @@
           "counts"
         ],
         "type": "object"
+      },
+      "Source": {
+        "description": "Where a field's effective value comes from.",
+        "oneOf": [
+          {
+            "const": "default",
+            "description": "The release's code default.",
+            "type": "string"
+          },
+          {
+            "const": "preset",
+            "description": "The preset the object names.",
+            "type": "string"
+          },
+          {
+            "const": "override",
+            "description": "Set on the object itself.",
+            "type": "string"
+          },
+          {
+            "const": "managed",
+            "description": "Set by core, never inherited (identity, relationships, runtime state).",
+            "type": "string"
+          }
+        ]
       },
       "StateSpan": {
         "description": "A span in which the provider wasn't checking as usual.",
@@ -19188,6 +19205,49 @@
         "required": [
           "items",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "View": {
+        "description": "`GET lookup-providers/{id}/resolved` and `POST lookup-providers/resolve` (#12, UI need A-11):\na provider's intent, what it inherits, what it runs with, and where each field comes from.\nCredentials typed into a module config are masked throughout, as in any entity the UI reads.",
+        "properties": {
+          "chain": {
+            "description": "The layers, first to last.",
+            "items": {
+              "$ref": "#/components/schemas/Layer"
+            },
+            "type": "array"
+          },
+          "effective": {
+            "description": "The definition it runs with."
+          },
+          "inherited": {
+            "description": "What it would run with without its overrides (the code defaults, then its preset): the\nvalue Reset brings back, field by field."
+          },
+          "preset_problem": {
+            "description": "Why the preset it names isn't applied (no such preset, parameters that don't build), if so.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provenance": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Provenance"
+            },
+            "description": "Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists\nare leaves. Managed fields are left out.",
+            "type": "object"
+          },
+          "stored": {
+            "description": "What the provider stores: its managed fields (`id`, `name`, `module`, `preset`, …) and\nits overrides. A save sends this form: a field it leaves out inherits; a field it holds\nis set here, even when its value equals the inherited one."
+          }
+        },
+        "required": [
+          "stored",
+          "inherited",
+          "effective",
+          "provenance",
+          "chain"
         ],
         "type": "object"
       },
@@ -27455,6 +27515,65 @@
         ]
       }
     },
+    "/api/ui/v1/lookup-providers/resolve": {
+      "post": {
+        "operationId": "resolveLookupProviderDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LookupProviderDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The same view for a draft provider (managed fields and overrides only); changes nothing",
+        "tags": [
+          "lookups"
+        ]
+      }
+    },
     "/api/ui/v1/lookup-providers/{id}": {
       "delete": {
         "operationId": "deleteLookupProviders",
@@ -27690,6 +27809,50 @@
           }
         ],
         "summary": "Flush the provider on every edge and core: its cache_generation moves on",
+        "tags": [
+          "lookups"
+        ]
+      }
+    },
+    "/api/ui/v1/lookup-providers/{id}/resolved": {
+      "get": {
+        "operationId": "getLookupProviderResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The provider's stored intent (managed fields and overrides), what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers with their revisions (#12)",
         "tags": [
           "lookups"
         ]

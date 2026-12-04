@@ -4,6 +4,16 @@ Asks a filtering resolver whether it blocks a name, and takes only the verdict f
 (providers.md §5 `dns`). The config, rules, detail and presets are specified there; this file gives
 the presets' sources and the fixtures' provenance.
 
+## Servers from a shared upstream group
+
+`servers` is a list of 1–8 servers, or `{"group": "<id>"}`: a shared upstream group's members
+(#11, decision record 0220). Core resolves the group: the module, and every edge, receive the
+members as an ordinary list, each with its own `transport` (a group may mix DoT and DoH, or UDP
+and TCP, never plain and encrypted), its upstream id (`upstream`) and the group id (`group`), so
+an edge never needs the group and restarts without core. The group's strategy and `optimistic`
+don't apply: the members are asked in the group's order with this module's own failover, skip and
+deadlines. A server in an inline list may also name its own `transport`, of the provider's kind.
+
 ## Presets
 
 ### `quad9` (category `security`)

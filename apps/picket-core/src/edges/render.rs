@@ -1060,6 +1060,34 @@ mod tests {
         assert!(render(&m, "e-01", &s).is_ok());
     }
 
+    /// #11: a `dns` provider whose servers name a shared upstream group goes to the edge with the
+    /// group's members in its config (the edge never resolves a reference), and an edit to the
+    /// group changes the config the edge gets.
+    #[test]
+    fn a_dns_providers_group_goes_to_the_edge_as_its_members() {
+        let mut m = model();
+        let group = m.profiles["adults"].edge.upstream_group.clone();
+        let members = m.upstream_groups[&group].upstreams.clone();
+        let p = m.lookup_providers.get_mut("am-rt").unwrap();
+        p.module = "dns".into();
+        p.config = serde_json::json!({"servers": {"group": group}});
+        let mut s = state();
+        s.lookup_modules = Some(vec!["dns".into(), "http_json".into()]);
+        let r = render(&m, "e-01", &s).unwrap();
+        let cfg = &r.config.lookup_providers["am-rt"].config;
+        assert_eq!(cfg["group"], serde_json::json!(group), "{cfg}");
+        let ids: Vec<&str> = cfg["servers"].as_array().unwrap().iter().map(|x| x["upstream"].as_str().unwrap()).collect();
+        assert_eq!(ids, members.iter().map(String::as_str).collect::<Vec<_>>());
+        let first = &m.upstreams[&members[0]];
+        assert_eq!(cfg["servers"][0]["ip"], serde_json::json!(first.ip));
+        let before = r.config_id.clone();
+        let id = members[0].clone();
+        m.upstreams.get_mut(&id).unwrap().ip = "192.0.2.99".parse().unwrap();
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.lookup_providers["am-rt"].config["servers"][0]["ip"], "192.0.2.99");
+        assert_ne!(r.config_id, before, "a group edit is a new config for the edge");
+    }
+
     #[test]
     fn only_a_report_naming_the_module_supports_it() {
         let listed = ["dns".to_string(), "http_json".to_string()];
