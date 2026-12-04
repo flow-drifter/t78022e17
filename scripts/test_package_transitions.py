@@ -50,7 +50,7 @@ class LoopbackTransportTests(unittest.TestCase):
 
     def test_opener_forbids_file_http_and_redirects(self) -> None:
         ctx = ssl.create_default_context()
-        opener = mod._build_loopback_opener(ctx, "10.0.0.2")
+        opener = mod._build_loopback_opener(mod.CoreTLS(ctx, "10.0.0.2", "/nonexistent/web.crt"))
         with self.assertRaises(urllib.error.URLError):
             opener.open("file:///etc/passwd", timeout=1)
         with self.assertRaises(urllib.error.URLError):
@@ -92,22 +92,28 @@ class CoreCertificateTests(unittest.TestCase):
                 "-subj", f"/CN={name}", "-addext", "basicConstraints=critical,CA:TRUE",
                 "-addext", "keyUsage=critical,keyCertSign,cRLSign",
             )
-        _openssl(
-            "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-            "-keyout", str(d / "web.key"), "-out", str(d / "web.csr"), "-subj", "/",
-        )
         (d / "ext").write_text(
             "subjectAltName=critical,IP:10.123.0.1\nbasicConstraints=critical,CA:FALSE\n"
             "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
             "authorityKeyIdentifier=keyid\nsubjectKeyIdentifier=hash\n"
         )
-        _openssl(
-            "x509", "-req", "-in", str(d / "web.csr"), "-CA", str(d / "ca.crt"), "-CAkey", str(d / "ca.key"),
-            "-days", "1", "-extfile", str(d / "ext"), "-out", str(d / "web.crt"),
-        )
+        # web: the certificate the server presents; other-web: another leaf from the same root
+        # for the same address, as an edge's listener certificate for core.<zone> could be.
+        for name in ("web", "other-web"):
+            _openssl(
+                "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                "-keyout", str(d / f"{name}.key"), "-out", str(d / f"{name}.csr"), "-subj", "/",
+            )
+            _openssl(
+                "x509", "-req", "-in", str(d / f"{name}.csr"), "-CA", str(d / "ca.crt"),
+                "-CAkey", str(d / "ca.key"), "-days", "1", "-extfile", str(d / "ext"),
+                "-out", str(d / f"{name}.leaf"),
+            )
+            # As core writes lanca/web.crt: the leaf, then the root.
+            (d / f"{name}.crt").write_text((d / f"{name}.leaf").read_text() + (d / "ca.crt").read_text())
         server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        server_ctx.load_cert_chain(d / "web.crt", d / "web.key")
+        server_ctx.load_cert_chain(d / "web.leaf", d / "web.key")
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -132,9 +138,16 @@ class CoreCertificateTests(unittest.TestCase):
         cls.server.server_close()
         cls.tmp.cleanup()
 
-    def _open(self, ca: str, tls_name: str) -> dict:
-        with mock.patch.dict(os.environ, {"PICKET_E2_CA": str(self.dir / ca), "PICKET_E2_TLS_NAME": tls_name}):
-            opener = mod._build_loopback_opener(*mod._core_tls())
+    def _env(self, ca: str = "ca.crt", tls_name: str = "10.123.0.1", cert: str = "web.crt") -> dict:
+        return {
+            "PICKET_E2_CA": str(self.dir / ca),
+            "PICKET_E2_TLS_NAME": tls_name,
+            "PICKET_E2_CERT": str(self.dir / cert),
+        }
+
+    def _open(self, ca: str = "ca.crt", tls_name: str = "10.123.0.1", cert: str = "web.crt") -> dict:
+        with mock.patch.dict(os.environ, self._env(ca, tls_name, cert)):
+            opener = mod._build_loopback_opener(mod._core_tls())
         with opener.open(self.url, timeout=5) as r:
             return json.loads(r.read())
 
@@ -151,14 +164,25 @@ class CoreCertificateTests(unittest.TestCase):
         with self.assertRaises(urllib.error.URLError):
             self._open("other-ca.crt", "10.123.0.1")
 
+    def test_rejects_another_certificate_from_the_same_root_for_the_same_name(self) -> None:
+        with self.assertRaises(urllib.error.URLError) as e:
+            self._open(cert="other-web.crt")
+        self.assertIn("not the one in", str(e.exception))
+
+    def test_rejects_a_missing_certificate_file(self) -> None:
+        with self.assertRaises(urllib.error.URLError):
+            self._open(cert="missing.crt")
+
     def test_context_verifies(self) -> None:
-        with mock.patch.dict(os.environ, {"PICKET_E2_CA": str(self.dir / "ca.crt"), "PICKET_E2_TLS_NAME": "x"}):
-            ctx, _ = mod._core_tls()
+        with mock.patch.dict(os.environ, self._env()):
+            ctx = mod._core_tls().context
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(ctx.check_hostname)
 
-    def test_needs_the_root_and_the_name(self) -> None:
-        for env in ({}, {"PICKET_E2_CA": str(self.dir / "ca.crt")}, {"PICKET_E2_TLS_NAME": "10.123.0.1"}):
+    def test_needs_the_root_the_name_and_the_certificate(self) -> None:
+        full = self._env()
+        for missing in (*full, None):
+            env = {} if missing is None else {k: v for k, v in full.items() if k != missing}
             with mock.patch.dict(os.environ, env, clear=True), self.assertRaises(SystemExit, msg=env):
                 mod._core_tls()
 

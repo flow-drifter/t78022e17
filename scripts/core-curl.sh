@@ -10,11 +10,12 @@
 #
 # Core's web certificate carries its LAN names and addresses (web::web_cert_sans) and never
 # loopback, which the root's name constraints don't allow. So curl still connects to
-# 127.0.0.1:PORT and sends Host: 127.0.0.1:PORT, as before, but checks the certificate against a
-# name it does carry: its first DNS name, else its first IPv4 address, else its first IPv6 address.
-# Core issues no edge a certificate for its own names and addresses (lanca::edge_leaf_conflict),
-# so only core's web certificate passes. package-transitions.py does the same with
-# PICKET_E2_CA and PICKET_E2_TLS_NAME.
+# 127.0.0.1:PORT and sends Host: 127.0.0.1:PORT, as before, but verifies the certificate against
+# that root alone, checks it against a name it does carry (its first DNS name, else its first IPv4
+# address, else its first IPv6 address), and pins its public key to web.crt's: with no web.names,
+# core's name is the synthesized core.<zone>, which an edge's listener certificate from the same
+# root may also carry. package-transitions.py does the same with PICKET_E2_CA,
+# PICKET_E2_TLS_NAME and PICKET_E2_CERT.
 set -eu
 
 dir=${PICKET_CORE_TLS:-/var/lib/picket-core/lanca}
@@ -24,13 +25,10 @@ die() {
 	exit 2
 }
 
-# The subjectAltName entries, one per line: "DNS:name" or "IP Address:addr".
-sans() {
-	openssl x509 -in "$dir/web.crt" -noout -ext subjectAltName | sed '1d' | tr ',' '\n' | sed 's/^[[:space:]]*//'
-}
-
 tls_name() {
-	all=$(sans) || die "can't read the subjectAltName of $dir/web.crt"
+	ext=$(openssl x509 -in "$dir/web.crt" -noout -ext subjectAltName) || die "can't read the subjectAltName of $dir/web.crt"
+	# One entry per line: "DNS:name" or "IP Address:addr".
+	all=$(printf '%s\n' "$ext" | sed '1d' | tr ',' '\n' | sed 's/^[[:space:]]*//')
 	name=$(printf '%s\n' "$all" | sed -n 's/^DNS:\([^*].*\)$/\1/p' | head -n 1)
 	[ -n "$name" ] || name=$(printf '%s\n' "$all" | sed -n 's/^IP Address:\([0-9.]*\)$/\1/p' | head -n 1)
 	[ -n "$name" ] || name=$(printf '%s\n' "$all" | sed -n 's/^IP Address:\([0-9A-Fa-f:]*:[0-9A-Fa-f:]*\)$/\1/p' | head -n 1)
@@ -68,5 +66,14 @@ for a; do
 done
 [ -n "$port" ] || die "no https://127.0.0.1:PORT URL"
 
-# -q first: no ~/.curlrc (which could say insecure).
-exec curl -q --cacert "$dir/ca.crt" --connect-to "$url_host:$port:127.0.0.1:$port" -H "Host: 127.0.0.1:$port" "$@"
+# The SHA-256 of web.crt's public key, for --pinnedpubkey.
+spki=$(openssl x509 -in "$dir/web.crt" -noout -pubkey) || die "can't read the public key of $dir/web.crt"
+pin=$(printf '%s\n' "$spki" | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
+[ -n "$pin" ] || die "can't hash the public key of $dir/web.crt"
+
+# -q first: no ~/.curlrc (which could say insecure). --capath "$dir": it holds no <hash>.0 files,
+# so the system's CA directory isn't trusted besides the root. --connect-to with an empty host
+# matches the URL's host in any form (curl writes IPv6 addresses compressed), and --noproxy keeps
+# a proxy from the environment out.
+exec curl -q --noproxy '*' --cacert "$dir/ca.crt" --capath "$dir" --pinnedpubkey "sha256//$pin" \
+	--connect-to ":$port:127.0.0.1:$port" -H "Host: 127.0.0.1:$port" "$@"

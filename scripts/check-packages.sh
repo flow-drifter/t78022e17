@@ -488,9 +488,10 @@ api_document() { # base URL
 
 # Core's certificate (#55). Core's web certificate carries its LAN names and addresses, never
 # loopback, where the checks reach it. core_curl (scripts/core-curl.sh) and the API calls of
-# package-transitions.py (e2_at) trust only core's LAN CA root and check the certificate against a
-# name it carries. Both files are read from core's data directory ($core_data) before every call:
-# never from the network, and current after core re-issues its certificate.
+# package-transitions.py (e2_at) trust only core's LAN CA root, check the certificate against a
+# name it carries, and accept no certificate but core's own. The files are read from core's data
+# directory ($core_data) before every call: never from the network, and current after core
+# re-issues its certificate.
 core_data=/var/lib/picket-core
 core_tls() {
 	mkdir -p "$work/core-tls"
@@ -500,19 +501,22 @@ core_tls() {
 		else
 			as_root cat "$core_data/lanca/$f"
 		fi > "$work/core-tls/$f.tmp" || return 1
-		mv "$work/core-tls/$f.tmp" "$work/core-tls/$f"
+		mv "$work/core-tls/$f.tmp" "$work/core-tls/$f" || return 1
 	done
 }
 core_curl() { core_tls && PICKET_CORE_TLS=$work/core-tls "$root/scripts/core-curl.sh" "$@"; }
 
-# package-transitions.py with core's address, session cookie, LAN CA root and certificate name.
+# package-transitions.py with core's address, session cookie, LAN CA root, certificate name and
+# certificate. A long call (wait-applied) keeps the certificate it started with: if core re-issued
+# it meanwhile, the call fails rather than trust another.
 e2_at() { # core base URL, package-transitions.py arguments
 	e2_base=$1
 	shift
 	core_tls || return 1
 	e2_tls_name=$(PICKET_CORE_TLS=$work/core-tls "$root/scripts/core-curl.sh" --tls-name) || return 1
 	PICKET_E2_BASE=$e2_base PICKET_E2_COOKIES=$work/cookies PICKET_E2_CA=$work/core-tls/ca.crt \
-		PICKET_E2_TLS_NAME=$e2_tls_name python3 -I "$root/scripts/package-transitions.py" "$@"
+		PICKET_E2_TLS_NAME=$e2_tls_name PICKET_E2_CERT=$work/core-tls/web.crt \
+		python3 -I "$root/scripts/package-transitions.py" "$@"
 }
 
 # Signs in as admin with the first password (decision 0009: POST /api/ui/v1/session with
@@ -1311,7 +1315,8 @@ guest_run() {
 }
 
 # core-curl.sh in the guest reads core's LAN CA root and web certificate from
-# /var/lib/picket-core/lanca itself (#55); /root/picket-check/e2 runs package-transitions.py with them.
+# /var/lib/picket-core/lanca itself (#55); /root/picket-check/e2 runs package-transitions.py with
+# them.
 guest_curl=/root/picket-check/core-curl.sh
 
 guest_wait_core() { # seconds
@@ -1524,7 +1529,7 @@ prepare_reboot_rootfs() {
 set -eu
 PICKET_E2_TLS_NAME=\$(/root/picket-check/core-curl.sh --tls-name)
 export PICKET_E2_BASE=$CORE_BASE PICKET_E2_COOKIES=/run/picket-cookies
-export PICKET_E2_CA=/var/lib/picket-core/lanca/ca.crt PICKET_E2_TLS_NAME
+export PICKET_E2_CA=/var/lib/picket-core/lanca/ca.crt PICKET_E2_CERT=/var/lib/picket-core/lanca/web.crt PICKET_E2_TLS_NAME
 exec python3 -I /root/picket-check/package-transitions.py "\$@"
 EOF
 	as_root chmod 0755 "$rootfs/root/picket-check/e2" || return 1
