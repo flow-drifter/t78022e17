@@ -122,7 +122,7 @@ export function CheckNamePage() {
           <div className="space-y-1.5">
             <Label htmlFor="check-qtype">Type</Label>
             <Select value={qtype} onValueChange={setQtype}>
-              <SelectTrigger id="check-qtype" aria-label="Type" className="w-28">
+              <SelectTrigger id="check-qtype" aria-label="Type" className="w-28 min-w-0">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

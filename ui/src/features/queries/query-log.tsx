@@ -334,7 +334,7 @@ function SearchForm({ search, apply }: { search: QueriesSearch; apply: (s: Queri
             </div>
             <div className="space-y-1.5">
               <Label>Edge</Label>
-              <EdgeSelector value={draft.edge ?? "all"} onChange={(v) => set("edge", v === "all" ? undefined : v)} />
+              <EdgeSelector className="w-full" value={draft.edge ?? "all"} onChange={(v) => set("edge", v === "all" ? undefined : v)} />
             </div>
           </div>
         </details>

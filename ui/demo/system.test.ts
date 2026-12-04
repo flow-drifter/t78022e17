@@ -4,18 +4,37 @@ import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
 import { seed } from "./seed";
 
+function demo() {
+  const state = seed({ ...wave5, ...core });
+  return (method: string, path: string, body?: unknown) => handle(state, method, path, new URLSearchParams(), body);
+}
+
+function summary(name: string, hasValue: boolean) {
+  return { name, has_value: hasValue, reference: `\${secret:${name}}`, source: "local", writable: true, edges: [] };
+}
+
 describe("the demo Secrets endpoint", () => {
-  it("lists stored secrets with their source and edge deliveries after a write", () => {
-    const state = seed({ ...wave5, ...core });
-    const query = new URLSearchParams();
-    const saved = handle(state, "PUT", "/secrets/example_key", query, { value: "demo value" });
-    expect(saved.status).toBe(204);
-    const list = handle(state, "GET", "/secrets", query, undefined);
-    expect(list.status).toBe(200);
-    expect(list.body).toMatchObject({
-      items: expect.arrayContaining([
-        { name: "example_key", has_value: true, source: "local", writable: true, reference: "${secret:example_key}", edges: [] },
-      ]),
+  it("lists metadata for seeded, created and replaced secrets and removes deleted ones", () => {
+    const request = demo();
+    const seeded = [summary("github_token", true), summary("old_api_key", true), summary("quad9_key", false)];
+    expect(request("GET", "/secrets").body).toMatchObject({ items: seeded });
+    request("PUT", "/secrets/example_key", { value: "first" });
+    request("PUT", "/secrets/example_key", { value: "replacement" });
+    expect(request("GET", "/secrets").body).toMatchObject({ items: [...seeded, summary("example_key", true)] });
+    expect(request("DELETE", "/secrets/github_token").status).toBe(409);
+    request("DELETE", "/secrets/example_key");
+    expect(request("GET", "/secrets").body).toMatchObject({ items: seeded });
+  });
+
+  it("lists the restored secret state and omits values from the response", () => {
+    const request = demo();
+    const restored = request("PUT", "/config/export", {
+      format_version: 1,
+      configuration: { secrets: [{ name: "github_token" }, { name: "new_key", value: "demo value" }, { name: "missing_key" }] },
     });
+    expect(restored.body).toMatchObject({ missing_secrets: ["missing_key"] });
+    const list = request("GET", "/secrets");
+    expect(list.status).toBe(200);
+    expect((list.body as { items: unknown[] }).items).toEqual([summary("github_token", true), summary("new_key", true), summary("missing_key", false)]);
   });
 });

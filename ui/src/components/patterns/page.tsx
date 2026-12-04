@@ -85,7 +85,7 @@ export function PageHeader({
           {description && <p className="max-w-3xl text-body text-muted-foreground">{description}</p>}
           {children}
         </div>
-        {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+        {actions && <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">{actions}</div>}
       </div>
     </header>
   );

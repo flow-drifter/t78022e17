@@ -53,12 +53,13 @@ export function HistoryPage() {
         </span>
       ),
     },
-    { id: "from", header: "From address", priority: "detail", cell: (c) => (c.source_ip ? <SafeText mono>{c.source_ip}</SafeText> : <span className="text-muted-foreground">Not recorded</span>) },
+    { id: "from", header: "From address", priority: "detail", from: "md", cell: (c) => (c.source_ip ? <SafeText mono className="break-all">{c.source_ip}</SafeText> : <span className="text-muted-foreground">Not recorded</span>) },
     {
       id: "show",
       header: "Change",
       headerHidden: true,
       priority: "action",
+      align: "right",
       cell: (c) => (
         <Button type="button" variant="outline" size="sm" className="max-sm:h-auto max-sm:max-w-full max-sm:py-1 max-sm:whitespace-normal" id={`change-button-${c.id}`} aria-expanded={open === c.id} aria-controls={open === c.id ? DETAIL_ID : undefined} onClick={() => setOpen(open === c.id ? null : c.id)}>
           {open === c.id ? "Hide the change" : "Show the change"}
