@@ -39,5 +39,11 @@ fi
 
 export CARGO_TARGET_DIR="$target_dir"
 export PICKET_CORE_BIN="$core_bin"
+if [ -n "${PICKET_WORKLOAD_TEST_BIN:-}" ]; then
+    # libtest exits successfully even if an exact filter matches nothing.
+    test_name=api::tests::core_http_smoke
+    "$PICKET_WORKLOAD_TEST_BIN" --ignored --exact "$test_name" --list | grep -Fx "$test_name: test" >/dev/null
+    exec "$PICKET_WORKLOAD_TEST_BIN" --ignored --exact "$test_name" --nocapture
+fi
 exec cargo test --manifest-path "$repo_root/tools/workload/Cargo.toml" \
     --profile ci --locked --bin picket-workload -- --ignored --exact api::tests::core_http_smoke --nocapture
