@@ -16,7 +16,6 @@ import { qk, useAlertMutation } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { Alert } from "@/api/types";
 import { alertEffect } from "@/features/attention/attention";
-import { selfTestOf, useLookupStatus } from "@/features/lookup-providers/data";
 import { NameRuleButton } from "@/features/queries/name-rule";
 import { formatNumber, formatTime } from "@/lib/format";
 import { ALERT_AREA } from "@/lib/terms";
@@ -155,13 +154,8 @@ function EvidenceGaps({ details }: { details: Record<string, unknown> }) {
   );
 }
 
-/** An open alert can acquire a reason to flush after the confirming test was recorded. */
-function FlushVerdicts({ alert, provider, onRun }: Readonly<{ alert: Alert; provider: string; onRun: ReturnType<typeof useOutcome>["run"] }>) {
-  const recorded = Boolean(detailsOf(alert).flush);
-  const checkLatest = alert.state === "open" && !recorded;
-  const status = useLookupStatus(provider, checkLatest);
-  const last = checkLatest ? selfTestOf(status.data?.last_self_test) : null;
-  if (!recorded && !(last?.state === "failing" && last.wrong_since_pass)) return null;
+/** Empties the cached verdicts when the alert records a wrong verdict during this incident. */
+function FlushVerdicts({ provider, onRun }: Readonly<{ provider: string; onRun: ReturnType<typeof useOutcome>["run"] }>) {
   return (
     <Button
       variant="outline"
@@ -210,7 +204,7 @@ export function AlertDetailPage() {
   const origin = originOf(a);
   const effect = alertEffect(a.kind, area);
   const domain = text(details.domain) ?? text(details.name);
-  const selfTestProvider = a.kind === "lookup_self_test_failed" ? text(details.provider) : null;
+  const flushProvider = a.kind === "lookup_self_test_failed" && details.flush ? text(details.provider) : null;
   return (
     <div className="space-y-4">
       {q.error && <RefetchError error={q.error} onRetry={() => void q.refetch()} />}
@@ -242,7 +236,7 @@ export function AlertDetailPage() {
                 }}
               />
             )}
-            {selfTestProvider && <FlushVerdicts alert={a} provider={selfTestProvider} onRun={run} />}
+            {flushProvider && <FlushVerdicts provider={flushProvider} onRun={run} />}
             {a.state === "open" && (
               <Button
                 variant="outline"

@@ -1532,11 +1532,39 @@ async fn self_test_errors_show_their_reason_and_alert_when_confirmed() {
     assert!(a.details["why"].as_str().unwrap().contains("Network is unreachable"));
     assert!(a.details.get("flush").is_none(), "{}", a.details);
 
+    // A wrong verdict later in the same incident adds the action without raising the alert again.
+    fail.store(2, Ordering::SeqCst);
+    assert_eq!(test().await["result"], "wrong");
+    let updated = alert().await.unwrap();
+    assert_eq!(updated.id, a.id);
+    assert_eq!(updated.count, a.count);
+    assert_eq!(updated.title, a.title);
+    assert_eq!(updated.details["why"], a.details["why"]);
+    assert_eq!(updated.details["flush"]["action"], "lookup-providers/q9/flush");
+
     // The next pass resolves it.
     fail.store(0, Ordering::SeqCst);
     let v = test().await;
     assert_eq!((v["result"].as_str(), v["state"].as_str()), (Some("pass"), Some("ok")));
-    assert_eq!(alert().await.unwrap().state, picket_core::alerts::AlertState::Resolved);
+    let recovered = alert().await.unwrap();
+    assert_eq!(recovered.state, picket_core::alerts::AlertState::Resolved);
+    assert_eq!(recovered.details["flush"], updated.details["flush"]);
+
+    // A new error-only incident starts without a flush action. A manual resolution keeps the
+    // action for a wrong verdict in this incident, even after the provider passes again.
+    fail.store(1, Ordering::SeqCst);
+    test().await;
+    test().await;
+    let reopened = alert().await.unwrap();
+    assert_eq!(reopened.state, picket_core::alerts::AlertState::Open);
+    assert!(reopened.details.get("flush").is_none());
+    fail.store(2, Ordering::SeqCst);
+    test().await;
+    let resolved = s.c.state.alerts.resolve_id(reopened.id).await.unwrap();
+    assert_eq!(resolved.details["flush"]["action"], "lookup-providers/q9/flush");
+    fail.store(0, Ordering::SeqCst);
+    test().await;
+    assert_eq!(alert().await.unwrap().details["flush"], resolved.details["flush"]);
 
     // A wrong verdict, then a failed call: confirmed, with the flush (the wrong verdict may be
     // cached) and a title that says both.

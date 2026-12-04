@@ -24,11 +24,10 @@ export function buildPreset(module: string, preset: string, params: unknown) {
 }
 
 /** A provider's status on core. A provider just created can be missing from core's lookup runtime for a moment (404): retried. */
-export function useLookupStatus(id: string, enabled = true) {
+export function useLookupStatus(id: string) {
   return useQuery({
     queryKey: ["lookup-status", id],
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/lookup-providers/{id}/status", { params: { path: { id } }, signal })),
-    enabled,
     refetchInterval: 30_000,
     retry: 3,
   });
