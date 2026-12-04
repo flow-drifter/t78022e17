@@ -625,24 +625,46 @@ describe("an alert's page", () => {
     { method: "GET", path: `/alerts/${id}/evidence`, body: W5["/alerts/{category_blocked}/evidence"] },
   ];
 
+  const selfTestAlert = {
+    ...detail.alert,
+    kind: "lookup_self_test_failed",
+    type: "operational",
+    area: "health",
+    state: "open",
+    title: "Lookup provider q9 failed its self-test twice",
+    details: { provider: "q9", result: "error", why: "timed out" },
+  };
+
   it.each([
     { sequence: "two call errors", flush: undefined },
     { sequence: "a wrong verdict followed by a call error", flush: { action: "lookup-providers/q9/flush", label: "Flush cached verdicts" } },
   ])("honors core's cache flush action after $sequence", async ({ flush }) => {
-    const alert = {
-      ...detail.alert,
-      kind: "lookup_self_test_failed",
-      type: "operational",
-      area: "health",
-      title: "Lookup provider q9 failed its self-test twice",
-      details: { provider: "q9", result: "error", why: "Network is unreachable", flush },
-    };
+    const alert = { ...selfTestAlert, details: { ...selfTestAlert.details, flush } };
     mockApi([{ method: "GET", path: `/alerts/${id}`, body: { alert, history: [] } }]);
     renderApp(`/alerts/${id}`);
     await screen.findByRole("heading", { name: alert.title }, T);
     expect(screen.getByRole("link", { name: "lookup provider q9" })).toHaveAttribute("href", "/lookup-providers/q9");
     expect(screen.getByText("A passing self-test clears the alert.")).toBeInTheDocument();
     expect(screen.queryAllByRole("button", { name: "Flush cached verdicts" })).toHaveLength(flush ? 1 : 0);
+  });
+
+  it("offers a flush if a later wrong verdict follows the call errors that opened the alert", async () => {
+    let last = { result: "error", state: "failing", wrong_since_pass: false };
+    const key = ["lookup-status", "q9"];
+    mockApi([
+      { method: "GET", path: `/alerts/${id}`, body: { alert: selfTestAlert, history: [] } },
+      { method: "GET", path: "/lookup-providers/q9/status", body: () => ({ last_self_test: last }) },
+    ]);
+    const { queryClient } = renderApp(`/alerts/${id}`);
+    await waitFor(() => expect(queryClient.getQueryData(key)).toEqual({ last_self_test: last }), T);
+    const button = { name: "Flush cached verdicts" };
+    expect(screen.queryByRole("button", button)).toBeNull();
+    last = { result: "wrong", state: "failing", wrong_since_pass: true };
+    await act(() => queryClient.invalidateQueries({ queryKey: key }));
+    expect(await screen.findByRole("button", button, T)).toBeInTheDocument();
+    last = { result: "pass", state: "ok", wrong_since_pass: false };
+    await act(() => queryClient.invalidateQueries({ queryKey: key }));
+    await waitFor(() => expect(screen.queryByRole("button", button)).toBeNull(), T);
   });
 
   describe("evidence core did not keep (A-52)", () => {
