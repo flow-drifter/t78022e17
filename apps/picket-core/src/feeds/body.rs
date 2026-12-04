@@ -42,7 +42,7 @@ pub enum BodyError {
     /// Past a size cap (413).
     #[error("the body is too large")]
     TooLarge,
-    #[error("cannot read the body: {0}")]
+    #[error("cannot read the feed body: {0}")]
     Io(io::Error),
 }
 
