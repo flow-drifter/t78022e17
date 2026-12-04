@@ -42,15 +42,15 @@ function deliveryDescription(proto: string, outcome: string) {
 }
 
 function SpanRow({ span: s, nested, hasChildren, collapsed, selected, onToggle, onSelect, scale, marker }: {
-  span: Span;
-  nested: boolean;
-  hasChildren: boolean;
-  collapsed: boolean;
-  selected: boolean;
-  onToggle: () => void;
-  onSelect: () => void;
-  scale: number;
-  marker?: React.CSSProperties;
+  readonly span: Span;
+  readonly nested: boolean;
+  readonly hasChildren: boolean;
+  readonly collapsed: boolean;
+  readonly selected: boolean;
+  readonly onToggle: () => void;
+  readonly onSelect: () => void;
+  readonly scale: number;
+  readonly marker?: React.CSSProperties;
 }) {
   const sourceFirst = s.source && ["upstream_attempt", "provider"].includes(s.operation);
   return <div className="relative">

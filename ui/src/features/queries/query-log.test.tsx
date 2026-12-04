@@ -207,7 +207,7 @@ describe("live and paused", () => {
       const after = reads().length;
       // …and it is not read again while time passes.
       await act(() => vi.advanceTimersByTimeAsync(65_000));
-      expect(reads().length).toBe(after);
+      expect(reads()).toHaveLength(after);
 
       // Live again: the upper bound is gone.
       await user.click(paused);
@@ -246,7 +246,7 @@ describe("live and paused", () => {
       await screen.findByRole("table", { name: "Queries" }, T);
       const n = gets(calls, "/logs").length;
       await act(() => vi.advanceTimersByTimeAsync(65_000));
-      expect(gets(calls, "/logs").length).toBe(n);
+      expect(gets(calls, "/logs")).toHaveLength(n);
       expect(gets(calls, "/logs").at(-1)!.query.get("to")).toBe("2026-11-25T02:00:00Z");
     } finally {
       vi.useRealTimers();
