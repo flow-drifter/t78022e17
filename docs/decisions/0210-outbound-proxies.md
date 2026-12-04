@@ -18,7 +18,15 @@ SOCKS5 provider traffic uses the SOCKS implementation in reqwest. Its 262-byte h
 
 Exports containing a proxy use portable format 2 so an older core refuses the document. A configuration without proxies still exports in format 1.
 
-Core requires database schema 23 at startup, including for configurations using only direct connections. To upgrade a schema-21 or schema-22 test installation, export its configuration with the old binary, retain its data directory, initialize a fresh directory with the new binary, and restore the export. Re-enter any locally stored secret values omitted from the export. To roll back, run the old binary with its retained data directory.
+## Upgrading a test installation
+
+Core requires database schema 23 even when every provider connects directly.
+
+1. Export the configuration with the schema-21 or schema-22 binary and retain its data directory for rollback.
+2. Initialize a fresh directory with the new binary and the same LAN CA zones, then restore the export. The new installation keeps the core identity and LAN CA generated during initialization.
+3. Before switching traffic, verify that the edges accept the new core fingerprint and that clients using LAN certificates trust the new LAN CA. Supply the required values listed in the restore result’s `missing_secrets` and verify the affected providers can use their credentials.
+
+To roll back, run the old binary with its retained directory and restore the previous trust settings wherever they changed. This returns core to its pre-cutover state. Configuration changes and history recorded after cutover remain in the new directory.
 
 ## Shared configuration integration
 
