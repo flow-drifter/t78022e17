@@ -170,22 +170,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
     }
     for (id, proxy) in &m.proxies {
         if let Some(auth) = &proxy.authentication {
-            push(
-                K::Proxy,
-                id,
-                "authentication.username_secret",
-                "credential",
-                K::Secret,
-                &auth.username_secret,
-            );
-            push(
-                K::Proxy,
-                id,
-                "authentication.password_secret",
-                "credential",
-                K::Secret,
-                &auth.password_secret,
-            );
+            for (field, name) in auth.secret_fields() {
+                push(K::Proxy, id, field, "credential", K::Secret, name);
+            }
         }
     }
     for (id, g) in &m.upstream_groups {

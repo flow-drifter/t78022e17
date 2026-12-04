@@ -56,7 +56,11 @@ export function secretUsers(feedProviders: { id?: string | null; name?: string |
   for (const p of feedProviders) for (const n of secretRefs([p.config, p.trigger])) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
   for (const p of lookupProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Lookup provider", id: p.id ?? "", label: p.name || p.id || "" });
   for (const p of proxies) {
-    if (p.authentication) for (const n of secretRefs(p.authentication)) add(n, { kind: "Proxy", id: p.id, label: p.name });
+    const auth = p.authentication;
+    if (!auth) continue;
+    const refs = [auth.password_secret];
+    if ("username_secret" in auth) refs.push(auth.username_secret);
+    for (const n of secretRefs(refs)) add(n, { kind: "Proxy", id: p.id, label: p.name });
   }
   return out;
 }
@@ -123,6 +127,14 @@ function EdgeStates({ edges }: { edges: SecretOnEdge[] }) {
   );
 }
 
+function SecretUserLink({ user }: Readonly<{ user: SecretUser }>) {
+  const label = <SafeText>{user.label}</SafeText>;
+  const className = "underline underline-offset-2";
+  if (user.kind === "Proxy") return <Link to="/proxies" className={className}>{label}</Link>;
+  const to = user.kind === "Feed provider" ? "/feed-providers/$providerId" : "/lookup-providers/$providerId";
+  return <Link to={to} params={{ providerId: user.id }} className={className}>{label}</Link>;
+}
+
 function UserLinks({ users }: { users: SecretUser[] | null }) {
   if (users === null) return <span className="text-muted-foreground">Not known</span>;
   if (users.length === 0) return <span className="text-muted-foreground">Nothing</span>;
@@ -131,15 +143,7 @@ function UserLinks({ users }: { users: SecretUser[] | null }) {
       {users.map((u) => (
         <span key={`${u.kind}:${u.id}`}>
           <span className="text-small text-muted-foreground">{u.kind} </span>
-          {u.kind === "Proxy" ? <Link to="/proxies" className="underline underline-offset-2"><SafeText>{u.label}</SafeText></Link> : u.kind === "Feed provider" ? (
-            <Link to="/feed-providers/$providerId" params={{ providerId: u.id }} className="underline underline-offset-2">
-              <SafeText>{u.label}</SafeText>
-            </Link>
-          ) : (
-            <Link to="/lookup-providers/$providerId" params={{ providerId: u.id }} className="underline underline-offset-2">
-              <SafeText>{u.label}</SafeText>
-            </Link>
-          )}
+          <SecretUserLink user={u} />
         </span>
       ))}
     </span>

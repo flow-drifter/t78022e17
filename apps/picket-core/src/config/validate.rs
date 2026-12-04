@@ -1890,10 +1890,18 @@ fn proxy_rules(m: &Model, o: &mut Out) {
             );
         }
         if let Some(auth) = &p.authentication {
-            for (field, name) in [
-                ("authentication.username_secret", &auth.username_secret),
-                ("authentication.password_secret", &auth.password_secret),
-            ] {
+            if let ProxyAuth::PlainUsername { username, .. } = auth
+                && !(1..=255).contains(&username.len())
+            {
+                o.err(
+                    "proxy",
+                    id,
+                    Some("authentication.username"),
+                    "bad_username",
+                    "A SOCKS5 username must contain 1–255 UTF-8 bytes.".into(),
+                );
+            }
+            for (field, name) in auth.secret_fields() {
                 if !m.secrets.get(name).is_some_and(|secret| secret.has_value) {
                     o.warn(
                         "proxy",

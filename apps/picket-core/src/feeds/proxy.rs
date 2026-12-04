@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
 
 use super::Feeds;
-use crate::config::model::ProxyDef;
+use crate::config::model::{ProxyAuth, ProxyDef};
 use crate::modules::download::client::{Http, HttpOptions, Socks5};
 use crate::state::SharedState;
 
@@ -56,14 +56,17 @@ impl Feeds {
         let credentials = if let Some(auth) = &def.authentication {
             let values = state
                 .config
-                .secret_values(vec![auth.username_secret.clone(), auth.password_secret.clone()])
+                .secret_values(auth.secret_fields().map(|(_, name)| name.clone()).collect())
                 .await?;
             picket_lookup::secrets::remember_values(&values);
-            let username = values
-                .get(&auth.username_secret)
-                .context("SOCKS5 username secret is unavailable")?;
+            let username = match auth {
+                ProxyAuth::PlainUsername { username, .. } => username,
+                ProxyAuth::SecretUsername { username_secret, .. } => values
+                    .get(username_secret)
+                    .context("SOCKS5 username secret is unavailable")?,
+            };
             let password = values
-                .get(&auth.password_secret)
+                .get(auth.password_secret())
                 .context("SOCKS5 password secret is unavailable")?;
             Some((username.clone(), password.clone()))
         } else {

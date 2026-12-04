@@ -581,6 +581,19 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
         (StatusCode::OK, Some(true), Some(false)),
         "{v}"
     );
+    // An exact feed on an explicit branch needs no default-branch discovery, even when
+    // another provider of this repository uses a different proxy.
+    let (st, _) = post(&c, "/proxies", json!({"id":"offline","name":"Offline","address":"127.0.0.1:1"})).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mut pinned = or2_before;
+    pinned["config"]["branch"] = json!("main");
+    pinned["proxy"] = json!("offline");
+    pinned["enabled"] = json!(false);
+    assert!(ui(&c, Method::PUT, "/feed-providers/or2").json(&pinned).send().await.unwrap().status().is_success());
+    let (st, result) = post(&c, "/feed-providers-add-url", json!({"url":"https://raw.githubusercontent.com/o/r/main/y.txt"})).await;
+    assert_eq!(st, StatusCode::OK, "{result}");
+    assert_eq!(result["feed"], y);
+    assert_eq!(result["existing"], true);
 }
 
 /// providers.md §3 "Adding a feed by URL": a raw.githubusercontent.com URL on the default branch

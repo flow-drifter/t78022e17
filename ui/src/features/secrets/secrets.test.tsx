@@ -80,6 +80,15 @@ describe("what uses a secret", () => {
     expect(users.get("hook")).toEqual([{ kind: "Feed provider", id: "gh", label: "GitHub" }]);
   });
 
+  it("counts only a proxy's selected global secret references", () => {
+    const proxy = { id: "relay", name: "Relay", address: "192.0.2.10:1080" };
+    const password_secret = "${secret:shared-password}";
+    const literal = { ...proxy, authentication: { username: "${secret:literal}", password_secret } };
+    const shared = { ...proxy, authentication: { username_secret: "${secret:shared-user}", password_secret } };
+    expect([...secretUsers([], [], [literal]).keys()]).toEqual(["shared-password"]);
+    expect([...secretUsers([], [], [shared]).keys()].sort()).toEqual(["shared-password", "shared-user"]);
+  });
+
   it("follows core's rule for a name", () => {
     for (const ok of ["a", "aws_key-2", "x".repeat(64)]) expect(SECRET_NAME.test(ok), ok).toBe(true);
     for (const bad of ["", "Upper", "with space", "dot.name", "x".repeat(65)]) expect(SECRET_NAME.test(bad), bad).toBe(false);

@@ -2298,6 +2298,34 @@ async fn add_by_url(
                     o.eq_ignore_ascii_case(&u.owner) && r.eq_ignore_ascii_case(&u.repo)
                 })
                 .collect();
+            let existing = |p: &FeedProviderDef| {
+                model
+                    .feeds
+                    .values()
+                    .find(|f| {
+                        f.provider.as_deref() == Some(p.id.as_str())
+                            && f.file.as_deref() == Some(u.path.as_str())
+                    })
+                    .map(|feed| AddedUrl {
+                        provider: p.id.clone(),
+                        created_provider: false,
+                        file: u.path.clone(),
+                        feed: Some(feed.id.clone()),
+                        existing: true,
+                        notice: u.notice.clone(),
+                        outcome: unchanged_provider(p),
+                    })
+            };
+            // An explicitly pinned feed is already identified without any network discovery.
+            if let Some(branch) = u.branch.as_deref()
+                && let Some(added) = same_repo
+                    .iter()
+                    .copied()
+                    .filter(|p| p.config["branch"].as_str() == Some(branch))
+                    .find_map(existing)
+            {
+                return Ok(Json(added));
+            }
             let needs_default = same_repo
                 .iter()
                 .any(|p| p.config.get("branch").and_then(Value::as_str).is_none())
@@ -2347,26 +2375,8 @@ async fn add_by_url(
             // Its feed is there, on any provider of the repository and branch (two may overlap,
             // with a warning): returned as it is, the providers' selections and the feed's
             // settings untouched (as for an http URL below).
-            let existing = same_repo.iter().filter(on_branch).find_map(|p| {
-                model
-                    .feeds
-                    .values()
-                    .find(|f| {
-                        f.provider.as_deref() == Some(p.id.as_str())
-                            && f.file.as_deref() == Some(u.path.as_str())
-                    })
-                    .map(|f| (*p, f))
-            });
-            if let Some((p, f)) = existing {
-                return Ok(Json(AddedUrl {
-                    provider: p.id.clone(),
-                    created_provider: false,
-                    file: u.path,
-                    feed: Some(f.id.clone()),
-                    existing: true,
-                    notice: u.notice,
-                    outcome: unchanged_provider(p),
-                }));
+            if let Some(added) = same_repo.iter().filter(on_branch).find_map(|p| existing(p)) {
+                return Ok(Json(added));
             }
             let (pid, created) = match found {
                 Some(p) => (p.id.clone(), false),

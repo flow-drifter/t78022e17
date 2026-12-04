@@ -665,8 +665,8 @@ function waveFiveRefusals(method: string, template: string, query: URLSearchPara
       // `check_head` refuses 0 and a newer format.
       if (!("format_version" in doc)) bad(422, "format_version: required");
       else if (typeof doc.format_version !== "number" || !Number.isInteger(doc.format_version) || doc.format_version < 0 || doc.format_version > 0xffffffff) bad(422, "format_version: a whole number");
-      else if (doc.format_version === 0) bad(422, "an export of format 0 (this release reads formats 1 to 1)");
-      else if (doc.format_version > 1) bad(422, "the document is from a newer release");
+      else if (doc.format_version === 0) bad(422, "an export of format 0 (this release reads formats 1 to 2)");
+      else if (doc.format_version > 2) bad(422, "the document is from a newer release");
       const zones = doc.configuration?.settings?.["lanca.zones"];
       const have = lancaZones(lookup);
       if (zones !== undefined && have && JSON.stringify(normZones(zones)) !== JSON.stringify(normZones(have))) bad(422, "the document's lanca.zones differ from this instance's");

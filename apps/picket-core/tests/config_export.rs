@@ -378,6 +378,7 @@ async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
     let status: Value = response.json().await.unwrap();
     assert_eq!(status["missing_secrets"], json!(["relay-pass", "relay-user"]));
     let (_, exported) = export(&c).await;
+    assert_eq!(exported["format_version"], 2, "older cores must reject route-bearing exports");
     assert_eq!(exported["configuration"]["proxies"], json!([proxy]));
     assert_eq!(exported["configuration"]["feed_providers"][0]["proxy"], "relay");
     for (path, invalid) in [
@@ -400,6 +401,23 @@ async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
         assert!(!response.text().await.unwrap().contains("plain-password"));
     }
     assert_eq!(export(&c).await.1["configuration"]["proxies"], json!([proxy]));
+    let mut literal = doc.clone();
+    literal["configuration"]["proxies"][0]["authentication"] =
+        json!({"username":"exported-reader", "password_secret":"${secret:relay-pass}"});
+    let response = restore(&c, &literal).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.json::<Value>().await.unwrap()["missing_secrets"], json!(["relay-pass"]));
+    assert_eq!(export(&c).await.1["configuration"]["proxies"], literal["configuration"]["proxies"]);
+    for invalid in [
+        json!({"username":"literal","username_secret":"${secret:u}","password_secret":"${secret:p}"}),
+        json!({"password_secret":"${secret:p}"}),
+        json!({"username":"", "password_secret":"${secret:p}"}),
+        json!({"username":"é".repeat(128), "password_secret":"${secret:p}"}),
+        json!({"username":"reader","password_secret":"plain-password"}),
+    ] {
+        literal["configuration"]["proxies"][0]["authentication"] = invalid;
+        assert!(restore(&c, &literal).await.status().is_client_error());
+    }
 }
 
 /// A restored core keeps naming, and keeps the files of, the heads each edge runs until the

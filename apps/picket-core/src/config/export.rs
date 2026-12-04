@@ -90,7 +90,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::state::SharedState;
 
 /// This release's document format. Release N reads N−1's documents (README §2 Compatibility).
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 /// The largest document, a bound the export and the restore both keep (README §2 Bounded): an
 /// export past it is refused, naming what makes it large; a larger restore body is `413`. A
 /// policy choice: room for a manual feed at the default `feeds.max_download_mib` (256 MiB, a
@@ -105,7 +105,7 @@ pub const CHUNK_BYTES: usize = 768 * 1024;
 /// The config export document (module docs).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ExportDocument {
-    /// The document format; this release writes 1 and reads every older one.
+    /// The document format. This release writes 2 for configurations containing proxies and 1 otherwise. It reads both formats.
     // The version: FORMAT_VERSION (a test checks the number above).
     pub format_version: u32,
     #[serde(default)]
@@ -1071,7 +1071,12 @@ pub fn write_export_checked<W: std::io::Write>(
             })
             .collect(),
     };
-    out.raw(&format!("{{\"format_version\":{FORMAT_VERSION},\"exported_at\":"))?;
+    let format = if configuration.proxies.is_empty() {
+        1
+    } else {
+        FORMAT_VERSION
+    };
+    out.raw(&format!("{{\"format_version\":{format},\"exported_at\":"))?;
     out.json(&crate::util::now_ts())?;
     out.raw(",\"core_version\":")?;
     out.json(picket_api::release_version())?;
@@ -1905,7 +1910,7 @@ pub fn restore_in(
             m.proxies
                 .values()
                 .filter_map(|p| p.authentication.as_ref())
-                .flat_map(|auth| [auth.username_secret.clone(), auth.password_secret.clone()]),
+                .flat_map(|auth| auth.secret_fields().map(|(_, name)| name.clone())),
         )
     {
         if !named.contains(r.as_str()) && !out.missing_secrets.contains(&r) {
@@ -2076,9 +2081,7 @@ fn restore_warnings(
     for p in &enabled {
         if let Some(proxy) = p.proxy.as_ref().and_then(|id| m.proxies.get(id))
             && let Some(auth) = &proxy.authentication
-            && [&auth.username_secret, &auth.password_secret]
-                .into_iter()
-                .any(|s| out.missing_secrets.contains(s))
+            && auth.secret_fields().any(|(_, s)| out.missing_secrets.contains(s))
         {
             w.push(format!("Feed provider {} needs the credentials for proxy {} before downloads or queue requests can connect.", q(&p.id), q(&proxy.id)));
         }

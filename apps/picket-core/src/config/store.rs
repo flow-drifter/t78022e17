@@ -1901,7 +1901,7 @@ pub fn delete_secret(tx: &Transaction<'_>, name: &str, actor: &Actor) -> CoreRes
     if let Some(proxy) = m.proxies.values().find(|p| {
         p.authentication
             .as_ref()
-            .is_some_and(|auth| auth.username_secret == name || auth.password_secret == name)
+            .is_some_and(|auth| auth.secret_fields().any(|(_, secret)| secret == name))
     }) {
         return Err(CoreError::Conflict(format!(
             "proxy {:?} references secret {name:?}",

@@ -4610,7 +4610,7 @@ export interface components {
             feed_state?: unknown;
             /**
              * Format: uint32
-             * @description The document format; this release writes 1 and reads every older one.
+             * @description The document format. This release writes 2 for configurations containing proxies and 1 otherwise. It reads both formats.
              */
             format_version: number;
             /**
@@ -7417,10 +7417,15 @@ export interface components {
             next_cursor: string | null;
         };
         ProxyAuth: {
-            /** @description A named secret reference for the proxy password, in the form `${secret:name}`. */
+            /** @description Global secret reference for the proxy password. */
             password_secret: string;
-            /** @description A named secret reference for the proxy username, in the form `${secret:name}`. */
+            /** @description Global secret reference for the proxy username. */
             username_secret: string;
+        } | {
+            /** @description Global secret reference for the proxy password. */
+            password_secret: string;
+            /** @description Literal proxy username, visible in configuration and portable exports. */
+            username: string;
         };
         /** @description A named SOCKS5 CONNECT route. A literal address bootstraps without DNS. */
         ProxyDef: {

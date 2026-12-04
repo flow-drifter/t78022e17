@@ -2665,21 +2665,23 @@ async fn a_deleted_provider_retires_its_pending_trigger_edit_retry() {
 async fn socks_fixture(
     target: std::net::SocketAddr,
     auth: Option<(&'static str, &'static str)>,
-) -> (std::net::SocketAddr, CancellationToken) {
+) -> (std::net::SocketAddr, impl Future<Output = ()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let stop = CancellationToken::new();
     let shutdown = stop.clone();
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
+        let mut tunnels = tokio::task::JoinSet::new();
         loop {
             let (mut client, _) = tokio::select! {
                 _ = shutdown.cancelled() => break,
+                Some(done) = tunnels.join_next() => { done.unwrap(); continue; },
                 conn = listener.accept() => conn.unwrap(),
             };
             let shutdown = shutdown.clone();
-            tokio::spawn(async move {
+            tunnels.spawn(async move {
                 let tunnel = async {
                     let method = if auth.is_some() { 2 } else { 0 };
                     let mut hello = [0; 3];
@@ -2716,8 +2718,10 @@ async fn socks_fixture(
                 }
             });
         }
+        drop(listener);
+        while let Some(done) = tunnels.join_next().await { done.unwrap(); }
     });
-    (address, stop)
+    (address, async move { stop.cancel(); server.await.unwrap(); })
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2884,10 +2888,10 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         );
     }
     assert_eq!(generations(&c).await, original);
-    let (replacement, stop_replacement) = socks_fixture(red.addr, Some(("red:user", ROTATED))).await;
+    let (replacement, stop_replacement) = socks_fixture(red.addr, Some(("feed-reader", ROTATED))).await;
     ui(&c, Method::PUT, "/proxies/red").json(&json!({"name":"red", "address":replacement,
-        "authentication":{"username_secret":"${secret:route-user}","password_secret":"${secret:route-pass}"}})).send().await.unwrap().error_for_status().unwrap();
-    stop_red.cancel();
+        "authentication":{"username":"feed-reader","password_secret":"${secret:route-pass}"}})).send().await.unwrap().error_for_status().unwrap();
+    stop_red.await;
     wait_until("SQS reconnects through the edited proxy", || async {
         trigger_state(&c).await["receive_failing_since"].is_null()
     })
@@ -2899,7 +2903,7 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
     c.state.feeds.clear_last_check("q");
     red_queue.lock().unwrap().push("pending");
     pending_delete.await;
-    stop_replacement.cancel();
+    stop_replacement.await;
     resume_delete.send(()).unwrap();
     wait_until("offline route reported for SQS delete and receive", || async {
         let status = trigger_state(&c).await;
@@ -2930,6 +2934,19 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         direct.seen().is_empty(),
         "traffic reached the direct DNS override"
     );
-    stop_blue.cancel();
+    // With redelivery disabled, only the original pending receipt can finish this delete.
+    let (recovered, stop_recovered) = socks_fixture(red.addr, Some(("feed-reader", ROTATED))).await;
+    ui(&c, Method::PUT, "/proxies/red")
+        .json(&json!({"name":"red", "address":recovered, "authentication":{
+            "username":"feed-reader", "password_secret":"${secret:route-pass}"}}))
+        .send().await.unwrap().error_for_status().unwrap();
+    wait_until("the original pending delete succeeds on the repaired route", || async {
+        red_queue.lock().unwrap().deleted.iter().any(|r| r.starts_with("rh-pending-"))
+    }).await;
+    wait_until("delete alert clears after the receipt is deleted", || async {
+        trigger_state(&c).await["delete_failing_since"].is_null()
+    }).await;
+    stop_recovered.await;
+    stop_blue.await;
     c.stop.cancel();
 }

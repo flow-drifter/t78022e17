@@ -260,16 +260,50 @@ fn proxy_address<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::net::Soc
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ProxyAuth {
-    /// A named secret reference for the proxy username, in the form `${secret:name}`.
-    #[serde(with = "proxy_secret")]
-    #[schemars(with = "String")]
-    pub username_secret: String,
-    /// A named secret reference for the proxy password, in the form `${secret:name}`.
-    #[serde(with = "proxy_secret")]
-    #[schemars(with = "String")]
-    pub password_secret: String,
+#[serde(untagged, deny_unknown_fields)]
+#[serde(expecting = "a proxy password secret reference and exactly one of username or username_secret")]
+pub enum ProxyAuth {
+    SecretUsername {
+        /// Global secret reference for the proxy username.
+        #[serde(with = "proxy_secret")]
+        #[schemars(with = "String")]
+        username_secret: String,
+        /// Global secret reference for the proxy password.
+        #[serde(with = "proxy_secret")]
+        #[schemars(with = "String")]
+        password_secret: String,
+    },
+    PlainUsername {
+        /// Literal proxy username, visible in configuration and portable exports.
+        username: String,
+        /// Global secret reference for the proxy password.
+        #[serde(with = "proxy_secret")]
+        #[schemars(with = "String")]
+        password_secret: String,
+    },
+}
+
+impl ProxyAuth {
+    pub fn password_secret(&self) -> &String {
+        match self {
+            Self::SecretUsername { password_secret, .. } | Self::PlainUsername { password_secret, .. } => {
+                password_secret
+            }
+        }
+    }
+
+    pub fn secret_fields(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        let user = match self {
+            Self::SecretUsername { username_secret, .. } => {
+                Some(("authentication.username_secret", username_secret))
+            }
+            Self::PlainUsername { .. } => None,
+        };
+        user.into_iter().chain(std::iter::once((
+            "authentication.password_secret",
+            self.password_secret(),
+        )))
+    }
 }
 
 /// Store and export the same explicit reference syntax as module credentials. Internally

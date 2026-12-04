@@ -5527,7 +5527,7 @@
             "description": "Feed check history, learned schedules with their epochs, content hashes and staleness\nreferences (feed-scheduling.md §6, §8)."
           },
           "format_version": {
-            "description": "The document format; this release writes 1 and reads every older one.",
+            "description": "The document format. This release writes 2 for configurations containing proxies and 1 otherwise. It reads both formats.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -13439,22 +13439,44 @@
         "type": "object"
       },
       "ProxyAuth": {
-        "additionalProperties": false,
-        "properties": {
-          "password_secret": {
-            "description": "A named secret reference for the proxy password, in the form `${secret:name}`.",
-            "type": "string"
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "password_secret": {
+                "description": "Global secret reference for the proxy password.",
+                "type": "string"
+              },
+              "username_secret": {
+                "description": "Global secret reference for the proxy username.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "username_secret",
+              "password_secret"
+            ],
+            "type": "object"
           },
-          "username_secret": {
-            "description": "A named secret reference for the proxy username, in the form `${secret:name}`.",
-            "type": "string"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "password_secret": {
+                "description": "Global secret reference for the proxy password.",
+                "type": "string"
+              },
+              "username": {
+                "description": "Literal proxy username, visible in configuration and portable exports.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "username",
+              "password_secret"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "username_secret",
-          "password_secret"
-        ],
-        "type": "object"
+        ]
       },
       "ProxyDef": {
         "additionalProperties": false,

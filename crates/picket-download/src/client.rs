@@ -412,6 +412,18 @@ impl Http {
         self.send_with_redirect_limit(req, self.opts.max_redirects).await
     }
 
+    fn validate_destination(&self, url: &Url) -> Result<(), HttpError> {
+        if url.scheme() != "https" {
+            return Err(HttpError::Refused("downloads are HTTPS only".into()));
+        }
+        if let Some(route) = &self.opts.proxy {
+            route
+                .validate_http_destination(url)
+                .map_err(|e| HttpError::Refused(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// Signed requests set a zero redirect limit so their headers and body stay at the signed origin.
     pub async fn send_with_redirect_limit(&self, req: Req, max_redirects: usize) -> Result<Resp, HttpError> {
         let mut url = req.url.clone();
@@ -426,14 +438,7 @@ impl Http {
         let mut body = req.body.clone();
         let mut redirects = 0usize;
         loop {
-            if url.scheme() != "https" {
-                return Err(HttpError::Refused("downloads are HTTPS only".into()));
-            }
-            if let Some(route) = &self.opts.proxy {
-                route
-                    .validate_http_destination(&url)
-                    .map_err(|e| HttpError::Refused(e.to_string()))?;
-            }
+            self.validate_destination(&url)?;
             let mut rb = self.client.request(method.clone(), url.clone());
             for h in &req.headers {
                 if h.credential && redirects > 0 {
