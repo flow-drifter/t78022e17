@@ -54,7 +54,9 @@ jobs:
             --locked "${packages[@]}" > "$RUNNER_TEMP/edge-binaries.json"
 
       - name: Edge-side tests on aarch64
-        run: cargo nextest run --profile ci --binaries-metadata "$RUNNER_TEMP/edge-binaries.json"
+        run: >-
+          cargo nextest run --profile ci --binaries-metadata "$RUNNER_TEMP/edge-binaries.json"
+          --tool-config-file "benchmark:$GITHUB_WORKSPACE/.config/nextest-arm-timing.toml"
 
       - name: Check waterfall allocations on arm64 (unoptimized CI timings)
         if: ${{ !cancelled() && steps.edge-build.outcome == 'success' }}
@@ -79,9 +81,19 @@ jobs:
       - name: Upload the shared Edge archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: edge-tests-${{ matrix.trial }}-${{ github.run_attempt }}
+          name: edge-tests-${{ matrix.trial }}
+          overwrite: true
           path: ${{ runner.temp }}/edge-tests.tar.zst
           compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload the regular test identities
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: arm-report-${{ matrix.trial }}-1-of-1
+          path: target/nextest/ci/arm-regular.xml
+          overwrite: true
           if-no-files-found: error
           retention-days: 1
 
@@ -121,13 +133,60 @@ jobs:
       - name: Download the shared Edge archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: edge-tests-${{ matrix.trial }}-${{ github.run_attempt }}
+          name: edge-tests-${{ matrix.trial }}
           path: ${{ runner.temp }}/arm-suite
 
       - name: Run the archived native Edge tests
+        id: suite
         env:
           PARTITION: slice:${{ matrix.partition }}
+        run: |
+          cargo-nextest nextest run --profile ci --partition "$PARTITION" \
+            --tool-config-file "benchmark:$GITHUB_WORKSPACE/.config/nextest-arm-timing.toml" \
+            --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE"
+          shard=${PARTITION#slice:}
+          echo "suffix=${shard/\//-of-}" >> "$GITHUB_OUTPUT"
+
+      - name: Check waterfall allocations from the shared archive
+        if: startsWith(matrix.partition, '1/')
         run: >-
-          cargo-nextest nextest run --profile ci --partition "$PARTITION"
-          --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst"
-          --extract-to "$GITHUB_WORKSPACE"
+          cargo-nextest nextest run --profile ci --cargo-metadata target/nextest/cargo-metadata.json
+          --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE"
+          --target-dir-remap "$GITHUB_WORKSPACE/target" --run-ignored only --no-tests fail --no-capture
+          -E 'binary_id(=picket-edge::alloc) & test(=waterfall_capture_cost)'
+
+      - name: Run both kernel backends from the shared archive
+        if: startsWith(matrix.partition, '1/')
+        run: |
+          kernel=$(jq -er '.["rust-build-meta"]["target-directory"] as $target
+            | .["rust-binaries"]["picket-edge-helper::kernel"]["binary-path"]
+            | select(startswith($target + "/")) | ltrimstr($target + "/")' target/nextest/binaries-metadata.json)
+          HELPER_KERNEL_TEST_BIN="$GITHUB_WORKSPACE/target/$kernel" scripts/helper-kernel-tests.sh legacy nft
+
+      - name: Upload the regular test identities
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: arm-report-${{ matrix.trial }}-${{ steps.suite.outputs.suffix }}
+          path: target/nextest/ci/arm-regular.xml
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  verify-suites:
+    name: Verify ARM test identities
+    needs: arm-shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download all regular test reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: arm-report-*
+          path: ${{ runner.temp }}/arm-reports
+
+      - name: Compare each layout with the baseline
+        run: python3 .github/benchmarks/verify-arm-reports.py "$RUNNER_TEMP/arm-reports" >> "$GITHUB_STEP_SUMMARY"
