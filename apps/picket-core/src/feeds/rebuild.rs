@@ -7,12 +7,15 @@
 //! 2. **Salvage**: every record the files still give, the newest state of each entry, the open
 //!    ones written as one segment under `staging/`.
 //! 3. **Replay**: the kept files since the last full replacement, oldest first, each parsed
-//!    with the applied settings and the hostname policy that accepted that file. Replaying
-//!    the replacement closes older salvaged entries missing from its file. The newest download
-//!    (never an import's) is the feed's listing, as a re-ingest reads it. The others only give
-//!    back entries of the types the feed aggregates: for a `replace` type the newest listing
-//!    decides, and an older one applied in full would close what the files still hold. No gate
-//!    judges any of them.
+//!    with the format, format options, rule-type eligibility, and rule policy that accepted
+//!    that file (intersected with the accepted view's current modes and policy). Replaying
+//!    the replacement closes older salvaged entries missing from its file. The newest accepted
+//!    source run, when its blob is still kept, is the feed's listing (`Listing::Full`); if its
+//!    blob is missing, older source files replay only as `Listing::Recover` so salvaged state
+//!    remains authoritative. Accepted imports with no newer source run replay as
+//!    `Listing::RecoverImport` with their original run reference and timestamp. Other retained
+//!    files replay as `Listing::Recover` and only give back lost entries of `aggregate` types.
+//!    No gate judges any replay.
 //! 4. **The base**: the open entries, as one segment.
 //! 5. **Publish** (one transaction): the base replaces every segment and the floor moves to the
 //!    rebuild's run (`store::control::publish_rebuild`); the run is recorded with kind
@@ -36,9 +39,12 @@ use serde_json::json;
 use super::ingest::{
     self, ENTRIES_PER_STEP, Parser, STEP_BYTES, blocking, counts_of, modes_of, off, policy_drops_of,
 };
-use super::store::{self, RunRow};
-use super::types::{IngestParams, ParseSummary, PolicyCounts, RebuildSummary, RunKind, RunStatus};
+use super::store::{self, RunRow, SOURCE_KINDS_SQL};
+use super::types::{
+    IngestParams, ParseSummary, PolicyCounts, RebuildSummary, RunKind, RunStatus, TypeCounts,
+};
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
+use crate::config::model::{DomainsAs, FeedFormat, FormatOptions, Mode, PolicyOption, RulePolicy};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step, Submitted};
 use crate::state::SharedState;
 use crate::store::control::{self, Head, Placed, SegKind, SegRow, Temp};
@@ -105,12 +111,16 @@ pub(super) fn submit(state: &SharedState, feed: &str) {
     }
 }
 
-/// The format settings a kept file was accepted with.
+/// The effective parse and eligibility configuration a kept file contributed under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParseKey {
-    format: crate::config::model::FeedFormat,
-    domains_as: Option<crate::config::model::DomainsAs>,
+    format: FeedFormat,
+    domains_as: Option<DomainsAs>,
     strict_hostnames: bool,
+    /// Per-type effective mode (`[dns, ip, browser]`): `Drop` prevents staging rules of that type.
+    modes: [Mode; 3],
+    /// `[redirects, client_rules, browser_changes]`: `true` = Keep, `false` = Drop.
+    policy_keep: [bool; 3],
 }
 
 impl std::hash::Hash for ParseKey {
@@ -118,21 +128,101 @@ impl std::hash::Hash for ParseKey {
         std::mem::discriminant(&self.format).hash(state);
         self.domains_as.map(|d| std::mem::discriminant(&d)).hash(state);
         self.strict_hostnames.hash(state);
+        for m in self.modes {
+            std::mem::discriminant(&m).hash(state);
+        }
+        self.policy_keep.hash(state);
     }
 }
 
 impl ParseKey {
-    fn of(p: &IngestParams) -> Self {
-        let opts = crate::config::model::FormatOptions {
-            domains_as: p.domains_as,
-            strict_hostnames: p.strict_hostnames,
+    /// Effective parse settings for replaying a historical run `row` into a view whose accepted
+    /// parameters are `current`.
+    fn for_row(row: &IngestParams, current: &IngestParams, source: bool, listing: bool) -> Self {
+        let opts = FormatOptions {
+            domains_as: row.domains_as,
+            strict_hostnames: row.strict_hostnames,
         }
-        .effective(p.format);
+        .effective(row.format);
+        let modes = [
+            picket_rules::RuleType::Dns,
+            picket_rules::RuleType::Ip,
+            picket_rules::RuleType::Browser,
+        ]
+        .map(|t| {
+            let r = row.mode(t);
+            let cur = current.mode(t);
+            if !source {
+                // Imports only accept `Aggregate` types, and recovery only restores `Aggregate` types.
+                if r == Mode::Aggregate && cur == Mode::Aggregate {
+                    Mode::Aggregate
+                } else {
+                    Mode::Drop
+                }
+            } else if listing {
+                if r == Mode::Drop { Mode::Drop } else { cur }
+            } else if r != Mode::Drop && cur == Mode::Aggregate {
+                Mode::Aggregate
+            } else {
+                Mode::Drop
+            }
+        });
+        let keep = |a: Option<PolicyOption>, b: Option<PolicyOption>| {
+            a == Some(PolicyOption::Keep) && b == Some(PolicyOption::Keep)
+        };
+        let policy_keep = [
+            keep(row.rule_policy.redirects, current.rule_policy.redirects),
+            keep(row.rule_policy.client_rules, current.rule_policy.client_rules),
+            keep(
+                row.rule_policy.browser_changes,
+                current.rule_policy.browser_changes,
+            ),
+        ];
         Self {
-            format: p.format,
+            format: row.format,
             domains_as: opts.domains_as,
             strict_hostnames: opts.strict_hostnames,
+            modes,
+            policy_keep,
         }
+    }
+
+    fn all_dropped(&self) -> bool {
+        self.modes.iter().all(|&m| m == Mode::Drop)
+    }
+
+    fn any_type_removed(&self, removed: &TypeCounts) -> bool {
+        [
+            picket_rules::RuleType::Dns,
+            picket_rules::RuleType::Ip,
+            picket_rules::RuleType::Browser,
+        ]
+        .into_iter()
+        .enumerate()
+        .any(|(i, t)| self.modes[i] != Mode::Drop && removed.get(t) > 0)
+    }
+
+    fn apply_to(&self, base: &IngestParams) -> IngestParams {
+        let opt = |keep: bool| {
+            Some(if keep {
+                PolicyOption::Keep
+            } else {
+                PolicyOption::Drop
+            })
+        };
+        let mut p = base.clone();
+        p.format = self.format;
+        p.domains_as = self.domains_as;
+        p.strict_hostnames = self.strict_hostnames;
+        p.modes.dns.mode = self.modes[0];
+        p.modes.ip.mode = self.modes[1];
+        p.modes.browser.mode = self.modes[2];
+        p.rule_policy = RulePolicy {
+            redirects: opt(self.policy_keep[0]),
+            client_rules: opt(self.policy_keep[1]),
+            browser_changes: opt(self.policy_keep[2]),
+        };
+        p
     }
 }
 
@@ -146,22 +236,25 @@ struct ImportReplay {
     first_at: i64,
 }
 
-/// A kept download to apply again.
+/// A kept download or import to apply again.
 struct Replay {
     source_run: u64,
     blob: String,
     parse: ParseKey,
-    /// The feed's newest download: its listing.
+    /// The feed's newest accepted source run (when its blob is retained): its authoritative listing.
     listing: bool,
     /// An accepted import with no newer source listing (either after the newest listing, or in
     /// an import-only feed).
     import: Option<ImportReplay>,
+    /// Default `first_seen` timestamp for lines without an explicit `picket-first-seen` directive
+    /// on non-listing replays.
+    parse_at: i64,
 }
 
-/// Replay the last replacement and the newest listing at their original positions. Other
-/// retained files since the replacement are needed once per effective parse configuration;
-/// imports with no newer source listing are kept with their run metadata so recovery preserves
-/// both their undropped state and their timestamps.
+/// Replay the last replacement and the newest accepted source listing (when its blob is present)
+/// at their original positions. Other retained files since the replacement are needed once per
+/// effective parse configuration; imports with no newer source listing are kept with their run
+/// metadata so recovery preserves both their undropped state and their timestamps.
 fn kept_replays(
     c: &rusqlite::Connection,
     feed: &str,
@@ -173,34 +266,74 @@ fn kept_replays(
         id: u64,
         blob: String,
         source: bool,
-        parse: ParseKey,
+        params: Option<IngestParams>,
+        noop_import: bool,
         at: i64,
     }
-    let fallback_key = ParseKey::of(fallback);
+    struct PostEntry {
+        first_id: u64,
+        first_at: i64,
+        idx: usize,
+    }
+    let from_id = from.unwrap_or(0);
     let latest_source_id: Option<u64> = c.query_row(
-        "SELECT max(id) FROM feed_runs
-         WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2
-           AND coalesce(kind, 'download') IN ('download', 'save', 'reingest')",
-        params![feed, from.unwrap_or(0)],
+        &format!(
+            "SELECT max(id) FROM feed_runs
+             WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND {SOURCE_KINDS_SQL}"
+        ),
+        params![feed, from_id],
         |r| r.get(0),
     )?;
-    let mut st = c.prepare(
-        "SELECT id, blob, coalesce(kind, 'download') IN ('download', 'save', 'reingest'), params_json,
+    let closing_runs: Vec<(u64, TypeCounts)> = {
+        let mut st = c.prepare(
+            "SELECT id, status, removed_json
+             FROM feed_runs
+             WHERE feed_id = ?1 AND id >= ?2
+               AND (status = 'entries_expired'
+                    OR (status = 'accepted' AND coalesce(kind, 'download') <> 'import'))
+             ORDER BY id",
+        )?;
+        st.query_map(params![feed, from_id], |r| {
+            let id: u64 = r.get(0)?;
+            let status: String = r.get(1)?;
+            let removed: TypeCounts = r
+                .get::<_, Option<String>>(2)?
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+            Ok((id, status, removed))
+        })?
+        .filter_map(|res| match res {
+            Ok((id, status, removed)) if status == "entries_expired" || removed.total() > 0 => {
+                Some(Ok((id, removed)))
+            }
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let mut st = c.prepare(&format!(
+        "SELECT id, blob, {SOURCE_KINDS_SQL}, params_json, parse_json,
                 coalesce(confirmed_at, downloaded_at, updated_at)
          FROM feed_runs
          WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
            AND EXISTS (SELECT 1 FROM blobs b WHERE b.blake3 = feed_runs.blob)
-         ORDER BY id",
-    )?;
+         ORDER BY id"
+    ))?;
     let rows: Vec<Row> = st
-        .query_map(params![feed, from.unwrap_or(0)], |r| {
+        .query_map(params![feed, from_id], |r| {
+            let source: bool = r.get(2)?;
             let params_json: Option<String> = r.get(3)?;
-            let at_text: Option<String> = r.get(4)?;
-            let parse = params_json
+            let parse_json: Option<String> = r.get(4)?;
+            let at_text: Option<String> = r.get(5)?;
+            let params = params_json
                 .as_deref()
-                .and_then(|j| serde_json::from_str::<IngestParams>(j).ok())
-                .map(|p| ParseKey::of(&p))
-                .unwrap_or(fallback_key);
+                .and_then(|j| serde_json::from_str::<IngestParams>(j).ok());
+            let noop_import = !source
+                && parse_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<ParseSummary>(j).ok())
+                    .is_some_and(|p| p.kept <= p.import_skipped.map_or(0, |s| s.total()));
             let at = at_text
                 .as_deref()
                 .and_then(|s| s.parse::<jiff::Timestamp>().ok())
@@ -209,38 +342,68 @@ fn kept_replays(
             Ok(Row {
                 id: r.get(0)?,
                 blob: r.get(1)?,
-                source: r.get(2)?,
-                parse,
+                source,
+                params,
+                noop_import,
                 at,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let listing_id = rows.iter().rev().find(|r| r.source).map(|r| r.id);
+    // Only the newest accepted source run may replay as `Listing::Full`. If its blob was
+    // lost, an older source blob replays as `Listing::Recover` so salvaged state stays intact.
+    let listing_id = rows
+        .iter()
+        .rev()
+        .find(|r| r.source)
+        .map(|r| r.id)
+        .filter(|&id| Some(id) == latest_source_id);
+    let parse_of = |r: &Row, as_listing: bool| {
+        ParseKey::for_row(
+            r.params.as_ref().unwrap_or(fallback),
+            fallback,
+            r.source,
+            as_listing,
+        )
+    };
     let mut pinned_ids = HashSet::new();
     let mut covered_keys: HashSet<(String, ParseKey)> = HashSet::new();
     for r in &rows {
         if from == Some(r.id) || listing_id == Some(r.id) {
             pinned_ids.insert(r.id);
-            covered_keys.insert((r.blob.clone(), r.parse));
+            covered_keys.insert((r.blob.clone(), parse_of(r, false)));
         }
     }
-    let mut post_by_key: HashMap<(String, ParseKey), (i64, usize)> = HashMap::new();
-    let mut pre_by_key: HashMap<(String, ParseKey), usize> = HashMap::new();
+    let mut post_by_key: HashMap<(String, ParseKey), PostEntry> = HashMap::new();
+    let mut pre_by_key: HashMap<(String, ParseKey), (i64, usize)> = HashMap::new();
     for (idx, r) in rows.iter().enumerate() {
         if pinned_ids.contains(&r.id) {
             continue;
         }
-        let key = (r.blob.clone(), r.parse);
+        let parse = parse_of(r, false);
+        if r.noop_import || parse.all_dropped() {
+            continue;
+        }
+        let key = (r.blob.clone(), parse);
         if !r.source && latest_source_id.is_none_or(|l| r.id > l) {
             post_by_key
+                .entry(key)
+                .and_modify(|e| {
+                    e.first_at = e.first_at.min(r.at);
+                    e.idx = idx;
+                })
+                .or_insert(PostEntry {
+                    first_id: r.id,
+                    first_at: r.at,
+                    idx,
+                });
+        } else {
+            pre_by_key
                 .entry(key)
                 .and_modify(|(first_at, latest)| {
                     *first_at = (*first_at).min(r.at);
                     *latest = idx;
                 })
                 .or_insert((r.at, idx));
-        } else {
-            pre_by_key.insert(key, idx);
         }
     }
     let mut chosen: Vec<usize> = rows
@@ -248,15 +411,36 @@ fn kept_replays(
         .enumerate()
         .filter_map(|(i, r)| pinned_ids.contains(&r.id).then_some(i))
         .collect();
-    let mut post_first_at: HashMap<usize, i64> = HashMap::new();
-    for &(first_at, idx) in post_by_key.values() {
-        chosen.push(idx);
-        post_first_at.insert(idx, first_at);
+    let mut post_replays: HashMap<usize, ImportReplay> = HashMap::new();
+    let mut pre_parse_at: HashMap<usize, i64> = HashMap::new();
+    for entry in post_by_key.values() {
+        chosen.push(entry.idx);
+        let r = &rows[entry.idx];
+        post_replays.insert(
+            entry.idx,
+            ImportReplay {
+                seen: RunRef { id: r.id, at: r.at },
+                first_at: entry.first_at,
+            },
+        );
     }
-    for (key, idx) in pre_by_key {
-        if !covered_keys.contains(&key) && !post_by_key.contains_key(&key) {
-            chosen.push(idx);
+    for (key, (first_at, idx)) in pre_by_key {
+        if covered_keys.contains(&key) {
+            continue;
         }
+        if let Some(post) = post_by_key.get(&key) {
+            // Keep pre-listing evidence for the original `first_seen_at` unless an intervening
+            // expiry sweep or replacement closed entries of a type covered by `key`.
+            let pre_id = rows[idx].id;
+            let closed_between = closing_runs.iter().any(|(cid, removed)| {
+                *cid > pre_id && *cid < post.first_id && key.1.any_type_removed(removed)
+            });
+            if closed_between {
+                continue;
+            }
+        }
+        chosen.push(idx);
+        pre_parse_at.insert(idx, first_at);
     }
     chosen.sort_unstable();
     Ok(chosen
@@ -264,16 +448,18 @@ fn kept_replays(
         .map(|i| {
             let r = &rows[i];
             let listing = listing_id == Some(r.id);
-            let import = post_first_at.get(&i).map(|&first_at| ImportReplay {
-                seen: RunRef { id: r.id, at: r.at },
-                first_at,
-            });
+            let import = post_replays.get(&i).copied();
+            let parse_at = import
+                .map(|imp| imp.first_at)
+                .or_else(|| pre_parse_at.get(&i).copied())
+                .unwrap_or(r.at);
             Replay {
                 source_run: r.id,
                 blob: r.blob.clone(),
-                parse: r.parse,
+                parse: parse_of(r, listing),
                 listing,
                 import,
+                parse_at,
             }
         })
         .collect())
@@ -504,13 +690,9 @@ impl RebuildJob {
                 reg.staging(),
                 self.state.data_dir.clone(),
                 replay.blob.clone(),
-                IngestParams {
-                    format: replay.parse.format,
-                    domains_as: replay.parse.domains_as,
-                    strict_hostnames: replay.parse.strict_hostnames,
-                    ..run.params.clone()
-                },
-                // What the listing or a later import gives back was seen when that run read it.
+                replay.parse.apply_to(&run.params),
+                // What a replayed listing, import, or earlier download gives back was seen
+                // when that run read it.
                 jiff::Timestamp::from_microsecond(match replay.listing {
                     true => run
                         .listed_before
@@ -519,7 +701,7 @@ impl RebuildJob {
                         .map(|r| r.at)
                         .max()
                         .unwrap_or(run.run.at),
-                    false => replay.import.map_or(run.run.at, |imp| imp.first_at),
+                    false => replay.parse_at,
                 })?,
             );
             run.replaying = Some(replay);

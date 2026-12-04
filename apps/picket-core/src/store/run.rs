@@ -2189,5 +2189,90 @@ mod tests {
         assert_eq!(by_key["example.gone"].dropped, None);
         assert_eq!(by_key["example.gone"].seen, Seen::Run(r3));
         assert_eq!(by_key["example.listed"].seen, Seen::Run(r3));
+
+        // Same-rebuild undropped `Seen::First` (`first_run == r4`) and `Seen::Every`
+        // (`listed[t] == Some(r4)`) records both adopt the historical import `r3` when
+        // `RecoverImport { seen: r3 }` runs under the same rebuild run `r4`.
+        let mut rebuild_store = Store::new();
+        let full_same = staged_set(
+            &rebuild_store.fs,
+            &Input {
+                lines: vec![host("every-same.example", r2.at)],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let j_full_same = rebuild_store.join(
+            Some(&full_same),
+            &Spec {
+                run: r4,
+                modes,
+                listing: Listing::Full { replace_all: false },
+                policy: 99,
+            },
+            &mut rng,
+        );
+        rebuild_store.publish(j_full_same, r4, &mut rng);
+        let rec_same = staged_set(
+            &rebuild_store.fs,
+            &Input {
+                lines: vec![host("first-same.example", r2.at)],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let j_rec_same = rebuild_store.join(
+            Some(&rec_same),
+            &Spec {
+                run: r4,
+                modes,
+                listing: Listing::Recover,
+                policy: 99,
+            },
+            &mut rng,
+        );
+        rebuild_store.publish(j_rec_same, r4, &mut rng);
+        assert_eq!(rebuild_store.view.listed[0], Some(r4));
+        let pre: BTreeMap<String, Rec> = rebuild_store
+            .records()
+            .into_iter()
+            .map(|r| (r.key.clone(), r))
+            .collect();
+        assert_eq!(pre["example.every-same"].seen, Seen::Every);
+        assert_eq!(pre["example.every-same"].dropped, None);
+        assert_eq!(pre["example.first-same"].seen, Seen::First);
+        assert_eq!(pre["example.first-same"].first_run, r4);
+        assert_eq!(pre["example.first-same"].dropped, None);
+
+        let imp_same = staged_set(
+            &rebuild_store.fs,
+            &Input {
+                lines: vec![
+                    host("every-same.example", r3.at),
+                    host("first-same.example", r3.at),
+                ],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let j_imp_same = rebuild_store.join(
+            Some(&imp_same),
+            &Spec {
+                run: r4,
+                modes,
+                listing: Listing::RecoverImport { seen: r3 },
+                policy: 99,
+            },
+            &mut rng,
+        );
+        assert_eq!(j_imp_same.changes.records, 2);
+        rebuild_store.publish(j_imp_same, r4, &mut rng);
+        let post: BTreeMap<String, Rec> = rebuild_store
+            .records()
+            .into_iter()
+            .map(|r| (r.key.clone(), r))
+            .collect();
+        assert_eq!(post["example.every-same"].seen, Seen::Run(r3));
+        assert_eq!(post["example.first-same"].seen, Seen::Run(r3));
     }
 }

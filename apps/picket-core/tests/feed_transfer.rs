@@ -307,6 +307,21 @@ async fn misp_round_trips_with_its_type_and_dates() {
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "another MISP type");
+    // A JSON export omitting `misp_type` materializes as `hostname` and is refused on a `string` feed.
+    let (st, _) = import(
+        &c,
+        &format!(
+            "/feeds/w3/import?mode=merge&base_version={}",
+            get_json(&c, "/feeds/w3/file").await["version"].as_str().unwrap()
+        ),
+        br#"{"picket_feed_export": 1, "feed": {"format": "misp-warninglist"}, "entries": [{"raw": "e.example"}]}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "omitted misp_type defaults to hostname and must not bypass string-feed validation"
+    );
     // An empty MISP feed's JSON export imports with its type.
     create_feed(&c, json!({"id": "e", "name": "E", "format": "misp-warninglist"})).await;
     save(&c, "e", r#"{"type": "cidr", "list": []}"#).await;

@@ -3,11 +3,17 @@
 Feed ingestion applies UTS 46 to Unicode names and already encoded A-labels. To require
 IDNA2008, enable **Strict hostnames** in the feed settings, or set
 `format_options.strict_hostnames` to `true` in the feed definition. Changing it re-reads the
-last accepted manual file or provider download. Provider imports are incremental merges. If
-a provider feed has only accepted imports, the edit leaves those entries active, including
-after a restart. Future downloads and imports use the saved setting. If imports span both
-hostname policies, an export uses compatible mode so it can carry every active rule. The
-next accepted full source update replaces that mixed set, including for an aggregate feed.
+last accepted manual file or provider download. Provider imports are incremental merges. If a provider feed has only accepted imports (or a
+settings replay was rejected), editing `format`, `format_options.domains_as`, or
+`format_options.strict_hostnames` leaves existing entries active, including after a restart.
+Future downloads and imports use the saved setting. If imports span both hostname policies,
+an export uses compatible mode so it can carry every active rule. If imports span multiple
+formats or `domains_as` settings, an export remains available for backup and marks
+`mixed_format_settings: true` (refused on direct re-import so rules are not silently widened
+or misread under one setting). The next accepted full source update replaces any mixed set,
+including for an aggregate feed (closing older rules and earlier imports missing from that
+source update, and counting those removals toward the change and drop limits once a source
+run exists).
 
 An accepted settings replay also replaces an aggregate feed's entries with those from its
 last source file. This removes older rules missing from the file, even valid ones. Export

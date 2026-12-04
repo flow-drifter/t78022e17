@@ -4592,6 +4592,11 @@ export interface components {
             id?: string;
             /** @description A `misp-warninglist` feed's list `type`. */
             misp_type?: string | null;
+            /**
+             * @description True when the exported feed's active entries span more than one format or effective
+             *     `domains_as` setting from incremental imports before a full source update reconciled them.
+             */
+            mixed_format_settings?: boolean;
             /** @default  */
             name?: string;
             /** @default null */
