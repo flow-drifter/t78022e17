@@ -30,15 +30,20 @@ export function raceWinners(trace: Trace, children: ReadonlyMap<number | null, S
   return winners;
 }
 
-export function rowOutcome(s: Span, winner?: Span) {
-  if (winner) return winner.id === s.id ? "Answered first" : "Stopped";
-  if (s.operation === "provider") {
-    if (s.outcome === "timeout") return s.role === "blocking" ? "Timed out · Blocking" : "Timed out";
-    if (s.outcome === "clean") return s.cached ? "Cached · Clean" : "Clean";
-  }
+function recordedOutcome(s: Span) {
   const parts = [];
   if (s.cached) parts.push("Cached");
   if (s.operation === "provider" && s.cached === false) parts.push("Live");
   if (s.role) parts.push(words(s.role));
   return [...parts, words(s.outcome)].join(" · ");
+}
+
+export function rowOutcome(s: Span, winner?: Span) {
+  if (winner) return winner.id === s.id ? "Answered first" : "Stopped";
+  if (s.operation !== "provider") return recordedOutcome(s);
+  switch (s.outcome) {
+    case "timeout": return s.role === "blocking" ? "Timed out · Blocking" : "Timed out";
+    case "clean": return s.cached ? "Cached · Clean" : "Clean";
+    default: return recordedOutcome(s);
+  }
 }
