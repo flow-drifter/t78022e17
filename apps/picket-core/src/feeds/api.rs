@@ -23,6 +23,8 @@
 //! | `GET feed-presets`, `POST feed-presets/{id}` | bundled presets |
 //! | `GET safety-findings` | reference bundles, their member feeds, the feeds whose `safety_check_against` names each |
 
+mod github_url;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -2004,6 +2006,34 @@ fn with_module_defaults(
     }
 }
 
+fn select_file(model: &crate::config::Model, p: &mut FeedProviderDef, file: &str, feed: Option<Value>) {
+    let module = model.modules.downloads.get(&p.module);
+    let template = with_module_defaults(module.as_deref(), feed);
+    if p.files.is_empty()
+        && let Some(m) = &module
+    {
+        p.files = super::select::defaults_in_use(model, p, m.as_ref());
+    }
+    // Escape a literal path when the module interprets entries as globs.
+    let lists = module.is_some_and(|m| m.can_list(&p.config));
+    let glob = crate::modules::download::glob::escape(file);
+    let pattern = if lists { glob.clone() } else { file.to_string() };
+    // The picked file takes its explicit template even if an earlier glob
+    // would also select it. Keep the relative order of every other entry.
+    let at = p
+        .files
+        .iter()
+        .position(|f| {
+            f.pattern == pattern || (lists && crate::modules::download::glob::matches(&f.pattern, file))
+        })
+        .unwrap_or(p.files.len());
+    p.files.retain(|f| f.pattern != pattern);
+    p.files
+        .insert(at, crate::config::model::FileSelect::new(pattern, Some(template)));
+    // A file `exclude` holds comes back once added explicitly.
+    p.exclude.retain(|x| x != file && *x != glob);
+}
+
 async fn add_file_to(
     s: &SharedState,
     id: &str,
@@ -2023,32 +2053,7 @@ async fn add_file_to(
                     let mut p = model.feed_providers.get(&id).cloned().ok_or_else(|| {
                         crate::error::CoreError::NotFound(format!("no feed provider {id:?}"))
                     })?;
-                    let module = model.modules.downloads.get(&p.module);
-                    let template = with_module_defaults(module.as_deref(), feed);
-                    if p.files.is_empty()
-                        && let Some(m) = &module
-                    {
-                        p.files = super::select::defaults_in_use(model, &p, m.as_ref());
-                    }
-                    // Escape a literal path when the module interprets entries as globs.
-                    let lists = module.is_some_and(|m| m.can_list(&p.config));
-                    let glob = crate::modules::download::glob::escape(&file);
-                    let pattern = if lists { glob.clone() } else { file.to_string() };
-                    // The picked file takes its explicit template even if an earlier glob
-                    // would also select it. Keep the relative order of every other entry.
-                    let at = p
-                        .files
-                        .iter()
-                        .position(|f| {
-                            f.pattern == pattern
-                                || (lists && crate::modules::download::glob::matches(&f.pattern, &file))
-                        })
-                        .unwrap_or(p.files.len());
-                    p.files.retain(|f| f.pattern != pattern);
-                    p.files
-                        .insert(at, crate::config::model::FileSelect::new(pattern, Some(template)));
-                    // A file `exclude` holds comes back once added explicitly.
-                    p.exclude.retain(|x| x != &file && *x != glob);
+                    select_file(model, &mut p, &file, feed);
                     let body = serde_json::to_value(&p).map_err(anyhow::Error::from)?;
                     Ok(crate::config::Op::Update(id, body))
                 },
@@ -2270,8 +2275,6 @@ async fn add_by_url(
     crate::web::error::ApiJson(body): crate::web::error::ApiJson<AddUrl>,
 ) -> ApiResult<Json<AddedUrl>> {
     let actor = actor(peer);
-    // The providers and their feeds (a URL whose feed exists changes nothing).
-    let model = s.config.model_of(crate::config::EntityKind::Feed).await?;
     let template = body
         .feed
         .clone()
@@ -2285,141 +2288,7 @@ async fn add_by_url(
     }
     // github forms first; then any https URL as http (providers.md §3).
     match crate::modules::download::github::parse_url(&body.url) {
-        Ok(u) => {
-            // A provider of that repository following the URL's branch; the default branch is
-            // resolved with ls-refs when the URL or a provider names none.
-            let same_repo: Vec<&FeedProviderDef> = model
-                .feed_providers
-                .values()
-                .filter(|p| p.module == "github")
-                .filter(|p| {
-                    let o = p.config.get("owner").and_then(Value::as_str).unwrap_or_default();
-                    let r = p.config.get("repo").and_then(Value::as_str).unwrap_or_default();
-                    o.eq_ignore_ascii_case(&u.owner) && r.eq_ignore_ascii_case(&u.repo)
-                })
-                .collect();
-            let needs_default = same_repo
-                .iter()
-                .any(|p| p.config.get("branch").and_then(Value::as_str).is_none())
-                && u.branch.is_some();
-            let default_branch = if needs_default || (u.branch.is_none() && !same_repo.is_empty()) {
-                let http = s.feeds.http(&s.settings().resolver)?;
-                Some(
-                    crate::modules::download::github::default_branch(&http, &u.owner, &u.repo, None)
-                        .await
-                        .map_err(|e| {
-                            ApiError::new(
-                                StatusCode::BAD_GATEWAY,
-                                "upstream",
-                                format!("cannot resolve the repository's default branch: {e}"),
-                            )
-                        })?,
-                )
-            } else {
-                None
-            };
-            let want = u.branch.clone().or_else(|| default_branch.clone());
-            let on_branch = |p: &&&FeedProviderDef| {
-                let pb = p
-                    .config
-                    .get("branch")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| default_branch.clone());
-                pb == want
-            };
-            let found = same_repo.iter().find(on_branch);
-            // Its feed is there, on any provider of the repository and branch (two may overlap,
-            // with a warning): returned as it is, the providers' selections and the feed's
-            // settings untouched (as for an http URL below).
-            let existing = same_repo.iter().filter(on_branch).find_map(|p| {
-                model
-                    .feeds
-                    .values()
-                    .find(|f| {
-                        f.provider.as_deref() == Some(p.id.as_str())
-                            && f.file.as_deref() == Some(u.path.as_str())
-                    })
-                    .map(|f| (*p, f))
-            });
-            if let Some((p, f)) = existing {
-                return Ok(Json(AddedUrl {
-                    provider: p.id.clone(),
-                    created_provider: false,
-                    file: u.path,
-                    feed: Some(f.id.clone()),
-                    existing: true,
-                    notice: u.notice,
-                    outcome: unchanged_provider(p),
-                }));
-            }
-            let (pid, created) = match found {
-                Some(p) => (p.id.clone(), false),
-                None => {
-                    let id = body.provider.clone().unwrap_or_else(|| {
-                        let base = super::select::slug(&format!("{}-{}", u.owner, u.repo), "provider");
-                        let base = match (&u.branch, &default_branch) {
-                            (Some(b), Some(d)) if b != d => {
-                                super::select::slug(&format!("{base}-{b}"), "provider")
-                            }
-                            (Some(b), None) if !same_repo.is_empty() => {
-                                super::select::slug(&format!("{base}-{b}"), "provider")
-                            }
-                            _ => base,
-                        };
-                        let mut id = base.clone();
-                        let mut n = 2;
-                        while model.feed_providers.contains_key(&id) {
-                            id = format!("{base}-{n}");
-                            n += 1;
-                        }
-                        id
-                    });
-                    let mut cfg = serde_json::json!({"owner": u.owner, "repo": u.repo});
-                    if let Some(b) = &u.branch {
-                        cfg["branch"] = Value::String(b.clone());
-                    }
-                    let p = FeedProviderDef {
-                        id: id.clone(),
-                        name: body
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}/{}", u.owner, u.repo)),
-                        module: "github".into(),
-                        config: cfg,
-                        ..Default::default()
-                    };
-                    let v = serde_json::to_value(&p).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
-                    s.config
-                        .apply(
-                            crate::config::EntityKind::FeedProvider,
-                            crate::config::Op::Create(v),
-                            actor.clone(),
-                            None,
-                        )
-                        .await?;
-                    (id, true)
-                }
-            };
-            let outcome = add_file_to(&s, &pid, &u.path, Some(template), actor).await?;
-            let now = s.config.model_of(crate::config::EntityKind::Feed).await?;
-            let feed = now
-                .feeds
-                .values()
-                .find(|f| {
-                    f.provider.as_deref() == Some(pid.as_str()) && f.file.as_deref() == Some(u.path.as_str())
-                })
-                .map(|f| f.id.clone());
-            Ok(Json(AddedUrl {
-                provider: pid,
-                created_provider: created,
-                file: u.path,
-                feed,
-                existing: false,
-                notice: u.notice,
-                outcome,
-            }))
-        }
+        Ok(url) => Ok(Json(github_url::add(&s, url, body, template, actor).await?)),
         Err(gh_err) => {
             let url = url::Url::parse(&body.url)
                 .ok()
@@ -2455,6 +2324,7 @@ async fn add_by_url(
                     .find(|f| f.provider.as_deref() == Some(pid) && f.file.as_deref() == Some(http::FILE))
                     .map(|f| f.id.clone())
             };
+            let (model, _) = super::feed_config(&s).await?;
             let existing = model.feed_providers.values().find(|p| same_url(p)).cloned();
             let had_feed = existing
                 .as_ref()

@@ -60,9 +60,11 @@ pub struct Schema {
 /// Version 19 adds `activation_windows` for core's transition replay check (#153 step 6b).
 /// Version 20 adds `feed_provider_state.schedule_dirty` so pending trigger-edit schedule updates
 /// survive a restart if persistence fails. Version 21 retains Core-clock async lookup waterfalls.
+/// Version 22 stores reusable outbound proxies and provider route selections.
+/// Version 23 distinguishes successive SQS triggers with identical settings.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 21,
+    version: 23,
     sql: CORE_SQL,
 };
 
@@ -240,6 +242,11 @@ CREATE TABLE upstreams (
     operator TEXT
 ) STRICT;
 
+CREATE TABLE proxies (
+    id TEXT PRIMARY KEY,
+    body_json TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE upstream_groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -265,6 +272,7 @@ CREATE TABLE feed_providers (
     config_json TEXT NOT NULL,
     trigger_json TEXT NOT NULL,
     files_json TEXT NOT NULL DEFAULT '[]',
+    proxy_id TEXT,
     exclude_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
@@ -1201,6 +1209,9 @@ CREATE TABLE feed_provider_state (
     nudged_at TEXT,
     k REAL,
     trigger_state_json TEXT,
+    creation_gen INTEGER,
+    proxy_gen INTEGER NOT NULL DEFAULT 0,
+    trigger_gen INTEGER NOT NULL DEFAULT 0,
     source_gen INTEGER,
     last_check_at TEXT,
     last_ok_at TEXT,
@@ -1827,6 +1838,7 @@ mod tests {
         "policy_drops",
         "preset_pending",
         "profiles",
+        "proxies",
         "rate_limit_pauses",
         "restore_applied",
         "restore_holds",

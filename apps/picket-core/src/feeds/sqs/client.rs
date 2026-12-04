@@ -1,6 +1,7 @@
 //! The SQS SDK uses the feed HTTP pool and DNS resolver, with operation-specific response limits.
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use aws_credential_types::credential_fn::provide_credentials_fn;
 use aws_credential_types::provider::error::CredentialsError;
@@ -17,8 +18,7 @@ use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_smithy_types::body::SdkBody;
 use tracing::instrument::WithSubscriber;
 
-use super::{DELETE_BATCH, DeleteRound, MessageIds, SqsError, WAIT_SECONDS};
-use crate::config::model::Trigger;
+use super::{DELETE_BATCH, DeleteRound, MessageIds, PollOwner, SqsError, WAIT_SECONDS};
 use crate::modules::download::client::{HttpError, Req};
 use crate::state::SharedState;
 
@@ -30,18 +30,23 @@ const RECEIVE_REPLY_LIMIT: usize = (6 * MAX_RECEIVE_MESSAGES as usize + 1) << 20
 const MAX_MESSAGE_ID: usize = 1024;
 const MAX_RECEIPT_HANDLE: usize = 8192;
 
-/// One client per task. Each request reads the current secret values and resolver settings.
-pub(super) fn client(state: &SharedState, region: String, trigger: Trigger) -> Option<aws_sdk_sqs::Client> {
+/// One client per task. Each operation reads the provider's route and current credentials.
+pub(super) fn client(
+    state: &SharedState,
+    owner: Arc<PollOwner>,
+    region: String,
+) -> Option<aws_sdk_sqs::Client> {
     let endpoint = url::Url::parse(&format!("https://sqs.{region}.amazonaws.com/")).ok()?;
     let connector = SharedHttpConnector::new(Transport {
         state: state.clone(),
+        owner: Arc::clone(&owner),
         endpoint: endpoint.clone(),
     });
     let state = state.clone();
     let credentials = provide_credentials_fn(move || {
-        let (state, trigger) = (state.clone(), trigger.clone());
+        let (state, owner) = (state.clone(), Arc::clone(&owner));
         async move {
-            super::creds(&state, &trigger)
+            super::creds(&state, &owner.trigger)
                 .await
                 .map_err(CredentialsError::provider_error)
         }
@@ -62,6 +67,7 @@ pub(super) fn client(state: &SharedState, region: String, trigger: Trigger) -> O
 
 #[derive(Clone)]
 struct Transport {
+    owner: Arc<PollOwner>,
     state: SharedState,
     endpoint: url::Url,
 }
@@ -109,8 +115,13 @@ impl Transport {
         let http = self
             .state
             .feeds
-            .http(&self.state.settings().resolver)
-            .map_err(|_| HttpError::Refused("cannot build the SQS HTTP client".into()))?;
+            .provider_http(
+                &self.state,
+                &self.owner.provider,
+                crate::feeds::proxy::Selection::Sqs(Arc::clone(&self.owner)),
+            )
+            .await
+            .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))?;
         let mut resp = http.send_with_redirect_limit(req, 0).await?;
         let mut out = http::Response::new(());
         *out.status_mut() = resp.status;

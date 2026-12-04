@@ -71,7 +71,7 @@ export function SecretPicker({ label, value, onPick, disabled }: SecretPickerPro
 }
 
 /** Stores a new secret over the form, then puts its reference into the field. */
-function NewSecretDialog({ label, taken, onClose, onStored }: { label: string; taken: Set<string>; onClose: () => void; onStored: (name: string) => void }) {
+export function NewSecretDialog({ label, taken, onClose, onStored }: { label: string; taken: Set<string>; onClose: () => void; onStored: (name: string) => void }) {
   const qc = useQueryClient();
   const [name, setName] = React.useState("");
   const [value, setValue] = React.useState("");

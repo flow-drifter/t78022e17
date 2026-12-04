@@ -7,6 +7,9 @@
 
 use crate::common;
 
+#[path = "feed_sqs/connect_proxy.rs"]
+mod connect_proxy;
+
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
@@ -155,7 +158,7 @@ fn verify_signature(s: &Seen, key_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn handle(q: &Mutex<Queue>, s: &Seen) -> Reply {
+fn handle(q: &Mutex<Queue>, s: &Seen, queue_url: &str) -> Reply {
     let mut q = q.lock().unwrap();
     if let Err(e) = verify_signature(s, q.expected_key_id.as_deref().unwrap_or("AKIDTEST")) {
         q.bad_auth.push(e.to_string());
@@ -175,7 +178,7 @@ fn handle(q: &Mutex<Queue>, s: &Seen) -> Reply {
             },
         };
     }
-    assert_eq!(body["QueueUrl"], QUEUE);
+    assert_eq!(body["QueueUrl"], queue_url);
     match s.header("x-amz-target") {
         Some("AmazonSQS.ReceiveMessage") => {
             q.receives.send_modify(|n| *n += 1);
@@ -288,12 +291,20 @@ async fn servers() -> (
     Arc<Mutex<Queue>>,
     Arc<Mutex<Option<CancellationToken>>>,
 ) {
+    servers_for(QUEUE).await
+}
+
+async fn servers_for(queue_url: &'static str) -> (
+    TestServer,
+    Arc<Mutex<Queue>>,
+    Arc<Mutex<Option<CancellationToken>>>,
+) {
     let q = Arc::new(Mutex::new(Queue::default()));
     let list_gate = Arc::new(Mutex::new(None::<CancellationToken>));
     let (q2, gate) = (q.clone(), list_gate.clone());
     let srv = TestServer::start(&[SQS, LISTS], move |s: &Seen| {
         if s.host == SQS {
-            let mut reply = handle(&q2, s);
+            let mut reply = handle(&q2, s, queue_url);
             if s.header("x-amz-target") == Some("AmazonSQS.DeleteMessageBatch")
                 && let Some((reached, release)) = q2.lock().unwrap().hold_delete.take()
                 && let ReplyBody::Bytes(chunk) = reply.body
@@ -2651,4 +2662,607 @@ async fn a_deleted_provider_retires_its_pending_trigger_edit_retry() {
         !c.state.feeds.schedule_retry_pending("q")
     })
     .await;
+}
+
+/// A loopback proxy with one fixed target. Only this proxy knows the target's port.
+async fn socks_fixture(
+    target: std::net::SocketAddr,
+    auth: Option<(&'static str, &'static str)>,
+) -> (std::net::SocketAddr, impl Future<Output = ()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let shutdown = stop.clone();
+    let server = tokio::spawn(async move {
+        let mut tunnels = tokio::task::JoinSet::new();
+        loop {
+            let (mut client, _) = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                Some(done) = tunnels.join_next() => { done.unwrap(); continue; },
+                conn = listener.accept() => conn.unwrap(),
+            };
+            let shutdown = shutdown.clone();
+            tunnels.spawn(async move {
+                let tunnel = async {
+                    let method = if auth.is_some() { 2 } else { 0 };
+                    let mut hello = [0; 3];
+                    client.read_exact(&mut hello).await?;
+                    assert_eq!(hello, [5, 1, method]);
+                    client.write_all(&[5, method]).await?;
+                    if let Some((user, password)) = auth {
+                        assert_eq!(client.read_u8().await?, 1);
+                        let mut username = vec![0; client.read_u8().await? as usize];
+                        client.read_exact(&mut username).await?;
+                        let mut supplied = vec![0; client.read_u8().await? as usize];
+                        client.read_exact(&mut supplied).await?;
+                        let ok = username == user.as_bytes() && supplied == password.as_bytes();
+                        client.write_all(&[1, u8::from(!ok)]).await?;
+                        if !ok {
+                            return Ok(());
+                        }
+                    }
+                    let mut request = [0; 4];
+                    client.read_exact(&mut request).await?;
+                    assert_eq!(request, [5, 1, 0, 3], "the proxy resolves the destination name");
+                    let mut name = vec![0; client.read_u8().await? as usize];
+                    client.read_exact(&mut name).await?;
+                    assert!(name == SQS.as_bytes() || name == LISTS.as_bytes());
+                    assert_eq!(client.read_u16().await?, 443);
+                    let mut upstream = TcpStream::connect(target).await?;
+                    client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+                    Ok::<_, std::io::Error>(())
+                };
+                tokio::select! {
+                    _ = shutdown.cancelled() => {}
+                    _ = tunnel => {}
+                }
+            });
+        }
+        drop(listener);
+        while let Some(done) = tunnels.join_next().await { done.unwrap(); }
+    });
+    (address, async move { stop.cancel(); server.await.unwrap(); })
+}
+
+async fn save_config(c: &Core, method: Method, path: &str, body: &Value) {
+    let response = ui(c, method, path).json(body).send().await.unwrap();
+    let status = response.status();
+    assert!(
+        status.is_success(),
+        "{path}: {status} {}",
+        response.text().await.unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() {
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let entered = CancellationToken::new();
+    let started = entered.clone();
+    let server = TestServer::start(&[LISTS], move |req| {
+        if req.path == "/a.txt" {
+            started.cancel();
+            blocked.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap();
+            Reply::status(302).header("location", "/next")
+        } else {
+            Reply::ok("unexpected")
+        }
+    }).await;
+    let c = common::start_core_with(Some(json!({"web":{"tls":"off"}})),
+        picket_core::run::StartOptions { feed_http: server.http_options(), ..Default::default() }).await;
+    let mut def = provider("1m", "1h");
+    def["trigger"] = json!({"kind":"dynamic"});
+    save_config(&c, Method::POST, "/feed-providers", &def).await;
+    tokio::time::timeout(Duration::from_secs(15), entered.cancelled()).await.unwrap();
+    save_config(&c, Method::PUT, "/settings", &json!({"resolver":{"protocol":"dot","ip":"127.0.0.1",
+        "port":853,"tls_host":"resolver.example"}})).await;
+    release.send(()).unwrap();
+    wait_until("redirect refused after the resolver edit", || async {
+        q_i64(&c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id='q' AND ok=0
+            AND error LIKE '%provider route changed%'").await > 0
+    }).await;
+    assert_eq!(server.seen().len(), 1);
+    c.stop.cancel();
+}
+
+/// Coalesce both provider edits into one reload while the direct poller is in receive backoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_sqs_poller_wakes_after_a_proxy_edit_is_reverted_between_reloads() {
+    let (srv, queue, _) = servers().await;
+    let (c, poll) = start_manual(
+        &srv,
+        &queue,
+        json!({}),
+        picket_core::clock::ManualTime::new(),
+        true,
+    )
+    .await;
+    queue.lock().unwrap().receive_fails = true;
+    let (backoff, resume) = pause_once(&c, PausePoint::ReceiveBackoff);
+    poll.send(()).unwrap();
+    backoff.await;
+
+    let (snapshot, release) = pause_once(&c, PausePoint::ReloadRead);
+    save_config(
+        &c,
+        Method::POST,
+        "/proxies",
+        &json!({"id":"temporary","name":"Temporary","address":"127.0.0.1:1"}),
+    )
+    .await;
+    snapshot.await;
+    edit_provider(&c, |p| p["proxy"] = json!("temporary")).await;
+    edit_provider(&c, |p| p["proxy"] = Value::Null).await;
+    release.send(()).unwrap();
+    reloaded(&c).await;
+    queue.lock().unwrap().receive_fails = false;
+    resume.send(()).unwrap();
+
+    // Manual time stays frozen. Only the route revision can interrupt the failed receive's backoff.
+    wait_receives(&queue, 2).await;
+    wait_until("the next direct receive clears the failure", || async {
+        trigger_state(&c).await["receive_failing_since"].is_null()
+    })
+    .await;
+}
+
+/// While a download waits on a secret source, move the proxy and rotate its password.
+/// A successful retry must use the new endpoint; even a TCP connection to the old one fails the test.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_cutover_during_a_secret_read_discards_the_superseded_route() {
+    cut_over_during_secret_read("proxy-password").await;
+}
+
+/// The check has already obtained its client when it asks for a destination credential.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_download_cannot_open_a_connection_to_its_retired_proxy() {
+    cut_over_during_secret_read("module-token").await;
+}
+
+async fn cut_over_during_secret_read(paused_name: &'static str) {
+    use picket_core::config::sources::{Read, SecretEntry, SecretSource, testing::ReadOnly};
+    use picket_core::error::CoreResult;
+    use std::collections::BTreeMap;
+    use tokio::sync::oneshot;
+
+    struct PausedSource {
+        source: ReadOnly,
+        paused_name: &'static str,
+        first_read: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SecretSource for PausedSource {
+        fn id(&self) -> &str {
+            self.source.id()
+        }
+        fn writable(&self) -> bool {
+            false
+        }
+        async fn list(&self) -> CoreResult<Vec<SecretEntry>> {
+            self.source.list().await
+        }
+        async fn read(&self, names: &[String]) -> CoreResult<BTreeMap<String, Read>> {
+            if names.iter().any(|name| name == self.paused_name) {
+                let pause = self.first_read.lock().unwrap().take();
+                if let Some((reached, resume)) = pause {
+                    reached.send(()).unwrap();
+                    resume.await.unwrap();
+                }
+            }
+            self.source.read(names).await
+        }
+    }
+
+    let (server, _, _) = servers().await;
+    let direct = TestServer::start(&[LISTS], |_| Reply::status(503)).await;
+    let mut feed_http = direct.http_options();
+    feed_http.extra_roots.push(server.root_der.clone());
+    let c = common::start_core_with(
+        Some(json!({"web":{"tls":"off"}})),
+        picket_core::run::StartOptions {
+            feed_http,
+            ..Default::default()
+        },
+    )
+    .await;
+    let retired = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (replacement, stop) = socks_fixture(server.addr, Some(("reader", "new-password"))).await;
+    let (entered, reading) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let source = Arc::new(PausedSource {
+        paused_name,
+        source: ReadOnly {
+            id: "test-vault".into(),
+            ..Default::default()
+        },
+        first_read: Mutex::new(Some((entered, release))),
+    });
+    let rotate = |value: &str, rev: &str| {
+        source
+            .source
+            .values
+            .lock()
+            .unwrap()
+            .insert("proxy-password".into(), (value.into(), rev.into()));
+    };
+    source.source.values.lock().unwrap().insert("module-token".into(), ("test-token".into(), "1".into()));
+    rotate("old-password", "1");
+    c.state.config.secret_sources().add(source.clone());
+    let mut proxy = json!({"id":"cutover", "name":"cutover", "address":retired.local_addr().unwrap(),
+        "authentication":{"username":"reader", "password_secret":"${secret:proxy-password}"}});
+    save_config(&c, Method::POST, "/proxies", &proxy).await;
+
+    let mut def = provider("1m", "1h");
+    def["trigger"] = json!({"kind":"dynamic"});
+    def["proxy"] = json!("cutover");
+    def["config"]["headers"] = json!({"Authorization":"${secret:module-token}"});
+    save_config(&c, Method::POST, "/feed-providers", &def).await;
+    wait_signal(format!("download reading {paused_name}"), reading).await;
+    proxy["address"] = json!(replacement);
+    save_config(&c, Method::PUT, "/proxies/cutover", &proxy).await;
+    rotate("new-password", "2");
+    resume.send(()).unwrap();
+
+    tokio::select! {
+        biased;
+        _ = retired.accept() => panic!("a connection reached the retired proxy during cutover"),
+        () = wait_until("download through the replacement proxy", || async {
+            server.seen().iter().any(|request| request.host == LISTS)
+        }) => {}
+    }
+    assert!(direct.seen().is_empty());
+    c.stop.cancel();
+    stop.await;
+}
+
+/// Suspend the first check between observing its inputs and acquiring its HTTP client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_cannot_adopt_a_replacement_route_with_the_same_proxy_id() {
+    for recreate in [false, true] {
+        let (routed, _, _) = servers().await;
+        let direct = TestServer::start(&[LISTS], |_| Reply::status(503)).await;
+        let (old_address, stop_old) = socks_fixture(routed.addr, None).await;
+        let (new_address, stop_new) = socks_fixture(routed.addr, None).await;
+        let mut feed_http = direct.http_options();
+        feed_http.extra_roots.push(routed.root_der.clone());
+        let c = common::start_core_with(
+            Some(json!({"web":{"tls":"off"}})),
+            picket_core::run::StartOptions { feed_http, ..Default::default() },
+        ).await;
+        let mut proxy = json!({"id":"relay","name":"Relay","address":old_address});
+        save_config(&c, Method::POST, "/proxies", &proxy).await;
+        let mut def = provider("1m", "1h");
+        // Excluding the child feed allows deletion through the public API.
+        def["exclude"] = json!(["response"]);
+        def["trigger"] = json!({"kind":"dynamic"});
+        def["proxy"] = json!("relay");
+        let (observed, resume) = pause_once(&c, PausePoint::BeforeCheckRoute);
+        save_config(&c, Method::POST, "/feed-providers", &def).await;
+        observed.await;
+        reloaded(&c).await;
+        let (read, publish) = pause_once(&c, PausePoint::ReloadRead);
+        if recreate {
+            save_config(&c, Method::DELETE, "/feed-providers/q", &json!({})).await;
+            read.await;
+            save_config(&c, Method::POST, "/feed-providers", &def).await;
+        } else {
+            proxy["address"] = json!(new_address);
+            save_config(&c, Method::PUT, "/proxies/relay", &proxy).await;
+            read.await;
+        }
+        resume.send(()).unwrap();
+        wait_until("retired check finished", || async { !c.state.feeds.is_checking("q") }).await;
+        assert!(routed.seen().is_empty(), "retired check used the replacement route");
+        assert!(direct.seen().is_empty());
+        publish.send(()).unwrap();
+        wait_until("replacement check uses its proxy", || async {
+            routed.seen().iter().any(|request| request.host == LISTS)
+        }).await;
+        assert!(direct.seen().is_empty());
+        c.stop.cancel();
+        stop_old.await;
+        stop_new.await;
+    }
+}
+
+/// Suspend a delete before its transport call. Commit a direct route that belongs to a
+/// replacement, then let the old poller finish before reload can cancel it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_sqs_delete_cannot_adopt_a_replacement_providers_route() {
+    for replacement_queue in [None, Some(OTHER), Some(QUEUE)] {
+        let (routed, queue, _) = servers().await;
+        let direct = TestServer::start(&[SQS, LISTS], |_| Reply::status(503)).await;
+        let (proxy, stop) = socks_fixture(routed.addr, None).await;
+        let mut feed_http = direct.http_options();
+        feed_http.extra_roots.push(routed.root_der.clone());
+        let c = common::start_core_with(
+            Some(json!({"web":{"tls":"off"}})),
+            picket_core::run::StartOptions {
+                feed_http,
+                ..Default::default()
+            },
+        )
+        .await;
+        secrets(&c).await;
+        save_config(
+            &c,
+            Method::POST,
+            "/proxies",
+            &json!({"id":"old","name":"old","address":proxy}),
+        )
+        .await;
+        let mut def = provider("1m", "1h");
+        // Keep this provider free of child feeds so we can delete it through the API.
+        def["exclude"] = json!(["response"]);
+        def["proxy"] = json!("old");
+        save_config(&c, Method::POST, "/feed-providers", &def).await;
+        wait_receives(&queue, 1).await;
+        let (pending, resume) = pause_once(&c, PausePoint::BeforeDelete);
+        queue.lock().unwrap().push("old-message");
+        pending.await;
+        reloaded(&c).await;
+        let (read, publish) = pause_once(&c, PausePoint::ReloadRead);
+        def["proxy"] = Value::Null;
+        if let Some(queue) = replacement_queue {
+            def["trigger"]["queue_url"] = json!(OTHER);
+            save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
+            read.await;
+            if queue == QUEUE {
+                // Restore identical trigger settings while reload still holds the intermediate snapshot.
+                def["trigger"]["queue_url"] = json!(QUEUE);
+                save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
+            }
+        } else {
+            save_config(&c, Method::DELETE, "/feed-providers/q", &json!({})).await;
+            read.await;
+            save_config(&c, Method::POST, "/feed-providers", &def).await;
+        }
+        let (exited, release) = pause_once(&c, PausePoint::TaskExited);
+        resume.send(()).unwrap();
+        exited.await;
+        assert!(
+            direct.seen().is_empty(),
+            "old poller used the replacement's direct route"
+        );
+        assert!(
+            queue.lock().unwrap().deleted.is_empty(),
+            "old receipt was deleted"
+        );
+        release.send(()).unwrap();
+        publish.send(()).unwrap();
+        c.stop.cancel();
+        stop.await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_direct_fallback() {
+    const BLUE_QUEUE: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/blue";
+    let (red, red_queue, _) = servers().await;
+    let (blue, blue_queue, _) = servers_for(BLUE_QUEUE).await;
+    let direct = TestServer::start(&[SQS, LISTS], |_| Reply::status(503)).await;
+    let (red_proxy, stop_red) = socks_fixture(red.addr, Some(("red:user", "test%2F/@secret"))).await;
+    let (blue_proxy, stop_blue) = socks_fixture(blue.addr, None).await;
+    let mut feed_http = direct.http_options();
+    feed_http
+        .extra_roots
+        .extend([red.root_der.clone(), blue.root_der.clone()]);
+    let c = common::start_core_with(
+        Some(json!({"web":{"tls":"off"}})),
+        picket_core::run::StartOptions {
+            feed_http,
+            ..Default::default()
+        },
+    )
+    .await;
+    secrets(&c).await;
+    for (name, value) in [("route-user", "red:user"), ("route-pass", "test%2F/@secret")] {
+        ui(&c, Method::PUT, &format!("/secrets/{name}"))
+            .json(&json!({"value":value}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    for (id, address, authentication) in [
+        (
+            "red",
+            red_proxy,
+            json!({"username_secret":"${secret:route-user}","password_secret":"${secret:route-pass}"}),
+        ),
+        ("blue", blue_proxy, Value::Null),
+    ] {
+        let proxy = json!({"id":id, "name":id, "address":address, "authentication":authentication});
+        ui(&c, Method::POST, "/proxies")
+            .json(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    for (id, route, queue) in [("q", "red", QUEUE), ("b", "blue", BLUE_QUEUE)] {
+        let mut def = provider("1m", "1h");
+        def["id"] = json!(id);
+        def["name"] = json!(id);
+        def["proxy"] = json!(route);
+        def["trigger"]["queue_url"] = json!(queue);
+        ui(&c, Method::POST, "/feed-providers")
+            .json(&def)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    // Let both providers finish their initial downloads before delivering the queue messages.
+    wait_until("initial downloads", || async {
+        [&red, &blue]
+            .iter()
+            .all(|s| s.seen().iter().any(|r| r.host == LISTS))
+    })
+    .await;
+    for (q, id, msg) in [(&red_queue, "q", "red"), (&blue_queue, "b", "blue")] {
+        c.state.feeds.clear_last_check(id);
+        q.lock().unwrap().push(msg);
+    }
+    for (server, queue, name) in [(&red, &red_queue, "red"), (&blue, &blue_queue, "blue")] {
+        wait_until("routed download and SQS delete", || async {
+            queue.lock().unwrap().deleted.contains(&format!("rh-{name}-1"))
+                && server.seen().iter().any(|s| s.host == LISTS)
+        })
+        .await;
+        let seen = server.seen();
+        for operation in ["AmazonSQS.ReceiveMessage", "AmazonSQS.DeleteMessageBatch"] {
+            assert!(
+                seen.iter()
+                    .any(|s| s.host == SQS && s.header("x-amz-target") == Some(operation))
+            );
+        }
+        assert!(queue.lock().unwrap().bad_auth.is_empty());
+        assert!(seen.iter().all(|s| s.header("proxy-authorization").is_none()));
+    }
+    assert!(direct.seen().is_empty());
+    // The shared object and its credentials cannot be removed while referenced.
+    for path in ["/proxies/red", "/secrets/route-user"] {
+        assert!(
+            ui(&c, Method::DELETE, path)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    let refs: Value = ui(&c, Method::GET, "/references?kind=proxy&id=red")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refs["used_by"][0]["id"], "q");
+    let exported = ui(&c, Method::GET, "/config/export")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(exported.contains("route-pass"));
+    assert!(!exported.contains("test%2F/@secret"));
+    async fn generations(c: &Core) -> (i64, i64) {
+        c.state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT creation_gen, source_gen FROM feed_provider_state WHERE provider_id = 'q'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+    async fn failed_download(c: &Core) -> String {
+        let last = |db: &rusqlite::Connection| -> anyhow::Result<(i64, String)> {
+            Ok(db.query_row("SELECT coalesce(max(id),0), coalesce(error,'') FROM feed_provider_checks WHERE provider_id='q' AND ok=0", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        let before = c.state.db.read(last).await.unwrap().0;
+        check_provider(c, "q").await;
+        wait_until("failed download recorded", || async {
+            c.state.db.read(last).await.unwrap().0 > before
+        })
+        .await;
+        c.state.db.read(last).await.unwrap().1
+    }
+    let original = generations(&c).await;
+    const ROTATED: &str = "rotated/%25:@password";
+    ui(&c, Method::PUT, "/secrets/route-pass")
+        .json(&json!({"value":ROTATED}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_until("proxy rejects the rotated password", || async {
+        trigger_state(&c).await["receive_failing_since"].is_string()
+    })
+    .await;
+    let trigger_error = trigger_state(&c).await["last_error"].as_str().unwrap().to_owned();
+    let check_error = failed_download(&c).await;
+    for error in [&trigger_error, &check_error] {
+        assert!(error.to_lowercase().contains("credentials not accepted"), "{error}");
+        assert!(
+            !error.contains(ROTATED) && !error.contains("test%2F/@secret") && !error.contains("red:user")
+        );
+    }
+    assert_eq!(generations(&c).await, original);
+    let (replacement, stop_replacement) = socks_fixture(red.addr, Some(("feed-reader", ROTATED))).await;
+    ui(&c, Method::PUT, "/proxies/red").json(&json!({"name":"red", "address":replacement,
+        "authentication":{"username":"feed-reader","password_secret":"${secret:route-pass}"}})).send().await.unwrap().error_for_status().unwrap();
+    stop_red.await;
+    wait_until("SQS reconnects through the edited proxy", || async {
+        trigger_state(&c).await["receive_failing_since"].is_null()
+    })
+    .await;
+    let changed = generations(&c).await;
+    assert_eq!(changed.0, original.0);
+    assert_ne!(changed.1, original.1);
+    let (pending_delete, resume_delete) = pause_once(&c, PausePoint::BeforeDelete);
+    c.state.feeds.clear_last_check("q");
+    red_queue.lock().unwrap().push("pending");
+    pending_delete.await;
+    stop_replacement.await;
+    resume_delete.send(()).unwrap();
+    wait_until("offline route reported for SQS delete and receive", || async {
+        let status = trigger_state(&c).await;
+        status["delete_failing_since"].is_string() && status["receive_failing_since"].is_string()
+    })
+    .await;
+    let offline = failed_download(&c).await;
+    assert!(offline.to_lowercase().contains("socks"), "{offline}");
+    assert!(
+        !red_queue
+            .lock()
+            .unwrap()
+            .deleted
+            .iter()
+            .any(|r| r.starts_with("rh-pending-"))
+    );
+    blue_queue.lock().unwrap().push("healthy");
+    wait_until("independent queue keeps deleting", || async {
+        blue_queue
+            .lock()
+            .unwrap()
+            .deleted
+            .iter()
+            .any(|s| s.starts_with("rh-healthy-"))
+    })
+    .await;
+    assert!(
+        direct.seen().is_empty(),
+        "traffic reached the direct DNS override"
+    );
+    // With redelivery disabled, only the original pending receipt can finish this delete.
+    let (recovered, stop_recovered) = socks_fixture(red.addr, Some(("feed-reader", ROTATED))).await;
+    ui(&c, Method::PUT, "/proxies/red")
+        .json(&json!({"name":"red", "address":recovered, "authentication":{
+            "username":"feed-reader", "password_secret":"${secret:route-pass}"}}))
+        .send().await.unwrap().error_for_status().unwrap();
+    wait_until("the original pending delete succeeds on the repaired route", || async {
+        red_queue.lock().unwrap().deleted.iter().any(|r| r.starts_with("rh-pending-"))
+    }).await;
+    wait_until("delete alert clears after the receipt is deleted", || async {
+        trigger_state(&c).await["delete_failing_since"].is_null()
+    }).await;
+    stop_recovered.await;
+    stop_blue.await;
+    c.stop.cancel();
 }

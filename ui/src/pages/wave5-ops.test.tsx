@@ -135,7 +135,8 @@ describe("the contract the mocks check for the wave-5 endpoints (test/contract.t
     const identity = (p: string) => (p === "/identity" ? { lanca_zones: ["home.arpa"] } : undefined);
     const doc = W5["GET /config/export"] as { configuration: { settings: Rec } };
     expect(contractViolations("PUT", "/config/export", q(), doc, identity)).toEqual([]);
-    expect(contractViolations("PUT", "/config/export", q(), { ...doc, format_version: 2 }, identity)).toEqual([expect.stringMatching(/422 the document is from a newer release/)]);
+    expect(contractViolations("PUT", "/config/export", q(), { ...doc, format_version: 2 }, identity)).toEqual([]);
+    expect(contractViolations("PUT", "/config/export", q(), { ...doc, format_version: 3 }, identity)).toEqual([expect.stringMatching(/422 the document is from a newer release/)]);
     expect(contractViolations("PUT", "/config/export", q(), { ...doc, configuration: { ...doc.configuration, settings: { ...doc.configuration.settings, "lanca.zones": ["example.arpa"] } } }, identity)).toEqual([
       expect.stringMatching(/422 the document's lanca\.zones differ/),
     ]);

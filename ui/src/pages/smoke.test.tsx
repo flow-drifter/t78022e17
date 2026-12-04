@@ -44,6 +44,7 @@ const PAGES: [string, string | RegExp][] = [
   ["/settings?tab=lanca", "LAN CA"],
   ["/system", "Status"],
   ["/secrets", "Secrets"],
+  ["/proxies", "Proxies"],
   ["/history", "History"],
   ["/browser-extension", "Browser extension"],
   ["/settings", "Settings"],

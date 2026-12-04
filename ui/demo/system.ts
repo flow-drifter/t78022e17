@@ -273,7 +273,7 @@ export function withSystem(inner: Inner): Inner {
 
     if (method === "PUT" && path === "/config/export") {
       const doc = body as { format_version?: unknown; configuration?: { settings?: Rec; secrets?: { name: string; value?: string }[] } } | undefined;
-      if (!doc || typeof doc !== "object" || doc.format_version !== 1 || !doc.configuration) return refuse(422, "invalid", "the document is not a config export this core reads (format_version 1)");
+      if (!doc || typeof doc !== "object" || (doc.format_version !== 1 && doc.format_version !== 2) || !doc.configuration) return refuse(422, "invalid", "the document is not a config export this core reads (format_version 1 or 2)");
       // What the demo restores: the settings and the secrets' names. The rest of its data stays seeded.
       // A name with a value takes it; one without keeps its stored value; no other stored value survives.
       st.secrets = (doc.configuration.secrets ?? []).map((x) => ({ name: x.name, has_value: typeof x.value === "string" || st.secrets.some((y) => y.name === x.name && y.has_value) }));

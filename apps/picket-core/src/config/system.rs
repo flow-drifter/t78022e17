@@ -156,6 +156,7 @@ pub fn default_profile() -> ProfileDef {
 /// (`cloudflare-dns.com`, `/dns-query`), all operated by `cloudflare` (edge.md §6).
 pub fn cloudflare_upstreams() -> Vec<UpstreamDef> {
     let dot = |id: &str, ip: &str| UpstreamDef {
+        proxy: DirectConnection,
         id: id.into(),
         name: format!("Cloudflare DoT {ip}"),
         protocol: UpstreamProtocol::Dot,
@@ -172,6 +173,7 @@ pub fn cloudflare_upstreams() -> Vec<UpstreamDef> {
         dot("cf-dot-3", "2606:4700:4700::1111"),
         dot("cf-dot-4", "2606:4700:4700::1001"),
         UpstreamDef {
+            proxy: DirectConnection,
             id: "cf-doh".into(),
             name: "Cloudflare DoH 1.1.1.1".into(),
             protocol: UpstreamProtocol::Doh,
@@ -187,6 +189,7 @@ pub fn cloudflare_upstreams() -> Vec<UpstreamDef> {
 
 pub fn cloudflare_group() -> UpstreamGroupDef {
     UpstreamGroupDef {
+        proxy: DirectConnection,
         id: CLOUDFLARE_GROUP.into(),
         name: "Cloudflare".into(),
         upstreams: cloudflare_upstreams().into_iter().map(|u| u.id).collect(),

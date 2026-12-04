@@ -423,9 +423,13 @@ struct Trained {
 }
 
 async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &mut Release) -> Result<()> {
-    let pdef = state
+    let (pdef, generations) = state
         .feeds
-        .provider_def(provider)
+        .with(|i| {
+            let p = i.providers.get(provider)?;
+            Some((p.def.clone()?, p.generations))
+        })
+        .flatten()
         .ok_or_else(|| anyhow!("no feed provider {provider:?}"))?;
     if !pdef.enabled {
         return Ok(());
@@ -515,7 +519,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     // deletion committed after the runtime loaded `pdef` voids the check; the reload that
     // follows runs what comes next.
     let (provider_gen, list_gen) = match &stored {
-        Some(sp) if sp.is(&pdef) => (sp.source_gen, sp.list_gen),
+        Some(sp) if sp.source_gen == generations.source && sp.is(&pdef) => (sp.source_gen, sp.list_gen),
         _ => {
             void(state, provider);
             return Ok(());
@@ -529,7 +533,13 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .is_some_and(|s| s.provider == f.provider && s.file == f.file)
     });
     let started = tokio::time::Instant::now();
-    let prepared = prepare(state, &pdef, &pstate).await;
+    #[cfg(feature = "testkit")]
+    state
+        .feeds
+        .sqs
+        .checkpoint(super::sqs::PausePoint::BeforeCheckRoute)
+        .await;
+    let prepared = prepare(state, &pdef, &pstate, generations.route).await;
     let (ctx, cfg, redactor) = match prepared {
         Ok(p) => p,
         Err(e) => {
@@ -1286,9 +1296,20 @@ async fn prepare(
     state: &SharedState,
     pdef: &FeedProviderDef,
     pstate: &store::ProviderState,
+    revision: super::proxy::RouteRevision,
 ) -> Result<(Ctx, Value, picket_lookup::secrets::Redactor)> {
     let settings = state.settings();
-    let http = state.feeds.http(&settings.resolver)?;
+    let http = state
+        .feeds
+        .provider_http(
+            state,
+            &pdef.id,
+            super::proxy::Selection::Check {
+                proxy: pdef.proxy.clone(),
+                revision,
+            },
+        )
+        .await?;
     let max = u64::from(settings.feeds.max_download_mib) * 1024 * 1024;
     let staging = state.data_dir.join("staging");
     // Secrets resolved just before the call (providers.md §2), redacted from every message.
@@ -2004,7 +2025,7 @@ pub async fn choose_ks(state: &SharedState) {
         if state
             .feeds
             .provider_def(&p.id)
-            .is_none_or(|d| d.module != p.module || d.config != p.config)
+            .is_none_or(|d| d.module != p.module || d.config != p.config || d.proxy != p.proxy)
         {
             continue;
         }

@@ -42,8 +42,9 @@
 //!   message and error, the message count, the failing streaks and the recent message ids.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use jiff::Timestamp;
 use rusqlite::OptionalExtension;
@@ -97,6 +98,9 @@ pub enum PausePoint {
     ReloadWaiting,
     TaskEnding,
     TaskExited,
+    BeforeDelete,
+    BeforeCheckRoute,
+    BeforeGithubDiscoveryRoute,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,
@@ -109,9 +113,46 @@ type Pause = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+/// A route revision wakes an affected poller even during receive backoff. An external
+/// secret source is re-read for every network operation independently of this revision.
+#[derive(PartialEq)]
+struct PollSelection {
+    owner: Arc<PollOwner>,
+    proxy_revision: i64,
+}
+
+/// The persisted identity that owns the queue requests and their results. The route may
+/// change while this owner remains active.
+#[derive(PartialEq)]
+pub(super) struct PollOwner {
+    provider: String,
+    trigger: Trigger,
+    creation_gen: Option<i64>,
+    trigger_gen: i64,
+}
+
+impl PollOwner {
+    pub(super) fn is_current(&self, db: &rusqlite::Connection) -> anyhow::Result<bool> {
+        let trigger: Option<String> = db
+            .query_row(
+                "SELECT f.trigger_json FROM feed_providers f
+                 LEFT JOIN feed_provider_state s ON s.provider_id = f.id
+                 WHERE f.id = ?1 AND f.enabled AND s.creation_gen IS ?2 AND coalesce(s.trigger_gen, 0) = ?3",
+                rusqlite::params![self.provider, self.creation_gen, self.trigger_gen],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(trigger) = trigger else {
+            return Ok(false);
+        };
+        Ok(serde_json::from_str::<Trigger>(&trigger)? == self.trigger)
+    }
+}
+
 /// One provider's long-poll task.
 struct Task {
-    trigger: Trigger,
+    selection: PollSelection,
+    route: watch::Sender<i64>,
     cancel: CancellationToken,
     generation: u64,
     handle: tokio::task::JoinHandle<()>,
@@ -199,15 +240,27 @@ pub async fn sync(state: &SharedState) {
     let lock = tasks.observe_lock(lock, PausePoint::SyncWaiting);
     let mut m = lock.await;
     // The feeds lock is taken inside the task map's; nothing takes them the other way round.
-    let wanted: HashMap<String, Trigger> = state
+    let wanted: HashMap<_, _> = state
         .feeds
         .with(|i| {
             i.providers
                 .iter()
                 .filter_map(|(id, p)| {
                     let d = p.def.as_ref()?;
-                    (d.enabled && matches!(d.trigger, Trigger::Sqs { .. }))
-                        .then(|| (id.clone(), d.trigger.clone()))
+                    (d.enabled && matches!(d.trigger, Trigger::Sqs { .. })).then(|| {
+                        (
+                            id.clone(),
+                            PollSelection {
+                                owner: Arc::new(PollOwner {
+                                    provider: id.clone(),
+                                    trigger: d.trigger.clone(),
+                                    creation_gen: p.generations.route.creation_gen,
+                                    trigger_gen: p.generations.trigger,
+                                }),
+                                proxy_revision: p.generations.route.proxy_gen,
+                            },
+                        )
+                    })
                 })
                 .collect()
         })
@@ -216,13 +269,20 @@ pub async fn sync(state: &SharedState) {
     tasks.checkpoint(PausePoint::SyncRead).await;
     m.retain(|id, t| {
         // A task that ended by itself is started again below while it is wanted.
-        let keep = wanted.get(id) == Some(&t.trigger) && !t.handle.is_finished();
-        if !keep {
-            t.cancel.cancel();
+        if let Some(next) = wanted.get(id)
+            && t.selection.owner == next.owner
+            && !t.handle.is_finished()
+        {
+            if t.selection.proxy_revision != next.proxy_revision {
+                t.selection.proxy_revision = next.proxy_revision;
+                t.route.send_replace(next.proxy_revision);
+            }
+            return true;
         }
-        keep
+        t.cancel.cancel();
+        false
     });
-    for (id, t) in wanted {
+    for (id, selection) in wanted {
         if m.contains_key(&id) {
             continue;
         }
@@ -232,11 +292,19 @@ pub async fn sync(state: &SharedState) {
             .sqs
             .next_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let handle = spawn_poller(state.clone(), id.clone(), t.clone(), cancel.clone(), generation);
+        let (route, changes) = watch::channel(selection.proxy_revision);
+        let handle = spawn_poller(
+            state.clone(),
+            Arc::clone(&selection.owner),
+            changes,
+            cancel.clone(),
+            generation,
+        );
         m.insert(
             id,
             Task {
-                trigger: t,
+                selection,
+                route,
                 cancel,
                 generation,
                 handle,
@@ -247,19 +315,19 @@ pub async fn sync(state: &SharedState) {
 
 fn spawn_poller(
     s: SharedState,
-    provider: String,
-    trigger: Trigger,
+    owner: Arc<PollOwner>,
+    changes: watch::Receiver<i64>,
     cancel: CancellationToken,
     generation: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let gone = poll(s.clone(), provider.clone(), trigger.clone(), cancel.clone()).await;
+        let gone = poll(s.clone(), Arc::clone(&owner), cancel.clone(), changes).await;
         if !cancel.is_cancelled() {
             #[cfg(feature = "testkit")]
             s.feeds.sqs.checkpoint(PausePoint::TaskEnding).await;
-            s.feeds.sqs.ended(&provider, generation).await;
+            s.feeds.sqs.ended(&owner.provider, generation).await;
             if gone {
-                restart_if_back(&s, &provider, &trigger).await;
+                restart_if_back(&s, owner).await;
             }
         }
         #[cfg(feature = "testkit")]
@@ -271,27 +339,12 @@ fn spawn_poller(
 /// is already this one again (an edit undone before its reload) starts a task at once: the
 /// reload that brought it back may have run while the ending task was still registered. Any
 /// other stored trigger waits for its own reload, which starts its task.
-async fn restart_if_back(state: &SharedState, provider: &str, t: &Trigger) {
-    let p = provider.to_string();
-    let stored: Option<String> = state
+async fn restart_if_back(state: &SharedState, owner: Arc<PollOwner>) {
+    if state
         .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(
-                c.query_row(
-                    "SELECT trigger_json FROM feed_providers WHERE id = ?1",
-                    [&p],
-                    |r| r.get(0),
-                )
-                .optional()?,
-            )
-        })
+        .read(move |db| owner.is_current(db))
         .await
-        .ok()
-        .flatten();
-    if stored
-        .and_then(|j| serde_json::from_str::<Trigger>(&j).ok())
-        .as_ref()
-        == Some(t)
+        .unwrap_or(false)
     {
         sync(state).await;
     }
@@ -464,13 +517,15 @@ impl Pending {
 /// Runs a cancellable delete round and records what it means for the delete streak.
 async fn delete_messages(
     state: &SharedState,
-    provider: &str,
+    owner: &Arc<PollOwner>,
     queue: &str,
     cancel: &CancellationToken,
     pending: &mut Pending,
     tried: &[MessageIds],
     client: &aws_sdk_sqs::Client,
 ) -> Recorded {
+    #[cfg(feature = "testkit")]
+    state.feeds.sqs.checkpoint(PausePoint::BeforeDelete).await;
     let Some(round) = cancel
         .run_until_cancelled(client::delete_all(client, queue, tried))
         .await
@@ -480,8 +535,8 @@ async fn delete_messages(
     #[cfg(feature = "testkit")]
     state.feeds.sqs.checkpoint(PausePoint::DeleteComplete).await;
     match pending.settle(tried, &round, state.clock.instant()) {
-        Streak::Ended => record(state, provider, queue, cancel, Event::DeleteDone).await,
-        Streak::Failing(msg) => record(state, provider, queue, cancel, Event::DeleteFailed(&msg)).await,
+        Streak::Ended => record(state, owner, cancel, Event::DeleteDone).await,
+        Streak::Failing(msg) => record(state, owner, cancel, Event::DeleteFailed(&msg)).await,
         Streak::Unchanged => Recorded::Stored,
     }
 }
@@ -525,20 +580,20 @@ enum Recorded {
 /// (in one transaction), unless the task was stopped (`cancel`).
 async fn record(
     state: &SharedState,
-    provider: &str,
-    queue: &str,
+    owner: &Arc<PollOwner>,
     cancel: &CancellationToken,
     ev: Event<'_>,
 ) -> Recorded {
     let now = state.clock.now();
-    let queue = queue.to_string();
+    let provider = &owner.provider;
+    let owner = Arc::clone(owner);
     let cancel = cancel.clone();
     let threshold = state
         .settings()
         .alerts
         .threshold(crate::alerts::delayed::FEED_PROVIDER_TRIGGER_DOWN);
     let alerts = state.alerts.clone();
-    let p = provider.to_string();
+
     let (ids, err, start): (Vec<String>, Option<String>, Option<String>) = match &ev {
         Event::Nudge(ids) => (ids.to_vec(), None, None),
         Event::ReceiveFailed(e) | Event::DeleteFailed(e) => (vec![], Some(e.to_string()), None),
@@ -563,23 +618,14 @@ async fn record(
             // writer runs one transaction at a time, and whoever stops a task cancels it before
             // it ends the trigger state (`sqs::sync` before [`trigger_left`]), so a result of a
             // request still in flight never lands after that (README §2 Alerts).
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || !owner.is_current(&tx)? {
                 return Ok::<_, anyhow::Error>(false);
             }
-            // Still this provider with this queue (a trigger edit or a deletion).
-            let trigger: Option<String> = tx
-                .query_row("SELECT trigger_json FROM feed_providers WHERE id = ?1", [&p], |r| r.get(0))
-                .optional()?;
-            let mine = trigger
-                .and_then(|t| serde_json::from_str::<Trigger>(&t).ok())
-                .is_some_and(|t| matches!(t, Trigger::Sqs { ref queue_url, .. } if *queue_url == queue));
-            if !mine {
-                return Ok(false);
-            }
-            super::store::ensure_provider_state(&tx, &p)?;
+            let p = &owner.provider;
+            super::store::ensure_provider_state(&tx, p)?;
             let cur: Option<String> = tx.query_row(
                 "SELECT trigger_state_json FROM feed_provider_state WHERE provider_id = ?1",
-                [&p],
+                [p],
                 |r| r.get(0),
             )?;
             let mut st: TriggerState = cur.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -668,6 +714,31 @@ async fn record(
     }
 }
 
+/// Record a successful receive before any delete. Only newly seen messages wake the
+/// provider, and only after their nudge is durable.
+async fn record_received(
+    state: &SharedState,
+    owner: &Arc<PollOwner>,
+    cancel: &CancellationToken,
+    messages: &[MessageIds],
+    seen: &VecDeque<String>,
+) -> Recorded {
+    let new_ids: Vec<String> = messages
+        .iter()
+        .filter(|message| !seen.contains(&message.id))
+        .map(|message| message.id.clone())
+        .collect();
+    if new_ids.is_empty() {
+        return record(state, owner, cancel, Event::ReceiveOk).await;
+    }
+    let outcome = record(state, owner, cancel, Event::Nudge(&new_ids)).await;
+    if outcome == Recorded::Stored {
+        tracing::info!(provider = %owner.provider, messages = new_ids.len(), "SQS nudge");
+        state.feeds.want_now(&owner.provider, Cause::Sqs);
+    }
+    outcome
+}
+
 /// The ids already seen and whether a nudge is pending.
 async fn stored(state: &SharedState, provider: &str) -> (VecDeque<String>, bool) {
     let p = provider.to_string();
@@ -725,20 +796,27 @@ async fn creds(state: &SharedState, t: &Trigger) -> Result<Credentials, SqsError
 
 /// One provider's long-poll loop, until it is stopped (`cancel`) or the stored provider is no
 /// longer this trigger (then `true`: [`sync`] starts it again once it is wanted).
-async fn poll(state: SharedState, provider: String, t: Trigger, cancel: CancellationToken) -> bool {
-    let Trigger::Sqs { queue_url, .. } = &t else {
+async fn poll(
+    state: SharedState,
+    owner: Arc<PollOwner>,
+    cancel: CancellationToken,
+    mut route: watch::Receiver<i64>,
+) -> bool {
+    let provider = &owner.provider;
+    let Trigger::Sqs { queue_url, .. } = &owner.trigger else {
         return false;
     };
     let Some((region, _, _)) = crate::config::validate::parse_queue_url(queue_url) else {
         return false;
     };
-    let Some(client) = client::client(&state, region, t.clone()) else {
+    let Some(client) = client::client(&state, Arc::clone(&owner), region) else {
         return false;
     };
     let mut failures = 0u32;
     let mut pending = Pending::default();
+    let mut revision = *route.borrow_and_update();
     tracing::info!(provider = %provider, "SQS trigger polling");
-    if record(&state, &provider, queue_url, &cancel, Event::Start(queue_url)).await == Recorded::Gone {
+    if record(&state, &owner, &cancel, Event::Start(queue_url)).await == Recorded::Gone {
         return true;
     }
     loop {
@@ -747,18 +825,15 @@ async fn poll(state: SharedState, provider: String, t: Trigger, cancel: Cancella
         }
         // Deletes that failed are retried on their own backoff, without holding up receives (a
         // message whose delete keeps failing comes back and is ignored by id meanwhile).
+        let current = *route.borrow_and_update();
+        if revision != current {
+            revision = current;
+            failures = 0;
+            pending.next_try = None;
+        }
         let tried = pending.due(state.clock.instant());
         if !tried.is_empty()
-            && delete_messages(
-                &state,
-                &provider,
-                queue_url,
-                &cancel,
-                &mut pending,
-                &tried,
-                &client,
-            )
-            .await
+            && delete_messages(&state, &owner, queue_url, &cancel, &mut pending, &tried, &client).await
                 == Recorded::Gone
         {
             return true;
@@ -769,12 +844,13 @@ async fn poll(state: SharedState, provider: String, t: Trigger, cancel: Cancella
         let checked = state.feeds.checked.notified();
         tokio::pin!(checked);
         checked.as_mut().enable();
-        let (mut seen, nudged) = stored(&state, &provider).await;
-        if nudged || state.feeds.is_checking(&provider) {
+        let (seen, nudged) = stored(&state, provider).await;
+        if nudged || state.feeds.is_checking(provider) {
             let tick = pending.next_try.map_or(PAUSE_TICK, |t| {
                 t.saturating_duration_since(state.clock.instant()).min(PAUSE_TICK)
             });
             tokio::select! {
+                _ = route.changed() => {}
                 () = &mut checked => {}
                 () = sleep(&state, &cancel, tick.max(Duration::from_millis(50))) => {}
             }
@@ -782,89 +858,55 @@ async fn poll(state: SharedState, provider: String, t: Trigger, cancel: Cancella
         }
         let r = tokio::select! {
             _ = cancel.cancelled() => return false,
+            _ = route.changed() => continue,
             r = client::receive(&client, queue_url) => r,
         };
-        match r {
+        let msgs = match r {
+            Ok(messages) => messages,
             Err(e) => {
                 failures += 1;
-                if record(
-                    &state,
-                    &provider,
-                    queue_url,
-                    &cancel,
-                    Event::ReceiveFailed(&e.to_string()),
-                )
-                .await
+                if record(&state, &owner, &cancel, Event::ReceiveFailed(&e.to_string())).await
                     == Recorded::Gone
                 {
                     return true;
                 }
-                sleep_receive_backoff(&state, &cancel, backoff(failures)).await;
+                sleep_receive_backoff(&state, &cancel, &mut route, backoff(failures)).await;
+                continue;
             }
-            Ok(msgs) => {
-                let new: Vec<String> = msgs
-                    .iter()
-                    .map(|m| m.id.clone())
-                    .filter(|id| !seen.contains(id))
-                    .collect();
-                seen.extend(new.iter().cloned());
-                let stored = if new.is_empty() {
-                    record(&state, &provider, queue_url, &cancel, Event::ReceiveOk).await
-                } else {
-                    record(&state, &provider, queue_url, &cancel, Event::Nudge(&new)).await
-                };
-                match stored {
-                    Recorded::Gone => return true,
-                    Recorded::Failed => {
-                        // The nudge (or the receive) isn't durable: nothing is deleted, so the
-                        // messages come back after their visibility timeout (feed-scheduling.md
-                        // §7: the nudge is recorded before the batch is deleted).
-                        failures += 1;
-                        sleep_receive_backoff(&state, &cancel, backoff(failures)).await;
-                        continue;
-                    }
-                    Recorded::Stored => failures = 0,
-                }
-                if !new.is_empty() {
-                    tracing::info!(provider = %provider, messages = new.len(), "SQS nudge");
-                    state.feeds.want_now(&provider, Cause::Sqs);
-                }
-                // A message whose delete is pending takes its fresh receipt handle and waits for
-                // the pending backoff (feed-scheduling.md §7 Errors); the others are deleted now.
-                let fresh: Vec<MessageIds> = msgs.iter().filter(|m| !pending.refresh(m)).cloned().collect();
-                if !fresh.is_empty() {
-                    if delete_messages(
-                        &state,
-                        &provider,
-                        queue_url,
-                        &cancel,
-                        &mut pending,
-                        &fresh,
-                        &client,
-                    )
-                    .await
-                        == Recorded::Gone
-                    {
-                        return true;
-                    }
-                } else if !msgs.is_empty() {
-                    // The queue handed back only messages whose delete is pending (a visibility
-                    // timeout shorter than the backoff): the next receive waits for their retry,
-                    // at most a long poll's time, so a receive and a core.db write don't loop.
-                    let wait = pending
-                        .next_try
-                        .map_or(Duration::ZERO, |t| {
-                            t.saturating_duration_since(state.clock.instant())
-                        })
-                        .min(Duration::from_secs(u64::from(WAIT_SECONDS)));
-                    let deadline = state.clock.instant() + wait;
-                    #[cfg(feature = "testkit")]
-                    state.feeds.sqs.checkpoint(PausePoint::RedeliveryWait(wait)).await;
-                    cancel
-                        .run_until_cancelled(state.clock.sleep_until(deadline))
-                        .await;
-                }
+        };
+        match record_received(&state, &owner, &cancel, &msgs, &seen).await {
+            Recorded::Gone => return true,
+            Recorded::Failed => {
+                // Leave the messages in SQS so they can return after their visibility timeout.
+                failures += 1;
+                sleep_receive_backoff(&state, &cancel, &mut route, backoff(failures)).await;
+                continue;
             }
+            Recorded::Stored => failures = 0,
+        }
+        // A message whose delete is pending takes its fresh receipt handle and waits for
+        // the pending backoff (feed-scheduling.md §7 Errors); the others are deleted now.
+        let fresh: Vec<MessageIds> = msgs.iter().filter(|m| !pending.refresh(m)).cloned().collect();
+        if !fresh.is_empty() {
+            if delete_messages(&state, &owner, queue_url, &cancel, &mut pending, &fresh, &client).await
+                == Recorded::Gone
+            {
+                return true;
+            }
+        } else if !msgs.is_empty() {
+            // The queue handed back only messages whose delete is pending (a visibility
+            // timeout shorter than the backoff): the next receive waits for their retry,
+            // at most a long poll's time, so a receive and a core.db write don't loop.
+            let wait = pending
+                .next_try
+                .map_or(Duration::ZERO, |t| {
+                    t.saturating_duration_since(state.clock.instant())
+                })
+                .min(Duration::from_secs(u64::from(WAIT_SECONDS)));
+            let deadline = state.clock.instant() + wait;
+            #[cfg(feature = "testkit")]
+            state.feeds.sqs.checkpoint(PausePoint::RedeliveryWait(wait)).await;
+            wait_for_retry(&state, &cancel, &mut route, deadline).await;
         }
     }
 }
@@ -875,13 +917,29 @@ async fn sleep(state: &SharedState, cancel: &CancellationToken, d: Duration) {
         .await;
 }
 
-async fn sleep_receive_backoff(state: &SharedState, cancel: &CancellationToken, d: Duration) {
+async fn sleep_receive_backoff(
+    state: &SharedState,
+    cancel: &CancellationToken,
+    route: &mut watch::Receiver<i64>,
+    d: Duration,
+) {
     let deadline = state.clock.instant() + d;
     #[cfg(feature = "testkit")]
     state.feeds.sqs.checkpoint(PausePoint::ReceiveBackoff).await;
-    cancel
-        .run_until_cancelled(state.clock.sleep_until(deadline))
-        .await;
+    wait_for_retry(state, cancel, route, deadline).await;
+}
+
+async fn wait_for_retry(
+    state: &SharedState,
+    cancel: &CancellationToken,
+    route: &mut watch::Receiver<i64>,
+    deadline: tokio::time::Instant,
+) {
+    tokio::select! {
+        _ = cancel.cancelled() => {},
+        _ = route.changed() => {},
+        () = state.clock.sleep_until(deadline) => {},
+    }
 }
 
 /// A provider's trigger changed away from `sqs`, or the provider was disabled (another queue's

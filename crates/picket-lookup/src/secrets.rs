@@ -193,6 +193,16 @@ type Remembered = (Vec<(String, String)>, Arc<Redactor>);
 
 static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
+/// Apply the diagnostic redactor to credentials resolved for a host-owned transport.
+pub fn remember_values(values: &BTreeMap<String, String>) {
+    remember(
+        &values
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<Vec<_>>(),
+    );
+}
+
 /// Adds `used` to the remembered pairs (bounded: the oldest go first).
 fn remember(used: &[(String, String)]) {
     let mut g = REMEMBERED.lock().unwrap_or_else(|p| p.into_inner());

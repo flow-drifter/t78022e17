@@ -122,16 +122,7 @@ impl Drop for TestServer {
 impl TestServer {
     /// Starts a server for `hosts`, answering every request with `handler`.
     pub async fn start(hosts: &[&str], handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Self {
-        let (root_der, chain, key) = issue(hosts);
-        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("tls versions")
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .expect("test certificate");
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let (root_der, acceptor) = tls_server(hosts);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -281,6 +272,21 @@ async fn serve(
 }
 
 /// A test CA and a leaf for `hosts`, signed by it.
+/// Issue a server certificate and return its test CA and TLS acceptor.
+pub fn tls_server(hosts: &[&str]) -> (Vec<u8>, tokio_rustls::TlsAcceptor) {
+    let (root_der, chain, key) = issue(hosts);
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .expect("test certificate");
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    (root_der, acceptor)
+}
+
 fn issue(
     hosts: &[&str],
 ) -> (
