@@ -406,6 +406,9 @@ fn check_query(mut q: Box<QueryRecord>, ctx: &Context) -> Result<Query, DropReas
             .as_ref()
             .is_none_or(|u| short(&u.group, MAX_ID) && opt_short(&u.upstream, MAX_ID))
         && q.attempt_id.as_deref().is_none_or(is_boot_id)
+        // A record only the transition replay takes names the attempt it is replayed in
+        // (decision record 0043): without one nothing would ever read it.
+        && (!q.transition_only || q.attempt_id.is_some())
         && q.publication_id.is_none_or(|p| p <= i64::MAX as u64);
     if !ok {
         return Err(DropReason::Invalid);
@@ -901,5 +904,21 @@ mod tests {
         assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
         let line = Q.replace(r#""seq":1042"#, r#""seq":18446744073709551615"#);
         assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
+    }
+
+    /// Decision record 0043: a record only the transition replay takes names its attempt.
+    #[test]
+    fn a_transition_only_record_needs_its_attempt() {
+        let c = ctx();
+        let line = Q.replace(r#""answers""#, r#""transition_only":true,"answers""#);
+        assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
+        let line = Q.replace(
+            r#""answers""#,
+            r#""transition_only":true,"attempt_id":"a1b2c3d4e5f60718","answers""#,
+        );
+        let Record::Query(q) = decode_record(line.as_bytes(), &c).unwrap() else {
+            panic!()
+        };
+        assert!(q.q.transition_only);
     }
 }

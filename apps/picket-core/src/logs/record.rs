@@ -119,28 +119,41 @@ const COLUMNS: &[(&str, &str)] = &[
 /// The SELECT that reads records from `events e` (with its version set and answer); append a
 /// `WHERE`/`ORDER BY` clause.
 pub fn select_sql(p: &Partition) -> String {
+    select_sql_from(p, "events")
+}
+
+/// [`select_sql`] over `table`: `events`, or the transition replay's
+/// [`super::partition::TRANSITION_ONLY`], whose rows carry their answer's wire inline (and fall
+/// back to the partition's `answers` when a batch didn't carry it). Every caller but the replay
+/// reads `events`, so a record the query log doesn't keep is never seen elsewhere.
+pub fn select_sql_from(p: &Partition, table: &str) -> String {
     let cols: Vec<String> = COLUMNS
         .iter()
         .map(|(c, d)| {
-            if p.has_column("events", c) {
+            if p.has_column(table, c) {
                 format!("e.\"{c}\"")
             } else {
                 format!("{d} AS \"{c}\"")
             }
         })
         .collect();
-    let vs = if p.has_table("version_sets") && p.has_column("events", "version_set") {
+    let vs = if p.has_table("version_sets") && p.has_column(table, "version_set") {
         "LEFT JOIN version_sets v ON v.id = e.version_set"
     } else {
         "LEFT JOIN (SELECT NULL AS id, NULL AS versions_json, NULL AS blake3) v ON 0"
     };
-    let ans = if p.has_table("answers") && p.has_column("events", "answer_id") {
+    let ans = if p.has_table("answers") && p.has_column(table, "answer_id") {
         "LEFT JOIN answers a ON a.id = e.answer_id"
     } else {
         "LEFT JOIN (SELECT NULL AS id, NULL AS wire) a ON 0"
     };
+    let wire = if p.has_column(table, "answer_wire") {
+        "coalesce(e.answer_wire, a.wire)"
+    } else {
+        "a.wire"
+    };
     format!(
-        "SELECT e.rowid, {}, v.versions_json, v.blake3, a.wire FROM events e {vs} {ans}",
+        "SELECT e.rowid, {}, v.versions_json, v.blake3, {wire} FROM \"{table}\" e {vs} {ans}",
         cols.join(", ")
     )
 }
@@ -224,6 +237,19 @@ pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rec> {
 /// Reads records with `clause` (`WHERE … ORDER BY … LIMIT …`, parameters `params`).
 pub fn load(p: &Partition, clause: &str, params: &[&dyn rusqlite::ToSql]) -> rusqlite::Result<Vec<Rec>> {
     load_conn(&p.conn, &select_sql(p), clause, params)
+}
+
+/// [`load`] from `table` ([`select_sql_from`]); empty when the partition lacks it.
+pub fn load_from(
+    p: &Partition,
+    table: &str,
+    clause: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<Vec<Rec>> {
+    if !p.has_table(table) {
+        return Ok(Vec::new());
+    }
+    load_conn(&p.conn, &select_sql_from(p, table), clause, params)
 }
 
 /// [`load`] with a prepared SELECT on another connection (the read side).

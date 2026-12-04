@@ -11,8 +11,10 @@
 //!   leftover classification, and retention pinning of leftover manifests, configs, bundle heads,
 //!   and verdict-set heads across `EdgesRetention`, `BundleRetention`, and `SetRetention`.
 //! - Retries, `resume`, new `boot` (via `hello` and via newer-boot log batches), `start_from_disk`,
-//!   spooled/late logs after restart, missing revisions (`unavailable`), and `blocked_and_problems`
-//!   zero allow-side coverage reporting.
+//!   spooled/late logs after restart, missing revisions (`unavailable`).
+//! - Records the query log doesn't keep (`transition_only`, decision record 0043): replayed from
+//!   their own partition table under `none` and `blocked_and_problems`, never in `events` or the
+//!   query log, dropped once their window is checked, and bounded per window.
 
 use crate::common;
 
@@ -119,8 +121,8 @@ async fn window_row(s: &Setup, attempt_id: &str) -> Value {
         .read(move |c| {
             let v = c.query_row(
                 "SELECT status, close_reason, checked_count, determined_count, indeterminate_count,
-                        false_block_count, false_allow_count, allow_coverage_zero,
-                        leftover_objects_json, kind
+                        false_block_count, false_allow_count, transition_only_count,
+                        leftover_objects_json, kind, transition_only_over_cap
                  FROM activation_windows
                  WHERE edge_id = ?1 AND attempt_id = ?2",
                 params![edge, aid],
@@ -133,9 +135,10 @@ async fn window_row(s: &Setup, attempt_id: &str) -> Value {
                         "indeterminate_count": r.get::<_, i64>(4)?,
                         "false_blocks": r.get::<_, i64>(5)?,
                         "false_allows": r.get::<_, i64>(6)?,
-                        "allow_coverage_zero": r.get::<_, i64>(7)?,
+                        "transition_only": r.get::<_, i64>(7)?,
                         "leftover_objects": serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap(),
                         "kind": r.get::<_, String>(9)?,
+                        "over_cap": r.get::<_, i64>(10)?,
                     }))
                 },
             )?;
@@ -1283,61 +1286,201 @@ async fn missing_revision_marks_window_unavailable_without_false_alert() {
     assert!(alerts_of_kind(&s, "transition_false_allow").await.is_empty());
 }
 
-/// 11. A profile with `query_log: blocked_and_problems` sets `allow_coverage_zero` on the
-/// window row and names the profile in alert details.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn blocked_and_problems_profile_reports_zero_allow_coverage() {
-    let s = Setup::new(None).await;
-    manual_feed(&s.c, "f-allow", json!({"category": "privacy"})).await;
-    save(&s.c, "f-allow", "||ok.ads.example^\n").await;
-    put_entity(
-        &s.c,
-        "bundles",
-        "allow-b",
-        json!({"id": "allow-b", "name": "allow-b", "purpose": "allow", "feeds": [{"feed": "f-allow"}]}),
+/// A `q` record only the transition replay takes (decision record 0043).
+#[expect(clippy::too_many_arguments, reason = "test query record builder")]
+fn t_only(
+    s: &Setup,
+    boot: &str,
+    seq: u64,
+    at: Timestamp,
+    profile: &str,
+    qname: &str,
+    decision: &str,
+    reason: Value,
+    attempt_id: &str,
+) -> Value {
+    let mut r = q_with(s, boot, seq, at, profile, qname, decision, reason, Some(attempt_id));
+    r["transition_only"] = json!(true);
+    r
+}
+
+/// Rows of `table` in the partition of `at` for `attempt_id`.
+fn part_rows(s: &Setup, at: Timestamp, table: &str, attempt_id: &str) -> i64 {
+    s.part(
+        at,
+        &format!("SELECT count(*) FROM {table} WHERE attempt_id = '{attempt_id}'"),
     )
-    .await;
-    build(&s.c, "allow-b").await.unwrap();
+}
+
+/// Two published revisions that both block `ads.example` and differ elsewhere, with profile `pid`
+/// blocking through b1 and keeping `query_log`.
+async fn two_revisions(s: &Setup, pid: &str, query_log: &str) -> (String, String) {
     put_entity(
         &s.c,
         "profiles",
-        "p-bap",
-        json!({
-            "id": "p-bap",
-            "name": "p-bap",
-            "allow": ["allow-b"],
-            "block": ["b1"],
-            "query_log": "blocked_and_problems"
-        }),
+        pid,
+        json!({"id": pid, "name": pid, "block": ["b1"], "query_log": query_log}),
     )
     .await;
-    let (obj_o, _) = publish_now(&s).await;
-    save(&s.c, "f-sec", "||ads.example^\n||bap2.example^\n").await;
-    build(&s.c, "b1").await.unwrap();
-    let (obj_t, _) = publish_next(&s, &obj_o).await;
+    let (obj_o, _) = publish_now(s).await;
+    save(&s.c, "f-sec", "||ads.example^\n||tracker.example^\n||extra.example^\n").await;
+    build(&s.c, "b1").await.expect("b1 T");
+    let (obj_t, _) = publish_next(s, &obj_o).await;
+    (obj_o, obj_t)
+}
 
+fn window_events(boot: &str, start: u64, end: u64, t0: Timestamp, aid: &str, o: &str, t: &str) -> [Value; 2] {
+    [
+        ev(boot, start, t0, "activation_started", json!({"attempt_id": aid, "previous_object": o, "target_object": t, "seq_start": start})),
+        ev(boot, end, t0 + jiff::SignedDuration::from_millis(50), "activation_completed", json!({"attempt_id": aid, "previous_object": o, "target_object": t, "seq_start": start, "seq_end": end})),
+    ]
+}
+
+/// #32 (decision record 0043): with `query_log: none` the edge sends a window's queries as
+/// transition-only records. Core replays them, so a false allow raises `transition_false_allow`
+/// (its evidence copies the record), but keeps them only in the partition's `transition_only`
+/// table: never `events`, so never the query log, and the rows go once the window is checked. A
+/// late record re-opens the window, is checked under a fresh rowid, and goes in turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
+    let s = Setup::new(None).await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
     let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
-    let aid = "bbbbbbbbbbbbbbbb";
+    let aid = "3333333333333333";
+    let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
+    let [start, end] = window_events("boot-1", 30, 33, t0, aid, &obj_o, &obj_t);
     s.post(vec![
-        ev("boot-1", 10, t0, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10})),
-        q_with(&s, "boot-1", 11, t0, "p-bap", "ok.ads.example", "block", json!({"step": 3, "bundle": "b1", "key": "ads.example", "kind": "subs", "stage": "query"}), Some(aid)),
-        ev("boot-1", 12, t0, "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10, "seq_end": 12})),
+        start,
+        t_only(&s, "boot-1", 31, ms(4), "p-none", "ads.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 32, ms(6), "p-none", "fine.example", "allow", Value::Null, aid),
+        end,
     ])
     .await;
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 2);
+    assert_eq!(part_rows(&s, t0, "events", aid), 0, "the query log keeps none");
     s.drain().await;
 
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
-    assert_eq!(w["allow_coverage_zero"], 1, "{w}");
-    let fb = alerts_of_kind(&s, "transition_false_block").await;
-    assert_eq!(fb.len(), 1, "{fb:?}");
-    assert_eq!(fb[0].2["allow_coverage_zero"], true, "{}", fb[0].2);
-    assert_eq!(
-        fb[0].2["allow_coverage_zero_profiles"],
-        json!(["p-bap"]),
-        "{}",
-        fb[0].2
-    );
+    assert_eq!(w["checked_count"], 2, "{w}");
+    assert_eq!(w["determined_count"], 2, "{w}");
+    assert_eq!(w["false_allows"], 1, "{w}");
+    assert_eq!(w["transition_only"], 2, "{w}");
+    let fa = alerts_of_kind(&s, "transition_false_allow").await;
+    assert_eq!(fa.len(), 1, "{fa:?}");
+    let (alert_id, _, details) = &fa[0];
+    assert_eq!(details["false_allows"], 1, "{details}");
+    assert_eq!(details["over_cap"], 0, "{details}");
+    for gone in ["allow_coverage_zero", "allow_coverage_zero_profiles", "logging_off_profiles"] {
+        assert!(details.get(gone).is_none(), "{gone}: {details}");
+    }
+    assert_eq!(evidence_rules_count(&s).await, 0);
+    let ev_view = evidence_of(&s, *alert_id).await;
+    let items = ev_view["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{ev_view}");
+    assert_eq!(items[0]["qname"], "ads.example");
+    assert_eq!(items[0]["seq"], 31);
+
+    // Checked: the rows go; nothing reached the query log.
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 0, "dropped once checked");
+    let (st, logs) = get(&s.c, "/logs?profile=p-none").await;
+    assert_eq!(st, 200, "{logs}");
+    assert_eq!(logs["items"].as_array().map(Vec::len), Some(0), "{logs}");
+    let (st, devices) = get(&s.c, "/devices?profile=p-none").await;
+    assert_eq!(st, 200, "{devices}");
+    assert_eq!(devices["items"].as_array().map(Vec::len), Some(0), "{devices}");
+
+    // A late record: the window is checked again, the new row (a fresh rowid past the cursor,
+    // though the rows before it were deleted) is replayed and then dropped.
+    s.post(vec![t_only(&s, "boot-1", 34, ms(8), "p-none", "ads.example", "allow", Value::Null, aid)])
+        .await;
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 1);
+    s.drain().await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["status"], "checked", "{w}");
+    assert_eq!(w["checked_count"], 3, "{w}");
+    assert_eq!(w["false_allows"], 2, "{w}");
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 0);
+    // A resent batch stores nothing twice and leaves the count alone.
+    s.post(vec![t_only(&s, "boot-1", 34, ms(8), "p-none", "ads.example", "allow", Value::Null, aid)])
+        .await;
+    s.drain().await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["transition_only"], 3, "{w}");
+}
+
+/// #32: under `blocked_and_problems` a block is a kept record and an allowed answer a
+/// transition-only one; the replay checks both, so the allow side is covered too, and the alert
+/// carries no coverage flags.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_and_problems_profile_replays_its_unlogged_allows() {
+    let s = Setup::new(None).await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-bap", "blocked_and_problems").await;
+    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let aid = "bbbbbbbbbbbbbbbb";
+    let [start, end] = window_events("boot-1", 10, 13, t0, aid, &obj_o, &obj_t);
+    s.post(vec![
+        start,
+        q_with(&s, "boot-1", 11, t0, "p-bap", "x.tracker.example", "block", json!({"step": 3, "bundle": "b1", "key": "tracker.example", "kind": "subs", "stage": "query"}), Some(aid)),
+        t_only(&s, "boot-1", 12, t0, "p-bap", "ads.example", "allow", Value::Null, aid),
+        end,
+    ])
+    .await;
+    assert_eq!(part_rows(&s, t0, "events", aid), 1);
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 1);
+    s.drain().await;
+
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["status"], "checked", "{w}");
+    assert_eq!(w["checked_count"], 2, "{w}");
+    assert_eq!(w["false_blocks"], 0, "{w}");
+    assert_eq!(w["false_allows"], 1, "{w}");
+    let fa = alerts_of_kind(&s, "transition_false_allow").await;
+    assert_eq!(fa.len(), 1, "{fa:?}");
+    assert!(fa[0].2.get("allow_coverage_zero").is_none(), "{}", fa[0].2);
+    assert_eq!(part_rows(&s, t0, "events", aid), 1, "the kept record stays");
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 0);
+}
+
+/// #32: a window keeps at most the bound of transition-only records; the rest are counted, not
+/// stored, and reported as checked and indeterminate (`over_cap`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transition_only_records_past_the_bound_count_as_indeterminate() {
+    let s = Setup::new(None).await;
+    s.c.state.logs.set_transition_only_cap(2);
+    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let aid = "4444444444444444";
+    let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
+    let [start, end] = window_events("boot-1", 40, 45, t0, aid, &obj_o, &obj_t);
+    // Before the window exists (its start in a later batch): counted on its query bounds.
+    s.post(vec![
+        t_only(&s, "boot-1", 41, ms(1), "p-none", "ads.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 42, ms(2), "p-none", "fine.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 43, ms(3), "p-none", "more.example", "allow", Value::Null, aid),
+    ])
+    .await;
+    s.post(vec![
+        start,
+        t_only(&s, "boot-1", 44, ms(4), "p-none", "last.example", "allow", Value::Null, aid),
+        end,
+    ])
+    .await;
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 2);
+    s.drain().await;
+
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["status"], "checked", "{w}");
+    assert_eq!(w["transition_only"], 2, "{w}");
+    assert_eq!(w["over_cap"], 2, "{w}");
+    assert_eq!(w["false_allows"], 1, "{w}");
+    let fa = alerts_of_kind(&s, "transition_false_allow").await;
+    assert_eq!(fa.len(), 1, "{fa:?}");
+    let d = &fa[0].2;
+    assert_eq!(d["over_cap"], 2, "{d}");
+    assert_eq!(d["checked"], 4, "replayed and over the bound: {d}");
+    assert_eq!(d["indeterminate"], 2, "{d}");
+    assert_eq!(d["determined"], 2, "{d}");
 }
 
 /// 12. When a client's profile assignment changes between `O` and `T`, each endpoint replays the

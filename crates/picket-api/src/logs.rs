@@ -657,6 +657,12 @@ pub struct QueryRecord {
     /// outside the published manifest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temp_allowed: bool,
+    /// True when the profile's `query_log` doesn't keep the record and it goes only to core's
+    /// transition replay check (decision record 0043): the edge sends every query served during
+    /// an activation attempt (`attempt_id` set) whatever the query log says. Core keeps such a
+    /// record where nothing searches it and drops it once its window is checked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transition_only: bool,
 }
 
 impl QueryRecord {

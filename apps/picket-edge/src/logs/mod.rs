@@ -169,7 +169,9 @@ pub fn classify_query(q: &QueryRecord) -> Class {
 /// Whether a profile's `query_log` admits a `q` record (edge.md §11): `all` everything,
 /// `blocked_and_problems` only blocks, rewrites, REFUSED, answers the firewall replaced by SERVFAIL
 /// (`fw.servfail`), lookup failures and unchecked cold lookups, `none` nothing. The query
-/// pipeline ([`crate::dns::pipeline`]) calls this before emitting.
+/// pipeline ([`crate::dns::pipeline`]) calls this before emitting. A record it doesn't admit still
+/// goes, marked `transition_only`, when an activation attempt's snapshot served the query: core's
+/// transition replay checks every one of those (decision record 0043).
 pub fn query_admitted(level: QueryLog, q: &QueryRecord) -> bool {
     match level {
         QueryLog::All => true,
@@ -967,6 +969,7 @@ pub(crate) mod tests {
             attempt_id: None,
             publication_id: None,
             temp_allowed: false,
+            transition_only: false,
         }
     }
 

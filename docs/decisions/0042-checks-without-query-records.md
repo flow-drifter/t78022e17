@@ -29,7 +29,9 @@ record of their own that carries only what the checks use.
   views, traffic alerts other than a provider's `category_answered`, the DNSSEC audit, trials and
   alert evidence. The checks are processing, not logging: turning the query log down doesn't turn them
   off, and they have no opt-in of their own. The UI's help says what core still gets (name, type
-  and profile, never the device) and keeps (Consequences below) for queries it doesn't log.
+  and profile, never the device) and keeps (Consequences below) for queries it doesn't log; during
+  a rule update the transition replay gets more, the device's address included (decision record
+  0043).
 
 - **Derived checks** (`lookups::profile_checks`, rendered as `EdgeConfig.checks`, profile →
   `{allowed_late, answers, retries}`): `allowed_late` lists the query types core's lookups take,
@@ -104,3 +106,7 @@ record of their own that carries only what the checks use.
   `count` adds up every raise's answers.
 - The UI shows the alert-detail state "evidence not retained" and the `log_checks` series
   (ui/API-NEEDS.md A-52).
+- The transition replay (#153 §4) is a check too, and was left reading only kept records: decision
+  record 0043 sends it every query of an activation attempt, with the client, as `transition_only`
+  `q` records it alone reads and drops once checked. During an update the edge therefore sends more
+  than the `check` records above for a profile that doesn't log.

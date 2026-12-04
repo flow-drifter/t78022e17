@@ -6,7 +6,9 @@
 //! - **Durability:** partitions run `synchronous=FULL`, so a store returns only once the batch is
 //!   durable; the ack follows (core.md §6).
 //! - **Dedupe:** `events` is keyed on (edge, boot, seq) (`INSERT OR IGNORE`); `answers` on `id`,
-//!   stored in the partition of each record that references it ([`StoreJob`]).
+//!   stored in the partition of each record that references it ([`StoreJob`]). A record only the
+//!   transition replay takes goes to [`super::partition::TRANSITION_ONLY`] instead, keyed the same
+//!   way, with its answer's wire in its own row and nothing in `answers` (decision record 0043).
 //! - **Failures:** a batch that fails to store is retried record by record; a record that still
 //!   fails is dropped and counted. A failure that isn't the record's (disk full, I/O, a locked or
 //!   unreadable file) is returned as [`StoreError::System`], and the edge retries the batch.
@@ -79,6 +81,9 @@ pub struct EventRow {
     pub publication_id: Option<i64>,
     /// True when a response-stage temporary allow decided an item of this query (#153 §4).
     pub temp_allowed: bool,
+    /// Only the transition replay takes it (decision record 0043): it goes to
+    /// [`super::partition::TRANSITION_ONLY`], not `events`.
+    pub transition_only: bool,
 }
 
 /// One partition's share of a batch.
@@ -392,8 +397,15 @@ fn sys(e: rusqlite::Error) -> StoreError {
 }
 
 enum RowOutcome {
-    Inserted { missing: bool, traced: bool },
-    Duplicate { traced: bool },
+    Inserted {
+        missing: bool,
+        traced: bool,
+    },
+    Duplicate {
+        traced: bool,
+    },
+    /// The partition lacks the record's table (an older release made it): not stored.
+    NoTable,
 }
 
 impl StoreOutcome {
@@ -409,6 +421,10 @@ impl StoreOutcome {
                 self.duplicate_indices.push(index);
                 traced
             }
+            RowOutcome::NoTable => {
+                self.failed += 1;
+                false
+            }
         };
         if traced {
             self.retained_traces.push(index);
@@ -416,11 +432,128 @@ impl StoreOutcome {
     }
 }
 
+/// The partition's id of `row`'s version set, inserting it when new.
+fn version_set_id(o: &mut Open, row: &EventRow) -> rusqlite::Result<i64> {
+    if let Some(id) = o.version_sets.get(&row.versions_blake3) {
+        return Ok(*id);
+    }
+    let p = &o.part;
+    p.insert(
+        "version_sets",
+        &[
+            ("blake3", &row.versions_blake3),
+            ("versions_json", &row.versions_json),
+        ],
+        true,
+    )?;
+    let id: i64 = p.conn.query_row(
+        "SELECT id FROM version_sets WHERE blake3 = ?1",
+        [&row.versions_blake3],
+        |r| r.get(0),
+    )?;
+    if o.version_sets.len() >= VERSION_SET_CACHE {
+        o.version_sets.clear();
+    }
+    o.version_sets.insert(row.versions_blake3.clone(), id);
+    Ok(id)
+}
+
+/// Stores a record only the transition replay takes (decision record 0043) in
+/// [`super::partition::TRANSITION_ONLY`]: the `events` columns the replay reads, its answer's
+/// wire in the row (so the row's deletion takes it), no waterfall and nothing in `answers`. A
+/// partition without the table (made by an older release) keeps none: the record is dropped and
+/// counted as failed.
+fn insert_transition_row(
+    o: &mut Open,
+    row: &EventRow,
+    answers: &HashMap<String, Vec<u8>>,
+) -> rusqlite::Result<RowOutcome> {
+    use super::partition::TRANSITION_ONLY;
+    if !o.part.has_table(TRANSITION_ONLY) {
+        return Ok(RowOutcome::NoTable);
+    }
+    if o.part
+        .conn
+        .prepare_cached("SELECT 1 FROM transition_only WHERE edge_id=?1 AND boot=?2 AND seq=?3")?
+        .exists(rusqlite::params![row.edge_id, row.boot, row.seq])?
+    {
+        return Ok(RowOutcome::Duplicate { traced: false });
+    }
+    let vs_id = version_set_id(o, row)?;
+    let p = &o.part;
+    let answer_wire = row.answer_id.as_ref().and_then(|aid| answers.get(aid));
+    let answer_missing = match (&row.answer_id, answer_wire) {
+        (Some(aid), None) => !p
+            .conn
+            .prepare_cached("SELECT 1 FROM answers WHERE id = ?1")?
+            .exists([aid])?,
+        _ => false,
+    };
+    let truncated = row.truncated as i64;
+    let tc = row.tc as i64;
+    let do_ = row.client_do as i64;
+    let missing = answer_missing as i64;
+    let temp_allowed = row.temp_allowed as i64;
+    let values: Vec<(&str, &dyn ToSql)> = vec![
+        ("edge_id", &row.edge_id),
+        ("boot", &row.boot),
+        ("seq", &row.seq),
+        ("ts", &row.ts),
+        ("version_set", &vs_id),
+        ("listener", &row.listener),
+        ("proto", &row.proto),
+        ("client_ip", &row.client_ip),
+        ("device", &row.device),
+        ("profile", &row.profile),
+        ("qname", &row.qname),
+        ("qtype", &row.qtype),
+        ("rcode", &row.rcode),
+        ("decision", &row.decision),
+        ("step", &row.step),
+        ("bundle", &row.bundle),
+        ("rule_key", &row.rule_key),
+        ("match_kind", &row.match_kind),
+        ("stage", &row.stage),
+        ("block_id", &row.block_id),
+        ("reason_json", &row.reason_json),
+        ("answers_json", &row.answers_json),
+        ("targets_json", &row.targets_json),
+        ("truncated", &truncated),
+        ("response", &row.response),
+        ("tc", &tc),
+        ("answer_id", &row.answer_id),
+        ("answer_wire", &answer_wire),
+        ("received_at", &row.received_at),
+        ("age_s", &row.age_s),
+        ("answer_missing", &missing),
+        ("client_do", &do_),
+        ("cname_json", &row.cname_json),
+        ("lookups_json", &row.lookups_json),
+        ("cold_unchecked_json", &row.cold_unchecked_json),
+        ("upstream_json", &row.upstream_json),
+        ("fw_json", &row.fw_json),
+        ("timings_json", &row.timings_json),
+        ("edns_json", &row.edns_json),
+        ("selected", &row.selected),
+        ("attempt_id", &row.attempt_id),
+        ("publication_id", &row.publication_id),
+        ("temp_allowed", &temp_allowed),
+    ];
+    p.insert(TRANSITION_ONLY, &values, false)?;
+    Ok(RowOutcome::Inserted {
+        missing: answer_missing,
+        traced: false,
+    })
+}
+
 fn insert_row(
     o: &mut Open,
     row: &EventRow,
     answers: &HashMap<String, Vec<u8>>,
 ) -> rusqlite::Result<RowOutcome> {
+    if row.transition_only {
+        return insert_transition_row(o, row, answers);
+    }
     let p = &o.part;
     let traced = row.trace_json.is_some() && p.has_column("events", "trace_json");
     let duplicate = if traced {
@@ -436,29 +569,7 @@ fn insert_row(
     {
         return Ok(RowOutcome::Duplicate { traced });
     }
-    let vs_id = match o.version_sets.get(&row.versions_blake3) {
-        Some(id) => *id,
-        None => {
-            p.insert(
-                "version_sets",
-                &[
-                    ("blake3", &row.versions_blake3),
-                    ("versions_json", &row.versions_json),
-                ],
-                true,
-            )?;
-            let id: i64 = p.conn.query_row(
-                "SELECT id FROM version_sets WHERE blake3 = ?1",
-                [&row.versions_blake3],
-                |r| r.get(0),
-            )?;
-            if o.version_sets.len() >= VERSION_SET_CACHE {
-                o.version_sets.clear();
-            }
-            o.version_sets.insert(row.versions_blake3.clone(), id);
-            id
-        }
-    };
+    let vs_id = version_set_id(o, row)?;
     let p = &o.part;
     // The answer goes into this record's partition, whatever its own time (core.md §6).
     let mut answer_missing = false;

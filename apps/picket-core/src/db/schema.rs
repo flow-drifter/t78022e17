@@ -62,9 +62,14 @@ pub struct Schema {
 /// survive a restart if persistence fails. Version 21 retains Core-clock async lookup waterfalls.
 /// Version 22 stores reusable outbound proxies and provider route selections.
 /// Version 23 distinguishes successive SQS triggers with identical settings.
+/// Version 24: the transition replay takes every query of a window whatever the query log keeps
+/// (decision record 0043), so `activation_windows` drops its coverage flags
+/// (`allow_coverage_zero`, `allow_coverage_zero_profiles_json`, `logging_off_profiles_json`) and
+/// counts the transition-only records kept and dropped past the per-window bound, as
+/// `activation_query_bounds` does before the window exists.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 23,
+    version: 24,
     sql: CORE_SQL,
 };
 
@@ -769,6 +774,9 @@ CREATE UNIQUE INDEX edge_events_result ON edge_events(edge_id, result_id) WHERE 
 -- kind: 'attempt', 'resume', 'after_degraded' or 'start_from_disk'.
 -- status: 'open', 'pending', 'checked' or 'unavailable'.
 -- dirty: 1 while new events or late-arriving records for this window await replay.
+-- transition_only_count: records the query log doesn't keep that ingest kept for the replay only
+-- (decision record 0043); transition_only_over_cap: those it dropped past the per-window bound,
+-- reported as indeterminate.
 CREATE TABLE activation_windows (
     edge_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
@@ -803,9 +811,8 @@ CREATE TABLE activation_windows (
     false_allow_count INTEGER NOT NULL DEFAULT 0,
     mixed_state INTEGER NOT NULL DEFAULT 0,
     mixed_state_revisions_json TEXT NOT NULL DEFAULT '[]',
-    allow_coverage_zero INTEGER NOT NULL DEFAULT 0,
-    allow_coverage_zero_profiles_json TEXT NOT NULL DEFAULT '[]',
-    logging_off_profiles_json TEXT NOT NULL DEFAULT '[]',
+    transition_only_count INTEGER NOT NULL DEFAULT 0,
+    transition_only_over_cap INTEGER NOT NULL DEFAULT 0,
     checked_at TEXT,
     PRIMARY KEY (edge_id, attempt_id)
 ) STRICT, WITHOUT ROWID;
@@ -820,6 +827,8 @@ CREATE TABLE activation_query_bounds (
     attempt_id TEXT NOT NULL,
     first_query_at TEXT NOT NULL,
     last_query_at TEXT NOT NULL,
+    transition_only_count INTEGER NOT NULL DEFAULT 0,
+    transition_only_over_cap INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (edge_id, attempt_id)
 ) STRICT, WITHOUT ROWID;
 

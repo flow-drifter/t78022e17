@@ -129,7 +129,10 @@ decides which of the profile's queries core keeps as records, and so what reads 
 log, device and profile views, traffic alerts, the DNSSEC audit, trials and alert evidence. It
 doesn't decide which checks run: after-answer lookups, re-checks, retries and the alerts for answers
 a lookup provider marks bad take the queries they need under every choice (decision record 0042,
-#21). Checks are processing, not logging.
+#21), and the check of a rule update takes every query served during it (decision record 0043,
+#32). Checks are processing, not logging. The field's help says so: "Checks always receive what
+they need, including every query during a rule update. Anything the log doesn't keep is dropped
+once checked."
 
 | Choice | Label | Stated consequences |
 |---|---|---|
@@ -141,8 +144,12 @@ For queries it doesn't keep, the help says what core still gets (name, type and 
 device), who is asked (the lookup providers, about names in their scope), which providers' alerts
 still take the answers (those the traffic alerts name; with none named, the security providers the
 profile attaches), and what core keeps for the checks (names, verdicts, and per name, profile and
-edge a count of answers and the first and last time). The words "Nothing from this profile reaches core", "Only blocked
-queries are logged" and "core stores nowhere" are not used.
+edge a count of answers and the first and last time). It also says that during a rule update the
+edge sends every query with the device's address, that core keeps the ones the choice doesn't only
+until the update is checked (at most for the query log retention) where nothing else reads them,
+and that an alert the check raises keeps copies of its records until the alert is deleted (decision
+record 0043). The words "Nothing from this profile reaches core", "Only blocked
+queries are logged", "core stores nowhere" and "no allow-side coverage" are not used.
 
 ## 4. Lifecycle vocabulary
 

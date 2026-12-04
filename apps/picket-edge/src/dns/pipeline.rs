@@ -186,12 +186,14 @@ impl ReplyBuf {
 }
 
 /// The `q` record under construction (edge.md §11). Its text fields cost allocations, so they are
-/// filled only when the profile's `query_log` keeps the record ([`QLog::keeps`]): with `query_log: none`, or
-/// `blocked_and_problems` and an allowed answer, the serving path allocates nothing for it
-/// (build-and-test.md §4). The fields every record carries are filled at the end, from what the
-/// query loaded once ([`QLog::fill`]). A record `log` doesn't keep may still go to core as a
-/// `check` record when one of the profile's checks takes it ([`QLog::check`]; decision record
-/// 0042), built only then.
+/// filled only when the record goes to core ([`QLog::records`]): when the profile's `query_log`
+/// keeps it ([`QLog::keeps`]), or the query was served during an activation attempt (core's
+/// transition replay takes every one of those, decision record 0043). Outside an attempt, with
+/// `query_log: none`, or `blocked_and_problems` and an allowed answer, the serving path allocates
+/// nothing for it (build-and-test.md §4). The fields every record carries are filled at the end,
+/// from what the query loaded once ([`QLog::fill`]). A record `log` doesn't keep may still go to
+/// core as a `check` record when one of the profile's checks takes it ([`QLog::check`]; decision
+/// record 0042), built only then.
 struct QLog<'a> {
     rec: QueryRecord,
     slot: AnswerSlot,
@@ -290,6 +292,7 @@ impl<'a> QLog<'a> {
             attempt_id: None,
             publication_id: None,
             temp_allowed: false,
+            transition_only: false,
         };
         Self {
             rec,
@@ -310,6 +313,14 @@ impl<'a> QLog<'a> {
     /// True when the profile's `query_log` keeps the record as it stands (its decision set first).
     fn keeps(&self) -> bool {
         crate::logs::query_admitted(self.level, &self.rec)
+    }
+
+    /// True when the record goes to core as it stands: its `query_log` keeps it, or the snapshot
+    /// that served the query belongs to an activation attempt, whose every query core's
+    /// transition replay checks whatever the query log keeps (decision record 0043). The fields a
+    /// record carries are filled only then.
+    fn records(&self) -> bool {
+        self.active.attempt_id.is_some() || self.keeps()
     }
 
     /// What the profile's checks take of a query its `query_log` doesn't keep (decision record 0042),
@@ -723,7 +734,11 @@ fn finish(
     log.rec.us.total = total;
     edge.metrics.count_decision(log.rec.decision);
     edge.metrics.latency_us.record_us(total);
-    if log.keeps() {
+    let keeps = log.keeps();
+    if !keeps && let Some(want) = log.check() {
+        log.emit_check(edge, want);
+    }
+    if keeps {
         log.rec.us.trace = recorder.map(|r| Box::new(r.take()));
         log.fill();
         let delivery = delivery.filter(|_| log.rec.us.trace.is_some());
@@ -736,8 +751,12 @@ fn finish(
                 start_us: total,
             }));
         }
-    } else if let Some(want) = log.check() {
-        log.emit_check(edge, want);
+    } else if log.records() {
+        // Served during an activation attempt: the record goes for core's transition replay
+        // only (decision record 0043), with no waterfall (nothing shows it).
+        log.rec.transition_only = true;
+        log.fill();
+        edge.logs.emit_query(log.rec, log.slot);
     }
 }
 
@@ -827,7 +846,7 @@ impl<'a> Ctx<'a> {
             Some((v, r)) => {
                 log.rcode = Some(reply_rcode(&v));
                 log.rec.tc = r.tc;
-                if made && !r.tc && log.keeps() {
+                if made && !r.tc && log.records() {
                     log.response(&v);
                 }
                 Outbound {
@@ -1153,7 +1172,7 @@ impl<'a> Ctx<'a> {
         match got {
             Got::Fail { cause, group } => {
                 log.rec.decision = Decision::Servfail;
-                if log.keeps() {
+                if log.records() {
                     log.rec.upstream = Some(UpstreamInfo {
                         group: group.to_string(),
                         upstream: None,
@@ -1202,7 +1221,7 @@ impl<'a> Ctx<'a> {
                 };
                 // After the firewall: an answer it refused is kept at `query_log: blocked_and_problems` too, and
                 // its record shows what the answer was.
-                if log.keeps() {
+                if log.records() {
                     log.answer(&entry, age);
                     log.preview(facts, None, None);
                     log.rec.upstream = Some(UpstreamInfo {
@@ -1310,7 +1329,7 @@ impl<'a> Ctx<'a> {
             self.edge.metrics.cold.get(&h.bundle).blocks.fetch_add(1, Relaxed);
         }
         log.rec.decision = Decision::Block;
-        if log.keeps() {
+        if log.records() {
             log.rec.reason = Some(filter::log_reason(h, step, stage, Some(&bid), value));
             if let Some((e, age, ip, t)) = checked {
                 log.answer(e, age);
@@ -1325,7 +1344,7 @@ impl<'a> Ctx<'a> {
         let br = &self.profile.cfg.block_response;
         let out = self.write_reply(to, 768, |b| reply::write_block(b, to, br, ede));
         log.rec.decision = Decision::Block;
-        if reply::block_has_records(br, self.q.qtype) && log.rec.answers.is_empty() && log.keeps() {
+        if reply::block_has_records(br, self.q.qtype) && log.rec.answers.is_empty() && log.records() {
             let ip = match (br.kind, self.q.qtype) {
                 (BlockResponseType::CustomIp, rtype::A) => br.ipv4.map(IpAddr::V4),
                 (BlockResponseType::CustomIp, _) => br.ipv6.map(IpAddr::V6),
@@ -1345,7 +1364,7 @@ impl<'a> Ctx<'a> {
         let to = &self.to;
         let ttl = self.ttl(self.profile.cfg.block_response.ttl);
         log.rec.decision = Decision::Rewrite;
-        if log.keeps() {
+        if log.records() {
             log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
         }
         match ans {
@@ -1361,7 +1380,7 @@ impl<'a> Ctx<'a> {
                     reply::write_records(b, to, rcode::NOERROR, &specs, &[], &[])
                 });
                 let ips: Vec<IpAddr> = owned.iter().flat_map(OwnedRecord::addrs).collect();
-                if log.keeps() {
+                if log.records() {
                     log.rec.answers = ips
                         .iter()
                         .take(picket_api::logs::MAX_PREVIEW)
@@ -1401,7 +1420,7 @@ impl<'a> Ctx<'a> {
                 reply::write_records(b, to, rcode::NOERROR, &[alias], &[], &[])
             });
             log.rewrote = true;
-            if log.keeps() {
+            if log.records() {
                 log.rec.cname = vec![tname.log_text()];
             }
             return self.finish_reply(log, out, true);
@@ -1414,7 +1433,7 @@ impl<'a> Ctx<'a> {
         match got {
             Got::Fail { cause, group } => {
                 log.rec.decision = Decision::Servfail;
-                if log.keeps() {
+                if log.records() {
                     log.rec.upstream = Some(UpstreamInfo {
                         group: group.to_string(),
                         ..Default::default()
@@ -1457,7 +1476,7 @@ impl<'a> Ctx<'a> {
                         &params,
                     )
                 });
-                if log.keeps() {
+                if log.records() {
                     log.answer(&entry, age);
                     log.preview(entry.value.facts(), None, None);
                     let mut chain = vec![tname.log_text()];
@@ -1538,7 +1557,7 @@ impl<'a> Ctx<'a> {
         let out = self.write_reply(&self.to, 1024 + answers.len() * (32 + target.wire_len()), |b| {
             reply::write_records(b, &self.to, rc, &answers, authority, &[])
         });
-        if log.keeps() {
+        if log.records() {
             log.rec.cname = vec![target.log_text()];
             log.rec.answers = addresses
                 .iter()
@@ -1574,7 +1593,7 @@ impl<'a> Ctx<'a> {
         let shown = || ips.iter().copied().filter(move |ip| ip.is_ipv4() == v4);
         log.rec.decision = Decision::Rewrite;
         log.rewrote = true;
-        if log.keeps() {
+        if log.records() {
             log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
             log.rec.answers = shown()
                 .take(picket_api::logs::MAX_PREVIEW)
@@ -1708,7 +1727,7 @@ impl<'a> Ctx<'a> {
             },
         );
         log.rec.decision = Decision::Block;
-        if log.keeps() {
+        if log.records() {
             log.rec.reason = Some(LogReason {
                 step: 4,
                 kind: MatchKind::Lookup,

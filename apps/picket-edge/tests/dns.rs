@@ -4260,6 +4260,88 @@ async fn checks_go_for_unlogged_queries_core_still_checks() {
     env.shutdown().await;
 }
 
+/// #32 (decision record 0043): during an activation attempt every query goes to core for its
+/// transition replay, whatever the profile's `query_log` keeps. A record the log wouldn't keep is
+/// marked `transition_only` and carries what the replay reads (client address, decision, reason,
+/// answers, versions and the attempt), with no waterfall; a `check` record still goes beside it
+/// for core's checks. A record the log keeps goes as before, unmarked. Outside an attempt nothing
+/// changes: `none` sends no `q` record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attempt_queries_go_to_the_transition_replay_whatever_the_query_log() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["block"] = json!(["b"]);
+    cfg["profiles"]["default"]["query_log"] = "none".into();
+    cfg["checks"] = json!({"default": {"answers": true}});
+    cfg["logging"]["query_waterfall"] = true.into();
+    let env = start(cfg.clone(), |_| {}).await;
+    let blocks = || vec![("b", bundle("b", BundlePurpose::Block, &["||ads.example^"]))];
+    set_bundles(env.edge(), blocks());
+    let aid = "a1b2c3d4e5f60718";
+    set_attempt(env.edge(), Some(aid));
+    let addr = env.dns();
+    udp_q(addr, &Q::new("allowed.example", 1)).await;
+    udp_q(addr, &Q::new("ads.example", 1)).await;
+
+    let rec = env.q_record("allowed.example").await;
+    assert_eq!(rec["transition_only"], true, "{rec}");
+    assert_eq!(rec["attempt_id"], aid);
+    assert_eq!(rec["decision"], "allow");
+    assert_eq!(rec["source_addr"], "127.0.0.1");
+    assert_eq!(rec["profile"], "default");
+    assert_eq!(rec["answers"], json!(["93.184.216.34"]));
+    assert!(rec["answer_id"].is_string(), "{rec}");
+    assert!(rec["versions"]["bundles"]["b"].is_string(), "{}", rec["versions"]);
+    assert!(rec["us"].get("trace").is_none(), "no waterfall: {rec}");
+    let rec = env.q_record("ads.example").await;
+    assert_eq!(rec["transition_only"], true, "{rec}");
+    assert_eq!(rec["decision"], "block");
+    assert_eq!(rec["reason"]["bundle"], "b");
+    let checks = || -> Vec<Value> {
+        env.core
+            .with(|s| s.logs.iter().filter(|l| l["t"] == "check").cloned().collect())
+    };
+    assert!(
+        wait_until(T, || checks().iter().any(|r| r["qname"] == "allowed.example")).await,
+        "the check record still goes beside it: {:?}",
+        checks()
+    );
+
+    // blocked_and_problems: the block is a kept record, the allowed answer transition-only.
+    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
+    env.set_config(&cfg).await;
+    set_bundles(env.edge(), blocks());
+    set_attempt(env.edge(), Some(aid));
+    udp_q(addr, &Q::new("x.ads.example", 1)).await;
+    udp_q(addr, &Q::new("second.example", 1)).await;
+    let rec = env.q_record("x.ads.example").await;
+    assert!(
+        rec.get("transition_only").is_none(),
+        "a kept record is unmarked: {rec}"
+    );
+    assert_eq!(rec["attempt_id"], aid);
+    assert!(
+        rec["us"].get("trace").is_some(),
+        "a kept record keeps its waterfall: {rec}"
+    );
+    let rec = env.q_record("second.example").await;
+    assert_eq!(rec["transition_only"], true, "{rec}");
+    assert_eq!(rec["source_addr"], "127.0.0.1");
+    assert!(rec["us"].get("trace").is_none(), "no waterfall: {rec}");
+
+    // Outside an attempt: nothing the log doesn't keep.
+    set_attempt(env.edge(), None);
+    udp_q(addr, &Q::new("third.example", 1)).await;
+    udp_q(addr, &Q::new("y.ads.example", 1)).await;
+    env.q_record("y.ads.example").await;
+    assert!(
+        !env.q_records().iter().any(|r| r["qname"] == "third.example"),
+        "{:?}",
+        env.q_records()
+    );
+    env.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Review round 2 (re-check of the edge DNS data path): regressions for the validated findings.
 
