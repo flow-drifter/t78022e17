@@ -547,7 +547,7 @@ jobs:
           retention-days: 30
 
   rust-tests:
-    name: Rust tests (x86_64, shard ${{ matrix.shard }})
+    name: Rust tests (x86_64, trial ${{ matrix.trial }}, shard ${{ matrix.partition }})
     needs: [changes, rust-test-build]
     # A later workload upload can fail after the Rust test archive is available.
     if: >-
@@ -557,8 +557,12 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        # Both partition counts consume the exact same archive on fresh standard runners.
+        # Interleave the two sizes in each trial to spread changes in runner speed.
+        trial: [1, 2, 3]
+        partition: ['1/8', '1/4', '2/8', '3/8', '2/4', '4/8', '5/8', '3/4', '6/8', '7/8', '4/4', '8/8']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -576,7 +580,7 @@ jobs:
       # Core integration tests start the binary at its build-time CARGO_BIN_EXE path.
       - name: Run archived tests
         env:
-          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
+          PARTITION: slice:${{ matrix.partition }}
         run: >-
           cargo-nextest nextest run --profile ci --partition "$PARTITION"
           --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst"
