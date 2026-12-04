@@ -633,7 +633,7 @@ describe("an alert's page", () => {
     state: "open",
     title: "Lookup provider q9 failed its self-test twice",
     details: { provider: "q9", result: "error", why: "timed out" },
-  };
+  } satisfies Alert;
 
   it.each([
     { sequence: "two call errors", flush: undefined },
@@ -649,22 +649,20 @@ describe("an alert's page", () => {
   });
 
   it("offers a flush if a later wrong verdict follows the call errors that opened the alert", async () => {
-    let last = { result: "error", state: "failing", wrong_since_pass: false };
-    const key = ["lookup-status", "q9"];
-    mockApi([
-      { method: "GET", path: `/alerts/${id}`, body: { alert: selfTestAlert, history: [] } },
-      { method: "GET", path: "/lookup-providers/q9/status", body: () => ({ last_self_test: last }) },
-    ]);
+    let alert: Alert = selfTestAlert;
+    mockApi([{ method: "GET", path: `/alerts/${id}`, body: () => ({ alert, history: [] }) }]);
     const { queryClient } = renderApp(`/alerts/${id}`);
-    await waitFor(() => expect(queryClient.getQueryData(key)).toEqual({ last_self_test: last }), T);
+    await screen.findByRole("heading", { name: alert.title }, T);
     const button = { name: "Flush cached verdicts" };
     expect(screen.queryByRole("button", button)).toBeNull();
-    last = { result: "wrong", state: "failing", wrong_since_pass: true };
-    await act(() => queryClient.invalidateQueries({ queryKey: key }));
+    const flush = { action: "lookup-providers/q9/flush", label: "Flush cached verdicts" };
+    alert = { ...alert, details: { ...selfTestAlert.details, flush } };
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.alert(id) }));
     expect(await screen.findByRole("button", button, T)).toBeInTheDocument();
-    last = { result: "pass", state: "ok", wrong_since_pass: false };
-    await act(() => queryClient.invalidateQueries({ queryKey: key }));
-    await waitFor(() => expect(screen.queryByRole("button", button)).toBeNull(), T);
+    alert = { ...alert, state: "resolved" };
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.alert(id) }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Resolve" })).toBeNull(), T);
+    expect(screen.getByRole("button", button)).toBeInTheDocument();
   });
 
   describe("evidence core did not keep (A-52)", () => {

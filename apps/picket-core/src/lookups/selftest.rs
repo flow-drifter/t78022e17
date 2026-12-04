@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use picket_lookup::{Expect, SelfTestAction, SelfTestResult, SelfTestState, StoredVerdict};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -213,6 +214,38 @@ pub async fn run(state: SharedState) {
     }
 }
 
+fn flush_action(provider: &str) -> Value {
+    serde_json::json!({
+        "action": format!("lookup-providers/{provider}/flush"),
+        "label": "Flush cached verdicts",
+    })
+}
+
+/// A wrong verdict after confirmation can leave bad verdicts cached even after a pass or a
+/// manual resolution. Keep the action with the incident and preserve its original failure reason.
+fn retain_flush_action(
+    tx: &rusqlite::Transaction<'_>,
+    alerts: &crate::alerts::Alerts,
+    key: &str,
+    provider: &str,
+    changes: &mut crate::alerts::Changes,
+) -> anyhow::Result<()> {
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT details_json FROM alerts WHERE dedupe_key = ?1
+             AND json_extract(details_json, '$.result') = 'error' AND json_type(details_json, '$.flush') IS NULL",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(previous) = previous {
+        let mut details: Value = serde_json::from_str(&previous)?;
+        details["flush"] = flush_action(provider);
+        alerts.update_details_in(tx, key, &details, &[], changes)?;
+    }
+    Ok(())
+}
+
 /// Runs a provider's self-test once and records it; `None` when its module names no test for
 /// its config.
 pub async fn run_one(
@@ -344,10 +377,7 @@ pub async fn run_one(
         // Cached verdicts are what a wrong-filtering provider left behind: offered when a test
         // since the last pass got a wrong verdict (a failed call alone left none).
         if view.wrong_since_pass {
-            details["flush"] = serde_json::json!({
-                "action": format!("lookup-providers/{provider}/flush"),
-                "label": "Flush cached verdicts",
-            });
+            details["flush"] = flush_action(provider);
         }
         crate::alerts::RaiseSpec::new(
             "lookup_self_test_failed",
@@ -358,6 +388,7 @@ pub async fn run_one(
         )
     });
     let resolve = action == SelfTestAction::ResolveAlert;
+    let retain_flush = prior == SelfTestState::Failing && (prior_wrong || wrong_since_pass);
     let json = serde_json::to_string(&view)?;
     let me = state.alerts.clone();
     let pid = provider.to_string();
@@ -373,6 +404,9 @@ pub async fn run_one(
             let mut ch = crate::alerts::Changes::default();
             if let Some(spec) = &raise {
                 me.raise_in(&tx, spec, &mut ch)?;
+            }
+            if retain_flush {
+                retain_flush_action(&tx, &me, &key, &pid, &mut ch)?;
             }
             if resolve {
                 me.resolve_in(&tx, &key, Some(&detail), &mut ch)?;
