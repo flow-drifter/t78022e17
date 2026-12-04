@@ -107,6 +107,7 @@ jobs:
               - clippy.toml
               - rustfmt.toml
               - .config/nextest.toml
+              - .config/nextest-long-first.toml
               # picket-core's openapi.rs unit test fails while the UI's copy of the API document
               # differs from the code's (#145).
               - ui/src/api/openapi.json
@@ -559,9 +560,9 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        trial: [1, 2, 3]
+        trial: ${{ fromJSON(github.head_ref == 'ci/measure-x86-build-scheduling' && '[1,2,3]' || '[1]') }}
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
-        order: [default, long-first]
+        order: ${{ fromJSON(github.head_ref == 'ci/measure-x86-build-scheduling' && '["default","long-first"]' || '["default"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
