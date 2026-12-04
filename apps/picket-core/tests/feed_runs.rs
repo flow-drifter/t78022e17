@@ -3123,7 +3123,7 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
         "provider_config": {"url": format!("https://{HOST}/list.txt")},
         "format": "plain",
         "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}},
-        "update_gates": {"max_parse_error_ratio": 1.0, "max_change_ratio": 1.0, "max_drop_ratio": 1.0}
+        "update_gates": {"max_parse_error_ratio": 1.0, "max_change_ratio": 1.0, "reject_drop_ratio": 1.0}
     });
     create_feed(&c, def.clone()).await;
 
@@ -3168,14 +3168,14 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
             .await;
         }
     };
-    let dropped = |name: &str| {
+    let entry = |name: &str| {
         let key = picket_rules::name::reverse_dotted(name);
         common::feeds::stored(&c, "ag-imp")
             .into_iter()
             .find(|r| r.is_open() && r.key == key)
             .unwrap_or_else(|| panic!("missing open entry {name}"))
-            .dropped_at
     };
+    let dropped = |name: &str| entry(name).dropped_at;
 
     // Run 1: initial listing. Run 2: drops `gone.example` and `refreshed.example`.
     download("keep.example\ngone.example\nrefreshed.example\n", 1).await;
@@ -3184,12 +3184,19 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     assert!(dropped("gone.example").is_some());
     assert!(dropped("refreshed.example").is_some());
 
-    // Run 3: post-listing import adds `later.example` and refreshes `refreshed.example`.
-    import("later.example\nrefreshed.example\n", 3).await;
-    assert!(dropped("keep.example").is_none());
+    // Run 3: post-listing import adds `later.example` and refreshes `refreshed.example` and `keep.example`.
+    import("keep.example\nlater.example\nrefreshed.example\n", 3).await;
+    let import3_id = newest_run(&c, "ag-imp").await["id"].as_u64().unwrap();
+    let before_keep = entry("keep.example");
+    let before_later = entry("later.example");
+    let before_refreshed = entry("refreshed.example");
+    assert_eq!(before_keep.last_seen_run, import3_id);
+    assert_eq!(before_later.last_seen_run, import3_id);
+    assert_eq!(before_refreshed.last_seen_run, import3_id);
+    assert!(before_keep.dropped_at.is_none());
     assert!(dropped("gone.example").is_some());
-    assert!(dropped("refreshed.example").is_none());
-    assert!(dropped("later.example").is_none());
+    assert!(before_refreshed.dropped_at.is_none());
+    assert!(before_later.dropped_at.is_none());
 
     // Case A: partial segment loss (base lost, import delta intact).
     let view = testkit::view(&c.state, "ag-imp").unwrap();
@@ -3207,8 +3214,22 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
         dropped("refreshed.example").is_none(),
         "salvaged refreshed entry must not be marked dropped"
     );
+    assert_eq!(
+        (entry("keep.example").last_seen_run, entry("keep.example").last_seen_at),
+        (before_keep.last_seen_run, before_keep.last_seen_at),
+        "intact post-listing import must keep its last-seen metadata"
+    );
+    assert_eq!(
+        (entry("later.example").last_seen_run, entry("later.example").last_seen_at),
+        (before_later.last_seen_run, before_later.last_seen_at)
+    );
+    assert_eq!(
+        (entry("refreshed.example").last_seen_run, entry("refreshed.example").last_seen_at),
+        (before_refreshed.last_seen_run, before_refreshed.last_seen_at)
+    );
 
-    // Case B: full segment loss (salvage empty; recovery relies on replayed blobs).
+    // Case B: full segment loss (salvage empty; recovery relies on replayed blobs), followed by a
+    // second consecutive rebuild to confirm recovered post-listing entries stay stable.
     let view = testkit::view(&c.state, "ag-imp").unwrap();
     for seg in &view.segs {
         std::fs::remove_file(seg.path()).unwrap();
@@ -3225,21 +3246,35 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
         dropped("refreshed.example").is_none(),
         "post-listing import must clear dropped on replay"
     );
+    for name in ["keep.example", "later.example", "refreshed.example"] {
+        let r = entry(name);
+        assert_eq!(r.last_seen_run, import3_id, "{name} last_seen_run");
+        assert!(r.first_seen_at <= r.last_seen_at, "{name} timestamps");
+    }
+    let after_full_later = entry("later.example");
+    rebuild(6).await;
+    assert!(dropped("gone.example").is_some());
+    assert!(dropped("later.example").is_none());
+    assert!(dropped("refreshed.example").is_none());
+    assert_eq!(
+        (entry("later.example").last_seen_run, entry("later.example").last_seen_at),
+        (after_full_later.last_seen_run, after_full_later.last_seen_at)
+    );
 
     // Case C: post-listing import re-imports the exact bytes of an earlier full replacement.
     let rep_body = "keep.example\nreimported.example\n";
-    download(rep_body, 6).await;
-    // Switch policy so Run 7 is a full replacement of `rep_body` (`replay_from = 7`),
-    // drop `reimported.example` on Run 8, then re-import `rep_body` on Run 9.
+    download(rep_body, 7).await;
+    // Switch policy so Run 8 is a full replacement of `rep_body` (`replay_from = 8`),
+    // drop `reimported.example` on Run 9, then re-import `rep_body` on Run 10.
     def["format_options"] = json!({"strict_hostnames": true});
     update_feed(&c, "ag-imp", def).await;
     wait_until("the replacement reingest", || async {
-        runs(&c, "ag-imp").await == 7 && !c.state.feeds.is_busy("ag-imp")
+        runs(&c, "ag-imp").await == 8 && !c.state.feeds.is_busy("ag-imp")
     })
     .await;
-    download("keep.example\n", 8).await;
+    download("keep.example\n", 9).await;
     assert!(dropped("reimported.example").is_some());
-    import(rep_body, 9).await;
+    import(rep_body, 10).await;
     assert!(dropped("reimported.example").is_none());
 
     let view = testkit::view(&c.state, "ag-imp").unwrap();
@@ -3247,7 +3282,7 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
         std::fs::remove_file(seg.path()).unwrap();
     }
     drop(view);
-    rebuild(10).await;
+    rebuild(11).await;
     assert!(dropped("keep.example").is_none());
     assert!(
         dropped("reimported.example").is_none(),
@@ -3255,8 +3290,36 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     );
     assert_eq!(testkit::view(&c.state, "ag-imp").unwrap().dropped_min, [None; 3]);
 
-    // Case D: salvaged post-listing import survives rebuild undropped even after its blob is pruned.
-    import("blobless.example\n", 11).await;
+    // Case D: importing identical bytes to the newest listing preserves the import's last-seen
+    // run and timestamp across both partial and full segment loss.
+    download("same.example\n", 12).await;
+    import("same.example\n", 13).await;
+    let same_import_id = newest_run(&c, "ag-imp").await["id"].as_u64().unwrap();
+    let before_same = entry("same.example");
+    assert_eq!(before_same.last_seen_run, same_import_id);
+    let view = testkit::view(&c.state, "ag-imp").unwrap();
+    std::fs::remove_file(view.segs[0].path()).unwrap();
+    drop(view);
+    rebuild(14).await;
+    assert_eq!(
+        (entry("same.example").last_seen_run, entry("same.example").last_seen_at),
+        (before_same.last_seen_run, before_same.last_seen_at),
+        "identical-blob post-listing import must keep its last-seen metadata on partial rebuild"
+    );
+    let view = testkit::view(&c.state, "ag-imp").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild(15).await;
+    assert_eq!(
+        entry("same.example").last_seen_run,
+        same_import_id,
+        "identical-blob post-listing import must restore its last-seen run on full rebuild"
+    );
+
+    // Case E: salvaged post-listing import survives rebuild undropped even after its blob is pruned.
+    import("blobless.example\n", 16).await;
     assert!(dropped("blobless.example").is_none());
     let blobless_run = newest_run(&c, "ag-imp").await["id"].as_i64().unwrap();
     c.state
@@ -3270,10 +3333,98 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     let view = testkit::view(&c.state, "ag-imp").unwrap();
     std::fs::remove_file(view.segs[0].path()).unwrap();
     drop(view);
-    rebuild(12).await;
+    rebuild(17).await;
     assert!(
         dropped("blobless.example").is_none(),
         "salvaged post-listing import must stay undropped even when its blob was pruned"
     );
-    assert_eq!(testkit::view(&c.state, "ag-imp").unwrap().dropped_min, [None; 3]);
+}
+
+/// Rebuilding an import-only plain feed replays each accepted import with the `domains_as`
+/// option it was accepted under, rather than broadening earlier exact rules to subdomains.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_preserves_each_imports_domains_as_flags() {
+    use picket_core::feeds::testkit;
+    use picket_rules::flags::Flags;
+
+    let (srv, _body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let mut def = json!({
+        "id": "ag-dom",
+        "name": "AG DomainsAs",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/missing.txt")},
+        "format": "plain",
+        "format_options": {"domains_as": "exact"},
+        "modes": {"dns": {"mode": "aggregate"}}
+    });
+    create_feed(&c, def.clone()).await;
+
+    let import = |text: &'static str, want_runs: i64| {
+        let c = &c;
+        async move {
+            let r = ui(c, Method::POST, "/feeds/ag-dom/import?mode=merge")
+                .header("content-type", "text/plain")
+                .body(text)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            wait_until("the import", || async {
+                runs(c, "ag-dom").await == want_runs && !c.state.feeds.is_busy("ag-dom")
+            })
+            .await;
+        }
+    };
+    let rebuild = |want_runs: i64| {
+        let c = &c;
+        async move {
+            let dir = testkit::view(&c.state, "ag-dom").unwrap().dir;
+            assert!(c.state.entries.registry().mark_damaged(dir, "test rebuild"));
+            wait_until("the rebuild", || async {
+                runs(c, "ag-dom").await == want_runs
+                    && newest_run(c, "ag-dom").await["kind"] == "rebuild"
+                    && !c.state.feeds.is_busy("ag-dom")
+            })
+            .await;
+        }
+    };
+    let open_rules = || {
+        let mut got: Vec<(String, u16)> = common::feeds::stored(&c, "ag-dom")
+            .into_iter()
+            .filter(|r| r.is_open())
+            .map(|r| (r.key, r.flags))
+            .collect();
+        got.sort_unstable();
+        got
+    };
+
+    import("one.example\n", 1).await;
+    def["format_options"] = json!({"domains_as": "subdomains"});
+    update_feed(&c, "ag-dom", def).await;
+    let gen_after = *c.state.config.subscribe().borrow();
+    wait_until("the domains_as edit", || async {
+        c.state.feeds.config_seen().get() >= gen_after
+    })
+    .await;
+    import("two.example\n", 2).await;
+
+    let want = vec![
+        ("example.one".to_string(), Flags::B_EXACT.bits()),
+        ("example.two".to_string(), (Flags::B_EXACT | Flags::B_SUBS).bits()),
+    ];
+    assert_eq!(open_rules(), want);
+
+    // Partial rebuild (both segments intact, forced rebuild) must not broaden `one.example`.
+    rebuild(3).await;
+    assert_eq!(open_rules(), want);
+
+    // Full segment loss must replay each import with its own `domains_as` flags.
+    let view = testkit::view(&c.state, "ag-dom").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild(4).await;
+    assert_eq!(open_rules(), want);
 }
