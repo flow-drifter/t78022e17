@@ -1,20 +1,19 @@
 import * as React from "react";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { AsyncWaterfall } from "./async-waterfall";
+import { raceWinners, rowOutcome, words, type Span } from "./waterfall-outcomes";
 import { Axis, axisLimit, markerPosition, segment, time, TimingJson } from "./timing-axis";
 import { Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
 import { escapeControl } from "@/lib/text";
 import type { LogDetail } from "./evidence";
 
-type Span = NonNullable<LogDetail["trace"]>["spans"][number];
 const LABELS = new Map(Object.entries({
   admission: "Admission and profile", query_filter: "Query filter", answer_cache: "Answer cache",
   resolution: "DNS resolution", upstream_attempt: "Upstream attempt", provider: "Lookup provider",
   response_checks: "Response checks", firewall: "Firewall", reply: "Build reply",
 }));
 const GROUPS = ["Request handling", "Upstream DNS", "Inline lookup providers", "Reply to client"];
-const words = (s: string) => escapeControl(s.replaceAll("_", " "));
 const label = (s: Span) => LABELS.get(s.operation) ?? words(s.operation);
 
 function group(s: Span) {
@@ -43,8 +42,9 @@ function deliveryDescription(proto: string, outcome: string) {
   return "Send completed";
 }
 
-function SpanRow({ span: s, depth, hasChildren, collapsed, selected, onToggle, onSelect, scale, marker }: {
+function SpanRow({ span: s, winner, depth, hasChildren, collapsed, selected, onToggle, onSelect, scale, marker }: {
   readonly span: Span;
+  readonly winner?: Span;
   readonly depth: number;
   readonly hasChildren: boolean;
   readonly collapsed: boolean;
@@ -65,7 +65,7 @@ function SpanRow({ span: s, depth, hasChildren, collapsed, selected, onToggle, o
       <span className="waterfall-label">
         {sourceFirst ? <><span className="sr-only">{label(s)} · </span><SafeText>{s.source}</SafeText></> :
           <>{label(s)}{s.source && <> · <SafeText>{s.source}</SafeText></>}</>}
-        {" "}<span className="waterfall-meta">{s.cached && "Cached · "}{s.operation === "provider" && s.cached === false && "Live · "}{s.role && `${words(s.role)} · `}{words(s.outcome)}</span>
+        {" "}<span className="waterfall-meta" data-timeout={s.operation === "provider" && s.outcome === "timeout" || undefined}>{rowOutcome(s, winner)}</span>
       </span>
       <span aria-hidden="true" className="waterfall-lane">
         <i className={`waterfall-bar ${s.operation === "provider" ? "text-observing" : "text-info"} ${s.outcome === "cancelled" ? "waterfall-cancelled" : ""}`}
@@ -106,7 +106,9 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
     }
   }
   addChildren(null, 0);
+  const winners = raceWinners(trace, children);
   const selected = [...sections.values()].flat().find(row => row.span.id === selectedId)?.span;
+  const selectedWinner = selected && winners.get(selected.id);
   const toggle = (id: number) => collapse((old) => {
     const next = new Set(old);
     if (next.has(id)) next.delete(id);
@@ -149,7 +151,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
               {heading === "Inline lookup providers" && <span className="waterfall-meta font-normal">Edge waits for these checks</span>}
             </div>
             {spans.map(({ span, depth }) =>
-              <SpanRow key={span.id} span={span} depth={depth}
+              <SpanRow key={span.id} span={span} winner={winners.get(span.id)} depth={depth}
                 hasChildren={children.has(span.id)} collapsed={collapsed.has(span.id)} selected={selected?.id === span.id}
                 onToggle={() => toggle(span.id)} onSelect={() => select(selectedId === span.id ? undefined : span.id)} scale={scale} marker={marker} />)}
             {showDelivery && <button type="button" aria-pressed={deliverySelected} onClick={() => select(deliverySelected ? undefined : -1)}
@@ -175,7 +177,8 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
         {selected && <div className="waterfall-detail">
           <div><strong>{label(selected)}{selected.source && <> · <SafeText>{selected.source}</SafeText></>}</strong>
             <p>Start {time(selected.start_us)} · Finish {time(selected.start_us + selected.duration_us)} · Elapsed {time(selected.duration_us)}</p>
-            <p>Outcome {words(selected.outcome)}{selected.role && ` · ${words(selected.role)}`}{selected.cached && " · cached"}{selected.fail_mode && ` · fail ${selected.fail_mode}`}</p>
+            <p>Outcome {words(selected.outcome)}{selected.role && ` · ${words(selected.role)}`}{selected.cached && " · cached"}{selected.operation === "provider" && selected.cached === false && " · live"}{selected.fail_mode && ` · fail ${selected.fail_mode}`}</p>
+            {selectedWinner && selectedWinner.id !== selected.id && <p>The Edge stopped waiting when {selectedWinner.source ? <SafeText>{selectedWinner.source}</SafeText> : "another resolver"} answered.</p>}
             {selected.role === "shared_wait" && <p>This query joined an existing resolution. The bar covers its own wait.</p>}
             {selected.fail_mode && ["timeout", "error", "unknown", "rejected"].includes(selected.outcome) &&
               <p>{selected.fail_mode === "closed" ? "The provider’s failure policy blocks the query on this result." : "The provider’s failure policy lets the query continue on this result."}</p>}

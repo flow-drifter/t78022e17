@@ -61,6 +61,7 @@
   padding-right: .55rem;
 }
 .waterfall-label > .waterfall-meta { margin-inline-start: .45rem; }
+.waterfall-meta[data-timeout] { color: var(--attention-foreground); font-weight: 600; }
 .waterfall-value {
   text-align: right;
   font-family: var(--font-mono);
