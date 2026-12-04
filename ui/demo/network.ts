@@ -115,7 +115,7 @@ const INTERFACES: Record<string, { name: string; kind: string; mac: string | nul
     { name: "br0", kind: "bridge", mac: "74:ac:b9:00:10:01", addresses: ["192.168.1.1/24", "fd3a:1c2b::1/64"] },
     { name: "br20", kind: "bridge", mac: "74:ac:b9:00:10:02", addresses: ["192.168.20.1/24"] },
     { name: "eth9", kind: "ethernet", mac: "74:ac:b9:00:10:09", up: false, carrier: false, addresses: [] },
-    { name: "wg0", kind: "wireguard", mac: null, carrier: false, addresses: ["10.6.0.1/24"] },
+    { name: "wg0", kind: "wireguard", mac: null, carrier: false, addresses: ["198.51.100.1/24"] },
   ],
   "e-office": [{ name: "eth0", kind: "ethernet", mac: "52:54:00:20:00:02", addresses: ["10.20.0.2/24"] }],
   "e-cabin": [{ name: "br0", kind: "bridge", mac: "74:ac:b9:00:88:01", addresses: ["192.168.88.1/24"] }],
@@ -132,8 +132,10 @@ function interfacesOf(id: string, online: boolean, lastSeen: unknown, now: numbe
   const items = INTERFACES[id];
   if (!items) return { state: "never", reported_at: null, since: null, items: [], truncated: false };
   const how = REPORT[id] ?? {};
+  let state: "unavailable" | "ok" | "stale" = online ? "ok" : "stale";
+  if (online && how.unavailable) state = "unavailable";
   return {
-    state: how.unavailable ? "unavailable" : online ? "ok" : "stale",
+    state,
     reported_at: online ? iso(now - 20_000) : (lastSeen ?? null),
     since: iso(now - 9 * 24 * HOUR),
     truncated: how.truncated === true,
@@ -141,18 +143,35 @@ function interfacesOf(id: string, online: boolean, lastSeen: unknown, now: numbe
   };
 }
 
+/** Checks a listener's interfaces and bind address against a current (`ok`) demo inventory. */
+function checkReportedInventory(l: { interfaces?: string[] }, bind: string, inv: Rec, problems: Rec[]): boolean {
+  const items = inv.items as { name: string; addresses: string[] }[];
+  const truncated = inv.truncated === true;
+  let unseen = false;
+  const absent = (l.interfaces ?? []).filter((name) => !items.some((i) => i.name === name));
+  if (absent.length > 0) {
+    if (truncated) unseen = true;
+    else for (const detail of absent) problems.push({ code: "interface_missing", detail });
+  }
+  const ip = /^\[?([^\]]+)\]?:\d+$/.exec(bind)?.[1] ?? "";
+  const needsAddress = ip !== "" && !/^(0\.0\.0\.0|[0:]+|127\..*|::1)$/.test(ip);
+  if (needsAddress && !items.some((i) => i.addresses.some((a) => a.split("/")[0] === ip))) {
+    if (truncated) unseen = true;
+    else problems.push({ code: "address_missing", detail: ip });
+  }
+  return unseen;
+}
+
 /** Core's check of a listener on one edge (edges/interfaces.rs `check_listener`). */
 function listenerFit(l: { bind?: string; interfaces?: string[] }, id: string, inv: Rec, connected: boolean): Rec {
   const bind = l.bind ?? "";
   const problems: Rec[] = [];
   if (connected && !(ALLOWED[id] ?? ["*"]).some((b) => b === "*" || b === bind)) problems.push({ code: "bind_not_permitted", detail: bind });
-  if (inv.state === "ok") {
-    const items = inv.items as { name: string; addresses: string[] }[];
-    for (const name of l.interfaces ?? []) if (!items.some((i) => i.name === name)) problems.push({ code: "interface_missing", detail: name });
-    const ip = /^\[?([^\]]+)\]?:\d+$/.exec(bind)?.[1] ?? "";
-    if (ip !== "" && !/^(0\.0\.0\.0|[0:]+|127\..*|::1)$/.test(ip) && !items.some((i) => i.addresses.some((a) => a.split("/")[0] === ip))) problems.push({ code: "address_missing", detail: ip });
-  }
-  return { state: problems.length > 0 ? "problem" : inv.state === "ok" ? "ok" : "unknown", inventory: inv.state, problems };
+  const unseen = inv.state === "ok" && checkReportedInventory(l, bind, inv, problems);
+  let state = "unknown";
+  if (problems.length > 0) state = "problem";
+  else if (inv.state === "ok" && !unseen) state = "ok";
+  return { state, inventory: inv.state, problems };
 }
 
 /** The conditions an edge holds open. */

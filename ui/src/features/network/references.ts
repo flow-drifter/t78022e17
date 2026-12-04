@@ -76,7 +76,7 @@ export function listenerUsers(l: ListenerDef, listeners: ListenerDef[], edges: E
 const FIREWALL_EFFECT: Record<string, string> = {
   enforce: "lets devices on it connect only to addresses a DNS answer gave them",
   monitor: "watches connections on it without blocking any",
-  off: "covers it with the firewall doing nothing on it",
+  off: "names it, with the firewall turned off on it",
 };
 
 /**

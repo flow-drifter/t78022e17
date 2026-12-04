@@ -230,7 +230,7 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   );
 }
 
-function Overview({ edge, status: s, listeners }: { edge: EdgeView; status: EdgeStatusView; listeners: ListenerDef[] | undefined }) {
+function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; status: EdgeStatusView; listeners: { data: ListenerDef[] | undefined; error: unknown } }>) {
   const release = releaseOf(s);
   const { offered, running } = release;
   const releaseNext = releaseNextWords(release);
@@ -312,7 +312,7 @@ function Overview({ edge, status: s, listeners }: { edge: EdgeView; status: Edge
           />
         </Panel>
       </div>
-      <Listeners edge={edge} status={s} listeners={listeners ?? []} />
+      <Listeners edge={edge} status={s} listeners={listeners.data ?? []} />
       <InterfaceInventory status={s} edge={edge} listeners={listeners} />
       <Panel title="Published and applied" description="Each version core published to this edge, and whether the edge reports running it.">
         <EdgeRolloutList edges={versions} label="Versions core published to this edge" empty="Core has not published anything to this edge yet." />
@@ -725,7 +725,7 @@ export function EdgePage() {
       {tab === "overview" && (
         <div {...tabPanelProps("overview")} className="outline-none">
           <QueryView query={status} what="The edge's status" rows={6}>
-            {(st) => <Overview edge={edge} status={st} listeners={listeners.data} />}
+            {(st) => <Overview edge={edge} status={st} listeners={listeners} />}
           </QueryView>
         </div>
       )}
@@ -736,7 +736,7 @@ export function EdgePage() {
       )}
       {(settingsSeen || tab === "settings") && (
         <div {...tabPanelProps("settings")} hidden={tab !== "settings"} className="mx-auto max-w-3xl outline-none">
-          <EdgeSettings key={edge.id} edge={edge} status={s} guard={guard} onDeleted={() => void navigate({ to: "/edges" })} />
+          <EdgeSettings key={edge.id} edge={edge} status={s} statusLoading={status.data === undefined && !status.error} guard={guard} onDeleted={() => void navigate({ to: "/edges" })} />
         </div>
       )}
       {tab === "history" && (

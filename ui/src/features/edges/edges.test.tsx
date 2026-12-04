@@ -455,9 +455,64 @@ describe("an edge's page", () => {
     expect(within(eth8).getAllByRole("cell")[4]).toHaveTextContent("—");
     // A name only the settings have is not a row here: discovered and configured stay apart.
     expect(within(table).queryByText("br40")).toBeNull();
-    expect(screen.getByText(/^This edge's own settings name interfaces its current report does not list/)).toBeInTheDocument();
+    const missingLine = screen.getByText(/^This edge's own settings name interfaces its current report does not list, so those settings do nothing for them on this edge\./);
+    expect(missingLine).toHaveTextContent(/Check the names in Settings, or whether those networks are still there\.$/);
+    expect(within(missingLine).getByRole("link", { name: "Settings" })).toHaveAttribute("href", `/edges/${EDGE_ID}?tab=settings`);
     const named = screen.getByRole("list", { name: "Interfaces the edge's settings name that it does not report" });
     expect(within(named).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["br40 — Destination firewall", "br41 — Port-53 redirect check"]);
+  });
+
+  it("uses singular wording when one settings interface is unreported, and keeps known edge settings visible while listeners load or fail (#7)", async () => {
+    const interfaces = {
+      ...INTERFACES_OK,
+      items: [
+        ...INTERFACES_OK.items,
+        { name: "eth8", index: 8, up: true, carrier: true, kind: "ethernet", mac: null, addresses: ["203.0.113.24/24"] },
+      ],
+    };
+    const edge = {
+      ...EDGE,
+      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br0", mode: "off" }, { name: "br40", mode: "monitor" }] },
+      unifi: { redirect: null },
+    };
+    let resolveListeners!: (v: unknown) => void;
+    networkCore(
+      { edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces }) } },
+      [{ method: "GET", path: "/listeners", body: () => new Promise((r) => (resolveListeners = r)) }],
+    );
+    const view = renderApp(`/edges/${EDGE_ID}`);
+    const table = await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
+    const br0 = within(table).getByText("br0").closest("tr") as HTMLElement;
+    const eth8 = within(table).getByText("eth8").closest("tr") as HTMLElement;
+    // Edge settings already loaded stay visible beside the pending listener check; an unused row waits instead of showing "—".
+    expect(within(br0).getAllByRole("cell")[4]).toHaveTextContent(/Destination firewall.*names it, with the firewall turned off on it/);
+    expect(within(br0).getAllByRole("cell")[4]).toHaveTextContent("Checking whether any listener uses it…");
+    expect(within(eth8).getAllByRole("cell")[4]).toHaveTextContent("Checking what uses it…");
+    const singular = screen.getByText(/^This edge's own settings name an interface its current report does not list, so those settings do nothing for it on this edge\./);
+    expect(singular).toHaveTextContent(/Check the name in Settings, or whether the network is still there\.$/);
+    resolveListeners(page([]));
+    await waitFor(() => expect(within(eth8).getAllByRole("cell")[4]).toHaveTextContent("—"), T);
+    expect(within(br0).getAllByRole("cell")[4]).not.toHaveTextContent("Checking whether any listener uses it…");
+    view.unmount();
+    networkCore(
+      { edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces }) } },
+      [{ method: "GET", path: "/listeners", body: () => reply(500, { error: { code: "internal", message: "boom" } }) }],
+    );
+    renderApp(`/edges/${EDGE_ID}`);
+    const retryTable = await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
+    const retryBr0 = within(retryTable).getByText("br0").closest("tr") as HTMLElement;
+    const retryEth8 = within(retryTable).getByText("eth8").closest("tr") as HTMLElement;
+    await waitFor(() => expect(within(retryEth8).getAllByRole("cell")[4]).toHaveTextContent("What uses it is not known: the listeners could not be read."), T);
+    expect(within(retryBr0).getAllByRole("cell")[4]).toHaveTextContent(/Destination firewall/);
+    expect(within(retryBr0).getAllByRole("cell")[4]).toHaveTextContent("Listeners could not be read.");
+  });
+
+  it("includes the raw interface report on the Advanced tab (#7)", async () => {
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } });
+    renderApp(`/edges/${EDGE_ID}?tab=advanced`);
+    const panel = await screen.findByRole("region", { name: "The edge's reports as received" }, T);
+    await waitFor(() => expect(panel).toHaveTextContent(/"interfaces":\s*\{/), T);
+    expect(panel).toHaveTextContent(/"name":\s*"br0"/);
   });
 
   it("does not call a settings network missing when the report is stale or cut short (#7)", async () => {
@@ -479,18 +534,70 @@ describe("an edge's page", () => {
     networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } });
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
-    const offered = await within(form).findByRole("list", { name: "Interfaces the edges report" }, T);
+    const picker = await within(form).findByRole("group", { name: /^Networks the destination firewall covers/ }, T);
+    const offered = within(picker).getByRole("list", { name: "Interfaces the edges report" });
     const br0 = within(offered).getByRole("checkbox", { name: "br0" });
     // One edge: its report is not labelled with the edge's name, and nothing is said of other edges.
     expect(br0.closest("li")).toHaveTextContent(/^br0Up\s*· bridge\s*· 192\.168\.1\.1\/24$/);
-    expect(within(form).getByText(/^gw <img src=x onerror=alert\(1\)> reports these now \(last heard from .+\)\.$/)).toBeInTheDocument();
-    // The free-text field is behind a button until it is wanted.
-    expect(within(form).queryByPlaceholderText("br0")).toBeNull();
-    expect(within(form).getByLabelText(/^Networks the destination firewall covers/)).toHaveAccessibleName("Add a planned or unlisted interface");
+    expect(within(picker).getByText(/^gw <img src=x onerror=alert\(1\)> reports these now \(last heard from .+\)\.$/)).toBeInTheDocument();
+    // The free-text field is behind a button inside the named group until it is wanted, with no dangling aria-controls.
+    expect(within(picker).queryByPlaceholderText("br0")).toBeNull();
+    const ask = within(picker).getByRole("button", { name: "Add a planned or unlisted interface" });
+    expect(ask).not.toHaveAttribute("aria-controls");
+    expect(ask).not.toHaveAttribute("aria-expanded");
     // Ticking a reported interface adds it with its mode, and nothing is typed to do it.
     await user.click(br0);
     const modes = await within(form).findByRole("group", { name: "Mode of each network" }, T);
     expect(within(modes).getByRole("combobox", { name: "br0" })).toHaveTextContent("Monitor");
+    // Turning on the port-53 redirect check renders a second picker distinguished by its own group label and flags invalid state on save.
+    await user.click(within(form).getByRole("checkbox", { name: /Check that the gateway redirects port 53/ }));
+    const redirectPicker = within(form).getByRole("group", { name: /^Networks the redirect covers/ });
+    expect(within(redirectPicker).getByRole("button", { name: "Add a planned or unlisted interface" })).toBeInTheDocument();
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    expect(redirectPicker).toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("says status is being read on Edge settings while status is loading, keeps the unlisted input open after removing a saved planned interface, and preserves an in-progress draft when status lands (#7)", async () => {
+    const user = userEvent.setup();
+    const edge = {
+      ...EDGE,
+      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br40", mode: "monitor" }] },
+      unifi: { redirect: null },
+    };
+    let resolveStatus!: (v: unknown) => void;
+    networkCore(
+      { edges: [edge] },
+      [{ method: "GET", path: `/edges/${EDGE_ID}/status`, body: () => new Promise((r) => (resolveStatus = r)) }],
+    );
+    const view = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    expect(within(form).getByText(/^Reading what gw <img src=x onerror=alert\(1\)> reports…$/)).toBeInTheDocument();
+    expect(within(form).queryByText(/status that could not be read/)).toBeNull();
+    resolveStatus(edgeStatus({ interfaces: INTERFACES_OK }));
+    const picker = await within(form).findByRole("group", { name: /^Networks the destination firewall covers/ }, T);
+    // Saved unlisted interface br40 opens the field automatically without stealing focus, and removing it keeps the field open.
+    const unlisted = within(picker).getByLabelText("Planned or unlisted interfaces");
+    expect(unlisted).not.toHaveFocus();
+    await user.click(within(picker).getByRole("button", { name: "Remove br40" }));
+    expect(within(picker).getByPlaceholderText("A planned or unlisted name")).toBeInTheDocument();
+    expect(within(picker).queryByRole("button", { name: "Add a planned or unlisted interface" })).toBeNull();
+    view.unmount();
+
+    // Typing an uncommitted draft while status is still loading keeps the input mounted and text intact once status lands.
+    let resolveSecond!: (v: unknown) => void;
+    networkCore(
+      { edges: [{ ...EDGE, firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [] }, unifi: { redirect: null } }] },
+      [{ method: "GET", path: `/edges/${EDGE_ID}/status`, body: () => new Promise((r) => (resolveSecond = r)) }],
+    );
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const secondForm = await screen.findByRole("form", { name: "Edge settings" }, T);
+    const rawInput = within(secondForm).getByLabelText(/^Networks the destination firewall covers/);
+    await user.type(rawInput, "br99");
+    resolveSecond(edgeStatus({ interfaces: INTERFACES_OK }));
+    const secondPicker = await within(secondForm).findByRole("group", { name: /^Networks the destination firewall covers/ }, T);
+    const stillTyping = within(secondPicker).getByLabelText("Planned or unlisted interfaces");
+    expect(stillTyping).toHaveValue("br99");
+    expect(stillTyping).toHaveFocus();
   });
 
   it("reads the edge's status again when core stops counting its report as current, which core sends no event for (#7)", async () => {

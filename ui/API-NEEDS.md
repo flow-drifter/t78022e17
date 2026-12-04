@@ -721,11 +721,12 @@ against the report. An edge's own settings name interfaces too — the networks 
 firewall covers (`firewall.interfaces`) and the ones its port-53 redirect check covers
 (`unifi.redirect.interfaces`) — and core checks neither, so the edge page compares them with the
 report itself and lists the names a current, whole report does not have ("Named but not
-reported"), while the pickers flag nothing there. Wanted: core's own answer for those fields, as
-a check per name in `EdgeStatusView` or an endpoint that takes an `EdgeDef`, so the page states
-core's judgement rather than its own. Until then the comparison is the UI's, it is made only
-against a current, whole report (a stale one, or one cut short, proves nothing absent), and the
-names a listener uses are left to core's check.
+reported"), and the pickers flag unreported names client-side against the report rather than from
+a core check. Wanted: core's own answer for those fields, as a check per name in `EdgeStatusView`
+or an endpoint that takes an `EdgeDef`, so the page states core's judgement rather than its own.
+Until then the comparison is the UI's, it is made only against a current, whole report (a stale
+one, or one cut short, proves nothing absent), and the names a listener uses are left to core's
+check.
 
 **Still wanted: when an unavailable report was last read.** With `state: "unavailable"`,
 `reported_at` is when core last heard from the edge and `since` is the only time tied to the rows

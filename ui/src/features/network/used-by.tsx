@@ -7,6 +7,8 @@ import { SafeText } from "@/components/patterns/text";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 
+const consumerKey = (c: Consumer) => `${c.kind}:${c.to ?? ""}:${c.params ? Object.values(c.params).join("/") : ""}:${c.label}`;
+
 function ConsumerLine({ c }: { c: Consumer }) {
   return (
     <li className="flex flex-wrap items-baseline gap-x-1.5">
@@ -36,7 +38,7 @@ export function UsedBy({ consumers, none, label }: { consumers: Consumers; /** W
   return (
     <ul className="space-y-1 text-body" aria-label={label}>
       {consumers.items.map((c) => (
-        <ConsumerLine key={`${c.kind}:${c.label}`} c={c} />
+        <ConsumerLine key={consumerKey(c)} c={c} />
       ))}
     </ul>
   );
@@ -94,7 +96,7 @@ export function useDelete({
                   <p>Core refuses to delete something other objects still point at. Change these first, then delete it:</p>
                   <ul className="max-h-56 space-y-1 overflow-y-auto" aria-label="What uses it">
                     {consumers.items.slice(0, 12).map((c) => (
-                      <ConsumerLine key={`${c.kind}:${c.label}`} c={c} />
+                      <ConsumerLine key={consumerKey(c)} c={c} />
                     ))}
                     {consumers.items.length > 12 && <li className="text-small text-muted-foreground">and {consumers.items.length - 12} more</li>}
                   </ul>
