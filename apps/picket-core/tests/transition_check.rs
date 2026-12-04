@@ -1401,12 +1401,16 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
     assert_eq!(w["checked_count"], 3, "{w}");
     assert_eq!(w["false_allows"], 2, "{w}");
     assert_eq!(part_rows(&s, t0, "transition_only", aid), 0);
-    // A resent batch stores nothing twice and leaves the count alone.
+    // The same batch sent again (its ack lost) after the rows went is still a duplicate: nothing
+    // is stored or replayed twice.
     s.post(vec![t_only(&s, "boot-1", 34, ms(8), "p-none", "ads.example", "allow", Value::Null, aid)])
         .await;
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 0);
     s.drain().await;
     let w = window_row(&s, aid).await;
     assert_eq!(w["transition_only"], 3, "{w}");
+    assert_eq!(w["checked_count"], 3, "{w}");
+    assert_eq!(w["false_allows"], 2, "{w}");
 }
 
 /// #32: under `blocked_and_problems` a block is a kept record and an allowed answer a

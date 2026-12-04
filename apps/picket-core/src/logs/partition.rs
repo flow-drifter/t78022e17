@@ -36,8 +36,9 @@ pub const TRANSITION_ONLY: &str = "transition_only";
 /// transition replay check, with partial index `events_attempt`), and `events.trace_json` (v6:
 /// the optional waterfall, read only for a query's detail), and the table [`TRANSITION_ONLY`] (v7:
 /// records the query log doesn't keep, held for the transition replay only, with the `events`
-/// columns the replay reads and the answer's wire inline, so dropping a row drops its answer;
-/// decision record 0043). Core's progress through a
+/// columns the replay reads and the answer's wire inline, so dropping a row drops its answer, and
+/// `transition_only_seen`, the keys of the rows stored, which outlive them for dedupe; decision
+/// record 0043). Core's progress through a
 /// partition (the analysis, retro-match) is kept in core.db, never here, so it works on
 /// partitions of every version. Later versions only add tables and nullable or defaulted columns.
 pub const LOG_SCHEMA: &str = r#"
@@ -194,6 +195,15 @@ CREATE TABLE IF NOT EXISTS transition_only (
     UNIQUE (edge_id, boot, seq)
 );
 CREATE INDEX IF NOT EXISTS transition_only_attempt ON transition_only(edge_id, attempt_id);
+
+-- The key of every transition_only row stored, kept when the row goes: a batch the edge sends
+-- again after the window was checked (its ack lost) is still a duplicate.
+CREATE TABLE IF NOT EXISTS transition_only_seen (
+    edge_id TEXT NOT NULL,
+    boot TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (edge_id, boot, seq)
+) WITHOUT ROWID;
 "#;
 
 /// The file name of the partition holding `t`'s hour (UTC).

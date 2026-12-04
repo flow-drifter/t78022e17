@@ -8,7 +8,8 @@
 //! - **Dedupe:** `events` is keyed on (edge, boot, seq) (`INSERT OR IGNORE`); `answers` on `id`,
 //!   stored in the partition of each record that references it ([`StoreJob`]). A record only the
 //!   transition replay takes goes to [`super::partition::TRANSITION_ONLY`] instead, keyed the same
-//!   way, with its answer's wire in its own row and nothing in `answers` (decision record 0043).
+//!   way (in `transition_only_seen`, which outlives the rows the replay drops), with its answer's
+//!   wire in its own row and nothing in `answers` (decision record 0043).
 //! - **Failures:** a batch that fails to store is retried record by record; a record that still
 //!   fails is dropped and counted. A failure that isn't the record's (disk full, I/O, a locked or
 //!   unreadable file) is returned as [`StoreError::System`], and the edge retries the batch.
@@ -472,10 +473,15 @@ fn insert_transition_row(
     if !o.part.has_table(TRANSITION_ONLY) {
         return Ok(RowOutcome::NoTable);
     }
+    // Keyed in `transition_only_seen`, which keeps the key when the row goes once its window is
+    // checked, so a batch sent again after that is still a duplicate.
     if o.part
         .conn
-        .prepare_cached("SELECT 1 FROM transition_only WHERE edge_id=?1 AND boot=?2 AND seq=?3")?
-        .exists(rusqlite::params![row.edge_id, row.boot, row.seq])?
+        .prepare_cached(
+            "INSERT OR IGNORE INTO transition_only_seen (edge_id, boot, seq) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(rusqlite::params![row.edge_id, row.boot, row.seq])?
+        == 0
     {
         return Ok(RowOutcome::Duplicate { traced: false });
     }

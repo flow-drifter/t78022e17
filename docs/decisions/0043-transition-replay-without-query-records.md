@@ -35,8 +35,10 @@ it only for the check.
 - **Wire.** `QueryRecord.transition_only` (default false, left out when false). Core drops a
   record that sets it without `attempt_id` as invalid.
 - **Storage.** Partitions gain a `transition_only` table (log schema 7): the `events` columns the
-  replay reads, the answer's wire in the row (not in `answers`), keyed on (edge, boot, seq), an
-  AUTOINCREMENT rowid so a row added after a drop never falls below the replay's cursor. It is a
+  replay reads, the answer's wire in the row (not in `answers`), an AUTOINCREMENT rowid so a row
+  added after a drop never falls below the replay's cursor. Its key (edge, boot, seq) is also kept
+  in `transition_only_seen`, which outlives the dropped rows: a batch the edge sends again after
+  its window was checked (the ack lost) is still a duplicate, not replayed twice. It is a
   table of its own, rather than a column of `events`, so that every reader of the query log
   (search, device views, trials, attribution, retro-match, the DNSSEC audit, evidence rules) is
   blind to it by construction. Only the replay reads it (`record::select_sql_from`), and the
