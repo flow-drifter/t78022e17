@@ -112,10 +112,14 @@ struct Replay {
     strict_hostnames: bool,
     /// The feed's newest download: its listing.
     listing: bool,
+    /// An accepted import recorded after the feed's newest listing.
+    after_listing: bool,
 }
 
 /// Replay the last replacement and the newest listing at their original positions. Other
-/// retained files since the replacement are needed once per accepted hostname policy.
+/// retained files since the replacement are needed once per accepted hostname policy; an
+/// import recorded after the newest listing is kept after it even if its bytes match an
+/// earlier replacement.
 fn kept_replays(
     c: &rusqlite::Connection,
     feed: &str,
@@ -133,11 +137,16 @@ fn kept_replays(
              SELECT kept.id, kept.blob, kept.strict, kept.id = listing.id AS latest FROM kept, listing
              WHERE kept.id = ?2 OR kept.id = listing.id
          )
-         SELECT id, blob, strict, latest FROM full_sources
+         SELECT id, blob, strict, latest, 0 FROM full_sources
          UNION ALL
-         SELECT max(id), blob, strict, 0 FROM kept
-         WHERE (blob, strict) NOT IN (SELECT blob, strict FROM full_sources)
-         GROUP BY blob, strict
+         SELECT max(kept.id), kept.blob, kept.strict, 0,
+                CASE WHEN listing.id IS NOT NULL AND max(kept.id) > listing.id THEN 1 ELSE 0 END
+         FROM kept, listing
+         WHERE kept.id <> coalesce(listing.id, -1) AND kept.id <> ?2
+           AND (kept.blob, kept.strict) NOT IN (SELECT blob, strict FROM full_sources WHERE latest)
+         GROUP BY kept.blob, kept.strict, listing.id
+         HAVING (listing.id IS NOT NULL AND max(kept.id) > listing.id)
+             OR (kept.blob, kept.strict) NOT IN (SELECT blob, strict FROM full_sources)
          ORDER BY 1",
     )?;
     st.query_map(params![feed, from.unwrap_or(0)], |r| {
@@ -146,6 +155,7 @@ fn kept_replays(
             blob: r.get(1)?,
             strict_hostnames: r.get(2)?,
             listing: r.get(3)?,
+            after_listing: r.get(4)?,
         })
     })?
     .collect()
@@ -408,6 +418,8 @@ impl RebuildJob {
             run.parse.errors = run.parse.errors.saturating_add(set.bad_dates);
             run.parse.kept = counts_of(set.by_type).total();
             Listing::Full { replace_all: false }
+        } else if replay.after_listing {
+            Listing::RecoverImport
         } else {
             Listing::Recover
         };
@@ -416,6 +428,7 @@ impl RebuildJob {
             modes: modes_of(&run.params),
             listing,
             replayed_replacement: run.params.replay_from.filter(|&id| id == replay.source_run),
+            replayed_listing: replay.listing.then_some(replay.source_run),
             policy_drops: policy_drops_of(&run.params),
         };
         let (fs, staging, view) = (reg.fs().clone(), reg.staging(), run.view(&self.feed));

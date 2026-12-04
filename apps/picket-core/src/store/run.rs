@@ -687,6 +687,9 @@ pub enum Listing {
     /// types the feed aggregates that the store no longer has come back. It changes no entry
     /// the store has.
     Recover,
+    /// An accepted import a rebuild replays after the feed's newest listing: adds missing
+    /// aggregate entries and clears any dropped mark on entries it lists.
+    RecoverImport,
     /// No listing: the sweep that closes aggregate entries dropped at or before the cut-off
     /// of their type (microseconds).
     Expire { cutoffs: PerType<Option<i64>> },
@@ -713,6 +716,9 @@ pub struct Plan {
     /// The original run of a replacement file being replayed during salvage. A rule
     /// absent from that file can survive only if its current life began after that run.
     pub replayed_replacement: Option<u64>,
+    /// The original run of the feed's newest listing being replayed during rebuild. Salvaged
+    /// aggregate entries added or refreshed after that run are not marked dropped by it.
+    pub replayed_listing: Option<u64>,
     pub policy_drops: PolicyDrops,
 }
 
@@ -911,7 +917,7 @@ impl Join {
         }
         let t = type_index(rec.rule_type);
         match self.plan.listing {
-            Listing::Import | Listing::Recover => {
+            Listing::Import | Listing::Recover | Listing::RecoverImport => {
                 self.stays(&rec);
                 Ok(())
             }
@@ -930,7 +936,14 @@ impl Join {
                     self.close(rec)
                 }
                 Mode::Aggregate if !(self.plan.policy_drops)(&rec) => {
-                    if rec.dropped.is_none() {
+                    let seen_after_listing = self.plan.replayed_listing.is_some_and(|id| {
+                        let last = match rec.seen {
+                            Seen::Run(r) => rec.first_run.id.max(r.id),
+                            Seen::First | Seen::Every => rec.first_run.id,
+                        };
+                        last > id && last < self.plan.run.id
+                    });
+                    if rec.dropped.is_none() && !seen_after_listing {
                         let mut marked = rec;
                         marked.seen = self.pinned_seen(&marked);
                         marked.dropped = Some(self.plan.run);
@@ -958,8 +971,8 @@ impl Join {
             }
             // No listing stages anything.
             Listing::Expire { .. } => return Ok(()),
-            Listing::Recover if mode != Mode::Aggregate => return Ok(()),
-            Listing::Import | Listing::Recover => Seen::First,
+            Listing::Recover | Listing::RecoverImport if mode != Mode::Aggregate => return Ok(()),
+            Listing::Import | Listing::Recover | Listing::RecoverImport => Seen::First,
             // Listed by this run, which becomes the type's listing run.
             Listing::Full { .. } if mode == Mode::Aggregate => Seen::Every,
             Listing::Full { .. } => Seen::First,
@@ -1008,6 +1021,13 @@ impl Join {
         let mut next = rec.clone();
         match self.plan.listing {
             Listing::Expire { .. } | Listing::Recover => {}
+            Listing::RecoverImport if mode != Mode::Aggregate => {}
+            Listing::RecoverImport => {
+                if next.dropped.is_some() {
+                    next.seen = Seen::Run(self.plan.run);
+                    next.dropped = None;
+                }
+            }
             Listing::Import if mode != Mode::Aggregate => self.ch.import_skipped[t] += 1,
             Listing::Import => {
                 next.seen = Seen::Run(self.plan.run);
@@ -1023,7 +1043,8 @@ impl Join {
             },
         }
         let touches = !matches!(self.plan.listing, Listing::Expire { .. } | Listing::Recover)
-            && !(self.plan.listing == Listing::Import && mode != Mode::Aggregate);
+            && !(matches!(self.plan.listing, Listing::Import | Listing::RecoverImport)
+                && mode != Mode::Aggregate);
         // The earliest first-seen time wins, in every mode that takes the entry.
         if touches && s.first_seen < next.first_seen_us() {
             next.first_seen = (s.first_seen != next.first_run.at).then_some(s.first_seen);
@@ -1391,8 +1412,8 @@ mod tests {
                         continue;
                     }
                     // A replayed earlier download gives back only what an aggregated type lost.
-                    Listing::Recover if mode != Mode::Aggregate => continue,
-                    Listing::Import | Listing::Recover => None,
+                    Listing::Recover | Listing::RecoverImport if mode != Mode::Aggregate => continue,
+                    Listing::Import | Listing::Recover | Listing::RecoverImport => None,
                     Listing::Full { replace_all } => Some(replace_all),
                 };
                 if mode != Mode::Drop {
@@ -1400,6 +1421,13 @@ mod tests {
                         let ident = key_of(s);
                         match self.rows.iter_mut().find(|r| r.open() && r.ident == ident) {
                             Some(_) if spec.listing == Listing::Recover => {}
+                            Some(r) if spec.listing == Listing::RecoverImport => {
+                                if r.dropped_at.is_some() {
+                                    r.last_seen = run;
+                                    r.dropped_at = None;
+                                }
+                                r.first_seen_at = r.first_seen_at.min(s.first_seen);
+                            }
                             Some(r) => {
                                 if mode == Mode::Aggregate {
                                     r.last_seen = run;
@@ -1526,6 +1554,7 @@ mod tests {
                 modes: spec.modes,
                 listing: spec.listing,
                 replayed_replacement: None,
+                replayed_listing: None,
                 policy_drops: Box::new(move |r: &Rec| policy_drops(&r.key, policy)),
             };
             let mut join = Join::start(&self.fs, Path::new(STAGING), self.view.clone(), set, plan).unwrap();
@@ -1767,9 +1796,10 @@ mod tests {
                         *m = mode(&mut rng);
                     }
                 }
-                let listing = match rng.below(9) {
+                let listing = match rng.below(10) {
                     0 => Listing::Import,
                     3 => Listing::Recover,
+                    4 => Listing::RecoverImport,
                     1 => Listing::Expire {
                         cutoffs: modes.map(|m| {
                             (m == Mode::Aggregate)

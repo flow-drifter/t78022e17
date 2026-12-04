@@ -1093,6 +1093,7 @@ impl IngestJob {
             modes: modes_of(&run.params),
             listing,
             replayed_replacement: None,
+            replayed_listing: None,
             policy_drops: policy_drops_of(&run.params),
         };
         let staged = run.staged.take();

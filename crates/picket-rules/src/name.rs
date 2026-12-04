@@ -153,8 +153,8 @@ fn check_rule_name(name: &str) -> Result<(), NameError> {
 /// IDN failures must not reinterpret a literal as a pattern, including an overlong A-label.
 pub(crate) fn hostname_error(text: &str, e: &NameError) -> bool {
     matches!(e, NameError::Idna)
-        || text.split('.').any(crate::hostname::ace)
-        || (!text.is_ascii() && matches!(e, NameError::TooLong | NameError::LabelTooLong))
+        || ((!text.is_ascii() || text.split('.').any(crate::hostname::ace))
+            && matches!(e, NameError::TooLong | NameError::LabelTooLong))
 }
 
 /// Whether an Adblock operand consists entirely of literal name characters.

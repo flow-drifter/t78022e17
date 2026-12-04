@@ -173,6 +173,7 @@ fn run(w: &mut World, id: u64, hosts: std::ops::Range<u64>) -> Result<()> {
         modes: [Mode::Replace; 3],
         listing: Listing::Full { replace_all: false },
         replayed_replacement: None,
+        replayed_listing: None,
         policy_drops: Box::new(|_| false),
     };
     let mut join = Join::start(&w.fs, &staging, view.clone(), Some(&set), plan)?;
