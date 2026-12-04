@@ -226,7 +226,7 @@ review starts the full set of checks selected by its diff, including affected pa
 | Job | Runs when | What |
 |---|---|---|
 | Rust (x86_64) | Rust sources, manifests, fixtures, toolchain | rustfmt (including the generated lookup modules), Clippy, and rustdoc with broken-link checks. The schedule tests, doctests and affected storage-bench and provider checks run independently. Eight cargo-nextest shards share one build of the remaining non-edge tests. |
-| Edge tests (arm64) | the edge apps or the crates they link | the edge side's tests (`EDGE_PACKAGES` in `ci.yml`), natively on `ubuntu-24.04-arm`, where the edge ships; then the helper's real-kernel test once with legacy and once with nft iptables (`scripts/helper-kernel-tests.sh`), which fails unless each run completed |
+| Edge tests (arm64) | the edge apps or the crates they link | Eight native `ubuntu-24.04-arm` shards share one build of `EDGE_PACKAGES`. The first shard also runs the waterfall allocation measurement and uses `scripts/helper-kernel-tests.sh` to verify real-kernel completion under both legacy and nft iptables. |
 | Edge aarch64 cross-build | same | `scripts/check-edge-aarch64.sh` (zig, glibc floor 2.41); on PRs, a warning (never a failure) when an edge binary grows more than 2 % against `main` |
 | Go oracle parity (arm64) | oracle inputs or `crates/picket-rules/PARITY.md` change | runs the `picket-rules` parity baseline test. The full edge suite covers it when both are selected |
 | cargo deny | manifests, `Cargo.lock`, `deny.toml`, `apps/picket-edge-update/deny.toml` | advisories, licences, bans, sources; the updater dependency allowlist (`scripts/check-updater-deps.sh`: cargo-deny's bans check scoped to picket-edge-update) |
