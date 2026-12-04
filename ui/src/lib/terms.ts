@@ -210,7 +210,8 @@ export const LOOKUP_FAIL_MODE: Terms = {
 export const SELF_TEST_RESULT: Terms = {
   pass: { label: "Passed", help: "The provider gave the verdict expected for the test name." },
   wrong: { label: "Wrong verdict", help: "The provider answered, with another verdict than the test name should get." },
-  inconclusive: { label: "No verdict", help: "The test got no verdict: an error, a timeout, a rejection, a pause or an open breaker." },
+  error: { label: "Error", help: "The provider call failed or timed out." },
+  inconclusive: { label: "No verdict", help: "The test had no answer to judge, for example because of a rate limit, a pause or an open circuit breaker." },
 };
 
 /**
