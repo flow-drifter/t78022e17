@@ -107,6 +107,6 @@ record of their own that carries only what the checks use.
 - The UI shows the alert-detail state "evidence not retained" and the `log_checks` series
   (ui/API-NEEDS.md A-52).
 - The transition replay (#153 §4) is a check too, and was left reading only kept records: decision
-  record 0043 sends it every query of an activation attempt, with the client, as `transition_only`
-  `q` records it alone reads and drops once checked. During an update the edge therefore sends more
+  record 0043 sends it every query of an activation attempt, with the client, as `transition`
+  records it alone reads and drops once checked. During an update the edge therefore sends more
   than the `check` records above for a profile that doesn't log.

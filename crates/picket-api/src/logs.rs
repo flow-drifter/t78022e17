@@ -38,6 +38,12 @@ pub enum LogRecord {
     Event(EventRecord),
     #[serde(rename = "check")]
     Check(CheckRecord),
+    /// A query record the profile's `query_log` doesn't keep, sent only for core's transition
+    /// replay because an activation attempt's snapshot served the query (decision record 0043).
+    /// Its fields are a `q` record's. A kind of its own, so a core from before it drops it as
+    /// unknown rather than keeping it in its query log.
+    #[serde(rename = "transition")]
+    Transition(Box<QueryRecord>),
     #[serde(other)]
     Unknown,
 }
@@ -54,6 +60,7 @@ impl LogRecord {
             Self::Condition(r) => &r.h,
             Self::Event(r) => &r.h,
             Self::Check(r) => &r.h,
+            Self::Transition(r) => &r.h,
             Self::Unknown => return None,
         })
     }
@@ -657,12 +664,6 @@ pub struct QueryRecord {
     /// outside the published manifest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temp_allowed: bool,
-    /// True when the profile's `query_log` doesn't keep the record and it goes only to core's
-    /// transition replay check (decision record 0043): the edge sends every query served during
-    /// an activation attempt (`attempt_id` set) whatever the query log says. Core keeps such a
-    /// record where nothing searches it and drops it once its window is checked.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub transition_only: bool,
 }
 
 impl QueryRecord {

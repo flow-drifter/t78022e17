@@ -53,14 +53,14 @@
 //! after the answer (decision record 0042). A `check` record goes nowhere else: no partition, no
 //! `log_records` or `queries_by_transport` count (it has its own, `log_checks`).
 //!
-//! A `q` record marked `transition_only` (decision record 0043: served during an activation
-//! attempt, and its profile's `query_log` doesn't keep it) goes to its partition's
+//! A `transition` record (decision record 0043: a query record served during an activation
+//! attempt that its profile's `query_log` doesn't keep) goes to its partition's
 //! [`super::partition::TRANSITION_ONLY`] table for the transition replay only: no `events` row, so
 //! nothing that reads the query log sees it; no lookups (the edge sends a `check` record beside it
 //! when a check takes the query), no `log_records` or `queries_by_transport` count, no analysis
 //! wake. It dirties its window like any record of the attempt. Past
-//! [`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`] of a window it is dropped and
-//! counted on the window instead.
+//! [`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`] of a window only its key is kept,
+//! and it is counted on the window as not kept.
 //! Retro-match's `answered_names`/`answered_ips` and alert evidence copies are written by the
 //! analysis that follows ingest ([`super::analysis`], [`super::retro`], [`super::evidence`]).
 
@@ -419,7 +419,7 @@ impl Ingest {
                 Record::Answer(a) => {
                     answers.insert(a.id, a.wire);
                 }
-                Record::Query(q) if q.q.transition_only => {
+                Record::Query(q) if q.transition_only => {
                     note_boot(&mut batch_boots, &q.q.h);
                     let hour = super::partition::hour_start(&q.q.h.ts);
                     t_by_hour.entry(hour).or_default().push(event_row(edge, q));
@@ -487,6 +487,7 @@ impl Ingest {
                         hour,
                         rows,
                         answers: answers.clone(),
+                        room: HashMap::new(),
                     },
                     refuse.clone(),
                 )
@@ -534,7 +535,9 @@ impl Ingest {
         }
 
         // 4b. Records only the transition replay takes (decision record 0043), up to the bound
-        // per window: the rest are counted on the window and dropped.
+        // per window: the writer keeps each new one while its window has room, recognising a
+        // duplicate first (so a batch sent again takes none), and keeps only the key of one past
+        // it (so it is counted once).
         if !t_by_hour.is_empty() {
             let cap = self.transition_only_cap();
             let wanted: BTreeSet<String> = t_by_hour
@@ -543,7 +546,7 @@ impl Ingest {
                 .filter_map(|r| r.attempt_id.clone())
                 .collect();
             let edge_s = edge.to_string();
-            let mut kept = state
+            let kept = state
                 .db
                 .read(move |c| {
                     Ok::<_, anyhow::Error>(super::transition_check::transition_only_counts(
@@ -554,24 +557,12 @@ impl Ingest {
                 })
                 .await
                 .map_err(|e| unavailable(&e))?;
+            let mut room: HashMap<String, i64> = kept
+                .into_iter()
+                .map(|(aid, n)| (aid, cap.saturating_sub(n).max(0)))
+                .collect();
             for (hour, rows) in t_by_hour {
-                let mut room = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let aid = row.attempt_id.clone().unwrap_or_default();
-                    let n = kept.entry(aid.clone()).or_insert(0);
-                    if *n >= cap {
-                        let a = stored_attempts.entry(aid).or_default();
-                        a.note(&row.ts);
-                        a.over_cap += 1;
-                        continue;
-                    }
-                    *n += 1;
-                    room.push(row);
-                }
-                if room.is_empty() {
-                    continue;
-                }
-                let of_row: Vec<(Option<String>, String)> = room
+                let of_row: Vec<(Option<String>, String)> = rows
                     .iter()
                     .map(|r| (r.attempt_id.clone(), r.ts.clone()))
                     .collect();
@@ -580,8 +571,9 @@ impl Ingest {
                     .write_unless(
                         StoreJob {
                             hour,
-                            rows: room,
+                            rows,
                             answers: answers.clone(),
+                            room: room.clone(),
                         },
                         refuse.clone(),
                     )
@@ -595,19 +587,43 @@ impl Ingest {
                 if out.failed > 0 {
                     *batch.dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
                 }
-                // As for `events` rows, a duplicate re-dirties the window (a retry after a failed
-                // core.db write); only rows stored now count toward the bound.
-                for (&i, stored) in out
-                    .stored
-                    .iter()
-                    .map(|i| (i, true))
-                    .chain(out.duplicate_indices.iter().map(|i| (i, false)))
+                // Each row dirties its window, a duplicate too (a retry after a failed core.db
+                // write); only the rows kept now take room.
+                let rows_of = |ix: &[usize]| ix.iter().filter_map(|&i| of_row.get(i)).collect::<Vec<_>>();
+                for (aid, ts) in rows_of(&out.stored)
+                    .into_iter()
+                    .filter_map(|(a, t)| Some((a.as_ref()?, t)))
                 {
-                    if let Some((Some(aid), ts)) = of_row.get(i) {
-                        let a = stored_attempts.entry(aid.clone()).or_default();
-                        a.note(ts);
-                        a.transition_only += i64::from(stored);
+                    if let Some(n) = room.get_mut(aid) {
+                        *n = n.saturating_sub(1);
                     }
+                    let a = stored_attempts.entry(aid.clone()).or_default();
+                    a.note(ts);
+                    a.transition_only += 1;
+                }
+                for (aid, ts) in rows_of(&out.not_kept)
+                    .into_iter()
+                    .filter_map(|(a, t)| Some((a.as_ref()?, t)))
+                {
+                    let a = stored_attempts.entry(aid.clone()).or_default();
+                    a.note(ts);
+                    a.not_kept += 1;
+                }
+                for (aid, ts) in rows_of(&out.duplicate_indices)
+                    .into_iter()
+                    .filter_map(|(a, t)| Some((a.as_ref()?, t)))
+                {
+                    stored_attempts.entry(aid.clone()).or_default().note(ts);
+                }
+            }
+            for (aid, a) in &stored_attempts {
+                if a.not_kept > 0 {
+                    tracing::warn!(
+                        edge,
+                        attempt = %aid,
+                        not_kept = a.not_kept,
+                        "transition replay: records of an activation window not kept (past its bound, or an older partition); counted on the window"
+                    );
                 }
             }
         }
@@ -1104,12 +1120,13 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         response,
         versions_json,
         versions_blake3,
+        transition_only,
         ..
     } = q;
     // Older cores expose timings_json in list results and alert evidence. A transition-only
     // record keeps no waterfall: nothing shows it (decision record 0043).
     let trace = q.us.trace.take();
-    let trace_json = if q.transition_only { None } else { json_opt(&trace) };
+    let trace_json = if transition_only { None } else { json_opt(&trace) };
     let r = q.reason.as_ref();
     EventRow {
         edge_id: edge.to_string(),
@@ -1155,7 +1172,7 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         attempt_id: q.attempt_id.clone(),
         publication_id: q.publication_id.and_then(|p| i64::try_from(p).ok()),
         temp_allowed: q.temp_allowed,
-        transition_only: q.transition_only,
+        transition_only,
     }
 }
 

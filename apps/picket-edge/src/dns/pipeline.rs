@@ -292,7 +292,6 @@ impl<'a> QLog<'a> {
             attempt_id: None,
             publication_id: None,
             temp_allowed: false,
-            transition_only: false,
         };
         Self {
             rec,
@@ -752,11 +751,11 @@ fn finish(
             }));
         }
     } else if log.records() {
-        // Served during an activation attempt: the record goes for core's transition replay
-        // only (decision record 0043), with no waterfall (nothing shows it).
-        log.rec.transition_only = true;
+        // Served during an activation attempt: the record goes, as a `transition` record, for
+        // core's transition replay only (decision record 0043), with no waterfall (nothing shows
+        // it).
         log.fill();
-        edge.logs.emit_query(log.rec, log.slot);
+        edge.logs.emit_transition(log.rec, log.slot);
     }
 }
 

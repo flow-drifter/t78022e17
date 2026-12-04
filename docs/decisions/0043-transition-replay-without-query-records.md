@@ -27,37 +27,50 @@ it only for the check.
 (b). The transition replay is a check, so it gets every query of the window.
 
 - **Edge.** A query served by a snapshot of an activation attempt (`ActiveState.attempt_id` set)
-  goes to core whatever `query_log` says. A record the log keeps goes as before. One it doesn't
-  goes as a `q` record with `transition_only: true`, filled like a kept one (its fields are
-  allocated only then, `QLog::records`), without a waterfall. A `check` record still goes beside
-  it when a check takes the query: the replay's record feeds nothing but the replay. Outside an
-  attempt nothing changes, and the allocation budget of an unlogged query holds.
-- **Wire.** `QueryRecord.transition_only` (default false, left out when false). Core drops a
-  record that sets it without `attempt_id` as invalid.
+  goes to core whatever `query_log` says. A record the log keeps goes as before, as a `q` record.
+  One it doesn't goes as a `transition` record, filled like a kept one (its fields are allocated
+  only then, `QLog::records`), with its answer and without a waterfall. A `check` record still goes
+  beside it when a check takes the query: the replay's record feeds nothing but the replay.
+  Outside an attempt nothing changes, and the allocation budget of an unlogged query holds.
+- **Wire.** `LogRecord::Transition` (`t: "transition"`), a `q` record's fields under a kind of its
+  own: a core from before it drops it as an unknown kind, where a flag on a `q` record would put
+  the query in that core's query log (decision record 0030: an edge can be newer than its core).
+  Core drops one without `attempt_id` as invalid.
 - **Storage.** Partitions gain a `transition_only` table (log schema 7): the `events` columns the
   replay reads, the answer's wire in the row (not in `answers`), an AUTOINCREMENT rowid so a row
-  added after a drop never falls below the replay's cursor. Its key (edge, boot, seq) is also kept
-  in `transition_only_seen`, which outlives the dropped rows: a batch the edge sends again after
-  its window was checked (the ack lost) is still a duplicate, not replayed twice. It is a
-  table of its own, rather than a column of `events`, so that every reader of the query log
-  (search, device views, trials, attribution, retro-match, the DNSSEC audit, evidence rules) is
-  blind to it by construction. Only the replay reads it (`record::select_sql_from`), and the
-  window's cursor keeps a rowid per hour and table (the hour key, with `+t` for this table). A
-  partition from before log schema 7 has no table: its transition-only records are dropped and
-  counted as `store_failed`.
+  added after a delete never falls below the replay's cursor. Its key (edge, boot, seq) also goes
+  in `transition_only_seen`, which outlives the deleted rows: a batch the edge sends again after
+  its window was checked (the ack lost) is still a duplicate, not replayed twice. It is a table of
+  its own, rather than a column of `events`, so that every reader of the query log (search, device
+  views, trials, attribution, retro-match, the DNSSEC audit, evidence rules) is blind to it by
+  construction. Only the replay reads it (`record::select_sql_from`), and the window's cursor keeps
+  a rowid per hour and table (the hour key, with `+t` for this table). A partition from before log
+  schema 7 has no table: a record for it is not kept (below).
 - **Ingest.** A transition-only record dirties its window like any record of the attempt and goes
   nowhere else: no lookups, no `log_records` or `queries_by_transport`, no analysis wake.
-- **Retention.** Once a closed window is `checked`, the rows its cursor passed are deleted. A late
-  record re-opens the window and goes in turn once checked. Rows of a window that is never
-  checked (open, `unavailable`) go with their partition under `query_logs` retention. A failed
-  delete is logged and left to retention.
+- **Deletion.** Rows go once their window is checked and final: closed, its start seen and its
+  previous and target revisions known (a `start_from_disk` window has no target). Short of that, a
+  later event can fill in an endpoint and reset the scan, which replays every record from the
+  start, so the rows stay. The deletion is recorded in the transaction that marks the window
+  checked (`activation_windows.transition_drop_json`, the cursor's `+t` entries), done on the log
+  writer, and cleared once every partition is done; a failure or a restart leaves it for the next
+  turn. It skips once a config restore has begun or committed since (the restore deletes the
+  windows and the partitions). Only rows up to the cursor go: a late record past it re-opens the
+  window and goes in turn. Rows of a window that never becomes checked and final (open,
+  `unavailable`, its start never seen, an edge's first attempt with no previous revision) go with
+  their partition under `query_logs` retention.
 - **Bound.** A window keeps at most 100,000 transition-only records
   (`MAX_TRANSITION_ONLY_PER_WINDOW`; an attempt normally lasts seconds, so this is about a day of
-  a busy home network). Past it a record is dropped at ingest and counted
-  (`activation_windows.transition_only_over_cap`, or `activation_query_bounds` before the window
-  exists), and the window reports it as checked and indeterminate; the alert details break it out
-  as `over_cap`. The count is read before the batch's partitions are written; an edge's batches are
-  stored one at a time, so it can't move meanwhile.
+  a busy home network). Ingest reads how many the window kept (`transition_only_count`, or
+  `activation_query_bounds` before the window exists; an edge's batches are stored one at a time)
+  and gives the writer the room left per attempt. The writer recognises a duplicate first, so a
+  batch sent again takes no room. Past the room it keeps only the record's key, so the record is
+  counted once, as not kept (`transition_only_not_kept`, also for a partition without the table).
+  The alert details report `not_kept` apart from `checked`, `determined` and `indeterminate`, which
+  count what was replayed, and the title says "N not kept"; core logs a warning for each batch
+  with records not kept. The count of kept records is added after the partition commit: when
+  core.db then fails and the edge sends the batch again, those records are duplicates and are
+  never counted, so a window can keep one such batch more than the bound.
 - **Flags.** `allow_coverage_zero`, `allow_coverage_zero_profiles` and `logging_off_profiles` are
   gone from `activation_windows` (core.db schema 22), the alert details and the UI, with the "no
   allow-side coverage" wording.
@@ -74,12 +87,13 @@ What the operator is told, in the choices' help (decision record 0002):
   to choose the profile and to evaluate `$client` and `$ctag` rules (`choose_profile`,
   `build_client_ctx`).
 - **Retention.** Held until the window is checked, at most for `query_logs` retention, where
-  nothing else reads them.
+  nothing else reads them. The keys (edge, boot, seq) stay with their partition.
 - **Evidence.** A `transition_false_allow` or `transition_false_block` alert copies the records it
   concerns as evidence (`logs/evidence.rs`), transition-only ones included; the copies outlive the
   rows until the alert is deleted. There is still no standing evidence rule.
-- **Traffic.** One record per query, only while an attempt's snapshot serves: during an update
-  under `none`, as much as `all` sends. The `dnssec-validator` profile's own lookups are among
-  them while an attempt runs; they replay as equal (the profile has no bundles).
+- **Traffic.** One more query record per query the log doesn't keep (with its answer, beside any
+  `check` record), only while an attempt's snapshot serves: during an update under `none`, about
+  what `all` sends. The `dnssec-validator` profile's own lookups are among them while an attempt
+  runs, and are replayed like any other.
 
 Not done: a series counting transition-only records, as `log_checks` counts `check` records.

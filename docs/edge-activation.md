@@ -57,6 +57,6 @@ whatever each profile's query log keeps: the edge sends the ones the log doesn't
 check only, and core drops them once the window is checked (decision record 0043).
 A `transition_false_block` means the edge blocked a query both leave unblocked.
 A `transition_false_allow` means both block but the edge allowed or answered, or the edge
-returned a rewrite neither gives. Replay counts indeterminate queries separately, including
-`over_cap`: queries past the 100,000 a window keeps of those the log doesn't. Missing
+returned a rewrite neither gives. Replay counts indeterminate queries separately, and
+`not_kept` apart: queries past the 100,000 a window keeps of those the log doesn't. Missing
 revision data can make a window unavailable.

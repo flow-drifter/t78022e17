@@ -93,6 +93,10 @@ pub struct StoreJob {
     pub rows: Vec<EventRow>,
     /// The batch's answers by id (decoded wire), shared by every partition of the batch.
     pub answers: Arc<HashMap<String, Vec<u8>>>,
+    /// For transition-only rows (decision record 0043): how many more each attempt's window
+    /// keeps. A new row past it is [`StoreOutcome::not_kept`]: its key is kept, its content not.
+    /// A duplicate takes no room. Empty: none left for any attempt.
+    pub room: HashMap<String, i64>,
 }
 
 /// What storing one partition's share did.
@@ -110,6 +114,9 @@ pub struct StoreOutcome {
     pub failed: usize,
     /// Stored rows whose answer neither the batch nor the partition holds.
     pub answer_missing: usize,
+    /// Transition-only rows not kept for the replay: past their window's room, or the partition
+    /// has no table for them (made by an older release). By index into the job's rows.
+    pub not_kept: Vec<usize>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -405,8 +412,9 @@ enum RowOutcome {
     Duplicate {
         traced: bool,
     },
-    /// The partition lacks the record's table (an older release made it): not stored.
-    NoTable,
+    /// A transition-only row not kept: past its window's room (its key is kept, so it counts
+    /// once), or the partition lacks the table (an older release made it).
+    NotKept,
 }
 
 impl StoreOutcome {
@@ -422,8 +430,8 @@ impl StoreOutcome {
                 self.duplicate_indices.push(index);
                 traced
             }
-            RowOutcome::NoTable => {
-                self.failed += 1;
+            RowOutcome::NotKept => {
+                self.not_kept.push(index);
                 false
             }
         };
@@ -461,17 +469,18 @@ fn version_set_id(o: &mut Open, row: &EventRow) -> rusqlite::Result<i64> {
 
 /// Stores a record only the transition replay takes (decision record 0043) in
 /// [`super::partition::TRANSITION_ONLY`]: the `events` columns the replay reads, its answer's
-/// wire in the row (so the row's deletion takes it), no waterfall and nothing in `answers`. A
-/// partition without the table (made by an older release) keeps none: the record is dropped and
-/// counted as failed.
+/// wire in the row (so the row's deletion takes it), no waterfall and nothing in `answers`. The
+/// key goes in first, so a duplicate takes none of `room`; past it the row is not kept. A
+/// partition without the table (made by an older release) keeps none.
 fn insert_transition_row(
     o: &mut Open,
     row: &EventRow,
     answers: &HashMap<String, Vec<u8>>,
+    room: &mut HashMap<String, i64>,
 ) -> rusqlite::Result<RowOutcome> {
     use super::partition::TRANSITION_ONLY;
     if !o.part.has_table(TRANSITION_ONLY) {
-        return Ok(RowOutcome::NoTable);
+        return Ok(RowOutcome::NotKept);
     }
     // Keyed in `transition_only_seen`, which keeps the key when the row goes once its window is
     // checked, so a batch sent again after that is still a duplicate.
@@ -484,6 +493,10 @@ fn insert_transition_row(
         == 0
     {
         return Ok(RowOutcome::Duplicate { traced: false });
+    }
+    match row.attempt_id.as_ref().and_then(|a| room.get_mut(a)) {
+        Some(n) if *n > 0 => *n -= 1,
+        _ => return Ok(RowOutcome::NotKept),
     }
     let vs_id = version_set_id(o, row)?;
     let p = &o.part;
@@ -556,9 +569,10 @@ fn insert_row(
     o: &mut Open,
     row: &EventRow,
     answers: &HashMap<String, Vec<u8>>,
+    room: &mut HashMap<String, i64>,
 ) -> rusqlite::Result<RowOutcome> {
     if row.transition_only {
-        return insert_transition_row(o, row, answers);
+        return insert_transition_row(o, row, answers, room);
     }
     let p = &o.part;
     let traced = row.trace_json.is_some() && p.has_column("events", "trace_json");
@@ -681,8 +695,9 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
     // First the whole share in one transaction.
     let whole = in_tx(o, |o| {
         let mut out = StoreOutcome::default();
+        let mut room = job.room.clone();
         for (i, row) in job.rows.iter().enumerate() {
-            out.record(i, insert_row(o, row, &job.answers)?);
+            out.record(i, insert_row(o, row, &job.answers, &mut room)?);
         }
         Ok(out)
     });
@@ -697,9 +712,15 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
             // core.md §6: retried record by record; one that still fails is dropped and counted.
             o.version_sets.clear();
             let mut out = StoreOutcome::default();
+            let mut room = job.room.clone();
             for (i, row) in job.rows.iter().enumerate() {
-                match in_tx(o, |o| insert_row(o, row, &job.answers)) {
-                    Ok(result) => out.record(i, result),
+                // A row that fails takes none of the room: it is spent on a copy.
+                let mut left = room.clone();
+                match in_tx(o, |o| insert_row(o, row, &job.answers, &mut left)) {
+                    Ok(result) => {
+                        room = left;
+                        out.record(i, result);
+                    }
                     Err(e) if is_system_error(&e) => {
                         open.retain(|x| x.hour != job.hour);
                         return Err(sys(e));

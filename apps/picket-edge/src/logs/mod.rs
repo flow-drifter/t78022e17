@@ -140,7 +140,7 @@ impl Class {
 /// retry. Delivery observations are bulk. All other records are security.
 pub fn classify(rec: &LogRecord) -> Class {
     match rec {
-        LogRecord::Query(q) => classify_query(q),
+        LogRecord::Query(q) | LogRecord::Transition(q) => classify_query(q),
         LogRecord::Check(c) if c.retry.is_empty() => Class::Bulk,
         LogRecord::Delivery(_) => Class::Bulk,
         LogRecord::Check(_)
@@ -170,7 +170,7 @@ pub fn classify_query(q: &QueryRecord) -> Class {
 /// `blocked_and_problems` only blocks, rewrites, REFUSED, answers the firewall replaced by SERVFAIL
 /// (`fw.servfail`), lookup failures and unchecked cold lookups, `none` nothing. The query
 /// pipeline ([`crate::dns::pipeline`]) calls this before emitting. A record it doesn't admit still
-/// goes, marked `transition_only`, when an activation attempt's snapshot served the query: core's
+/// goes, as a `transition` record, when an activation attempt's snapshot served the query: core's
 /// transition replay checks every one of those (decision record 0043).
 pub fn query_admitted(level: QueryLog, q: &QueryRecord) -> bool {
     match level {
@@ -598,11 +598,18 @@ impl LogProducer {
         self.emit_query_identified(q, answer).is_some()
     }
 
-    pub(crate) fn emit_query_identified(
-        &self,
-        mut q: QueryRecord,
-        answer: AnswerSlot,
-    ) -> Option<(Timestamp, u64)> {
+    /// Emits a query record the profile's `query_log` doesn't keep, for core's transition replay
+    /// only (a `transition` record, decision record 0043), with its upstream answer as
+    /// [`Self::emit_query`] does.
+    pub fn emit_transition(&self, q: QueryRecord, answer: AnswerSlot) -> bool {
+        let (q, answer) = Self::query_answer(q, answer);
+        self.push(LogRecord::Transition(Box::new(q)), answer, None, false)
+            .0
+            .is_some()
+    }
+
+    /// The answer that travels with `q`: none past 4 KiB, which `q` then notes.
+    fn query_answer(mut q: QueryRecord, answer: AnswerSlot) -> (QueryRecord, Option<Arc<Answer>>) {
         let answer = match answer {
             AnswerSlot::Attached(a) => Some(a),
             AnswerSlot::Oversized => {
@@ -614,6 +621,15 @@ impl LogProducer {
             }
             AnswerSlot::None => None,
         };
+        (q, answer)
+    }
+
+    pub(crate) fn emit_query_identified(
+        &self,
+        q: QueryRecord,
+        answer: AnswerSlot,
+    ) -> Option<(Timestamp, u64)> {
+        let (q, answer) = Self::query_answer(q, answer);
         let ts = Timestamp::now();
         self.push(LogRecord::Query(Box::new(q)), answer, Some(ts), false)
             .0
@@ -751,7 +767,7 @@ impl LogProducer {
             // Answers ride along with the records that reference them (edge.md §11); an
             // unknown record has nothing to send.
             LogRecord::Answer(_) | LogRecord::Delivery(_) | LogRecord::Unknown => return (None, rrx),
-            LogRecord::Query(q) => enforce_query_rules(q, &answer),
+            LogRecord::Query(q) | LogRecord::Transition(q) => enforce_query_rules(q, &answer),
             LogRecord::Allow(_)
             | LogRecord::Lookup(_)
             | LogRecord::Condition(_)
@@ -913,7 +929,7 @@ pub fn placeholder_header() -> RecordHeader {
 
 fn set_header(rec: &mut LogRecord, h: RecordHeader) {
     match rec {
-        LogRecord::Query(r) => r.h = h,
+        LogRecord::Query(r) | LogRecord::Transition(r) => r.h = h,
         LogRecord::Answer(r) => r.h = h,
         LogRecord::Allow(r) => r.h = h,
         LogRecord::Lookup(r) => r.h = h,
@@ -969,7 +985,6 @@ pub(crate) mod tests {
             attempt_id: None,
             publication_id: None,
             temp_allowed: false,
-            transition_only: false,
         }
     }
 
