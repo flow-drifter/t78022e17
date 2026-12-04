@@ -90,6 +90,13 @@ struct ProviderRoute {
     owner: Option<Arc<PollOwner>>,
 }
 
+fn direct_resolver(resolver: &Resolver) -> Option<&ResolverUpstream> {
+    match resolver {
+        Resolver::Named(_) => None,
+        Resolver::Upstream(upstream) => Some(upstream),
+    }
+}
+
 impl ProviderRoute {
     async fn load(config: &ConfigStore, provider: &str, selection: Selection) -> Result<Self> {
         let stored = snapshot(config, provider, selection.clone()).await?;
@@ -105,13 +112,7 @@ impl ProviderRoute {
                 }
                 (Some(route), None)
             }
-            None => {
-                let resolver = match &config.settings().resolver {
-                    Resolver::Named(_) => None,
-                    Resolver::Upstream(upstream) => Some(upstream.clone()),
-                };
-                (None, resolver)
-            }
+            None => (None, direct_resolver(&config.settings().resolver).cloned()),
         };
         let owner = match selection {
             Selection::Sqs(owner) => Some(owner),
@@ -129,14 +130,18 @@ impl ProviderRoute {
         let expected = self.snapshot.revision;
         let selected = self.snapshot.definition.as_ref().map(|p| p.id.clone());
         let owner = self.owner.clone();
+        let direct = selected.is_none();
+        let resolver = self.resolver.clone().map(Arc::new);
         RouteGuard::new(move || {
-            let db = config.db().clone();
+            let config = config.clone();
+            let expected_resolver = resolver.clone();
             let (id, selected, owner) = (provider.clone(), selected.clone(), owner.clone());
             async move {
                 // Local secret rotation advances proxy_gen in the same transaction.
                 // Admission reads only route metadata. External credentials were resolved
                 // once for this operation before it took a pool.
-                let current = db
+                let current = config
+                    .db()
                     .read(move |db| -> Result<bool> {
                         let tx = db.unchecked_transaction()?;
                         if let Some(owner) = owner
@@ -154,7 +159,9 @@ impl ProviderRoute {
                         )?)
                     })
                     .await;
-                if matches!(current, Ok(true)) {
+                let resolver_matches =
+                    !direct || expected_resolver.as_deref() == direct_resolver(&config.settings().resolver);
+                if matches!(current, Ok(true)) && resolver_matches {
                     Ok(())
                 } else {
                     Err(HttpError::Refused(
@@ -201,6 +208,12 @@ async fn resolve_proxy(config: &ConfigStore, proxy: &ProxyDef) -> Result<HttpRou
 pub(super) struct ProviderPools {
     downloads: Option<(Arc<ProviderRoute>, Http)>,
     sqs: Option<(Arc<ProviderRoute>, Http)>,
+}
+
+impl ProviderPools {
+    pub(super) fn forget_sqs(&mut self) {
+        self.sqs = None;
+    }
 }
 
 impl Feeds {

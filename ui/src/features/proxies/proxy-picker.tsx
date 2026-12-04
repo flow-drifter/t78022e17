@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ErrorState } from "@/components/patterns/states";
+import { proxyEndpoint } from "./proxy-endpoint";
 import { ProxyEditor } from "./proxy-editor";
 
 export function ProxyPicker({ value, onChange, ...control }: Readonly<ControlProps & { value?: string | null; onChange: (id: string | null) => void }>) {
@@ -19,9 +20,9 @@ export function ProxyPicker({ value, onChange, ...control }: Readonly<ControlPro
   const directLabel = "Direct connection (no proxy)";
   const showDirect = directLabel.toLowerCase().includes(term);
   let selectedLabel = directLabel;
-  if (selected) selectedLabel = selected.name + " · " + selected.address;
+  if (selected) selectedLabel = selected.name + " · " + proxyEndpoint(selected);
   else if (value) selectedLabel = proxies.data ? value + " (not found)" : value;
-  const matches = (proxies.data ?? []).filter((p) => [p.id, p.name, p.address].some((s) => s.toLowerCase().includes(term)));
+  const matches = (proxies.data ?? []).filter((p) => [p.id, p.name, proxyEndpoint(p), p.tls_server_name ?? ""].some((s) => s.toLowerCase().includes(term)));
   return (
     <>
       <Button {...control} type="button" variant="outline" className="w-full justify-between sm:w-96" onClick={() => { setQuery(""); setMode("pick"); }}>
@@ -30,11 +31,11 @@ export function ProxyPicker({ value, onChange, ...control }: Readonly<ControlPro
       {mode === "pick" && <Dialog open onOpenChange={(open) => !open && setMode(null)}>
         <DialogContent>
           <DialogHeader><DialogTitle>Choose a proxy</DialogTitle><DialogDescription>Use a saved proxy for this provider’s downloads and SQS requests, or connect directly.</DialogDescription></DialogHeader>
-          <Input autoFocus aria-label="Search proxies" placeholder="Search by name, ID or address" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <Input autoFocus aria-label="Search proxies" placeholder="Search proxies" value={query} onChange={(e) => setQuery(e.target.value)} />
           <div className="max-h-64 space-y-1 overflow-y-auto">
             {showDirect && <Button type="button" variant="ghost" className="w-full justify-between" onClick={() => choose(null)}>{directLabel} {!value && <CheckIcon />}</Button>}
             {matches.map((p) => <Button type="button" key={p.id} variant="ghost" className="w-full justify-between" onClick={() => choose(p.id)}>
-              <SafeText>{p.name}</SafeText><span className="flex items-center gap-2 font-mono text-small text-muted-foreground">{p.address}{value === p.id && <CheckIcon />}</span>
+              <SafeText>{p.name}</SafeText><span className="flex items-center gap-2 font-mono text-small text-muted-foreground">{proxyEndpoint(p)}{value === p.id && <CheckIcon />}</span>
             </Button>)}
             {proxies.isPending && <output>Loading proxies…</output>}
             {proxies.error && <ErrorState error={proxies.error} onRetry={() => void proxies.refetch()} />}

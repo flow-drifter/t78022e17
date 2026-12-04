@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { entityStore } from "@/test/helpers";
-import { mockApi, reply } from "@/test/mock-api";
+import { type Call, mockApi, reply } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 
 it("creates, edits and removes an unused proxy through the management page", async () => {
@@ -26,11 +26,15 @@ it("creates, edits and removes an unused proxy through the management page", asy
   expect(await screen.findByText("192.0.2.18:1080")).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Edit" }));
   expect(screen.getByLabelText("TLS server name")).toHaveValue("proxy.example.com");
+  await user.click(screen.getByRole("combobox", { name: "Protocol" }));
+  await user.click(await screen.findByRole("option", { name: "HTTP" }));
+  expect(screen.queryByLabelText("TLS server name")).toBeNull();
   const address = within(screen.getByRole("dialog")).getByLabelText(/^Proxy address/);
   await user.clear(address);
   await user.type(address, "192.0.2.19:1080");
   await user.click(screen.getByRole("button", { name: "Save proxy" }));
   expect(await screen.findByText("192.0.2.19:1080")).toBeVisible();
+  expect(store.list()[0]).not.toHaveProperty("tls_server_name");
   await user.click(screen.getByRole("button", { name: "Delete" }));
   await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete proxy" }));
   await waitFor(() => expect(store.list()).toHaveLength(0));
@@ -98,4 +102,35 @@ it("disables inline creation when the list of global secrets cannot be read", as
   expect(await screen.findByText("Secrets unavailable")).toBeVisible();
   expect(screen.getByRole("combobox", { name: "Username" })).toBeDisabled();
   expect(screen.getByRole("combobox", { name: "Password secret" })).toBeDisabled();
+  expect(screen.queryByText(/not found/i)).toBeNull();
+});
+
+it("creates global secrets from both required credential fields", async () => {
+  const user = userEvent.setup();
+  const proxies = entityStore("proxies", [relay]);
+  const names = ["feed-user", "feed-password"];
+  mockApi([...proxies.routes,
+    { method: "GET", path: "/secrets", pure: true, body: () => ({ items: names.map((name) => ({ name, has_value: true, reference: "${secret:" + name + "}" })) }) },
+    { method: "PUT", path: /^\/secrets\//, body: (c: Call) => {
+      const name = c.path.split("/").pop()!;
+      names.push(name);
+      return { name, has_value: true };
+    } },
+  ]);
+  renderApp("/proxies");
+  await user.click(await screen.findByRole("button", { name: "Edit" }));
+  for (const [label, name] of [["Username", "new-user"], ["Password secret", "new-password"]] as const) {
+    await user.click(screen.getByRole("combobox", { name: label }));
+    expect(screen.queryByRole("option", { name: /Choose a global secret/ })).toBeNull();
+    await user.click(await screen.findByRole("option", { name: "New secret…" }));
+    const form = within(await screen.findByRole("form", { name: "New secret" }));
+    await user.type(form.getByRole("textbox", { name: /^Name/ }), name);
+    await user.type(form.getByLabelText(/^Value/), "fixture-value");
+    await user.click(form.getByRole("button", { name: "Store and use" }));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: label })).toHaveTextContent(name));
+  }
+  await user.click(screen.getByRole("button", { name: "Save proxy" }));
+  await waitFor(() => expect(proxies.list()[0]?.authentication).toEqual({
+    username_secret: "${secret:new-user}", password_secret: "${secret:new-password}",
+  }));
 });

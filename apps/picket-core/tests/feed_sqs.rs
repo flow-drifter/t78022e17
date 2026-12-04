@@ -2737,6 +2737,38 @@ async fn save_config(c: &Core, method: Method, path: &str, body: &Value) {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() {
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let entered = CancellationToken::new();
+    let started = entered.clone();
+    let server = TestServer::start(&[LISTS], move |req| {
+        if req.path == "/a.txt" {
+            started.cancel();
+            blocked.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap();
+            Reply::status(302).header("location", "/next")
+        } else {
+            Reply::ok("unexpected")
+        }
+    }).await;
+    let c = common::start_core_with(Some(json!({"web":{"tls":"off"}})),
+        picket_core::run::StartOptions { feed_http: server.http_options(), ..Default::default() }).await;
+    let mut def = provider("1m", "1h");
+    def["trigger"] = json!({"kind":"dynamic"});
+    save_config(&c, Method::POST, "/feed-providers", &def).await;
+    tokio::time::timeout(Duration::from_secs(15), entered.cancelled()).await.unwrap();
+    save_config(&c, Method::PUT, "/settings", &json!({"resolver":{"protocol":"dot","ip":"127.0.0.1",
+        "port":853,"tls_host":"resolver.example"}})).await;
+    release.send(()).unwrap();
+    wait_until("redirect refused after the resolver edit", || async {
+        q_i64(&c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id='q' AND ok=0
+            AND error LIKE '%provider route changed%'").await > 0
+    }).await;
+    assert_eq!(server.seen().len(), 1);
+    c.stop.cancel();
+}
+
 /// While a download waits on a secret source, move the proxy and rotate its password.
 /// A successful retry must use the new endpoint; even a TCP connection to the old one fails the test.
 #[tokio::test(flavor = "multi_thread")]

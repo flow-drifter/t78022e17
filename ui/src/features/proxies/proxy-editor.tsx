@@ -48,6 +48,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
   const submit = async (event: React.SubmitEvent) => {
     event.preventDefault();
     event.stopPropagation();
+    if (!address.trim()) return;
     const body: ProxyDef = { name: name.trim(), id: id.id, address: address.trim(), protocol };
     if (protocol === "https" && tlsName.trim()) body.tls_server_name = tlsName.trim();
     if (authenticated) {
@@ -64,7 +65,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{saved ? "Edit proxy" : "New proxy"}</DialogTitle>
-          <DialogDescription>The proxy connects to HTTPS destinations on behalf of its providers.</DialogDescription>
+          <DialogDescription>Core verifies the destination certificate through the proxy.</DialogDescription>
         </DialogHeader>
         <form className="space-y-3" onSubmit={(e) => void submit(e).catch(() => {})}>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -78,11 +79,12 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
               options={[{ value: "socks5", label: "SOCKS5" }, { value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }]}
               onChange={(v) => { if (v === "socks5" || v === "http" || v === "https") setProtocol(v); }} />}</Field>
             <Field label="Proxy address" required>
-              {(c) => <Input {...c} className="font-mono" required placeholder="192.0.2.10:1080" value={address} onChange={(e) => setAddress(e.target.value)} />}
+              {(c) => <Input {...c} className="font-mono" required placeholder={{socks5: "192.0.2.10:1080", http: "192.0.2.10:3128", https: "192.0.2.10:8443"}[protocol]} value={address} onChange={(e) => setAddress(e.target.value)} />}
             </Field>
           </div>
+          <p className="text-small text-muted-foreground">Use an IPv4 or bracketed IPv6 address and port reachable from core.</p>
           {protocol === "https" &&
-            <Field label="TLS server name" help="Must match the proxy certificate. Leave blank to verify the IP address.">
+            <Field label="TLS server name" help="Verified against public CA roots. Leave blank to verify the IP address.">
               {(c) => <Input {...c} placeholder="proxy.example.com" autoComplete="off" spellCheck={false} value={tlsName} onChange={(e) => setTlsName(e.target.value)} />}
             </Field>}
           <label className="flex items-center gap-2 text-body font-medium">
@@ -99,11 +101,11 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
               </Button>}>
               {(control) => usernameSource === "plain"
                 ? <Input {...control} required autoComplete="off" spellCheck={false} value={plainUsername} onChange={(e) => setPlainUsername(e.target.value)} />
-                : <IdSelect {...control} nullable noneLabel="Choose a global secret…" disabled={!secrets.isSuccess}
+                : <IdSelect {...control} placeholder="Choose a global secret…" optionsReady={secrets.isSuccess} disabled={!secrets.isSuccess}
                     value={usernameSecret || null} options={options} onChange={(v) => chooseSecret("username", v)} />}
             </Field>
             <Field label="Password secret" required>
-              {(control) => <IdSelect {...control} nullable noneLabel="Choose a global secret…" disabled={!secrets.isSuccess}
+              {(control) => <IdSelect {...control} placeholder="Choose a global secret…" optionsReady={secrets.isSuccess} disabled={!secrets.isSuccess}
                   value={password || null} options={options} onChange={(v) => chooseSecret("password", v)} />}
             </Field>
             {protocol !== "https" && <p className="text-small text-muted-foreground">This protocol sends credentials unencrypted to the proxy. Use a trusted network.</p>}
@@ -112,7 +114,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
           {save.error && <p role="alert" className="text-small text-critical-foreground">{errorMessage(save.error)}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose} disabled={save.isPending}>Cancel</Button>
-            <Button type="submit" disabled={!name.trim() || !id.valid || save.isPending || (authenticated && (!validUsername || !password))}>{saved ? "Save proxy" : "Create proxy"}</Button>
+            <Button type="submit" disabled={!name.trim() || !address.trim() || !id.valid || save.isPending || (authenticated && (!validUsername || !password))}>{saved ? "Save proxy" : "Create proxy"}</Button>
           </DialogFooter>
         </form>
         {newSecret && secrets.isSuccess && <NewSecretDialog label={newSecret} taken={new Set(secrets.data.map((s) => s.name))}

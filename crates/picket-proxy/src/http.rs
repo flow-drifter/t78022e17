@@ -1,7 +1,7 @@
 //! Outbound routes for HTTPS provider requests. HTTP and HTTPS proxies receive CONNECT
 //! with the destination authority. Destination TLS is established inside the tunnel.
 
-use std::{fmt, net::SocketAddr};
+use std::{fmt, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -59,6 +59,16 @@ fn basic_header((user, password): (String, String)) -> Result<HeaderValue> {
     Ok(header)
 }
 
+/// All proxied destinations are resolved remotely. An HTTPS proxy name has a static
+/// address override. Any other local lookup is a routing error.
+pub(super) struct NoLocalDns;
+
+impl reqwest::dns::Resolve for NoLocalDns {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async { Err("local DNS is disabled for proxied requests".into()) })
+    }
+}
+
 impl HttpRoute {
     pub fn connect_proxy(
         address: SocketAddr,
@@ -95,6 +105,7 @@ impl HttpRoute {
             Self::Socks5(socks) => return socks.configure_http(builder),
             Self::Connect(route) => route,
         };
+        builder = builder.dns_resolver(Arc::new(NoLocalDns));
         // All destinations on this client go through CONNECT. Only the proxy name is dialed.
         if let Some(host) = route.endpoint.domain() {
             builder = builder.resolve(host, route.address);

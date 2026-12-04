@@ -1510,6 +1510,9 @@ impl Feeds {
     /// run). The feeds in `busy` come back busy with their save queued: the restore applies their
     /// applied blob first, then their file runs.
     pub(crate) fn forget_for_restore(&self, busy: &[String]) {
+        if let Ok(mut pools) = self.provider_pools.lock() {
+            pools.clear();
+        }
         self.with(|i| {
             i.providers.retain(|_, p| p.checking);
             i.feeds.retain(|_, f| f.busy);
@@ -2083,13 +2086,13 @@ impl Feeds {
             for (id, def) in &model.feed_providers {
                 let p = i.providers.entry(id.clone()).or_default();
                 let (creation, sgen, proxy_gen) = gens.get(id).copied().unwrap_or_default();
-                if p.proxy_gen != proxy_gen
+                let recreated = p.creation_gen.is_some() && creation.is_some() && p.creation_gen != creation;
+                if (recreated || p.proxy_gen != proxy_gen)
                     && let Ok(mut pool) = self.provider_pools.lock()
                 {
                     pool.remove(id);
                 }
                 p.proxy_gen = proxy_gen;
-                let recreated = p.creation_gen.is_some() && creation.is_some() && p.creation_gen != creation;
                 let source_changed = p.source_gen.is_some() && sgen.is_some() && p.source_gen != sgen;
                 p.creation_gen = creation;
                 p.source_gen = sgen;
@@ -2327,6 +2330,13 @@ impl Feeds {
         stale::resolve_retargeted(state).await;
         for p in &touched {
             self.recompute_due(p);
+        }
+        if let Ok(mut pools) = self.provider_pools.lock() {
+            for (id, _) in &left_sqs {
+                if let Some(pool) = pools.get_mut(id) {
+                    pool.forget_sqs();
+                }
+            }
         }
         for (p, by) in &left_sqs {
             sqs::trigger_left(state, p, by).await;

@@ -60,7 +60,7 @@ pub struct Schema {
 /// Version 19 adds `activation_windows` for core's transition replay check (#153 step 6b).
 /// Version 20 adds `feed_provider_state.schedule_dirty` so pending trigger-edit schedule updates
 /// survive a restart if persistence fails. Version 21 retains Core-clock async lookup waterfalls.
-/// Version 22 stores reusable SOCKS5 routes and provider route selections.
+/// Version 22 stores reusable outbound proxies and provider route selections.
 pub const CORE: Schema = Schema {
     name: "core.db",
     version: 22,

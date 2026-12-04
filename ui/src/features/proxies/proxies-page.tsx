@@ -23,7 +23,7 @@ function proxyColumns({ consumers, usageUnavailable, edit, remove, deleting }: P
   return [
     { id: "name", header: "Name", priority: "primary", cell: (p) => <button className="font-medium hover:underline" onClick={() => edit(p)}><SafeText>{p.name}</SafeText></button>, sort: (a, b) => a.name.localeCompare(b.name) },
     { id: "protocol", header: "Protocol", priority: "detail", cell: (p) => (p.protocol ?? "socks5").toUpperCase() },
-    { id: "address", header: "Address", priority: "detail", cell: (p) => <code>{p.address}</code> },
+    { id: "address", header: "Address", priority: "detail", cell: (p) => <><code>{p.address}</code>{p.tls_server_name && <div className="text-small text-muted-foreground">TLS name · <SafeText>{p.tls_server_name}</SafeText></div>}</> },
     { id: "auth", header: "Authentication", priority: "detail", cell: (p) => p.authentication ? "Username and password" : "None" },
     { id: "users", header: "Used by", priority: "detail", cell: (p) => {
       const users = consumers(p.id);

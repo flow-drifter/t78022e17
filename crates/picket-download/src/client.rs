@@ -130,11 +130,13 @@ impl HttpError {
         let mut src = std::error::Error::source(&e);
         let mut depth = 0;
         while let Some(s) = src {
-            if depth >= 4 {
-                break;
+            if let Some(Self::Refused(reason)) = s.downcast_ref::<Self>() {
+                return Self::Refused(reason.clone());
             }
-            msg.push_str(": ");
-            msg.push_str(&s.to_string());
+            if depth < 4 {
+                msg.push_str(": ");
+                msg.push_str(&s.to_string());
+            }
             src = s.source();
             depth += 1;
         }
@@ -747,7 +749,7 @@ mod tests {
         let result = http
             .send(Req::get("https://feed.example/list".parse().unwrap()))
             .await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(HttpError::Refused(msg)) if msg == "route retired"));
         assert!(admitted.load(Ordering::SeqCst) >= 2);
         assert!(server.seen().is_empty());
     }

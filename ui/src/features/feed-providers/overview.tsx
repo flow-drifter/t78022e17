@@ -3,6 +3,7 @@
 // the check it starts are shown by the page, above the tabs.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
+import { proxyEndpoint } from "@/features/proxies/proxy-endpoint";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { RefreshCwIcon } from "lucide-react";
 import { AttentionCallout } from "@/components/patterns/attention";
@@ -16,7 +17,7 @@ import { JOB_KIND, reportOver, useJobReports } from "@/api/events";
 import { client, unwrap } from "@/api/http";
 import { errorMessage } from "@/api/errors";
 import { readOrder } from "@/api/order";
-import { invalidateProviders, useEntities, useFeedStatusesRead, useOpenAlerts } from "@/api/queries";
+import { invalidateProviders, useEntities, useEntity, useFeedStatusesRead, useOpenAlerts } from "@/api/queries";
 import type { FeedProviderDef, JobEvent, ProviderStatus } from "@/api/types";
 import { formatNumber, formatSeconds, formatTime } from "@/lib/format";
 import { AddToBundleDialog } from "@/features/lists/add-to-bundle";
@@ -201,6 +202,7 @@ function Attention({ provider, st, oneFile }: { provider: FeedProviderDef; st: P
 function Body({ provider, st, oneFile, listsFiles }: { provider: FeedProviderDef; st: ProviderStatus; oneFile: boolean; listsFiles: boolean }) {
   const id = provider.id ?? "";
   const url = provider.module === "http" ? providerUrl(provider) : null;
+  const { data: selectedProxy } = useEntity("proxies", provider.proxy ?? undefined);
   const feeds = useEntities("feeds");
   const bundles = useEntities("bundles");
   const pending = feeds.data && bundles.data ? pendingReview(id, feeds.data, bundles.data).length : null;
@@ -232,7 +234,7 @@ function Body({ provider, st, oneFile, listsFiles }: { provider: FeedProviderDef
           <Facts
             items={[
               ["Module", <Mono>{provider.module}</Mono>],
-              ["Proxy", provider.proxy ? <Link to="/proxies" className="underline underline-offset-2"><SafeText mono>{provider.proxy}</SafeText></Link> : "Direct connection (no proxy)"],
+              ["Proxy", provider.proxy ? <Link to="/proxies" className="underline underline-offset-2"><SafeText>{selectedProxy ? selectedProxy.name + " · " + proxyEndpoint(selectedProxy) : provider.proxy}</SafeText></Link> : "Direct connection (no proxy)"],
               ...(url ? [["URL", <SafeText mono>{url}</SafeText>] as [React.ReactNode, React.ReactNode]] : []),
               ...(oneFile
                 ? [

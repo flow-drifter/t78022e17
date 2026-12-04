@@ -112,6 +112,7 @@ impl Socks5 {
     #[cfg(feature = "http-client")]
     pub fn configure_http(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
         use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        let builder = builder.dns_resolver(std::sync::Arc::new(http::NoLocalDns));
         let mut proxy = reqwest::Proxy::all(format!("socks5h://{}", self.address))?;
         if let Some((username, password)) = &self.credentials {
             // URL userinfo setters preserve literal percent escapes. Encode every byte that
