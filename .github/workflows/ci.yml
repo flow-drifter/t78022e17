@@ -552,7 +552,7 @@ jobs:
           retention-days: 30
 
   rust-tests:
-    name: Rust tests (x86_64, trial ${{ matrix.trial }}, ${{ matrix.order }}, shard ${{ matrix.shard }})
+    name: Rust tests (x86_64, shard ${{ matrix.shard }})
     needs: [changes, rust-test-build]
     # A later workload upload can fail after the Rust test archive is available.
     if: >-
@@ -562,12 +562,11 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 8
       matrix:
-        trial: ${{ fromJSON(needs.changes.outputs.x86_benchmark == 'true' && '[1,2,3]' || '[1]') }}
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-        order: ${{ fromJSON(needs.changes.outputs.x86_benchmark == 'true' && '["default","long-first"]' || '["default"]') }}
-    steps:
+        shard: &x86-shards [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      TEST_ORDER: default
+    steps: &run-x86-shard
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -585,7 +584,6 @@ jobs:
       - name: Run archived tests
         env:
           PARTITION: slice:${{ matrix.shard }}/8
-          TEST_ORDER: ${{ matrix.order }}
         run: |
           args=()
           if [[ $TEST_ORDER == long-first ]]; then
@@ -593,6 +591,29 @@ jobs:
           fi
           cargo-nextest nextest run --profile ci --partition "$PARTITION" "${args[@]}" \
             --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE"
+
+  # The required eight shards supply the first default-order sample.
+  x86-scheduling-trials:
+    name: Rust tests (x86_64, trial ${{ matrix.trial }}, ${{ matrix.order }}, shard ${{ matrix.shard }})
+    needs: [changes, rust-test-build, rust-tests]
+    if: >-
+      !cancelled() && needs.changes.outputs.x86_benchmark == 'true' &&
+      needs.rust-tests.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        trial: [1, 2, 3]
+        shard: *x86-shards
+        order: [default, long-first]
+        exclude:
+          - trial: 1
+            order: default
+    env:
+      TEST_ORDER: ${{ matrix.order }}
+    steps: *run-x86-shard
 
   edge-arm64:
     name: ${{ needs.changes.outputs.oracle == 'true' && needs.changes.outputs.edge != 'true' && 'Go oracle parity (arm64)' || 'Edge tests (arm64)' }}
