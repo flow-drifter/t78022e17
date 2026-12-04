@@ -30,12 +30,13 @@ export function AsyncWaterfall({ trace }: { readonly trace: Trace }) {
   const rows = trace.spans;
   const selected = rows.find(s => s.provider === selectedProvider);
   const titleId = useId();
-  const scale = axisLimit(Math.max(1, ...rows.map(s => s.end_us ?? s.queued_us ?? 0)));
+  const latest = Math.max(0, ...rows.map(s => s.end_us ?? s.queued_us ?? 0));
+  const scale = latest > 0 ? axisLimit(latest) : 0;
   return <section aria-labelledby={titleId} className="min-w-0 rounded-lg border bg-card">
     <div className="flex flex-wrap items-center justify-between gap-x-2 px-4 py-2">
       <h2 id={titleId} className="text-section font-semibold">
         <button type="button" aria-expanded={expanded} aria-controls={`${titleId}-chart`} aria-describedby={`${titleId}-count`}
-          onClick={() => setExpanded(!expanded)} className="flex cursor-pointer items-center gap-2 rounded py-1 focus-visible:ring-2 focus-visible:ring-ring">
+          onClick={() => setExpanded(!expanded)} className="flex cursor-pointer items-center gap-2 rounded py-1">
           <ChevronDownIcon aria-hidden="true" size={16} className={expanded ? "" : "-rotate-90"} />
           Async lookup waterfall
         </button>
@@ -53,14 +54,14 @@ export function AsyncWaterfall({ trace }: { readonly trace: Trace }) {
       {rows.map(s => {
         const end = s.end_us, start = s.start_us, q = s.queued_us;
         const waitEnd = start ?? end;
-        return <button key={s.provider} type="button" aria-pressed={s === selected} onClick={() => setSelectedProvider(s.provider)}
+        return <button key={s.provider} type="button" aria-pressed={s === selected} onClick={() => setSelectedProvider(selected === s ? undefined : s.provider)}
           className="waterfall-row waterfall-grid border-t">
           <span className="waterfall-label">
             <strong className="block"><SafeText>{s.provider}</SafeText></strong>
             <span className="block text-caption">{escapeControl(s.outcome.replaceAll("_", " "))}{s.shared && " · shared lookup"}</span>
             <span className="block text-caption text-muted-foreground">{phases(s)}{s.prior_failures > 0 && ` · Previous failures: ${s.prior_failures}`}</span>
           </span>
-          <span aria-hidden="true" className="waterfall-lane text-info">
+          <span aria-hidden="true" className="waterfall-lane text-info" data-untimed={!scale || undefined}>
             {waitEnd != null && q != null && waitEnd > q && <i className="waterfall-bar waterfall-hatch" style={segment(q, waitEnd, scale)} />}
             {start != null && end != null && q != null && <i className="waterfall-bar" style={segment(Math.max(start, q), end, scale)} />}
             {end != null && <i className="waterfall-diamond" style={markerPosition(end, scale)} />}
@@ -69,6 +70,7 @@ export function AsyncWaterfall({ trace }: { readonly trace: Trace }) {
         </button>;
       })}
       {trace.truncated && <p className="text-small text-attention-foreground">Partial trace. Additional providers were omitted.</p>}
+      {!selected && rows.length > 0 && <p className="waterfall-hint">Select a provider to inspect its recorded JSON.</p>}
       {selected && <div className="waterfall-detail">
         <div><strong><SafeText>{selected.provider}</SafeText></strong><p>{phases(selected)}</p></div>
         <TimingJson title={escapeControl(selected.provider)} value={selected} />

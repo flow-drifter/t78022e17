@@ -16,26 +16,27 @@ export function axisLimit(end: number) {
   const quarter = Math.max(1, end / 4);
   const magnitude = 10 ** Math.floor(Math.log10(quarter));
   const step = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(n => n * magnitude >= quarter) ?? 10;
-  return 4 * step * magnitude;
+  return 4 * Math.ceil(step * magnitude);
 }
 
 export function Axis({ scale, origin, column }: { readonly scale: number; readonly origin: string; readonly column: string }) {
   return <div className="waterfall-grid waterfall-axis">
     <span>{origin}</span>
     <span className="waterfall-ticks">
-      {[0, 1, 2, 3, 4].map(i => <span key={i} style={{ left: `${i * 25}%` }}>{i === 0 ? "0" : time(scale * i / 4)}</span>)}
+      {scale > 0 && [0, 1, 2, 3, 4].map(i => <span key={i} style={{ left: `${i * 25}%` }}>{i === 0 ? "0" : time(scale * i / 4)}</span>)}
     </span>
     <span className="text-right">{column}</span>
   </div>;
 }
 
 export function markerPosition(end: number, scale: number): CSSProperties {
-  return { left: `clamp(4px, ${100 * end / scale}%, calc(100% - 4px))` };
+  return { left: `${scale > 0 ? 100 * Math.min(end, scale) / scale : 0}%` };
 }
 
 export function segment(start: number, end: number, scale: number) {
-  const left = 100 * Math.max(0, start) / scale;
-  return { left: `min(calc(100% - 1px), ${left}%)`, width: `${Math.max(0, 100 * end / scale - left)}%` };
+  const left = scale > 0 ? 100 * Math.max(0, Math.min(start, scale)) / scale : 0;
+  const right = scale > 0 ? 100 * Math.min(end, scale) / scale : 0;
+  return { left: `min(calc(100% - 1px), ${left}%)`, width: `${Math.max(0, right - left)}%` };
 }
 
 export function TimingJson({ title, value }: { readonly title: string; readonly value: unknown }) {
