@@ -245,7 +245,7 @@ test("a long edge name fits the page header and the expanded Query Log filter gr
   await page.close();
 });
 
-test("feed collection filters survive reload and clearing restores the unfiltered URL", async () => {
+test("feed collection filters survive reload and Back, and clearing restores the unfiltered URL", async () => {
   const page = await browser.newPage({ baseURL });
   for (const [path, name] of [
     ["/feeds", "Filter feeds by name, id or provider"],
@@ -256,6 +256,12 @@ test("feed collection filters survive reload and clearing restores the unfiltere
     await input.pressSequentially("hagezi");
     await page.waitForURL(url => url.searchParams.get("q") === "hagezi");
     await page.reload();
+    assert.equal(await input.inputValue(), "hagezi");
+    const link = page.getByRole("table").locator(`td a[href^="${path}/"]`).first();
+    await link.click();
+    await page.waitForURL(url => url.pathname.startsWith(path + "/"));
+    await page.goBack();
+    await page.waitForURL(url => url.pathname === path && url.searchParams.get("q") === "hagezi");
     assert.equal(await input.inputValue(), "hagezi");
     await input.fill("");
     await page.waitForURL(url => !url.searchParams.has("q"));
