@@ -137,6 +137,10 @@ export function mockApi(routes: Route[] = []) {
       const edges = [...new Set(((body as { edges?: string[] } | null)?.edges ?? []).filter((e) => typeof e === "string"))].sort();
       return respond(200, { edges: edges.map((edge) => ({ edge, name: null, state: "unknown", inventory: "never", problems: [] })) });
     }
+    if (req.method === "POST" && /^\/edges\/[^/]+\/interface-checks$/.test(path)) {
+      const names = (body as { names: string[] }).names;
+      return respond(200, { inventory: "never", names: Object.fromEntries(names.map((n) => [n, "unknown"])) });
+    }
     // What needs a person (web/attention.rs), for a core that serves no route of its own for it:
     // nothing on its way to an alert, and the open alerts served here counted exactly.
     if (req.method === "GET" && path === "/attention") {

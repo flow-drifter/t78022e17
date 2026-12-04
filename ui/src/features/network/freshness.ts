@@ -25,6 +25,7 @@ function recheck(qc: QueryClient, edge: string, answeredBefore?: number) {
 /** Reads an edge's status again, and every listener draft's check that names the edge. */
 function readAgain(qc: QueryClient, edge: string) {
   void qc.invalidateQueries({ queryKey: qk.edgeStatus(edge) });
+  invalidateFresh(qc, { queryKey: ["edge-interface-check", edge] });
   recheck(qc, edge);
 }
 

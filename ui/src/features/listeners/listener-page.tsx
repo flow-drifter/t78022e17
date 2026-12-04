@@ -118,6 +118,7 @@ function idleMs(text: string): number | null {
 }
 
 function deviceIpProblem(ips: string[]): string | null {
+  if (ips.length > 32) return "Enter at most 32 IP addresses.";
   const invalid = ips.filter((entry) => {
     const ip = canonicalIp(entry);
     return ip === null || isUnspecified(ip);
@@ -409,7 +410,9 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
     v.idle_timeout_s !== "10" && { label: "Close an idle connection after", value: `${v.idle_timeout_s} s` },
     v.ips.length > 0 && { label: LABELS.ips, value: v.ips.join(", ") },
   ].filter((n): n is { label: string; value: string } => !!n);
-  const advancedErrors = ["max_connections", "udp_payload", "idle_timeout_s", "ips", "limits"].filter((f) => form.field(f).error).length;
+  const ipsField = form.field("ips");
+  const ipsError = ipsField.error ?? deviceIpProblem(v.ips);
+  const advancedErrors = ["max_connections", "udp_payload", "idle_timeout_s", "limits"].filter((f) => form.field(f).error).length + Number(!!ipsError);
   const bindField = form.field("bind");
   return (
     <>
@@ -543,15 +546,15 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
           <SettingField
             label={LABELS.ips}
             help={v.proto === "dns"
-              ? "The first IP address is shown as the DNS server to set on devices. You can enter a virtual or forwarded IP address."
+              ? "For plain DNS, only the first IP address is used. It is shown as the DNS server to set on devices."
               : v.tls === "managed"
-                ? "The LAN CA includes private IPv4 and unique-local IPv6 addresses from this list in the certificate. Set the hostname under Certificate → TLS name."
+                ? "Set the hostname under Certificate → TLS name. The edge answers DNS queries for that name with these IP addresses. The LAN CA includes private IPv4 and unique-local IPv6 addresses in its certificate."
                 : "Enter the IP addresses devices use to connect. Any IP address or hostname used for TLS must already be covered by the certificate files."}
             provenance={v.ips.length === 0 ? { source: "default" } : { source: "override", inherited: v.where === "one" ? "the address it listens on" : "none" }}
             onReset={() => form.set("ips", [])}
-            effective={v.ips.length === 0 && v.where === "one" ? "Uses the IP address it listens on." : undefined}
-            {...form.field("ips")}
-            error={form.field("ips").error ?? deviceIpProblem(v.ips)}
+            effective={v.ips.length === 0 && (v.where === "one" ? "Uses the IP address it listens on." : v.proto !== "dns" && v.tls === "managed" ? "The certificate covers DNS names only." : undefined)}
+            {...ipsField}
+            error={ipsError}
           >
             {(control) => (
               <div className="space-y-2">

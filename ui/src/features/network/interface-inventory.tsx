@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Panel } from "@/components/patterns/page";
 import { StatusText, type Tone } from "@/components/patterns/status";
+import { Button } from "@/components/ui/button";
 import { SafeText } from "@/components/patterns/text";
 import { useNow } from "@/components/patterns/time";
 import { useEdgeInterfaceCheck } from "@/api/queries";
@@ -133,18 +134,25 @@ function inventoryColumns(current: boolean, none: string, edge: EdgeView, listen
 }
 
 /** Show core's check of saved names on the overview, or the current field's names in the editor. */
-export function SettingsInterfaceCheck({ id, names, status, edge }: Readonly<{ id: string; names: string[]; status: EdgeStatusView | undefined; edge?: EdgeView }>) {
-  const check = useEdgeInterfaceCheck(id, names, inventorySignature(status));
-  if (!id || names.length === 0) return null;
-  if (check.isError) return <StatusText tone="attention">Could not check these interface names with core.</StatusText>;
+export function SettingsInterfaceCheck({ check, names, reportState, edge }: Readonly<{ check: ReturnType<typeof useEdgeInterfaceCheck>; names: string[]; reportState: Inventory["state"]; edge?: EdgeView }>) {
+  if (names.length === 0) return null;
+  if (check.isError) return (
+    <div className="flex items-center gap-2">
+      <StatusText tone="attention">Could not check these interface names with core.</StatusText>
+      <Button type="button" variant="outline" size="sm" onClick={() => void check.refetch()}>Retry interface check</Button>
+    </div>
+  );
   if (!check.data) return null;
-  const results = Object.entries(check.data.names);
-  const missing = results.filter(([, fit]) => fit === "problem").map(([name]) => name);
-  // For old or unavailable reports, the inventory and picker already explain the uncertainty.
-  const unknown = check.data.inventory === "ok" ? results.filter(([, fit]) => fit === "unknown").map(([name]) => name) : [];
+  const { inventory, names: verdicts } = check.data;
+  const missing = names.filter((n) => verdicts[n] === "problem");
+  const unknown = names.filter((n) => verdicts[n] === "unknown");
+  const showUnknown = inventory === "ok" || inventory !== reportState || (!edge && inventory === "stale");
   return (
     <>
-      {unknown.length > 0 && <p className="text-small text-muted-foreground">The report was cut short. Core could not verify <SafeText mono>{unknown.join(", ")}</SafeText>.</p>}
+      {showUnknown && unknown.length > 0 && <p className="text-small text-muted-foreground">
+        {inventory === "ok" ? "The report was cut short. Core could not verify " : "Core has no current report to verify "}
+        <SafeText mono>{unknown.join(", ")}</SafeText>.
+      </p>}
       {missing.length > 0 && <MissingInterfaces missing={missing} edge={edge} />}
     </>
   );
@@ -196,6 +204,8 @@ function MissingInterfaces({ missing, edge }: Readonly<{ missing: string[]; edge
 export function InterfaceInventory({ status, edge, listeners }: Readonly<{ status: EdgeStatusView; edge: EdgeView; listeners: ListenersQuery }>) {
   const now = useNow();
   const inv = inventoryOf(status);
+  const names = edgeInterfaceNames(edge);
+  const check = useEdgeInterfaceCheck(edge.id ?? "", names, inventorySignature(status));
   const lines = inventoryWords(inv, status.online, now);
   const listed = inv.state === "ok" || inv.state === "stale" || inv.state === "unavailable";
   const items = listed ? (inv.items ?? []) : [];
@@ -212,7 +222,10 @@ export function InterfaceInventory({ status, edge, listeners }: Readonly<{ statu
           ))}
         </ul>
         {items.length > 0 && <CollectionTable label="Interfaces the edge reports" columns={inventoryColumns(inv.state === "ok", none, edge, listeners)} rows={items} rowKey={(it) => it.name} rowLabel={(it) => it.name} />}
-        <SettingsInterfaceCheck id={edge.id ?? ""} names={edgeInterfaceNames(edge)} status={status} edge={edge} />
+        {listed && (inv.state !== "ok" || inv.truncated) && items.length > 0 && (
+          <p className="text-small text-muted-foreground">{inv.truncated ? "IP-bound listeners are shown only for addresses included in this report." : "IP-bound listeners are matched against the last reported addresses."}</p>
+        )}
+        <SettingsInterfaceCheck check={check} names={names} reportState={inv.state} edge={edge} />
       </div>
     </Panel>
   );

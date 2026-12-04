@@ -527,7 +527,7 @@ describe("a listener's page", () => {
     const form = await screen.findByRole("form", { name: "Edit listener" }, T);
     await user.click(within(form).getByRole("button", { name: /^Advanced/ }));
     const ips = within(form).getByRole("textbox", { name: "IP addresses devices reach it at" });
-    expect(ips).toHaveAccessibleDescription(/LAN CA.*Certificate → TLS name/);
+    expect(ips).toHaveAccessibleDescription(/Certificate → TLS name.*LAN CA/);
     const choices = await within(form).findByRole("list", { name: "Reported IP addresses for devices" }, T);
     const v6 = within(choices).getByRole("button", { name: /^fd00::1/ });
     expect(v6).toHaveAttribute("aria-pressed", "true");
@@ -543,7 +543,7 @@ describe("a listener's page", () => {
     await user.click(within(form).getByRole("button", { name: "Remove dns.example" }));
     await user.type(ips, "198.51.100.9{Enter}");
     await user.click(within(form).getByRole("radio", { name: "DNS (UDP and TCP)" }));
-    expect(ips).toHaveAccessibleDescription(/first IP address is shown as the DNS server/);
+    expect(ips).toHaveAccessibleDescription(/only the first IP address is used.*DNS server/);
     expect(ips).not.toHaveAccessibleDescription(/certificate/i);
     await user.click(within(form).getByRole("button", { name: "Save listener" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);

@@ -597,6 +597,37 @@ describe("an edge's page", () => {
     expect(within(form).queryByText(/Named but not reported/)).toBeNull();
   });
 
+  it("can retry an unavailable interface check and save a planned interface", async () => {
+    const user = userEvent.setup();
+    let failed = true;
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } }, [{
+      method: "POST", path: `/edges/${EDGE_ID}/interface-checks`,
+      body: () => failed ? reply(500, { error: { code: "internal", message: "temporarily unavailable" } }) : { inventory: "ok", names: { br40: "problem" } },
+    }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    const picker = await within(form).findByRole("group", { name: /^Networks the destination firewall covers/ }, T);
+    await user.click(within(picker).getByRole("button", { name: "Add a planned or unlisted interface" }));
+    await user.type(within(picker).getByLabelText("Planned or unlisted interfaces"), "br40{Enter}");
+    const retry = await within(picker).findByRole("button", { name: "Retry interface check" }, T);
+    failed = false;
+    await user.click(retry);
+    await waitFor(() => expect(picker).toHaveTextContent("Named but not reported: br40"), T);
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)[0]?.body).toMatchObject({ firewall: { interfaces: [{ name: "br40", mode: "monitor" }] } }), T);
+  });
+
+  it("shows an unknown result when core's check is newer than the displayed report", async () => {
+    const edge = { ...EDGE, firewall: { ...(EDGE.firewall as object), interfaces: [{ name: "br40", mode: "monitor" }] } };
+    networkCore({ edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } }, [{
+      method: "POST", path: `/edges/${EDGE_ID}/interface-checks`,
+      body: { inventory: "stale", names: { br40: "unknown" } },
+    }]);
+    renderApp(`/edges/${EDGE_ID}`);
+    expect(await screen.findByText(/Core has no current report to verify/, {}, T)).toHaveTextContent("br40");
+    expect(screen.queryByText("Named but not reported")).toBeNull();
+  });
+
   it("says status is being read on Edge settings while status is loading, keeps the unlisted input open after removing a saved planned interface, and preserves an in-progress draft when status lands (#7)", async () => {
     const user = userEvent.setup();
     const edge = {
