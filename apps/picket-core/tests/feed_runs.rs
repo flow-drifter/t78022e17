@@ -3114,7 +3114,9 @@ async fn a_rebuild_keeps_when_an_aggregated_entry_was_last_seen() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebuild_keeps_post_listing_imports_undropped() {
     use picket_core::feeds::testkit;
-    let (srv, body) = list_server().await;
+    let response = Arc::new(Mutex::new(Reply::status(404)));
+    let reply = response.clone();
+    let srv = TestServer::start(&[HOST], move |_: &Seen| reply.lock().unwrap().clone()).await;
     let c = core_with(Some(&srv), None).await;
     let mut def = json!({
         "id": "ag-imp",
@@ -3129,14 +3131,15 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
 
     let download = |text: &'static str, want_runs: i64| {
         let c = &c;
-        let body = &body;
+        let response = &response;
         async move {
-            *body.lock().unwrap() = text.to_string();
+            *response.lock().unwrap() = Reply::ok(text);
             check_now(c, "ag-imp").await;
             wait_until("the download", || async {
                 runs(c, "ag-imp").await == want_runs && !c.state.feeds.is_busy("ag-imp")
             })
             .await;
+            *response.lock().unwrap() = Reply::status(404);
         }
     };
     let import = |text: &'static str, want_runs: i64| {
@@ -3347,7 +3350,7 @@ async fn a_rebuild_preserves_each_imports_domains_as_flags() {
     use picket_core::feeds::testkit;
     use picket_rules::flags::Flags;
 
-    let (srv, _body) = list_server().await;
+    let srv = TestServer::start(&[HOST], |_: &Seen| Reply::status(404)).await;
     let c = core_with(Some(&srv), None).await;
     let mut def = json!({
         "id": "ag-dom",
