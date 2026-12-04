@@ -315,7 +315,7 @@ export function FormShell<T>({
 }
 
 /** Reports the form's unsaved changes to the draft scope around it. */
-function DraftMark({ dirty }: { dirty: boolean }) {
+export function DraftMark({ dirty }: { dirty: boolean }) {
   useDraft(dirty);
   return null;
 }

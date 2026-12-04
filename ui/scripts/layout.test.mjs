@@ -381,6 +381,14 @@ test("linked Settings tabs stay visible and the source-address choice labels bot
   assert.ok(await addresses.getAttribute("aria-describedby"));
   await addresses.fill("192.0.2.10");
   await addresses.press("Enter");
+  await page.setViewportSize({ width: 1280, height: 900 });
+  for (const name of ["Password", "Backup and restore"]) {
+    await page.getByRole("tab", { name, exact: true }).click();
+    await page.getByRole("link", { name: "Feeds", exact: true }).click();
+    const confirm = page.getByRole("alertdialog", { name: "Discard your changes?" });
+    await confirm.getByRole("button", { name: "Keep editing" }).click();
+  }
+  await page.getByRole("tab", { name: /^Audits/ }).click();
   await page.getByRole("button", { name: "Save settings", exact: true }).click();
   await page.getByRole("button", { name: "Remove 192.0.2.10", exact: true }).waitFor();
   assert.equal(await addresses.getAttribute("aria-invalid"), null);

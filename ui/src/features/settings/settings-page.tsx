@@ -6,7 +6,7 @@ import { Link, Navigate, useNavigate, useSearch } from "@tanstack/react-router";
 import { useIdentity, useSettings } from "@/api/queries";
 import type { SettingsView } from "@/api/types";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
-import { FormShell } from "@/components/patterns/form-shell";
+import { DraftMark, FormShell } from "@/components/patterns/form-shell";
 import { ImpactNote } from "@/components/patterns/impact";
 import { Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { ErrorState, RefetchError } from "@/components/patterns/states";
@@ -211,8 +211,10 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
   if (api.v["web.tls"] !== "file") for (const k of ["web.cert_file", "web.key_file"]) unshown[k] = "under Access, shown while the certificate comes from files";
   const formTab = FORM_TABS.includes(tab);
   const others = FORM_TABS.filter((t) => t !== tab && marks[t]);
-  return (
+  return guard.scope(
     <div className="space-y-4">
+      <DraftMark dirty={api.form.dirty} />
+      {guard.dialog}
       <SettingsTabs value={tab} marks={marks} />
       {view && settings.error ? <RefetchError error={settings.error} onRetry={() => void settings.refetch()} /> : null}
       <div role="tabpanel" id={`tabpanel-${tab}`} aria-labelledby={`tab-${tab}`} tabIndex={0} className="outline-none" onClickCapture={onProblemLink} onSubmitCapture={onSubmit}>
@@ -230,7 +232,7 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
         )}
         {formTab && view && (
           // Fields the sticky save bar would cover are scrolled clear of it when focused.
-          <FormShell form={api.form} label="Settings" labels={LABELS} unshown={unshown} saveLabel="Save settings" savingLabel="Saving…" guard={guard} className="[&_:is(input,select,textarea,button,[tabindex])]:scroll-mb-28">
+          <FormShell form={api.form} label="Settings" labels={LABELS} unshown={unshown} saveLabel="Save settings" savingLabel="Saving…" className="[&_:is(input,select,textarea,button,[tabindex])]:scroll-mb-28">
             <MovedNote api={api} />
             {tab === "web" && <AccessTab api={api} />}
             {tab === "retention" && <RetentionTab api={api} />}
