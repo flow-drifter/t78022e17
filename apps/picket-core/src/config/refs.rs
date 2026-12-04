@@ -5,7 +5,9 @@
 //! feeds, and the secrets a provider's module config and trigger reference (#136); a test checks
 //! that deleting any object makes `unknown_*` errors only where `used_by` says it is named.
 //!
-//! Roles: `default_profile`, `dnssec_listener` (settings); `runs_on` (a listener's edges);
+//! Roles: `default_profile`, `dnssec_listener`, `core_resolver`, `crosscheck` (settings: the
+//! upstream groups core's resolver and the cross-check ask, #11); `verdict_servers` (a `dns`
+//! lookup provider's shared upstream group); `runs_on` (a listener's edges);
 //! `profile` (a client's); `allow`, `block`, `trial`, `forward_zone`, `lookup`, `lookup_scope`,
 //! `upstream_group`, `alert_lookup`, `admits` (a profile's); `member` (a group's upstreams, a
 //! bundle's feeds); `provider` (a feed's); `safety_check` (a feed's or a provider template's
@@ -87,6 +89,19 @@ pub fn edges(m: &Model) -> Vec<Edge> {
             "dnssec_listener",
             K::Listener,
             l,
+        );
+    }
+    if let Some(g) = s.resolver.group() {
+        push(K::Settings, "settings", "resolver", "core_resolver", K::UpstreamGroup, g);
+    }
+    if let Some(g) = &s.crosscheck.group {
+        push(
+            K::Settings,
+            "settings",
+            "crosscheck.group",
+            "crosscheck",
+            K::UpstreamGroup,
+            g,
         );
     }
     for (id, l) in &m.listeners {
@@ -245,6 +260,16 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         }
         for name in p.secret_refs() {
             push(K::LookupProvider, id, "config", "credential", K::Secret, &name);
+        }
+        if let Some(g) = super::shared::lookup_group(p) {
+            push(
+                K::LookupProvider,
+                id,
+                "config.servers.group",
+                "verdict_servers",
+                K::UpstreamGroup,
+                g,
+            );
         }
     }
     out.sort();

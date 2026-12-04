@@ -109,7 +109,7 @@ impl Transport {
         let http = self
             .state
             .feeds
-            .http(&self.state.settings().resolver)
+            .http(self.state.config.refs().core_resolver.as_ref())
             .map_err(|_| HttpError::Refused("cannot build the SQS HTTP client".into()))?;
         let mut resp = http.send_with_redirect_limit(req, 0).await?;
         let mut out = http::Response::new(());

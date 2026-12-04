@@ -346,7 +346,9 @@ impl Lookups {
                 let spec = ProviderSpec {
                     id: id.clone(),
                     module: p.module.clone(),
-                    config: p.config.clone(),
+                    // As it runs: a shared upstream group as its members (#11), so an edit to the
+                    // group or one of its upstreams is a new config here too.
+                    config: crate::config::shared::runtime_lookup_config(&model, p).unwrap_or_else(|_| p.config.clone()),
                     generation: p.cache_generation.clone(),
                     settings: p.settings.clone(),
                 };
@@ -419,18 +421,11 @@ fn lane_limit(p: &LookupProviderDef) -> usize {
 }
 
 /// The HTTP options lookup clients use: the feed client's (test roots and host overrides) with
-/// core's current `resolver` (core.md §11), no redirects.
+/// core's resolver as it runs now (core.md §11: the `resolver` setting's group resolved to its
+/// members), no redirects.
 fn lookup_http_options(state: &AppState) -> crate::modules::download::client::HttpOptions {
-    let settings = state.settings();
-    let mut o = state
-        .feeds
-        .http(&settings.resolver)
-        .map(|h| h.options().clone())
-        .unwrap_or_default();
-    o.resolver = match &settings.resolver {
-        crate::settings::Resolver::Upstream(u) => Some(u.clone()),
-        crate::settings::Resolver::Named(_) => None,
-    };
+    let mut o = state.feeds.base_http_options();
+    o.resolver = state.config.refs().core_resolver.clone();
     o.max_redirects = 0;
     o
 }

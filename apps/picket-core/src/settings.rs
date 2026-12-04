@@ -89,8 +89,8 @@ pub struct Settings {
     pub edge_api: EdgeApiSettings,
     pub lanca: LancaSettings,
     pub retention: RetentionSettings,
-    /// Core's own resolver for feed and provider hostnames: `system`, or an upstream by IP over
-    /// DoT or DoH (README §3).
+    /// Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or
+    /// `{"group": "<id>"}`, a shared upstream group whose members are all DoT or DoH (README §3).
     pub resolver: Resolver,
     pub feeds: FeedsSettings,
     pub lookups: LookupsSettings,
@@ -288,17 +288,34 @@ pub enum ResolverName {
     System,
 }
 
-pub use picket_download::client::resolver::{EncryptedProtocol, ResolverUpstream};
+pub use picket_download::client::resolver::{EncryptedProtocol, ResolverGroup, ResolverUpstream};
 
-fn default_dot_port() -> u16 {
-    853
+/// A shared upstream group by id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupRef {
+    /// The upstream group's id.
+    #[schemars(extend("x-picket-ref" = "upstream_group"))]
+    pub group: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Resolver {
     Named(ResolverName),
-    Upstream(ResolverUpstream),
+    /// An upstream group whose members are all DoT or DoH: core asks them in the group's order
+    /// (`failover`) or fastest first (`fastest`), skipping one that failed for 30 s.
+    Group(GroupRef),
+}
+
+impl Resolver {
+    /// The upstream group named, if any.
+    pub fn group(&self) -> Option<&str> {
+        match self {
+            Self::Group(g) => Some(&g.group),
+            Self::Named(_) => None,
+        }
+    }
 }
 
 impl Default for Resolver {
@@ -376,26 +393,18 @@ impl Default for DnssecSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CrosscheckResolver {
-    pub protocol: EncryptedProtocol,
-    pub ip: IpAddr,
-    #[serde(default = "default_dot_port")]
-    pub port: u16,
-    pub tls_host: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    /// Who runs the resolver; it must differ from every upstream's operator (core.md §8).
-    pub operator: String,
-}
-
 /// The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every
 /// name checked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Crosscheck {
     pub enabled: bool,
-    pub resolver: Option<CrosscheckResolver>,
+    /// The upstream group that answers the cross-check: all DoT or DoH members, asked in the
+    /// group's order. Each member must be independent of every upstream that forwards queries
+    /// (a profile's or a forward zone's group): another operator, IP and registrable TLS domain,
+    /// and not one of them (core.md §8).
+    #[schemars(extend("x-picket-ref" = "upstream_group"))]
+    pub group: Option<String>,
     pub negative: bool,
     pub sinkhole: bool,
     pub block_page_ips: Vec<IpAddr>,
@@ -407,7 +416,7 @@ impl Default for Crosscheck {
     fn default() -> Self {
         Self {
             enabled: false,
-            resolver: None,
+            group: None,
             negative: true,
             sinkhole: true,
             block_page_ips: vec![],
@@ -822,27 +831,12 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
             err(k, "a retention window must be between 1h and 366d".into());
         }
     }
-    if let Resolver::Upstream(u) = &s.resolver {
-        check_encrypted_endpoint(
-            "resolver",
-            u.protocol,
-            &u.ip,
-            u.port,
-            &u.tls_host,
-            u.path.as_deref(),
-            &mut err,
-        );
-        if let Some(ts) = &u.trust_store
-            && !crate::config::validate::pem_has_certificate(ts)
-        {
-            err(
-                "resolver",
-                format!(
-                    "the resolver's trust_store must be PEM certificates (at most {}, 64 KiB)",
-                    picket_api::edge_limits::TRUST_STORE_CERTS
-                ),
-            );
-        }
+    // The group itself (that it exists and is all DoT or DoH) is checked with the model
+    // (`config::validate`).
+    if let Resolver::Group(g) = &s.resolver
+        && g.group.trim().is_empty()
+    {
+        err("resolver", "name the upstream group".into());
     }
     if r.raw_downloads_previous > 64 {
         err(
@@ -873,24 +867,10 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
         err("dnssec.max_per_minute", "must be between 1 and 100000".into());
     }
     let c = &s.crosscheck;
-    if let Some(res) = &c.resolver {
-        check_encrypted_endpoint(
-            "crosscheck",
-            res.protocol,
-            &res.ip,
-            res.port,
-            &res.tls_host,
-            res.path.as_deref(),
-            &mut err,
-        );
-        if res.operator.trim().is_empty() {
-            err(
-                "crosscheck",
-                "the cross-check resolver must name its operator".into(),
-            );
-        }
-    } else if c.enabled {
-        err("crosscheck", "the cross-check needs a resolver".into());
+    match c.group.as_deref().map(str::trim) {
+        Some("") => err("crosscheck", "name the cross-check's upstream group".into()),
+        None if c.enabled => err("crosscheck", "the cross-check needs an upstream group".into()),
+        _ => {}
     }
     check_window("crosscheck", c.dedupe_window, &mut err);
     if !(1..=100_000).contains(&c.max_per_minute) {
@@ -965,41 +945,6 @@ fn check_window(key: &str, d: DurationStr, err: &mut impl FnMut(&str, String)) {
     }
 }
 
-fn check_encrypted_endpoint(
-    key: &str,
-    protocol: EncryptedProtocol,
-    ip: &IpAddr,
-    port: u16,
-    tls_host: &str,
-    path: Option<&str>,
-    err: &mut impl FnMut(&str, String),
-) {
-    if picket_api::is_unspecified(*ip) {
-        err(key, "the resolver needs an IP".into());
-    }
-    // A socket address from settings carries no interface scope, so a link-local one fails at
-    // connect (EINVAL), as for upstreams (`config::validate`, `link_local`).
-    if matches!(crate::net::canonical_ip(*ip), IpAddr::V6(v6) if v6.is_unicast_link_local()) {
-        err(
-            key,
-            "an IPv6 link-local address (fe80::/10) needs an interface scope, which a resolver can't carry: use a global, ULA or loopback address".into(),
-        );
-    }
-    if port == 0 {
-        err(key, "the resolver port can't be 0".into());
-    }
-    if !crate::lanca::is_dns_name(&tls_host.to_ascii_lowercase()) {
-        err(key, format!("{tls_host:?} is not a TLS host name"));
-    }
-    match (protocol, path) {
-        (EncryptedProtocol::Doh, Some(p)) if !p.starts_with('/') => {
-            err(key, "the DoH path must start with /".into())
-        }
-        (EncryptedProtocol::Dot, Some(_)) => err(key, "a DoT resolver has no path".into()),
-        _ => {}
-    }
-}
-
 /// Parses a UniFi OS version such as `6.0.17` (leading `v` allowed) into numeric parts.
 pub fn parse_firmware_version(s: &str) -> Option<Vec<u64>> {
     let s = s.trim().trim_start_matches('v');
@@ -1036,33 +981,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn link_local_resolvers_are_refused() {
-        let check = |ip: &str| {
-            let mut errs = Vec::new();
-            check_encrypted_endpoint(
-                "resolver",
-                EncryptedProtocol::Dot,
-                &ip.parse().unwrap(),
-                853,
-                "dns.example",
-                None,
-                &mut |k: &str, m: String| errs.push((k.to_string(), m)),
-            );
-            errs
-        };
-        for bad in ["fe80::1", "fe80::abcd:1", "febf::1"] {
-            let e = check(bad);
-            assert!(
-                e.iter().any(|(k, m)| k == "resolver" && m.contains("link-local")),
-                "{bad}: {e:?}"
-            );
-        }
-        for ok in ["9.9.9.9", "::1", "fd00::53", "2620:fe::fe", "192.168.1.1"] {
-            assert!(check(ok).is_empty(), "{ok}: {:?}", check(ok));
-        }
-    }
-
-    #[test]
     fn web_address_patch_canonicalizes_each_written_row() {
         let patch = serde_json::json!({"web": {"addresses": ["192.168.1.1"]}, "web.addresses": ["::ffff:192.168.1.2", "192.168.1.2"]});
         let (s, rows) = apply_patch(&Settings::default(), &patch, false).unwrap();
@@ -1095,23 +1013,23 @@ mod tests {
     }
 
     #[test]
-    fn resolver_rejects_ipv4_mapped_unspecified() {
+    fn resolver_is_system_or_a_group() {
+        let r: Resolver = serde_json::from_value(serde_json::json!({"group": "quad9"})).unwrap();
+        assert_eq!(r.group(), Some("quad9"));
+        let r: Resolver = serde_json::from_value(serde_json::json!("system")).unwrap();
+        assert_eq!(r.group(), None);
+        // The inline upstream form is gone (#11): an endpoint is a shared upstream now.
+        assert!(
+            serde_json::from_value::<Resolver>(
+                serde_json::json!({"protocol": "dot", "ip": "9.9.9.9", "tls_host": "dns.quad9.net"})
+            )
+            .is_err()
+        );
         let s = Settings {
-            resolver: Resolver::Upstream(ResolverUpstream {
-                protocol: EncryptedProtocol::Dot,
-                ip: "::ffff:0.0.0.0".parse().unwrap(),
-                port: 853,
-                tls_host: "dns.example".into(),
-                path: None,
-                trust_store: Default::default(),
-            }),
+            resolver: Resolver::Group(GroupRef { group: " ".into() }),
             ..Default::default()
         };
-        let issues = validate(&s);
-        assert!(
-            issues.iter().any(|(k, m)| k == "resolver" && m.contains("IP")),
-            "expected resolver IP rejection for ::ffff:0.0.0.0, got {issues:?}"
-        );
+        assert!(validate(&s).iter().any(|(k, _)| k == "resolver"));
     }
 
     #[test]
@@ -1166,13 +1084,15 @@ mod tests {
         assert!(apply_patch(&s, &serde_json::json!({"web": {"port": "x"}}), false).is_err());
         let (s4, _) = apply_patch(
             &s,
-            &serde_json::json!({"crosscheck": {"enabled": true, "resolver": {"protocol": "dot", "ip": "9.9.9.10", "tls_host": "dns10.quad9.net", "operator": "quad9"}}}),
+            &serde_json::json!({"crosscheck": {"enabled": true, "group": "quad9-10"}}),
             false,
         )
         .unwrap();
         assert!(s4.crosscheck.enabled);
-        assert_eq!(s4.crosscheck.resolver.as_ref().unwrap().port, 853);
+        assert_eq!(s4.crosscheck.group.as_deref(), Some("quad9-10"));
         assert!(validate(&s4).is_empty());
+        let (s5, _) = apply_patch(&s, &serde_json::json!({"crosscheck": {"enabled": true}}), false).unwrap();
+        assert!(validate(&s5).iter().any(|(k, m)| k == "crosscheck" && m.contains("upstream group")));
     }
 
     #[test]

@@ -2303,7 +2303,7 @@ async fn add_by_url(
                 .any(|p| p.config.get("branch").and_then(Value::as_str).is_none())
                 && u.branch.is_some();
             let default_branch = if needs_default || (u.branch.is_none() && !same_repo.is_empty()) {
-                let http = s.feeds.http(&s.settings().resolver)?;
+                let http = s.feeds.http(s.config.refs().core_resolver.as_ref())?;
                 Some(
                     crate::modules::download::github::default_branch(&http, &u.owner, &u.repo, None)
                         .await

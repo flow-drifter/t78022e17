@@ -835,15 +835,36 @@ impl DnsServerClient for FakeResolver {
     }
 }
 
-const RESOLVER: &str = r#"{"protocol": "dot", "ip": "9.9.9.10", "port": 853, "tls_host": "dns10.quad9.net", "operator": "quad9"}"#;
+/// The cross-check's shared upstream group (#11): Quad9's 9.9.9.10 over DoT, independent of the
+/// default profile's Cloudflare group.
+async fn checker_group(c: &common::Core) {
+    for (path, body) in [
+        (
+            "/upstreams",
+            json!({"id": "q9-10", "name": "Quad9 10", "protocol": "dot", "ip": "9.9.9.10", "port": 853,
+                   "tls_host": "dns10.quad9.net", "operator": "quad9"}),
+        ),
+        (
+            "/upstream-groups",
+            json!({"id": "checker", "name": "Checker", "upstreams": ["q9-10"], "strategy": "failover"}),
+        ),
+    ] {
+        let r = ui(c, Method::POST, path).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    }
+}
 
 async fn crosscheck_setup(on: bool) -> (Setup, Arc<FakeResolver>) {
-    let settings = if on {
-        json!({"crosscheck": {"enabled": true, "resolver": serde_json::from_str::<Value>(RESOLVER).unwrap()}})
-    } else {
-        json!({})
-    };
-    let s = Setup::new(Some(settings)).await;
+    let s = Setup::new(None).await;
+    checker_group(&s.c).await;
+    if on {
+        let r = ui(&s.c, Method::PUT, "/settings")
+            .json(&json!({"crosscheck": {"enabled": true, "group": "checker"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    }
     let f = Arc::new(FakeResolver::default());
     s.c.state.dnssec.crosscheck.set_client(f.clone());
     (s, f)
@@ -897,6 +918,10 @@ async fn a_false_nxdomain_for_an_unsigned_name_raises_upstream_disagrees() {
     assert_eq!(d["check"], json!("negative"));
     assert_eq!(d["upstream"]["rcode"], json!("NXDOMAIN"));
     assert_eq!(d["resolver"]["addresses"], json!(["192.0.2.77"]));
+    // The member that answered, from the group the query used (#11).
+    assert_eq!(d["resolver"]["server"]["group"], "checker");
+    assert_eq!(d["resolver"]["server"]["upstream"], "q9-10");
+    assert_eq!(d["resolver"]["server"]["operator"], "quad9");
     assert_eq!(d["edges"], json!([s.edge.id]));
     let id: i64 = s
         .sql(&format!("SELECT id FROM alerts WHERE dedupe_key = '{key}'"))
@@ -1107,18 +1132,29 @@ async fn nothing_is_sent_while_the_cross_check_is_off() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resolver_run_by_an_upstreams_operator_is_refused() {
     let s = Setup::new(None).await;
+    checker_group(&s.c).await;
     // Cloudflare 1.0.0.1 over DoH against the cloudflare group's 1.1.1.1 over DoT.
+    for (path, body) in [
+        (
+            "/upstreams",
+            json!({"id": "cf-alt", "name": "Cloudflare alt", "protocol": "doh", "ip": "1.0.0.1", "port": 443,
+                   "tls_host": "cloudflare-dns.com", "path": "/dns-query", "operator": "cloudflare"}),
+        ),
+        ("/upstream-groups", json!({"id": "cf-check", "name": "CF check", "upstreams": ["cf-alt"]})),
+    ] {
+        let r = ui(&s.c, Method::POST, path).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    }
     let r = ui(&s.c, Method::PUT, "/settings")
-        .json(&json!({"crosscheck": {"enabled": true, "resolver": {"protocol": "doh", "ip": "1.0.0.1", "port": 443,
-            "tls_host": "cloudflare-dns.com", "path": "/dns-query", "operator": "cloudflare"}}}))
+        .json(&json!({"crosscheck": {"enabled": true, "group": "cf-check"}}))
         .send()
         .await
         .unwrap();
     assert!(r.status().is_client_error(), "{}", r.status());
     let body = r.text().await.unwrap();
-    assert!(body.contains("crosscheck"), "{body}");
+    assert!(body.contains("crosscheck_operator"), "{body}");
     let r = ui(&s.c, Method::PUT, "/settings")
-        .json(&json!({"crosscheck": {"enabled": true, "resolver": serde_json::from_str::<Value>(RESOLVER).unwrap()}}))
+        .json(&json!({"crosscheck": {"enabled": true, "group": "checker"}}))
         .send()
         .await
         .unwrap();
@@ -2378,9 +2414,8 @@ async fn cross_check_results_are_stored_as_checks_end_in_turns_sized_to_the_rate
     );
     assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 0);
     // At one query a minute, a turn takes one item.
-    let resolver: Value = serde_json::from_str(RESOLVER).unwrap();
     let r = ui(&s.c, Method::PUT, "/settings")
-        .json(&json!({"crosscheck": {"enabled": true, "resolver": resolver, "max_per_minute": 1}}))
+        .json(&json!({"crosscheck": {"enabled": true, "group": "checker", "max_per_minute": 1}}))
         .send()
         .await
         .unwrap();

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use self::msg::{Msg, a, aaaa, ede, n, ptr, soa};
-use super::config::{Config, PLAIN_DNS_WARNING};
+use super::config::{Config, PLAIN_DNS_WARNING, RawConfig};
 use super::presets::{Encrypted, NextDnsParams, nextdns_config, quad9_config};
 use super::{Module, SERVER_TIMEOUT};
 use crate::ctx::{DnsClientError, DnsServer, LookupCtx, SystemClock};
@@ -954,7 +954,12 @@ fn schema_warns_about_plain_dns() {
         PLAIN_DNS_WARNING,
         "Plain DNS is unencrypted. Every name this provider looks up is sent in clear text, and anyone on the network path can read it or change the answer, letting a blocked name through or blocking any name. Use DoT or DoH unless the resolver offers neither."
     );
-    assert_eq!(schema["properties"]["servers"]["maxItems"], 8);
+    // `servers`: a list of 1–8, or a shared upstream group by id.
+    let servers = &schema["$defs"]["RawServers"]["anyOf"];
+    assert_eq!(servers[0]["maxItems"], 8);
+    assert_eq!(servers[0]["minItems"], 1);
+    assert_eq!(servers[1]["$ref"], "#/$defs/GroupRef");
+    assert_eq!(schema["$defs"]["GroupRef"]["properties"]["group"]["x-picket-ref"], "upstream_group");
     assert_eq!(schema["properties"]["rules"]["maxItems"], 32);
 }
 
@@ -1137,4 +1142,40 @@ async fn invalid_config_is_other() {
         Err(LookupError::Other(e)) => assert!(e.to_string().contains("servers")),
         other => panic!("{other:?}"),
     }
+}
+
+/// #11: `servers` may name a shared upstream group; core puts its members in the config before
+/// the provider runs, so a group left in the config is refused rather than asked nothing.
+#[test]
+fn a_group_reference_must_be_resolved_before_it_runs() {
+    let raw: RawConfig = serde_json::from_value(json!({"servers": {"group": "filtering"}})).unwrap();
+    assert_eq!(raw.servers.group(), Some("filtering"));
+    let e = check(json!({"servers": {"group": "filtering"}})).unwrap_err();
+    assert!(e.contains("was not resolved"), "{e}");
+    // Only `group` is read from the reference.
+    assert!(serde_json::from_value::<RawConfig>(json!({"servers": {"group": "g", "x": 1}})).is_err());
+}
+
+/// #11: a group may mix DoT and DoH members, each with its own protocol, but plain and
+/// encrypted servers never mix in one provider (an encrypted provider never falls back).
+#[test]
+fn servers_keep_their_own_protocol_within_one_kind() {
+    let c = check(json!({"transport": "dot", "servers": [
+        {"ip": "9.9.9.9", "tls_host": "dns.quad9.net"},
+        {"transport": "doh", "ip": "149.112.112.112", "tls_host": "dns.quad9.net"}
+    ]}))
+    .unwrap();
+    assert_eq!(c.servers[0].dns.transport, UpstreamProtocol::Dot);
+    assert_eq!((c.servers[0].dns.port, c.servers[0].dns.path.as_deref()), (853, None));
+    assert_eq!(c.servers[1].dns.transport, UpstreamProtocol::Doh);
+    assert_eq!((c.servers[1].dns.port, c.servers[1].dns.path.as_deref()), (443, Some("/dns-query")));
+    for (top, other) in [("dot", "udp"), ("doh", "tcp"), ("udp", "dot"), ("tcp", "doh")] {
+        let e = check(json!({"transport": top, "servers": [
+            {"transport": other, "ip": "192.168.1.1", "tls_host": "dns.example"}
+        ]}))
+        .unwrap_err();
+        assert!(e.contains("plain and encrypted servers don't mix"), "{top}/{other}: {e}");
+    }
+    let c = check(json!({"transport": "udp", "servers": [{"transport": "tcp", "ip": "192.168.1.1"}]})).unwrap();
+    assert_eq!(c.servers[0].dns.transport, UpstreamProtocol::Tcp);
 }

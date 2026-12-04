@@ -2,8 +2,11 @@
 //! blocks a name, and takes only the verdict from its answer. The answer never reaches a client
 //! and never enters the DNS cache (edge.md §4).
 //!
-//! - **Transport:** one per provider (`dot` default, `doh`, `udp`, `tcp`), so an encrypted
-//!   provider never falls back to plain DNS. 1–8 servers by IP, tried in order: a connect
+//! - **Transport:** one kind per provider (`dot` default, `doh`, `udp`, `tcp`), so an encrypted
+//!   provider never falls back to plain DNS; a server may use the other protocol of its kind
+//!   (a shared upstream group's DoT and DoH members). 1–8 servers by IP, listed in the config or
+//!   a shared upstream group's members (core puts them in the config before the provider runs,
+//!   so the module never sees the group), tried in order: a connect
 //!   failure, an invalid answer or no answer within the per-server timeout ([`server_budget`]:
 //!   [`SERVER_TIMEOUT`], or less to fit the time the call has left) moves on to the next until
 //!   the caller drops the call, and a server that failed (one being asked when the call is
@@ -135,14 +138,14 @@ pub async fn ask(
         id,
         cd: false,
         do_bit: false,
-        pad: cfg.transport.is_encrypted(),
+        pad: server.transport.is_encrypted(),
     };
     let mut buf = [0u8; QUERY_BUF];
     let n =
         write_query(&mut buf, qname.as_name(), cfg.qtype, class::IN, &params).map_err(|_| AskError::Query)?;
     let query = buf.get(..n).ok_or(AskError::Query)?;
     let mut answer = send(ctx, server, query, until, budget).await?;
-    let mut transport = cfg.transport;
+    let mut transport = server.transport;
     // RFC 7766 §5: a truncated UDP answer is retried over TCP before it is checked.
     if transport == UpstreamProtocol::Udp && is_truncated_response(&answer, id) {
         let tcp = DnsServer {
@@ -244,7 +247,7 @@ impl LookupModule for Module {
                 Ok(facts) => {
                     health.ok(i);
                     let (verdict, rule) = rules::decide(&cfg, &facts);
-                    let detail = detail::build(server, cfg.transport, &facts, rule);
+                    let detail = detail::build(server, server.dns.transport, &facts, rule);
                     return Ok(Answer {
                         verdict,
                         detail: Some(detail),
@@ -263,9 +266,28 @@ impl LookupModule for Module {
     }
 
     fn self_test(&self, cfg: &Value) -> Option<SelfTest> {
-        serde_json::from_value::<Config>(cfg.clone())
-            .ok()
-            .and_then(|c| c.self_test)
+        match serde_json::from_value::<Config>(cfg.clone()) {
+            Ok(c) => c.self_test,
+            // A shared upstream group not resolved to its members yet (core's stored view of
+            // the config): the self-test doesn't depend on the servers.
+            Err(_) => serde_json::from_value::<RawConfig>(cfg.clone())
+                .ok()
+                .filter(|r| r.servers.group().is_some())
+                .and_then(|r| Config::try_from(RawConfig {
+                    servers: config::RawServers::List(vec![config::RawServer {
+                        transport: None,
+                        ip: std::net::IpAddr::from([192, 0, 2, 1]),
+                        port: None,
+                        tls_host: Some("group.invalid".into()),
+                        trust_store: None,
+                        path: None,
+                    }]),
+                    transport: picket_api::edge_config::UpstreamProtocol::Dot,
+                    ..r
+                })
+                .ok())
+                .and_then(|c| c.self_test),
+        }
     }
 
     fn presets(&self) -> Vec<Preset> {

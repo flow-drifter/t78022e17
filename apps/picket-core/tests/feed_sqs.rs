@@ -464,7 +464,8 @@ async fn start_manual(
     (c, resume)
 }
 
-/// Core's configured DoH resolver supplies the queue address for the SDK operations.
+/// Core's configured resolver group (#11, one DoH member) supplies the queue address for the SDK
+/// operations.
 #[tokio::test(flavor = "multi_thread")]
 async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     use base64::Engine;
@@ -494,16 +495,32 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     feed_http.resolve.retain(|(host, _)| host != SQS);
     feed_http.test_dns_port = queue.addr.port();
     let c = common::start_core_with(
-        Some(json!({"web":{"tls":"off"}, "resolver":{
-            "protocol":"doh", "ip":dns.addr.ip(), "port":dns.addr.port(),
-            "tls_host":"resolver.example", "path":"/dns-query", "trust_store":trust_store
-        }})),
+        Some(json!({"web":{"tls":"off"}})),
         picket_core::run::StartOptions {
             feed_http,
             ..Default::default()
         },
     )
     .await;
+    // #11: core's resolver is a shared upstream group; the DoH server is its only member.
+    for (path, body) in [
+        (
+            "/upstreams",
+            json!({"id": "test-doh", "name": "Test DoH", "protocol": "doh", "ip": dns.addr.ip(),
+                   "port": dns.addr.port(), "tls_host": "resolver.example", "path": "/dns-query",
+                   "trust_store": trust_store, "operator": "test"}),
+        ),
+        ("/upstream-groups", json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["test-doh"]})),
+    ] {
+        let r = ui(&c, Method::POST, path).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    }
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"resolver": {"group": "core-dns"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     q.lock().unwrap().push("dns");
     secrets(&c).await;
     let (deleted, resume) = pause_once(&c, PausePoint::DeleteComplete);

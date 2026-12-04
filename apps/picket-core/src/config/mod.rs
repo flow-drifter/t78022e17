@@ -8,6 +8,7 @@ pub mod journal;
 pub mod model;
 pub mod refs;
 pub mod secrets;
+pub mod shared;
 pub mod sources;
 pub mod store;
 pub mod system;
@@ -90,6 +91,9 @@ pub struct ConfigStore {
     /// Where secret values come from, core's own store first (#122).
     sources: Arc<sources::Sources>,
     settings: Arc<ArcSwap<Settings>>,
+    /// The shared references as they run (core's resolver, the cross-check's group), published
+    /// with the settings after each commit (#11, [`shared`]).
+    refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
 }
 
@@ -115,8 +119,25 @@ impl ConfigStore {
             secrets_key,
             sources,
             settings: Arc::new(ArcSwap::from_pointee(settings)),
+            refs: Default::default(),
             generation: Arc::new(tx),
         }
+    }
+
+    /// Reads the shared references from core.db (at start; commits publish them afterwards).
+    pub async fn load_refs(&self) -> CoreResult<()> {
+        let refs = self
+            .db
+            .read(|c| shared::load_refs(c).map_err(CoreError::Other))
+            .await?;
+        self.refs.store(Arc::new(refs));
+        Ok(())
+    }
+
+    /// The shared references as they run now (cheap): core's resolver and the cross-check's
+    /// group, resolved from the upstreams and groups they name.
+    pub fn refs(&self) -> Arc<shared::Refs> {
+        self.refs.load_full()
     }
 
     pub fn db(&self) -> &Db {
@@ -138,6 +159,7 @@ impl ConfigStore {
     fn publisher(&self) -> Publisher {
         Publisher {
             settings: self.settings.clone(),
+            refs: self.refs.clone(),
             generation: self.generation.clone(),
         }
     }
@@ -244,7 +266,7 @@ impl ConfigStore {
                 let mut out = store::apply_selected(&tx, kind, op, &actor, opts, &modules)?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 out.models = Some(std::sync::Arc::new((before, after)));
                 Ok::<_, CoreError>(out)
             })
@@ -300,7 +322,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 let out = f(&tx)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 Ok::<_, CoreError>(out)
             })
             .await
@@ -320,7 +342,7 @@ impl ConfigStore {
                 let out = f(&tx)?;
                 tx.commit()?;
                 if changed(&out) {
-                    p.publish(None);
+                    p.publish(c, None);
                 }
                 Ok::<_, CoreError>(out)
             })
@@ -344,7 +366,7 @@ impl ConfigStore {
                 tx.commit()?;
                 after(&out);
                 let settings = crate::settings::load(c).map_err(CoreError::Other)?;
-                p.publish(Some(settings));
+                p.publish(c, Some(settings));
                 Ok::<_, CoreError>(out)
             })
             .await
@@ -370,7 +392,7 @@ impl ConfigStore {
                     return Ok::<_, CoreError>((out, false));
                 }
                 let settings = crate::settings::load(c).map_err(CoreError::Other)?;
-                p.publish(Some(settings));
+                p.publish(c, Some(settings));
                 Ok((out, true))
             })
             .await
@@ -396,7 +418,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 let s = store::apply_settings_from(&tx, &patch, &actor, false, base.as_deref(), &modules)?;
                 tx.commit()?;
-                p.publish(Some(s.clone()));
+                p.publish(c, Some(s.clone()));
                 Ok::<_, CoreError>(s)
             })
             .await
@@ -409,7 +431,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 store::reorder_clients(&tx, &names, &actor)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 Ok::<_, CoreError>(())
             })
             .await
@@ -443,7 +465,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 store::set_secret(&tx, key.as_deref(), &name, &value, &actor)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 Ok::<_, CoreError>(())
             })
             .await
@@ -457,7 +479,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 store::delete_secret(&tx, &name, &actor)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 Ok::<_, CoreError>(())
             })
             .await
@@ -486,13 +508,26 @@ impl ConfigStore {
 /// and a generation bump. Called on the writer thread, right after the commit.
 struct Publisher {
     settings: Arc<ArcSwap<Settings>>,
+    refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
 }
 
 impl Publisher {
-    fn publish(&self, settings: Option<Settings>) {
+    /// Publishes a commit: the new settings (when they changed), the shared references read
+    /// again from `c` (an edit to an upstream or a group changes what a reference resolves to,
+    /// whatever entity the commit touched), then the next generation.
+    fn publish(&self, c: &rusqlite::Connection, settings: Option<Settings>) {
         if let Some(s) = settings {
             self.settings.store(Arc::new(s));
+        }
+        match shared::load_refs(c) {
+            Ok(r) => {
+                if **self.refs.load() != r {
+                    self.refs.store(Arc::new(r));
+                }
+            }
+            // The commit stands; the runtime keeps the references it had until the next one.
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed"),
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }

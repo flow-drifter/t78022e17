@@ -539,44 +539,56 @@ fn unifi_redirect_rules() {
     );
 }
 
+/// #11: the cross-check names a shared upstream group. Each member is checked against the
+/// upstreams that forward queries (the profiles' groups and their forward zones' groups), in
+/// either order; an upstream that only sits in the registry, the checker's own included, never
+/// conflicts.
 #[test]
-fn crosscheck_resolver_independence_in_either_order() {
+fn crosscheck_group_independence_in_either_order() {
     let mut c = Cfg::new();
-    let resolver = |op: &str, ip: &str, host: &str| json!({"crosscheck": {"enabled": true, "resolver": {"protocol": "dot", "ip": ip, "tls_host": host, "operator": op}}});
+    let up = |id: &str, op: &str, ip: &str, host: &str| {
+        json!({"id": id, "name": id, "protocol": "dot", "ip": ip, "port": 853, "tls_host": host, "operator": op})
+    };
+    let group = |id: &str, members: &[&str]| json!({"id": id, "name": id, "upstreams": members, "strategy": "failover"});
+    let check = |g: &str| json!({"crosscheck": {"enabled": true, "group": g}});
+    refused(c.settings(check("nope")), "unknown_upstream_group");
+    // The default profile forwards through the system `cloudflare` group (1.1.1.1 over DoT).
+    c.ok(EntityKind::Upstream, up("cc-op", "Cloudflare", "9.9.9.10", "dns10.quad9.net"));
+    c.ok(EntityKind::UpstreamGroup, group("g-op", &["cc-op"]));
+    refused(c.settings(check("g-op")), "crosscheck_operator");
+    c.ok(EntityKind::Upstream, up("cc-ip", "quad9", "1.1.1.1", "dns10.quad9.net"));
+    c.ok(EntityKind::UpstreamGroup, group("g-ip", &["cc-ip"]));
+    refused(c.settings(check("g-ip")), "crosscheck_ip");
+    c.ok(EntityKind::Upstream, up("cc-dom", "quad9", "9.9.9.10", "x.cloudflare-dns.com"));
+    c.ok(EntityKind::UpstreamGroup, group("g-dom", &["cc-dom"]));
+    refused(c.settings(check("g-dom")), "crosscheck_domain");
+    refused(c.settings(check("cloudflare")), "crosscheck_forwards");
+    // Plain members and oversized groups can't answer the cross-check.
+    c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
+    c.ok(EntityKind::UpstreamGroup, group("g-lan", &["lan"]));
+    refused(c.settings(check("g-lan")), "group_not_encrypted");
+
+    c.ok(EntityKind::Upstream, up("q9-10", "quad9", "9.9.9.10", "dns10.quad9.net"));
+    c.ok(EntityKind::UpstreamGroup, group("checker", &["q9-10"]));
+    c.settings(check("checker")).unwrap();
+    // Another Quad9 upstream in the registry is fine while nothing forwards through it…
+    c.ok(EntityKind::Upstream, up("q9", "other", "9.9.9.9", "dns.quad9.net"));
+    c.ok(EntityKind::UpstreamGroup, group("fwd", &["q9"]));
+    // …and refused once a profile forwards through it, whichever is saved last.
+    let mut p = json!({"id": "kids", "name": "Kids", "upstream_group": "fwd"});
+    refused(c.create(EntityKind::Profile, p.clone()), "crosscheck_domain");
+    p["upstream_group"] = json!("checker");
+    refused(c.create(EntityKind::Profile, p.clone()), "crosscheck_forwards");
+    // A member added to the checker's group is checked too.
     refused(
-        c.settings(resolver("Cloudflare", "9.9.9.10", "dns10.quad9.net")),
-        "crosscheck_operator",
+        c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10", "cf-dot-1"])),
+        "crosscheck_forwards",
     );
-    refused(
-        c.settings(resolver("quad9", "1.1.1.1", "dns10.quad9.net")),
-        "crosscheck_ip",
-    );
-    refused(
-        c.settings(resolver("quad9", "9.9.9.10", "x.cloudflare-dns.com")),
-        "crosscheck_domain",
-    );
-    c.settings(resolver("quad9", "9.9.9.10", "dns10.quad9.net"))
-        .unwrap();
-    // Then an upstream by the same operator, IP or registrable domain is refused.
-    refused(
-        c.create(EntityKind::Upstream, json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.9", "port": 853, "tls_host": "dns.quad9.net", "operator": "other"})),
-        "crosscheck_domain",
-    );
-    refused(
-        c.create(EntityKind::Upstream, json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "149.112.112.112", "port": 853, "tls_host": "dns.example.net", "operator": "QUAD9"})),
-        "crosscheck_operator",
-    );
-    refused(
-        c.create(EntityKind::Upstream, json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.10", "port": 853, "tls_host": "dns.example.net", "operator": "x"})),
-        "crosscheck_ip",
-    );
-    c.ok(EntityKind::Upstream, json!({"id": "g", "name": "g", "protocol": "dot", "ip": "8.8.8.8", "port": 853, "tls_host": "dns.google", "operator": "google"}));
-    // Enabling without a resolver is refused too.
+    // A group the cross-check uses can't be deleted.
+    refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("checker".into())), "unknown_upstream_group");
+    // Enabling without a group is refused too.
     let mut c = Cfg::new();
-    refused(
-        c.settings(json!({"crosscheck": {"enabled": true}})),
-        "bad_setting",
-    );
+    refused(c.settings(json!({"crosscheck": {"enabled": true}})), "bad_setting");
 }
 
 #[test]
@@ -1178,10 +1190,22 @@ fn trust_stores_must_hold_certificates() {
     };
     refused(c.create(EntityKind::Upstream, up(garbage)), "bad_trust_store");
     c.ok(EntityKind::Upstream, up(&a_certificate()));
-    // The resolver's trust store too.
-    let resolver = |ts: &str| json!({"resolver": {"protocol": "dot", "ip": "9.9.9.9", "port": 853, "tls_host": "dns.quad9.net", "trust_store": ts}});
-    refused(c.settings(resolver(garbage)), "bad_setting");
-    c.settings(resolver(&a_certificate())).unwrap();
+    // Core's resolver names a shared group (#11): it exists and its members are DoT or DoH;
+    // their trust stores are the upstreams' own.
+    refused(c.settings(json!({"resolver": {"group": "nope"}})), "unknown_upstream_group");
+    c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
+    c.ok(EntityKind::UpstreamGroup, json!({"id": "plain", "name": "plain", "upstreams": ["lan"]}));
+    refused(c.settings(json!({"resolver": {"group": "plain"}})), "group_not_encrypted");
+    c.ok(EntityKind::UpstreamGroup, json!({"id": "q9", "name": "q9", "upstreams": ["q9"]}));
+    c.settings(json!({"resolver": {"group": "q9"}})).unwrap();
+    // The inline endpoint form is gone.
+    assert!(c.settings(json!({"resolver": {"protocol": "dot", "ip": "9.9.9.9", "tls_host": "dns.quad9.net"}})).is_err());
+    // A plain member can't join it afterwards, and it can't be deleted while named.
+    refused(
+        c.update(EntityKind::UpstreamGroup, "q9", json!({"id": "q9", "name": "q9", "upstreams": ["lan"]})),
+        "group_not_encrypted",
+    );
+    refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("q9".into())), "unknown_upstream_group");
 }
 
 #[test]

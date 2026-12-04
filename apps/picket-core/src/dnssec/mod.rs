@@ -348,7 +348,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
                         .get(c, &r.edge, &short)?
                         .unwrap_or_else(|| current.clone());
                     let class = candidate::classify(r, &parts, enabled);
-                    let sink = if cc.enabled && cc.sinkhole && cc.resolver.is_some() {
+                    let sink = if cc.enabled && cc.sinkhole && cc.group.is_some() {
                         crosscheck::sinkhole_candidate(c, &st.entries, &model, &parts, r, &cc.block_page_ips)?
                     } else {
                         None
@@ -904,7 +904,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>, generation: u
                 if outcome == Outcome::Insecure
                     && cc.enabled
                     && cc.negative
-                    && cc.resolver.is_some()
+                    && cc.group.is_some()
                     && candidate::negative_candidate(&ctx.rcode, &it.qtype, ctx.nodata)
                 {
                     let res = crosscheck::admit_negative_in(&tx, it, &ctx, &now_s, &cc_from, &mut cc_sizes)?;

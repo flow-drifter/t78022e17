@@ -439,7 +439,11 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                 pid.clone(),
                 LookupProviderConfig {
                     module: lp.module.clone(),
-                    config: lp.config.clone(),
+                    // A shared upstream group in the config goes as its members (#11): the edge
+                    // never resolves a reference, and restarts without core. Validation refuses
+                    // a group that can't be resolved, so the fallback only keeps an invalid
+                    // stored config from stopping the render.
+                    config: crate::config::shared::runtime_lookup_config(model, lp).unwrap_or_else(|_| lp.config.clone()),
                     cache_generation: lp.cache_generation.clone(),
                     settings: lp.settings.clone(),
                 },

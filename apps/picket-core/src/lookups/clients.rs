@@ -233,10 +233,11 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
     for (host, addr) in &opts.resolve {
         b = b.resolve(host, *addr);
     }
-    if let Some(up) = &opts.resolver {
-        b = b.dns_resolver(Arc::new(
-            crate::modules::download::client::resolver::CoreResolver::new(up)?,
-        ));
+    if let Some(group) = &opts.resolver {
+        let r = crate::modules::download::client::resolver::CoreResolver::new(group)?;
+        #[cfg(feature = "testkit")]
+        let r = r.with_answer_port(opts.test_dns_port);
+        b = b.dns_resolver(Arc::new(r));
     }
     Ok(b.build()?)
 }

@@ -16,10 +16,16 @@
 //!   or rewrote. Each (qname, qtype) is checked once per `crosscheck.dedupe_window`
 //!   (`crosscheck_seen`), whichever check flags it; a queued item gathers the edges, clients and
 //!   upstream groups of later flagged records.
-//! - **Resolver** (`crosscheck.resolver`): one server by IP over DoT or DoH, queried directly from
-//!   core with the `dns` lookup module's client path (core's `DnsServerClient`, picket-wire's
-//!   query writer and lookup-answer check), never through `resolver`, an edge or an upstream
-//!   group. Its operator independence is checked on save (`config::validate`).
+//! - **Resolver** (`crosscheck.group`): a shared upstream group whose members are all DoT or DoH
+//!   (#11, `config::shared::crosscheck`), queried directly from core with the `dns` lookup
+//!   module's client path (core's `DnsServerClient`, picket-wire's query writer and lookup-answer
+//!   check), never through `resolver` or an edge. Each query goes to one member: the first in the
+//!   group's order that hasn't failed in the last [`SKIP_FAILED`], so a member that times out
+//!   moves the next attempt to the next member, and every query takes one
+//!   `crosscheck.max_per_minute` token. Each member's independence from the upstreams that
+//!   forward queries is checked on save (`config::validate`). The member that answered, and
+//!   the group, go into the alert, from the snapshot the query used: an edit while a query is
+//!   out never relabels its answer.
 //! - **No answer, never a disagreement:** a filtering answer (EDE 15, 16 or 17), SERVFAIL or
 //!   REFUSED, an invalid answer, and a timeout or transport error after 3 attempts (backoff 30 s →
 //!   30 min).
@@ -44,7 +50,6 @@ use std::time::Duration;
 
 use hickory_net::proto::op::Message;
 use hickory_net::proto::rr::{RData, RecordType};
-use picket_api::edge_config::UpstreamProtocol;
 use picket_lookup::{DnsClientError, DnsServer, DnsServerClient};
 use picket_wire::answer::SentQuery;
 use picket_wire::name::QName;
@@ -60,11 +65,14 @@ use super::validator::Limiter;
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::Model;
 use crate::logs::record::Rec;
-use crate::settings::{CrosscheckResolver, EncryptedProtocol};
+use crate::config::shared::{CrosscheckGroup, CrosscheckMember};
 use crate::state::SharedState;
 
 /// The queue's cap (README §2 Bounded).
 pub const QUEUE_CAP: i64 = 20_000;
+/// How long a member that failed (a timeout or a transport error) is passed over while another
+/// hasn't.
+pub const SKIP_FAILED: Duration = Duration::from_secs(30);
 /// Attempts of a query that timed out or failed in transport (core.md §8).
 pub const MAX_ATTEMPTS: i64 = 3;
 /// One query's timeout.
@@ -128,6 +136,8 @@ pub fn count(check: &str, result: &str) -> (String, crate::metrics::Labels, i64,
 pub struct Runtime {
     pub limiter: Arc<Limiter>,
     client: Mutex<Option<Arc<dyn DnsServerClient>>>,
+    /// Members that failed recently, by upstream id, until when they are passed over.
+    failed: Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
     turn: tokio::sync::Mutex<()>,
     pub(crate) claims: Arc<Claims<(String, String)>>,
 }
@@ -137,6 +147,7 @@ impl Default for Runtime {
         Self {
             limiter: Arc::new(Limiter::new(60)),
             client: Mutex::new(None),
+            failed: Default::default(),
             turn: Default::default(),
             claims: Default::default(),
         }
@@ -173,6 +184,30 @@ impl Runtime {
 
     fn client(&self) -> Option<Arc<dyn DnsServerClient>> {
         self.client.lock().ok()?.clone()
+    }
+
+    /// The member the next query goes to: the first in the group's order not passed over since
+    /// it failed, else the first.
+    pub fn pick<'a>(&self, group: &'a CrosscheckGroup) -> Option<&'a CrosscheckMember> {
+        let now = tokio::time::Instant::now();
+        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        failed.retain(|_, until| *until > now);
+        group
+            .members
+            .iter()
+            .find(|m| !failed.contains_key(&m.upstream))
+            .or_else(|| group.members.first())
+    }
+
+    /// Records how a member did: a timeout or transport error passes it over for
+    /// [`SKIP_FAILED`]; any answer clears that.
+    fn record(&self, member: &CrosscheckMember, asked: &Asked) {
+        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(asked, Asked::Retry(_)) {
+            failed.insert(member.upstream.clone(), tokio::time::Instant::now() + SKIP_FAILED);
+        } else {
+            failed.remove(&member.upstream);
+        }
     }
 }
 
@@ -419,24 +454,6 @@ pub fn sinkhole_candidate(
     Ok(Some(addrs))
 }
 
-/// The resolver as a `DnsServer`.
-fn server(r: &CrosscheckResolver) -> DnsServer {
-    DnsServer {
-        transport: match r.protocol {
-            EncryptedProtocol::Dot => UpstreamProtocol::Dot,
-            EncryptedProtocol::Doh => UpstreamProtocol::Doh,
-        },
-        ip: r.ip,
-        port: r.port,
-        tls_host: Some(r.tls_host.clone()),
-        trust_store: None,
-        path: r
-            .path
-            .clone()
-            .or_else(|| (r.protocol == EncryptedProtocol::Doh).then(|| "/dns-query".into())),
-    }
-}
-
 /// What the resolver said.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ResolverAnswer {
@@ -481,12 +498,12 @@ pub fn has_data(m: &Message, qname: &hickory_net::proto::rr::Name, qtype: Record
     false
 }
 
-/// Asks the resolver about one name (module docs: the `dns` lookup module's client path).
-pub async fn ask(client: &dyn DnsServerClient, r: &CrosscheckResolver, qname: &str, qtype: &str) -> Asked {
+/// Asks one member of the cross-check's group about one name (module docs: the `dns` lookup
+/// module's client path).
+pub async fn ask(client: &dyn DnsServerClient, s: &DnsServer, qname: &str, qtype: &str) -> Asked {
     let (Ok(qn), Some(qt)) = (QName::from_text(qname), super::validator::parse_qtype(qtype)) else {
         return Asked::NoAnswer("the name or type can't be queried".into(), None);
     };
-    let s = server(r);
     let id = random_query_id();
     let params = QueryParams {
         id,
@@ -498,7 +515,7 @@ pub async fn ask(client: &dyn DnsServerClient, r: &CrosscheckResolver, qname: &s
     let Ok(n) = write_query(&mut buf, qn.as_name(), u16::from(qt), class::IN, &params) else {
         return Asked::NoAnswer("cannot write the query".into(), None);
     };
-    let wire = match client.query(&s, &buf[..n], QUERY_TIMEOUT).await {
+    let wire = match client.query(s, &buf[..n], QUERY_TIMEOUT).await {
         Ok(w) => w,
         Err(DnsClientError::TooLarge) => {
             return Asked::NoAnswer("an answer over the size limit".into(), None);
@@ -614,7 +631,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
         .write(move |c| {
             let tx = c.transaction()?;
             let rows: Vec<(String, String, String)> = {
-                let sql = if !(cc.enabled && cc.resolver.is_some()) {
+                let sql = if !(cc.enabled && cc.group.is_some()) {
                     "SELECT qname, qtype, \"check\" FROM crosscheck_queue WHERE ?1 IS NOT NULL LIMIT 1000"
                 } else if synced {
                     "SELECT qname, qtype, \"check\" FROM crosscheck_queue WHERE first_seen < ?1 AND stamped = 1 LIMIT 1000"
@@ -634,7 +651,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
             // The counts commit with the drop (README §2 Restarts).
             let mut counts: Vec<_> = rows.iter().map(|(_, _, c)| count(c, "dropped")).collect();
             if !rows.is_empty() {
-                let reason = if cc.enabled && cc.resolver.is_some() { DropReason::TooOld } else { DropReason::NoLongerApplies };
+                let reason = if cc.enabled && cc.group.is_some() { DropReason::TooOld } else { DropReason::NoLongerApplies };
                 counts.push(reason.metric("crosscheck", now, f64::from(u32::try_from(rows.len())?)));
             }
             crate::metrics::outbox::queue_in(&tx, &counts, &clock)?;
@@ -651,9 +668,15 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
         flush_counts(state).await;
     }
     let cc = settings.crosscheck.clone();
-    let (true, Some(resolver), Some(client)) = (cc.enabled, cc.resolver.clone(), rt.client()) else {
+    let group = state.config.refs().crosscheck.clone();
+    let (true, Some(group), Some(client)) = (cc.enabled, group, rt.client()) else {
         return Ok(0);
     };
+    // A group that is gone, too large or holds a plain member has no member to ask (validation
+    // reports it); the items wait, and age out.
+    if group.members.is_empty() {
+        return Ok(0);
+    }
     if !state.clock.synced() || state.scheduler.light.is_full() {
         return Ok(0);
     }
@@ -699,21 +722,28 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
             _ = state.shutdown.cancelled() => break,
             _ = rt.limiter.acquire() => {}
         }
-        let (st, client, resolver) = (state.clone(), client.clone(), resolver.clone());
+        let (st, client, group) = (state.clone(), client.clone(), group.clone());
         let Ok(claim) = rt.claims.claim((it.qname.clone(), it.qtype.clone()), 1) else {
             break;
         };
         let job = claim.spawn(&state.scheduler.light, &["crosscheck"], move |_| async move {
             let settings = st.settings();
+            // The group as it runs now: an edit to it or to one of its members since the turn
+            // began stops the check (the next turn uses the new members).
             if !st.clock.synced()
                 || !st.restore.is_current(generation)
                 || !settings.crosscheck.enabled
-                || settings.crosscheck.resolver.as_ref() != Some(&resolver)
+                || st.config.refs().crosscheck.as_ref() != Some(&group)
             {
                 return Ok(());
             }
-            let asked = ask(client.as_ref(), &resolver, &it.qname, &it.qtype).await;
-            apply(&st, vec![(it, asked)], generation).await
+            let rt = &st.dnssec.crosscheck;
+            let Some(member) = rt.pick(&group).cloned() else {
+                return Ok(());
+            };
+            let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
+            rt.record(&member, &asked);
+            apply(&st, vec![(it, asked, AskedBy { group: group.id.clone(), member })], generation).await
         });
         let Some(h) = job else {
             break;
@@ -737,12 +767,19 @@ pub async fn drain(state: &SharedState) -> anyhow::Result<usize> {
     Ok(total)
 }
 
+/// Which member of which group answered a check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskedBy {
+    pub group: String,
+    pub member: CrosscheckMember,
+}
+
 /// Applies checks' answers (one check's, as it ends); nothing when a restore committed since the
-/// turn began (core.md §2).
-async fn apply(state: &SharedState, results: Vec<(Item, Asked)>, generation: u64) -> anyhow::Result<()> {
+/// turn began (core.md §2). Each answer names the member that gave it, from the snapshot its
+/// query used.
+async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>, generation: u64) -> anyhow::Result<()> {
     let settings = state.settings();
     let block_page = settings.crosscheck.block_page_ips.clone();
-    let resolver = settings.crosscheck.resolver.clone();
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let now = state.clock.now();
     let alerts = state.alerts.clone();
@@ -760,7 +797,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked)>, generation: u64
             // Checks retried or ended (the `dnssec_queued` UI event, api.md §7: the queue view
             // changes without a DNSSEC result).
             let mut changed = crate::web::events::DnssecQueuedEvent::default();
-            for (it, asked) in &results {
+            for (it, asked, by) in &results {
                 if let Asked::Retry(_) = asked
                     && let Ok(attempt) = crate::queues::RetryBudget(MAX_ATTEMPTS).after_failure(it.attempts)
                 {
@@ -818,7 +855,11 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked)>, generation: u64
                             "upstream": {"rcode": ctx.rcode, "addresses": ctx.addrs},
                             "resolver": {
                                 "rcode": a.rcode, "addresses": a.addrs, "ede": a.ede,
-                                "server": resolver.as_ref().map(|r| json!({"ip": r.ip, "port": r.port, "tls_host": r.tls_host, "operator": r.operator})),
+                                "server": json!({
+                                    "group": by.group, "upstream": by.member.upstream,
+                                    "ip": by.member.server.ip, "port": by.member.server.port,
+                                    "tls_host": by.member.server.tls_host, "operator": by.member.operator,
+                                }),
                             },
                             "edges": ctx.edges,
                             "clients": recs.iter().map(|r| r.client.clone()).collect::<Vec<_>>(),

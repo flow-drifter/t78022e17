@@ -606,30 +606,96 @@ fn settings_rules(m: &Model, o: &mut Out) {
             ),
         }
     }
-    // The cross-check resolver must be run by another operator than the upstreams (core.md §8).
-    if let Some(r) = &s.crosscheck.resolver {
-        let r_domain = registrable_domain(&r.tls_host);
-        for u in m.upstreams.values() {
-            if let Some(op) = &u.operator
-                && op.trim().eq_ignore_ascii_case(r.operator.trim())
-            {
-                o.err("settings", "crosscheck", Some("resolver.operator"), "crosscheck_operator",
-                    format!("the cross-check resolver's operator {:?} also runs upstream {:?}; pick a resolver run by another operator", r.operator, u.id));
+    // #11: core's resolver and the cross-check name shared upstream groups, all DoT or DoH.
+    if let Some(g) = s.resolver.group() {
+        core_group_rules(m, o, "resolver", g, "core's resolver");
+    }
+    if let Some(g) = &s.crosscheck.group {
+        core_group_rules(m, o, "crosscheck", g, "the cross-check");
+        crosscheck_independence(m, o, g);
+    }
+}
+
+/// A group core itself asks (its resolver, the cross-check): it exists, has 1 to
+/// [`MAX_CORE_GROUP_MEMBERS`](super::shared::MAX_CORE_GROUP_MEMBERS) members, and every member
+/// is DoT or DoH (core never sends these names in clear).
+fn core_group_rules(m: &Model, o: &mut Out, key: &str, group: &str, what: &str) {
+    let Some(def) = m.upstream_groups.get(group) else {
+        o.err(
+            "settings",
+            key,
+            Some("group"),
+            "unknown_upstream_group",
+            format!("{what} names no upstream group {group:?}"),
+        );
+        return;
+    };
+    let max = super::shared::MAX_CORE_GROUP_MEMBERS;
+    if def.upstreams.is_empty() || def.upstreams.len() > max {
+        o.err(
+            "settings",
+            key,
+            Some("group"),
+            "group_size",
+            format!(
+                "upstream group {group:?} has {} members; {what} takes a group of 1 to {max} (each is tried in turn before a name fails)",
+                def.upstreams.len()
+            ),
+        );
+    }
+    for u in def.upstreams.iter().filter_map(|u| m.upstreams.get(u)) {
+        if !u.protocol.is_encrypted() {
+            o.err(
+                "settings",
+                key,
+                Some("group"),
+                "group_not_encrypted",
+                format!(
+                    "upstream group {group:?} holds plain upstream {:?}; {what} takes DoT and DoH upstreams only",
+                    u.id
+                ),
+            );
+        }
+    }
+}
+
+/// The cross-check's members are independent of the upstreams that forward queries
+/// (core.md §8; #11): none of them, and none run by the same operator, at the same IP or under
+/// the same registrable TLS domain. Only forwarding upstreams count (a profile's group and its
+/// forward zones' groups), so the checker's own upstreams, kept in the shared registry, never
+/// conflict with themselves.
+fn crosscheck_independence(m: &Model, o: &mut Out, group: &str) {
+    let Some(members) = super::shared::group_members(m, group) else {
+        return;
+    };
+    let forwarding = super::shared::forwarding_upstreams(m);
+    for c in members {
+        let c_op = c.operator.as_deref().map(str::trim).unwrap_or("");
+        let c_domain = c.tls_host.as_deref().and_then(registrable_domain);
+        for (fid, groups) in &forwarding {
+            let Some(f) = m.upstreams.get(fid) else { continue };
+            let via = groups.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+            if f.id == c.id {
+                o.err("settings", "crosscheck", Some("group"), "crosscheck_forwards",
+                    format!("upstream {:?} answers the cross-check and also forwards queries (group {via}); the cross-check needs upstreams that don't", c.id));
+                continue;
             }
-            if crate::net::canonical_ip(u.ip) == crate::net::canonical_ip(r.ip) {
-                o.err(
-                    "settings",
-                    "crosscheck",
-                    Some("resolver.ip"),
-                    "crosscheck_ip",
-                    format!("the cross-check resolver's IP {} is upstream {:?}'s", r.ip, u.id),
-                );
-            }
-            if let (Some(h), Some(rd)) = (&u.tls_host, &r_domain)
-                && registrable_domain(h).as_ref() == Some(rd)
+            if let Some(op) = &f.operator
+                && !c_op.is_empty()
+                && op.trim().eq_ignore_ascii_case(c_op)
             {
-                o.err("settings", "crosscheck", Some("resolver.tls_host"), "crosscheck_domain",
-                    format!("the cross-check resolver's TLS host shares the registrable domain {rd:?} with upstream {:?}", u.id));
+                o.err("settings", "crosscheck", Some("group"), "crosscheck_operator",
+                    format!("cross-check upstream {:?} is run by {c_op:?}, who also runs forwarding upstream {:?} (group {via}); pick one run by another operator", c.id, f.id));
+            }
+            if crate::net::canonical_ip(f.ip) == crate::net::canonical_ip(c.ip) {
+                o.err("settings", "crosscheck", Some("group"), "crosscheck_ip",
+                    format!("cross-check upstream {:?} has the IP {} of forwarding upstream {:?} (group {via})", c.id, c.ip, f.id));
+            }
+            if let (Some(h), Some(cd)) = (&f.tls_host, &c_domain)
+                && registrable_domain(h).as_ref() == Some(cd)
+            {
+                o.err("settings", "crosscheck", Some("group"), "crosscheck_domain",
+                    format!("cross-check upstream {:?}'s TLS host shares the registrable domain {cd:?} with forwarding upstream {:?} (group {via})", c.id, f.id));
             }
         }
     }
@@ -2702,12 +2768,35 @@ fn provider_rules(m: &Model, o: &mut Out) {
             );
         }
         provider_credential_rules(o, id, p);
+        // A `dns` provider's shared upstream group (#11): it exists, and its members can serve
+        // as the provider's servers; the config is then checked as it runs, with them.
+        let runs = match super::shared::lookup_group(p) {
+            Some(g) if !m.upstream_groups.contains_key(g) => {
+                o.err(
+                    e,
+                    id,
+                    Some("config.servers.group"),
+                    "unknown_upstream_group",
+                    format!("servers names no upstream group {g:?}"),
+                );
+                None
+            }
+            Some(_) => match super::shared::runtime_lookup_config(m, p) {
+                Ok(c) => Some(c),
+                Err(why) => {
+                    o.err(e, id, Some("config.servers.group"), "lookup_group", why);
+                    None
+                }
+            },
+            None => Some(p.config.clone()),
+        };
         // The config against the module's `Config` (providers.md §1, §4): `${secret:name}`
         // references well formed, and the config parsing with placeholders in their place, so a
         // message never quotes a secret's value.
         if known
             && p.config.is_object()
-            && let Err(err) = registry.validate_config(&p.module, &p.config)
+            && let Some(runs) = &runs
+            && let Err(err) = registry.validate_config(&p.module, runs)
         {
             o.err(
                 e,

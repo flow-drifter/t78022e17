@@ -259,6 +259,13 @@ pub async fn start_with(
     });
 
     // `job` UI events from the first job on, and the coalesced ones (api.md §7).
+    // The shared references (core's resolver, the cross-check's group) before anything that
+    // connects out starts.
+    state
+        .config
+        .load_refs()
+        .await
+        .map_err(|e| failed(format!("cannot read the shared references: {e}")))?;
     crate::web::events::forward_jobs(&state);
     crate::web::events::forward_coalesced(&state);
     state.scheduler.start(shutdown.clone());

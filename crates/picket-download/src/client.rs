@@ -1,7 +1,7 @@
 //! The download providers' HTTP client (providers.md §2 `Ctx`): `reqwest` over rustls with the
 //! Mozilla roots, `Accept-Encoding: gzip, br` (bodies are decoded as they stream), a generic
-//! `User-Agent: picket/<ver>`, and core's resolver (`resolver`, core.md §11: the host's, or an
-//! upstream by IP over DoT or DoH through `hickory-resolver`).
+//! `User-Agent: picket/<ver>`, and core's resolver (`resolver`, core.md §11: the host's, or the
+//! members of an encrypted upstream group by IP over DoT or DoH through `hickory-resolver`).
 //!
 //! **HTTPS only**, and redirects are followed here, not by `reqwest`: at most
 //! [`HttpOptions::max_redirects`] (5), each to an `https://` URL. Headers marked as credentials
@@ -45,8 +45,8 @@ pub struct HttpOptions {
     /// Port paired with IPs returned by the configured DNS server in loopback integration tests.
     #[cfg(feature = "testkit")]
     pub test_dns_port: u16,
-    /// Core's resolver: `None` for the host's.
-    pub resolver: Option<crate::client::resolver::ResolverUpstream>,
+    /// Core's resolver, its upstream group resolved: `None` for the host's.
+    pub resolver: Option<crate::client::resolver::ResolverGroup>,
 }
 
 impl Default for HttpOptions {
@@ -486,11 +486,22 @@ impl Http {
     }
 }
 
-/// Core's resolver for feed and lookup-provider hosts (core.md §11 `resolver`): an upstream by IP
-/// over DoT or DoH, never resolved itself (README §2 rule 9).
+/// Core's resolver for feed and lookup-provider hosts (core.md §11 `resolver`): the members of an
+/// encrypted upstream group by IP over DoT or DoH, never resolved themselves (README §2 rule 9).
+///
+/// Core resolves the group reference before it gets here ([`ResolverGroup`] holds the members
+/// themselves), so a change to the group or one of its upstreams is a new value and the clients
+/// built from the old one are rebuilt. Each member gets its own hickory resolver with its own
+/// roots: one member's private CA never vouches for another member's name. The group's strategy
+/// picks the order (`failover`: the group's order; `fastest`: the lowest smoothed answer time
+/// first, members not yet measured before measured ones), a member that failed is skipped for
+/// [`SKIP_FAILED`] while another works, and every member is tried before the lookup fails. The
+/// edge's hedging and breakers are not reproduced: core resolves a few service names, not client
+/// traffic.
 pub mod resolver {
     use std::net::SocketAddr;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use hickory_resolver::TokioResolver;
     use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
@@ -499,6 +510,10 @@ pub mod resolver {
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
     use std::net::IpAddr;
+
+    /// How long a member that failed is skipped while another works.
+    pub const SKIP_FAILED: Duration = Duration::from_secs(30);
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "lowercase")]
     pub enum EncryptedProtocol {
@@ -507,6 +522,7 @@ pub mod resolver {
         Doh,
     }
 
+    /// One encrypted DNS server by IP.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct ResolverUpstream {
         pub protocol: EncryptedProtocol,
@@ -526,70 +542,222 @@ pub mod resolver {
         853
     }
 
-    pub struct CoreResolver {
+    /// The order a [`ResolverGroup`] asks its members in.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum MemberOrder {
+        /// The lowest smoothed answer time first.
+        #[default]
+        Fastest,
+        /// The group's order.
+        Failover,
+    }
+
+    /// A resolved encrypted upstream group: its members themselves, in the group's order.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct ResolverGroup {
+        /// The group's id, for messages.
+        pub id: String,
+        pub order: MemberOrder,
+        pub members: Vec<ResolverUpstream>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Health {
+        failed_until: Option<Instant>,
+        /// Smoothed answer time (EWMA, 1/8 weight per sample).
+        srtt: Option<Duration>,
+    }
+
+    struct Member {
         inner: TokioResolver,
+        label: String,
+    }
+
+    pub struct CoreResolver {
+        members: Vec<Member>,
+        order: MemberOrder,
+        health: Arc<Mutex<Vec<Health>>>,
         answer_port: u16,
     }
 
-    impl CoreResolver {
-        pub fn new(up: &ResolverUpstream) -> anyhow::Result<Self> {
-            let name: Arc<str> = Arc::from(up.tls_host.as_str());
-            let mut conn = match up.protocol {
-                EncryptedProtocol::Dot => ConnectionConfig::tls(name),
-                EncryptedProtocol::Doh => ConnectionConfig::https(name, up.path.as_deref().map(Arc::from)),
-            };
-            conn.port = up.port;
-            let ns = NameServerConfig::new(up.ip, true, vec![conn]);
-            let cfg = ResolverConfig::from_name_servers(vec![ns]);
-            let mut roots = rustls::RootCertStore::empty();
-            match &up.trust_store {
-                Some(pem) => {
-                    use rustls_pki_types::pem::PemObject;
-                    for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                        roots
-                            .add(c.map_err(|e| anyhow::anyhow!("resolver trust_store: {e}"))?)
-                            .map_err(|e| anyhow::anyhow!("resolver trust_store: {e}"))?;
-                    }
+    fn member_resolver(up: &ResolverUpstream) -> anyhow::Result<TokioResolver> {
+        let name: Arc<str> = Arc::from(up.tls_host.as_str());
+        let mut conn = match up.protocol {
+            EncryptedProtocol::Dot => ConnectionConfig::tls(name),
+            EncryptedProtocol::Doh => ConnectionConfig::https(name, up.path.as_deref().map(Arc::from)),
+        };
+        conn.port = up.port;
+        let ns = NameServerConfig::new(up.ip, true, vec![conn]);
+        let cfg = ResolverConfig::from_name_servers(vec![ns]);
+        let mut roots = rustls::RootCertStore::empty();
+        match &up.trust_store {
+            Some(pem) => {
+                use rustls_pki_types::pem::PemObject;
+                for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                    roots
+                        .add(c.map_err(|e| anyhow::anyhow!("resolver trust_store: {e}"))?)
+                        .map_err(|e| anyhow::anyhow!("resolver trust_store: {e}"))?;
                 }
-                None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
             }
-            let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            let mut b =
-                TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default()).with_tls_config(tls);
-            b.options_mut().timeout = std::time::Duration::from_secs(5);
-            b.options_mut().attempts = 2;
+            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let mut b = TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default()).with_tls_config(tls);
+        b.options_mut().timeout = std::time::Duration::from_secs(5);
+        b.options_mut().attempts = 2;
+        b.build().map_err(|e| anyhow::anyhow!("core's resolver: {e}"))
+    }
+
+    impl CoreResolver {
+        pub fn new(group: &ResolverGroup) -> anyhow::Result<Self> {
+            if group.members.is_empty() {
+                anyhow::bail!("core's resolver: upstream group {:?} has no members", group.id);
+            }
+            let members = group
+                .members
+                .iter()
+                .map(|up| {
+                    Ok(Member {
+                        inner: member_resolver(up)?,
+                        label: format!("{}:{}", up.ip, up.port),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             Ok(Self {
-                inner: b.build().map_err(|e| anyhow::anyhow!("core's resolver: {e}"))?,
+                health: Arc::new(Mutex::new(vec![Health::default(); members.len()])),
+                members,
+                order: group.order,
                 answer_port: 0,
             })
         }
 
         #[cfg(feature = "testkit")]
-        pub(super) fn with_answer_port(mut self, port: u16) -> Self {
+        pub fn with_answer_port(mut self, port: u16) -> Self {
             self.answer_port = port;
             self
+        }
+
+        /// Member indexes in the order to ask them (module docs).
+        fn order(&self, now: Instant) -> Vec<usize> {
+            order(&self.health.lock().unwrap_or_else(|p| p.into_inner()), self.order, now)
+        }
+    }
+
+    fn order(health: &[Health], order: MemberOrder, now: Instant) -> Vec<usize> {
+        let skipped = |i: usize| health.get(i).and_then(|h| h.failed_until).is_some_and(|t| now < t);
+        let mut ok: Vec<usize> = (0..health.len()).filter(|&i| !skipped(i)).collect();
+        if order == MemberOrder::Fastest {
+            // Stable: ties (members not measured yet) keep the group's order.
+            ok.sort_by_key(|&i| health.get(i).and_then(|h| h.srtt).unwrap_or(Duration::ZERO));
+        }
+        ok.extend((0..health.len()).filter(|&i| skipped(i)));
+        ok
+    }
+
+    fn record(health: &Mutex<Vec<Health>>, i: usize, outcome: Result<Duration, ()>, now: Instant) {
+        let mut g = health.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(h) = g.get_mut(i) else { return };
+        match outcome {
+            Ok(rtt) => {
+                h.failed_until = None;
+                h.srtt = Some(match h.srtt {
+                    Some(s) => (s * 7 + rtt) / 8,
+                    None => rtt,
+                });
+            }
+            Err(()) => h.failed_until = Some(now + SKIP_FAILED),
         }
     }
 
     impl reqwest::dns::Resolve for CoreResolver {
         fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-            let r = self.inner.clone();
             let port = self.answer_port;
             let host = name.as_str().to_string();
+            let tries: Vec<(usize, TokioResolver, String)> = self
+                .order(Instant::now())
+                .into_iter()
+                .filter_map(|i| self.members.get(i).map(|m| (i, m.inner.clone(), m.label.clone())))
+                .collect();
+            let health = self.health.clone();
             Box::pin(async move {
-                let ips = r
-                    .lookup_ip(host.as_str())
-                    .await
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-                let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(ip, port)).collect();
-                let it: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-                Ok(it)
+                let mut last = String::new();
+                for (i, r, label) in tries {
+                    let started = Instant::now();
+                    match r.lookup_ip(host.as_str()).await {
+                        Ok(ips) => {
+                            record(&health, i, Ok(started.elapsed()), Instant::now());
+                            let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(ip, port)).collect();
+                            let it: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                            return Ok(it);
+                        }
+                        // A name that doesn't exist (or has no address) is an answer, not a
+                        // failed member: asking the next one would only repeat it.
+                        Err(e) if e.is_no_records_found() || e.is_nx_domain() => {
+                            record(&health, i, Ok(started.elapsed()), Instant::now());
+                            return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
+                        }
+                        Err(e) => {
+                            record(&health, i, Err(()), Instant::now());
+                            last = format!("{label}: {e}");
+                        }
+                    }
+                }
+                Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                    "no member of core's resolver group answered (last: {last})"
+                )))
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn members_are_ordered_by_strategy_and_failures() {
+            let now = Instant::now();
+            let ms = Duration::from_millis;
+            let mut h = vec![Health::default(); 3];
+            assert_eq!(order(&h, MemberOrder::Failover, now), [0, 1, 2]);
+            assert_eq!(order(&h, MemberOrder::Fastest, now), [0, 1, 2], "unmeasured keep the group's order");
+            h[0].srtt = Some(ms(40));
+            h[1].srtt = Some(ms(10));
+            assert_eq!(order(&h, MemberOrder::Fastest, now), [2, 1, 0], "unmeasured first, then fastest");
+            assert_eq!(order(&h, MemberOrder::Failover, now), [0, 1, 2]);
+            h[2].srtt = Some(ms(20));
+            h[1].failed_until = Some(now + ms(1));
+            assert_eq!(order(&h, MemberOrder::Fastest, now), [2, 0, 1], "a failed member goes last");
+            assert_eq!(order(&h, MemberOrder::Failover, now), [0, 2, 1]);
+            assert_eq!(order(&h, MemberOrder::Failover, now + ms(2)), [0, 1, 2], "skipped only for a while");
+        }
+
+        #[test]
+        fn answers_smooth_and_clear_failures() {
+            let now = Instant::now();
+            let h = Mutex::new(vec![Health::default(); 1]);
+            record(&h, 0, Err(()), now);
+            assert!(h.lock().unwrap()[0].failed_until.is_some());
+            record(&h, 0, Ok(Duration::from_millis(80)), now);
+            record(&h, 0, Ok(Duration::from_millis(0)), now);
+            let g = h.lock().unwrap()[0];
+            assert!(g.failed_until.is_none());
+            assert_eq!(g.srtt, Some(Duration::from_millis(70)));
+        }
+
+        #[test]
+        fn an_empty_group_is_refused() {
+            let g = ResolverGroup {
+                id: "g".into(),
+                order: MemberOrder::Failover,
+                members: vec![],
+            };
+            assert!(CoreResolver::new(&g).is_err());
         }
     }
 }
@@ -669,7 +837,11 @@ mod tests {
             trust_store: None,
         };
         let opts = HttpOptions {
-            resolver: Some(up),
+            resolver: Some(crate::client::resolver::ResolverGroup {
+                id: "quad9".into(),
+                order: crate::client::resolver::MemberOrder::Failover,
+                members: vec![up],
+            }),
             ..HttpOptions::default()
         };
         // Building needs a runtime for hickory's provider.

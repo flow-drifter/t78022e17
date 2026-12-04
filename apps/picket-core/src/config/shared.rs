@@ -1,0 +1,377 @@
+//! Shared configuration references (#11, decision record 0220): consumers that name a shared
+//! upstream group instead of carrying their own copy of DNS endpoints, and the self-contained
+//! form each one runs with.
+//!
+//! The model keeps the references as the admin wrote them (`resolver: {"group": "quad9"}`, a
+//! `dns` lookup provider's `servers: {"group": "filtering"}`, `crosscheck.group`). What runs is
+//! resolved here, on core, from the whole model, by pure functions that validation, the edge
+//! renderer, core's lookup clients and the published snapshot ([`Refs`]) share:
+//!
+//! - **Core's resolver** ([`core_resolver`]): the group's members, all DoT or DoH, become
+//!   core's resolver for feed, SQS and lookup-provider hostnames. The group's strategy picks the
+//!   order (`failover`: the group's order; `fastest`: the fastest member first); `optimistic`
+//!   doesn't apply (core serves no clients). A group that is gone or holds a plain member
+//!   resolves to no member at all, so the HTTP client refuses to build: core never falls back to
+//!   the host's resolver behind the admin's back.
+//! - **`dns` lookup verdict queries** ([`runtime_lookup_config`]): the group's members, in the
+//!   group's order, each with its own protocol, TLS name, path and trust store, replace the
+//!   reference in the provider's config. The module keeps its own query construction, ordered
+//!   failover, 30 s skip and deadlines; the group's strategy and `optimistic` don't apply. Edges
+//!   receive the expanded list (they never resolve references, and restart without core), with
+//!   each server's upstream id and the group id kept for #14's route identity.
+//! - **The cross-check** ([`crosscheck`]): the group's members, all DoT or DoH, asked in the
+//!   group's order. Its independence is checked against the upstreams that forward queries
+//!   ([`forwarding_upstreams`]), not against every upstream defined, so a checker kept in the
+//!   shared registry doesn't conflict with itself.
+//!
+//! An edit to an upstream or a group is therefore an edit to every consumer's effective
+//! configuration: the published snapshot changes (core's HTTP clients rebuild, the cross-check
+//! sees new members), the rendered edge configs change (edges re-activate), and core's lookup
+//! clients see a new config (their per-provider state starts over, as for a direct edit).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use picket_api::edge_config::{GroupStrategy, UpstreamProtocol};
+use picket_lookup::DnsServer;
+use serde_json::{Value, json};
+
+use super::model::{LookupProviderDef, Model, UpstreamDef};
+use crate::settings::{EncryptedProtocol, Resolver, ResolverGroup, ResolverUpstream};
+use picket_download::client::resolver::MemberOrder;
+
+/// The most members a group may have to serve as core's resolver or the cross-check: each member
+/// is tried in turn before a lookup fails, so this bounds the time one name can take (README §2
+/// Bounded). The `dns` lookup module has the same bound for its servers.
+pub const MAX_CORE_GROUP_MEMBERS: usize = picket_lookup::modules::dns::config::MAX_SERVERS;
+
+/// The DoH path when an upstream sets none.
+const DEFAULT_DOH_PATH: &str = "/dns-query";
+
+/// The upstreams of `group`, in its order (members that don't exist are left out; validation
+/// names them). `None` when the group doesn't exist.
+pub fn group_members<'a>(m: &'a Model, group: &str) -> Option<Vec<&'a UpstreamDef>> {
+    let g = m.upstream_groups.get(group)?;
+    Some(g.upstreams.iter().filter_map(|u| m.upstreams.get(u)).collect())
+}
+
+/// An encrypted upstream as one of core's resolver's members; `None` for a plain one.
+pub fn resolver_upstream(u: &UpstreamDef) -> Option<ResolverUpstream> {
+    let protocol = match u.protocol {
+        UpstreamProtocol::Dot => EncryptedProtocol::Dot,
+        UpstreamProtocol::Doh => EncryptedProtocol::Doh,
+        UpstreamProtocol::Udp | UpstreamProtocol::Tcp => return None,
+    };
+    Some(ResolverUpstream {
+        protocol,
+        ip: u.ip,
+        port: u.port,
+        tls_host: u.tls_host.clone().unwrap_or_default(),
+        path: match protocol {
+            EncryptedProtocol::Doh => Some(u.path.clone().unwrap_or_else(|| DEFAULT_DOH_PATH.into())),
+            EncryptedProtocol::Dot => None,
+        },
+        trust_store: u.trust_store.clone(),
+    })
+}
+
+/// Core's resolver as it runs (module docs): `None` for the host's.
+pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
+    let Resolver::Group(r) = &m.settings.resolver else {
+        return None;
+    };
+    let (order, members) = match (m.upstream_groups.get(&r.group), group_members(m, &r.group)) {
+        (Some(g), Some(members)) => {
+            let resolved: Option<Vec<ResolverUpstream>> = members.into_iter().map(resolver_upstream).collect();
+            let order = match g.strategy {
+                GroupStrategy::Fastest => MemberOrder::Fastest,
+                GroupStrategy::Failover => MemberOrder::Failover,
+            };
+            (order, resolved.unwrap_or_default())
+        }
+        // Gone: no member, so no client builds (no silent fall back to the host's resolver).
+        _ => (MemberOrder::Failover, vec![]),
+    };
+    let members = if members.len() > MAX_CORE_GROUP_MEMBERS { vec![] } else { members };
+    Some(ResolverGroup {
+        id: r.group.clone(),
+        order,
+        members,
+    })
+}
+
+/// An upstream as a server the cross-check or a `dns` provider asks.
+pub fn dns_server(u: &UpstreamDef) -> DnsServer {
+    let encrypted = u.protocol.is_encrypted();
+    DnsServer {
+        transport: u.protocol,
+        ip: u.ip,
+        port: u.port,
+        tls_host: if encrypted { u.tls_host.clone() } else { None },
+        trust_store: if encrypted { u.trust_store.clone() } else { None },
+        path: (u.protocol == UpstreamProtocol::Doh)
+            .then(|| u.path.clone().unwrap_or_else(|| DEFAULT_DOH_PATH.into())),
+    }
+}
+
+/// One member of the cross-check's group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrosscheckMember {
+    /// The upstream's id.
+    pub upstream: String,
+    pub operator: String,
+    pub server: DnsServer,
+}
+
+/// The cross-check's group as it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrosscheckGroup {
+    pub id: String,
+    /// In the group's order; empty when the group is gone, too large or holds a plain member
+    /// (nothing is asked then).
+    pub members: Vec<CrosscheckMember>,
+}
+
+/// The cross-check's group (module docs): `None` when none is set.
+pub fn crosscheck(m: &Model) -> Option<CrosscheckGroup> {
+    let id = m.settings.crosscheck.group.clone()?;
+    let members: Option<Vec<CrosscheckMember>> = group_members(m, &id).and_then(|ms| {
+        ms.into_iter()
+            .map(|u| {
+                u.protocol.is_encrypted().then(|| CrosscheckMember {
+                    upstream: u.id.clone(),
+                    operator: u.operator.clone().unwrap_or_default(),
+                    server: dns_server(u),
+                })
+            })
+            .collect()
+    });
+    let members = members
+        .filter(|ms| ms.len() <= MAX_CORE_GROUP_MEMBERS)
+        .unwrap_or_default();
+    Some(CrosscheckGroup { id, members })
+}
+
+/// The upstreams that forward queries, each with the groups it forwards for: the members of
+/// every profile's group and of every group a profile's forward zones name (the answers the
+/// cross-check judges come from these).
+pub fn forwarding_upstreams(m: &Model) -> BTreeMap<String, BTreeSet<String>> {
+    let mut groups: BTreeSet<&str> = BTreeSet::new();
+    for p in m.profiles.values() {
+        groups.insert(p.edge.upstream_group.as_str());
+        for z in &p.edge.forward_zones {
+            if let Some(def) = m.forward_zones.get(z) {
+                groups.insert(def.group.as_str());
+            }
+        }
+    }
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for g in groups {
+        if let Some(def) = m.upstream_groups.get(g) {
+            for u in &def.upstreams {
+                out.entry(u.clone()).or_default().insert(g.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The upstream group a `dns` lookup provider's config names in `servers`, if any.
+pub fn lookup_group(p: &LookupProviderDef) -> Option<&str> {
+    if p.module != picket_lookup::modules::dns::ID {
+        return None;
+    }
+    p.config.get("servers")?.get("group")?.as_str()
+}
+
+/// A lookup provider's config as it runs on core and on edges (module docs): a `dns`
+/// provider's `servers: {"group": …}` replaced by the group's members. Other configs are
+/// returned as they are. An error says why the reference can't be resolved (validation reports
+/// it as a configuration error first).
+pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, String> {
+    let Some(group) = lookup_group(p) else {
+        return Ok(p.config.clone());
+    };
+    let members = group_members(m, group).ok_or_else(|| format!("upstream group {group:?} doesn't exist"))?;
+    let def = m.upstream_groups.get(group);
+    if members.is_empty() || def.is_some_and(|d| d.upstreams.len() != members.len()) {
+        return Err(format!("upstream group {group:?} has a member that doesn't exist, or none"));
+    }
+    if members.len() > MAX_CORE_GROUP_MEMBERS {
+        return Err(format!(
+            "upstream group {group:?} has {} members; a dns lookup provider asks at most {MAX_CORE_GROUP_MEMBERS}",
+            members.len()
+        ));
+    }
+    let first = members[0].protocol;
+    if members.iter().any(|u| u.protocol.is_encrypted() != first.is_encrypted()) {
+        return Err(format!("upstream group {group:?} mixes plain and encrypted upstreams"));
+    }
+    let servers: Vec<Value> = members
+        .iter()
+        .map(|u| {
+            let s = dns_server(u);
+            let mut v = json!({
+                "upstream": u.id,
+                "transport": u.protocol,
+                "ip": s.ip,
+                "port": s.port,
+            });
+            if let Some(h) = s.tls_host {
+                v["tls_host"] = json!(h);
+            }
+            if let Some(p) = s.path {
+                v["path"] = json!(p);
+            }
+            if let Some(t) = s.trust_store {
+                v["trust_store"] = json!(t);
+            }
+            v
+        })
+        .collect();
+    let mut cfg = p.config.clone();
+    if let Some(o) = cfg.as_object_mut() {
+        o.insert("servers".into(), Value::Array(servers));
+        // `transport` doesn't apply to a group (each member keeps its own protocol); the
+        // provider's kind follows the members, so an encrypted group stays encrypted.
+        o.insert("transport".into(), json!(first));
+        o.insert("group".into(), json!(group));
+    }
+    Ok(cfg)
+}
+
+/// What the runtime reads of the shared references, published with each commit
+/// ([`super::ConfigStore::refs`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refs {
+    pub core_resolver: Option<ResolverGroup>,
+    pub crosscheck: Option<CrosscheckGroup>,
+}
+
+/// The references of a model that holds at least the settings, upstreams and groups.
+pub fn refs(m: &Model) -> Refs {
+    Refs {
+        core_resolver: core_resolver(m),
+        crosscheck: crosscheck(m),
+    }
+}
+
+/// Reads what [`refs`] needs (settings, upstreams and groups only).
+pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
+    use super::model::EntityKind;
+    let mut m = super::store::load_selected(c, Some(EntityKind::Upstream), &Default::default())?;
+    m.upstream_groups =
+        super::store::load_selected(c, Some(EntityKind::UpstreamGroup), &Default::default())?.upstream_groups;
+    Ok(refs(&m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::{ProfileDef, UpstreamGroupDef};
+    use crate::settings::GroupRef;
+
+    fn up(id: &str, protocol: UpstreamProtocol, ip: &str) -> UpstreamDef {
+        UpstreamDef {
+            id: id.into(),
+            name: id.into(),
+            protocol,
+            ip: ip.parse().unwrap(),
+            port: match protocol {
+                UpstreamProtocol::Dot => 853,
+                UpstreamProtocol::Doh => 443,
+                _ => 53,
+            },
+            tls_host: protocol.is_encrypted().then(|| format!("{id}.example")),
+            operator: Some(format!("op-{id}")),
+            ..Default::default()
+        }
+    }
+
+    fn model() -> Model {
+        let mut m = Model::default();
+        for u in [
+            up("a", UpstreamProtocol::Dot, "192.0.2.1"),
+            up("b", UpstreamProtocol::Doh, "192.0.2.2"),
+            up("p", UpstreamProtocol::Udp, "192.168.1.1"),
+        ] {
+            m.upstreams.insert(u.id.clone(), u);
+        }
+        let group = |id: &str, members: &[&str], strategy| UpstreamGroupDef {
+            id: id.into(),
+            name: id.into(),
+            upstreams: members.iter().map(|s| s.to_string()).collect(),
+            strategy,
+            optimistic: true,
+        };
+        m.upstream_groups
+            .insert("enc".into(), group("enc", &["b", "a"], GroupStrategy::Failover));
+        m.upstream_groups
+            .insert("plain".into(), group("plain", &["p"], GroupStrategy::Fastest));
+        m
+    }
+
+    #[test]
+    fn core_resolver_takes_the_groups_members_in_order() {
+        let mut m = model();
+        assert_eq!(core_resolver(&m), None, "system by default");
+        m.settings.resolver = Resolver::Group(GroupRef { group: "enc".into() });
+        let r = core_resolver(&m).unwrap();
+        assert_eq!(r.order, MemberOrder::Failover);
+        let ips: Vec<String> = r.members.iter().map(|u| u.ip.to_string()).collect();
+        assert_eq!(ips, ["192.0.2.2", "192.0.2.1"]);
+        assert_eq!(r.members[0].path.as_deref(), Some("/dns-query"));
+        assert_eq!(r.members[1].path, None);
+        // A plain member or a missing group leaves no member: the client refuses to build.
+        m.settings.resolver = Resolver::Group(GroupRef { group: "plain".into() });
+        assert!(core_resolver(&m).unwrap().members.is_empty());
+        m.settings.resolver = Resolver::Group(GroupRef { group: "gone".into() });
+        assert!(core_resolver(&m).unwrap().members.is_empty());
+    }
+
+    #[test]
+    fn dns_lookup_groups_expand_to_their_members() {
+        let m = model();
+        let p = LookupProviderDef {
+            id: "q".into(),
+            module: "dns".into(),
+            config: json!({"transport": "udp", "servers": {"group": "enc"}, "qtype": "A"}),
+            ..Default::default()
+        };
+        assert_eq!(lookup_group(&p), Some("enc"));
+        let cfg = runtime_lookup_config(&m, &p).unwrap();
+        assert_eq!(cfg["transport"], "doh", "the members' kind, not the inherited transport");
+        assert_eq!(cfg["group"], "enc");
+        assert_eq!(cfg["servers"][0]["upstream"], "b");
+        assert_eq!(cfg["servers"][0]["transport"], "doh");
+        assert_eq!(cfg["servers"][0]["path"], "/dns-query");
+        assert_eq!(cfg["servers"][1]["transport"], "dot");
+        assert_eq!(cfg["servers"][1]["tls_host"], "a.example");
+        let parsed: picket_lookup::modules::dns::Config = serde_json::from_value(cfg).unwrap();
+        assert_eq!(parsed.servers.len(), 2);
+        // Inline servers and other modules are left as they are.
+        let inline = LookupProviderDef {
+            config: json!({"servers": [{"ip": "192.0.2.9", "tls_host": "x.example"}]}),
+            ..p.clone()
+        };
+        assert_eq!(runtime_lookup_config(&m, &inline).unwrap(), inline.config);
+        let gone = LookupProviderDef {
+            config: json!({"servers": {"group": "gone"}}),
+            ..p
+        };
+        assert!(runtime_lookup_config(&m, &gone).is_err());
+    }
+
+    #[test]
+    fn forwarding_upstreams_are_the_profiles_groups_members() {
+        let mut m = model();
+        let mut prof = ProfileDef::default();
+        prof.edge.upstream_group = "plain".into();
+        m.profiles.insert("default".into(), prof);
+        let f = forwarding_upstreams(&m);
+        assert_eq!(f.keys().collect::<Vec<_>>(), ["p"]);
+        m.settings.crosscheck.group = Some("enc".into());
+        let c = crosscheck(&m).unwrap();
+        assert_eq!(c.members.iter().map(|x| x.upstream.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        assert_eq!(c.members[0].operator, "op-b");
+    }
+}

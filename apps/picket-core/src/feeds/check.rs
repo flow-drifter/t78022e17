@@ -1288,7 +1288,7 @@ async fn prepare(
     pstate: &store::ProviderState,
 ) -> Result<(Ctx, Value, picket_lookup::secrets::Redactor)> {
     let settings = state.settings();
-    let http = state.feeds.http(&settings.resolver)?;
+    let http = state.feeds.http(state.config.refs().core_resolver.as_ref())?;
     let max = u64::from(settings.feeds.max_download_mib) * 1024 * 1024;
     let staging = state.data_dir.join("staging");
     // Secrets resolved just before the call (providers.md §2), redacted from every message.
