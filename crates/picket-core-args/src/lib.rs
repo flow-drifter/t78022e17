@@ -19,7 +19,7 @@ pub struct Cli {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct DataDir {
-    /// The data directory.
+    /// Directory containing Core configuration and state.
     #[arg(long, env = "PICKET_CORE_DATA_DIR", default_value = DEFAULT_DATA_DIR)]
     pub data_dir: PathBuf,
 }
