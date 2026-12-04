@@ -517,8 +517,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/compiler-objects
-          key: ci-build-trial-split-v1-x86-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
-          restore-keys: ci-build-trial-v1-x86-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+          key: ci-build-trial-incremental-v1-x86-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+          restore-keys: ci-build-trial-split-v1-x86-tests-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure the Rust compiler cache
         if: needs.changes.outputs.rust == 'true'
@@ -632,6 +632,17 @@ jobs:
         if: needs.changes.outputs.edge == 'true'
         run: scripts/install-ci-tool.sh cargo-nextest
 
+      - name: Restore native ARM compiler objects
+        if: needs.changes.outputs.edge == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/compiler-objects
+          key: ci-build-trial-incremental-v1-native-edge-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+
+      - name: Configure the native ARM compiler cache
+        if: needs.changes.outputs.edge == 'true'
+        run: scripts/ci-compiler-cache.sh
+
       - name: Compile the native Edge test binaries
         id: edge-build
         if: needs.changes.outputs.edge == 'true'
@@ -640,6 +651,10 @@ jobs:
           for package in $EDGE_PACKAGES; do packages+=(--package "$package"); done
           cargo nextest list --list-type binaries-only --message-format json --profile ci --cargo-profile ci \
             --locked "${packages[@]}" > "$RUNNER_TEMP/edge-binaries.json"
+
+      - name: Native ARM compiler cache statistics
+        if: steps.edge-build.outcome == 'success'
+        run: '"$RUSTC_WRAPPER" --show-stats'
 
       - name: Edge-side tests on aarch64
         if: needs.changes.outputs.edge == 'true'
@@ -969,8 +984,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/compiler-objects
-          key: ci-build-trial-split-v1-core-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
-          restore-keys: ci-build-trial-v1-core-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+          key: ci-build-trial-incremental-v1-core-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+          restore-keys: ci-build-trial-split-v1-core-fuzz-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure the Rust compiler cache
         if: matrix.group == 'core' && steps.affected.outputs.canary == 'true'
@@ -980,10 +995,19 @@ jobs:
         if: steps.affected.outputs.canary == 'true'
         run: scripts/fuzz.sh canary
 
+      - name: Restore incremental Core compilation state
+        if: matrix.group == 'core' && steps.affected.outputs.workspaces != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz/x86_64-unknown-linux-gnu/release/incremental/picket_core-*
+          key: ci-build-trial-core-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/fuzz.sh', 'fuzz/core/Cargo.lock') }}
+
       - name: Build the affected workspaces instrumented
         if: steps.affected.outputs.workspaces != ''
         env:
           WORKSPACES: ${{ steps.affected.outputs.workspaces }}
+          FUZZ_INCREMENTAL_CORE: ${{ matrix.group == 'core' && '1' || '0' }}
+          SCCACHE_ALLOW_INCREMENTAL: '1'
         run: |
           # shellcheck disable=SC2086 # one word per workspace
           scripts/fuzz.sh build $WORKSPACES

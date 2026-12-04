@@ -113,12 +113,23 @@ affected() {
     done
 }
 
+build_workspace() (
+    ws=$1
+    set -- --manifest-path "fuzz/$ws/Cargo.toml" --release --locked --target "$triple" --bins
+    if [ "${FUZZ_INCREMENTAL_CORE:-0}" = 1 ] && [ "$ws" = core ]; then
+        # Keep the release CGU count while allowing rustc to reuse Core's code generation.
+        unset CARGO_INCREMENTAL
+        set -- --config 'profile.release.package.picket-core.incremental=true' \
+            --config 'profile.release.package.picket-core.codegen-units=16' "$@"
+    fi
+    RUSTFLAGS="$fuzz_rustflags ${FUZZ_EXTRA_RUSTFLAGS:-}" cargo build "$@"
+)
+
 build() {
     status=0
     for ws in "$@"; do
         echo "::group::build fuzz/$ws"
-        if RUSTFLAGS="$fuzz_rustflags ${FUZZ_EXTRA_RUSTFLAGS:-}" cargo build --manifest-path "fuzz/$ws/Cargo.toml" \
-            --release --locked --target "$triple" --bins; then
+        if build_workspace "$ws"; then
             mkdir -p "$out/bin/$ws"
             # Workspaces share target names (dns_config…), so each copies its own out at once.
             for t in $(targets "$ws"); do
