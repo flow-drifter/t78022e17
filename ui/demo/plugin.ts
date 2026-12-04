@@ -1,0 +1,87 @@
+// `npm run demo`: the UI against seeded data instead of a core (DESIGN §10). A Vite plugin, used
+// only in demo mode, that answers the UI API from memory and accepts the events WebSocket. For
+// screenshots and manual review; never part of the build core embeds.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
+import path from "node:path";
+import type { Plugin } from "vite";
+import { handle } from "./api";
+import { rootFile } from "./network";
+import { seed, type DemoState } from "./seed";
+
+const PREFIX = "/api/ui/v1";
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function readBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      try {
+        resolve(text ? JSON.parse(text) : undefined);
+      } catch {
+        resolve(undefined);
+      }
+    });
+  });
+}
+
+function middleware(state: DemoState) {
+  return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+    const url = new URL(req.url ?? "/", "http://demo.invalid");
+    // The LAN CA root, which core serves outside the UI API.
+    const root = rootFile(state, url.pathname);
+    if (root) {
+      res.statusCode = 200;
+      res.setHeader("content-type", root.type);
+      res.setHeader("cache-control", "no-store");
+      res.end(root.body);
+      return;
+    }
+    if (!url.pathname.startsWith(`${PREFIX}/`)) return next();
+    void readBody(req).then((body) => {
+      const a = handle(state, req.method ?? "GET", url.pathname.slice(PREFIX.length), url.searchParams, body);
+      res.statusCode = a.status;
+      res.setHeader("cache-control", "no-store");
+      // An answer without a body (204) has no content type either.
+      if (a.body === undefined) return void res.end();
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(a.body));
+    });
+  };
+}
+
+/** Accepts the UI's events socket and keeps it open, so the page shows "Live". The demo sends no events. */
+function acceptEvents(req: IncomingMessage, socket: Duplex) {
+  if (!req.url?.startsWith(`${PREFIX}/events`)) return;
+  const key = req.headers["sec-websocket-key"];
+  if (typeof key !== "string") return socket.destroy();
+  const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
+  // eslint-disable-next-line no-restricted-syntax -- a network socket, not a document
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.on("error", () => socket.destroy());
+}
+
+export function picketDemo(): Plugin {
+  const fixtures = {
+    ...(JSON.parse(readFileSync(path.resolve(__dirname, "../src/test/fixtures/w5.json"), "utf8")) as Record<string, unknown>),
+    ...(JSON.parse(readFileSync(path.resolve(__dirname, "../src/test/fixtures/core.json"), "utf8")) as Record<string, unknown>),
+    // Core's catalogue of alert kinds (each kind's area, what it is raised from, whether it keeps evidence), as a real core answered it.
+    "/alert-kinds": JSON.parse(readFileSync(path.resolve(__dirname, "../src/test/fixtures/alert-kinds.json"), "utf8")) as unknown,
+  };
+  const state = seed(fixtures);
+  return {
+    name: "picket-demo",
+    configureServer(server) {
+      server.middlewares.use(middleware(state));
+      server.httpServer?.on("upgrade", acceptEvents);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(middleware(state));
+      server.httpServer?.on("upgrade", acceptEvents);
+    },
+  };
+}

@@ -1,0 +1,1675 @@
+[
+ {
+  "kind": "dnssec_bogus",
+  "title": "DNSSEC answer failed validation",
+  "description": "Core's DNSSEC audit found an answer a client received that doesn't validate (Bogus).",
+  "area": "traffic",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised for each finding when the check that finds it runs."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": true
+ },
+ {
+  "kind": "upstream_disagrees",
+  "title": "Upstream answer disagrees with the cross-check",
+  "description": "An answer differs from what independent resolvers return for the same question.",
+  "area": "traffic",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised for each finding when the check that finds it runs."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": true
+ },
+ {
+  "kind": "category_answered",
+  "title": "Answered name later found bad",
+  "description": "A name a device was answered was later marked bad by a feed entry or a lookup provider's Block.",
+  "area": "traffic",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when the later entry or Block is matched against answers already given."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": true
+ },
+ {
+  "kind": "category_blocked",
+  "title": "Request blocked by an alerting category",
+  "description": "A device's request was blocked by a feed category or a lookup provider's Block that the profile alerts on. The alert's details name the feeds and providers that blocked it, with each provider's reason.",
+  "area": "traffic",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": true
+ },
+ {
+  "kind": "broad_allow",
+  "title": "Broad allow rule",
+  "description": "An allow rule matches a large part of the namespace (for example a whole top-level domain).",
+  "area": "lists",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by the bundle build that finds it, and resolved by a later build."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by a later build of the bundle that no longer finds it, or when what it found leaves the bundle or the bundle is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "upstream_invalid_spike",
+  "title": "Many invalid upstream answers",
+  "description": "More than 1 % of an edge's upstream answers were invalid between heartbeats.",
+  "area": "health",
+  "type": "security",
+  "delay": {
+   "applicable": true,
+   "default_s": 300,
+   "effective_s": 300,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first such heartbeat, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": {
+   "series": null,
+   "measures": "invalid upstream answers as a share of cache misses between two heartbeats",
+   "direction": "above",
+   "value": 0.01,
+   "unit": "ratio",
+   "recovers_at": null,
+   "source": "fixed"
+  },
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved once the edge's invalid upstream answers have stayed at or below 1 % of its cache misses for 5 min."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_key_mismatch",
+  "title": "Edge key mismatch",
+  "description": "A connection presented a key that isn't the registered key of the edge it names.",
+  "area": "health",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_rules_dropped",
+  "title": "Feed rules dropped",
+  "description": "A feed update carried rules Picket can't use; they were dropped.",
+  "area": "lists",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_redirect_added",
+  "title": "Feed added a redirect",
+  "description": "A feed update added rules that answer names with other addresses.",
+  "area": "lists",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "ui_auth_failures",
+  "title": "Repeated sign-in failures",
+  "description": "Many failed sign-ins to the web UI came from one address.",
+  "area": "health",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_offline",
+  "title": "Edge offline",
+  "description": "An edge has not been in contact with core. It keeps filtering with the configuration it last applied.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 300,
+   "effective_s": 300,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must go without a heartbeat, counted from its last one (or from when it was added, or from core's start, whichever is latest), before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the edge is in contact again (a hello or a heartbeat)."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_update_failed",
+  "title": "Edge update failed",
+  "description": "An edge reported that installing a new release failed.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when the edge reports a later update that didn't fail."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_activation_failed",
+  "title": "Edge activation failed",
+  "description": "An edge couldn't put a new configuration, bundle or verdict set version into service; the alert names that version, the step that failed and the edge's reason. What the edge serves now is in its rollout status: if part of the version was already live, the edge undoes it, which ends in an activation_reverted event or, when the undo can't finish, a recovery_unavailable warning.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when the edge reports the version it failed to activate as active (an activation, or its heartbeat's versions)."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "recovery_unavailable",
+  "title": "Edge can't undo a failed activation",
+  "description": "An edge couldn't take a failed activation back to the configuration it ran before: the undo failed for good, or three times. It keeps filtering with the part-old, part-new state the activation reached, tries the undo again before each later activation, and otherwise goes on from that state.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "One warning per edge. Resolved when the same run of the edge completes an activation or finishes the undo, or when the edge restarts and checks in again."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_listener_rejected",
+  "title": "Listener rejected by the edge",
+  "description": "An edge refused a listener in its configuration (for example an address it may not open).",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by an activation that no longer asks for the listener, or once the listener or the edge's allowed binds change so the edge may open it."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_listener_failed",
+  "title": "Listener failed",
+  "description": "An edge reports that a listener it should serve isn't serving.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "listener_failed",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_upstream_down",
+  "title": "Upstream group down",
+  "description": "Every upstream of a group is failing on an edge.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 120,
+   "effective_s": 120,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "upstream_down",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_spool_evicting",
+  "title": "Edge discarding unsent records",
+  "description": "An edge's spool is full and it discards the oldest records core hasn't received.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "spool_evicting",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_memory_low",
+  "title": "Edge memory low",
+  "description": "An edge reports that available memory is low.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": {
+   "series": "mem_available",
+   "measures": "the edge's MemAvailable",
+   "direction": "below",
+   "value": 536870912.0,
+   "unit": "bytes",
+   "recovers_at": 570425344.0,
+   "source": "fixed"
+  },
+  "resolves": {
+   "how": "condition",
+   "condition": "memory_low",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_fw_set_full",
+  "title": "Firewall set full",
+  "description": "An edge's firewall address set is full, so new blocked addresses aren't added.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "fw_set_full",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_fw_repairs",
+  "title": "Firewall rules repaired",
+  "description": "An edge found its firewall rules changed by something else and put them back.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised from each repair the edge reports."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when an hour passes with 10 repairs or fewer."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_fw_drift",
+  "title": "Firewall rules drifting",
+  "description": "An edge reports its firewall rules keep differing from what Picket set.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "fw_drift",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_helper_unreachable",
+  "title": "Edge helper unreachable",
+  "description": "An edge can't reach picket-edge-helper, which manages the firewall.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 60,
+   "effective_s": 60,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "helper_unreachable",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_ssd_unavailable",
+  "title": "Edge SSD unavailable",
+  "description": "An edge's SSD storage is missing or unusable.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 600,
+   "effective_s": 600,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "ssd_unavailable",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_cold_unchecked",
+  "title": "Bundle partly unenforced",
+  "description": "An edge can't read a bundle's rules on its SSD in time, so lookups in them pass unchecked.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 300,
+   "effective_s": 300,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "cold_unchecked",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_crash_loop",
+  "title": "Edge restarting repeatedly",
+  "description": "An edge restarted many times in a short time.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved after 10 min without a new start of the edge."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_panic",
+  "title": "Edge internal error",
+  "description": "An edge reported an internal error (a panic) in one of its tasks; the alert's details name the task and its message. A query task's panic fails that query's answer; a background task is restarted, and a panic in a task the edge can't run without makes the edge exit. The edge's health and crash-loop alerts show whether it is running.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_redirect_missing",
+  "title": "Port-53 redirect missing",
+  "description": "An edge's port-53 redirect rule is missing, so monitor and off networks are unfiltered.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 120,
+   "effective_s": 120,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "redirect_missing",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_unifi_conflict",
+  "title": "UniFi setting conflicts",
+  "description": "A UniFi setting on the gateway conflicts with Picket.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "unifi_conflict",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_fw_layout_unknown",
+  "title": "Unknown firewall layout",
+  "description": "An edge doesn't recognise the gateway's firewall layout and can't place its rules.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 120,
+   "effective_s": 120,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "fw_layout_unknown",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_fw_catch_all",
+  "title": "Firewall catch-all missing",
+  "description": "A network's zone has no catch-all reject rule, so blocked traffic can leave by another path.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 120,
+   "effective_s": 120,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "fw_catch_all",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_helper_disabled",
+  "title": "Edge helper disabled",
+  "description": "picket-edge-helper is disabled on an edge, so firewall enforcement is off.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "helper_disabled",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_page_file_refetched",
+  "title": "Edge page file could not be verified",
+  "description": "An edge could not read or verify a page file used by a bundle or verdict set.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_tls_version_refused",
+  "title": "Client refused for its TLS handshake",
+  "description": "An edge refused clients whose TLS handshakes it doesn't accept: no TLS 1.3, or no signature algorithms.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved after 24 h without a refused handshake from the client."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_firmware_unsupported",
+  "title": "Gateway firmware unsupported",
+  "description": "An edge runs on gateway firmware older than the minimum.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised from the firmware version the edge reports when it connects."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved once the firmware the edge reported meets the minimum (its next hello, or a lower minimum)."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_firmware_check_failed",
+  "title": "Firmware check failed",
+  "description": "An edge couldn't read the gateway's firmware version.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "firmware_check_failed",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_secrets_unavailable",
+  "title": "Edge can't use its secrets",
+  "description": "An edge can't open or fetch the secrets core sent it, so lookups that need them fail.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "secrets_unavailable",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "release_invalid",
+  "title": "Bundled edge release invalid",
+  "description": "The edge release bundled with core failed verification, so no edge is offered it.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when core's check of its bundled edge release, at start, passes."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_provider_down",
+  "title": "Feed provider failing",
+  "description": "A feed provider's checks keep failing.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 3600,
+   "effective_s": 3600,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long a feed provider's checks must keep failing, counted from the first failure, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved by the provider's next successful check, or when the provider is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_down",
+  "title": "Feed failing",
+  "description": "A feed's checks keep failing; its last good content stays in use.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 3600,
+   "effective_s": 3600,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long a feed's checks must keep failing, counted from the first failure, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved by the feed's next successful check, or when the feed is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_stale",
+  "title": "Feed not updated",
+  "description": "A feed hasn't changed for longer than its history says it should.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when the feed is later than its own update history allows (alerts.feed_stale_days)."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when the feed changes, or when it is deleted or its provider retargeted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_added",
+  "title": "Feed added",
+  "description": "A feed provider's listing gained a feed, and Picket added it.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved once the feed joins a bundle, is disabled or is deleted; a provider's alert for files skipped past the cap once none is skipped."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_provider_trigger_down",
+  "title": "Feed provider trigger failing",
+  "description": "A feed provider's change notifications (its SQS queue) keep failing.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 3600,
+   "effective_s": 3600,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long a feed provider's trigger (its SQS queue) must keep failing, counted from the first failure, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the provider's change notifications work again, or the provider is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_provider_listing_incomplete",
+  "title": "Feed provider listing incomplete",
+  "description": "A feed provider's listing was cut short, so feeds past the cut weren't seen.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when a listing of the provider finishes."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_limit_reached",
+  "title": "Feed limit reached",
+  "description": "A feed provider lists more feeds than Picket keeps for it.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved once no selected file of the provider is skipped for lack of room."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_held",
+  "title": "Feed update held",
+  "description": "A feed update was held back by a safety gate and waits for a decision.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when a later run of the feed is applied, or when its source serves the earlier version again."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "feed_rebuilt",
+  "title": "Feed entries rebuilt",
+  "description": "A feed's stored entries were damaged on disk. They were rebuilt from what could still be read and the feed's kept downloads.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "bundle_build_failed",
+  "title": "Bundle build failed",
+  "description": "A bundle failed to build; edges keep its last good version.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by the bundle build that finds it, and resolved by a later build."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by the bundle's next successful build."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "bundle_over_budget",
+  "title": "Bundle over its memory budget",
+  "description": "A bundle's built version doesn't fit its memory budget.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by the bundle build that finds it, and resolved by a later build."
+  },
+  "boundary": {
+   "series": null,
+   "measures": "the bundle's hot part against its memory budget (hot_max_mib, or the edge's budget)",
+   "direction": "above",
+   "value": 1.0,
+   "unit": "ratio",
+   "recovers_at": null,
+   "source": "fixed"
+  },
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by a build that fits the budget, or when the bundle fits the edge's budget."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "bundle_cold_share",
+  "title": "Bundle relies on its cold part",
+  "description": "A bundle's cold part answered more than 1 % of its blocks over 24 h.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long a bundle's cold part must keep answering more than 1 % of its blocks over 24 h, counted from when the share first passed it, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": {
+   "series": null,
+   "measures": "the cold part's share of the bundle's blocks over 24 h",
+   "direction": "above",
+   "value": 0.01,
+   "unit": "ratio",
+   "recovers_at": null,
+   "source": "fixed"
+  },
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved once the share has stayed at or below 1 % for the kind's delay, or when the bundle is deleted or has no cold part."
+  },
+  "from_query_records": true,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "broad_block",
+  "title": "Broad block rule",
+  "description": "A block rule matches a large part of the namespace.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by the bundle build that finds it, and resolved by a later build."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by a later build of the bundle that no longer finds it, or when what it found leaves the bundle or the bundle is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "allow_override",
+  "title": "Block overridden by an allow bundle",
+  "description": "An allow bundle overrides blocks of a block bundle where a profile uses both.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by the bundle build that finds it, and resolved by a later build."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by a later build of the bundle that no longer finds it, or when what it found leaves the bundle or the bundle is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "bundle_guardrail",
+  "title": "Bundle warning",
+  "description": "A bundle build or browser list found something to review.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by the bundle build that finds it, and resolved by a later build."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by a later build of the bundle that no longer finds it, or when what it found leaves the bundle or the bundle is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "safety_finding",
+  "title": "Entry also on a reference list",
+  "description": "A block feed's entries are also on a reference list; they still block.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by the bundle build that finds it, and resolved by a later build."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by a later build of the bundle that no longer finds it, or when what it found leaves the bundle or the bundle is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "lookup_provider_down",
+  "title": "Lookup provider down",
+  "description": "A lookup provider can't be used: its breaker is open, or it is paused on core or every edge.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 900,
+   "effective_s": 900,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long a lookup provider must stay unusable (its breaker open or paused on core or every connected edge), counted from when that began, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the provider is usable again."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "lookup_self_test_failed",
+  "title": "Lookup provider self-test failed",
+  "description": "A lookup provider's self-test failed twice in a row: it gave the wrong verdict, or the call failed.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when a confirmation self-test fails again; the confirmation is its own delay."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by a self-test of the provider that passes."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "dnssec_unavailable",
+  "title": "DNSSEC validation stalled",
+  "description": "Answers wait for DNSSEC validation and none is validated.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 3600,
+   "effective_s": 3600,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long DNSSEC validation must stay stalled (answers wait, none is validated), counted from when it stalled, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when DNSSEC validation runs again."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "lanca_listener_other_root",
+  "title": "Listener certificate not from the current LAN CA root",
+  "description": "An online edge's managed listener serves a certificate from another root, or none, after a rotation: core can't reach it, and devices trusting the current root reject it. Often core's clock isn't synchronised (certificate requests are refused until it is).",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 600,
+   "effective_s": 600,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long an online edge's managed listener must keep serving no certificate from the current LAN CA root, counted from when core first saw it so, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when no online managed listener of the edge serves a certificate from another root, or the edge goes offline (edge_offline covers that)."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "attribution_mismatch",
+  "title": "Block attribution mismatch",
+  "description": "Core attributed a block to other rules than the edge reported.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised for each finding when the check that finds it runs."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "attribution_unavailable",
+  "title": "Block attribution unavailable",
+  "description": "Core couldn't attribute blocks because the bundle version they used is gone.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised for each finding when the check that finds it runs."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "wire_mismatch",
+  "title": "Logged answer doesn't match",
+  "description": "A reply core rebuilt from the logged answer differs from what the edge reported.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised for each finding when the check that finds it runs."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": true
+ },
+ {
+  "kind": "transition_false_block",
+  "title": "Blocked during activation transition",
+  "description": "An edge blocked a query during an activation window that neither the previous nor the target manifest blocks. Core checks logged queries and counts indeterminate results separately. A query log of blocked_and_problems gives no allow-side coverage.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised for each finding when the check that finds it runs."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": true
+ },
+ {
+  "kind": "transition_false_allow",
+  "title": "Allowed or wrongly rewritten during activation transition",
+  "description": "An edge allowed or answered a query that both manifests block, or returned a rewrite neither manifest gives during activation. Core checks logged queries and counts indeterminate results separately. A query log of blocked_and_problems gives no allow-side coverage.",
+  "area": "health",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised for each finding when the check that finds it runs."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": true
+ },
+ {
+  "kind": "core_disk_low",
+  "title": "Core disk space low",
+  "description": "The disk holding core's data directory is low on free space.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the free space of core's data directory must stay low, counted from when core first saw it low since it started, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": {
+   "series": "core_disk_free",
+   "measures": "free space on the data directory's filesystem",
+   "direction": "below",
+   "value": 27055317401.0,
+   "unit": "bytes",
+   "recovers_at": null,
+   "source": "disk_size"
+  },
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the free space is back above the level."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "alert_evidence_full",
+  "title": "Alert evidence storage full",
+  "description": "Alert evidence reached its storage limit; new evidence isn't kept.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": {
+   "series": "evidence_bytes",
+   "measures": "the bytes alert evidence uses",
+   "direction": "above",
+   "value": 134217728.0,
+   "unit": "bytes",
+   "recovers_at": null,
+   "source": "settings.alerts.evidence_total_mib"
+  },
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when alert evidence uses less than 80 % of its limit."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ }
+]

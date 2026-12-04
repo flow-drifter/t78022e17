@@ -1,0 +1,37 @@
+[
+  {
+    "ifname": "lo",
+    "addr_info": [
+      { "family": "inet", "local": "127.0.0.1", "prefixlen": 8, "scope": "host" },
+      { "family": "inet6", "local": "::1", "prefixlen": 128, "scope": "host" }
+    ]
+  },
+  {
+    "ifname": "eth4",
+    "addr_info": [
+      { "family": "inet", "local": "203.0.113.10", "prefixlen": 24, "scope": "global" }
+    ]
+  },
+  {
+    "ifname": "eth6",
+    "addr_info": [
+      { "family": "inet", "local": "203.0.113.20", "prefixlen": 24, "scope": "global" }
+    ]
+  },
+  {
+    "ifname": "br0",
+    "addr_info": [
+      { "family": "inet", "local": "192.0.2.1", "prefixlen": 24, "scope": "global" },
+      { "family": "inet6", "local": "2001:db8:1::1", "prefixlen": 64, "scope": "global" },
+      { "family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link" }
+    ]
+  },
+  {
+    "ifname": "br99",
+    "addr_info": [
+      { "family": "inet", "local": "198.51.100.1", "prefixlen": 24, "scope": "global" },
+      { "family": "inet6", "local": "2001:db8:99::1", "prefixlen": 64, "scope": "global" },
+      { "family": "inet6", "local": "fe80::99", "prefixlen": 64, "scope": "link" }
+    ]
+  }
+]

@@ -1,0 +1,26 @@
+# Reconstructed from issue #254 excerpts (UCG-Fiber 6.0.19 `ipset save` format).
+# All CIDRs replaced with RFC 5737 / RFC 3849 documentation prefixes.
+# Verbatim scrubbed excerpt from issue #254 (list:set wrapping UBIOS4* / UBIOS6* hash:net children):
+create UBIOS4local_zoned_subnets hash:net family inet hashsize 1024 maxelem 65536
+add UBIOS4local_zoned_subnets 192.0.2.0/24
+add UBIOS4local_zoned_subnets 198.51.100.0/24
+create UBIOS6local_zoned_subnets hash:net family inet6 hashsize 1024 maxelem 65536
+add UBIOS6local_zoned_subnets 2001:db8:1::/64
+add UBIOS6local_zoned_subnets 2001:db8:99::/64
+create UBIOS_local_zoned_subnets list:set size 8
+add UBIOS_local_zoned_subnets UBIOS4local_zoned_subnets
+add UBIOS_local_zoned_subnets UBIOS6local_zoned_subnets
+create UBIOS4LAN_subnets hash:net family inet hashsize 1024 maxelem 65536
+add UBIOS4LAN_subnets 192.0.2.0/24
+create UBIOS6LAN_subnets hash:net family inet6 hashsize 1024 maxelem 65536
+add UBIOS6LAN_subnets 2001:db8:1::/64
+create UBIOS_LAN_subnets list:set size 8
+add UBIOS_LAN_subnets UBIOS4LAN_subnets
+add UBIOS_LAN_subnets UBIOS6LAN_subnets
+create UBIOS4DMZ_subnets hash:net family inet hashsize 1024 maxelem 65536
+add UBIOS4DMZ_subnets 198.51.100.0/24
+create UBIOS6DMZ_subnets hash:net family inet6 hashsize 1024 maxelem 65536
+add UBIOS6DMZ_subnets 2001:db8:99::/64
+create UBIOS_DMZ_subnets list:set size 8
+add UBIOS_DMZ_subnets UBIOS4DMZ_subnets
+add UBIOS_DMZ_subnets UBIOS6DMZ_subnets

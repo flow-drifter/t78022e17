@@ -1,0 +1,12 @@
+! picket-feed-export: 1
+! feed: f1
+! name: Feed 1
+! provider: 
+! exported_at: 2026-01-01T00:00:00Z
+! format: adblock
+! format_options: {"domains_as":"exact"}
+! rule_policy: {}
+! category: ads
+! safety_check_against: null
+! picket-first-seen: 2025-06-01
+||a.example^

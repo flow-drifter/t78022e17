@@ -1,0 +1,284 @@
+// A trial's page (DESIGN §9 journey 5, §11 area 2): what a block bundle would have blocked in a
+// profile, how far those figures go, and the decision to stop or enforce it, against core's
+// captured trial results (test/core-w5.ts).
+import { afterEach, describe, expect, it } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { W5 } from "@/test/core-w5";
+import { reply, type Call } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
+import { clearFollows } from "@/features/rollout/follow";
+import { TRIAL_DEVICE_ROWS, TRIAL_FACTS } from "./model";
+import { BUNDLE_STATUS, DEFAULT, KIDS, T, VALIDATOR, core, page, profileChange, puts, trialMetric, type Rec } from "./testing";
+
+afterEach(() => clearFollows());
+
+const EDGE = W5["trial edge"] as string;
+const RESULTS = W5["/trial-results"] as { total: number; names: Rec[]; devices: Rec[]; limits: string[] };
+const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
+const figure = (label: string) => screen.getByText(label, { selector: "div.text-caption" }).parentElement as HTMLElement;
+const results = (body: unknown) => ({ method: "GET", path: "/trial-results", body });
+const TRIAL = "/profiles/kids/trials/block-new";
+
+describe("a trial's results", () => {
+  it("shows what the bundle would have blocked by name with the matching rules, the devices, and what a trial checks", async () => {
+    const { calls } = core();
+    renderApp(TRIAL);
+    expect(await screen.findByRole("heading", { name: "Trial of block-new", level: 1 }, T)).toBeInTheDocument();
+    const names = await screen.findByRole("table", { name: "Names it would have blocked" }, T);
+    expect(Object.fromEntries(gets(calls, "/trial-results")[0]!.query)).toEqual({ profile: "kids", bundle: "block-new", window: "24h", edge: "all" });
+    expect(within(names).getAllByText("||trial.example^")).toHaveLength(2);
+    expect(within(names).getAllByText("(Would have blocked)")).toHaveLength(2);
+    // The query list has no filter for "would have been blocked by this bundle": the link says what it opens.
+    const name = new URL(within(names).getByRole("link", { name: "All queries for sub.trial.example under this profile" }).getAttribute("href")!, "http://x");
+    expect(name.pathname).toBe("/queries");
+    expect(Object.fromEntries(name.searchParams)).toMatchObject({ name: "sub.trial.example", match: "exact", profile: "kids", range: "24h" });
+    const devices = screen.getByRole("table", { name: "Devices it would have affected" });
+    const all = new URL(within(devices).getByRole("link", { name: "All queries of tablet under this profile" }).getAttribute("href")!, "http://x");
+    expect(Object.fromEntries(all.searchParams)).toMatchObject({ device: "tablet", profile: "kids" });
+    expect(all.searchParams.has("source")).toBe(false);
+    expect(screen.getByText(/All its queries opens every query of the device under this profile, not only the matches/)).toBeInTheDocument();
+    // Core keys a match the edges tied to no device by its source address. That key is a device's
+    // too (core lists the device under it), so its page opens; the row says what the key is, and
+    // its queries are asked by that key, which core's device filter matches (A-60).
+    const address = within(devices).getByRole("link", { name: "192.0.2.11" });
+    expect(address).toHaveAttribute("href", expect.stringMatching(/^\/devices\/192\.0\.2\.11\?/));
+    expect(address.closest("td")).toHaveTextContent("Source address: the edges did not identify the device");
+    expect(within(devices).getByRole("link", { name: "tablet" }).closest("td")).not.toHaveTextContent("Source address");
+    const from = new URL(within(devices).getByRole("link", { name: "All queries of 192.0.2.11 under this profile" }).getAttribute("href")!, "http://x");
+    expect(from.pathname).toBe("/queries");
+    expect(Object.fromEntries(from.searchParams)).toMatchObject({ device: "192.0.2.11", profile: "kids", range: "24h" });
+    expect(from.searchParams.has("source")).toBe(false);
+
+    expect(figure("Would have blocked")).toHaveTextContent("2");
+    expect(figure("Checked now")).toHaveTextContent("All queries");
+    // Below core's limits both lists are whole, and say so; the devices' note says what a row is.
+    expect(screen.getByText("Every name it would have blocked in this time range: 2 names.")).toBeInTheDocument();
+    expect(screen.getByText(`2 devices would have been affected in this time range. ${TRIAL_DEVICE_ROWS}`)).toBeInTheDocument();
+    expect(screen.queryByText(/in no row here/)).toBeNull();
+
+    const facts = screen.getByRole("list", { name: "What a trial checks" });
+    for (const f of TRIAL_FACTS) expect(within(facts).getByText(f)).toBeInTheDocument();
+    expect(within(facts).getByText(/How many queries are still waiting to be checked is not reported by core/)).toBeInTheDocument();
+    // Core's own limit sentences are said in the UI's words already: none is repeated.
+    expect(within(facts).queryByText(/Core adds/)).toBeNull();
+
+    expect(screen.getByRole("button", { name: "Enforce…" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop trial…" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "The bundle's list safety check findings" })).toHaveAttribute("href", "/bundles/block-new?tab=findings");
+    expect(screen.getByRole("link", { name: "The profile's protection" })).toHaveAttribute("href", "/profiles/kids?tab=protection");
+  });
+
+  it("shows a limit core states that the UI does not already say", async () => {
+    core(undefined, [results({ ...RESULTS, limits: [...RESULTS.limits, "Names longer than 200 bytes are skipped."] })]);
+    renderApp(TRIAL);
+    const facts = await screen.findByRole("list", { name: "What a trial checks" }, T);
+    expect(await within(facts).findByText("Names longer than 200 bytes are skipped.", undefined, T)).toBeInTheDocument();
+    expect(within(facts).getAllByText(/Core adds/)).toHaveLength(1);
+  });
+
+  it("keeps what a trial checks on the page, and counts from the metric, while the results cannot be read", async () => {
+    core(undefined, [results(() => reply(503, { error: { code: "unavailable", message: "core is busy" } })), { method: "GET", path: "/metrics", body: trialMetric("kids", "block-new", [3, 4]) }]);
+    renderApp(TRIAL);
+    const facts = await screen.findByRole("list", { name: "What a trial checks" }, T);
+    for (const f of TRIAL_FACTS) expect(within(facts).getByText(f)).toBeInTheDocument();
+    await waitFor(() => expect(figure("Would have blocked")).toHaveTextContent("7"), T);
+    expect(figure("Would have blocked")).toHaveTextContent("from the metric, because the detailed results could not be read");
+  });
+
+  it("counts from the chosen edge's metric as core records it (per edge, profile and bundle)", async () => {
+    const chart = (W5["/metrics?series=trial_would_block&edge={edge}"] as { body: { series: { points: [number, number | null][] }[] } }).body;
+    const sum = chart.series[0]!.points.reduce((n, [, v]) => n + (v ?? 0), 0);
+    expect(sum).toBeGreaterThan(0);
+    core([DEFAULT, VALIDATOR, { ...KIDS, id: "p1", trial_bundles: ["trial-b"] }], [
+      results(() => reply(503, { error: { code: "unavailable", message: "core is busy" } })),
+      { method: "GET", path: "/metrics", body: (c: Call) => (c.query.get("edge") === EDGE ? chart : { step_s: 300, series: [] }) },
+    ]);
+    renderApp(`/profiles/p1/trials/trial-b?edge=${EDGE}`);
+    await waitFor(() => expect(figure("Would have blocked")).toHaveTextContent(String(sum)), T);
+  });
+
+  it("asks core for the chosen edge's results and the chosen edge's metric", async () => {
+    const { calls } = core(undefined, [{ method: "GET", path: "/metrics", body: (c: Call) => (c.query.get("edge") === EDGE ? trialMetric("kids", "block-new", [1], EDGE) : { step_s: 300, series: [] }) }]);
+    renderApp(`${TRIAL}?edge=${EDGE}`);
+    await screen.findByRole("table", { name: "Names it would have blocked" }, T);
+    await waitFor(() => expect(gets(calls, "/metrics").some((c) => c.query.get("series") === "trial_would_block")).toBe(true), T);
+    expect(gets(calls, "/metrics").filter((c) => c.query.get("series") === "trial_would_block").every((c) => c.query.get("edge") === EDGE)).toBe(true);
+    expect(gets(calls, "/trial-results").every((c) => c.query.get("edge") === EDGE)).toBe(true);
+    expect(figure("Would have blocked")).toHaveTextContent("one edge");
+  });
+
+  it("states the total and the lists only as far as core's limits allow", async () => {
+    const many = Array.from({ length: 100 }, (_, i) => ({ name: `n${i}.example`, count: 100 - i, stage: "query", matches: [] }));
+    core(undefined, [results({ ...RESULTS, total: 200_000, names: many })]);
+    renderApp(TRIAL);
+    await screen.findByRole("table", { name: "Names it would have blocked" }, T);
+    // At the per-hour read limit the total is a lower bound.
+    expect(figure("Would have blocked")).toHaveTextContent("at least 200,000");
+    // Matches may be unread, so names and devices can be missing: no device count is stated.
+    expect(screen.getByText(/^With 200,000 matches or more, core may not have read them all.* Names can be missing from this list/)).toBeInTheDocument();
+    expect(screen.getByText(/^With 200,000 matches or more, core may not have read them all.* Devices can be missing.*How many devices are affected is not known\./)).toBeInTheDocument();
+    expect(screen.queryByText(/devices would have been affected/)).toBeNull();
+  });
+
+  it("counts the devices of a short list whatever the number of matches: core's limits are on different names and devices", async () => {
+    core(undefined, [results({ ...RESULTS, total: 60_000 })]);
+    renderApp(TRIAL);
+    await screen.findByRole("table", { name: "Devices it would have affected" }, T);
+    expect(figure("Would have blocked")).toHaveTextContent("60,000");
+    expect(screen.getByText("Every name it would have blocked in this time range: 2 names.")).toBeInTheDocument();
+    expect(screen.getByText(`2 devices would have been affected in this time range. ${TRIAL_DEVICE_ROWS}`)).toBeInTheDocument();
+  });
+
+  it("shows a seen device's name for an address key, with the address, and nothing to open for a record without either", async () => {
+    core(undefined, [
+      results({ ...RESULTS, total: 3, devices: [{ key: "192.0.2.11", count: 1 }, { key: "02:aa:bb:cc:dd:02", count: 1 }, { key: "", count: 1 }] }),
+      { method: "GET", path: "/devices", body: { items: [{ key: "192.0.2.11", addresses: ["192.0.2.11"], macs: [], queries: 4, ptr: "printer.lan" }], truncated: false } },
+    ]);
+    renderApp(TRIAL);
+    const devices = await screen.findByRole("table", { name: "Devices it would have affected" }, T);
+    const named = await within(devices).findByRole("link", { name: "printer.lan" }, T);
+    expect(named).toHaveAttribute("href", expect.stringMatching(/^\/devices\/192\.0\.2\.11\?/));
+    expect(named.closest("td")).toHaveTextContent("Source address 192.0.2.11: the edges did not identify the device");
+    // A MAC address has an address's letters: it is a device's key, asked for as the device.
+    const mac = within(devices).getByRole("link", { name: "02:aa:bb:cc:dd:02" });
+    expect(mac.closest("td")).not.toHaveTextContent("Source address");
+    expect(new URL(within(devices).getByRole("link", { name: "All queries of 02:aa:bb:cc:dd:02 under this profile" }).getAttribute("href")!, "http://x").searchParams.get("device")).toBe("02:aa:bb:cc:dd:02");
+    const none = within(devices).getByText("No device or source address recorded").closest("tr") as HTMLElement;
+    expect(within(none).queryByRole("link")).toBeNull();
+  });
+
+  it("says that a full list holds 100 or more, not how many there are", async () => {
+    const many = Array.from({ length: 100 }, (_, i) => ({ name: `n${i}.example`, count: 2, stage: "query", matches: [] }));
+    core(undefined, [results({ ...RESULTS, total: 900, names: many })]);
+    renderApp(TRIAL);
+    await screen.findByRole("table", { name: "Names it would have blocked" }, T);
+    expect(screen.getByText("The 100 names with the most matches. There are 100 or more.")).toBeInTheDocument();
+    expect(figure("Would have blocked")).toHaveTextContent(/^Would have blocked900/);
+  });
+
+  it("reads only the ranges core's trial results take, and says so for a link that asked for another", async () => {
+    const { calls } = core();
+    renderApp(`${TRIAL}?from=2026-11-20T00:00:00Z&to=2026-11-21T00:00:00Z`);
+    expect(await screen.findByText(/Trial results can only be read for the last hour, 6 hours, 24 hours or 3 days, ending now/, undefined, T)).toBeInTheDocument();
+    await waitFor(() => expect(gets(calls, "/trial-results").length).toBeGreaterThan(0), T);
+    expect(gets(calls, "/trial-results").every((c) => c.query.get("window") === "24h")).toBe(true);
+  });
+
+  it("says when the trial started, or that the journal's newest rows do not hold its start", async () => {
+    core();
+    const first = renderApp(TRIAL);
+    await waitFor(() => expect(figure("On trial since")).toHaveTextContent("Not known: its start is not among the profile's last 200 recorded changes"), T);
+    expect(figure("On trial since")).toHaveTextContent("Queries from before the start are not checked.");
+    first.unmount();
+    core(undefined, [{ method: "GET", path: "/config-changes", body: page([profileChange(31, "2026-11-20T08:15:00Z", "kids", { trial_bundles: { before: [], after: ["block-new"] } })]) }]);
+    renderApp(TRIAL);
+    await waitFor(() => expect(figure("On trial since")).toHaveTextContent(/Nov.*2026/), T);
+  });
+
+  it("shows waiting, not zero, for a bundle that has no built version", async () => {
+    core(undefined, [{ method: "GET", path: "/bundle-status", body: [...BUNDLE_STATUS, { ...BUNDLE_STATUS[1], bundle: "block-new", head: null, built_at: null }] }, results({ ...RESULTS, total: 0, names: [], devices: [] })]);
+    renderApp(TRIAL);
+    expect((await screen.findAllByText("Waiting for the bundle's first build", undefined, T)).length).toBeGreaterThan(0);
+    await waitFor(() => expect(figure("Would have blocked")).toHaveTextContent("No data yet"), T);
+    expect(figure("Would have blocked")).not.toHaveTextContent(/^Would have blocked0/);
+    expect(screen.getAllByText("Nothing checked yet.").length).toBeGreaterThan(0);
+  });
+
+  it("warns that the trial sees only what the profile logs now", async () => {
+    core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "blocked_and_problems" }]);
+    renderApp(TRIAL);
+    expect(await screen.findByText("Query log is Blocked and problem queries", undefined, T)).toBeInTheDocument();
+    expect(screen.getByText(/Ordinary allowed queries, the ones a trial is about, are not logged/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open the profile's settings" })).toHaveAttribute("href", "/profiles/kids?tab=settings");
+    expect(figure("Checked now")).toHaveTextContent("Only what the profile logs can be checked.");
+  });
+
+  it("marks the device the reader came from, and says the trial is the whole profile's", async () => {
+    core();
+    renderApp(`${TRIAL}?device=tablet`);
+    expect(await screen.findByText("You came here from the device tablet", undefined, T)).toBeInTheDocument();
+    expect(screen.getByText(/A trial, and enforcing it, cover the whole profile, not this device alone\./)).toBeInTheDocument();
+    const devices = await screen.findByRole("table", { name: "Devices it would have affected" }, T);
+    expect(within(devices).getByText("The device you came from").closest("tr")).toHaveTextContent("tablet");
+    expect(screen.getByText("It is marked in the list of devices below.")).toBeInTheDocument();
+  });
+
+  it("says that a bundle no longer on trial is enforced, and offers nothing to decide", async () => {
+    core();
+    renderApp("/profiles/kids/trials/block-common");
+    expect(await screen.findByText("This bundle is enforced in this profile now", undefined, T)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enforce…" })).toBeNull();
+    expect(figure("On trial since")).toHaveTextContent("Not on trial now");
+    // The page's badge says what the bundle does here now, not that it once observed.
+    expect(screen.queryByText("Observing")).toBeNull();
+    expect(screen.getByText("Enforcing")).toBeInTheDocument();
+  });
+});
+
+describe("deciding a trial", () => {
+  it("enforces for the whole profile after saying who that reaches, and follows the change to the edges", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
+    expect(dialog).toHaveTextContent("Names it matches are blocked for every device that gets this profile, once the edges apply the change.");
+    expect(dialog).toHaveTextContent("No device chose it by its DoH URL or DoT name in the last 24 hours of logged queries.");
+    const affected = await within(dialog).findByRole("list", { name: "Affected objects" }, T);
+    // The client entry that assigns the profile, and the seen devices that get it.
+    expect(within(affected).getAllByRole("link", { name: /tablet/ }).length).toBeGreaterThan(1);
+    expect(puts(c.calls)).toHaveLength(0);
+    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ id: "kids", name: "Kids", block: ["block-common", "block-new"], trial_bundles: [] });
+    expect(await screen.findByRole("region", { name: "This profile's way to the edges" }, T)).toHaveTextContent("block-new enforced");
+    expect(await screen.findByText("This bundle is enforced in this profile now", undefined, T)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enforce…" })).toBeNull();
+  });
+
+  it("saves nothing over a profile changed elsewhere: it reads it again and asks again", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    c.elsewhere("kids", (p) => ({ ...p, name: "Children", block: ["block-extra", "block-common"] }));
+    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+    // Nothing was written; the question comes back for the profile as it is now.
+    const again = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Children?" }, T);
+    expect(again).toHaveTextContent("The profile was changed elsewhere after this page read it, so nothing was saved.");
+    expect(puts(c.calls)).toHaveLength(0);
+    await user.click(within(again).getByRole("button", { name: "Enforce for the whole profile" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    // Enforced on top of what the other change left, never merged from the page's old copy.
+    expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Children", block: ["block-extra", "block-common", "block-new"], trial_bundles: [] });
+  });
+
+  it("does not ask again when the other change already ended the trial", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    c.elsewhere("kids", (p) => ({ ...p, block: ["block-common", "block-new"], trial_bundles: [] }));
+    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+    expect(await screen.findByText("This bundle is enforced in this profile now", undefined, T)).toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(puts(c.calls)).toHaveLength(0);
+  });
+
+  it("stops a trial after saying that no reply changes and its results stay until retention removes them", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Stop trial…" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Stop the trial of block-new in Kids?" }, T);
+    expect(dialog).toHaveTextContent("The results counted so far stay until the query log's retention removes them.");
+    expect(dialog).toHaveTextContent("No device is affected: a trial changes no reply, and neither does stopping it.");
+    await user.click(within(dialog).getByRole("button", { name: "Stop trial" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ block: ["block-common"], trial_bundles: [] });
+    expect(await screen.findByText("This bundle is not on trial in this profile now", undefined, T)).toBeInTheDocument();
+  });
+});

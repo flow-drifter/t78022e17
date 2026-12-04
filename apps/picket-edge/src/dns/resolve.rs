@@ -1,0 +1,253 @@
+//! Cache-or-upstream resolution (edge.md §6, §8): coalescing of identical in-flight queries
+//! (qname, qtype, qclass, upstream DO, CD, group with its generation: the cache key), cache
+//! inserts, prefetch and the optimistic refresh. A query never joins work started for an older
+//! generation of its group (servers a config changed or removed), nor work started before the
+//! last cache flush (issue #174): in-flight work is keyed by the cache key and the flush epoch it
+//! started in, and its answer is cached only if no flush came since ([`DnsCache::insert`]).
+//!
+//! The coalesced work runs in a task of its own, so a client that goes away never cancels it for
+//! the others; every waiter gets the same answer. Coalesced work never withholds an upstream's
+//! stale (EDE 3) answer: each waiter that set DO retries on its own when it gets one (edge.md §7
+//! step 3).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+
+use tokio::sync::watch;
+
+use picket_wire::{CacheValue, WireName};
+
+use super::cache::{CacheKey, DnsCache, Entry, KeyRef, RefreshGuard};
+use super::trace::Trace;
+use super::upstream::{Cause, Failure, Group, ResolveRequest, UpstreamPool};
+
+/// Most distinct coalesced resolutions at once; past it, queries resolve on their own.
+pub const MAX_INFLIGHT: usize = 8192;
+
+/// A fresh upstream answer.
+#[derive(Debug)]
+pub struct Fetched {
+    pub entry: Arc<Entry>,
+    pub rtt_ms: u32,
+}
+
+pub type FetchResult = Result<Arc<Fetched>, Failure>;
+
+/// Work in flight: the cache key and the flush epoch the work started in.
+type FlightKey = (CacheKey, u64);
+
+/// The resolver.
+pub struct Resolver {
+    pub cache: DnsCache,
+    pub pool: Arc<UpstreamPool>,
+    inflight: Mutex<HashMap<FlightKey, watch::Receiver<Option<FetchResult>>>>,
+}
+
+impl Resolver {
+    pub fn new(cache: DnsCache, pool: Arc<UpstreamPool>) -> Arc<Self> {
+        Arc::new(Self {
+            cache,
+            pool,
+            inflight: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn request(
+        key: &CacheKey,
+        group: Arc<Group>,
+        exclude: Option<Arc<str>>,
+        reject_stale: bool,
+    ) -> ResolveRequest {
+        ResolveRequest {
+            group,
+            qname: name_of(key).unwrap_or_else(WireName::root),
+            qtype: key.qtype,
+            qclass: key.qclass,
+            do_up: key.do_up,
+            cd: key.cd,
+            exclude,
+            reject_stale,
+        }
+    }
+
+    /// Resolves `key` upstream through `group` (the one whose generation the key names) for work
+    /// started in flush epoch `epoch`, caching the answer.
+    async fn run(
+        self: &Arc<Self>,
+        key: &CacheKey,
+        epoch: u64,
+        group: Arc<Group>,
+        exclude: Option<Arc<str>>,
+        reject_stale: bool,
+        trace: Trace<'_>,
+    ) -> FetchResult {
+        let req = Self::request(key, group, exclude, reject_stale);
+        let r = self.pool.resolve_traced(&req, trace).await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "CacheValue::new records wall-clock fetch time as SystemTime"
+        )]
+        let value = CacheValue::new(r.answer, SystemTime::now(), Instant::now());
+        let entry = Arc::new(Entry::new(value, r.upstream, epoch));
+        self.cache.insert(key.clone(), Arc::clone(&entry));
+        Ok(Arc::new(Fetched {
+            entry,
+            rtt_ms: u32::try_from(r.rtt.as_millis()).unwrap_or(u32::MAX),
+        }))
+    }
+
+    /// Resolves `key` upstream through `group`, as the query's snapshot holds it (#153 §3.6),
+    /// joining identical work in flight since the last flush (the key names the group's
+    /// generation).
+    pub async fn fetch(self: &Arc<Self>, key: &KeyRef<'_>, group: &Arc<Group>) -> FetchResult {
+        self.fetch_traced(key, group, Trace::default()).await
+    }
+
+    pub(super) async fn fetch_traced(
+        self: &Arc<Self>,
+        key: &KeyRef<'_>,
+        group: &Arc<Group>,
+        trace: Trace<'_>,
+    ) -> FetchResult {
+        let span = trace.begin("resolution", Some(&group.id));
+        let attempts = span.children();
+        let mut detached = None;
+        let owned: FlightKey = (key.to_owned(), self.cache.epoch());
+        enum Join {
+            Wait(watch::Receiver<Option<FetchResult>>),
+            Alone,
+        }
+        let join = {
+            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(rx) = map.get(&owned) {
+                span.attr(|s| s.role = Some("shared_wait".into()));
+                Join::Wait(rx.clone())
+            } else if map.len() >= MAX_INFLIGHT {
+                Join::Alone
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(owned.clone(), rx.clone());
+                let me = Arc::clone(self);
+                let k = owned.clone();
+                let g = Arc::clone(group);
+                detached = attempts.detached();
+                let capture = detached.clone();
+                tokio::spawn(async move {
+                    // Removed however the task ends, a panic included, so a key never stays
+                    // stuck in flight.
+                    struct Done(Arc<Resolver>, FlightKey);
+                    impl Drop for Done {
+                        fn drop(&mut self) {
+                            self.0
+                                .inflight
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&self.1);
+                        }
+                    }
+                    let _done = Done(Arc::clone(&me), k.clone());
+                    let r = me
+                        .run(&k.0, k.1, g, None, false, Trace::root(capture.as_deref()))
+                        .await;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort channel send; receiver may have dropped"
+                    )]
+                    let _ = tx.send(Some(r));
+                });
+                Join::Wait(rx)
+            }
+        };
+        let result = match join {
+            Join::Alone => {
+                self.run(&owned.0, owned.1, Arc::clone(group), None, false, attempts)
+                    .await
+            }
+            Join::Wait(mut rx) => {
+                let r = rx.wait_for(|v| v.is_some()).await.ok().and_then(|v| v.clone());
+                if let Some(capture) = detached {
+                    attempts.append_attempts(&capture);
+                }
+                r.unwrap_or(Err(Failure {
+                    cause: Cause::Timeout,
+                }))
+            }
+        };
+        span.end(result.as_ref().map_or_else(|e| e.cause.as_str(), |_| "answer"));
+        result
+    }
+
+    /// Resolves on its own (not coalesced): a DO client retrying after a stale answer, away from
+    /// the upstream that gave it, with stale answers failing their upstream.
+    pub async fn fetch_fresh_only(
+        self: &Arc<Self>,
+        key: &KeyRef<'_>,
+        group: &Arc<Group>,
+        exclude: Arc<str>,
+    ) -> FetchResult {
+        self.fetch_fresh_traced(key, group, exclude, Trace::default())
+            .await
+    }
+
+    pub(super) async fn fetch_fresh_traced(
+        self: &Arc<Self>,
+        key: &KeyRef<'_>,
+        group: &Arc<Group>,
+        exclude: Arc<str>,
+        trace: Trace<'_>,
+    ) -> FetchResult {
+        let span = trace.begin("resolution", Some(&group.id));
+        span.attr(|s| s.role = Some("stale_retry".into()));
+        let result = self
+            .run(
+                &key.to_owned(),
+                self.cache.epoch(),
+                Arc::clone(group),
+                Some(exclude),
+                true,
+                span.children(),
+            )
+            .await;
+        span.end(result.as_ref().map_or_else(|e| e.cause.as_str(), |_| "answer"));
+        result
+    }
+
+    /// Refreshes `key` through `group` in the background (prefetch, optimistic refresh), holding
+    /// the entry's refresh slot until the refresh ends, whatever its outcome (edge.md §8).
+    pub fn refresh(self: &Arc<Self>, key: CacheKey, group: Arc<Group>, slot: RefreshGuard) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let k = KeyRef {
+                name: &key.name,
+                qtype: key.qtype,
+                qclass: key.qclass,
+                do_up: key.do_up,
+                cd: key.cd,
+                group: &key.group,
+                generation: key.generation,
+            };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort background cache refresh"
+            )]
+            let _ = me.fetch(&k, &group).await;
+        });
+    }
+}
+
+fn name_of(key: &CacheKey) -> Option<WireName> {
+    // The key holds a name this crate wrote from a checked query or answer.
+    let mut labels: smallvec::SmallVec<[&[u8]; 16]> = smallvec::SmallVec::new();
+    let mut at = 0usize;
+    loop {
+        let len = usize::from(*key.name.get(at)?);
+        if len == 0 {
+            break;
+        }
+        labels.push(key.name.get(at + 1..at + 1 + len)?);
+        at += 1 + len;
+    }
+    WireName::from_labels(labels).ok()
+}

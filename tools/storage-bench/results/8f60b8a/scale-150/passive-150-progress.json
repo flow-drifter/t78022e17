@@ -1,0 +1,42 @@
+{
+  "pid": 46257,
+  "utc": "2026-12-03T21:30:48Z",
+  "seconds": 5.000323423999362,
+  "cpu_cores": 1.1419261347365055,
+  "io_deltas": {
+    "rchar": 152881903,
+    "wchar": 964080,
+    "syscr": 103734,
+    "syscw": 468,
+    "read_bytes": 16384,
+    "write_bytes": 1904640,
+    "cancelled_write_bytes": 0
+  },
+  "before": {
+    "monotonic_s": 24417.677786464,
+    "cpu_ticks": 625913,
+    "io": {
+      "rchar": 292626438999,
+      "wchar": 33976144096,
+      "syscr": 162677998,
+      "syscw": 8062671,
+      "read_bytes": 876167168,
+      "write_bytes": 7122829312,
+      "cancelled_write_bytes": 3012526080
+    }
+  },
+  "after": {
+    "monotonic_s": 24422.678109888,
+    "cpu_ticks": 626484,
+    "io": {
+      "rchar": 292779320902,
+      "wchar": 33977108176,
+      "syscr": 162781732,
+      "syscw": 8063139,
+      "read_bytes": 876183552,
+      "write_bytes": 7124733952,
+      "cancelled_write_bytes": 3012526080
+    }
+  },
+  "method": "Passive /proc reads only; no ptrace, debugger, strace or profiler attached."
+}

@@ -1,0 +1,14 @@
+[package]
+name = "consumer-edge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "picket-edge"
+path = "src/main.rs"
+
+[dependencies]
+picket-edge = { path = "../../../apps/picket-edge" }
+picket-lookup.workspace = true
+reference-lookup = { path = "../reference-lookup" }

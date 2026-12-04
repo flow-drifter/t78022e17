@@ -1,0 +1,659 @@
+//! The WebSocket control session (api.md §3): `{"type": "<type>", "data": {…}}` in text frames,
+//! carrying only `hello`, `welcome`, `changed` and `heartbeat`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::histogram::Histogram;
+use crate::logs::Versions;
+use crate::time::Timestamp;
+
+/// A session message envelope. Unknown types are kept as `Unknown` so newer peers don't break
+/// older ones.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum SessionMessage {
+    Hello(Box<Hello>),
+    Welcome(Welcome),
+    Changed(Changed),
+    Heartbeat(Box<Heartbeat>),
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for SessionMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(default)]
+            data: serde_json::Value,
+        }
+        let raw = Raw::deserialize(de)?;
+        let data = if raw.data.is_null() {
+            serde_json::Value::Object(Default::default())
+        } else {
+            raw.data
+        };
+        let err = serde::de::Error::custom;
+        Ok(match raw.kind.as_str() {
+            "hello" => Self::Hello(Box::new(serde_json::from_value(data).map_err(err)?)),
+            "welcome" => Self::Welcome(serde_json::from_value(data).map_err(err)?),
+            "changed" => Self::Changed(serde_json::from_value(data).map_err(err)?),
+            "heartbeat" => Self::Heartbeat(Box::new(serde_json::from_value(data).map_err(err)?)),
+            _ => Self::Unknown,
+        })
+    }
+}
+
+/// edge → core, first message of every session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hello {
+    pub edge_version: String,
+    /// `aarch64` or `x86_64`.
+    pub arch: String,
+    pub os: String,
+    pub kernel: String,
+    pub platform: String,
+    /// First line of `/usr/lib/version` on UniFi (≤ 128 bytes), else `None`.
+    pub firmware: Option<String>,
+    pub mem_total: Option<u64>,
+    pub mem_available: Option<u64>,
+    /// Lookup module IDs available to synchronous providers: every module the edge can run. Core
+    /// authorizes a synchronous provider on this edge only for a module listed here; a hello
+    /// without the list lists none.
+    pub lookup_modules: Vec<String>,
+    pub allowed_binds: Vec<String>,
+    pub updates_enabled: bool,
+    pub have: Have,
+    pub boot: String,
+    /// Starts since the edge's last session with core.
+    pub starts: u32,
+    pub conditions: Vec<Condition>,
+    pub applied: Applied,
+    pub update: Option<UpdateOutcome>,
+    /// For each managed TLS listener that holds a certificate: the `SHA256:` fingerprint
+    /// ([`crate::ids::cert_fingerprint`]) of the LAN CA root that signed the certificate it
+    /// serves now. Core shows each assigned managed listener as on the current root, on another,
+    /// or with none from it (core.md §11 `lanca.zones`); it trusts only the current root.
+    pub cert_roots: BTreeMap<String, String>,
+    /// The network interfaces the edge's kernel lists (#125); `None` from a release that doesn't
+    /// report them, or before the edge has read its tables for the first time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interfaces: Option<InterfaceReport>,
+}
+
+/// The edge's network interfaces and their addresses, as its kernel lists them (rtnetlink),
+/// for core to show when an interface or address is chosen (#125). It is what the edge found,
+/// never what a config asks for: nothing in a listener changes because of it.
+///
+/// Sent whole in `hello`, and in a heartbeat when it differs from what the edge last sent on
+/// that session and again every [`INTERFACES_RESEND`] (core may have lost one); a heartbeat
+/// without it says the last report still holds.
+///
+/// Bounded so it stays a small part of a session message ([`MAX_INTERFACES`],
+/// [`MAX_INTERFACE_ADDRESSES`], [`MAX_REPORT_ADDRESSES`]: under 64 KiB of JSON at the bounds).
+/// It names the device's networks, so core shows it only in an edge's status and never puts it
+/// in exports, events or metric labels.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterfaceReport {
+    /// When the edge first read its tables as reported here.
+    #[serde(with = "crate::time::micros")]
+    pub since: Timestamp,
+    /// False while the edge can't read its tables: `items` is then what it last read (empty if
+    /// it never could).
+    pub available: bool,
+    /// By name; at most [`MAX_INTERFACES`].
+    pub items: Vec<Interface>,
+    /// The edge has more interfaces, or an interface more addresses, than the report carries.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Most interfaces one report carries (README §2 Bounded).
+pub const MAX_INTERFACES: usize = 128;
+/// Most addresses one interface carries in a report.
+pub const MAX_INTERFACE_ADDRESSES: usize = 16;
+/// Most addresses one report carries over all its interfaces.
+pub const MAX_REPORT_ADDRESSES: usize = 512;
+/// A session sends its report again this often, changed or not.
+pub const INTERFACES_RESEND: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// One network interface.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Interface {
+    pub name: String,
+    /// The kernel's interface index.
+    pub index: u32,
+    /// Administratively up (`IFF_UP`).
+    pub up: bool,
+    /// Up with a carrier (`IFF_LOWER_UP`): traffic can pass.
+    pub carrier: bool,
+    /// `loopback`, `ethernet`, or the kernel's kind of a virtual link (`bridge`, `vlan`,
+    /// `wireguard`, …); `other` when the kernel names none.
+    pub kind: String,
+    /// The hardware address, lower-case `aa:bb:cc:dd:ee:ff`, when it has a 6-byte one.
+    pub mac: Option<String>,
+    /// Addresses with their prefix length (`192.168.1.1/24`, `fd00::1/64`), sorted.
+    pub addresses: Vec<String>,
+}
+
+/// What the edge keeps on disk, active first then previous, plus what it is fetching.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Have {
+    pub config: Vec<String>,
+    pub bundles: BTreeMap<String, Vec<String>>,
+    pub verdict_sets: BTreeMap<String, Vec<String>>,
+    /// The installed release version.
+    pub release: Option<String>,
+    pub in_progress: InProgress,
+    /// ETag of the newest config object the edge has fetched.
+    pub fetched: Option<String>,
+    /// How far the edge is with the newest config object (#119); `None` from a release that
+    /// doesn't report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation: Option<ActivationStatus>,
+    /// The secrets envelope whose values the edge's lookup providers use now (decision record
+    /// 0131); empty while they use none. Its revisions say which version of each secret the edge
+    /// uses (#169). A list, so a later release can report the stored ones after it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    /// The key core seals this edge's secrets envelope to. Sent over the authenticated session,
+    /// so core takes it as the approved edge's own; `None` while the edge has no usable key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secrets_key: Option<EdgeSecretsKey>,
+}
+
+/// An edge's secrets key, public half (decision record 0131).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EdgeSecretsKey {
+    /// BLAKE3 of the 32 public bytes, as an object id.
+    pub id: String,
+    /// The X25519 public key, base64 without padding.
+    pub public: String,
+}
+
+/// How far the edge is with the newest config object it knows of (#119). Written by the edge's
+/// convergence loop alone: a fetch that only confirms the object (304) changes nothing here. The
+/// one exception is `reverting`: the activator reports it while a revert runs or is pending
+/// (#153 §3.7), whatever state the loop last wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ActivationStatus {
+    /// The config object the edge is converging on: the newest it fetched, or the one core
+    /// answered with that it had to refuse. `None` before the first fetch.
+    pub target: Option<String>,
+    pub state: ActivationState,
+    /// Since when `state` holds for `target`.
+    #[serde(with = "crate::time::micros")]
+    #[schemars(with = "String")]
+    pub since: Timestamp,
+    /// The bundle and verdict-set steps of the attempt under way.
+    pub steps: Option<ActivationSteps>,
+    /// The last failure, while the cause may still hold: with `retrying`, `blocked` and
+    /// `reverting`, and with `activating` until a new object's first attempt has shown whether the
+    /// same part fails.
+    pub failure: Option<ActivationFailure>,
+    /// What the running object names but the edge hasn't loaded: `applied` isn't "all loaded".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_loaded: Vec<NotLoadedPart>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationState {
+    /// `target` runs.
+    #[default]
+    Applied,
+    /// An attempt is under way or about to start, and none has failed for this object.
+    Activating,
+    /// The last attempt failed; the next one starts at `failure.retry_at`.
+    Retrying,
+    /// `target` can't run until core sends another object.
+    Blocked,
+    /// An attempt failed after it published part of an object, and the edge is going back to the
+    /// state that attempt started from (#153 §3.7), filtering with states of the attempt
+    /// meanwhile: from the failure until the edge is back (`activation_reverted`), and on while a
+    /// revert that stopped is pending (a leftover) until a later attempt completes. `failure` is
+    /// the last failure; `since` is when the revert began.
+    Reverting,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ActivationSteps {
+    pub done: u32,
+    pub total: u32,
+}
+
+/// A failed activation attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ActivationFailure {
+    /// `config`, `bundle`, `verdict_set` or `firewall`.
+    pub component: String,
+    /// The bundle or the verdict set's provider.
+    pub id: Option<String>,
+    /// The head that failed.
+    pub head: Option<String>,
+    /// The part of the head (`shards/3`, `cold_shards/0`, `set`, …).
+    pub part: Option<String>,
+    /// `fetch`, `verify`, `load`, `budget`, `store`, `build`, `firewall` or `parse`.
+    pub stage: String,
+    pub reason: String,
+    /// Attempts that failed on this component at this head, over every config object since
+    /// `since` (an object's id changes with each flush request or release offer).
+    pub attempts: u32,
+    /// The first of them.
+    #[serde(with = "crate::time::micros")]
+    #[schemars(with = "String")]
+    pub since: Timestamp,
+    /// The last.
+    #[serde(with = "crate::time::micros")]
+    #[schemars(with = "String")]
+    pub at: Timestamp,
+    /// When the next attempt starts; `None` when there is none (`blocked`).
+    #[serde(with = "crate::time::micros_opt")]
+    #[schemars(with = "Option<String>")]
+    pub retry_at: Option<Timestamp>,
+}
+
+/// A part the running object names that isn't loaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct NotLoadedPart {
+    /// `bundle` (its cold part) or `verdict_set`.
+    pub component: String,
+    pub id: String,
+    /// `storage_unavailable` (no usable SSD), `pending` (not loaded yet), or the last failure
+    /// loading it (`<stage>: <reason>`).
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InProgress {
+    pub config: Option<String>,
+    pub bundles: BTreeMap<String, Vec<String>>,
+    pub verdict_sets: BTreeMap<String, Vec<String>>,
+    /// A secrets envelope the edge has fetched but doesn't use yet (it can't open it, or its
+    /// lookup providers haven't taken it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<String>,
+}
+
+/// core → edge, reply to `hello`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Welcome {
+    pub core_version: String,
+    pub edge_id: String,
+    pub edge_name: String,
+    #[serde(with = "crate::time::micros")]
+    pub server_time: Timestamp,
+}
+
+/// core → edge: the edge's config object changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Changed {
+    pub etag: String,
+}
+
+/// edge → core every 30 s. Counters and histograms are running totals since the process
+/// started; gauges are values at `ts`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Heartbeat {
+    #[serde(with = "crate::time::micros")]
+    pub ts: Timestamp,
+    pub boot: String,
+    pub up_ms: u64,
+    pub metrics: Metrics,
+    pub spool: SpoolInfo,
+    pub logs: LogsInfo,
+    pub rss: Option<u64>,
+    pub mem_available: Option<u64>,
+    pub cpu_ms: CpuMs,
+    pub cgroup_mem: CgroupMem,
+    pub disk: Disk,
+    pub fw: Option<FwStats>,
+    pub versions: Option<Versions>,
+    pub ready_version: Option<String>,
+    pub have: Have,
+    pub conditions: Vec<Condition>,
+    pub applied: Applied,
+    pub update: Option<UpdateOutcome>,
+    /// As in [`Hello::cert_roots`], at the time of the heartbeat.
+    pub cert_roots: BTreeMap<String, String>,
+    /// The interface report, only when it changed since the edge last sent it on this session
+    /// ([`InterfaceReport`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interfaces: Option<InterfaceReport>,
+    /// The host the edge runs on (UI need A-15); left out by an edge that doesn't report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostInfo>,
+}
+
+/// The host a process runs on ([`crate::host`]): each value left out when it can't be read,
+/// never zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostInfo {
+    /// `MemTotal`, bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_total: Option<u64>,
+    /// CPU ticks spent busy (not idle or waiting for I/O) since the host started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_busy_ticks: Option<u64>,
+    /// All CPU ticks since the host started; the busy share is the ratio of two readings'
+    /// differences.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_total_ticks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_count: Option<u32>,
+    /// The process's cgroup memory limit, bytes; left out with no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_mem_limit: Option<u64>,
+    /// Time the process's cgroup was throttled, microseconds, running total.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_throttled_us: Option<u64>,
+    /// Disk-backed swap size, bytes (non-zram entries in `/proc/swaps`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_disk_size: Option<u64>,
+    /// Disk-backed swap used, bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_disk_used: Option<u64>,
+    /// Zram swap virtual size, bytes (`/dev/zram*` entries in `/proc/swaps`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_zram_size: Option<u64>,
+    /// Zram swap virtual used, bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_zram_used: Option<u64>,
+    /// Physical RAM consumed by zram compressed pages, bytes (`mem_used_total` in
+    /// `/sys/block/zram*/mm_stat`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zram_mem_used: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metrics {
+    pub queries: u64,
+    pub by_decision: ByDecision,
+    pub rejected: u64,
+    pub refused: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub stale_served: u64,
+    pub latency_us: Histogram,
+    pub panics: u64,
+    pub fw_ack_late: u64,
+    /// Answers the firewall ensure point replaced by SERVFAIL, by cause
+    /// ([`crate::logs::FwRefusal`]: `set_full`, `address_changed`, `helper_error`,
+    /// `helper_unreachable`, `ack_timeout`; every cause is present). Running totals.
+    pub fw_servfail: BTreeMap<String, u64>,
+    pub upstream: BTreeMap<String, UpstreamMetrics>,
+    pub lookups: BTreeMap<String, LookupMetrics>,
+    pub cold: BTreeMap<String, ColdMetrics>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ByDecision {
+    pub allow: u64,
+    pub block: u64,
+    pub rewrite: u64,
+    pub refused: u64,
+    pub servfail: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpstreamMetrics {
+    pub queries: u64,
+    pub hedges: u64,
+    pub rtt_ms: Histogram,
+    pub errors: u64,
+    pub invalid: BTreeMap<String, u64>,
+    /// Records the scrub removed from this upstream's valid answers, by reason (edge.md §7 step
+    /// 3: "Scrub removals are counted"). Running totals; left out when empty. Not yet in api.md
+    /// §3 (owner to add).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub scrubbed: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LookupMetrics {
+    pub calls: u64,
+    pub call_ms: Histogram,
+    pub timeouts: u64,
+    pub late: u64,
+    pub errors: u64,
+    pub rejected: u64,
+    /// Gauge: 1 while the breaker is open.
+    pub breaker_open: u64,
+    pub paused: u64,
+    pub cache_hits: u64,
+    pub set_hits: u64,
+    pub cache_misses: u64,
+    pub evictions: u64,
+    /// Gauge.
+    pub entries: u64,
+    /// Gauge.
+    pub bytes: u64,
+    /// Gauge: provider calls in flight when the heartbeat was made (UI need A-27: each instance
+    /// keeps its own `max_inflight`). Left out by an edge that doesn't report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inflight: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColdMetrics {
+    pub blocks: u64,
+    pub unchecked: u64,
+    pub page_reads: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpoolInfo {
+    pub bytes: u64,
+    #[serde(with = "crate::time::micros_opt")]
+    pub oldest_ts: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogsInfo {
+    /// By reason: `buffer_full`, `evicted`, `too_old`, `rejected`.
+    pub dropped: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CpuMs {
+    pub edge: Option<u64>,
+    pub helper: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CgroupMem {
+    pub unit: Option<u64>,
+    pub helper_rss: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Disk {
+    pub data_dir: Option<DiskUse>,
+    pub ssd_dir: Option<DiskUse>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskUse {
+    pub used: Option<u64>,
+    pub free: Option<u64>,
+    /// The file system's size, bytes (A-15).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Space the file system keeps from unprivileged writers (free blocks not available),
+    /// bytes (A-15).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FwStats {
+    pub entries: u64,
+    pub max: u64,
+    pub rejects: u64,
+    pub mon_rejects: u64,
+}
+
+/// One condition holding now (api.md §3). A condition missing from a received list has cleared.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Condition {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(with = "crate::time::micros")]
+    pub since: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+/// MemAvailable under which an edge holds `memory_low` (core.md §9), and how far above it the
+/// value must come back to clear it. One definition for the edge, which holds the condition,
+/// and core, which draws the level (its alert-kind catalogue).
+pub const MEMORY_LOW_BYTES: u64 = 512 << 20;
+pub const MEMORY_LOW_HYSTERESIS: u64 = 32 << 20;
+
+/// Condition kinds (api.md §3).
+pub mod condition_kind {
+    pub const UPSTREAM_DOWN: &str = "upstream_down";
+    pub const REDIRECT_MISSING: &str = "redirect_missing";
+    pub const HELPER_UNREACHABLE: &str = "helper_unreachable";
+    pub const UNIFI_CONFLICT: &str = "unifi_conflict";
+    pub const LISTENER_FAILED: &str = "listener_failed";
+    pub const SSD_UNAVAILABLE: &str = "ssd_unavailable";
+    pub const MEMORY_LOW: &str = "memory_low";
+    pub const FW_SET_FULL: &str = "fw_set_full";
+    pub const SPOOL_EVICTING: &str = "spool_evicting";
+    pub const HELPER_DISABLED: &str = "helper_disabled";
+    pub const FW_LAYOUT_UNKNOWN: &str = "fw_layout_unknown";
+    pub const FW_CATCH_ALL: &str = "fw_catch_all";
+    pub const FW_DRIFT: &str = "fw_drift";
+    pub const FIRMWARE_CHECK_FAILED: &str = "firmware_check_failed";
+    /// Cold lookups of a bundle (the key) go unchecked now; detail `{"reason": …}`:
+    /// `storage_unavailable`, `page_file_bad`, `read_error`, `slow` or `busy` (#120).
+    pub const COLD_UNCHECKED: &str = "cold_unchecked";
+    /// The edge can't use the secrets core sent it, or the ones it stored (decision record
+    /// 0131); detail `{"reason": …}`: `key_lost` (its secrets key was missing at start, so the
+    /// stored envelopes can't be opened; a new key was made), `key_unreadable` (the key file
+    /// can't be read; nothing is replaced), `unopened` (core's newest envelope doesn't open with
+    /// the edge's key), `fetch` (it can't be fetched), with `envelope` when one is concerned.
+    pub const SECRETS_UNAVAILABLE: &str = "secrets_unavailable";
+}
+
+/// The request ids the edge last applied, each `None` until it has applied one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Applied {
+    pub flush_dns: Option<String>,
+    pub flush_lookups: BTreeMap<String, String>,
+    pub install_now: Option<String>,
+    pub revoked_allows: Option<String>,
+    /// Each grant of the config object (`granted_allows`) the edge acted on: `made`
+    /// ([`crate::edge_config::GRANT_MADE`]) or why it refused it (`limit`, `max_active`,
+    /// `bypass_off`, `unknown_device`, `invalid`). Only grants the object still carries.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub grants: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    #[default]
+    Ok,
+    Failed,
+}
+
+/// The latest terminal update outcome, kept in `state.json` (edge.md §14).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateOutcome {
+    pub result_id: String,
+    pub outcome: Outcome,
+    pub version: String,
+    #[serde(with = "crate::time::micros")]
+    pub at: Timestamp,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope() {
+        let m = SessionMessage::Changed(Changed { etag: "abc".into() });
+        let s = serde_json::to_string(&m).unwrap();
+        assert_eq!(s, r#"{"type":"changed","data":{"etag":"abc"}}"#);
+        let back: SessionMessage = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, m);
+        let unknown: SessionMessage = serde_json::from_str(r#"{"type":"future","data":{}}"#).unwrap();
+        assert_eq!(unknown, SessionMessage::Unknown);
+    }
+
+    #[test]
+    fn heartbeat_roundtrip() {
+        let hb = Heartbeat {
+            boot: "7f3a91".into(),
+            up_ms: 5,
+            ..Default::default()
+        };
+        let s = serde_json::to_string(&SessionMessage::Heartbeat(Box::new(hb.clone()))).unwrap();
+        let back: SessionMessage = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, SessionMessage::Heartbeat(Box::new(hb)));
+    }
+
+    #[test]
+    fn host_info_swap_fields_are_optional_on_the_wire() {
+        // Older edges omit the swap fields; they deserialize as None, and None fields are omitted.
+        let older = r#"{"mem_total":4096,"cpu_count":4}"#;
+        let info: HostInfo = serde_json::from_str(older).unwrap();
+        assert_eq!(info.mem_total, Some(4096));
+        assert_eq!(info.cpu_count, Some(4));
+        assert_eq!(info.swap_disk_size, None);
+        assert_eq!(info.swap_disk_used, None);
+        assert_eq!(info.swap_zram_size, None);
+        assert_eq!(info.swap_zram_used, None);
+        assert_eq!(info.zram_mem_used, None);
+        let wire = serde_json::to_string(&info).unwrap();
+        assert!(!wire.contains("swap"), "{wire}");
+        assert!(!wire.contains("zram"), "{wire}");
+
+        let with_swap = HostInfo {
+            swap_disk_size: Some(2_048_000),
+            swap_disk_used: Some(1_024_000),
+            swap_zram_size: Some(1_500_000),
+            swap_zram_used: Some(0),
+            zram_mem_used: Some(12_288),
+            ..info
+        };
+        let wire = serde_json::to_string(&with_swap).unwrap();
+        let back: HostInfo = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, with_swap);
+    }
+}

@@ -1,0 +1,52 @@
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { escapeControl } from "@/lib/text";
+import type { ControlProps } from "./field";
+
+export interface SelectOption {
+  value: string;
+  label?: string;
+  disabled?: boolean;
+}
+
+/**
+ * Chooses one object by id from those that exist. A value that names nothing any more stays
+ * visible as "(not found)" rather than vanishing, and `nullable` adds an explicit "none" whose
+ * words say what none means here.
+ */
+export function IdSelect({
+  value,
+  onChange,
+  options,
+  nullable,
+  noneLabel = "None",
+  disabled,
+  className,
+  ...control
+}: {
+  value: string | null | undefined;
+  onChange: (v: string | null) => void;
+  options: SelectOption[];
+  nullable?: boolean;
+  noneLabel?: string;
+  disabled?: boolean;
+  className?: string;
+} & Partial<ControlProps>) {
+  const NONE = "__none__";
+  const known = options.some((o) => o.value === value);
+  return (
+    <Select value={value ?? NONE} onValueChange={(v) => onChange(v === NONE ? null : v)} disabled={disabled}>
+      <SelectTrigger {...control} className={className ?? "w-full"}>
+        <SelectValue placeholder="Choose…" />
+      </SelectTrigger>
+      <SelectContent>
+        {nullable && <SelectItem value={NONE}>{noneLabel}</SelectItem>}
+        {value && !known && <SelectItem value={value}>{escapeControl(value)} (not found)</SelectItem>}
+        {options.map((o) => (
+          <SelectItem key={o.value} value={o.value} disabled={o.disabled}>
+            {escapeControl(o.label ?? o.value)}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}

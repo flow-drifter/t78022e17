@@ -1,0 +1,168 @@
+// A little state over core's captured answers, for the network features' tests: the edges, the
+// listeners and each edge's status, as a core that keeps what it is sent.
+import fixtures from "@/test/fixtures/core.json";
+import { mockApi, type Call, type Route } from "@/test/mock-api";
+import type { EdgeStatusView } from "@/api/types";
+
+export type Rec = Record<string, unknown>;
+const fx = fixtures as unknown as Record<string, unknown>;
+
+export const page = (items: unknown[]) => ({ items, next_cursor: null });
+
+/** The captured edge (`gw <img …>`, UniFi, never connected) and its status. */
+export const EDGE_ID = "e-cacc845b";
+export const EDGE: Rec = (fx["/edges"] as { items: Rec[] }).items[0] ?? {};
+export const STATUS = fx[`/edges/${EDGE_ID}/status`] as Rec;
+export const LISTENER: Rec = (fx["/listeners"] as { items: Rec[] }).items[0] ?? {};
+/** The configuration core names for the captured edge. */
+export const CONFIG = "4e57178fce5a9920a6cf6b444ac7f623271697a92fe26aa47fa812c177d65552";
+
+export const HELLO = {
+  addr: "192.168.1.1:50000",
+  allowed_binds: ["*"],
+  arch: "aarch64",
+  at: "2026-11-23T10:41:00Z",
+  boot: "b1",
+  edge_version: "0.1.0",
+  firmware: "4.1.13",
+  firmware_changed_at: null,
+  kernel: "5.15",
+  mem_total: 3_000_000_000,
+  os: "UniFi OS",
+  platform: "unifi",
+  starts: 1,
+  updates_enabled: true,
+};
+
+/** An edge's status: online with a hello, and the named versions applied, unless said otherwise. */
+export function edgeStatus(over: Rec = {}, opts: { applied?: boolean; binds?: string[] | null; edge?: string; name?: string } = {}): EdgeStatusView {
+  const applied = opts.applied ?? true;
+  const named = (STATUS.named as Rec[]).map((n) => ({ ...n, active_at: applied ? "2026-11-23T10:41:05Z" : null }));
+  return {
+    ...STATUS,
+    edge: opts.edge ?? EDGE_ID,
+    name: opts.name ?? (STATUS.name as string),
+    online: true,
+    last_seen: "2026-11-23T10:41:30Z",
+    hello: opts.binds === null ? null : { ...HELLO, allowed_binds: opts.binds ?? ["*"] },
+    session: { addr: "192.168.1.1:50000", since: "2026-11-23T10:41:00Z", boot: "b1" },
+    named,
+    ...over,
+  } as unknown as EdgeStatusView;
+}
+
+/** `EdgeStatusView.release_state` (#184): what the edge runs, what core offers it, and what core says is next. */
+export function releaseState(running: string | null, offered: string | null, next: EdgeStatusView["release_state"]["next"]): EdgeStatusView["release_state"] {
+  const relation = next === "none" ? (running && offered ? "same" : "unknown") : next === "downgrade" ? "edge_newer" : next === "updates_disabled" ? "edge_older" : "edge_older";
+  return { core_version: offered ?? "0.1.0", offered, running, relation, next };
+}
+
+/**
+ * Core's check of a listener draft on one edge (edges/interfaces.rs `check_listener`), from the
+ * edge's status as a test holds it: the bind against the hello's `allowed_binds`, and, only with
+ * a current inventory (`interfaces.state: "ok"`), the names and the address against it. A report
+ * that is cut short proves nothing missing.
+ */
+export function listenerFit(draft: { bind?: string; interfaces?: string[] }, status: Rec | undefined) {
+  const hello = status?.hello as { allowed_binds?: string[] } | null | undefined;
+  const inv = (status?.interfaces as { state?: string; truncated?: boolean; items?: { name: string; addresses?: string[] }[] } | undefined) ?? { state: "never", items: [] };
+  const bind = draft.bind ?? "";
+  const problems: { code: string; detail: string }[] = [];
+  if (hello && !(hello.allowed_binds ?? []).some((b) => b === "*" || b === bind)) problems.push({ code: "bind_not_permitted", detail: bind });
+  let unseen = false;
+  if (inv.state === "ok") {
+    for (const name of draft.interfaces ?? []) {
+      if ((inv.items ?? []).some((i) => i.name === name)) continue;
+      if (inv.truncated) unseen = true;
+      else problems.push({ code: "interface_missing", detail: name });
+    }
+    const m = /^\[?([^\]]+)\]?:\d+$/.exec(bind);
+    const ip = m?.[1] ?? "";
+    const needsAddress = ip !== "" && !/^(0\.0\.0\.0|[0:]+|127\.\d+\.\d+\.\d+|::1)$/.test(ip);
+    if (needsAddress && !(inv.items ?? []).some((i) => (i.addresses ?? []).some((a) => a.split("/")[0] === ip))) {
+      if (inv.truncated) unseen = true;
+      else problems.push({ code: "address_missing", detail: ip });
+    }
+  }
+  return { state: problems.length > 0 ? "problem" : inv.state === "ok" && !unseen ? "ok" : "unknown", inventory: inv.state ?? "never", problems };
+}
+
+/** A second edge, on Debian. */
+export const EDGE_B = { ...EDGE, id: "e-b", name: "Office", platform: "debian", key: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", listeners: [], status: { edge: "e-b", online: true, conditions: [], last_seen: "2026-11-23T10:41:30Z" } };
+
+export interface NetworkCore {
+  edges: Rec[];
+  listeners: Rec[];
+  statuses: Record<string, unknown>;
+}
+
+/** A core that keeps its edges and listeners; `statuses` by edge id (default: the captured one). */
+export function networkCore(start: Partial<NetworkCore> = {}, extra: Route[] = []) {
+  const state: NetworkCore = {
+    edges: start.edges ?? [EDGE],
+    listeners: start.listeners ?? [LISTENER],
+    statuses: start.statuses ?? { [EDGE_ID]: STATUS },
+  };
+  const id = (c: Call) => decodeURIComponent(c.path.split("/")[2] ?? "");
+  const withListeners = (e: Rec) => ({ ...e, listeners: state.listeners.filter((l) => ((l.edges as string[] | undefined) ?? []).includes(e.id as string)).map((l) => l.id) });
+  const routes: Route[] = [
+    ...extra,
+    {
+      method: "POST",
+      path: "/listener-checks",
+      body: (c: Call) => {
+        const draft = c.body as { bind?: string; interfaces?: string[]; edges?: string[] };
+        const ids = [...new Set(draft.edges?.length ? draft.edges : state.edges.map((e) => e.id as string))].sort();
+        return { edges: ids.map((edge) => ({ edge, name: (state.edges.find((e) => e.id === edge)?.name as string | undefined) ?? null, ...listenerFit(draft, state.statuses[edge] as Rec | undefined) })) };
+      },
+    },
+    { method: "GET", path: "/listeners", pure: true, body: () => page(state.listeners) },
+    { method: "GET", path: /^\/listeners\/[^/]+$/, body: (c: Call) => state.listeners.find((x) => x.id === id(c)) },
+    {
+      method: "PUT",
+      path: /^\/listeners\/[^/]+$/,
+      body: (c: Call) => {
+        state.listeners = state.listeners.map((x) => (x.id === id(c) ? (c.body as Rec) : x));
+        return { id: id(c), entity: c.body, warnings: [] };
+      },
+    },
+    {
+      method: "POST",
+      path: "/listeners",
+      body: (c: Call) => {
+        state.listeners = [...state.listeners, c.body as Rec];
+        return { id: (c.body as Rec).id, entity: c.body, warnings: [] };
+      },
+    },
+    {
+      method: "DELETE",
+      path: /^\/listeners\/[^/]+$/,
+      body: (c: Call) => {
+        state.listeners = state.listeners.filter((x) => x.id !== id(c));
+        return { id: id(c), entity: null, warnings: [] };
+      },
+    },
+    { method: "GET", path: "/edges", pure: true, body: () => page(state.edges.map(withListeners)) },
+    { method: "GET", path: /^\/edges\/[^/]+\/status$/, body: (c: Call) => state.statuses[id(c)] ?? { ...STATUS, edge: id(c), name: (state.edges.find((e) => e.id === id(c))?.name as string | undefined) ?? id(c), listeners: [] } },
+    { method: "GET", path: /^\/edges\/(?!pending$)[^/]+$/, body: (c: Call) => { const e = state.edges.find((x) => x.id === id(c)); return e ? withListeners(e) : undefined; } },
+    {
+      method: "PUT",
+      path: /^\/edges\/(?!pending$)[^/]+$/,
+      body: (c: Call) => {
+        state.edges = state.edges.map((x) => (x.id === id(c) ? { ...x, ...(c.body as Rec) } : x));
+        return { id: id(c), entity: c.body, warnings: [] };
+      },
+    },
+    {
+      method: "DELETE",
+      path: /^\/edges\/(?!pending$)[^/]+$/,
+      body: (c: Call) => {
+        state.edges = state.edges.filter((x) => x.id !== id(c));
+        // Core drops a deleted edge from every listener's edges (config/store.rs).
+        state.listeners = state.listeners.map((l) => ({ ...l, edges: ((l.edges as string[] | undefined) ?? []).filter((e) => e !== id(c)) }));
+        return { id: id(c), entity: null, warnings: [] };
+      },
+    },
+  ];
+  return { ...mockApi(routes), state };
+}

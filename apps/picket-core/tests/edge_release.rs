@@ -1,0 +1,968 @@
+//! The release offer (build-and-test.md §5 "Release offer"; core.md §5, edge.md §14): a signed
+//! test release registered at start; an older, a newer and a current edge; Update with
+//! `auto_update` off; a bundled release failing its signature.
+
+use crate::common;
+
+use std::io::Cursor;
+use std::path::Path;
+
+use common::edge::{FakeEdge, eventually, heartbeat, hello, send};
+use jiff::Timestamp;
+use picket_core::config::model::EntityKind;
+use picket_core::config::{Actor, Op};
+use serde_json::json;
+
+const VERSION: &str = picket_api::VERSION;
+
+/// Writes `<dir>/<VERSION>/picket-edge-<VERSION>-<arch>.tar.gz` and its signature, signed with
+/// `sk` and the trusted comment `comment`. Returns the tarball.
+fn write_release(
+    dir: &Path,
+    arch: &str,
+    sk: &minisign::SecretKey,
+    pk: &minisign::PublicKey,
+    comment: &str,
+) -> Vec<u8> {
+    write_release_of(dir, VERSION, arch, sk, pk, comment)
+}
+
+/// [`write_release`] for `version` (its bytes differ per version).
+fn write_release_of(
+    dir: &Path,
+    version: &str,
+    arch: &str,
+    sk: &minisign::SecretKey,
+    pk: &minisign::PublicKey,
+    comment: &str,
+) -> Vec<u8> {
+    let d = dir.join(version);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut tar: Vec<u8> = version.as_bytes().to_vec();
+    tar.extend((0..200_000u32).map(|i| (i % 251) as u8));
+    let sig = minisign::sign(Some(pk), sk, Cursor::new(&tar), Some(comment), None).unwrap();
+    let name = format!("picket-edge-{version}-{arch}.tar.gz");
+    std::fs::write(d.join(&name), &tar).unwrap();
+    std::fs::write(d.join(format!("{name}.minisig")), sig.to_string()).unwrap();
+    tar
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_release_is_offered_per_edge_and_served() {
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    let tar = write_release(
+        rel.path(),
+        "x86_64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let offer = c.state.edges.releases.offer().expect("a release is offered");
+    assert_eq!(offer.version, VERSION);
+    let b3 = picket_api::ids::object_id(&tar);
+    assert_eq!(offer.tarballs.get("x86_64"), Some(&b3));
+    assert!(!offer.tarballs.contains_key("aarch64"));
+
+    // An older edge: offered core's version.
+    let old = FakeEdge::registered(&c, "old").await;
+    let mut h = hello("b1");
+    h["edge_version"] = json!("0.0.1");
+    let (_ws1, _) = old.session(h).await;
+    assert!(eventually(|| async { old.config(None).await.2["release"]["version"] == VERSION }).await);
+    let cfg = old.config(None).await.2;
+    assert_eq!(cfg["release"]["blake3"], b3.as_str());
+    assert_eq!(cfg["release"]["auto_update"], true);
+    assert!(cfg["requests"]["install_now"].is_null());
+
+    // A newer edge (after a core rollback) is offered core's release, with nothing that asks it
+    // to downgrade on core's own account, auto_update or not (#184): the router keeps serving
+    // with the release it runs.
+    let newer = FakeEdge::registered(&c, "newer").await;
+    let mut h = hello("b2");
+    h["edge_version"] = json!("999.0.0");
+    h["updates_enabled"] = json!(true);
+    let (_ws2, _) = newer.session(h).await;
+    assert!(eventually(|| async { newer.config(None).await.2["release"]["version"] == VERSION }).await);
+    let cfg = newer.config(None).await.2;
+    assert_eq!(cfg["release"]["auto_update"], true);
+    assert!(cfg["release"].get("rollback").is_none(), "{}", cfg["release"]);
+    assert!(cfg["requests"]["install_now"].is_null());
+    // The operator sees both versions and that bringing them together is a downgrade to ask for.
+    let view = picket_core::edges::status::view(&c.state, &newer.id).await.unwrap();
+    let rs = serde_json::to_value(&view.release_state).unwrap();
+    assert_eq!(
+        rs,
+        json!({"core_version": VERSION, "offered": VERSION, "running": "999.0.0",
+               "relation": "edge_newer", "next": "downgrade"})
+    );
+    // Update alone doesn't downgrade: it is refused, and nothing is requested.
+    let e = picket_core::edges::requests::install_now(&c.state, &newer.id, false)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("downgrade"), "{e}");
+    assert!(
+        matches!(e, picket_core::error::CoreError::ConflictCode("would_downgrade", _)),
+        "the refusal has a code of its own: {e:?}"
+    );
+    assert!(
+        picket_core::edges::status::view(&c.state, &newer.id)
+            .await
+            .unwrap()
+            .requests
+            .is_empty(),
+        "nothing was requested"
+    );
+    // Asked for as a downgrade, the offer carries the request, which names the release to leave.
+    let req = picket_core::edges::requests::install_now(&c.state, &newer.id, true)
+        .await
+        .unwrap();
+    assert!(
+        eventually(|| async {
+            let cfg = newer.config(None).await.2;
+            cfg["requests"]["install_now"]["downgrade_from"] == "999.0.0"
+                && cfg["requests"]["install_now"]["id"] == req.as_str()
+                && cfg["requests"]["install_now"]["version"] == VERSION
+        })
+        .await
+    );
+    // Once the edge runs another release than the one it was asked to leave, the same request
+    // no longer asks for a downgrade: here core's own release, so there is nothing left to do.
+    let (_ws2b, _) = newer.session(hello("b2b")).await;
+    assert!(
+        eventually(|| async {
+            let cfg = newer.config(None).await.2;
+            cfg["requests"]["install_now"]["id"] == req.as_str()
+                && cfg["requests"]["install_now"].get("downgrade_from").is_none()
+        })
+        .await
+    );
+    let view = picket_core::edges::status::view(&c.state, &newer.id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&view.release_state).unwrap()["relation"],
+        "same"
+    );
+
+    // A current edge: offered its own version (it installs nothing).
+    let cur = FakeEdge::registered(&c, "current").await;
+    let (_ws3, _) = cur.session(hello("b3")).await;
+    assert!(eventually(|| async { cur.config(None).await.2["release"]["version"] == VERSION }).await);
+
+    // An edge on another architecture gets no offer.
+    let arm = FakeEdge::registered(&c, "arm").await;
+    let mut h = hello("b4");
+    h["arch"] = json!("aarch64");
+    let (_ws4, _) = arm.session(h).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(arm.config(None).await.2["release"].is_null());
+
+    // The tarball and its signature are served (immutable, ETag = BLAKE3).
+    let r = old
+        .get(&format!(
+            "/objects/releases/{VERSION}/picket-edge-{VERSION}-x86_64.tar.gz"
+        ))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["etag"], format!("\"{b3}\"").as_str());
+    assert_eq!(r.bytes().await.unwrap().as_ref(), tar.as_slice());
+    let r = old
+        .get(&format!(
+            "/objects/releases/{VERSION}/picket-edge-{VERSION}-x86_64.tar.gz.minisig"
+        ))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(
+        r.text()
+            .await
+            .unwrap()
+            .contains(&format!("picket-edge {VERSION} x86_64"))
+    );
+    assert_eq!(
+        old.get(&format!(
+            "/objects/releases/{VERSION}/picket-edge-{VERSION}-aarch64.tar.gz"
+        ))
+        .await
+        .status(),
+        404
+    );
+
+    // Update with auto_update off: install_now with the offered release's version and BLAKE3.
+    let mut body = c
+        .state
+        .config
+        .model_of(EntityKind::Edge)
+        .await
+        .unwrap()
+        .edges
+        .get(&old.id)
+        .cloned()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .unwrap();
+    body["auto_update"] = json!(false);
+    c.state
+        .config
+        .apply(
+            EntityKind::Edge,
+            Op::Update(old.id.clone(), body),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    let id = picket_core::edges::requests::install_now(&c.state, &old.id, false)
+        .await
+        .unwrap();
+    assert!(
+        eventually(|| async {
+            let cfg = old.config(None).await.2;
+            cfg["release"]["auto_update"] == false
+                && cfg["requests"]["install_now"]["id"] == id.as_str()
+                && cfg["requests"]["install_now"]["blake3"] == b3.as_str()
+                && cfg["requests"]["install_now"]["version"] == VERSION
+        })
+        .await
+    );
+    assert!(
+        !c.state
+            .alerts
+            .get_by_key("release_invalid")
+            .await
+            .unwrap()
+            .is_some_and(|a| a.state == picket_core::alerts::AlertState::Open)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundled_release_failing_its_check_offers_nothing_and_alerts() {
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    // Signed by another key than core's release_keys.
+    write_release(
+        rel.path(),
+        "x86_64",
+        &other.sk,
+        &other.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
+    // Signed by the right key, but its trusted comment names another architecture.
+    write_release(
+        rel.path(),
+        "aarch64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(c.state.edges.releases.offer().is_none());
+    let a = c
+        .state
+        .alerts
+        .get_by_key("release_invalid")
+        .await
+        .unwrap()
+        .expect("release_invalid");
+    assert_eq!(a.state, picket_core::alerts::AlertState::Open);
+    let e = FakeEdge::registered(&c, "e").await;
+    let (_ws, _) = e.session(hello("b1")).await;
+    assert!(e.config(None).await.2["release"].is_null());
+    assert_eq!(
+        e.get(&format!(
+            "/objects/releases/{VERSION}/picket-edge-{VERSION}-x86_64.tar.gz"
+        ))
+        .await
+        .status(),
+        404
+    );
+    assert!(
+        picket_core::edges::requests::install_now(&c.state, &e.id, false)
+            .await
+            .is_err()
+    );
+
+    // A release that passes its check resolves the alert.
+    write_release(
+        rel.path(),
+        "x86_64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
+    write_release(
+        rel.path(),
+        "aarch64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} aarch64"),
+    );
+    c.state.edges.releases.register(&c.state).await.unwrap();
+    assert!(c.state.edges.releases.offer().is_some());
+    let a = c
+        .state
+        .alerts
+        .get_by_key("release_invalid")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.state, picket_core::alerts::AlertState::Resolved);
+}
+
+/// Runs one retention job to its end (heavy lane, P3).
+async fn run_retention(c: &common::Core) {
+    let before = c.state.scheduler.heavy.stats().completed;
+    c.state.scheduler.heavy.submit(
+        picket_core::scheduler::Priority::P3,
+        Box::new(picket_core::retention::RetentionJob::new(c.state.clone(), false)),
+    );
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    while tokio::time::Instant::now() < end {
+        let s = c.state.scheduler.heavy.stats();
+        if s.completed > before && s.queued == 0 && s.running.is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the retention job never finished");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
+    // storage.md §4 names no retention for `edge_releases` (a spec gap; every core upgrade adds
+    // one, README §2 Bounded): `edges::releases::ReleaseRetention` keeps core's own release and
+    // every one a config core may still serve offers, drops the others' rows 72 h after
+    // retention first found nothing offering them (never from `added_at`: a core rollback's own
+    // release is old), then every blob nothing names. A blob another row still names stays.
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    let tar = write_release(
+        rel.path(),
+        "x86_64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    c.state.clock.pin(true);
+    let b3 = picket_api::ids::object_id(&tar);
+    let long_ago = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 30)));
+    let dir = c.state.data_dir.clone();
+    let b3_core = b3.clone();
+    // An earlier core's release, one whose row names the bytes of core's own, and a release blob
+    // no row names (a registration replaced it).
+    let (old_b3, orphan) = c
+        .state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let kind = picket_core::blobs::kind::RELEASE;
+            let old = picket_core::blobs::put(&tx, &dir, kind, b"an older edge release")?;
+            let orphan = picket_core::blobs::put(&tx, &dir, kind, b"a replaced edge release")?;
+            for (version, blob) in [("0.0.1", &old), ("0.0.2", &b3_core)] {
+                tx.execute(
+                    "INSERT INTO edge_releases(version, arch, blob, minisig, added_at) VALUES (?1, 'x86_64', ?2, 'sig', ?3)",
+                    rusqlite::params![version, blob, long_ago],
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>((old, orphan))
+        })
+        .await
+        .unwrap();
+    let e = FakeEdge::registered(&c, "e").await;
+    let (_ws, _) = e.session(hello("b1")).await;
+    let path = |v: &str| format!("/objects/releases/{v}/picket-edge-{v}-x86_64.tar.gz");
+    let versions = || async {
+        c.state
+            .db
+            .read(|conn| {
+                let mut st = conn.prepare("SELECT version FROM edge_releases ORDER BY version")?;
+                let v = st
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok::<_, anyhow::Error>(v)
+            })
+            .await
+            .unwrap()
+    };
+    let stored = |b: &str| {
+        let p = picket_core::blobs::path(&c.state.data_dir, b).unwrap();
+        let (db, b) = (c.state.db.clone(), b.to_string());
+        async move {
+            let row = db
+                .read(move |conn| picket_core::blobs::info(conn, &b))
+                .await
+                .unwrap();
+            (row.is_some(), p.exists())
+        }
+    };
+
+    let backdate = |sql: &'static str| {
+        let db = c.state.db.clone();
+        async move {
+            let at = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(73)));
+            db.write(move |conn| {
+                conn.execute(sql, rusqlite::params![at, VERSION])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    // Nothing offers the older ones, as retention finds now: they stay (and are served) for 72 h
+    // from here, however long ago core began offering its own. The blob no row names goes.
+    backdate("UPDATE edge_releases SET added_at = ?1 WHERE version = ?2").await;
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    assert_eq!(versions().await, vec!["0.0.1", "0.0.2", VERSION]);
+    assert_eq!(stored(&old_b3).await, (true, true));
+    assert_eq!(stored(&orphan).await, (false, false));
+    assert_eq!(e.get(&path("0.0.1")).await.status(), 200);
+
+    // 72 h after they stopped being offered, only core's own rows stay.
+    backdate("UPDATE edge_releases SET unoffered_at = ?1 WHERE version <> ?2").await;
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    assert_eq!(versions().await, vec![VERSION]);
+    assert_eq!(stored(&old_b3).await, (false, false));
+    assert_eq!(stored(&b3).await, (true, true), "core's own release stays");
+    assert_eq!(e.get(&path("0.0.1")).await.status(), 404);
+    let r = e.get(&path(VERSION)).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), tar.as_slice());
+}
+
+/// Core with the signed releases of `versions` (x86_64) in its release directory; it registers
+/// its own (`VERSION`) at start.
+async fn core_with_releases(versions: &[&str]) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    let tars = versions
+        .iter()
+        .map(|v| {
+            write_release_of(
+                rel.path(),
+                v,
+                "x86_64",
+                &kp.sk,
+                &kp.pk,
+                &format!("picket-edge {v} x86_64"),
+            )
+        })
+        .collect();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    c.state.clock.pin(true);
+    (c, rel, tars)
+}
+
+/// Sets `sql` (with `?1` the time 73 h ago) in core.db.
+async fn backdate_73h(c: &common::Core, sql: &'static str) {
+    let at = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(73)));
+    c.state
+        .db
+        .write(move |conn| {
+            conn.execute(sql, [at])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
+fn release_path(v: &str) -> String {
+    format!("/objects/releases/{v}/picket-edge-{v}-x86_64.tar.gz")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_config_gets_the_new_release_and_the_one_it_was_offered_stays() {
+    // #154 (decision record 0131): a config held while a bundle doesn't fit the edge's budget
+    // (bundles.md §2 Budget) holds its policy and bundle targets, not the release offer: across
+    // a core upgrade the edge is offered core's release, and a request to install the previous
+    // one is retired, not left pending. README §2 / storage.md §4 Pins: the release a manifest
+    // core may still serve offers stays (the edge may be acting on it), and its 72 h run from
+    // when none does.
+    const OLD: &str = "0.0.1";
+    let (c, _rel, tars) = core_with_releases(&[OLD, VERSION]).await;
+    // The core before the upgrade offered OLD, and the edge was asked to install it now.
+    c.state
+        .edges
+        .releases
+        .register_version(&c.state, OLD)
+        .await
+        .unwrap();
+    let e = FakeEdge::registered(&c, "e").await;
+    let (mut ws, _) = e.session(hello("b1")).await;
+    // The edge runs this core's release, so asking for the previous one is a downgrade.
+    picket_core::edges::requests::install_now(&c.state, &e.id, true)
+        .await
+        .unwrap();
+    common::bundles::save(&c, "manual-block", "||blocked.example^\n").await;
+    let head = common::bundles::build(&c, "block-common").await.unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let held = c.state.edges.publisher.current(&e.id).unwrap();
+    assert_eq!(held.manifest.release.as_ref().unwrap().version, OLD);
+    assert_eq!(held.manifest.requests.install_now.as_ref().map(|r| r.version.as_str()), Some(OLD));
+    // The edge fetches it: what it names is pinned.
+    let (_, etag, cfg) = e.config(None).await;
+    assert_eq!(etag.as_deref(), Some(held.id.as_str()));
+    assert_eq!(cfg["requests"]["install_now"]["version"], OLD);
+    // The edge's budget falls below the bundle it runs: its config holds.
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.edge_mem_bytes', 20971520) WHERE head_id = ?1",
+                [head],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let set_budget = |mib: u32| {
+        let st = c.state.clone();
+        let id = e.id.clone();
+        async move {
+            let m = st.config.model().await.unwrap();
+            let mut def = m.edges.get(&id).unwrap().clone();
+            def.settings.bundle_budget_mib = mib;
+            let body = serde_json::to_value(&def).unwrap();
+            st.config
+                .apply(EntityKind::Edge, Op::Update(id.clone(), body), Actor::cli(), None)
+                .await
+                .unwrap();
+        }
+    };
+    set_budget(16).await;
+    // The upgrade: core registers its own release. The config and its bundles hold; the offer
+    // is core's release, and the downgrade request for OLD can't apply any more.
+    c.state.edges.releases.register(&c.state).await.unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let now = c.state.edges.publisher.current(&e.id).unwrap();
+    assert_eq!(now.config_id, held.config_id, "the config holds");
+    assert_eq!(now.manifest.bundles, held.manifest.bundles, "its bundles hold");
+    assert_eq!(now.manifest.release.as_ref().unwrap().version, VERSION);
+    assert!(now.manifest.requests.install_now.is_none());
+    let view = picket_core::edges::status::view(&c.state, &e.id).await.unwrap();
+    let req = view.requests.iter().find(|r| r.kind == "install_now").unwrap();
+    assert_eq!(req.state, picket_core::edges::requests::RequestState::Retired);
+    assert_eq!(req.retired_reason.as_deref(), Some("release_not_offered"));
+
+    // 73 h after core began offering its own release (a core rollback's own rows are as old),
+    // OLD is still served: the manifest the edge fetched last offers it.
+    backdate_73h(&c, "UPDATE edge_releases SET added_at = ?1").await;
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    let r = e.get(&release_path(OLD)).await;
+    assert_eq!(r.status(), 200, "the release the edge's last manifest offers");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), tars[0].as_slice());
+
+    // The edge fetches the new manifest and reports running what it names: nothing it may act
+    // on offers OLD from here, so OLD stays 72 h more, then goes.
+    let (_, _, cfg) = e.config(None).await;
+    assert_eq!(cfg["release"]["version"], VERSION);
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["have"] = json!({"config": [now.config_id], "fetched": now.id});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let unoffered = || async {
+        let db = c.state.db.clone();
+        db.read(move |conn| {
+            Ok::<_, anyhow::Error>(conn.query_row(
+                "SELECT count(*) FROM edge_releases WHERE version = ?1 AND unoffered_at IS NOT NULL",
+                [OLD],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap()
+    };
+    assert!(
+        eventually(|| async {
+            run_retention(&c).await;
+            unoffered().await > 0
+        })
+        .await
+    );
+    assert_eq!(
+        e.get(&release_path(OLD)).await.status(),
+        200,
+        "just stopped being offered"
+    );
+    backdate_73h(
+        &c,
+        "UPDATE edge_releases SET unoffered_at = ?1 WHERE unoffered_at IS NOT NULL",
+    )
+    .await;
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    assert_eq!(e.get(&release_path(OLD)).await.status(), 404);
+    assert_eq!(e.get(&release_path(VERSION)).await.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
+    // storage.md §1–§4: blobs are deduplicated by hash and keep the kind they were first
+    // registered with, so a release's bytes a feed downloaded first (even a rejected run) are a
+    // `download` blob. The release is served all the same (its `edge_releases` row names the
+    // blob), and its blob stays while any row names it.
+    const OLD: &str = "0.0.1";
+    let (c, _rel, tars) = core_with_releases(&[OLD, VERSION]).await;
+    // Start-up's feed runs and builds first (they register blobs and runs of their own).
+    common::settled(&c).await;
+    let (dir, tar) = (c.state.data_dir.clone(), tars[0].clone());
+    let b3 = c
+        .state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let b3 = picket_core::blobs::put(&tx, &dir, picket_core::blobs::kind::DOWNLOAD, &tar)?;
+            tx.execute(
+                "INSERT INTO feed_runs(feed_id, downloaded_at, status, blob, error)
+                 VALUES ('manual-block', ?2, 'rejected', ?1, 'not a list')",
+                rusqlite::params![b3, picket_core::util::now_ts()],
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(b3)
+        })
+        .await
+        .unwrap();
+    c.state
+        .edges
+        .releases
+        .register_version(&c.state, OLD)
+        .await
+        .unwrap();
+    let e = FakeEdge::registered(&c, "e").await;
+    let (mut ws, _) = e.session(hello("b1")).await;
+    assert!(eventually(|| async { e.config(None).await.2["release"]["version"] == OLD }).await);
+    let r = e.get(&release_path(OLD)).await;
+    assert_eq!(r.status(), 200, "the offered release, whatever kind its blob has");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), tars[0].as_slice());
+
+    // Core moves on; 72 h later OLD's rows go, but the feed run still names the bytes.
+    c.state.edges.releases.register(&c.state).await.unwrap();
+    assert!(eventually(|| async { e.config(None).await.2["release"]["version"] == VERSION }).await);
+    let p = c.state.edges.publisher.current(&e.id).unwrap();
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["have"] = json!({"config": [p.config_id], "fetched": p.id});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let rows = || async {
+        c.state
+            .db
+            .read(|conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT count(*) FROM edge_pins WHERE kind = 'config'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert!(eventually(|| async { rows().await == 1 }).await);
+    run_retention(&c).await;
+    backdate_73h(
+        &c,
+        "UPDATE edge_releases SET unoffered_at = ?1 WHERE unoffered_at IS NOT NULL",
+    )
+    .await;
+    let b = b3.clone();
+    let at = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(73)));
+    c.state
+        .db
+        .write(move |conn| {
+            conn.execute("UPDATE blobs SET created_at = ?1 WHERE blake3 = ?2", [at, b])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    assert_eq!(e.get(&release_path(OLD)).await.status(), 404);
+    let p = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
+    let b = b3.clone();
+    let row = c
+        .state
+        .db
+        .read(move |conn| picket_core::blobs::info(conn, &b))
+        .await
+        .unwrap();
+    assert!(row.is_some() && p.exists(), "the feed run still names it");
+}
+
+/// The status of `GET /objects/releases/<version>/picket-edge-<version>-<arch>.tar.gz[suffix]`.
+async fn release_status(e: &FakeEdge, version: &str, arch: &str, suffix: &str) -> u16 {
+    e.get(&format!(
+        "/objects/releases/{version}/picket-edge-{version}-{arch}.tar.gz{suffix}"
+    ))
+    .await
+    .status()
+    .as_u16()
+}
+
+/// `edge_releases` rows of `version`.
+async fn release_rows(c: &common::Core, version: &str) -> i64 {
+    let v = version.to_string();
+    c.state
+        .db
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT count(*) FROM edge_releases WHERE version = ?1",
+                [v],
+                |r| r.get(0),
+            )
+            .map_err(anyhow::Error::from)
+        })
+        .await
+        .unwrap()
+}
+
+/// #197, the publication boundary: a release one architecture of which fails its check
+/// registers none of it. The architecture that passed isn't downloadable either, a row an earlier
+/// start registered goes with it (what downloads resolve agrees with "no release offered" and
+/// `release_invalid`), another version's rows stay, and a retry that passes registers every
+/// architecture at once; one the directory no longer holds goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_failing_on_one_architecture_registers_none_of_it() {
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    for arch in ["x86_64", "aarch64"] {
+        write_release(rel.path(), arch, &kp.sk, &kp.pk, &format!("picket-edge {VERSION} {arch}"));
+    }
+    const OLD: &str = "0.0.9";
+    write_release_of(rel.path(), OLD, "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {OLD} x86_64"));
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let e = FakeEdge::registered(&c, "e").await;
+    let (_ws, _) = e.session(hello("b1")).await;
+    // An earlier start's valid registration, and another version's.
+    let releases = &c.state.edges.releases;
+    assert!(releases.register_version(&c.state, OLD).await.unwrap().is_some());
+    let offer = releases.register(&c.state).await.unwrap().expect("offered");
+    assert_eq!(offer.tarballs.len(), 2);
+    for arch in ["x86_64", "aarch64"] {
+        assert_eq!(release_status(&e, VERSION, arch, "").await, 200, "{arch}");
+    }
+
+    // aarch64 is now signed by another key: nothing of the release is registered.
+    write_release(rel.path(), "aarch64", &other.sk, &other.pk, &format!("picket-edge {VERSION} aarch64"));
+    assert!(releases.register(&c.state).await.unwrap().is_none());
+    assert!(releases.offer().is_none());
+    let a = c.state.alerts.get_by_key("release_invalid").await.unwrap().expect("raised");
+    assert_eq!(a.state, picket_core::alerts::AlertState::Open);
+    for arch in ["x86_64", "aarch64"] {
+        for suffix in ["", ".minisig"] {
+            assert_eq!(release_status(&e, VERSION, arch, suffix).await, 404, "{arch}{suffix}");
+        }
+    }
+    assert_eq!(release_rows(&c, VERSION).await, 0);
+    assert!(eventually(|| async { e.config(None).await.2["release"].is_null() }).await);
+    // Another version's registration is no part of this one.
+    assert_eq!(release_status(&e, OLD, "x86_64", "").await, 200);
+
+    // A retry that passes registers all of it and resolves the alert.
+    write_release(rel.path(), "aarch64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} aarch64"));
+    let offer = releases.register(&c.state).await.unwrap().expect("offered");
+    assert_eq!(offer.tarballs.len(), 2);
+    for arch in ["x86_64", "aarch64"] {
+        assert_eq!(release_status(&e, VERSION, arch, "").await, 200, "{arch}");
+    }
+    let a = c.state.alerts.get_by_key("release_invalid").await.unwrap().unwrap();
+    assert_eq!(a.state, picket_core::alerts::AlertState::Resolved);
+
+    // An architecture the directory no longer holds isn't offered or downloadable.
+    let d = rel.path().join(VERSION);
+    let name = format!("picket-edge-{VERSION}-aarch64.tar.gz");
+    std::fs::remove_file(d.join(&name)).unwrap();
+    std::fs::remove_file(d.join(format!("{name}.minisig"))).unwrap();
+    let offer = releases.register(&c.state).await.unwrap().expect("offered");
+    assert_eq!(offer.tarballs.keys().collect::<Vec<_>>(), ["x86_64"]);
+    assert_eq!(release_status(&e, VERSION, "aarch64", "").await, 404);
+    assert_eq!(release_rows(&c, VERSION).await, 1);
+}
+
+/// #197, failure cleanup: a failed candidate's files no blob row names (one an interrupted
+/// registration copied in before its commit, and an interrupted copy's staging file) are removed;
+/// one another object registered stays. Retention removes a release blob's file before its row,
+/// so a file it can't remove keeps its row and goes on a later run.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
+    use picket_core::retention::RetentionHook as _;
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    let tar = write_release(rel.path(), "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} x86_64"));
+    write_release(rel.path(), "aarch64", &other.sk, &other.pk, &format!("picket-edge {VERSION} aarch64"));
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let releases = &c.state.edges.releases;
+    let b3 = picket_api::ids::object_id(&tar);
+    let blob = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
+    let place = || {
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, &tar).unwrap();
+    };
+    // What a registration interrupted before its commit left: the file in the store, no row,
+    // and a staging file of a copy interrupted two hours ago.
+    place();
+    let staging = c.state.data_dir.join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let stale = staging.join(format!("blob-{}-0123456789abcdef.tmp", &b3[..16]));
+    let fresh = staging.join(format!("blob-{}-fedcba9876543210.tmp", &b3[..16]));
+    for f in [&stale, &fresh] {
+        std::fs::write(f, b"partial").unwrap();
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
+    assert!(releases.register(&c.state).await.unwrap().is_none());
+    assert!(!blob.exists(), "a failed candidate's unnamed file goes");
+    assert!(!stale.exists(), "an interrupted copy's staging file goes");
+    assert!(fresh.exists(), "a copy that may still run keeps its file");
+
+    // The same bytes registered by another object stay.
+    place();
+    let b = b3.clone();
+    c.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            picket_core::blobs::register(&tx, &b, picket_core::blobs::kind::DOWNLOAD, 1)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    assert!(releases.register(&c.state).await.unwrap().is_none());
+    assert!(blob.exists(), "another object's blob stays");
+
+    // Retention: a release blob nothing names whose file can't be removed (here a directory in
+    // its place) keeps its row until a later run removes the file.
+    let gone = picket_api::ids::object_id(b"an unreferenced release blob");
+    let p = picket_core::blobs::path(&c.state.data_dir, &gone).unwrap();
+    std::fs::create_dir_all(&p).unwrap();
+    let g = gone.clone();
+    c.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            picket_core::blobs::register(&tx, &g, picket_core::blobs::kind::RELEASE, 1)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let known = || async {
+        let g = gone.clone();
+        c.state
+            .db
+            .read(move |conn| picket_core::blobs::info(conn, &g))
+            .await
+            .unwrap()
+            .is_some()
+    };
+    let hook = picket_core::edges::releases::ReleaseRetention;
+    while hook.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    assert!(known().await, "a file that can't be removed keeps its row");
+    std::fs::remove_dir(&p).unwrap();
+    std::fs::write(&p, b"x").unwrap();
+    while hook.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    assert!(!known().await);
+    assert!(!p.exists());
+}
+
+/// A registration interrupted by a crash before its commit leaves a release file no blob row
+/// names; a core upgraded meanwhile offers another release, so its own cleanup never meets those
+/// bytes. Every start removes the store's files no row names before anything writes blobs; a
+/// registered file stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_removes_blob_files_no_row_names() {
+    let (dir, _init, _w, _e) = common::init_dir();
+    common::set_settings(dir.path(), json!({"web": {"tls": "off"}}));
+    let place = |bytes: &[u8]| {
+        let p = picket_core::blobs::path(dir.path(), &picket_api::ids::object_id(bytes)).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+        p
+    };
+    let orphan = place(b"the release of an interrupted registration");
+    let kept = place(b"a manual file");
+    {
+        let opts = picket_core::db::DbOptions::core(dir.path());
+        let mut db = picket_core::db::open_connection(&opts, 1024).unwrap();
+        let tx = db.transaction().unwrap();
+        let b3 = picket_api::ids::object_id(b"a manual file");
+        picket_core::blobs::register(&tx, &b3, picket_core::blobs::kind::MANUAL_FILE, 13).unwrap();
+        tx.commit().unwrap();
+    }
+    let stop = tokio_util::sync::CancellationToken::new();
+    let opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        any_port: true,
+        clock_synced: Some(true),
+        disk_watch: false,
+        ..Default::default()
+    };
+    let mut tries = 0;
+    let _core = loop {
+        match picket_core::run::start_with(dir.path(), stop.clone(), opts.clone()).await {
+            Err(e) if e.code == picket_core::error::EXIT_IN_USE && tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            r => break r.unwrap(),
+        }
+    };
+    assert!(!orphan.exists(), "a file no row names goes at start");
+    assert!(kept.exists(), "a registered file stays");
+    stop.cancel();
+}

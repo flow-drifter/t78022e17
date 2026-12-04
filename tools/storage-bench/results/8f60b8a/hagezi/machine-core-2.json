@@ -1,0 +1,695 @@
+{
+  "build_commit": "31327c8b82e579638b5bd4537e00c0796bfd2be5",
+  "checkout_commit": "8b327a7fd82acb6e7bf5c4a58c9d5a1749ac9be1",
+  "build_command": "CARGO_BUILD_JOBS=1 cargo build --release --locked --manifest-path tools/storage-bench/Cargo.toml",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5\n",
+  "product_commit": "8f60b8a9aeb16be06735918c0729054adb9d48d7",
+  "command": [
+    "./work/272/storage-target/release/storage-bench",
+    "run",
+    "--layout",
+    "core",
+    "--workload",
+    "./work/272/storage/workloads/hagezi",
+    "--dir",
+    "./work/272/storage/stores/hagezi.jnLYPGPi",
+    "--out",
+    "./tools/storage-bench/results/8f60b8a/hagezi/core-2.json"
+  ],
+  "started_utc": "2026-12-03T16:52:53Z",
+  "kernel": "6.18.64",
+  "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "online_cpus": 5,
+  "affinity_cpus": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "cpu_max": "400000 100000",
+  "memory_max": "17179869184",
+  "meminfo": "MemTotal:       18440076 kB\nMemFree:        13580828 kB\nMemAvailable:   17549252 kB\nBuffers:           13004 kB\nCached:          4135620 kB\nSwapCached:            0 kB\nActive:          3480508 kB\nInactive:         706932 kB\nActive(anon):        316 kB\nInactive(anon):    68608 kB\nActive(file):    3480192 kB\nInactive(file):   638324 kB\nUnevictable:       29944 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nDirty:              1744 kB\nWriteback:             0 kB\nAnonPages:         68788 kB\nMapped:            96320 kB\nShmem:               220 kB\nKReclaimable:     201920 kB\nSlab:             261596 kB\nSReclaimable:     201920 kB\nSUnreclaim:        59676 kB\nKernelStack:        2872 kB\nPageTables:         3456 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:     9220036 kB\nCommitted_AS:     616576 kB\nVmallocTotal:   34359738367 kB\nVmallocUsed:        5192 kB\nVmallocChunk:          0 kB\nPercpu:             1368 kB\nAnonHugePages:         0 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nBalloon:               0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\nDirectMap4k:      126976 kB\nDirectMap2M:    13105152 kB\nDirectMap1G:    26214400 kB",
+  "cpu_stat_before": "usage_usec 11155029204\nuser_usec 9715130342\nsystem_usec 1439898862\nnice_usec 0\nnr_periods 71503\nnr_throttled 3787\nthrottled_usec 46034502\nnr_bursts 0\nburst_usec 0",
+  "processes_before": "    PID COMMAND         %CPU %MEM\n  43602 python          12.0  0.0\n  43398 storage-bench    3.1  0.0\n  43572 bash             0.2  0.0\n    641 codex            0.1  0.1\n  43389 python           0.1  0.0\n    335 containerd       0.1  0.1\n    289 dockerd          0.0  0.2\n  19274 cargo            0.0  0.0\n    656 cloud-agent-bro  0.0  0.0\n    280 slirp4netns      0.0  0.0\n      1 tail             0.0  0.0\n    665 cloud-agent-mcp  0.0  0.0\n    257 exe              0.0  0.0\n    246 rootlesskit      0.0  0.0\n      2 cloud-agent-log  0.0  0.0\n    663 sites-preview    0.0  0.0\n    216 runuser          0.0  0.0\n      3 caas-prefix-tra  0.0  0.0\n    654 cloud-agent-des  0.0  0.0\n    655 cloud-agent-log  0.0  0.0\n    664 cloud-agent-log  0.0  0.0\n    750 sshd             0.0  0.0\n    802 git              0.0  0.0\n    830 git              0.0  0.0\n   5657 git              0.0  0.0\n   6698 git              0.0  0.0\n  17060 git              0.0  0.0\n  25956 git              0.0  0.0\n  31532 sleep            0.0  0.0\n  34966 git              0.0  0.0\n  36798 git              0.0  0.0\n  43342 bash             0.0  0.0\n  43561 git              0.0  0.0\n  43585 bash             0.0  0.0\n  43598 bash             0.0  0.0\n  43610 ps               0.0  0.0\n",
+  "binary_sha256": "22eab6c06c8a1e218d8e6f861eb946281a64f0b6ba577dc076536e2ffd5ee3d9",
+  "env": {
+    "BENCH_SORT_PACK": "",
+    "BENCH_SQL_CHUNK": "",
+    "BENCH_REGISTRY": "",
+    "RUSTFLAGS": "-C link-arg=-fuse-ld=lld",
+    "CARGO_BUILD_JOBS": "2"
+  },
+  "ticks_per_second": 100,
+  "sampling_note": "1 s /proc/stat busy CPU less benchmark process CPU. Phase windows end at stderr completion lines; starts use reported elapsed time. Boundary and short-phase estimates are approximate. >0.25 foreign cores marks contention; tails are upper bounds.",
+  "exit_code": 0,
+  "cpu_stat_after": "usage_usec 11251997759\nuser_usec 9800908409\nsystem_usec 1451089349\nnice_usec 0\nnr_periods 72462\nnr_throttled 3787\nthrottled_usec 46034502\nnr_bursts 0\nburst_usec 0",
+  "samples": [
+    {
+      "monotonic_s": 7749.511703376,
+      "busy_ticks": 1161581,
+      "process_ticks": 0,
+      "loadavg": "0.22 0.26 0.82 2/190 43611"
+    },
+    {
+      "monotonic_s": 7750.51265652,
+      "busy_ticks": 1161686,
+      "process_ticks": 100,
+      "loadavg": "0.22 0.26 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7751.513073645,
+      "busy_ticks": 1161791,
+      "process_ticks": 201,
+      "loadavg": "0.28 0.27 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7752.513483425,
+      "busy_ticks": 1161896,
+      "process_ticks": 302,
+      "loadavg": "0.28 0.27 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7753.52074031,
+      "busy_ticks": 1162001,
+      "process_ticks": 404,
+      "loadavg": "0.28 0.27 0.82 4/193 43614"
+    },
+    {
+      "monotonic_s": 7754.525043662,
+      "busy_ticks": 1162108,
+      "process_ticks": 505,
+      "loadavg": "0.28 0.27 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7755.528401554,
+      "busy_ticks": 1162213,
+      "process_ticks": 606,
+      "loadavg": "0.28 0.27 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7756.535288488,
+      "busy_ticks": 1162319,
+      "process_ticks": 710,
+      "loadavg": "0.34 0.28 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7757.53695124,
+      "busy_ticks": 1162432,
+      "process_ticks": 809,
+      "loadavg": "0.34 0.28 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7758.537410061,
+      "busy_ticks": 1162543,
+      "process_ticks": 911,
+      "loadavg": "0.34 0.28 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7759.542556177,
+      "busy_ticks": 1162653,
+      "process_ticks": 1013,
+      "loadavg": "0.34 0.28 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7760.543935948,
+      "busy_ticks": 1162759,
+      "process_ticks": 1114,
+      "loadavg": "0.34 0.28 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7761.544343593,
+      "busy_ticks": 1162863,
+      "process_ticks": 1215,
+      "loadavg": "0.39 0.29 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7762.54472662,
+      "busy_ticks": 1162968,
+      "process_ticks": 1317,
+      "loadavg": "0.39 0.29 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7763.546037513,
+      "busy_ticks": 1163072,
+      "process_ticks": 1417,
+      "loadavg": "0.39 0.29 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7764.550477568,
+      "busy_ticks": 1163177,
+      "process_ticks": 1519,
+      "loadavg": "0.39 0.29 0.82 2/193 43614"
+    },
+    {
+      "monotonic_s": 7765.554902187,
+      "busy_ticks": 1163283,
+      "process_ticks": 1622,
+      "loadavg": "0.39 0.29 0.82 3/193 43614"
+    },
+    {
+      "monotonic_s": 7766.555926681,
+      "busy_ticks": 1163383,
+      "process_ticks": 1719,
+      "loadavg": "0.44 0.31 0.82 2/193 43616"
+    },
+    {
+      "monotonic_s": 7767.56834154,
+      "busy_ticks": 1163494,
+      "process_ticks": 1822,
+      "loadavg": "0.44 0.31 0.82 2/193 43616"
+    },
+    {
+      "monotonic_s": 7768.569034617,
+      "busy_ticks": 1163598,
+      "process_ticks": 1923,
+      "loadavg": "0.44 0.31 0.82 2/193 43616"
+    },
+    {
+      "monotonic_s": 7769.572628517,
+      "busy_ticks": 1163700,
+      "process_ticks": 2023,
+      "loadavg": "0.44 0.31 0.82 2/193 43616"
+    },
+    {
+      "monotonic_s": 7770.581088168,
+      "busy_ticks": 1163805,
+      "process_ticks": 2126,
+      "loadavg": "0.44 0.31 0.82 2/193 43616"
+    },
+    {
+      "monotonic_s": 7771.582208756,
+      "busy_ticks": 1163911,
+      "process_ticks": 2226,
+      "loadavg": "0.48 0.32 0.82 3/194 43616"
+    },
+    {
+      "monotonic_s": 7772.582606186,
+      "busy_ticks": 1164014,
+      "process_ticks": 2327,
+      "loadavg": "0.48 0.32 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7773.583129298,
+      "busy_ticks": 1164116,
+      "process_ticks": 2428,
+      "loadavg": "0.48 0.32 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7774.583615666,
+      "busy_ticks": 1164217,
+      "process_ticks": 2528,
+      "loadavg": "0.48 0.32 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7775.587598567,
+      "busy_ticks": 1164322,
+      "process_ticks": 2628,
+      "loadavg": "0.48 0.32 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7776.588120973,
+      "busy_ticks": 1164441,
+      "process_ticks": 2729,
+      "loadavg": "0.53 0.33 0.82 3/194 43616"
+    },
+    {
+      "monotonic_s": 7777.588641024,
+      "busy_ticks": 1164544,
+      "process_ticks": 2830,
+      "loadavg": "0.53 0.33 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7778.593124543,
+      "busy_ticks": 1164648,
+      "process_ticks": 2933,
+      "loadavg": "0.53 0.33 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7779.605920655,
+      "busy_ticks": 1164755,
+      "process_ticks": 3035,
+      "loadavg": "0.53 0.33 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7780.611840954,
+      "busy_ticks": 1164862,
+      "process_ticks": 3138,
+      "loadavg": "0.53 0.33 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7781.612732805,
+      "busy_ticks": 1164966,
+      "process_ticks": 3239,
+      "loadavg": "0.56 0.34 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7782.616371717,
+      "busy_ticks": 1165070,
+      "process_ticks": 3338,
+      "loadavg": "0.56 0.34 0.82 2/194 43616"
+    },
+    {
+      "monotonic_s": 7783.618470855,
+      "busy_ticks": 1165162,
+      "process_ticks": 3428,
+      "loadavg": "0.56 0.34 0.82 2/192 43618"
+    },
+    {
+      "monotonic_s": 7784.625325388,
+      "busy_ticks": 1165275,
+      "process_ticks": 3528,
+      "loadavg": "0.56 0.34 0.82 2/194 43620"
+    },
+    {
+      "monotonic_s": 7785.633411957,
+      "busy_ticks": 1165381,
+      "process_ticks": 3631,
+      "loadavg": "0.56 0.34 0.82 2/194 43620"
+    },
+    {
+      "monotonic_s": 7786.639975572,
+      "busy_ticks": 1165489,
+      "process_ticks": 3732,
+      "loadavg": "0.60 0.35 0.83 2/194 43620"
+    },
+    {
+      "monotonic_s": 7787.650287768,
+      "busy_ticks": 1165593,
+      "process_ticks": 3835,
+      "loadavg": "0.60 0.35 0.83 2/194 43620"
+    },
+    {
+      "monotonic_s": 7788.651976354,
+      "busy_ticks": 1165697,
+      "process_ticks": 3935,
+      "loadavg": "0.60 0.35 0.83 2/195 43620"
+    },
+    {
+      "monotonic_s": 7789.652819937,
+      "busy_ticks": 1165801,
+      "process_ticks": 4036,
+      "loadavg": "0.60 0.35 0.83 2/195 43620"
+    },
+    {
+      "monotonic_s": 7790.657555529,
+      "busy_ticks": 1165905,
+      "process_ticks": 4137,
+      "loadavg": "0.60 0.35 0.83 2/195 43620"
+    },
+    {
+      "monotonic_s": 7791.658319597,
+      "busy_ticks": 1166006,
+      "process_ticks": 4238,
+      "loadavg": "0.63 0.36 0.83 2/195 43620"
+    },
+    {
+      "monotonic_s": 7792.665437841,
+      "busy_ticks": 1166114,
+      "process_ticks": 4340,
+      "loadavg": "0.63 0.36 0.83 2/195 43620"
+    },
+    {
+      "monotonic_s": 7793.66684579,
+      "busy_ticks": 1166217,
+      "process_ticks": 4441,
+      "loadavg": "0.63 0.36 0.83 2/195 43620"
+    },
+    {
+      "monotonic_s": 7794.668276083,
+      "busy_ticks": 1166327,
+      "process_ticks": 4543,
+      "loadavg": "0.63 0.36 0.83 2/195 43624"
+    },
+    {
+      "monotonic_s": 7795.668784936,
+      "busy_ticks": 1166430,
+      "process_ticks": 4644,
+      "loadavg": "0.63 0.36 0.83 2/195 43624"
+    },
+    {
+      "monotonic_s": 7796.669875797,
+      "busy_ticks": 1166535,
+      "process_ticks": 4745,
+      "loadavg": "0.66 0.37 0.83 2/195 43624"
+    },
+    {
+      "monotonic_s": 7797.670429603,
+      "busy_ticks": 1166633,
+      "process_ticks": 4841,
+      "loadavg": "0.66 0.37 0.83 1/194 43624"
+    },
+    {
+      "monotonic_s": 7798.67406323,
+      "busy_ticks": 1166736,
+      "process_ticks": 4937,
+      "loadavg": "0.66 0.37 0.83 2/195 43626"
+    },
+    {
+      "monotonic_s": 7799.674604373,
+      "busy_ticks": 1166833,
+      "process_ticks": 5033,
+      "loadavg": "0.66 0.37 0.83 2/195 43628"
+    },
+    {
+      "monotonic_s": 7800.679247969,
+      "busy_ticks": 1166938,
+      "process_ticks": 5134,
+      "loadavg": "0.66 0.37 0.83 2/195 43628"
+    },
+    {
+      "monotonic_s": 7801.680045085,
+      "busy_ticks": 1167042,
+      "process_ticks": 5236,
+      "loadavg": "0.69 0.39 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7802.686695806,
+      "busy_ticks": 1167146,
+      "process_ticks": 5336,
+      "loadavg": "0.69 0.39 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7803.687254478,
+      "busy_ticks": 1167249,
+      "process_ticks": 5437,
+      "loadavg": "0.69 0.39 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7804.691533178,
+      "busy_ticks": 1167355,
+      "process_ticks": 5538,
+      "loadavg": "0.69 0.39 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7805.692318321,
+      "busy_ticks": 1167458,
+      "process_ticks": 5640,
+      "loadavg": "0.69 0.39 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7806.699192517,
+      "busy_ticks": 1167563,
+      "process_ticks": 5741,
+      "loadavg": "0.71 0.40 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7807.699803126,
+      "busy_ticks": 1167665,
+      "process_ticks": 5843,
+      "loadavg": "0.71 0.40 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7808.707099601,
+      "busy_ticks": 1167768,
+      "process_ticks": 5944,
+      "loadavg": "0.71 0.40 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7809.713190113,
+      "busy_ticks": 1167885,
+      "process_ticks": 6051,
+      "loadavg": "0.71 0.40 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7810.713893254,
+      "busy_ticks": 1167987,
+      "process_ticks": 6152,
+      "loadavg": "0.71 0.40 0.83 2/196 43628"
+    },
+    {
+      "monotonic_s": 7811.719778019,
+      "busy_ticks": 1168100,
+      "process_ticks": 6255,
+      "loadavg": "0.82 0.42 0.84 2/195 43628"
+    },
+    {
+      "monotonic_s": 7812.736145994,
+      "busy_ticks": 1168207,
+      "process_ticks": 6350,
+      "loadavg": "0.82 0.42 0.84 3/195 43630"
+    },
+    {
+      "monotonic_s": 7813.737024258,
+      "busy_ticks": 1168308,
+      "process_ticks": 6447,
+      "loadavg": "0.82 0.42 0.84 2/193 43630"
+    },
+    {
+      "monotonic_s": 7814.737882388,
+      "busy_ticks": 1168409,
+      "process_ticks": 6546,
+      "loadavg": "0.82 0.42 0.84 2/193 43630"
+    },
+    {
+      "monotonic_s": 7815.738326798,
+      "busy_ticks": 1168514,
+      "process_ticks": 6647,
+      "loadavg": "0.82 0.42 0.84 2/193 43630"
+    },
+    {
+      "monotonic_s": 7816.755156631,
+      "busy_ticks": 1168625,
+      "process_ticks": 6747,
+      "loadavg": "0.83 0.43 0.84 3/193 43630"
+    },
+    {
+      "monotonic_s": 7817.760456338,
+      "busy_ticks": 1168730,
+      "process_ticks": 6848,
+      "loadavg": "0.83 0.43 0.84 2/193 43630"
+    },
+    {
+      "monotonic_s": 7818.761362391,
+      "busy_ticks": 1168832,
+      "process_ticks": 6948,
+      "loadavg": "0.83 0.43 0.84 2/193 43630"
+    },
+    {
+      "monotonic_s": 7819.767938212,
+      "busy_ticks": 1168935,
+      "process_ticks": 7048,
+      "loadavg": "0.83 0.43 0.84 2/193 43630"
+    },
+    {
+      "monotonic_s": 7820.768913599,
+      "busy_ticks": 1169036,
+      "process_ticks": 7148,
+      "loadavg": "0.83 0.43 0.84 2/193 43630"
+    },
+    {
+      "monotonic_s": 7821.772508862,
+      "busy_ticks": 1169141,
+      "process_ticks": 7249,
+      "loadavg": "0.85 0.44 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7822.776669013,
+      "busy_ticks": 1169246,
+      "process_ticks": 7351,
+      "loadavg": "0.85 0.44 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7823.782663131,
+      "busy_ticks": 1169351,
+      "process_ticks": 7453,
+      "loadavg": "0.85 0.44 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7824.783525098,
+      "busy_ticks": 1169456,
+      "process_ticks": 7554,
+      "loadavg": "0.85 0.44 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7825.783993839,
+      "busy_ticks": 1169557,
+      "process_ticks": 7656,
+      "loadavg": "0.85 0.44 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7826.790114105,
+      "busy_ticks": 1169663,
+      "process_ticks": 7758,
+      "loadavg": "0.86 0.45 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7827.790887305,
+      "busy_ticks": 1169772,
+      "process_ticks": 7861,
+      "loadavg": "0.86 0.45 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7828.791671045,
+      "busy_ticks": 1169882,
+      "process_ticks": 7962,
+      "loadavg": "0.86 0.45 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7829.797870547,
+      "busy_ticks": 1169992,
+      "process_ticks": 8066,
+      "loadavg": "0.86 0.45 0.84 3/195 43632"
+    },
+    {
+      "monotonic_s": 7830.798603668,
+      "busy_ticks": 1170095,
+      "process_ticks": 8167,
+      "loadavg": "0.86 0.45 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7831.803726519,
+      "busy_ticks": 1170201,
+      "process_ticks": 8270,
+      "loadavg": "0.87 0.46 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7832.809716412,
+      "busy_ticks": 1170319,
+      "process_ticks": 8372,
+      "loadavg": "0.87 0.46 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7833.812975349,
+      "busy_ticks": 1170451,
+      "process_ticks": 8474,
+      "loadavg": "0.87 0.46 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7834.824192598,
+      "busy_ticks": 1170562,
+      "process_ticks": 8578,
+      "loadavg": "0.87 0.46 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7835.832382638,
+      "busy_ticks": 1170671,
+      "process_ticks": 8681,
+      "loadavg": "0.87 0.46 0.84 2/195 43632"
+    },
+    {
+      "monotonic_s": 7836.833064832,
+      "busy_ticks": 1170778,
+      "process_ticks": 8783,
+      "loadavg": "0.96 0.49 0.85 2/195 43632"
+    },
+    {
+      "monotonic_s": 7837.833419394,
+      "busy_ticks": 1170879,
+      "process_ticks": 8885,
+      "loadavg": "0.96 0.49 0.85 2/195 43632"
+    },
+    {
+      "monotonic_s": 7838.833819044,
+      "busy_ticks": 1170983,
+      "process_ticks": 8985,
+      "loadavg": "0.96 0.49 0.85 2/195 43632"
+    },
+    {
+      "monotonic_s": 7839.834240029,
+      "busy_ticks": 1171072,
+      "process_ticks": 9071,
+      "loadavg": "0.96 0.49 0.85 2/195 43636"
+    },
+    {
+      "monotonic_s": 7840.834667147,
+      "busy_ticks": 1171177,
+      "process_ticks": 9172,
+      "loadavg": "0.96 0.49 0.85 2/195 43636"
+    },
+    {
+      "monotonic_s": 7841.84230244,
+      "busy_ticks": 1171284,
+      "process_ticks": 9274,
+      "loadavg": "0.96 0.50 0.85 2/195 43636"
+    },
+    {
+      "monotonic_s": 7842.843227176,
+      "busy_ticks": 1171379,
+      "process_ticks": 9368,
+      "loadavg": "0.96 0.50 0.85 2/193 43636"
+    }
+  ],
+  "phases": [
+    {
+      "name": "import",
+      "from_s": 7749.5798424859995,
+      "to_s": 7765.919842486,
+      "sampled_s": 16.340000000000146,
+      "foreign_cpu_mean": 0.04942064215434043,
+      "contended": false
+    },
+    {
+      "name": "build-fresh",
+      "from_s": 7765.97137902,
+      "to_s": 7783.13137902,
+      "sampled_s": 17.159999999999854,
+      "foreign_cpu_mean": 0.04124691446231529,
+      "contended": false
+    },
+    {
+      "name": "settle",
+      "from_s": 7783.199786345001,
+      "to_s": 7783.229786345,
+      "sampled_s": 0.02999999999974534,
+      "foreign_cpu_mean": 0.019958105183007915,
+      "contended": false
+    },
+    {
+      "name": "update-1",
+      "from_s": 7784.639111392999,
+      "to_s": 7797.729111393,
+      "sampled_s": 13.090000000000146,
+      "foreign_cpu_mean": 0.03465871587957648,
+      "contended": false
+    },
+    {
+      "name": "build-1",
+      "from_s": 7797.777347274,
+      "to_s": 7798.937347274,
+      "sampled_s": 1.1599999999998545,
+      "foreign_cpu_mean": 0.056184720659045374,
+      "contended": false
+    },
+    {
+      "name": "update-2",
+      "from_s": 7799.039965289,
+      "to_s": 7812.029965289,
+      "sampled_s": 12.989999999999782,
+      "foreign_cpu_mean": 0.03794965250132971,
+      "contended": false
+    },
+    {
+      "name": "build-2",
+      "from_s": 7812.065419798,
+      "to_s": 7812.765419798,
+      "sampled_s": 0.6999999999998181,
+      "foreign_cpu_mean": 0.11480124674168392,
+      "contended": false
+    },
+    {
+      "name": "build-full",
+      "from_s": 7821.476061560001,
+      "to_s": 7839.29606156,
+      "sampled_s": 17.81999999999971,
+      "foreign_cpu_mean": 0.06204696142458212,
+      "contended": false
+    },
+    {
+      "name": "retain",
+      "from_s": 7839.39739429,
+      "to_s": 7839.39739429,
+      "sampled_s": 0,
+      "foreign_cpu_mean": null,
+      "contended": false
+    },
+    {
+      "name": "maintain",
+      "from_s": 7839.455805799001,
+      "to_s": 7842.315805799,
+      "sampled_s": 2.8599999999996726,
+      "foreign_cpu_mean": 0.03709052742536331,
+      "contended": false
+    }
+  ]
+}

@@ -1,0 +1,602 @@
+// The demo's Investigate area (DESIGN §10, area 1): what Alerts, an alert's page and its evidence,
+// Temporary allows, the DNSSEC audit, a query record's context and Check a name read and change,
+// in core's shapes. It is called before the other areas' modules and passes on what is not its own.
+//
+// What it keeps: alerts with their history (resolve, delete, one or many; an alert whose condition
+// still holds is raised again a few seconds after it is resolved), evidence copied from the demo's
+// own query log, temporary allows that can be revoked (an online edge confirms after a few
+// seconds, an offline one does not), DNSSEC results and the queue, and the rules a manual list
+// gained from "Allow permanently" or "Block this name", which Explain then reads and the bundles
+// holding the list are built again for. Explain is seeded with a block, an allow, an exception, a
+// replaced answer and a name in a lookup's scope, so Check a name has each case to show.
+import type { Alert, LogRecord } from "../src/api/types";
+import { LISTED, areaOfKind, hex, iso, type DemoBundle, type DemoState } from "./seed";
+
+interface Answer {
+  status: number;
+  body: unknown;
+}
+type Inner = (s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now: number) => Answer;
+type Rec = Record<string, unknown>;
+
+const ok = (body: unknown): Answer => ({ status: 200, body });
+const done: Answer = { status: 204, body: undefined };
+const refuse = (status: number, code: string, message: string): Answer => ({ status, body: { error: { code, message } } });
+
+const SEC = 1000;
+const MIN = 60 * SEC;
+const HOUR = 60 * MIN;
+
+/** How long an online edge takes to confirm a revoke, and core to raise a resolved alert whose condition holds. */
+const ACK_MS = 6 * SEC;
+const RERAISE_MS = 8 * SEC;
+/** How long a bundle takes to build, be named for the edges and be applied after a list gains a rule (as demo/api.ts). */
+const BUILD_MS = 3 * SEC;
+const PUBLISH_MS = 5 * SEC;
+const APPLY_MS = 9 * SEC;
+/** The feed run the seeded bundles were built from (demo/api.ts `bundleStatus`). */
+const SEEDED_RUN = 3;
+
+interface Allow extends Rec {
+  edge: string;
+  allow_id: string;
+  source_addr: string | null;
+  device: string | null;
+  kind: "dns" | "ip";
+  target: string;
+  created_at: string;
+  expires_at: string;
+  ended_at: string | null;
+  state: "active" | "revoked" | "ended" | "expired";
+  revoke_requested_at: string | null;
+  revoke_acked_at: string | null;
+  revoke_pending: boolean;
+}
+
+interface HistoryRow {
+  at: string;
+  change: "raised" | "resolved" | "reopened";
+  detail: unknown;
+}
+
+/** One rule of a demo list, as Explain reads it. */
+interface Rule {
+  feed: string;
+  text: string;
+  line: number;
+  name: string;
+  does: "block" | "allow" | "rewrite";
+  cname?: string;
+}
+
+interface Investigate {
+  allows: Allow[];
+  history: Map<number, HistoryRow[]>;
+  /** Alerts resolved by hand whose condition still holds: raised again at this time. */
+  reraise: Map<number, number>;
+  results: Rec[];
+  queue: Rec[];
+  rules: Rule[];
+  /** When each manual list gained a rule: a new run of the feed each time. */
+  appends: Record<string, number[]>;
+}
+
+const states = new WeakMap<DemoState, Investigate>();
+
+const under = (name: string, zone: string) => name === zone || name.endsWith(`.${zone}`);
+
+function recordId(ts: number, edge: string, seq: number) {
+  return Buffer.from(`${iso(ts)}\t${edge}\tb-demo\t${seq}`).toString("base64url");
+}
+
+/** Adds records to the demo's query log: the requests an alert's evidence is copied from. */
+function addRecords(s: DemoState, now: number, like: { device: string; qname: string; decision: "allow" | "block"; bundle?: string; minutesAgo: number[] }): LogRecord[] {
+  const dev = s.devices.find((d) => d.key === like.device);
+  const template = s.logs.find((r) => r.device === like.device) ?? s.logs[0];
+  const added = like.minutesAgo.map((m, i) => {
+    const ts = now - m * MIN - i * 173;
+    const seq = 10_000 + s.logs.length + i;
+    return {
+      ...template,
+      id: recordId(ts, template.edge, seq),
+      ts: iso(ts),
+      seq,
+      qname: like.qname,
+      qtype: "A",
+      rcode: "NOERROR",
+      decision: like.decision,
+      reason: like.decision === "block" ? { step: 3, bundle: like.bundle, key: like.qname, kind: "subs", stage: "query" } : null,
+      answers: like.decision === "block" ? ["0.0.0.0"] : ["203.0.113.44"],
+      upstream: like.decision === "block" ? null : { cached: false, group: "cloudflare", ms: 18, stale: false, upstream: "cloudflare-dot" },
+    } as LogRecord;
+  });
+  s.logs.push(...added);
+  s.logs.sort((a, b) => (a.ts < b.ts ? 1 : -1));
+  if (dev) dev.queries = s.logs.filter((r) => r.device === dev.key).length;
+  return added;
+}
+
+function seedInvestigate(s: DemoState, now: number): Investigate {
+  // The seeded traffic alert gains what core's details carry: who asked for what, and the request.
+  const tv = "a4:83:e7:01:02:03";
+  const tvRecords = addRecords(s, now, { device: tv, qname: "malware-c2.example.org", decision: "block", bundle: "block-common", minutesAgo: [14, 22, 31, 40] });
+  const blocked = s.alerts.find((a) => a.kind === "category_blocked");
+  if (blocked) {
+    blocked.details = { source_addr: "192.168.1.21", device: tv, domain: "malware-c2.example.org", name: "malware-c2.example.org", edge: "e-home", profile: "default", feeds: [{ category: "security", feed: "hagezi-tif" }], record: tvRecords[0].id };
+    blocked.dedupe_key = `category_blocked:${tv}:malware-c2.example.org`;
+    blocked.last_seen = tvRecords[0].ts;
+  }
+
+  let id = Math.max(0, ...s.alerts.map((a) => a.id)) + 1;
+  const alert = (a: Partial<Alert> & Pick<Alert, "kind" | "severity" | "title">, agoMs: number, lastAgoMs = Math.floor(agoMs / 3)): Alert =>
+    ({
+      id: id++,
+      type: "operational",
+      area: areaOfKind(s.fixtures, a.kind),
+      dedupe_key: `${a.kind}:${a.feed ?? a.edge ?? a.bundle ?? id}`,
+      details: {},
+      edge: null,
+      feed_provider: null,
+      feed: null,
+      bundle: null,
+      first_seen: iso(now - agoMs),
+      last_seen: iso(now - lastAgoMs),
+      count: 1,
+      state: "open",
+      ...a,
+    }) as Alert;
+
+  // A name a device reached that a list has blocked since: the alert that offers "Add to manual block feed".
+  const answered = addRecords(s, now, { device: "kids-console", qname: "telemetry.badcdn.example", decision: "allow", minutesAgo: [95, 170] });
+  // The answers the DNSSEC audit checked.
+  addRecords(s, now, { device: "emma-tablet", qname: "www.dnssec-failed.example", decision: "allow", minutesAgo: [52, 58] });
+  s.alerts.push(
+    alert(
+      {
+        kind: "category_answered",
+        type: "security",
+        severity: "warning",
+        title: "kids-console reached telemetry.badcdn.example, which a feed lists since",
+        edge: "e-home",
+        count: 2,
+        details: { by: "feed", source_addr: "192.168.1.150", device: "kids-console", domain: "telemetry.badcdn.example", name: "telemetry.badcdn.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }], record: answered[0].id },
+      },
+      3 * HOUR,
+      95 * MIN,
+    ),
+    alert(
+      {
+        kind: "dnssec_bogus",
+        severity: "warning",
+        title: "www.dnssec-failed.example fails DNSSEC validation",
+        edge: "e-home",
+        details: { name: "www.dnssec-failed.example", names: ["www.dnssec-failed.example"], zone: "dnssec-failed.example", ede: 6, edges: ["e-home"], groups: ["cloudflare"] },
+      },
+      50 * MIN,
+    ),
+    alert(
+      {
+        kind: "wire_mismatch",
+        severity: "warning",
+        title: "Edge Office (0.1.0): core's decode of a logged answer disagrees with what the edge logged",
+        edge: "e-office",
+        details: { answer_id: "4575132879dd0098", edge: "e-office", kinds: ["cname", "answers", "targets"], qname: "www.example.com", release: "0.1.0" },
+      },
+      7 * HOUR,
+    ),
+    // An answer a lookup provider blocks, for queries no profile that alerts on it logs whole:
+    // core holds no record of them, and the alert says so (#186, A-52).
+    alert(
+      {
+        kind: "category_answered",
+        type: "security",
+        severity: "warning",
+        title: "A client got an answer for update.files-cdn.example that lookup provider Quad9 blocks",
+        count: 3,
+        details: {
+          by: "provider",
+          provider: "q9",
+          provider_name: "Quad9",
+          name: "update.files-cdn.example",
+          domain: "files-cdn.example",
+          reason: "malware",
+          block_source: "lookup",
+          answers: 3,
+          unrecorded_answers: 3,
+          evidence_retained: false,
+          add_to_manual_block: { feed: "manual-block", line: "||files-cdn.example^" },
+        },
+      },
+      4 * HOUR,
+      40 * MIN,
+    ),
+    // Resolved ones, so the list has a past to show.
+    alert({ kind: "feed_down", severity: "warning", title: "Feed HaGeZi Threat Intelligence could not be downloaded", feed: "hagezi-tif", feed_provider: "hagezi", state: "resolved", count: 3 }, 30 * HOUR, 27 * HOUR),
+    alert(
+      {
+        kind: "category_blocked",
+        type: "security",
+        severity: "warning",
+        title: "emma-tablet was blocked from malware-c2.example.org by a feed its profile alerts on",
+        edge: "e-home",
+        state: "resolved",
+        details: { source_addr: "192.168.1.140", device: "emma-tablet", domain: "malware-c2.example.org", name: "malware-c2.example.org", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }] },
+      },
+      49 * HOUR,
+      48 * HOUR,
+    ),
+    alert({ kind: "bundle_guardrail", severity: "info", title: "Bundle Kids: video and social blocks 2 names on the list of widely used sites", bundle: "block-kids", state: "resolved", details: { warning: "top_sites", count: 2 } }, 52 * HOUR, 50 * HOUR),
+  );
+
+  // History holds one row per raise, as core's does while an alert has few of them. An alert about
+  // requests was raised once for each request it copies, at that request's time.
+  const history = new Map<number, HistoryRow[]>();
+  for (const a of s.alerts) {
+    const traffic = a.kind === "category_blocked" || a.kind === "category_answered";
+    const copied = traffic && a.state === "open" ? copiesOf(s, a, HOUR).map((r) => Date.parse(r.ts)).sort((x, y) => x - y) : [];
+    let raises: number[];
+    if (copied.length > 0) {
+      raises = copied;
+      a.count = copied.length;
+      a.first_seen = iso(copied[0]);
+      a.last_seen = iso(copied[copied.length - 1]);
+    } else {
+      const first = Date.parse(a.first_seen);
+      const last = Date.parse(a.last_seen);
+      const n = Math.max(1, a.count);
+      raises = Array.from({ length: n }, (_, i) => (n === 1 ? first : Math.round(first + ((last - first) * i) / (n - 1))));
+    }
+    const rows: HistoryRow[] = raises.map((at) => ({ at: iso(at), change: "raised", detail: a.details }));
+    if (a.state === "resolved") rows.push({ at: iso(Date.parse(a.last_seen) + 20 * MIN), change: "resolved", detail: null });
+    history.set(a.id, rows);
+  }
+
+  const allow = (a: Pick<Allow, "edge" | "allow_id" | "source_addr" | "device" | "kind" | "target" | "state"> & { madeAgo: number; expiresIn: number; endedAgo?: number; ackedAgo?: number }): Allow => ({
+    edge: a.edge,
+    allow_id: a.allow_id,
+    source_addr: a.source_addr,
+    device: a.device,
+    kind: a.kind,
+    target: a.target,
+    state: a.state,
+    created_at: iso(now - a.madeAgo),
+    expires_at: iso(now + a.expiresIn),
+    ended_at: a.endedAgo === undefined ? null : iso(now - a.endedAgo),
+    revoke_requested_at: a.ackedAgo === undefined ? null : iso(now - a.ackedAgo - 4 * SEC),
+    revoke_acked_at: a.ackedAgo === undefined ? null : iso(now - a.ackedAgo),
+    revoke_pending: false,
+  });
+  const allows: Allow[] = [
+    // The allow the query log's "temporary allow" answers name (demo/seed.ts: a-19).
+    allow({ edge: "e-home", allow_id: "a-19", source_addr: "192.168.1.140", device: "emma-tablet", kind: "dns", target: "videos.example.tv", state: "active", madeAgo: 25 * MIN, expiresIn: 35 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-20", source_addr: "192.168.1.150", device: "kids-console", kind: "dns", target: "chat.example.social", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
+    // On the offline edge: as it last reported. A revoke waits for the edge to come back.
+    allow({ edge: "e-cabin", allow_id: "a-3", source_addr: "192.168.7.12", device: null, kind: "ip", target: "203.0.113.77", state: "active", madeAgo: 4 * HOUR, expiresIn: 4 * HOUR }),
+    allow({ edge: "e-home", allow_id: "a-18", source_addr: "192.168.1.140", device: "emma-tablet", kind: "dns", target: "videos.example.tv", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-17", source_addr: "192.168.1.150", device: "kids-console", kind: "dns", target: "videos.example.tv", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
+    allow({ edge: "e-office", allow_id: "a-6", source_addr: "10.0.10.31", device: null, kind: "ip", target: "198.51.100.20", state: "expired", madeAgo: 9 * HOUR, expiresIn: -8 * HOUR }),
+  ];
+
+  const result = (n: number, name: string, qtype: string, outcome: string, agoMs: number, more: Rec = {}): Rec => ({
+    id: n,
+    name,
+    qtype,
+    outcome,
+    kind: "answer",
+    zone: null,
+    ede: null,
+    ede_text: null,
+    proof: null,
+    group: "cloudflare",
+    edges: ["e-home"],
+    clients: ["emma-tablet"],
+    groups: ["cloudflare"],
+    answer_id: hex(`answer:${n}`, 16),
+    received_at: iso(now - agoMs - 90 * SEC),
+    at: iso(now - agoMs),
+    ...more,
+  });
+  const results = [
+    result(12, "www.dnssec-failed.example.", "A", "bogus", 50 * MIN, { zone: "dnssec-failed.example.", ede: 6, ede_text: "DNSSEC Bogus", proof: "The signature over the A records has expired." }),
+    result(11, "portal.broken-chain.example.", "AAAA", "bogus", 3 * HOUR, { kind: "fallback", zone: "broken-chain.example.", ede: 9, ede_text: "DNSKEY Missing", proof: "No DNSKEY matches the DS record at the parent.", received_at: null, edges: ["e-office"], clients: ["10.0.10.31"] }),
+    result(10, "slow-ns.example.net.", "A", "indeterminate", 4 * HOUR, { proof: "The zone's name servers did not answer the DNSKEY query.", edges: ["e-home", "e-office"], clients: ["emma-tablet", "10.0.20.5"] }),
+    result(9, "www.example.com.", "A", "insecure", 5 * HOUR),
+    result(8, "cdn.example.net.", "A", "insecure", 6 * HOUR, { clients: ["kids-console", "a4:83:e7:01:02:03"] }),
+    result(7, "mail.example.org.", "A", "secure", 6 * HOUR + 10 * MIN, { edges: ["e-office"], clients: ["10.0.10.31"] }),
+    result(6, "docs.example.dev.", "AAAA", "secure", 8 * HOUR),
+    result(5, "time.example.pool.", "A", "secure", 11 * HOUR, { kind: "servfail", received_at: null }),
+  ];
+  const queued = (qname: string, qtype: string, kind: string, inS: number, attempts: number, records: number): Rec => ({
+    qname,
+    qtype,
+    kind,
+    attempts,
+    next_at: iso(now + inS * SEC),
+    queued_at: iso(now - 4 * MIN),
+    received_at: kind === "answer" ? iso(now - 5 * MIN) : null,
+    edges: ["e-home"],
+    clients: ["emma-tablet"],
+    groups: ["cloudflare"],
+    records,
+  });
+  const queue = [queued("school.example.edu", "A", "answer", 20, 0, 3), queued("music.example.fm", "A", "answer", 50, 0, 1), queued("photos.example.cloud", "AAAA", "fallback", 80, 1, 2), queued("api.weather.example", "A", "answer", 140, 2, 6)];
+
+  // What the demo's lists hold, beside the blocks demo/seed.ts lists: one of each kind of answer Explain gives.
+  const rules: Rule[] = [
+    ...Object.entries(LISTED).map(([name, l]): Rule => ({ feed: l.feed, text: l.rule, line: l.line, name, does: "block" })),
+    // Allowed for everyone, though the kids' video list blocks the site it is under.
+    { feed: "manual-allow", text: "@@||learn.videos.example.tv^", line: 2, name: "learn.videos.example.tv", does: "allow" },
+    // An exception inside a block list: it passes over that bundle only.
+    { feed: "manual-block", text: "@@||cdn.tracker.example.com^", line: 5, name: "cdn.tracker.example.com", does: "allow" },
+    // A replaced answer: the safe variant of a search site.
+    { feed: "kids-video", text: "||search.example.com^$dnsrewrite=NOERROR;CNAME;safe.search.example.com", line: 21, name: "search.example.com", does: "rewrite", cname: "safe.search.example.com" },
+    // A name a lookup provider is never asked about (the scope bundle lookup-exclude).
+    { feed: "lookup-exclude", text: "||bank.example.com^", line: 1, name: "bank.example.com", does: "block" },
+  ];
+
+  // One profile asks a lookup provider, so a lookup's scope has something to show: the provider
+  // (q9, from core's captured answers) skips names in lookup-exclude and allow-common.
+  const first = s.profiles.find((p) => p.id === "default");
+  if (first && (first.lookup_providers ?? []).length === 0) first.lookup_providers = [{ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }] as typeof first.lookup_providers;
+
+  return { allows, history, reraise: new Map(), results, queue, rules, appends: {} };
+}
+
+/** Moves the demo forward to `now`: revokes confirmed, allows past their expiry, resolved alerts raised again. */
+function settle(s: DemoState, inv: Investigate, now: number) {
+  for (const a of inv.allows) {
+    if (a.state !== "active") continue;
+    const online = s.edges.find((e) => e.def.id === a.edge)?.online ?? false;
+    if (a.revoke_pending && online && a.revoke_requested_at && now >= Date.parse(a.revoke_requested_at) + ACK_MS) {
+      a.state = "revoked";
+      a.revoke_pending = false;
+      a.revoke_acked_at = iso(Date.parse(a.revoke_requested_at) + ACK_MS);
+    } else if (online && now >= Date.parse(a.expires_at)) {
+      a.state = "ended";
+      a.ended_at = a.expires_at;
+      a.revoke_pending = false;
+    }
+  }
+  for (const [id, at] of inv.reraise) {
+    if (now < at) continue;
+    inv.reraise.delete(id);
+    const a = s.alerts.find((x) => x.id === id);
+    if (!a || a.state === "open") continue;
+    a.state = "open";
+    a.count += 1;
+    a.last_seen = iso(at);
+    inv.history.get(id)?.push({ at: iso(at), change: "reopened", detail: a.details });
+  }
+}
+
+/** Whether the condition an alert is about still holds in the demo: resolving it by hand does not make it go away. */
+function stillHolds(s: DemoState, a: Alert): boolean {
+  if (a.kind === "edge_offline") return s.edges.some((e) => e.def.id === a.edge && !e.online);
+  return a.kind === "feed_held";
+}
+
+function paged<T>(items: T[], q: URLSearchParams, most = 500, usual = 100) {
+  const limit = Math.max(1, Math.min(Number(q.get("limit") ?? usual) || usual, most));
+  const offset = Number(q.get("cursor") ?? 0) || 0;
+  return { items: items.slice(offset, offset + limit), next_cursor: offset + limit < items.length ? String(offset + limit) : null };
+}
+
+/** `GET alerts`: core's filters, newest raised first. */
+function listAlerts(s: DemoState, q: URLSearchParams) {
+  const want = (k: string, v: string | null | undefined) => !q.get(k) || q.get(k) === v;
+  const items = s.alerts
+    .filter((a) => want("area", a.area) && want("state", a.state) && want("kind", a.kind) && want("severity", a.severity) && want("type", a.type) && want("edge", a.edge) && want("bundle", a.bundle))
+    .sort((a, b) => (a.last_seen < b.last_seen ? 1 : -1));
+  return paged(items, q);
+}
+
+/** The records an alert about a device's request copies: the same name (and names under it) from the same device. */
+function copiesOf(s: DemoState, a: Alert, slackMs = 0): LogRecord[] {
+  const d = (a.details ?? {}) as Rec;
+  const domain = typeof d.domain === "string" ? d.domain : typeof d.name === "string" ? d.name : null;
+  if (!domain) return [];
+  const device = typeof d.device === "string" ? d.device : null;
+  const since = Date.parse(a.first_seen) - slackMs;
+  return s.logs.filter((r) => under(r.qname, domain) && (!device || r.device === device) && Date.parse(r.ts) >= since);
+}
+
+const count = (keys: string[]) => keys.reduce<Record<string, number>>((m, k) => ({ ...m, [k]: (m[k] ?? 0) + 1 }), {});
+
+/** `GET alerts/{id}/evidence`: copies newest first, the counts on the first page, the examples of a wire mismatch. */
+function evidence(s: DemoState, a: Alert, q: URLSearchParams) {
+  const d = (a.details ?? {}) as Rec;
+  if (a.kind === "wire_mismatch") {
+    const captured = s.fixtures["/alerts/{wire_mismatch}/evidence"] as { examples: { record: Rec }[] };
+    const examples = captured.examples.map((e) => ({ ...e, record: { ...e.record, edge: a.edge, ts: a.first_seen }, at: a.first_seen }));
+    return { items: [], next_cursor: null, total: 0, examples, counts: {}, incomplete: false, answers: [], rule: null };
+  }
+  const copies = copiesOf(s, a);
+  const page = paged(copies, q);
+  const first = !q.get("cursor");
+  const answers =
+    a.kind === "dnssec_bogus" && first
+      ? [{ answer_id: hex(`answer:${a.id}`, 16), source: "validator", wire: Buffer.from(`demo answer ${a.id}`).toString("base64"), records: ["dnssec-failed.example. 3600 IN DNSKEY 257 3 13 (demo key)", "www.dnssec-failed.example. 300 IN RRSIG A 13 3 300 (expired)"] }]
+      : [];
+  return {
+    items: page.items.map((r) => ({ ...r, age_s: null, answer_id: null, received_at: null, lookups: [], versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
+    next_cursor: page.next_cursor,
+    total: copies.length,
+    examples: [],
+    counts: first ? { client: count(copies.map((r) => r.device ?? r.source_addr)), name: count(copies.map((r) => r.qname)) } : {},
+    incomplete: false,
+    answers,
+    rule: typeof d.domain === "string" ? { domain: d.domain, ...(typeof d.device === "string" ? { device: d.device } : {}) } : null,
+  };
+}
+
+/** The run of each feed a bundle's build holds: a rule added to a list is in the bundle once it is built again. */
+function feedRuns(inv: Investigate, b: DemoBundle, now: number, built: boolean) {
+  return Object.fromEntries((b.def.feeds ?? []).map((f) => [f.feed ?? "", SEEDED_RUN + (inv.appends[f.feed ?? ""] ?? []).filter((at) => !built || now >= at + BUILD_MS).length]));
+}
+
+/** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
+function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams, now: number) {
+  const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
+  const feeds = new Set((b.def.feeds ?? []).map((f) => f.feed ?? ""));
+  const hits = inv.rules.filter((r) => feeds.has(r.feed) && under(name, r.name));
+  const action = b.def.purpose ?? "block";
+  let outcome: unknown = "none";
+  let winner: Rule | undefined;
+  if (action === "allow") {
+    winner = hits.find((r) => r.does === "allow");
+    if (winner) outcome = "allow";
+  } else if (action === "lookup_scope") {
+    winner = hits.find((r) => r.does !== "allow");
+    if (winner) outcome = "in_scope";
+  } else {
+    // In a block bundle an exception wins over a block or a replaced answer of the same bundle.
+    winner = hits.find((r) => r.does === "allow") ?? hits.find((r) => r.does === "rewrite") ?? hits.find((r) => r.does === "block");
+    if (winner) outcome = winner.does === "allow" ? "exception" : winner.does === "rewrite" ? { rewrite: { cname: winner.cname } } : "block";
+  }
+  return {
+    bundle: b.def.id,
+    name,
+    outcome,
+    step: winner ? (winner.does === "rewrite" ? "rewrite" : "network") : null,
+    feed_runs: feedRuns(inv, b, now, false),
+    matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: r === winner ? "decisive" : "overridden", format: "adblock", rule_type: "dns", value: name })),
+  };
+}
+
+/** `POST feeds/{id}/file/lines`: the list gains the lines as one new run, and every bundle holding it is built again. */
+function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown, now: number): Answer {
+  const f = s.feeds.find((x) => x.id === feed);
+  if (!f) return refuse(404, "not_found", "no such feed");
+  if (f.provider) return refuse(409, "conflict", "only a manual list can be edited");
+  const lines = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? ((body as { lines: unknown[] }).lines.filter((l) => typeof l === "string") as string[]) : [];
+  let changed = false;
+  for (const text of lines) {
+    const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text.trim());
+    if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${text}`);
+    if (inv.rules.some((r) => r.feed === feed && r.text === text.trim())) continue;
+    const last = Math.max(0, ...inv.rules.filter((r) => r.feed === feed).map((r) => r.line));
+    inv.rules.push({ feed, text: text.trim(), line: last + 1, name: m[2].toLowerCase(), does: m[1] ? "allow" : "block" });
+    changed = true;
+  }
+  if (changed) {
+    (inv.appends[feed] ??= []).push(now);
+    for (const b of s.bundles) {
+      if (!(b.def.feeds ?? []).some((x) => x.feed === feed)) continue;
+      b.next = { head: hex(`bundle:${b.def.id}:${Math.floor(now / 1000)}`), builtAt: now + BUILD_MS, publishedAt: now + PUBLISH_MS, appliedAt: now + APPLY_MS };
+    }
+  }
+  return ok({ version: hex(`file:${feed}:${(inv.appends[feed] ?? []).length}`, 16), changed });
+}
+
+/** A record's detail with what the Investigate pages read beside it: every bundle version the profile used, and when a cached answer was received. */
+function withContext(s: DemoState, detail: Rec): Rec {
+  const profile = s.profiles.find((p) => p.id === detail.profile);
+  const used = [...(profile?.allow ?? []), ...(profile?.block ?? [])];
+  const bundles = Object.fromEntries(used.map((b) => [b, hex(`bundle:${b}:1`).slice(0, 16)]));
+  const upstream = detail.upstream as { cached?: boolean } | null | undefined;
+  const cached = upstream?.cached === true;
+  const ts = Date.parse(String(detail.ts));
+  return {
+    ...detail,
+    versions: { ...(detail.versions as Rec | undefined), bundles: { ...((detail.versions as { bundles?: Rec } | undefined)?.bundles ?? {}), ...bundles } },
+    received_at: cached ? iso(ts - 95 * SEC) : null,
+    age_s: cached ? 95 : null,
+  };
+}
+
+/**
+ * Answers the Investigate pages' requests, and passes everything else to `inner`. It comes before
+ * the other areas' modules (DESIGN §10), so it answers the DNSSEC queue with its own items.
+ */
+export function withInvestigate(inner: Inner): Inner {
+  return (s, method, rawPath, q, body, now) => {
+    let inv = states.get(s);
+    if (!inv) {
+      inv = seedInvestigate(s, now);
+      states.set(s, inv);
+    }
+    settle(s, inv, now);
+    const path = rawPath.replace(/\/$/, "") || "/";
+    const seg = path.split("/").filter(Boolean).map(decodeURIComponent);
+    const pass = () => inner(s, method, rawPath, q, body, now);
+
+    if (seg[0] === "alerts") {
+      if (method === "GET" && seg.length === 1) return ok(listAlerts(s, q));
+      if (method === "DELETE" && seg.length === 1) {
+        const ids = new Set(((body as { ids?: unknown[] } | undefined)?.ids ?? []).map(Number));
+        const before = s.alerts.length;
+        s.alerts = s.alerts.filter((a) => !ids.has(a.id));
+        for (const id of ids) inv.reraise.delete(id);
+        return ok({ deleted: before - s.alerts.length });
+      }
+      const a = s.alerts.find((x) => String(x.id) === seg[1]);
+      if (!a) return refuse(404, "not_found", "no such alert");
+      if (method === "GET" && seg.length === 2) return ok({ alert: a, history: inv.history.get(a.id) ?? [] });
+      if (method === "GET" && seg[2] === "evidence") return ok(evidence(s, a, q));
+      if (method === "POST" && seg[2] === "resolve") {
+        if (a.state === "open") {
+          a.state = "resolved";
+          inv.history.get(a.id)?.push({ at: iso(now), change: "resolved", detail: null });
+          if (stillHolds(s, a)) inv.reraise.set(a.id, now + RERAISE_MS);
+        }
+        return ok(a);
+      }
+      if (method === "DELETE" && seg.length === 2) {
+        s.alerts = s.alerts.filter((x) => x !== a);
+        inv.reraise.delete(a.id);
+        return done;
+      }
+      return pass();
+    }
+
+    if (method === "GET" && path === "/temp-allows") {
+      const state = q.get("state") ?? "all";
+      const edge = q.get("edge");
+      const items = inv.allows
+        .filter((a) => (!edge || a.edge === edge) && (state === "all" || (state === "active" ? a.state === "active" : a.state !== "active")))
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+      return ok(paged(items, q));
+    }
+    if (method === "POST" && seg[0] === "edges" && seg[2] === "allows" && seg[4] === "revoke") {
+      const a = inv.allows.find((x) => x.edge === seg[1] && x.allow_id === seg[3]);
+      if (!a) return refuse(404, "not_found", "no such allow");
+      if (a.state !== "active") return refuse(409, "conflict", "the allow has ended");
+      if (!a.revoke_pending) {
+        a.revoke_pending = true;
+        a.revoke_requested_at = iso(now);
+      }
+      return ok({});
+    }
+
+    if (method === "GET" && path === "/dnssec/queue") return ok({ items: inv.queue, depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
+    if (method === "GET" && path === "/dnssec/results") {
+      const outcome = q.get("outcome");
+      return ok(paged(inv.results.filter((r) => !outcome || r.outcome === outcome), q));
+    }
+
+    if (seg[0] === "bundles" && seg.length === 3 && method === "GET") {
+      const b = s.bundles.find((x) => x.def.id === seg[1]);
+      if (b && seg[2] === "explain") return ok(explain(inv, b, q, now));
+      if (b && seg[2] === "status") {
+        const a = pass();
+        return a.status === 200 ? ok({ ...(a.body as Rec), feed_runs: feedRuns(inv, b, now, true) }) : a;
+      }
+    }
+    if (method === "GET" && path === "/bundle-status") {
+      const a = pass();
+      if (a.status !== 200 || !Array.isArray(a.body)) return a;
+      const own = inv;
+      return ok((a.body as Rec[]).map((st) => {
+        const b = s.bundles.find((x) => x.def.id === st.bundle);
+        return b ? { ...st, feed_runs: feedRuns(own, b, now, true) } : st;
+      }));
+    }
+    if (method === "POST" && seg[0] === "feeds" && seg[2] === "file" && seg[3] === "lines") return appendLines(s, inv, seg[1], body, now);
+
+    if (method === "GET" && seg[0] === "logs" && seg.length === 2) {
+      const a = pass();
+      return a.status === 200 ? ok(withContext(s, a.body as Rec)) : a;
+    }
+    return pass();
+  };
+}

@@ -1,0 +1,55 @@
+{
+  "core": {
+    "command": [
+      "./work/272/storage-target/release/storage-bench",
+      "compare",
+      "./tools/storage-bench/results/8f60b8a/hagezi/core-1.json",
+      "./tools/storage-bench/results/8f60b8a/hagezi/core-2.json",
+      "./tools/storage-bench/results/8f60b8a/hagezi/core-3.json"
+    ],
+    "exit_code": 0,
+    "stderr": "",
+    "mismatch_lines": []
+  },
+  "mixed_historical_and_core": {
+    "command": [
+      "./work/272/storage-target/release/storage-bench",
+      "compare",
+      "./tools/storage-bench/results/hagezi/segments-1.json",
+      "./tools/storage-bench/results/hagezi/segments-2.json",
+      "./tools/storage-bench/results/hagezi/segments-3.json",
+      "./tools/storage-bench/results/hagezi/segments-z-1.json",
+      "./tools/storage-bench/results/hagezi/segments-z-2.json",
+      "./tools/storage-bench/results/hagezi/segments-z-3.json",
+      "./tools/storage-bench/results/hagezi/snapshots-1.json",
+      "./tools/storage-bench/results/hagezi/snapshots-2.json",
+      "./tools/storage-bench/results/hagezi/snapshots-3.json",
+      "./tools/storage-bench/results/hagezi/sql-compact-1.json",
+      "./tools/storage-bench/results/hagezi/sql-compact-2.json",
+      "./tools/storage-bench/results/hagezi/sql-compact-3.json",
+      "./tools/storage-bench/results/hagezi/sql-current-1.json",
+      "./tools/storage-bench/results/hagezi/sql-current-2.json",
+      "./tools/storage-bench/results/hagezi/sql-current-3.json",
+      "./tools/storage-bench/results/hagezi/sql-gen-1.json",
+      "./tools/storage-bench/results/hagezi/sql-gen-2.json",
+      "./tools/storage-bench/results/hagezi/sql-gen-3.json",
+      "./tools/storage-bench/results/8f60b8a/hagezi/core-1.json",
+      "./tools/storage-bench/results/8f60b8a/hagezi/core-2.json",
+      "./tools/storage-bench/results/8f60b8a/hagezi/core-3.json"
+    ],
+    "exit_code": 1,
+    "stderr": "Error: the results do not agree\n",
+    "mismatch_lines": [
+      "**MISMATCH** in `builds`: \"core\" differs from \"segments\"",
+      "**MISMATCH** in `heads`: \"core\" differs from \"segments\"",
+      "**MISMATCH** in `builds`: \"core\" differs from \"segments\"",
+      "**MISMATCH** in `heads`: \"core\" differs from \"segments\"",
+      "**MISMATCH** in `builds`: \"core\" differs from \"segments\"",
+      "**MISMATCH** in `heads`: \"core\" differs from \"segments\""
+    ]
+  },
+  "matching_bundle_phase_key_changed_counts": {
+    "segments-z": true
+  },
+  "note": "Mixed object identities may differ with format changes. This does not establish byte identity."
+}

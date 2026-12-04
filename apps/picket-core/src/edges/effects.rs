@@ -1,0 +1,79 @@
+//! What a configuration change sets in motion (UI need A-3): the builds it needs and the edges
+//! whose configuration object it changes, so the UI's status chain follows exactly this change.
+//!
+//! Worked out from the model on both sides of the change, read in the change's own transaction
+//! ([`crate::config::Outcome::models`]): a bundle is built again when the compiler's view of it
+//! ([`crate::compiler::spec::Spec`]) differs; an edge's object changes when it renders
+//! differently from the two models with the same live inputs (heads, secrets, release, requests:
+//! read once, now, so only the configuration differs), or when it names a bundle that is built
+//! again. A change that differs in nothing an edge or a build reads has `none`.
+
+use crate::compiler::spec::Spec;
+use crate::config::Model;
+use crate::config::store::{Effects, Outcome};
+use crate::error::CoreResult;
+use crate::state::SharedState;
+
+/// The bundles whose compiler view differs between `before` and `after` (a new bundle among
+/// them; a deleted one builds nothing).
+pub fn builds(before: &Model, after: &Model) -> Vec<String> {
+    after
+        .bundles
+        .iter()
+        .filter(|(id, def)| {
+            let now = Spec::of(def, after);
+            before
+                .bundles
+                .get(*id)
+                .is_none_or(|old| Spec::of(old, before) != now)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The effects of a change from `before` to `after`.
+pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResult<Effects> {
+    let builds = builds(before, after);
+    // Writes nothing: `after` may be a preview's model that is never committed (the publisher
+    // ends the holds it no longer needs when it renders the committed one).
+    let shared = crate::edges::publish::SharedInputs::peek(state, after).await?;
+    let mut edges = Vec::new();
+    for (id, def) in &after.edges {
+        let st = state.edges.publisher.edge_state(state, def, &shared).await?;
+        let Ok(new) = crate::edges::render(after, id, &st) else {
+            continue;
+        };
+        let old = before
+            .edges
+            .contains_key(id)
+            .then(|| crate::edges::render(before, id, &st).ok())
+            .flatten();
+        let names_built = builds
+            .iter()
+            .any(|b| new.manifest.bundles.contains_key(b) || new.missing_heads.contains(b));
+        // The manifest names the config, its targets and requests; the secrets it needs too.
+        if old
+            .as_ref()
+            .is_none_or(|o| (&o.manifest, &o.secrets) != (&new.manifest, &new.secrets))
+            || names_built
+        {
+            edges.push(id.clone());
+        }
+    }
+    let none = builds.is_empty() && edges.is_empty();
+    Ok(Effects { builds, edges, none })
+}
+
+/// Fills `out.effects` from the models its change recorded; left null when it recorded none or
+/// they can't be worked out (the change itself is committed either way).
+pub async fn fill(state: &SharedState, mut out: Outcome) -> Outcome {
+    if let Some(m) = out.models.take() {
+        match of(state, &m.0, &m.1).await {
+            Ok(e) => out.effects = Some(e),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot work out what a configuration change sets in motion")
+            }
+        }
+    }
+    out
+}

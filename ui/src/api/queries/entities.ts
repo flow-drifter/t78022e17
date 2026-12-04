@@ -1,0 +1,139 @@
+// Config entities: reads, and writes serialised per entity.
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { deepEqual } from "@/lib/merge";
+import { createEntity, deleteEntity, entityId, getEntity, listEntities, updateEntity, type EntityKind, type EntityTypes, type SaveFlags } from "../entities";
+import { StaleEntity } from "../errors";
+import type { Outcome } from "../types";
+import { qk } from "./keys";
+
+export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: qk.config(kind),
+    queryFn: ({ signal }) => listEntities(kind, signal),
+    enabled: opts.enabled ?? true,
+  });
+}
+
+export function useEntity<K extends EntityKind>(kind: K, id: string | undefined) {
+  return useQuery({
+    queryKey: qk.entity(kind, id ?? ""),
+    queryFn: ({ signal }) => getEntity(kind, id ?? "", signal),
+    enabled: !!id,
+  });
+}
+
+// Entities have no server-side version check (api.md §7), so every write to one goes through
+// one queue per entity (`serialised`): the read-modify-write actions (Add to bundle…, Enforce,
+// Disable, …), form saves, creates and deletes alike. Each action reads the entity fresh inside
+// its turn, applies its change and writes it back; a form save first checks that the entity is
+// still the one the form was edited from (`StaleEntity` otherwise). So no write starts from a
+// value read before an earlier write of this page landed.
+const writeQueues = new Map<string, Promise<unknown>>();
+
+/** Runs `fn` after every earlier write queued under `key`. */
+export function serialised<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = writeQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  writeQueues.set(key, next);
+  void next.finally(() => {
+    if (writeQueues.get(key) === next) writeQueues.delete(key);
+  }).catch(() => undefined);
+  return next;
+}
+
+const entityKey = (kind: EntityKind, id: string) => `${kind}/${id}`;
+
+/** Runs another write to one entity (an action endpoint that changes it) in its queue. */
+export function entityWrite<T>(kind: EntityKind, id: string, fn: () => Promise<T>): Promise<T> {
+  return serialised(entityKey(kind, id), fn);
+}
+
+// `StaleEntity` lives with the other error classes (api/errors.ts), where the form pattern tells
+// it by `instanceof`; it is exported from here too, beside the writes that throw it.
+export { StaleEntity };
+
+/**
+ * Creates (no `id`) or replaces an entity, in its write queue; invalidates its kind and what
+ * depends on it. A replace with `base` (the saved value the form was edited from) sends `body`
+ * only while the entity still equals it; otherwise it throws `StaleEntity` and writes nothing.
+ */
+export function useSaveEntity<K extends EntityKind>(kind: K) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body, base, flags }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags }) =>
+      id
+        ? serialised(entityKey(kind, id), async () => {
+            if (base !== undefined) {
+              const current = await getEntity(kind, id);
+              if (!deepEqual(current, base)) throw new StaleEntity(current);
+            }
+            return updateEntity(kind, id, body, flags);
+          })
+        : serialised(entityKey(kind, entityId(kind, body)), () => createEntity(kind, body)),
+    onSettled: () => invalidateConfig(qc, kind),
+  });
+}
+
+/** The result of a read-modify-write: the outcome, or null when the change was already there. */
+export async function modifyEntity<K extends EntityKind>(
+  kind: K,
+  id: string,
+  change: (current: EntityTypes[K]) => EntityTypes[K] | null,
+  flags?: SaveFlags,
+): Promise<Outcome | null> {
+  return serialised(entityKey(kind, id), async () => {
+    const current = await getEntity(kind, id);
+    const next = change(current);
+    if (next === null) return null;
+    return updateEntity(kind, id, next, flags);
+  });
+}
+
+/** `modifyEntity` as a mutation that invalidates the kind afterwards. */
+export function useModifyEntity<K extends EntityKind>(kind: K) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, change, flags }: { id: string; change: (current: EntityTypes[K]) => EntityTypes[K] | null; flags?: SaveFlags }) =>
+      modifyEntity(kind, id, change, flags),
+    onSettled: () => invalidateConfig(qc, kind),
+  });
+}
+
+export function useDeleteEntity(kind: EntityKind) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => serialised(entityKey(kind, id), () => deleteEntity(kind, id)),
+    onSuccess: () => invalidateConfig(qc, kind),
+  });
+}
+
+/**
+ * Every feed provider's views read again, except backtests: one replays history only when Run asks
+ * (core computes each in full, and a read sent over one in flight would have core compute two), so
+ * it is only marked stale, and read when next shown.
+ */
+export function invalidateProviders(qc: ReturnType<typeof useQueryClient>) {
+  const backtest = (q: { queryKey: readonly unknown[] }) => q.queryKey[2] === "backtest";
+  void qc.invalidateQueries({ queryKey: ["feed-providers"], predicate: (q) => !backtest(q) });
+  void qc.invalidateQueries({ queryKey: ["feed-providers"], predicate: backtest, refetchType: "none" });
+}
+
+export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind) {
+  void qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
+  void qc.invalidateQueries({ queryKey: qk.issues });
+  // Statuses derive from definitions.
+  if (!kind || kind === "feeds" || kind === "feed-providers") {
+    void qc.invalidateQueries({ queryKey: ["feeds"] });
+    invalidateProviders(qc);
+  }
+  if (!kind || kind === "bundles" || kind === "feeds" || kind === "profiles") {
+    void qc.invalidateQueries({ queryKey: ["bundles"] });
+    void qc.invalidateQueries({ queryKey: qk.browserLists });
+    void qc.invalidateQueries({ queryKey: qk.safety_findings_by_reference });
+  }
+  if (!kind || kind === "listeners") void qc.invalidateQueries({ queryKey: qk.edges });
+  // What a device gets by the configuration is core's (`configured`, a device's protection, A-4).
+  if (!kind || kind === "clients" || kind === "profiles" || kind === "listeners") void qc.invalidateQueries({ queryKey: ["devices"] });
+}
+
+export { entityId };

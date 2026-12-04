@@ -1,0 +1,496 @@
+//! The SQS SDK uses the feed HTTP pool and DNS resolver, with operation-specific response limits.
+use std::error::Error;
+use std::fmt;
+
+use aws_credential_types::credential_fn::provide_credentials_fn;
+use aws_credential_types::provider::error::CredentialsError;
+use aws_sdk_sqs::config::{
+    BehaviorVersion, IdentityCache, Region, StalledStreamProtectionConfig, retry::RetryConfig,
+};
+use aws_sdk_sqs::error::{ConnectorError, ProvideErrorMetadata, SdkError};
+use aws_sdk_sqs::operation::delete_message_batch::DeleteMessageBatchOutput;
+use aws_sdk_sqs::types::{DeleteMessageBatchRequestEntry, Message};
+use aws_smithy_runtime_api::client::http::{
+    HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
+};
+use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+use aws_smithy_types::body::SdkBody;
+use tracing::instrument::WithSubscriber;
+
+use super::{DELETE_BATCH, DeleteRound, MessageIds, SqsError, WAIT_SECONDS};
+use crate::config::model::Trigger;
+use crate::modules::download::client::{HttpError, Req};
+use crate::state::SharedState;
+
+const MAX_RECEIVE_MESSAGES: u8 = 10;
+const SMALL_REPLY_LIMIT: usize = 1 << 20;
+// Each of the ten 1 MiB bodies can expand to six JSON bytes per input byte.
+// Reserve another MiB for the envelope, IDs, receipt handles and checksums.
+const RECEIVE_REPLY_LIMIT: usize = (6 * MAX_RECEIVE_MESSAGES as usize + 1) << 20;
+const MAX_MESSAGE_ID: usize = 1024;
+const MAX_RECEIPT_HANDLE: usize = 8192;
+
+/// One client per task. Each request reads the current secret values and resolver settings.
+pub(super) fn client(state: &SharedState, region: String, trigger: Trigger) -> Option<aws_sdk_sqs::Client> {
+    let endpoint = url::Url::parse(&format!("https://sqs.{region}.amazonaws.com/")).ok()?;
+    let connector = SharedHttpConnector::new(Transport {
+        state: state.clone(),
+        endpoint: endpoint.clone(),
+    });
+    let state = state.clone();
+    let credentials = provide_credentials_fn(move || {
+        let (state, trigger) = (state.clone(), trigger.clone());
+        async move {
+            super::creds(&state, &trigger)
+                .await
+                .map_err(CredentialsError::provider_error)
+        }
+    });
+    let config = aws_sdk_sqs::Config::builder()
+        .behavior_version(BehaviorVersion::v2026_11_17())
+        .region(Region::new(region))
+        .endpoint_url(endpoint.as_str())
+        .http_client(http_client_fn(move |_, _| connector.clone()))
+        .credentials_provider(credentials)
+        .identity_cache(IdentityCache::no_cache())
+        // Picket bounds each response and enforces the connect, head and body deadlines.
+        .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
+        .retry_config(RetryConfig::disabled())
+        .build();
+    Some(aws_sdk_sqs::Client::from_conf(config))
+}
+
+#[derive(Clone)]
+struct Transport {
+    state: SharedState,
+    endpoint: url::Url,
+}
+
+impl fmt::Debug for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqsTransport")
+            .field("endpoint", &self.endpoint.as_str())
+            .finish()
+    }
+}
+
+impl HttpConnector for Transport {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let transport = self.clone();
+        HttpConnectorFuture::new(async move {
+            transport
+                .send(request)
+                .await
+                .map_err(|e| ConnectorError::io(Box::new(e)))
+        })
+    }
+}
+
+fn build_request(endpoint: &url::Url, request: &HttpRequest) -> Result<Req, HttpError> {
+    // Check the SDK's destination against the validated queue before sending any credentials.
+    if request.uri() != endpoint.as_str() || request.method() != "POST" {
+        return Err(HttpError::Refused("unexpected SQS destination or method".into()));
+    }
+    let body = request
+        .body()
+        .bytes()
+        .ok_or_else(|| HttpError::Refused("expected a buffered SQS request".into()))?;
+    let mut req = Req::post(endpoint.clone(), bytes::Bytes::copy_from_slice(body));
+    for (name, value) in request.headers().iter() {
+        req = req.credential(name, value)?;
+    }
+    Ok(req)
+}
+
+impl Transport {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let is_receive = request.headers().get("x-amz-target") == Some("AmazonSQS.ReceiveMessage");
+        let req = build_request(&self.endpoint, &request)?;
+        let http = self
+            .state
+            .feeds
+            .http(&self.state.settings().resolver)
+            .map_err(|_| HttpError::Refused("cannot build the SQS HTTP client".into()))?;
+        let mut resp = http.send_with_redirect_limit(req, 0).await?;
+        let mut out = http::Response::new(());
+        *out.status_mut() = resp.status;
+        *out.headers_mut() = std::mem::take(&mut resp.headers);
+        let limit = if is_receive && resp.status.is_success() {
+            RECEIVE_REPLY_LIMIT
+        } else {
+            SMALL_REPLY_LIMIT
+        };
+        let body = resp.bytes_limited(limit).await?;
+        HttpResponse::try_from(out.map(|()| SdkBody::from(body)))
+            .map_err(|_| HttpError::Refused("invalid SQS response headers".into()))
+    }
+}
+
+// SDK error chains and protocol traces may include response bodies and signed headers. Only
+// the poller's sanitized diagnostics belong in status. Suppressing the operation's subscriber
+// also suppresses transport spans inside it. The poller records the resulting error outside it.
+fn error<E: ProvideErrorMetadata + Error + 'static>(e: SdkError<E>) -> SqsError {
+    if let Some(raw) = e.raw_response() {
+        let status = raw.status().as_u16();
+        let code = e.code().unwrap_or_default();
+        let code = crate::util::sanitize_for_message(code, 80);
+        return SqsError(if !code.is_empty() {
+            format!("SQS answered HTTP {status} ({code})")
+        } else if raw.status().is_success() {
+            format!("unreadable SQS response (HTTP {status})")
+        } else {
+            format!("SQS answered HTTP {status}")
+        });
+    }
+    let mut cause = e.source();
+    while let Some(err) = cause {
+        if let Some(own) = err.downcast_ref::<HttpError>() {
+            return SqsError(own.to_string());
+        }
+        if let Some(own) = err.downcast_ref::<SqsError>() {
+            return SqsError(own.to_string());
+        }
+        cause = err.source();
+    }
+    SqsError(e.to_string())
+}
+
+fn extract_messages(raw: Option<Vec<Message>>) -> Result<Vec<MessageIds>, SqsError> {
+    let raw = raw.unwrap_or_default();
+    if raw.len() > usize::from(MAX_RECEIVE_MESSAGES) {
+        return Err(SqsError(format!(
+            "SQS returned more than {MAX_RECEIVE_MESSAGES} messages"
+        )));
+    }
+    let mut messages = Vec::with_capacity(raw.len());
+    for message in raw {
+        let (Some(id), Some(receipt)) = (message.message_id, message.receipt_handle) else {
+            return Err(SqsError("SQS message is missing its ID or receipt handle".into()));
+        };
+        if id.is_empty()
+            || id.len() > MAX_MESSAGE_ID
+            || receipt.is_empty()
+            || receipt.len() > MAX_RECEIPT_HANDLE
+        {
+            return Err(SqsError("SQS message has an invalid ID or receipt handle".into()));
+        }
+        messages.push(MessageIds { id, receipt });
+    }
+    Ok(messages)
+}
+
+pub(super) async fn receive(client: &aws_sdk_sqs::Client, queue: &str) -> Result<Vec<MessageIds>, SqsError> {
+    let output = client
+        .receive_message()
+        .queue_url(queue)
+        .max_number_of_messages(i32::from(MAX_RECEIVE_MESSAGES))
+        .wait_time_seconds(i32::from(WAIT_SECONDS))
+        .send()
+        .with_subscriber(tracing::Dispatch::none())
+        .await
+        .map_err(error)?;
+    extract_messages(output.messages)
+}
+
+fn collect_delete_results(chunk: &[MessageIds], output: &DeleteMessageBatchOutput, round: &mut DeleteRound) {
+    for (i, msg) in chunk.iter().enumerate() {
+        let id = i.to_string();
+        if let Some(f) = output.failed().iter().find(|f| f.id() == id) {
+            let code = crate::util::sanitize_for_message(f.code(), 64);
+            if f.sender_fault() || code.to_ascii_lowercase().contains("receipthandle") {
+                round.stale.push(msg.clone());
+            } else {
+                round.retry.push(msg.clone());
+            }
+            round.error = Some(if code.is_empty() {
+                "an entry of a delete failed".into()
+            } else {
+                format!("an entry of a delete failed ({code})")
+            });
+        } else if !output.successful().iter().any(|s| s.id() == id) {
+            round.retry.push(msg.clone());
+            round.error = Some("SQS did not confirm a delete entry".into());
+        }
+    }
+}
+
+async fn delete(
+    client: &aws_sdk_sqs::Client,
+    queue: &str,
+    chunk: &[MessageIds],
+    round: &mut DeleteRound,
+) -> Result<(), SqsError> {
+    let entries = chunk
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            DeleteMessageBatchRequestEntry::builder()
+                .id(i.to_string())
+                .receipt_handle(&m.receipt)
+                .build()
+                .map_err(|_| SqsError("invalid SQS delete entry".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let output = client
+        .delete_message_batch()
+        .queue_url(queue)
+        .set_entries(Some(entries))
+        .send()
+        .with_subscriber(tracing::Dispatch::none())
+        .await
+        .map_err(error)?;
+    collect_delete_results(chunk, &output, round);
+    Ok(())
+}
+
+pub(super) async fn delete_all(
+    client: &aws_sdk_sqs::Client,
+    queue: &str,
+    msgs: &[MessageIds],
+) -> DeleteRound {
+    let mut round = DeleteRound::default();
+    for chunk in msgs.chunks(DELETE_BATCH) {
+        if let Err(e) = delete(client, queue, chunk, &mut round).await {
+            round.retry.extend_from_slice(chunk);
+            round.error = Some(e.to_string());
+        }
+    }
+    round
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_sdk_sqs::types::{BatchResultErrorEntry, DeleteMessageBatchResultEntry};
+    use aws_smithy_runtime_api::http::StatusCode;
+    use aws_smithy_types::error::ErrorMetadata;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestServiceError {
+        meta: ErrorMetadata,
+    }
+
+    impl fmt::Display for TestServiceError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "SECRET-SERVICE-TEXT")
+        }
+    }
+
+    impl Error for TestServiceError {}
+
+    impl ProvideErrorMetadata for TestServiceError {
+        fn meta(&self) -> &ErrorMetadata {
+            &self.meta
+        }
+    }
+
+    #[test]
+    fn build_request_refuses_unexpected_destination_method_or_unbuffered_body() {
+        let endpoint = url::Url::parse("https://sqs.us-east-1.amazonaws.com/").unwrap();
+        let mut ok = HttpRequest::new(SdkBody::from(b"{}".as_slice()));
+        ok.set_method("POST").unwrap();
+        ok.set_uri(endpoint.as_str()).unwrap();
+        ok.headers_mut().insert("authorization", "AWS4-HMAC-SHA256 sig");
+        let req = build_request(&endpoint, &ok).unwrap();
+        assert_eq!(req.url, endpoint);
+        assert!(req.headers.iter().all(|h| h.credential));
+
+        let mut bad_host = HttpRequest::new(SdkBody::from(b"{}".as_slice()));
+        bad_host.set_method("POST").unwrap();
+        bad_host.set_uri("https://evil.example/").unwrap();
+        assert!(matches!(
+            build_request(&endpoint, &bad_host),
+            Err(HttpError::Refused(_))
+        ));
+
+        let mut bad_path = HttpRequest::new(SdkBody::from(b"{}".as_slice()));
+        bad_path.set_method("POST").unwrap();
+        bad_path
+            .set_uri("https://sqs.us-east-1.amazonaws.com/other")
+            .unwrap();
+        assert!(matches!(
+            build_request(&endpoint, &bad_path),
+            Err(HttpError::Refused(_))
+        ));
+
+        let mut bad_method = HttpRequest::new(SdkBody::from(b"{}".as_slice()));
+        bad_method.set_method("GET").unwrap();
+        bad_method.set_uri(endpoint.as_str()).unwrap();
+        assert!(matches!(
+            build_request(&endpoint, &bad_method),
+            Err(HttpError::Refused(_))
+        ));
+
+        let mut unbuffered = HttpRequest::new(SdkBody::taken());
+        unbuffered.set_method("POST").unwrap();
+        unbuffered.set_uri(endpoint.as_str()).unwrap();
+        assert!(matches!(
+            build_request(&endpoint, &unbuffered),
+            Err(HttpError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn error_redacts_response_bodies_and_preserves_picket_errors() {
+        let raw_400 = HttpResponse::new(
+            StatusCode::try_from(400).unwrap(),
+            SdkBody::from("SECRET-BODY-400"),
+        );
+        let svc = SdkError::service_error(
+            TestServiceError {
+                meta: ErrorMetadata::builder()
+                    .code("AccessDenied")
+                    .message("SECRET-ACCOUNT-123456789012")
+                    .build(),
+            },
+            raw_400,
+        );
+        assert_eq!(error(svc).to_string(), "SQS answered HTTP 400 (AccessDenied)");
+
+        let raw_503 = HttpResponse::new(
+            StatusCode::try_from(503).unwrap(),
+            SdkBody::from("<html>SECRET-PROXY-DETAIL</html>"),
+        );
+        let plain_503 = SdkError::service_error(
+            TestServiceError {
+                meta: ErrorMetadata::builder().build(),
+            },
+            raw_503,
+        );
+        assert_eq!(error(plain_503).to_string(), "SQS answered HTTP 503");
+
+        let raw_200 = HttpResponse::new(
+            StatusCode::try_from(200).unwrap(),
+            SdkBody::from("SECRET-HTML-BODY"),
+        );
+        let unreadable_200 = SdkError::<TestServiceError>::response_error(
+            std::io::Error::other("SECRET-PARSE-DETAIL"),
+            raw_200,
+        );
+        assert_eq!(
+            error(unreadable_200).to_string(),
+            "unreadable SQS response (HTTP 200)"
+        );
+
+        let cred_err = SdkError::<TestServiceError>::construction_failure(CredentialsError::provider_error(
+            SqsError("the AWS keys' secrets have no value yet".into()),
+        ));
+        assert_eq!(
+            error(cred_err).to_string(),
+            "the AWS keys' secrets have no value yet"
+        );
+
+        let http_err = SdkError::<TestServiceError>::dispatch_failure(ConnectorError::io(Box::new(
+            HttpError::Refused("redirects are not allowed".into()),
+        )));
+        assert_eq!(error(http_err).to_string(), "redirects are not allowed");
+    }
+
+    #[test]
+    fn extract_messages_rejects_missing_empty_or_oversized_fields() {
+        let valid = Message::builder().message_id("m1").receipt_handle("rh1").build();
+        let ok = extract_messages(Some(vec![valid.clone(); 10])).unwrap();
+        assert_eq!(ok.len(), 10);
+        assert_eq!((ok[0].id.as_str(), ok[0].receipt.as_str()), ("m1", "rh1"));
+
+        let missing = Message::builder().message_id("m2").build();
+        assert!(extract_messages(Some(vec![valid.clone(), missing])).is_err());
+
+        let empty_id = Message::builder().message_id("").receipt_handle("rh2").build();
+        assert!(extract_messages(Some(vec![valid.clone(), empty_id])).is_err());
+
+        let empty_rh = Message::builder().message_id("m2").receipt_handle("").build();
+        assert!(extract_messages(Some(vec![valid.clone(), empty_rh])).is_err());
+
+        let long_id = Message::builder()
+            .message_id("x".repeat(MAX_MESSAGE_ID + 1))
+            .receipt_handle("rh2")
+            .build();
+        assert!(extract_messages(Some(vec![valid.clone(), long_id])).is_err());
+
+        let long_rh = Message::builder()
+            .message_id("m2")
+            .receipt_handle("x".repeat(MAX_RECEIPT_HANDLE + 1))
+            .build();
+        assert!(extract_messages(Some(vec![valid, long_rh])).is_err());
+    }
+
+    #[test]
+    fn collect_delete_results_handles_empty_codes_stale_transient_and_omitted() {
+        let chunk = vec![
+            MessageIds {
+                id: "ok".into(),
+                receipt: "r0".into(),
+            },
+            MessageIds {
+                id: "empty-code".into(),
+                receipt: "r1".into(),
+            },
+            MessageIds {
+                id: "stale".into(),
+                receipt: "r2".into(),
+            },
+            MessageIds {
+                id: "omitted".into(),
+                receipt: "r3".into(),
+            },
+        ];
+        let output = DeleteMessageBatchOutput::builder()
+            .successful(DeleteMessageBatchResultEntry::builder().id("0").build().unwrap())
+            .failed(
+                BatchResultErrorEntry::builder()
+                    .id("1")
+                    .sender_fault(false)
+                    .code("")
+                    .build()
+                    .unwrap(),
+            )
+            .failed(
+                BatchResultErrorEntry::builder()
+                    .id("2")
+                    .sender_fault(true)
+                    .code("ReceiptHandleIsInvalid")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let mut round = DeleteRound::default();
+        collect_delete_results(&chunk[..2], &output, &mut round);
+        assert_eq!(round.error.as_deref(), Some("an entry of a delete failed"));
+
+        let mut round = DeleteRound::default();
+        collect_delete_results(&chunk, &output, &mut round);
+        let retry_ids: Vec<&str> = round.retry.iter().map(|m| m.id.as_str()).collect();
+        let stale_ids: Vec<&str> = round.stale.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(retry_ids, vec!["empty-code", "omitted"]);
+        assert_eq!(stale_ids, vec!["stale"]);
+        assert_eq!(round.error.as_deref(), Some("SQS did not confirm a delete entry"));
+
+        let next_message = MessageIds {
+            id: "next".into(),
+            receipt: "r4".into(),
+        };
+        let next_output = DeleteMessageBatchOutput::builder()
+            .set_successful(Some(vec![]))
+            .failed(
+                BatchResultErrorEntry::builder()
+                    .id("0")
+                    .sender_fault(false)
+                    .code("Throttled")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        collect_delete_results(&[next_message], &next_output, &mut round);
+        let retry_ids: Vec<_> = round.retry.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(retry_ids, ["empty-code", "omitted", "next"]);
+        assert_eq!(round.stale[0].id, "stale");
+        assert_eq!(
+            round.error.as_deref(),
+            Some("an entry of a delete failed (Throttled)")
+        );
+    }
+}

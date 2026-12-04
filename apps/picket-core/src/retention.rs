@@ -1,0 +1,613 @@
+//! Retention (storage.md §4): an hourly heavy-lane job at P3 that ages data out in small steps.
+//!
+//! The foundation deletes what it can decide alone: config changes, edge events, provider
+//! Blocks, DNSSEC results, temporary-allow history, resolved warnings, feed checks and changes
+//! (60 days), cross-check admissions, pending edge keys unseen for 30 days, then reclaims free
+//! pages with `PRAGMA incremental_vacuum` in small steps (never a full `VACUUM`, core.md §3),
+//! checkpoints the WAL and runs `ANALYZE` once a day.
+//!
+//! **Space** (#149): each vacuum step frees up to [`VACUUM_PAGES`] pages, running the pragma to
+//! its end, and stops at a reserve of free pages ([`reserve_pages`]), so what a build fills and
+//! empties in `core.db` reuses pages instead of growing and shrinking the file every build (its
+//! key work is in a file of its own, decision 0060; its blob marks stay here). The reserve is
+//! the largest working set of the builds of the last day (the pages their work tables
+//! released, [`Retention::note_build_work`]), at least a tenth of the pages in use up to
+//! [`RESERVE_FLOOR_MAX_BYTES`], and at most [`RESERVE_MAX_BYTES`]. The pages in use don't change
+//! with a vacuum, so a run that stops at the reserve leaves the next run nothing to free. Then a truncating WAL checkpoint that never waits for readers
+//! ([`crate::db::Db::checkpoint`]): when it finishes, the WAL file is truncated to zero bytes;
+//! a reader on an old snapshot makes it answer busy and leaves the WAL for the next run. Between
+//! runs, `journal_size_limit` keeps the WAL at most [`crate::db::DbOptions::wal_keep_bytes`]
+//! each time the log starts over. A checkpoint that fails is logged and the run goes on to
+//! `ANALYZE`. What the last run reclaimed is logged and kept for inspection
+//! ([`Retention::last_maintenance`]) and stored as the `core_db_maintenance{measure}` gauges, in
+//! bytes.
+//!
+//! **Clock gate** (README §2 Clocks): every delete compares against a wall-clock cutoff, so the
+//! table rules and hooks run only while the clock is synchronised ([`crate::clock`]); a clock
+//! ahead of real time would otherwise delete history irreversibly before NTP corrects it. The
+//! vacuum, the checkpoint and `ANALYZE` need no wall time and always run. `ANALYZE` runs when the
+//! last one is a day old (monotonic), so a run that replaces another can't skip it. The cutoffs
+//! and that day are read from the core's [`crate::clock::Clock`] (tests move it).
+//!
+//! Later modules add their own data through [`RetentionHook`]s: query-log partitions
+//! (`logs::LogRetention`), metrics points (`metrics::MetricsRetention`), closed feed entries,
+//! feed runs, raw downloads and deleted feeds' data (`feeds::retention::FeedRetention`), bundle
+//! versions and their blobs (`compiler::retention::BundleRetention`), the `bundle_key_hits` of
+//! keys no longer in their bundle (`compiler::retention::KeyHitRetention`), published configs
+//! and edge boots (`edges::EdgesRetention`), and edge releases no config core may still serve
+//! offers (`edges::releases::ReleaseRetention`). Every blob collector takes only blobs nothing
+//! names (`blobs::unreferenced`). Verdict-set versions and their blobs
+//! (`lookups::verdict_sets::SetRetention`) and lookup verdicts with their tombstones
+//! (`lookups::VerdictRetention`) are hooks of the lookups module. Pins don't age: a `have` report
+//! ends them (`edges::publish`) and deleting an edge drops them (`config::store`), storage.md §4
+//! Pins.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
+use crate::state::{AppState, SharedState};
+
+/// Rows deleted per step, so a P0 job can run between steps.
+pub const CHUNK: i64 = 5_000;
+/// Pages freed per `incremental_vacuum` step.
+pub const VACUUM_PAGES: i64 = 2_000;
+/// At most this many vacuum steps per run.
+const MAX_VACUUM_STEPS: usize = 50;
+/// The free space kept for reuse without a build that needed more: a tenth of the pages in use,
+/// at most this many bytes ([`reserve_pages`]).
+pub const RESERVE_FLOOR_MAX_BYTES: i64 = 64 * 1024 * 1024;
+/// The free space kept for reuse is at most this many bytes, whatever the builds needed
+/// ([`reserve_pages`]).
+pub const RESERVE_MAX_BYTES: i64 = 512 * 1024 * 1024;
+/// How long a build's working set counts for the reserve.
+pub const BUILD_WORK_WINDOW: Duration = Duration::from_secs(24 * 3600);
+/// The most working sets remembered (the oldest go first).
+const BUILD_WORK_KEPT: usize = 4096;
+
+/// The free pages a vacuum leaves for reuse in a file holding `used` pages in use (not free) of
+/// `page_size` bytes, when the largest build working set of the last day was `build_work` pages:
+/// that working set, so the next such build finds its pages free, but at least a tenth of the
+/// pages in use up to [`RESERVE_FLOOR_MAX_BYTES`], and at most [`RESERVE_MAX_BYTES`].
+pub fn reserve_pages(used: i64, page_size: i64, build_work: i64) -> i64 {
+    let page = page_size.max(512);
+    let floor = (used.max(0) / 10).min(RESERVE_FLOOR_MAX_BYTES / page);
+    floor.max(build_work).min(RESERVE_MAX_BYTES / page)
+}
+
+/// What a run's vacuum and checkpoint did to `core.db` (#149).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Maintenance {
+    /// Free pages before the first vacuum step.
+    pub freelist_before: i64,
+    pub pages_freed: i64,
+    pub freelist_after: i64,
+    /// The free pages kept for reuse ([`reserve_pages`]).
+    pub reserve: i64,
+    /// The largest build working set of the last day, in pages ([`Retention::note_build_work`]).
+    pub build_work: i64,
+    /// The pages in use (not free) at the last vacuum step.
+    pub used: i64,
+    pub page_size: i64,
+    pub vacuum_steps: usize,
+    pub checkpoint: Option<crate::db::Checkpoint>,
+    pub wal_bytes_before: u64,
+    pub wal_bytes_after: u64,
+}
+
+/// A retention hook from another module: one bounded step per call.
+pub trait RetentionHook: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    /// Deletes one chunk of expired data; returns `Step::More` while more remains.
+    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, anyhow::Result<Step>>;
+}
+
+/// `ANALYZE` runs at most this often.
+pub const ANALYZE_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Registered hooks, when `ANALYZE` last ran, and what the last vacuum and checkpoint did.
+#[derive(Clone, Default)]
+pub struct Retention {
+    hooks: Arc<Mutex<Vec<Arc<dyn RetentionHook>>>>,
+    last_analyze: Arc<Mutex<Option<tokio::time::Instant>>>,
+    last_maintenance: Arc<Mutex<Option<Maintenance>>>,
+    /// Finished builds' working sets in pages, with when they finished (the core's clock).
+    build_work: Arc<Mutex<VecDeque<(tokio::time::Instant, i64)>>>,
+}
+
+impl Retention {
+    /// True when no `ANALYZE` ran in this process yet, or the last is [`ANALYZE_EVERY`] old at
+    /// `now` (the core's clock).
+    fn analyze_due(&self, now: tokio::time::Instant) -> bool {
+        self.last_analyze
+            .lock()
+            .map(|g| g.is_none_or(|t| now.saturating_duration_since(t) >= ANALYZE_EVERY))
+            .unwrap_or(true)
+    }
+
+    fn analyzed(&self, now: tokio::time::Instant) {
+        if let Ok(mut g) = self.last_analyze.lock() {
+            *g = Some(now);
+        }
+    }
+
+    /// Notes a finished build's working set: the `pages` its work tables released at `at` (the
+    /// core's clock). The largest of the last [`BUILD_WORK_WINDOW`] sizes the reserve.
+    pub fn note_build_work(&self, at: tokio::time::Instant, pages: i64) {
+        if pages <= 0 {
+            return;
+        }
+        if let Ok(mut g) = self.build_work.lock() {
+            if g.len() >= BUILD_WORK_KEPT {
+                g.pop_front();
+            }
+            g.push_back((at, pages));
+        }
+    }
+
+    /// The largest build working set noted within [`BUILD_WORK_WINDOW`] before `now`, in pages;
+    /// older ones are forgotten.
+    pub fn build_work_peak(&self, now: tokio::time::Instant) -> i64 {
+        let Ok(mut g) = self.build_work.lock() else {
+            return 0;
+        };
+        while g
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > BUILD_WORK_WINDOW)
+        {
+            g.pop_front();
+        }
+        g.iter().map(|(_, p)| *p).max().unwrap_or(0)
+    }
+
+    /// What the last finished run's vacuum and checkpoint did to `core.db`.
+    pub fn last_maintenance(&self) -> Option<Maintenance> {
+        self.last_maintenance.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn register(&self, hook: Arc<dyn RetentionHook>) {
+        if let Ok(mut h) = self.hooks.lock() {
+            h.push(hook);
+        }
+    }
+
+    fn hooks(&self) -> Vec<Arc<dyn RetentionHook>> {
+        self.hooks.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+}
+
+/// One table rule: delete rows of `table` whose `column` is older than the window.
+struct Rule {
+    table: &'static str,
+    /// What System → Queues shows as the job's phase while the rule runs.
+    phase: &'static str,
+    /// What picks a chunk of rows: `rowid`, or the primary key of a WITHOUT ROWID table as a row
+    /// value (`(a, b)`), which has no rowid to chunk by.
+    key: &'static str,
+    /// SQL condition with `?1` for the cutoff timestamp.
+    condition: &'static str,
+    window: fn(&crate::settings::Settings) -> Duration,
+}
+
+const RULES: &[Rule] = &[
+    Rule {
+        table: "config_changes",
+        phase: "Expire configuration history",
+        key: "rowid",
+        condition: "at < ?1",
+        window: |s| s.retention.config_changes.as_duration(),
+    },
+    Rule {
+        table: "edge_events",
+        phase: "Expire edge events",
+        key: "rowid",
+        condition: "at < ?1",
+        window: |s| s.retention.edge_events.as_duration(),
+    },
+    Rule {
+        table: "lookup_blocks",
+        phase: "Expire lookup provider blocks",
+        key: "rowid",
+        condition: "obtained_at < ?1",
+        window: |s| s.retention.lookup_blocks.as_duration(),
+    },
+    Rule {
+        table: "dnssec_results",
+        phase: "Expire DNSSEC results",
+        key: "rowid",
+        condition: "at < ?1",
+        window: |s| s.retention.dnssec_results.as_duration(),
+    },
+    // Temporary-allow history (storage.md §4): an allow is over when the edge's log shows it
+    // ended, when the edge acknowledged a revoke list holding it (an allow core never heard of
+    // too), or past its reported expiry; the window runs from then. With none of these, its
+    // last news counts. An allow still on the revoke list stays whatever its expiry (api.md §4:
+    // the extension can extend it while core can't see it).
+    Rule {
+        table: "temp_allows",
+        phase: "Expire temporary allow history",
+        key: "(edge_id, allow_id)",
+        condition: "NOT (revoke_requested_at IS NOT NULL AND revoke_acked_at IS NULL AND ended_at IS NULL)
+            AND coalesce(ended_at, revoke_acked_at, expires_at, updated_at, created_at, revoke_requested_at) < ?1",
+        window: |s| s.retention.temp_allows.as_duration(),
+    },
+    // Grants of temporary allows (A-26): kept as temporary-allow history is, from the grant's
+    // expiry (a grant still waiting is never past it while it is listed).
+    Rule {
+        table: "edge_grants",
+        phase: "Expire temporary allow grants",
+        key: "(edge_id, grant_id)",
+        condition: "expires_at < ?1",
+        window: |s| s.retention.temp_allows.as_duration(),
+    },
+    // Hours of records clamped from a later hour (core.md §6), kept as long as that hour's
+    // partition, which goes once the whole hour is past the query-log window
+    // (`logs::LogRetention`): a retry in between still finds its hour.
+    Rule {
+        table: "log_clamped",
+        phase: "Expire clamped log hours",
+        key: "(edge_id, boot, lo)",
+        condition: "hour < ?1",
+        window: |s| s.retention.query_logs.as_duration() + Duration::from_secs(3600),
+    },
+    Rule {
+        table: "warnings",
+        phase: "Expire resolved list findings",
+        key: "rowid",
+        condition: "status = 'resolved' AND last_seen < ?1",
+        window: |s| s.retention.safety_findings.as_duration(),
+    },
+    Rule {
+        table: "feed_provider_checks",
+        phase: "Expire feed provider checks",
+        key: "rowid",
+        condition: "t < ?1",
+        window: |s| s.retention.feed_checks.as_duration(),
+    },
+    Rule {
+        table: "feed_checks",
+        phase: "Expire feed checks",
+        key: "rowid",
+        condition: "t < ?1",
+        window: |s| s.retention.feed_checks.as_duration(),
+    },
+    Rule {
+        table: "feed_changes",
+        phase: "Expire feed changes",
+        key: "rowid",
+        condition: "t_seen < ?1",
+        window: |s| s.retention.feed_checks.as_duration(),
+    },
+    Rule {
+        table: "crosscheck_seen",
+        phase: "Expire cross-check history",
+        key: "(qname, qtype)",
+        condition: "at < ?1",
+        window: |s| s.crosscheck.dedupe_window.as_duration(),
+    },
+    // Unknown keys that stopped trying (Edges → Pending stays a list of live attempts).
+    Rule {
+        table: "edge_pending",
+        phase: "Forget stale pending edges",
+        key: "rowid",
+        condition: "last_seen < ?1",
+        window: |_| PENDING_MAX_AGE,
+    },
+];
+
+/// Pending edge keys not seen for this long are forgotten.
+pub const PENDING_MAX_AGE: Duration = Duration::from_secs(30 * 86_400);
+
+enum Task {
+    Table(usize),
+    Hook(Arc<dyn RetentionHook>),
+    Vacuum(usize),
+    Checkpoint,
+    Analyze,
+}
+
+/// One retention run, in steps.
+pub struct RetentionJob {
+    state: SharedState,
+    tasks: VecDeque<Task>,
+    /// `ANALYZE` even when the last one is recent.
+    force_analyze: bool,
+    /// What this run's vacuum and checkpoint did so far.
+    maintenance: Maintenance,
+}
+
+impl RetentionJob {
+    /// A run: the table rules, the hooks, the vacuum, the checkpoint, then `ANALYZE` when it is
+    /// due (a day after the last) or `force_analyze`.
+    pub fn new(state: SharedState, force_analyze: bool) -> Self {
+        let mut tasks: VecDeque<Task> = (0..RULES.len()).map(Task::Table).collect();
+        for h in state.retention.hooks() {
+            tasks.push_back(Task::Hook(h));
+        }
+        tasks.push_back(Task::Vacuum(0));
+        tasks.push_back(Task::Checkpoint);
+        tasks.push_back(Task::Analyze);
+        Self {
+            state,
+            tasks,
+            force_analyze,
+            maintenance: Maintenance::default(),
+        }
+    }
+
+    /// The WAL checkpoint (module docs). The WAL's sizes are read on the writer around it: after
+    /// is 0 when it finished, since it truncates the WAL.
+    async fn checkpoint(&mut self) -> anyhow::Result<()> {
+        let cp = self.state.db.checkpoint().await?;
+        let m = &mut self.maintenance;
+        m.checkpoint = Some(cp);
+        m.wal_bytes_before = cp.wal_bytes_before;
+        m.wal_bytes_after = cp.wal_bytes_after;
+        Ok(())
+    }
+
+    /// The run's maintenance report: logged, kept ([`Retention::last_maintenance`]) and stored as
+    /// the `core_db_maintenance{measure}` gauges, in bytes.
+    async fn report(&self) {
+        let m = &self.maintenance;
+        let cp = m.checkpoint.unwrap_or_default();
+        tracing::info!(
+            freelist_before = m.freelist_before,
+            pages_freed = m.pages_freed,
+            freelist_after = m.freelist_after,
+            reserve = m.reserve,
+            build_work = m.build_work,
+            vacuum_steps = m.vacuum_steps,
+            checkpointed = m.checkpoint.is_some(),
+            checkpoint_busy = cp.busy,
+            wal_frames = cp.log_frames,
+            wal_checkpointed = cp.checkpointed,
+            wal_bytes_before = m.wal_bytes_before,
+            wal_bytes_after = m.wal_bytes_after,
+            "core.db maintenance"
+        );
+        if let Ok(mut g) = self.state.retention.last_maintenance.lock() {
+            *g = Some(m.clone());
+        }
+        let pages = |n: i64| n.saturating_mul(m.page_size.max(0)) as f64;
+        let l = |measure: &str| crate::metrics::labels("", &[("measure", measure)]);
+        let mut gauges = vec![
+            (
+                "core_db_maintenance".to_string(),
+                l("free_before"),
+                pages(m.freelist_before),
+            ),
+            (
+                "core_db_maintenance".to_string(),
+                l("freed"),
+                pages(m.pages_freed),
+            ),
+            (
+                "core_db_maintenance".to_string(),
+                l("free_after"),
+                pages(m.freelist_after),
+            ),
+            ("core_db_maintenance".to_string(), l("reserve"), pages(m.reserve)),
+            (
+                "core_db_maintenance".to_string(),
+                l("build_work"),
+                pages(m.build_work),
+            ),
+        ];
+        if m.checkpoint.is_some() {
+            gauges.push((
+                "core_db_maintenance".to_string(),
+                l("wal_before"),
+                m.wal_bytes_before as f64,
+            ));
+            gauges.push((
+                "core_db_maintenance".to_string(),
+                l("wal_after"),
+                m.wal_bytes_after as f64,
+            ));
+        }
+        self.state.metrics.gauges(&self.state.metrics_db, gauges).await;
+    }
+
+    /// Drops the deletes of this run (they need a synchronised clock); vacuum and `ANALYZE`
+    /// stay.
+    fn skip_deletes(&mut self) {
+        let before = self.tasks.len();
+        self.tasks
+            .retain(|t| !matches!(t, Task::Table(_) | Task::Hook(_)));
+        tracing::warn!(
+            skipped = before - self.tasks.len() + 1,
+            "retention deletes wait until the wall clock is synchronised (README §2 Clocks)"
+        );
+    }
+}
+
+/// What System → Queues shows while a module's hook runs, by the hook's name.
+fn hook_phase(name: &str) -> &'static str {
+    match name {
+        "metrics" => "Expire chart data",
+        "edges" => "Expire old edge configurations and boots",
+        "edge_releases" => "Remove old edge releases",
+        "feeds" => "Scrub expired feed data",
+        "log_partitions" => "Expire query log hours",
+        "lookup_verdicts" => "Expire lookup verdicts",
+        "verdict_sets" => "Remove old verdict set versions",
+        "bundle_key_hits" => "Expire bundle key hits",
+        "bundles" => "Remove old bundle versions",
+        _ => "Expire stored data",
+    }
+}
+
+impl HeavyJob for RetentionJob {
+    fn phase(&self) -> Option<&str> {
+        Some(match self.tasks.front()? {
+            Task::Table(i) => RULES[*i].phase,
+            Task::Hook(h) => hook_phase(h.name()),
+            Task::Vacuum(_) => "Vacuum",
+            Task::Checkpoint => "Checkpoint",
+            Task::Analyze => "Analyze",
+        })
+    }
+    fn kind(&self) -> &str {
+        "retention"
+    }
+
+    fn target(&self) -> &str {
+        "core"
+    }
+
+    fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {
+        Box::pin(async move {
+            let Some(task) = self.tasks.pop_front() else {
+                return Ok(Step::Done);
+            };
+            if matches!(task, Task::Table(_) | Task::Hook(_)) && !self.state.clock.synced() {
+                self.skip_deletes();
+                return Ok(if self.tasks.is_empty() {
+                    Step::Done
+                } else {
+                    Step::More
+                });
+            }
+            match task {
+                Task::Table(i) => {
+                    let rule = &RULES[i];
+                    let window = (rule.window)(&self.state.settings());
+                    let cutoff = crate::util::window_start(self.state.clock.now(), window);
+                    let cutoff = crate::util::ts(&cutoff);
+                    let sql = format!(
+                        "DELETE FROM {t} WHERE {k} IN (SELECT {cols} FROM {t} WHERE {c} LIMIT {CHUNK})",
+                        t = rule.table,
+                        k = rule.key,
+                        cols = rule.key.trim_start_matches('(').trim_end_matches(')'),
+                        c = rule.condition
+                    );
+                    let n = self
+                        .state
+                        .db
+                        .write(move |c| Ok::<_, anyhow::Error>(c.execute(&sql, [cutoff])?))
+                        .await?;
+                    if crate::util::sat_i64(n) >= CHUNK {
+                        self.tasks.push_front(Task::Table(i)); // more to delete
+                    }
+                }
+                Task::Hook(h) => match h.step(&self.state).await {
+                    Ok(Step::More) => self.tasks.push_front(Task::Hook(h)),
+                    Ok(Step::Done) => {}
+                    Err(e) => {
+                        tracing::warn!(hook = h.name(), error = %format!("{e:#}"), "retention hook failed")
+                    }
+                },
+                Task::Vacuum(n) => {
+                    // Down to the reserve, at most VACUUM_PAGES this step.
+                    let build_work = self.state.retention.build_work_peak(self.state.clock.instant());
+                    let (before, freed, reserve, used, page_size): (i64, i64, i64, i64, i64) = self
+                        .state
+                        .db
+                        .write(move |c| {
+                            let q = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
+                            let free = q("PRAGMA freelist_count")?;
+                            let page_size = q("PRAGMA page_size")?;
+                            let used = q("PRAGMA page_count")? - free;
+                            let reserve = reserve_pages(used, page_size, build_work);
+                            let freed =
+                                crate::db::incremental_vacuum(c, (free - reserve).clamp(0, VACUUM_PAGES))?;
+                            Ok::<_, anyhow::Error>((free, freed, reserve, used, page_size))
+                        })
+                        .await?;
+                    let m = &mut self.maintenance;
+                    if n == 0 {
+                        m.freelist_before = before;
+                    }
+                    m.pages_freed += freed;
+                    m.freelist_after = before - freed;
+                    m.reserve = reserve;
+                    m.build_work = build_work;
+                    m.used = used;
+                    m.page_size = page_size;
+                    m.vacuum_steps = n + 1;
+                    if freed > 0 && m.freelist_after > reserve && n + 1 < MAX_VACUUM_STEPS {
+                        self.tasks.push_front(Task::Vacuum(n + 1));
+                    }
+                }
+                Task::Checkpoint => {
+                    // A failed checkpoint is tried again next run; ANALYZE still runs.
+                    if let Err(e) = self.checkpoint().await {
+                        tracing::warn!(error = %format!("{e:#}"), "core.db checkpoint failed");
+                    }
+                    self.report().await;
+                }
+                Task::Analyze => {
+                    let now = self.state.clock.instant();
+                    if self.force_analyze || self.state.retention.analyze_due(now) {
+                        self.state
+                            .db
+                            .write(|c| Ok::<_, anyhow::Error>(c.execute_batch("ANALYZE;")?))
+                            .await?;
+                        self.state.retention.analyzed(now);
+                    }
+                }
+            }
+            Ok(if self.tasks.is_empty() {
+                Step::Done
+            } else {
+                Step::More
+            })
+        })
+    }
+}
+
+/// Schedules the hourly run (first a few minutes after start); each run decides itself whether
+/// `ANALYZE` is due, so a run that replaces a queued one never drops it.
+pub fn schedule(state: SharedState) -> tokio::task::JoinHandle<()> {
+    let st = state.clone();
+    state.scheduler.every(
+        Duration::from_secs(300),
+        Duration::from_secs(3600),
+        state.shutdown.clone(),
+        move |heavy| {
+            heavy.submit(Priority::P3, Box::new(RetentionJob::new(st.clone(), false)));
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #149: the reserve is the builds' working set between a floor (a tenth of the pages in
+    /// use, at most 64 MiB) and a cap (512 MiB).
+    #[test]
+    fn the_reserve_is_the_working_set_between_a_floor_and_a_cap() {
+        let mib = |n: i64| n * 1024 * 1024 / 4096;
+        assert_eq!(reserve_pages(1000, 4096, 0), 100, "a tenth of the pages in use");
+        assert_eq!(reserve_pages(mib(10_000), 4096, 0), mib(64), "the floor's bound");
+        assert_eq!(
+            reserve_pages(mib(626), 4096, mib(208)),
+            mib(208),
+            "#149's instance"
+        );
+        assert_eq!(reserve_pages(mib(626), 4096, 10), mib(626) / 10);
+        assert_eq!(reserve_pages(mib(626), 4096, mib(4096)), mib(512), "the cap");
+    }
+
+    /// A working set counts for a day, the largest of them decides, and none is noted for a
+    /// build that released nothing.
+    #[test]
+    fn a_working_set_counts_for_a_day() {
+        let r = Retention::default();
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(r.build_work_peak(t0), 0);
+        r.note_build_work(t0, 500);
+        r.note_build_work(t0 + Duration::from_secs(3600), 200);
+        r.note_build_work(t0 + Duration::from_secs(7200), 0);
+        assert_eq!(r.build_work_peak(t0 + Duration::from_secs(7200)), 500);
+        assert_eq!(
+            r.build_work_peak(t0 + BUILD_WORK_WINDOW + Duration::from_secs(1)),
+            200,
+            "the first is a day old"
+        );
+        assert_eq!(r.build_work_peak(t0 + 2 * BUILD_WORK_WINDOW), 0);
+    }
+}

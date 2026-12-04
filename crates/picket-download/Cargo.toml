@@ -1,0 +1,61 @@
+[package]
+name = "picket-download"
+description = "Provider contract, HTTP transport and staged downloads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+blake3.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hickory-resolver.workspace = true
+http.workspace = true
+jiff.workspace = true
+percent-encoding.workspace = true
+picket-api.workspace = true
+picket-lookup.workspace = true
+picket-rules.workspace = true
+picket-schedule.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[features]
+testkit = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:rcgen", "dep:tokio-rustls"]
+
+[dev-dependencies]
+tempfile.workspace = true
+picket-api = { workspace = true, features = ["testkit"] }
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true

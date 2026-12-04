@@ -1,0 +1,15 @@
+[package]
+name = "consumer-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "picket-core"
+path = "src/main.rs"
+
+[dependencies]
+picket-core = { path = "../../../apps/picket-core" }
+picket-lookup.workspace = true
+reference-lookup = { path = "../reference-lookup" }
+reference-download = { path = "../reference-download" }

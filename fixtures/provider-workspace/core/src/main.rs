@@ -1,0 +1,8 @@
+#![forbid(unsafe_code)]
+use std::sync::Arc;
+fn main() -> Result<std::process::ExitCode, String> {
+    let mut modules = picket_core::modules::Catalogues::default();
+    Arc::make_mut(&mut modules.downloads).register(Arc::new(reference_download::Example))?;
+    reference_lookup::register(Arc::make_mut(&mut modules.lookups))?;
+    Ok(picket_core::cli::main_with_modules(modules))
+}

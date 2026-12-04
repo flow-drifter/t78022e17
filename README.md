@@ -1,0 +1,349 @@
+# Picket
+
+A self-hosted DNS filtering system. **picket-edge** is a *network edge*: it provides DNS
+filtering for the devices on a network. It does not have to route their traffic, and its optional
+destination firewall does not have to be on. Today it runs on the UniFi Cloud Gateway Fiber, with
+**picket-edge-helper** and **picket-edge-update** beside it. **picket-core** is the management
+app that configures the edges, and **picket-browser-extension** is the browser companion.
+
+"Edge" is the general name for a managed enforcement node; "network" says what this kind of edge
+protects (see `docs/decisions/0002-product-terminology.md`).
+
+## Bundle updates
+
+Core publishes format 5 bundle heads. Each head identifies the shard bases, delta chains and
+segments the edge needs, with resident (`ram`) and build (`scratch`) costs. Block and
+lookup-scope heads also name the allow-only `overrides` file used to protect exceptions during
+a partial update. Core can reuse a previous head with the current format, matching hash seed
+and usable build state, carrying unchanged parts forward and updating the affected shards.
+See [edge activation](docs/edge-activation.md) for staged updates, recovery and status.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/picket-wire` | DNS on hickory-proto: query checks, answer scrub and facts, cache-hit serving, reply and query writers |
+| `crates/picket-rules` | Normalisation, format parsers, rule classifier, AdGuard semantics |
+| `crates/picket-bundle` | Bundle format writer (core) and reader/matcher (edge) |
+| `crates/picket-lookup` | Lookup module trait, `LookupClient`, built-in lookup modules (`src/modules/<id>/`) |
+| `crates/picket-api` | Serde types for every interface |
+| `crates/picket-schedule` | The `dynamic` feed scheduler's learner and its backtests (core re-exports them) |
+| `apps/picket-edge` | The edge service and CLI |
+| `apps/picket-edge-helper` | The ipset/iptables helper |
+| `apps/picket-edge-update` | The root installer and updater |
+| `apps/picket-core` | The management app (embeds `ui/dist`) |
+| `ui/` | React + Vite web UI |
+| `browser-extension/` | Browser extension (Brave, Firefox) |
+| `packaging/` | Packaging inputs: systemd units, Debian maintainer scripts, firmware minimums, Docker file |
+| `fixtures/` | Recorded feeds, upstream answers, golden bundles |
+| `build-support/` | Code the build scripts share (module registry scan, release public keys) |
+
+## Reaching core through NAT or a port forward (containers, WSL)
+
+Core's `Host` allowlist accepts `web.names` and the addresses of core's own interfaces. When
+clients reach core at an address that belongs to another machine — a container port published on
+the host's `192.168.1.50`, or a Windows port forward to core inside WSL — declare that address in
+`web.addresses`, or core answers `403 forbidden: unknown Host`. A fresh instance can declare it
+at init, before the UI is reachable:
+
+```sh
+picket-core init --data-dir /path/to/data --web-addresses 192.168.1.50,fd00::50
+# in the container (packaging/docker/Dockerfile):
+docker run --rm -v <dir>:/var/lib/picket-core picket-core:<version> \
+    init --data-dir /var/lib/picket-core --web-addresses 192.168.1.50
+```
+
+On an existing instance, set it under Settings → Web and access. Forward the host port to core's
+`web.port` (8443 by default); the external port may differ. Entries are exact IPv4 or IPv6
+literals: no names, brackets, ports or CIDR prefixes, and no unspecified, multicast or broadcast
+addresses. `::ffff:192.168.1.50` and `192.168.1.50` are the same entry. Unknown DNS names stay
+refused even when they resolve to a declared address. The setting changes nothing else: not what
+core binds, not who may connect (`web.allow_cidrs`), not outbound source addresses, not DNS.
+
+With managed TLS (the default), declared RFC 1918 and ULA addresses join the web certificate's IP
+SANs, re-issued as soon as the setting is saved, so a client that trusts the LAN CA root verifies
+`https://192.168.1.50:<port>/`. Install the root (`/lanca/ca.pem`, or `/lanca/ca.crt`) on each
+client, fetched over a connection you trust and checked against the fingerprint under Settings →
+LAN CA. The LAN CA never signs other addresses: core still accepts them as `Host`, but verified
+HTTPS by such an address needs `web.tls = file` with a certificate that covers it, or access by
+one of `web.names`. Edge listeners with managed certificates can't claim a declared address, and
+core refuses an edge's certificate request that covers one.
+
+## Signing in to the UI
+
+Core has one account, `admin`. `picket-core init` prints its first password and leaves it in
+`<data-dir>/initial-password` until the password is first changed (Settings → Admin password).
+Lost it? Stop core and run `picket-core passwd` (or `passwd --generate`) on core's host. A core
+built from source needs the UI built first ([Building](#building)).
+
+The UI signs in with a session cookie that the page's scripts can't read: `__Host-picket-session`
+over HTTPS, or `picket-session` with `web.tls = off` (marked `Secure` when the page itself is
+HTTPS, behind a proxy that ends TLS). A session ends:
+
+- `web.session_idle` (1 h by default) after the last request from any open tab. A tab that keeps
+  reading keeps its session: there is no separate inactivity timer;
+- `web.session_lifetime` (12 h by default) after signing in, however active;
+- at sign-out, at a password change (every browser but the one that made it), and when core
+  restarts (sessions live only in memory). The offline `passwd` needs core stopped, so its new
+  password applies when core starts.
+
+Both limits are under Settings → Web and access and apply at once. A lifetime shorter than the
+current session's age signs this browser out at its next request, and the page warns before the
+save. When a session ends, the page shows its sign-in form over whatever it was showing, and
+drafts stay. Browsers keep cookies per host name, not per port, so give core a name of its own
+in `web.names` rather than one other web apps on that machine share. Scripts sign in with
+`POST /api/ui/v1/session` and send the cookie with `X-Picket-UI: 1`. The design is in
+[0009](docs/decisions/0009-local-sessions.md).
+
+## Uploading a feed file from a script
+
+A manual feed's file and a file import are sent as they are, with no JSON around them:
+`Content-Type: text/plain` or `application/octet-stream`. The file must be UTF-8; a leading BOM
+is dropped. It must fit `feeds.max_download_mib`, as sent and decompressed, and it may be
+gzip-compressed (`Content-Encoding: gzip`). A feed export (`<id>.json`) is imported as
+`application/json`. Use `--data-binary`: curl's `-d` drops line breaks.
+
+```sh
+B=https://core.home.arpa:8443/api/ui/v1
+# sign-in.json: {"user": "admin", "password": "…"}; the jar keeps the session cookie
+curl -c jar -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' --data-binary @sign-in.json "$B/session"
+# replace a manual feed's file: base_version is the version GET $B/feeds/<id>/file gives
+# (leave it out only for the feed's first file)
+curl -b jar -X PUT -H 'X-Picket-UI: 1' -H 'Content-Type: text/plain' \
+    --data-binary @list.txt "$B/feeds/<id>/file?base_version=<version>"
+# import a file into a new manual feed
+curl -b jar -H 'X-Picket-UI: 1' -H 'Content-Type: application/octet-stream' \
+    --data-binary @list.txt "$B/feeds/import?id=<new id>&format=adblock"
+```
+
+Another media type is `415`. The design is in [0010](docs/decisions/0010-raw-file-uploads.md).
+
+## Enrolling an edge
+
+An edge and core pin each other's keys (mutual TLS, no CA). A fingerprint on a screen proves only
+which key answered there, not whose it is. Compare it with one read over a console or connection
+you already trust:
+
+- **Core's key**, as the edge pins it: `picket-core identity` on core's host prints it offline;
+  `picket-core init` printed it too, and core's UI shows it under Settings → Identity (proof only
+  over verified HTTPS). Interactive `picket-edge setup --core https://<core IP>:7443` shows the
+  key that answered at that address and asks before pinning it: accept it only if it matches.
+- **Unattended provisioning**: `picket-edge setup --core <url> --core-key SHA256:…` pins the
+  fingerprint you pass without connecting first. The edge then refuses any core that presents
+  another key.
+- **`setup --yes`** pins whatever key answers at `--core` without asking. That trusts the network
+  path at that moment: anyone who can answer at that address becomes the edge's core. Use it only
+  on a path you already trust, and prefer `--core-key`.
+- **The edge's key**, as core pins it: `picket-edge key` on the edge (its own console or SSH
+  session) prints it, and `setup` prints it at the end. Add it under Edges → Add, or approve the
+  matching entry under Edges → Pending. A pending entry's name and address are what the
+  connecting device claims, so approve by fingerprint, never by name.
+
+## Secrets
+
+Provider settings name a secret as `${secret:name}` and never hold its value. You set values on
+the Secrets page, or with the Secret button beside a field that takes one. A value can be
+replaced but never read back.
+
+- **Storage.** Core stores values in `core.db`, encrypted under its `secrets.key`. Other sources
+  can be added next to core's own store, and a source may be read-only.
+- **Delivery.** Each edge gets only the values its own lookup providers need. Core seals them to
+  the edge's own key (`identity/secrets.key`, made at first start).
+- **Rotation.** The Secrets page shows a new value as in use on an edge only once that edge
+  reports using it.
+- **The edge's key.** `picket-edge secrets-key rotate` makes a new key, and is also the way out of
+  an unreadable one. If the key is lost, the edge makes a new one, and core seals the secrets to
+  it as soon as the edge reports it.
+
+The sealing protects values in copies: exported or stored configs, backups of an edge without its
+`identity/` directory, and support bundles. It does not protect values from a compromised running
+edge or core, from anyone who has the matching key, or from a device that passes as an approved
+edge. [Decision record 0131](docs/decisions/0131-delivery-channels-and-secrets.md) has the
+details.
+
+## Building
+
+Core serves the web UI from `ui/dist`, which a fresh checkout doesn't have: without it, core
+serves a placeholder page and the sign-in and enrollment steps above have no UI to use. Build the
+UI first. It needs Node.js 26.13.1 or later (the version in `.node-version`, which CI uses);
+[ui/README.md](ui/README.md) has its other commands.
+
+```sh
+(cd ui && npm ci && npm run build)  # writes ui/dist; Node.js >= 26.13.1
+cargo build --workspace          # toolchain pinned in rust-toolchain.toml
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+A debug build of core reads `ui/dist` from disk; a release build embeds it, so build the UI
+before building core for release.
+
+No `unsafe` code: `unsafe_code = "forbid"` applies workspace-wide.
+
+### Release public keys
+
+Release minisign public keys are environment-specific and are not committed to this repository.
+Supply them at build time when building release binaries:
+
+- `PICKET_RELEASE_PUB`: one or more minisign public keys (base64 key lines, comma/whitespace
+  separated, or `.pub` file text); in CI, set from the `RELEASE_PUB` Actions variable.
+- `PICKET_RELEASE_PUB_FILE`: path to a minisign `.pub` file (absolute or relative to the workspace
+  root).
+- `PICKET_REQUIRE_RELEASE_KEYS=1`: fail the build if no keys were supplied (use in release jobs).
+
+When unset, binaries compile with no default release keys and fail closed unless keys are provided
+at runtime (`release_keys` in `edge.json` on edges).
+
+## Clocks and the LAN CA
+
+[Clocks, initialization and the LAN CA](docs/clocks-and-lan-ca.md) states the clock rule, the two
+things `init` creates before the clock is synchronised (the LAN CA's bootstrap root and the
+bootstrap web certificate), and the rule for rotating the LAN CA root.
+
+## Existing installs
+
+There are no existing installs yet, so renaming a config or schema field (in `edge.json`, other
+stored config or state, or the `picket-api` types) doesn't need a migration or compatibility
+handling for previously stored data. `core.db` and `metrics.db` each have one baseline schema
+(`apps/picket-core/src/db/schema.rs`): a schema change edits it and bumps its version, and core
+refuses a file of another version (exit 78) instead of migrating it. Revisit this once there are
+real deployments.
+
+## CI
+
+`.github/workflows/ci.yml` runs on GitHub Actions. Its first job, **Changes and lint**, picks the
+jobs a change needs from the paths it touches (`dorny/paths-filter`: a PR's diff against its
+base; on `main`, the diff since the commit before the push; changing `ci.yml` picks every job)
+and runs the cheap checks before anything long starts: typos (`_typos.toml`) and, when workflows
+change, zizmor (`.github/zizmor.yml`). Weekly runs pick every job.
+Manual runs (**Actions → ci → Run workflow**) pick every job or a single group such as `rust`,
+`edge`, `deny`, `fuzz`, `workload`, `ui`, `browser-extension`, `container`, `codeql` or `codeql-fuzz`.
+
+Draft PRs run spelling, shell and workflow lint. Changes to the main Rust workspace also get a
+formatting check, and dependency changes get a vulnerability review. Marking a PR ready for
+review starts the full set of checks selected by its diff, including affected package tests.
+
+| Job | Runs when | What |
+|---|---|---|
+| Rust (x86_64) | Rust sources, manifests, fixtures, toolchain | rustfmt (including the generated lookup modules), Clippy, and rustdoc with broken-link checks. Doctests, checks for the affected storage-bench and provider workspaces, and four cargo-nextest shards run in parallel. All four shards use one build of the non-edge tests. |
+| Edge tests (arm64) | the edge apps or the crates they link | the edge side's tests (`EDGE_PACKAGES` in `ci.yml`), natively on `ubuntu-24.04-arm`, where the edge ships; then the helper's real-kernel test once with legacy and once with nft iptables (`scripts/helper-kernel-tests.sh`), which fails unless each run completed |
+| Edge aarch64 cross-build | same | `scripts/check-edge-aarch64.sh` (zig, glibc floor 2.41); on PRs, a warning (never a failure) when an edge binary grows more than 2 % against `main` |
+| Go oracle parity (arm64) | oracle inputs or `crates/picket-rules/PARITY.md` change | runs the `picket-rules` parity baseline test. The full edge suite covers it when both are selected |
+| cargo deny | manifests, `Cargo.lock`, `deny.toml`, `apps/picket-edge-update/deny.toml` | advisories, licences, bans, sources; the updater dependency allowlist (`scripts/check-updater-deps.sh`: cargo-deny's bans check scoped to picket-edge-update) |
+| Fuzz workspaces | `fuzz/`, or code a fuzz workspace builds (`crates/`, `apps/`, the root manifest) | Each affected workspace gets an instrumented build. Every target replays its committed and nightly corpora and runs 5,000 mutations from seed 1. PRs and warm main runs check core, edge and the other workspaces in parallel. Each runner exercising targets must find the canary’s planted crash. Summaries list every target run and unaffected workspace, and a lockfile comparison warns about version differences ([0011](docs/decisions/0011-fuzz-execution.md)). |
+| Workload harness | Workload sources or inputs to its core API smoke test | Checks formatting, Clippy, unit tests and the release build for harness changes. The HTTP smoke test uses the compiled core executable when its inputs change. |
+| UI | `ui/` | lint, typecheck, build, tests |
+| Browser extension | `browser-extension/` | build, lint, tests, reproducible packages, Chromium and Firefox tests in the Playwright image |
+| Core container smoke test | Docker packaging or its smoke script | installs a small probe package in the image and checks the runtime user, default arguments, writable data directory and exit codes |
+| Review dependency changes | PRs changing manifests, lockfiles or workflows | rejects new high/critical vulnerabilities |
+| CodeQL (rust, javascript-typescript) | language changes pushed to `main`, weekly, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
+| CodeQL (rust, fuzz workspaces) | scan configuration changes pushed to `main`, weekly, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
+| CI | always | the one check to require: fails if change selection failed or a picked job didn't pass |
+
+A PR's new push cancels its older run; every push to `main` runs to completion (one concurrency
+group per commit), so routing by diff never skips a merge. Jobs run on GitHub's free runners for
+public repositories, sized to the work: draft change selection, the `CI` gate, dependency review and the
+SonarQube sync on `ubuntu-slim` (1 CPU, 15-minute job cap, no Rust toolchain), ready-PR change selection, builds and tests
+on `ubuntu-latest` (4 CPUs), and the edge tests on `ubuntu-24.04-arm`. The cross-build stays alongside the
+arm64 tests so the edge checks still work where only x86_64 runners exist.
+
+To run the Rust checks locally:
+
+```sh
+cargo clippy --profile ci --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings -A rustdoc::private_intra_doc_links" cargo doc --profile ci --workspace --no-deps --locked
+cargo nextest run --profile ci --cargo-profile ci --workspace --locked
+cargo test --profile ci --workspace --doc --locked
+```
+
+`picket-core`'s integration tests build as one test binary (`tests/main.rs` declares each file);
+nextest runs each test in its own process and kills one still running after 5 minutes
+(`.config/nextest.toml`). The `ci` profile optimises the rules, bundle and wire crates, and
+`picket-schedule` is built at opt-level 3 in every dev build (its backtests are CPU-bound);
+application crates keep dev settings, and debug assertions and overflow checks stay on.
+`Swatinem/rust-cache` restores dependencies' build output from `main`'s last run (only `main`
+saves). Tool binaries are downloaded at pinned versions and checked against pinned SHA-256 sums
+(`scripts/install-ci-tool.sh`).
+
+The arm64 job covers the spec's golden-bundle reads on aarch64 natively (the `binfmt` runner
+would run them under QEMU). The spec's VM integration, UniFi userland smoke test, Valgrind
+budget, release, signing, image-rebuild and firmware-canary pipelines are not wired up here yet.
+
+`.github/workflows/fuzz.yml` fuzzes every target nightly (and by hand): one shard per fuzz
+workspace, 900 s per shard split across its targets, corpora kept minimised from night to night
+in one cache, failing inputs kept 30 days with what reproduces them, and an issue opened when a
+target fails or never runs. Locally, with the pinned stable toolchain (no nightly, no
+cargo-fuzz): `scripts/fuzz.sh build rules`, then `scripts/fuzz.sh check rules` or
+`scripts/fuzz.sh campaign rules 300`. Promote a failing input as
+[0011](docs/decisions/0011-fuzz-execution.md) describes.
+
+`.github/workflows/packages.yml` checks the assembled packages (#166) with
+`scripts/check-packages.sh`. It runs on pushes to `main` that change shipped code, on PRs that
+change package inputs (including the root Cargo manifest), weekly, and by hand.
+Extension test-only changes run the browser suite. Docker-only changes run the container smoke test.
+The package workflow runs the following stages.
+
+- **A, B** (one job): the UI, the extension packages, core's `.deb` and the x86_64 edge release
+  are built from one commit with a manifest of SHA-256s. A also builds the same commit as the
+  next patch version (`next/`), the adjacent release pair E2 needs (`PICKET_PACKAGES_PAIR=1`).
+  Then the `.deb`'s control data, files, modes, units and maintainer scripts are checked. The
+  packaged binary must be stripped, carry the build's code, and have its debug symbols in the
+  `-dbgsym` `.ddeb` (kept 30 days as an artifact). It must serve `ui/dist`'s `index.html` and a
+  hashed asset, not the placeholder, and accept a sign-in with the first password
+  (`POST /api/ui/v1/session`).
+- **C** (its own runner, systemd): core is installed, init runs once, the password stays out of
+  the journal, both units are restarted, and the package is reinstalled, removed and purged. The
+  data, identity and password must survive. Then `core-reboot` runs a real reboot (on both `amd64`
+  and `arm64`) inside a booted Debian 13 (`trixie`) `systemd-nspawn` container from
+  `https://deb.debian.org/debian` with `/var/lib/picket-core` and `/var/lib/picket` on separate
+  ext4 mounts triggered solely by `RequiresMountsFor=`, verifying `picket-accounts` recreation before
+  the edge services, `picket-core-init`'s skip condition on second boot, accounts and permissions,
+  core's API and UI, edge DNS filtering after the reboot, and host-to-guest diagnostic tooling
+  (`systemctl -M`, `systemd-run -M`, and `journalctl --directory`). Note that `systemd-nspawn` runs
+  a Debian 13 userspace on the host's Ubuntu kernel, which matters when reading the DNS and
+  netfilter results. Stage B's static glibc floor check (`libc6 <= 2.41`) and this runtime check
+  answer different questions: Stage B checks the .deb's declared dependency floor
+  (`Depends: libc6 (>= X)` against 2.41), whereas `core-reboot`
+  exercises real Debian 13 userspace (`adduser`, systemd 257, `systemd-sysusers`, and
+  `RequiresMountsFor`) across a reboot.
+- **D, E1** (x86_64 and arm64 runners): the edge release is installed on the debian platform, and a
+  second install must change nothing. On `ubuntu-24.04-arm`, the aarch64 release is built, signed,
+  checked for ELF/glibc/NEEDED invariants, installed and verified for readiness (`ready_version`)
+  and known allowed/blocked DNS answers, followed by E1 updates and `core-reboot` on Debian 13
+  (`trixie`) arm64 against the workflow-built arm64 `.deb`. Then come releases signed with a key
+  made for the run: a bad signature, a readiness failure that rolls back, an update killed mid-run
+  that a later run recovers, and an absent SSD.
+- **E2** (a third runner): core and an edge of the same version, the edge enrolled and approved,
+  with a policy whose answers are known: a local resolver answers an allowed name, and a blocked
+  name is in the manual block list. Both answers are checked at the edge before and after each
+  step. `core-offline`: the edge loses core, core is stopped and updated to the next version,
+  and shows the edge's last reported version with an update offered. The edge reconnects, takes
+  core's new configuration and keeps its own release until the operator's update. At the moment
+  the updater reports that update's success, the edge must already filter. `core-rollback`:
+  core goes back to the first version while the edge runs the newer one. Core offers the older
+  release only as a downgrade on request, and the edge is neither reinstalled nor restarted.
+  The blocked name must never reach the resolver.
+
+`PICKET_PACKAGES_PAIR=1` makes a minisign key for the run and compiles its public half into
+every binary, because core offers an edge only a release it verifies with a compiled-in key. Its
+secret half signs the two edge releases and is then deleted. So the `packages` artifacts are test
+builds: their binaries trust only a key nobody holds, and they are never release artifacts.
+`BUILD-INFO.tsv` says so (`release_key_kind` `test-run-only`). Pair mode refuses to run when
+`PICKET_RELEASE_PUB`, `PICKET_RELEASE_PUB_FILE` or `PICKET_REQUIRE_RELEASE_KEYS` is set, rather
+than replace a release key.
+
+Every job after A checks the artifacts against A's manifest, and a failed root stage keeps its
+journals, unit status, file modes and the updater's result as an artifact. Locally,
+`scripts/check-packages.sh assemble` then `contents` runs without root. The root stages refuse
+to run outside CI unless `PICKET_PACKAGES_DISPOSABLE=1` says the machine is disposable.
+
+SonarQube Cloud findings (vulnerabilities, bugs, and code smells) are synced into GitHub Code
+Scanning via `.github/workflows/sonar-sarif.yml`. `.github/workflows/rustsec-advisories.yml`
+checks RustSec advisories daily for the root and every fuzz lockfile and opens an issue (or
+comments on the open one) when one fails. Dependabot checks for version updates weekly, at
+staggered times on Mondays, for Cargo (including fuzz workspaces), npm, Actions and the Docker
+base image, waits 3 days after a release before proposing it, and opens at most two
+version-update PRs per ecosystem. Minor/patch and major groups are separate; security updates
+remain alert-driven and skip the schedule and the wait.
+See [CI security](docs/ci-security.md) for coverage and the
+repository settings needed for Dependabot alerts and security updates.

@@ -1,0 +1,532 @@
+//! Spools and the external sorter: records as byte strings, in bounded memory.
+//!
+//! A [`SpoolWriter`] appends records to a temporary file and hands back a [`Spool`] that is read
+//! from the start, any number of times. A [`Sorter`] holds records up to its budget, sorts them,
+//! and spills the sorted run to a spool; [`Sorted`] merges the runs. The sort is stable: records
+//! that compare equal come out in the order they went in.
+//!
+//! The files live under `staging/`, are never synced, and are unlinked when the value that owns
+//! them is dropped. Nothing durable depends on them: start-up empties `staging/`.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use super::codec::{self, Reader};
+use super::fs::{FileRead, FileWrite, FsRef};
+use super::{Result, corrupt};
+
+/// Record bytes a spool frame holds before it is written.
+const FRAME: usize = 64 * 1024;
+/// What one buffered record costs beyond its bytes (its place in the sort buffer).
+const SLOT: usize = 2 * size_of::<usize>();
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A file name no other temporary file of this process has.
+pub fn temp_name(tag: &str) -> String {
+    let n = TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    format!("{tag}-{}-{n}.tmp", std::process::id())
+}
+
+/// An append-only temporary file of records.
+pub struct SpoolWriter {
+    fs: FsRef,
+    path: PathBuf,
+    out: Option<Box<dyn FileWrite>>,
+    compress: bool,
+    buf: Vec<u8>,
+    packed: Vec<u8>,
+    records: u64,
+    bytes: u64,
+}
+
+impl SpoolWriter {
+    /// Creates the file. `compress` stores its frames as DEFLATE (sort runs, where the disk they
+    /// take matters more than the time).
+    pub fn create(fs: &FsRef, path: PathBuf, compress: bool) -> Result<SpoolWriter> {
+        let out = fs.create(&path)?;
+        Ok(SpoolWriter {
+            fs: fs.clone(),
+            path,
+            out: Some(out),
+            compress,
+            buf: Vec::with_capacity(FRAME + 1024),
+            packed: Vec::new(),
+            records: 0,
+            bytes: 0,
+        })
+    }
+
+    pub fn push(&mut self, rec: &[u8]) -> Result<()> {
+        codec::put_bytes(&mut self.buf, rec);
+        self.records += 1;
+        if self.buf.len() >= FRAME {
+            self.cut()?;
+        }
+        Ok(())
+    }
+
+    /// Records pushed so far.
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    fn cut(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        codec::pack(&self.buf, self.compress, &mut self.packed)?;
+        self.buf.clear();
+        let Ok(len) = u32::try_from(self.packed.len()) else {
+            return super::misuse("spool frame too large");
+        };
+        if let Some(out) = self.out.as_mut() {
+            out.write_all(&len.to_le_bytes())?;
+            out.write_all(&self.packed)?;
+        }
+        self.bytes += 4 + u64::from(len);
+        Ok(())
+    }
+
+    /// Ends the file and returns it for reading.
+    pub fn finish(mut self) -> Result<Spool> {
+        self.cut()?;
+        if let Some(mut out) = self.out.take() {
+            out.flush()?;
+        }
+        Ok(Spool {
+            fs: self.fs.clone(),
+            path: std::mem::take(&mut self.path),
+            bytes: self.bytes,
+            records: self.records,
+        })
+    }
+}
+
+impl Drop for SpoolWriter {
+    fn drop(&mut self) {
+        // Not finished (an error on the way): the file goes with the writer.
+        if self.out.take().is_some() {
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+            let _ = self.fs.unlink(&self.path);
+        }
+    }
+}
+
+/// A finished spool. The file is unlinked when this is dropped.
+pub struct Spool {
+    fs: FsRef,
+    path: PathBuf,
+    bytes: u64,
+    records: u64,
+}
+
+impl Spool {
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// The file's size.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// A reader from the first record.
+    pub fn reader(&self) -> Result<SpoolReader> {
+        Ok(SpoolReader {
+            file: self.fs.open(&self.path)?,
+            pos: 0,
+            len: self.bytes,
+            raw: Vec::new(),
+            frame: Vec::new(),
+            at: 0,
+        })
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+        let _ = self.fs.unlink(&self.path);
+    }
+}
+
+/// Reads a spool's records in the order they were pushed.
+pub struct SpoolReader {
+    file: Arc<dyn FileRead>,
+    pos: u64,
+    len: u64,
+    raw: Vec<u8>,
+    frame: Vec<u8>,
+    at: usize,
+}
+
+impl SpoolReader {
+    /// The next record, `None` at the end. The slice is valid until the next call.
+    pub fn pull(&mut self) -> Result<Option<&[u8]>> {
+        while self.at >= self.frame.len() {
+            if self.pos >= self.len {
+                return Ok(None);
+            }
+            let mut head = [0u8; 4];
+            self.file.read_at(self.pos, &mut head)?;
+            let n = u32::from_le_bytes(head);
+            let end = self.pos + 4 + u64::from(n);
+            if end > self.len {
+                return corrupt("spool frame runs past the file");
+            }
+            let n = usize::try_from(n).or_else(|_| corrupt("spool frame too large"))?;
+            super::fs::read_exact_at(self.file.as_ref(), self.pos + 4, n, &mut self.raw)?;
+            codec::unpack(&self.raw, &mut self.frame)?;
+            self.pos = end;
+            self.at = 0;
+        }
+        let mut r = Reader::new(&self.frame[self.at..]);
+        let rec_len = r.var_usize()?;
+        let start = self.at + r.pos();
+        let Some(end) = start.checked_add(rec_len).filter(|e| *e <= self.frame.len()) else {
+            return corrupt("spool record runs past its frame");
+        };
+        self.at = end;
+        Ok(Some(&self.frame[start..end]))
+    }
+}
+
+/// How two records order.
+pub type Cmp = fn(&[u8], &[u8]) -> Ordering;
+
+/// An external merge sort over byte records.
+pub struct Sorter {
+    fs: FsRef,
+    dir: PathBuf,
+    tag: String,
+    budget: usize,
+    cmp: Cmp,
+    compress: bool,
+    arena: Vec<u8>,
+    slots: Vec<(usize, usize)>,
+    runs: Vec<Spool>,
+    pushed: u64,
+}
+
+impl Sorter {
+    /// A sorter that keeps at most `budget` bytes of records in memory and spills sorted runs to
+    /// files named after `tag` in `dir`.
+    pub fn new(fs: &FsRef, dir: &Path, tag: &str, budget: usize, cmp: Cmp) -> Sorter {
+        Sorter {
+            fs: fs.clone(),
+            dir: dir.to_path_buf(),
+            tag: tag.to_string(),
+            budget: budget.max(FRAME),
+            cmp,
+            compress: true,
+            arena: Vec::new(),
+            slots: Vec::new(),
+            runs: Vec::new(),
+            pushed: 0,
+        }
+    }
+
+    pub fn push(&mut self, rec: &[u8]) -> Result<()> {
+        if self.arena.len() + rec.len() + (self.slots.len() + 1) * SLOT > self.budget
+            && !self.slots.is_empty()
+        {
+            self.spill()?;
+        }
+        self.slots.push((self.arena.len(), rec.len()));
+        self.arena.extend_from_slice(rec);
+        self.pushed += 1;
+        Ok(())
+    }
+
+    /// Records pushed so far.
+    pub fn len(&self) -> u64 {
+        self.pushed
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pushed == 0
+    }
+
+    /// Runs spilled so far (tests and measurements).
+    pub fn spilled_runs(&self) -> usize {
+        self.runs.len()
+    }
+
+    fn sort_buffer(&mut self) {
+        let (arena, cmp) = (&self.arena, self.cmp);
+        self.slots
+            .sort_by(|a, b| cmp(&arena[a.0..a.0 + a.1], &arena[b.0..b.0 + b.1]));
+    }
+
+    fn spill(&mut self) -> Result<()> {
+        self.sort_buffer();
+        let path = self.dir.join(temp_name(&self.tag));
+        let mut w = SpoolWriter::create(&self.fs, path, self.compress)?;
+        for (at, len) in &self.slots {
+            w.push(&self.arena[*at..*at + *len])?;
+        }
+        self.runs.push(w.finish()?);
+        self.arena.clear();
+        self.slots.clear();
+        Ok(())
+    }
+
+    /// Ends the input and returns the records in order.
+    pub fn finish(mut self) -> Result<Sorted> {
+        self.sort_buffer();
+        let mut readers = Vec::with_capacity(self.runs.len());
+        for run in &self.runs {
+            readers.push(run.reader()?);
+        }
+        let ways = readers.len() + 1;
+        let mut s = Sorted {
+            cmp: self.cmp,
+            arena: std::mem::take(&mut self.arena),
+            slots: std::mem::take(&mut self.slots),
+            slot_at: 0,
+            readers,
+            _runs: std::mem::take(&mut self.runs),
+            heads: vec![Vec::new(); ways],
+            live: vec![false; ways],
+            heap: Vec::with_capacity(ways),
+            cur: Vec::new(),
+            total: self.pushed,
+        };
+        for way in 0..ways {
+            if s.refill(way)? {
+                s.heap.push(way);
+            }
+        }
+        for i in (0..s.heap.len() / 2).rev() {
+            s.sift_down(i);
+        }
+        Ok(s)
+    }
+}
+
+/// The merged output of a [`Sorter`].
+pub struct Sorted {
+    cmp: Cmp,
+    /// The last buffer, sorted in memory: the newest way of the merge.
+    arena: Vec<u8>,
+    slots: Vec<(usize, usize)>,
+    slot_at: usize,
+    readers: Vec<SpoolReader>,
+    _runs: Vec<Spool>,
+    /// The next record of each way (spilled runs oldest first, then the memory buffer).
+    heads: Vec<Vec<u8>>,
+    live: Vec<bool>,
+    /// A binary min-heap of ways by their head, ties to the older way.
+    heap: Vec<usize>,
+    cur: Vec<u8>,
+    total: u64,
+}
+
+impl Sorted {
+    /// Records in all.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// Loads way `way`'s next record into its head; false at its end.
+    fn refill(&mut self, way: usize) -> Result<bool> {
+        let head = &mut self.heads[way];
+        head.clear();
+        let got = if let Some(r) = self.readers.get_mut(way) {
+            match r.pull()? {
+                Some(rec) => {
+                    head.extend_from_slice(rec);
+                    true
+                }
+                None => false,
+            }
+        } else if let Some((at, len)) = self.slots.get(self.slot_at) {
+            head.extend_from_slice(&self.arena[*at..*at + *len]);
+            self.slot_at += 1;
+            true
+        } else {
+            false
+        };
+        self.live[way] = got;
+        Ok(got)
+    }
+
+    fn less(&self, a: usize, b: usize) -> bool {
+        (self.cmp)(&self.heads[a], &self.heads[b]).then(a.cmp(&b)) == Ordering::Less
+    }
+
+    fn sift_down(&mut self, mut i: usize) {
+        loop {
+            let (l, r) = (2 * i + 1, 2 * i + 2);
+            let mut min = i;
+            if l < self.heap.len() && self.less(self.heap[l], self.heap[min]) {
+                min = l;
+            }
+            if r < self.heap.len() && self.less(self.heap[r], self.heap[min]) {
+                min = r;
+            }
+            if min == i {
+                return;
+            }
+            self.heap.swap(i, min);
+            i = min;
+        }
+    }
+
+    /// The next record in order, `None` at the end. The slice is valid until the next call.
+    pub fn pull(&mut self) -> Result<Option<&[u8]>> {
+        let Some(&way) = self.heap.first() else {
+            return Ok(None);
+        };
+        std::mem::swap(&mut self.cur, &mut self.heads[way]);
+        if !self.refill(way)? {
+            let last = self.heap.len() - 1;
+            self.heap.swap(0, last);
+            self.heap.pop();
+        }
+        if !self.heap.is_empty() {
+            self.sift_down(0);
+        }
+        Ok(Some(&self.cur))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fs::{Fs, MemFs};
+    use super::*;
+
+    fn fs() -> (FsRef, MemFs, PathBuf) {
+        let mem = MemFs::new();
+        let dir = PathBuf::from("/staging");
+        mem.create_dir_all(&dir).unwrap();
+        (Arc::new(mem.clone()), mem, dir)
+    }
+
+    fn by_first_four(a: &[u8], b: &[u8]) -> Ordering {
+        a[..4].cmp(&b[..4])
+    }
+
+    #[test]
+    fn a_spool_reads_back_what_was_pushed_and_removes_its_file() {
+        let (fs, mem, dir) = fs();
+        let mut w = SpoolWriter::create(&fs, dir.join("a.tmp"), true).unwrap();
+        let recs: Vec<Vec<u8>> = (0..20_000u32)
+            .map(|i| format!("record number {i} {}", "x".repeat((i % 40) as usize)).into_bytes())
+            .collect();
+        for r in &recs {
+            w.push(r).unwrap();
+        }
+        w.push(b"").unwrap();
+        let spool = w.finish().unwrap();
+        assert_eq!(spool.records(), 20_001);
+        for _ in 0..2 {
+            let mut rd = spool.reader().unwrap();
+            for r in &recs {
+                assert_eq!(rd.pull().unwrap().unwrap(), &r[..]);
+            }
+            assert_eq!(rd.pull().unwrap().unwrap(), b"");
+            assert!(rd.pull().unwrap().is_none());
+        }
+        assert_eq!(mem.files().len(), 1);
+        drop(spool);
+        assert!(mem.files().is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_spool_leaves_no_file() {
+        let (fs, mem, dir) = fs();
+        let mut w = SpoolWriter::create(&fs, dir.join("b.tmp"), false).unwrap();
+        w.push(b"abc").unwrap();
+        drop(w);
+        assert!(mem.files().is_empty());
+    }
+
+    #[test]
+    fn the_sorter_orders_across_spilled_runs_and_is_stable() {
+        let (fs, mem, dir) = fs();
+        // A budget of one frame forces many runs.
+        let mut s = Sorter::new(&fs, &dir, "t", 1, by_first_four);
+        let n = 30_000u32;
+        let mut want: Vec<(u32, u32)> = Vec::new();
+        for i in 0..n {
+            // Many equal keys: the payload after the key records the input order.
+            let key = i.wrapping_mul(2_654_435_761) % 500;
+            let mut rec = key.to_be_bytes().to_vec();
+            rec.extend_from_slice(&i.to_be_bytes());
+            s.push(&rec).unwrap();
+            want.push((key, i));
+        }
+        assert!(s.spilled_runs() > 3, "{} runs", s.spilled_runs());
+        want.sort();
+        let mut out = s.finish().unwrap();
+        assert_eq!(out.total(), u64::from(n));
+        for (key, i) in want {
+            let rec = out.pull().unwrap().unwrap();
+            assert_eq!(rec[..4], key.to_be_bytes());
+            assert_eq!(rec[4..], i.to_be_bytes());
+        }
+        assert!(out.pull().unwrap().is_none());
+        drop(out);
+        assert!(mem.files().is_empty(), "runs are unlinked with the output");
+    }
+
+    #[test]
+    fn a_small_input_never_touches_the_disk() {
+        let (fs, mem, dir) = fs();
+        let mut s = Sorter::new(&fs, &dir, "t", 1 << 20, by_first_four);
+        for k in [5u32, 1, 3] {
+            s.push(&k.to_be_bytes()).unwrap();
+        }
+        assert_eq!(mem.calls(), 1, "only the directory was created");
+        let mut out = s.finish().unwrap();
+        let mut got = Vec::new();
+        while let Some(r) = out.pull().unwrap() {
+            got.push(u32::from_be_bytes([r[0], r[1], r[2], r[3]]));
+        }
+        assert_eq!(got, vec![1, 3, 5]);
+        let empty = Sorter::new(&fs, &dir, "t", 1 << 20, by_first_four);
+        assert!(empty.is_empty());
+        assert!(empty.finish().unwrap().pull().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_full_disk_fails_the_sort_and_leaves_no_file() {
+        let (fs, mem, dir) = fs();
+        mem.set_quota(Some(4096));
+        let mut s = Sorter::new(&fs, &dir, "t", 1, by_first_four);
+        let mut failed = false;
+        for i in 0..200_000u32 {
+            // Bytes that do not compress, so the runs really take the space.
+            let mut rec = i.to_be_bytes().to_vec();
+            rec.extend_from_slice(blake3::hash(&i.to_le_bytes()).as_bytes());
+            if s.push(&rec).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+        drop(s);
+        assert!(mem.files().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_run_is_an_error() {
+        let (fs, mem, dir) = fs();
+        let mut w = SpoolWriter::create(&fs, dir.join("c.tmp"), false).unwrap();
+        for i in 0..100u32 {
+            w.push(&i.to_be_bytes()).unwrap();
+        }
+        let spool = w.finish().unwrap();
+        let path = dir.join("c.tmp");
+        let mut bytes = mem.read(&path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        mem.overwrite(&path, &bytes);
+        let mut rd = spool.reader().unwrap();
+        assert!(rd.pull().is_err());
+    }
+}

@@ -1,0 +1,1095 @@
+//! A stored entry: its fields, the section it belongs to, the order of a section, and its
+//! encoding inside a block (decision 0003, Segment file).
+//!
+//! **Sections.** A segment keeps four runs of records. Which one a record is in follows from its
+//! identity alone, so a parsed line and the stored record it matches are always in the same one:
+//!
+//! * [`Sect::Browser`]: browser rules;
+//! * [`Sect::Addr`]: rules with an address range, in address order;
+//! * [`Sect::Other`]: every other `dns` or `ip` rule that is not a plain blocking name: a kind
+//!   other than `name`, an allow flag, or a value naming `dnsrewrite` or `denyallow_entities`
+//!   (what the partial indexes of `feed_entries` selected);
+//! * [`Sect::Plain`]: the rest, which is nearly all of a blocklist.
+//!
+//! **Order.** Within a section records are ordered by key bytes, then the rest of the identity
+//! (rule type, kind, flags, value), then entry id; the address section orders by first and last
+//! address before that. Equal identities are one entry's successive lives (closed, added again
+//! under a new id).
+//!
+//! **Runs.** A record names runs (the one that added it, closed it, last listed it, dropped it).
+//! In memory each is a [`RunRef`] with its time; in a block it is an index into the file's run
+//! table, so a segment answers "when" without `feed_runs`, whose rows are kept for less long.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use picket_rules::name::reverse_dotted;
+use picket_rules::{Kind, RuleType};
+
+use super::codec::{Reader, put_bytes, put_var, unzigzag, zigzag};
+use super::{Result, corrupt};
+
+/// The flag bits of the allow levels (`picket_rules::Flags::ALL_ALLOW`).
+const ALLOW_FLAGS: u16 = 204;
+
+/// A segment's sections, in file order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Sect {
+    Plain,
+    Other,
+    Addr,
+    Browser,
+}
+
+impl Sect {
+    pub const ALL: [Sect; 4] = [Sect::Plain, Sect::Other, Sect::Addr, Sect::Browser];
+
+    pub fn index(self) -> usize {
+        match self {
+            Sect::Plain => 0,
+            Sect::Other => 1,
+            Sect::Addr => 2,
+            Sect::Browser => 3,
+        }
+    }
+
+    pub fn from_index(i: u64) -> Option<Sect> {
+        Sect::ALL.get(usize::try_from(i).ok()?).copied()
+    }
+
+    /// The section of a rule with this identity.
+    pub fn of(rule_type: RuleType, kind: Kind, flags: u16, value_json: &str, has_addr: bool) -> Sect {
+        if rule_type == RuleType::Browser {
+            Sect::Browser
+        } else if has_addr {
+            Sect::Addr
+        } else if kind != Kind::Name
+            || flags & ALLOW_FLAGS != 0
+            || value_json.contains("\"dnsrewrite\"")
+            || value_json.contains("\"denyallow_entities\"")
+        {
+            Sect::Other
+        } else {
+            Sect::Plain
+        }
+    }
+}
+
+/// The stable code of a rule type in a store file.
+pub fn type_code(t: RuleType) -> u8 {
+    match t {
+        RuleType::Dns => 0,
+        RuleType::Ip => 1,
+        RuleType::Browser => 2,
+    }
+}
+
+pub fn type_of(code: u8) -> Option<RuleType> {
+    Some(match code {
+        0 => RuleType::Dns,
+        1 => RuleType::Ip,
+        2 => RuleType::Browser,
+        _ => return None,
+    })
+}
+
+/// The stable code of a kind in a store file.
+pub fn kind_code(k: Kind) -> u8 {
+    match k {
+        Kind::Name => 0,
+        Kind::HostMapping => 1,
+        Kind::Pattern => 2,
+        Kind::Regex => 3,
+        Kind::IpLiteral => 4,
+        Kind::IpRange => 5,
+        Kind::Badfilter => 6,
+        Kind::Network => 7,
+        Kind::Cosmetic => 8,
+        Kind::Procedural => 9,
+        Kind::Scriptlet => 10,
+        Kind::HtmlFilter => 11,
+        Kind::CssInject => 12,
+    }
+}
+
+pub fn kind_of(code: u8) -> Option<Kind> {
+    Some(match code {
+        0 => Kind::Name,
+        1 => Kind::HostMapping,
+        2 => Kind::Pattern,
+        3 => Kind::Regex,
+        4 => Kind::IpLiteral,
+        5 => Kind::IpRange,
+        6 => Kind::Badfilter,
+        7 => Kind::Network,
+        8 => Kind::Cosmetic,
+        9 => Kind::Procedural,
+        10 => Kind::Scriptlet,
+        11 => Kind::HtmlFilter,
+        12 => Kind::CssInject,
+        _ => return None,
+    })
+}
+
+/// A run a record names: its id and its time in microseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RunRef {
+    pub id: u64,
+    pub at: i64,
+}
+
+/// The last run that listed an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// The run that added it (a replace-mode entry, as `feed_entries.last_seen_run` held).
+    First,
+    /// Every listing run so far: the feed's newest one, whichever that is when it is asked.
+    Every,
+    /// This run.
+    Run(RunRef),
+}
+
+/// An address range as stored: first and last address, 16 bytes each (IPv4 as IPv4-mapped).
+pub type Addr = ([u8; 16], [u8; 16]);
+
+/// What makes two lines the same entry, borrowed: the order of a section compares these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ident<'a> {
+    pub addr: Option<&'a Addr>,
+    pub key: &'a [u8],
+    pub rule_type: u8,
+    pub kind: u8,
+    pub flags: u16,
+    pub value: &'a [u8],
+}
+
+impl Ident<'_> {
+    /// The order of a section, without the id.
+    pub fn order(&self, o: &Ident<'_>) -> Ordering {
+        self.addr
+            .cmp(&o.addr)
+            .then_with(|| self.key.cmp(o.key))
+            .then(self.rule_type.cmp(&o.rule_type))
+            .then(self.kind.cmp(&o.kind))
+            .then(self.flags.cmp(&o.flags))
+            .then_with(|| self.value.cmp(o.value))
+    }
+}
+
+/// One stored entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rec {
+    pub id: u64,
+    pub rule_type: RuleType,
+    pub kind: Kind,
+    pub key: String,
+    pub flags: u16,
+    pub value_json: String,
+    /// The line as written.
+    pub raw: String,
+    pub line_no: Option<u64>,
+    pub first_run: RunRef,
+    /// The first-seen time when it is not the adding run's (a feed that dates its entries).
+    pub first_seen: Option<i64>,
+    /// The run that closed it.
+    pub removed: Option<RunRef>,
+    pub seen: Seen,
+    /// The run that first no longer listed an aggregate-mode entry that is still open.
+    pub dropped: Option<RunRef>,
+    pub addr: Option<Addr>,
+}
+
+impl Rec {
+    pub fn sect(&self) -> Sect {
+        Sect::of(
+            self.rule_type,
+            self.kind,
+            self.flags,
+            &self.value_json,
+            self.addr.is_some(),
+        )
+    }
+
+    pub fn ident(&self) -> Ident<'_> {
+        Ident {
+            addr: self.addr.as_ref(),
+            key: self.key.as_bytes(),
+            rule_type: type_code(self.rule_type),
+            kind: kind_code(self.kind),
+            flags: self.flags,
+            value: self.value_json.as_bytes(),
+        }
+    }
+
+    /// The order of a section: identity, then id.
+    pub fn cmp_order(&self, o: &Rec) -> Ordering {
+        self.ident().order(&o.ident()).then(self.id.cmp(&o.id))
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.removed.is_none()
+    }
+
+    /// The replay predicate: added at or before `run` and not closed at or before it.
+    pub fn live_at(&self, run: u64) -> bool {
+        self.first_run.id <= run && self.removed.is_none_or(|r| r.id > run)
+    }
+
+    /// The first-seen time in microseconds.
+    pub fn first_seen_us(&self) -> i64 {
+        self.first_seen.unwrap_or(self.first_run.at)
+    }
+}
+
+/// What a block holds, one bit per property that at least one of its records has: a scan that
+/// wants only such records skips the blocks without the bit.
+pub mod feature {
+    /// An allow flag.
+    pub const ALLOW: u8 = 0x01;
+    /// Kind `badfilter`.
+    pub const BADFILTER: u8 = 0x02;
+    /// A value naming `dnsrewrite`.
+    pub const REWRITE: u8 = 0x04;
+    /// A value naming `denyallow_entities`.
+    pub const ENTITY: u8 = 0x08;
+    /// Kind `pattern` or `regex`.
+    pub const PATTERN: u8 = 0x10;
+    /// Kind `host_mapping`.
+    pub const MAPPING: u8 = 0x20;
+    /// Rule type `ip`.
+    pub const IP: u8 = 0x40;
+    /// Rule type `dns`.
+    pub const DNS: u8 = 0x80;
+}
+
+impl Rec {
+    /// The [`feature`] bits of this record.
+    pub fn features(&self) -> u8 {
+        let mut f = 0;
+        if self.flags & ALLOW_FLAGS != 0 {
+            f |= feature::ALLOW;
+        }
+        match self.kind {
+            Kind::Badfilter => f |= feature::BADFILTER,
+            Kind::Pattern | Kind::Regex => f |= feature::PATTERN,
+            Kind::HostMapping => f |= feature::MAPPING,
+            _ => {}
+        }
+        if self.value_json.contains("\"dnsrewrite\"") {
+            f |= feature::REWRITE;
+        }
+        if self.value_json.contains("\"denyallow_entities\"") {
+            f |= feature::ENTITY;
+        }
+        match self.rule_type {
+            RuleType::Ip => f |= feature::IP,
+            RuleType::Dns => f |= feature::DNS,
+            RuleType::Browser => {}
+        }
+        f
+    }
+}
+
+// --- templates -----------------------------------------------------------------------------------
+//
+// Most lines of a list are the canonical spelling of their rule (`||name^`, a bare name, a hosts
+// line), so a record stores a template number instead of the text. A number is chosen only when
+// rendering it from the stored key gives back the exact bytes; anything else is stored verbatim.
+// Reading renders the template or returns the text, so the round trip is exact by construction.
+
+const VERBATIM: u8 = 0;
+
+/// The text a name template spells the key as: the address itself for address kinds, else the
+/// name the reversed key stands for.
+fn template_name(kind: Kind, key: &str) -> String {
+    if matches!(kind, Kind::IpLiteral | Kind::IpRange) {
+        key.to_string()
+    } else {
+        reverse_dotted(key)
+    }
+}
+
+/// The prefix and suffix template `t` puts around the name; `None` for [`VERBATIM`], the key
+/// template and unknown numbers.
+fn template_frame(t: u8) -> Option<(&'static str, &'static str)> {
+    Some(match t {
+        1 => ("||", "^"),
+        2 => ("", ""),
+        3 => ("0.0.0.0 ", ""),
+        4 => ("127.0.0.1 ", ""),
+        6 => ("@@||", "^"),
+        7 => ("||", "^$important"),
+        8 => (":: ", ""),
+        _ => return None,
+    })
+}
+
+/// The key itself as the line (a pattern, a browser rule, an address).
+const TEMPLATE_KEY: u8 = 5;
+
+fn render_raw(t: u8, kind: Kind, key: &str) -> Option<String> {
+    if t == TEMPLATE_KEY {
+        return Some(key.to_string());
+    }
+    let (pre, post) = template_frame(t)?;
+    Some(format!("{pre}{}{post}", template_name(kind, key)))
+}
+
+/// The template that reproduces `raw` exactly, or [`VERBATIM`].
+fn raw_template(kind: Kind, key: &str, raw: &str) -> u8 {
+    if raw == key {
+        return TEMPLATE_KEY;
+    }
+    // The first bytes of the line narrow the candidates before the name is spelled out.
+    let candidates: &[u8] = match raw.as_bytes() {
+        [b'|', b'|', ..] => &[1, 7],
+        [b'@', b'@', ..] => &[6],
+        [b'0', b'.', b'0', b'.', b'0', b'.', b'0', b' ', ..] => &[3, 2],
+        [b'1', b'2', b'7', b'.', b'0', b'.', b'0', b'.', b'1', b' ', ..] => &[4, 2],
+        [b':', b':', b' ', ..] => &[8],
+        _ => &[2],
+    };
+    let mut name: Option<String> = None;
+    for &t in candidates {
+        let Some((pre, post)) = template_frame(t) else {
+            continue;
+        };
+        let Some(mid) = raw.strip_prefix(pre).and_then(|r| r.strip_suffix(post)) else {
+            continue;
+        };
+        if mid == name.get_or_insert_with(|| template_name(kind, key)).as_str() {
+            return t;
+        }
+    }
+    VERBATIM
+}
+
+const VALUE_EMPTY: u8 = 1;
+const VALUE_PATTERN: u8 = 2;
+
+/// The value template that reproduces `value_json` exactly from `raw`: the empty spec (`{}`), a
+/// spec holding only the line itself as its AdGuard pattern (`{"pattern":"<raw>"}`, every plain
+/// `||name^` line), or [`VERBATIM`].
+fn value_template(raw: &str, value_json: &str) -> u8 {
+    if value_json == "{}" {
+        return VALUE_EMPTY;
+    }
+    let inner = value_json
+        .strip_prefix("{\"pattern\":\"")
+        .and_then(|v| v.strip_suffix("\"}"));
+    if inner == Some(raw) && !raw.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        return VALUE_PATTERN;
+    }
+    VERBATIM
+}
+
+fn render_value(t: u8, raw: &str) -> Option<String> {
+    match t {
+        VALUE_EMPTY => Some("{}".to_string()),
+        VALUE_PATTERN => Some(format!("{{\"pattern\":\"{raw}\"}}")),
+        _ => None,
+    }
+}
+
+// --- the run table -------------------------------------------------------------------------------
+
+/// The runs a file's records name, in the order a writer met them.
+#[derive(Default)]
+pub struct RunTable {
+    runs: Vec<RunRef>,
+    index: HashMap<u64, u64>,
+}
+
+impl RunTable {
+    /// The index of `run` in the table, added when new.
+    pub fn index(&mut self, run: RunRef) -> u64 {
+        if let Some(i) = self.index.get(&run.id) {
+            return *i;
+        }
+        let i = self.runs.len() as u64;
+        self.runs.push(run);
+        self.index.insert(run.id, i);
+        i
+    }
+
+    pub fn runs(&self) -> &[RunRef] {
+        &self.runs
+    }
+
+    /// The table as a file part.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        put_var(out, self.runs.len() as u64);
+        for r in &self.runs {
+            put_var(out, r.id);
+            out.extend_from_slice(&r.at.to_le_bytes());
+        }
+    }
+
+    /// The runs of a table part.
+    pub fn decode(part: &[u8]) -> Result<Vec<RunRef>> {
+        let mut r = Reader::new(part);
+        let n = r.var_usize()?;
+        // Nine bytes at least per run: a count the part cannot hold is damage, not a size.
+        if n > part.len() / 9 {
+            return corrupt("run table count past its bytes");
+        }
+        let mut runs = Vec::with_capacity(n);
+        for _ in 0..n {
+            runs.push(RunRef {
+                id: r.var()?,
+                at: r.i64_le()?,
+            });
+        }
+        if !r.is_empty() {
+            return corrupt("run table has trailing bytes");
+        }
+        Ok(runs)
+    }
+}
+
+// --- block encoding ------------------------------------------------------------------------------
+
+const M_REMOVED: u8 = 0x01;
+const M_FIRST_SEEN: u8 = 0x02;
+const M_DROPPED: u8 = 0x04;
+const M_SEEN_SHIFT: u8 = 3;
+const M_SEEN_MASK: u8 = 0x18;
+const M_KNOWN: u8 = M_REMOVED | M_FIRST_SEEN | M_DROPPED | M_SEEN_MASK;
+/// In the spool encoding only: the record has an address range.
+const M_ADDR: u8 = 0x20;
+
+const LAST_SAME: u8 = 0;
+const LAST_EXPLICIT: u8 = 255;
+
+/// What front-coding carries from one record of a block to the next. A block starts with an
+/// empty one.
+#[derive(Default)]
+pub struct Prev {
+    key: Vec<u8>,
+    first: [u8; 16],
+}
+
+impl Prev {
+    pub fn clear(&mut self) {
+        self.key.clear();
+        self.first = [0; 16];
+    }
+}
+
+fn shared_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// The low `bits` bits set.
+fn low_mask(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+/// Appends `rec` to a block of section `sect`.
+pub fn encode(rec: &Rec, sect: Sect, prev: &mut Prev, runs: &mut RunTable, out: &mut Vec<u8>) {
+    if sect == Sect::Addr {
+        let (first, last) = rec.addr.unwrap_or(([0; 16], [0; 16]));
+        let shared = shared_len(&prev.first, &first);
+        out.push(u8::try_from(shared).unwrap_or(0));
+        out.extend_from_slice(&first[shared.min(16)..]);
+        let (f, l) = (u128::from_be_bytes(first), u128::from_be_bytes(last));
+        // A CIDR's last address is its first with the host bits set: one byte says how many.
+        let host = (1..=128u32).find(|h| f & low_mask(*h) == 0 && l == f | low_mask(*h));
+        match (l == f, host.and_then(|h| u8::try_from(h).ok())) {
+            (true, _) => out.push(LAST_SAME),
+            (false, Some(h)) => out.push(h),
+            (false, None) => {
+                out.push(LAST_EXPLICIT);
+                out.extend_from_slice(&last);
+            }
+        }
+        prev.first = first;
+    }
+    let key = rec.key.as_bytes();
+    let shared = shared_len(&prev.key, key);
+    put_var(out, shared as u64);
+    put_bytes(out, &key[shared..]);
+    prev.key.clear();
+    prev.key.extend_from_slice(key);
+
+    out.push((type_code(rec.rule_type) << 6) | kind_code(rec.kind));
+    put_var(out, u64::from(rec.flags));
+    put_var(out, rec.id);
+    put_var(out, rec.line_no.map_or(0, |n| n.saturating_add(1)));
+    put_var(out, runs.index(rec.first_run));
+
+    let seen_mode = match rec.seen {
+        Seen::First => 0u8,
+        Seen::Every => 1,
+        Seen::Run(_) => 2,
+    };
+    let mut mask = seen_mode << M_SEEN_SHIFT;
+    if rec.removed.is_some() {
+        mask |= M_REMOVED;
+    }
+    if rec.first_seen.is_some() {
+        mask |= M_FIRST_SEEN;
+    }
+    if rec.dropped.is_some() {
+        mask |= M_DROPPED;
+    }
+    out.push(mask);
+    if let Some(r) = rec.removed {
+        put_var(out, runs.index(r));
+    }
+    if let Some(t) = rec.first_seen {
+        put_var(out, zigzag(t.wrapping_sub(rec.first_run.at)));
+    }
+    if let Some(r) = rec.dropped {
+        put_var(out, runs.index(r));
+    }
+    if let Seen::Run(r) = rec.seen {
+        put_var(out, runs.index(r));
+    }
+
+    let raw_t = raw_template(rec.kind, &rec.key, &rec.raw);
+    out.push(raw_t);
+    if raw_t == VERBATIM {
+        put_bytes(out, rec.raw.as_bytes());
+    }
+    let value_t = value_template(&rec.raw, &rec.value_json);
+    out.push(value_t);
+    if value_t == VERBATIM {
+        put_bytes(out, rec.value_json.as_bytes());
+    }
+}
+
+fn text(b: &[u8]) -> Result<String> {
+    String::from_utf8(b.to_vec()).or_else(|_| corrupt("record text is not UTF-8"))
+}
+
+fn run_at(runs: &[RunRef], r: &mut Reader<'_>) -> Result<RunRef> {
+    let i = r.var_usize()?;
+    runs.get(i)
+        .copied()
+        .map_or_else(|| corrupt("record names a run its file does not list"), Ok)
+}
+
+/// Reads the next record of a block of section `sect`.
+pub fn decode(r: &mut Reader<'_>, sect: Sect, prev: &mut Prev, runs: &[RunRef]) -> Result<Rec> {
+    let addr = if sect == Sect::Addr {
+        let shared = usize::from(r.u8()?);
+        if shared > 16 {
+            return corrupt("address shares more than it has");
+        }
+        let rest = r.bytes(16 - shared)?;
+        let mut first = prev.first;
+        first[shared..].copy_from_slice(rest);
+        let f = u128::from_be_bytes(first);
+        let last = match r.u8()? {
+            LAST_SAME => first,
+            LAST_EXPLICIT => r.array::<16>()?,
+            h if h <= 128 => (f | low_mask(u32::from(h))).to_be_bytes(),
+            _ => return corrupt("unknown address range code"),
+        };
+        prev.first = first;
+        Some((first, last))
+    } else {
+        None
+    };
+    let shared = r.var_usize()?;
+    if shared > prev.key.len() {
+        return corrupt("key shares more than the previous key has");
+    }
+    let suffix = r.len_bytes()?;
+    prev.key.truncate(shared);
+    prev.key.extend_from_slice(suffix);
+    let key = text(&prev.key)?;
+
+    let tk = r.u8()?;
+    let (Some(rule_type), Some(kind)) = (type_of(tk >> 6), kind_of(tk & 0x3f)) else {
+        return corrupt("unknown rule type or kind");
+    };
+    let flags = u16::try_from(r.var()?).or_else(|_| corrupt("flags out of range"))?;
+    let id = r.var()?;
+    let line_no = r.var()?.checked_sub(1);
+    let first_run = run_at(runs, r)?;
+    let mask = r.u8()?;
+    if mask & !M_KNOWN != 0 {
+        return corrupt("unknown record field");
+    }
+    let removed = if mask & M_REMOVED != 0 {
+        Some(run_at(runs, r)?)
+    } else {
+        None
+    };
+    let first_seen = if mask & M_FIRST_SEEN != 0 {
+        Some(first_run.at.wrapping_add(unzigzag(r.var()?)))
+    } else {
+        None
+    };
+    let dropped = if mask & M_DROPPED != 0 {
+        Some(run_at(runs, r)?)
+    } else {
+        None
+    };
+    let seen = match (mask & M_SEEN_MASK) >> M_SEEN_SHIFT {
+        0 => Seen::First,
+        1 => Seen::Every,
+        2 => Seen::Run(run_at(runs, r)?),
+        _ => return corrupt("unknown last-seen mode"),
+    };
+    let raw = match r.u8()? {
+        VERBATIM => text(r.len_bytes()?)?,
+        t => render_raw(t, kind, &key).map_or_else(|| corrupt("unknown raw template"), Ok)?,
+    };
+    let value_json = match r.u8()? {
+        VERBATIM => text(r.len_bytes()?)?,
+        t => render_value(t, &raw).map_or_else(|| corrupt("unknown value template"), Ok)?,
+    };
+    Ok(Rec {
+        id,
+        rule_type,
+        kind,
+        key,
+        flags,
+        value_json,
+        raw,
+        line_no,
+        first_run,
+        first_seen,
+        removed,
+        seen,
+        dropped,
+        addr,
+    })
+}
+
+// --- spool encoding ------------------------------------------------------------------------------
+//
+// A record on its own, for the temporary files of a run, a merge or a rebuild: every field in
+// full, runs with their times, no table and no previous record to read it against.
+
+fn put_run(out: &mut Vec<u8>, r: RunRef) {
+    put_var(out, r.id);
+    out.extend_from_slice(&r.at.to_le_bytes());
+}
+
+fn get_run(r: &mut Reader<'_>) -> Result<RunRef> {
+    Ok(RunRef {
+        id: r.var()?,
+        at: r.i64_le()?,
+    })
+}
+
+/// Appends `rec` in full to `out`.
+pub fn encode_plain(rec: &Rec, out: &mut Vec<u8>) {
+    out.push((type_code(rec.rule_type) << 6) | kind_code(rec.kind));
+    put_bytes(out, rec.key.as_bytes());
+    put_var(out, u64::from(rec.flags));
+    put_bytes(out, rec.value_json.as_bytes());
+    put_bytes(out, rec.raw.as_bytes());
+    put_var(out, rec.id);
+    put_var(out, rec.line_no.map_or(0, |n| n.saturating_add(1)));
+    put_run(out, rec.first_run);
+    let seen_mode = match rec.seen {
+        Seen::First => 0u8,
+        Seen::Every => 1,
+        Seen::Run(_) => 2,
+    };
+    let mut mask = seen_mode << M_SEEN_SHIFT;
+    if rec.removed.is_some() {
+        mask |= M_REMOVED;
+    }
+    if rec.first_seen.is_some() {
+        mask |= M_FIRST_SEEN;
+    }
+    if rec.dropped.is_some() {
+        mask |= M_DROPPED;
+    }
+    if rec.addr.is_some() {
+        mask |= M_ADDR;
+    }
+    out.push(mask);
+    if let Some(r) = rec.removed {
+        put_run(out, r);
+    }
+    if let Some(t) = rec.first_seen {
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    if let Some(r) = rec.dropped {
+        put_run(out, r);
+    }
+    if let Seen::Run(r) = rec.seen {
+        put_run(out, r);
+    }
+    if let Some((first, last)) = rec.addr {
+        out.extend_from_slice(&first);
+        out.extend_from_slice(&last);
+    }
+}
+
+/// Reads a record [`encode_plain`] wrote.
+pub fn decode_plain(r: &mut Reader<'_>) -> Result<Rec> {
+    let tk = r.u8()?;
+    let (Some(rule_type), Some(kind)) = (type_of(tk >> 6), kind_of(tk & 0x3f)) else {
+        return corrupt("unknown rule type or kind");
+    };
+    let key = text(r.len_bytes()?)?;
+    let flags = u16::try_from(r.var()?).or_else(|_| corrupt("flags out of range"))?;
+    let value_json = text(r.len_bytes()?)?;
+    let raw = text(r.len_bytes()?)?;
+    let id = r.var()?;
+    let line_no = r.var()?.checked_sub(1);
+    let first_run = get_run(r)?;
+    let mask = r.u8()?;
+    if mask & !(M_KNOWN | M_ADDR) != 0 {
+        return corrupt("unknown record field");
+    }
+    let removed = if mask & M_REMOVED != 0 {
+        Some(get_run(r)?)
+    } else {
+        None
+    };
+    let first_seen = if mask & M_FIRST_SEEN != 0 {
+        Some(r.i64_le()?)
+    } else {
+        None
+    };
+    let dropped = if mask & M_DROPPED != 0 {
+        Some(get_run(r)?)
+    } else {
+        None
+    };
+    let seen = match (mask & M_SEEN_MASK) >> M_SEEN_SHIFT {
+        0 => Seen::First,
+        1 => Seen::Every,
+        2 => Seen::Run(get_run(r)?),
+        _ => return corrupt("unknown last-seen mode"),
+    };
+    let addr = if mask & M_ADDR != 0 {
+        Some((r.array::<16>()?, r.array::<16>()?))
+    } else {
+        None
+    };
+    Ok(Rec {
+        id,
+        rule_type,
+        kind,
+        key,
+        flags,
+        value_json,
+        raw,
+        line_no,
+        first_run,
+        first_seen,
+        removed,
+        seen,
+        dropped,
+        addr,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn run(id: u64) -> RunRef {
+        RunRef {
+            id,
+            at: 1_795_000_000_000_000 + i64::try_from(id).unwrap() * 3_600_000_000,
+        }
+    }
+
+    /// A plain blocking name as an adblock list writes it.
+    pub(crate) fn name(id: u64, name: &str, first: u64) -> Rec {
+        let raw = format!("||{name}^");
+        Rec {
+            id,
+            rule_type: RuleType::Dns,
+            kind: Kind::Name,
+            key: reverse_dotted(name),
+            flags: 3,
+            value_json: format!("{{\"pattern\":\"{raw}\"}}"),
+            raw,
+            line_no: Some(id),
+            first_run: run(first),
+            first_seen: None,
+            removed: None,
+            seen: Seen::First,
+            dropped: None,
+            addr: None,
+        }
+    }
+
+    pub(crate) fn cidr(id: u64, text: &str, first: u64) -> Rec {
+        let r = picket_rules::ip::IpRange::parse(text).unwrap();
+        Rec {
+            id,
+            rule_type: RuleType::Ip,
+            kind: Kind::IpRange,
+            key: text.to_string(),
+            flags: 1,
+            value_json: "{}".to_string(),
+            raw: text.to_string(),
+            line_no: Some(id),
+            first_run: run(first),
+            first_seen: None,
+            removed: None,
+            seen: Seen::First,
+            dropped: None,
+            addr: Some((r.first_bytes(), r.last_bytes())),
+        }
+    }
+
+    fn round_trip(recs: &[Rec], sect: Sect) -> usize {
+        let mut table = RunTable::default();
+        let mut out = Vec::new();
+        let mut prev = Prev::default();
+        for r in recs {
+            assert_eq!(r.sect(), sect, "{r:?}");
+            encode(r, sect, &mut prev, &mut table, &mut out);
+        }
+        let mut part = Vec::new();
+        table.encode(&mut part);
+        let runs = RunTable::decode(&part).unwrap();
+        let mut rd = Reader::new(&out);
+        let mut prev = Prev::default();
+        for want in recs {
+            assert_eq!(&decode(&mut rd, sect, &mut prev, &runs).unwrap(), want);
+        }
+        assert!(rd.is_empty());
+        out.len()
+    }
+
+    #[test]
+    fn plain_names_round_trip_in_a_few_bytes() {
+        let mut recs: Vec<Rec> = (0..200)
+            .map(|i| name(1000 + i, &format!("ads{i:03}.example.com"), 7))
+            .collect();
+        recs.sort_by(Rec::cmp_order);
+        let bytes = round_trip(&recs, Sect::Plain);
+        // Front-coded key, templates for the line and the value: about ten bytes each.
+        assert!(bytes < 200 * 14, "{bytes} bytes for 200 names");
+    }
+
+    #[test]
+    fn every_optional_field_round_trips() {
+        let mut a = name(5, "a.example", 3);
+        a.removed = Some(run(9));
+        a.first_seen = Some(run(3).at - 86_400_000_000 * 400);
+        a.seen = Seen::Run(run(8));
+        a.dropped = Some(run(8));
+        a.line_no = None;
+        let mut b = name(6, "a.example", 10);
+        b.seen = Seen::Every;
+        b.first_seen = Some(run(10).at + 1);
+        b.raw = "a.example".to_string();
+        b.value_json = "{}".to_string();
+        let mut c = name(7, "b.example", 10);
+        c.raw = "0.0.0.0 b.example".to_string();
+        c.value_json = "{}".to_string();
+        c.line_no = Some(u64::from(u32::MAX));
+        let mut d = name(8, "c.example", 10);
+        d.raw = "||C.Example^".to_string();
+        d.value_json = "{\"pattern\":\"||C.Example^\"}".to_string();
+        round_trip(&[a, b, c, d], Sect::Plain);
+    }
+
+    #[test]
+    fn other_and_browser_rules_round_trip() {
+        let mut allow = name(1, "ok.example", 2);
+        allow.flags = 4;
+        allow.raw = "@@||ok.example^".to_string();
+        allow.value_json = "{\"pattern\":\"@@||ok.example^\"}".to_string();
+        let mut imp = name(2, "bad.example", 2);
+        imp.raw = "||bad.example^$important".to_string();
+        imp.value_json = "{\"pattern\":\"||bad.example^$important\",\"dnsrewrite\":{\"x\":1}}".to_string();
+        let pattern = Rec {
+            kind: Kind::Pattern,
+            key: "ads*.example.".to_string(),
+            raw: "ads*.example.".to_string(),
+            value_json: "{}".to_string(),
+            ..name(3, "x", 2)
+        };
+        let regex = Rec {
+            kind: Kind::Regex,
+            key: "/^ad[0-9]+\\./".to_string(),
+            raw: "/^ad[0-9]+\\./$dnstype=A".to_string(),
+            value_json: "{\"dnstype\":{\"types\":[1]}}".to_string(),
+            ..name(4, "x", 2)
+        };
+        round_trip(&[allow, imp, pattern, regex], Sect::Other);
+
+        let cosmetic = Rec {
+            rule_type: RuleType::Browser,
+            kind: Kind::Cosmetic,
+            key: "example.com##.ad".to_string(),
+            raw: "example.com##.ad".to_string(),
+            flags: 0,
+            value_json: "{}".to_string(),
+            ..name(9, "x", 2)
+        };
+        round_trip(&[cosmetic], Sect::Browser);
+    }
+
+    #[test]
+    fn address_rules_round_trip_with_their_ranges() {
+        let mut recs = vec![
+            cidr(1, "10.0.0.0/8", 2),
+            cidr(2, "10.1.2.3", 2),
+            cidr(3, "192.0.2.0/24", 2),
+            cidr(4, "2001:db8::/32", 2),
+            cidr(5, "2001:db8::1", 2),
+            cidr(6, "0.0.0.0/0", 2),
+            cidr(7, "::/0", 2),
+        ];
+        // A range that is no CIDR keeps its last address in full.
+        let mut odd = cidr(8, "10.0.0.5", 2);
+        odd.addr = odd.addr.map(|(f, mut l)| {
+            l[15] = 9;
+            (f, l)
+        });
+        recs.push(odd);
+        let mut literal = cidr(9, "1.2.3.4", 2);
+        literal.kind = Kind::IpLiteral;
+        literal.raw = "||1.2.3.4^".to_string();
+        literal.value_json = "{\"pattern\":\"||1.2.3.4^\"}".to_string();
+        recs.push(literal);
+        recs.sort_by(Rec::cmp_order);
+        round_trip(&recs, Sect::Addr);
+    }
+
+    /// The bytes the range of an address rule takes at the start of a block.
+    fn range_bytes(rec: &Rec) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode(
+            rec,
+            Sect::Addr,
+            &mut Prev::default(),
+            &mut RunTable::default(),
+            &mut out,
+        );
+        let first = 1 + 16 - usize::from(out[0]);
+        let last = if out[first] == LAST_EXPLICIT { 17 } else { 1 };
+        out[..first + last].to_vec()
+    }
+
+    #[test]
+    fn the_range_of_an_address_rule_is_these_bytes() {
+        // The first address without the bytes it shares with the previous one (all zeros at the
+        // start of a block), then one byte for the last: 0 the same address, 1 to 128 the
+        // first with that many host bits set, 255 the address in full.
+        let v4 = |text: &str| range_bytes(&cidr(1, text, 2));
+        assert_eq!(v4("10.1.2.3"), [10, 0xff, 0xff, 10, 1, 2, 3, 0]);
+        assert_eq!(v4("10.0.0.0/8"), [10, 0xff, 0xff, 10, 0, 0, 0, 24]);
+        assert_eq!(v4("10.1.2.3/32"), [10, 0xff, 0xff, 10, 1, 2, 3, 0]);
+        assert_eq!(v4("10.1.2.2/31"), [10, 0xff, 0xff, 10, 1, 2, 2, 1]);
+        assert_eq!(v4("0.0.0.0/0"), [10, 0xff, 0xff, 0, 0, 0, 0, 32]);
+        assert_eq!(v4("::1"), [15, 1, 0]);
+        assert_eq!(v4("::/0"), [16, 128]);
+        let mut six = vec![0, 0x20, 0x01, 0x0d, 0xb8];
+        six.extend_from_slice(&[0; 12]);
+        six.push(96);
+        assert_eq!(v4("2001:db8::/32"), six);
+        let mut odd = cidr(1, "10.0.0.5", 2);
+        odd.addr = odd.addr.map(|(f, mut l)| {
+            l[15] = 9;
+            (f, l)
+        });
+        let mut explicit = vec![10, 0xff, 0xff, 10, 0, 0, 5, 255];
+        explicit.extend_from_slice(&[0; 10]);
+        explicit.extend_from_slice(&[0xff, 0xff, 10, 0, 0, 9]);
+        assert_eq!(range_bytes(&odd), explicit);
+
+        // No other code is a range.
+        for code in 129..=254u8 {
+            let mut prev = Prev::default();
+            let err = decode(&mut Reader::new(&[16, code, 0, 0]), Sect::Addr, &mut prev, &[]).unwrap_err();
+            assert!(err.is_corrupt());
+        }
+    }
+
+    #[test]
+    fn the_spool_encoding_round_trips_every_field() {
+        let mut a = name(5, "a.example", 3);
+        a.removed = Some(run(9));
+        a.first_seen = Some(run(3).at - 86_400_000_000 * 400);
+        a.seen = Seen::Run(run(8));
+        a.dropped = Some(run(8));
+        a.line_no = None;
+        let mut b = cidr(6, "2001:db8::/32", 10);
+        b.seen = Seen::Every;
+        let mut c = name(u64::MAX, "c.example", 10);
+        c.line_no = Some(u64::MAX - 1);
+        let mut out = Vec::new();
+        for r in [&a, &b, &c] {
+            encode_plain(r, &mut out);
+        }
+        let mut rd = Reader::new(&out);
+        for want in [&a, &b, &c] {
+            assert_eq!(&decode_plain(&mut rd).unwrap(), want);
+        }
+        assert!(rd.is_empty());
+        for n in 0..out.len() {
+            let mut rd = Reader::new(&out[..n]);
+            let whole = (0..3).all(|_| decode_plain(&mut rd).is_ok());
+            assert!(!whole, "cut at {n}");
+        }
+    }
+
+    #[test]
+    fn sections_follow_the_identity() {
+        let plain = name(1, "a.example", 1);
+        assert_eq!(plain.sect(), Sect::Plain);
+        let mut allow = plain.clone();
+        allow.flags = 8;
+        assert_eq!(allow.sect(), Sect::Other);
+        let mut rewrite = plain.clone();
+        rewrite.value_json = "{\"dnsrewrite\":{}}".to_string();
+        assert_eq!(rewrite.sect(), Sect::Other);
+        let mut entity = plain.clone();
+        entity.value_json = "{\"denyallow_entities\":[\"x\"]}".to_string();
+        assert_eq!(entity.sect(), Sect::Other);
+        let mut mapping = plain.clone();
+        mapping.kind = Kind::HostMapping;
+        assert_eq!(mapping.sect(), Sect::Other);
+        // A condition the flags cannot express does not move a name out of the plain section:
+        // it is found at its key, like every name.
+        let mut client = plain.clone();
+        client.value_json = "{\"client\":{\"names\":[\"x\"]}}".to_string();
+        assert_eq!(client.sect(), Sect::Plain);
+        assert_eq!(cidr(2, "10.0.0.0/8", 1).sect(), Sect::Addr);
+    }
+
+    #[test]
+    fn damaged_records_are_errors() {
+        let mut table = RunTable::default();
+        let mut out = Vec::new();
+        let mut prev = Prev::default();
+        let mut rec = name(77, "ads.example.com", 4);
+        rec.removed = Some(run(6));
+        encode(&rec, Sect::Plain, &mut prev, &mut table, &mut out);
+        let runs = table.runs().to_vec();
+        // Every truncation fails; no flip of a byte panics, whatever it decodes to.
+        for n in 0..out.len() {
+            let mut prev = Prev::default();
+            assert!(decode(&mut Reader::new(&out[..n]), Sect::Plain, &mut prev, &runs).is_err());
+        }
+        for i in 0..out.len() {
+            for bit in 0..8 {
+                let mut bad = out.clone();
+                bad[i] ^= 1 << bit;
+                let mut prev = Prev::default();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fuzz/robustness test checks no-panic behavior; decode outcome is irrelevant"
+                )]
+                let _ = decode(&mut Reader::new(&bad), Sect::Plain, &mut prev, &runs);
+            }
+        }
+        // A run index past the table.
+        let mut prev = Prev::default();
+        assert!(decode(&mut Reader::new(&out), Sect::Plain, &mut prev, &runs[..1]).is_err());
+        assert!(RunTable::decode(&[200, 1, 2]).is_err());
+    }
+}

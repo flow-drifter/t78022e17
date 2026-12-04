@@ -1,0 +1,5 @@
+# picket-feed-export: 1
+# feed: h1
+# format: hosts
+# picket-first-seen: none
+0.0.0.0 a.example

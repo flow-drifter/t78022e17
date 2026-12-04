@@ -1,0 +1,246 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --radius: 0.5rem;
+  /* Surfaces and text (DESIGN §7). Text tokens meet 4.5:1 on the surfaces they are used on in both
+     themes; src/theme.test.ts computes the ratios from this file. */
+  --background: oklch(0.985 0.003 255);
+  --foreground: oklch(0.21 0.03 265);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.21 0.03 265);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.21 0.03 265);
+  --primary: oklch(0.45 0.13 245);
+  --primary-foreground: oklch(0.98 0.01 245);
+  --secondary: oklch(0.955 0.01 255);
+  --secondary-foreground: oklch(0.25 0.03 265);
+  --muted: oklch(0.955 0.01 255);
+  --muted-foreground: oklch(0.46 0.03 260);
+  --accent: oklch(0.945 0.015 250);
+  --accent-foreground: oklch(0.25 0.03 265);
+  --destructive: oklch(0.55 0.22 27);
+  --destructive-foreground: oklch(0.98 0 0);
+  --warning: oklch(0.75 0.15 75);
+  --warning-foreground: oklch(0.3 0.07 60);
+  --success: oklch(0.56 0.14 155);
+  --border: oklch(0.905 0.01 255);
+  --input: oklch(0.62 0.02 255);
+  --ring: oklch(0.55 0.13 245);
+  /* Status roles: the role itself (icons, borders, solid fills), a tinted surface, and text that
+     reads on that surface and on the page. Status is never colour alone (DESIGN §8.3). */
+  --ok: oklch(0.56 0.14 155);
+  --ok-surface: oklch(0.955 0.04 155);
+  --ok-foreground: oklch(0.38 0.1 155);
+  --attention: oklch(0.6 0.14 70);
+  --attention-surface: oklch(0.96 0.05 85);
+  --attention-foreground: oklch(0.42 0.1 65);
+  --critical: oklch(0.55 0.22 27);
+  --critical-surface: oklch(0.96 0.03 25);
+  --critical-foreground: oklch(0.45 0.19 27);
+  --info: oklch(0.55 0.13 245);
+  --info-surface: oklch(0.96 0.025 245);
+  --info-foreground: oklch(0.42 0.13 250);
+  --observing: oklch(0.55 0.15 300);
+  --observing-surface: oklch(0.96 0.03 300);
+  --observing-foreground: oklch(0.42 0.15 300);
+  --chart-1: oklch(0.55 0.15 245);
+  --chart-2: oklch(0.6 0.2 25);
+  --chart-3: oklch(0.6 0.14 155);
+  --chart-4: oklch(0.64 0.15 75);
+  --chart-5: oklch(0.55 0.18 300);
+  --chart-6: oklch(0.6 0.1 200);
+  --chart-boundary: oklch(0.45 0.03 260);
+  --sidebar: oklch(0.975 0.005 255);
+  --sidebar-foreground: oklch(0.3 0.03 265);
+  --sidebar-accent: oklch(0.93 0.02 250);
+  --sidebar-border: oklch(0.905 0.01 255);
+}
+
+.dark {
+  --background: oklch(0.17 0.02 265);
+  --foreground: oklch(0.95 0.01 255);
+  --card: oklch(0.21 0.02 265);
+  --card-foreground: oklch(0.95 0.01 255);
+  --popover: oklch(0.24 0.02 265);
+  --popover-foreground: oklch(0.95 0.01 255);
+  --primary: oklch(0.74 0.12 235);
+  --primary-foreground: oklch(0.18 0.03 250);
+  --secondary: oklch(0.27 0.02 265);
+  --secondary-foreground: oklch(0.95 0.01 255);
+  --muted: oklch(0.27 0.02 265);
+  --muted-foreground: oklch(0.74 0.02 260);
+  --accent: oklch(0.29 0.03 260);
+  --accent-foreground: oklch(0.95 0.01 255);
+  --destructive: oklch(0.65 0.2 25);
+  --destructive-foreground: oklch(0.98 0 0);
+  --warning: oklch(0.8 0.14 80);
+  --warning-foreground: oklch(0.25 0.05 60);
+  --success: oklch(0.7 0.14 155);
+  --border: oklch(0.31 0.02 265);
+  --input: oklch(0.56 0.02 265);
+  --ring: oklch(0.7 0.12 240);
+  --ok: oklch(0.72 0.14 155);
+  --ok-surface: oklch(0.27 0.05 155);
+  --ok-foreground: oklch(0.85 0.11 155);
+  --attention: oklch(0.8 0.14 80);
+  --attention-surface: oklch(0.29 0.05 75);
+  --attention-foreground: oklch(0.87 0.11 85);
+  --critical: oklch(0.68 0.19 25);
+  --critical-surface: oklch(0.28 0.07 25);
+  --critical-foreground: oklch(0.84 0.1 25);
+  --info: oklch(0.72 0.12 240);
+  --info-surface: oklch(0.28 0.05 245);
+  --info-foreground: oklch(0.85 0.08 240);
+  --observing: oklch(0.72 0.14 300);
+  --observing-surface: oklch(0.29 0.06 300);
+  --observing-foreground: oklch(0.86 0.09 300);
+  --chart-1: oklch(0.72 0.13 240);
+  --chart-2: oklch(0.72 0.17 25);
+  --chart-3: oklch(0.74 0.14 155);
+  --chart-4: oklch(0.82 0.14 80);
+  --chart-5: oklch(0.74 0.14 300);
+  --chart-6: oklch(0.75 0.1 200);
+  --chart-boundary: oklch(0.78 0.02 260);
+  --sidebar: oklch(0.19 0.02 265);
+  --sidebar-foreground: oklch(0.9 0.01 255);
+  --sidebar-accent: oklch(0.28 0.03 260);
+  --sidebar-border: oklch(0.28 0.02 265);
+}
+
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  /* Type scale (DESIGN §7): page title, section title, body, secondary, caption. */
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.75rem;
+  --text-section: 0.9375rem;
+  --text-section--line-height: 1.375rem;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-small: 0.8125rem;
+  --text-small--line-height: 1.125rem;
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-success: var(--success);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-ok: var(--ok);
+  --color-ok-surface: var(--ok-surface);
+  --color-ok-foreground: var(--ok-foreground);
+  --color-attention: var(--attention);
+  --color-attention-surface: var(--attention-surface);
+  --color-attention-foreground: var(--attention-foreground);
+  --color-critical: var(--critical);
+  --color-critical-surface: var(--critical-surface);
+  --color-critical-foreground: var(--critical-foreground);
+  --color-info: var(--info);
+  --color-info-surface: var(--info-surface);
+  --color-info-foreground: var(--info-foreground);
+  --color-observing: var(--observing);
+  --color-observing-surface: var(--observing-surface);
+  --color-observing-foreground: var(--observing-foreground);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-6: var(--chart-6);
+  --color-chart-boundary: var(--chart-boundary);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-border: var(--sidebar-border);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+    font-feature-settings: "tnum" 1;
+  }
+  /* A visible focus ring on everything focusable by keyboard (DESIGN §8.1). */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+  code,
+  kbd,
+  pre,
+  .font-mono {
+    font-variant-ligatures: none;
+  }
+  /* Touch targets (DESIGN §8.8): where the pointer is a finger, every control is at least 36 px
+     high and an icon-only one as wide. With a mouse the compact sizes stay (28 px and up). */
+  @media (pointer: coarse) {
+    button:not([role="checkbox"], [role="switch"], .cm-editor *),
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"]),
+    [role="combobox"],
+    [role="tab"],
+    summary {
+      min-height: 2.25rem;
+    }
+    /* Only where the width is the icon's: a set minimum on a button with text would replace the
+       one its text gives it in a flex row, and let the row squeeze it. */
+    button:has(> svg:only-child):not(:has(> span), [role="checkbox"], [role="switch"], .cm-editor *) {
+      min-width: 2.25rem;
+    }
+    /* A checkbox and a switch keep their size; the area that takes the touch grows around them. */
+    [role="checkbox"],
+    [role="switch"] {
+      position: relative;
+    }
+    [role="checkbox"]::after,
+    [role="switch"]::after {
+      content: "";
+      position: absolute;
+      inset: -0.625rem;
+    }
+  }
+}
+
+/* CodeMirror fills its container; its own theme comes from the editor component. */
+.cm-editor {
+  height: 100%;
+}

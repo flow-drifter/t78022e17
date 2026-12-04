@@ -1,0 +1,634 @@
+//! Unchecked cold lookups (core.md §6; bundles.md §6): a query whose cold check the edge
+//! couldn't make (`cold_unchecked`: a page failed to read, or the cold part wasn't loaded) is
+//! checked by core against the cold shards of the head the record's `versions` names for each
+//! such bundle, both heads while a cold shard is mid-move (`[previous, new]`). Core reads the
+//! shards from its blob store with picket-bundle's reader, exactly as the edge would have.
+//!
+//! The names checked: the query name, and, where the profile's response checks ran, the CNAME and
+//! HTTPS/SVCB target names (from the referenced answer, else `response`, else the preview), each
+//! only against the bundles whose cold stage the edge reached for it. Core finds those by
+//! replaying the record's ladder for each name, at its published config and `versions`, as the
+//! edge's filter ran it (rules.md §5; bundles.md §6 "Cold lookup"): an allow bundle that allows
+//! the name ends it with no cold stage; in each block bundle in order, an exception (hot: only
+//! plain block keys go cold, bundles.md §1) passes the name to the next bundle without its cold
+//! stage, a rewrite ends the ladder, and otherwise the bundle's cold stage was reached (a block
+//! the edge didn't make, or a host-IP mapping, then ends it). The response checks ran on an
+//! allowed answer unless the profile skips them after an allow at steps 1–2 or an exception
+//! (`skip_after_allow`, the record's `reason` or the replay saying so) or the query was
+//! temporarily allowed (`all`), and on a step-5 block up to its deciding value. The record's
+//! deciding bundle and everything after a decision weren't reached. Not replayed: a temporary
+//! allow of a response-check name (core keeps no `subdomains` for them); such a name is checked.
+//!
+//! A hit is a missed block: core counts it (`cold_missed_blocks{edge, bundle}`), sets the key's
+//! `last_hit_at`, which promotes an auto key at the bundle's next build
+//! (bundles.md §2 Tiering), and records `cold_check = missed` on the record.
+
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use picket_api::edge_config::ResponseChecks;
+use picket_api::logs::{BundleVersion, ColdShardVersion, Decision, Stage};
+use picket_bundle::hash::KeyHash;
+use picket_bundle::head::{COLD_BF8, COLD_IDX, COLD_PAGES, Head, Manifest};
+use picket_bundle::page::{PAGE_SIZE, PageError, PageReader};
+use picket_bundle::reader::{ColdBaseBlobs, ColdProbe, ColdShard, LoadError};
+use picket_rules::{Flags, Outcome};
+use rusqlite::Connection;
+use tokio::time::{Duration, Instant};
+
+use super::attribution::{self, Env, value_qtype};
+use super::record::Rec;
+use super::replay::{self, BundleAt, CandKey, ClientCtx, Lru, Value};
+
+/// Cold shards kept loaded (each holds its filter, separator directory and overlay).
+const SHARD_CACHE: usize = 16;
+
+/// Reads page-file pages from core's blob store.
+struct BlobPages {
+    data_dir: std::path::PathBuf,
+}
+
+impl PageReader for BlobPages {
+    fn read_page(&self, file: &str, file_page: u64, buf: &mut [u8; PAGE_SIZE]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let path = crate::blobs::path(&self.data_dir, file)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+        let f = std::fs::File::open(path)?;
+        let off = file_page
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or_else(|| std::io::Error::other("page offset overflows"))?;
+        f.read_exact_at(buf, off)
+    }
+}
+
+/// A loaded cold shard's key: (bundle, head, shard).
+type ShardKey = (String, String, u32);
+const FAILURE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+enum CachedShard {
+    Loaded(Arc<ColdShard>),
+    Failed(Instant),
+}
+
+/// Loaded cold shards and recent failures share the same bounded cache.
+#[derive(Default)]
+pub struct ColdCache {
+    shards: Mutex<Option<Lru<ShardKey, CachedShard>>>,
+}
+
+impl ColdCache {
+    fn load(
+        &self,
+        key: ShardKey,
+        read: impl FnOnce() -> Result<ColdShard, ShardFailure>,
+    ) -> anyhow::Result<Option<Arc<ColdShard>>> {
+        let cached = self
+            .shards
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.as_mut()?.get(&key));
+        match cached {
+            Some(CachedShard::Loaded(shard)) => return Ok(Some(shard)),
+            Some(CachedShard::Failed(at)) if at.elapsed() < FAILURE_TTL => return Ok(None),
+            _ => {}
+        }
+        let shard = match read() {
+            Ok(shard) => Some(Arc::new(shard)),
+            Err(ShardFailure::Unavailable) => None,
+            Err(ShardFailure::Retry(error)) => return Err(error),
+        };
+        if let Ok(mut slot) = self.shards.lock() {
+            let cache = slot.get_or_insert_with(|| Lru::new(SHARD_CACHE, usize::MAX));
+            // A concurrent reader may have finished loading this immutable shard successfully.
+            if let Some(CachedShard::Loaded(loaded)) = cache.get(&key) {
+                return Ok(Some(loaded));
+            }
+            let value = match &shard {
+                Some(shard) => CachedShard::Loaded(Arc::clone(shard)),
+                None => CachedShard::Failed(Instant::now()),
+            };
+            cache.insert(key, value, 1);
+        }
+        Ok(shard)
+    }
+}
+
+enum ShardFailure {
+    /// Missing from the catalog or structurally invalid at this content address.
+    Unavailable,
+    /// Reading the catalog or data failed. A later attempt may succeed.
+    Retry(anyhow::Error),
+}
+
+impl ShardFailure {
+    fn storage(error: anyhow::Error) -> Self {
+        match error.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
+            Some(ErrorKind::NotFound | ErrorKind::UnexpectedEof | ErrorKind::InvalidData) => {
+                Self::Unavailable
+            }
+            _ => Self::Retry(error),
+        }
+    }
+
+    fn page(error: PageError) -> Self {
+        match error {
+            PageError::Io(_) | PageError::OsIo(_) | PageError::AccessDenied => Self::Retry(error.into()),
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// Loads cold shard `n` of `head` with its delta chain. Storage failures can be retried on the next lookup.
+fn load_shard(
+    c: &Connection,
+    data_dir: &Path,
+    bundle: &str,
+    head_id: &str,
+    head: &Head,
+    n: u32,
+) -> Result<ColdShard, ShardFailure> {
+    use ShardFailure::Unavailable;
+    let read = |id: &str| {
+        crate::blobs::read(c, data_dir, id)
+            .map_err(ShardFailure::storage)?
+            .ok_or(Unavailable)
+    };
+    let sref = head.cold_shard(n).ok_or(Unavailable)?;
+    let manifest = read(&sref.base)?;
+    let m = Manifest::from_bytes(&manifest).map_err(|_| Unavailable)?;
+    let bf8 = read(&m.file(COLD_BF8).ok_or(Unavailable)?.blake3)?;
+    let index = read(&m.file(COLD_IDX).ok_or(Unavailable)?.blake3)?;
+    let pages = m.file(COLD_PAGES).ok_or(Unavailable)?;
+    let reader = BlobPages {
+        data_dir: data_dir.to_path_buf(),
+    };
+    let mut header = [0u8; PAGE_SIZE];
+    reader
+        .read_page(&pages.blake3, 0, &mut header)
+        .map_err(|e| ShardFailure::storage(e.into()))?;
+    let shard = ColdShard::load(
+        bundle,
+        Arc::from(head_id),
+        head.hash_seed,
+        sref.base_seq,
+        ColdBaseBlobs {
+            base_id: &sref.base,
+            manifest: &manifest,
+            bf8: &bf8,
+            index,
+        },
+        &header,
+    )
+    .map_err(|_| Unavailable)?;
+    let mut deltas = Vec::new();
+    for d in &sref.deltas {
+        deltas.push(read(&d.blake3)?);
+    }
+    if deltas.is_empty() {
+        return Ok(shard);
+    }
+    let refs: Vec<_> = deltas
+        .iter()
+        .zip(&sref.deltas)
+        .map(|(b, d)| picket_bundle::delta::DeltaInput::listed(b, d))
+        .collect();
+    shard.apply_deltas(&refs, &reader).map_err(|e| match e {
+        LoadError::Page(error) => ShardFailure::page(error),
+        _ => Unavailable,
+    })
+}
+
+/// The result of one record's check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColdOutcome {
+    /// `ok`, `missed` or `unavailable` (a head, blob or published config core no longer has).
+    pub result: String,
+    /// Missed blocks: (bundle, reversed key). At most one: the first block the edge would have
+    /// made, in its order (the query name, then the response checks' names), after which it
+    /// would have checked nothing more.
+    pub missed: Vec<(String, String)>,
+}
+
+/// Unchecked bundles one record is checked against (README §2 Bounded; a profile lists far
+/// fewer block bundles).
+const MAX_UNCHECKED: usize = 64;
+
+/// How a name's ladder ended (rules.md §5 steps 2–3, as the edge's filter runs them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ladder {
+    /// An allow bundle allowed it.
+    Allowed,
+    /// A block bundle decided (a block, rewrite or host-IP mapping), or the record's deciding
+    /// bundle was reached.
+    Ended,
+    /// No step decided; `exception`: a block bundle's exception let it through.
+    Passed { exception: bool },
+}
+
+/// Replays the record's profile ladder (at its published config and `versions`) for one name, to
+/// learn which block bundles' cold stage the edge reached for it (bundles.md §6: a cold lookup
+/// runs only when the bundle's hot part found no rewrite, block or exception; a cold key is a
+/// plain block, so a replayed exception or rewrite is a hot one).
+struct Walk<'a> {
+    env: &'a Env<'a>,
+    client: ClientCtx,
+    qtype: u16,
+    vkey: String,
+    profile: String,
+    ladder: Vec<(u8, BundleAt)>,
+}
+
+impl Walk<'_> {
+    /// Walks `v`'s ladder, pushing each block bundle whose cold stage it reached onto `reached`.
+    /// `stop_at`: the bundle that decided the record for this name (its own stage isn't an
+    /// unchecked cold lookup: the edge decided there, hot or from a cold part it read).
+    fn walk(
+        &self,
+        stage: Stage,
+        v: &Value,
+        stop_at: Option<&str>,
+        reached: &mut Vec<String>,
+    ) -> anyhow::Result<Ladder> {
+        let mut exception = false;
+        for (step, at) in &self.ladder {
+            if *step == 3 && stop_at == Some(at.bundle.as_str()) {
+                return Ok(Ladder::Ended);
+            }
+            let key = CandKey {
+                versions: self.vkey.clone(),
+                value: v.clone(),
+                qtype: self.qtype,
+                profile: self.profile.clone(),
+                bundle: at.bundle.clone(),
+                retained: at.retained,
+            };
+            let cands = replay::candidates(self.env.c, self.env.caches, at, key)?;
+            let res = self.client.eval(&cands, v, value_qtype(stage, v, self.qtype));
+            match (*step, &res.outcome) {
+                (2, Outcome::Allow) => return Ok(Ladder::Allowed),
+                (2, _) => {}
+                (_, Outcome::Exception) => exception = true,
+                (_, Outcome::Rewrite(_)) => return Ok(Ladder::Ended),
+                // The edge let the name through, so a replayed block is a cold key it couldn't
+                // read; a host-IP mapping runs the cold stage too. Either ends the ladder.
+                (_, Outcome::Block | Outcome::HostMapping(_)) => {
+                    reached.push(at.bundle.clone());
+                    return Ok(Ladder::Ended);
+                }
+                _ => reached.push(at.bundle.clone()),
+            }
+        }
+        Ok(Ladder::Passed { exception })
+    }
+}
+
+/// One cold probe's result.
+pub(crate) enum Probe {
+    /// The key (reversed form) is in the cold part.
+    Hit(String),
+    Miss,
+    /// None of the heads named has a cold part (every key is hot).
+    NoColdPart,
+    /// A head, blob or shard core no longer has, or that fails its checks.
+    Unavailable,
+}
+
+/// Where core reads cold parts from: its blob store and the loaded shards (attribution's edge
+/// view, #187, reads them as this check does).
+pub struct Access<'a> {
+    pub data_dir: &'a Path,
+    pub cache: &'a ColdCache,
+}
+
+/// A value's labels as the edge's cold stage probes them (most specific first): a name's own,
+/// an address's Go text as a name (IPv4: its four octets; IPv6: one label).
+pub(crate) fn value_labels(v: &Value) -> Vec<Vec<u8>> {
+    match v {
+        Value::Name(l) => l.clone(),
+        Value::Ip(ip) => {
+            let ip = picket_rules::ip::canonical_ip(*ip);
+            let text = picket_rules::ip::go_ip_string(ip);
+            if ip.is_ipv4() {
+                text.split('.').map(|l| l.as_bytes().to_vec()).collect()
+            } else {
+                vec![text.into_bytes()]
+            }
+        }
+    }
+}
+
+/// Probes `bundle`'s cold part at the head(s) `v` names (the record's `versions`, or one head)
+/// for the suffixes of `labels` starting in `starts`, most specific first: [`Probe::Hit`] for the
+/// first that is a cold key whose flags apply there (`start..start + 1` probes one key).
+pub(crate) fn probe_suffixes(
+    env: &Env<'_>,
+    access: &Access<'_>,
+    bundle: &str,
+    v: &BundleVersion,
+    labels: &[Vec<u8>],
+    starts: std::ops::Range<usize>,
+) -> anyhow::Result<Probe> {
+    let reader = BlobPages {
+        data_dir: access.data_dir.to_path_buf(),
+    };
+    probe(
+        env,
+        access.data_dir,
+        access.cache,
+        &reader,
+        bundle,
+        v,
+        labels,
+        starts,
+    )
+}
+
+/// Probes `bundle`'s cold shards at the head(s) the record's `versions` names for `labels`: the
+/// most specific matching key whose flags apply (`B_EXACT` at the name, `B_SUBS` above it),
+/// among the suffixes starting in `starts`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one probe's context: the replay environment, the shard sources and the name"
+)]
+fn probe(
+    env: &Env<'_>,
+    data_dir: &Path,
+    cache: &ColdCache,
+    reader: &BlobPages,
+    bundle: &str,
+    v: &BundleVersion,
+    labels: &[Vec<u8>],
+    starts: std::ops::Range<usize>,
+) -> anyhow::Result<Probe> {
+    // The heads to read: per cold shard number, the head(s) its part came from.
+    let mut parts: Vec<(Option<u32>, String)> = Vec::new();
+    match v {
+        BundleVersion::Plain(h) => parts.push((None, h.clone())),
+        BundleVersion::Parts(p) => {
+            if p.cold_shards.is_empty() {
+                parts.push((None, p.head.clone()));
+            }
+            for (n, h) in p.cold_shards.iter().take(replay::MAX_PARTS) {
+                let Ok(n) = n.parse::<u32>() else { continue };
+                match h {
+                    ColdShardVersion::One(h) => parts.push((Some(n), h.clone())),
+                    ColdShardVersion::Moving([a, b]) => {
+                        parts.push((Some(n), a.clone()));
+                        parts.push((Some(n), b.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let mut unavailable = false;
+    let mut any_cold = false;
+    for (only, short) in &parts {
+        let vi = env.caches.version(env.c, bundle, short, env.model)?;
+        let Ok(vi) = vi.as_ref() else {
+            unavailable = true;
+            continue;
+        };
+        let Ok(Some(dir)) = vi.head.cold_dir() else {
+            continue;
+        };
+        any_cold = true;
+        // Most specific first; a suffix including a label with a `.` byte matches no key.
+        let first_ok = labels
+            .iter()
+            .rposition(|l| l.contains(&b'.'))
+            .map_or(0, |j| j + 1);
+        for start in starts.start.max(first_ok)..starts.end.min(labels.len()) {
+            let key: Vec<String> = labels[start..]
+                .iter()
+                .rev()
+                .map(|l| String::from_utf8_lossy(&l.to_ascii_lowercase()).into_owned())
+                .collect();
+            let key = key.join(".");
+            let h = KeyHash::of(vi.head.hash_seed, key.as_bytes());
+            let n = dir.shard_of(h);
+            if only.is_some_and(|o| o != n) {
+                continue;
+            }
+            let ck = (bundle.to_string(), vi.head_id.clone(), n);
+            let shard = cache.load(ck, || {
+                load_shard(env.c, data_dir, bundle, &vi.head_id, &vi.head, n)
+            })?;
+            let Some(shard) = shard else {
+                unavailable = true;
+                continue;
+            };
+            match shard.probe(key.as_bytes(), h, reader) {
+                ColdProbe::Miss => {}
+                ColdProbe::Failed(error) => match ShardFailure::page(error) {
+                    ShardFailure::Retry(error) => return Err(error),
+                    ShardFailure::Unavailable => unavailable = true,
+                },
+                ColdProbe::Hit(value) => {
+                    let flags = value.flags();
+                    let applies = if start == 0 {
+                        flags.intersects(Flags::B_EXACT)
+                    } else {
+                        flags.intersects(Flags::B_SUBS)
+                    };
+                    if applies {
+                        return Ok(Probe::Hit(key));
+                    }
+                }
+            }
+        }
+    }
+    Ok(if unavailable {
+        Probe::Unavailable
+    } else if any_cold {
+        Probe::Miss
+    } else {
+        Probe::NoColdPart
+    })
+}
+
+/// Checks one record's unchecked cold lookups (see the module docs).
+pub fn check(
+    env: &Env<'_>,
+    data_dir: &Path,
+    cache: &ColdCache,
+    r: &Rec,
+) -> anyhow::Result<Option<ColdOutcome>> {
+    if r.cold_unchecked.is_empty() {
+        return Ok(None);
+    }
+    let unavailable = || {
+        Ok(Some(ColdOutcome {
+            result: "unavailable".into(),
+            missed: Vec::new(),
+        }))
+    };
+    let Some(versions) = replay::parse_versions(&r.versions_json) else {
+        return unavailable();
+    };
+    // The ladder is replayed from the record's published config; without it (or with a bundle
+    // version gone) core can't tell which names reached a cold stage, so it claims no miss.
+    let Some(cfg) = env.caches.config(env.c, &r.edge, &versions.config)? else {
+        return unavailable();
+    };
+    let profile_id = r.profile.clone().unwrap_or_default();
+    let Some(profile) = cfg.profiles.get(&profile_id) else {
+        return unavailable();
+    };
+    let ladder = attribution::ladder(env, &cfg, &profile_id, &versions)?;
+    if ladder.iter().any(|(_, b)| b.unavailable().is_some()) {
+        return unavailable();
+    }
+    let unchecked: Vec<&String> = r.cold_unchecked.iter().take(MAX_UNCHECKED).collect();
+    // A bundle the record names as unchecked but its profile's block list (in that config)
+    // doesn't hold has no place in the ladder: it is checked for each name that passed it.
+    let outside: Vec<String> = unchecked
+        .iter()
+        .filter(|b| !profile.block.iter().any(|x| x == **b))
+        .map(|b| (*b).clone())
+        .collect();
+    let walk = Walk {
+        env,
+        client: ClientCtx::of(Some(&cfg), &r.client_ip, r.device.as_deref()),
+        qtype: r.qtype_num(),
+        vkey: if r.versions_blake3.is_empty() {
+            blake3::hash(r.versions_json.as_bytes()).to_hex().to_string()
+        } else {
+            r.versions_blake3.clone()
+        },
+        profile: profile_id.clone(),
+        ladder,
+    };
+    let reason = r.reason.as_ref();
+    let step = r.step();
+    let decision = r.decision();
+    let deciding_bundle = reason.and_then(|x| x.bundle.as_deref());
+    // The names in the edge's order, each with the block bundles whose cold stage it reached.
+    let mut names: Vec<(Vec<Vec<u8>>, Vec<String>)> = Vec::new();
+    let mut push = |labels: Vec<Vec<u8>>, mut reached: Vec<String>, passed: bool| {
+        if passed {
+            reached.extend(outside.iter().cloned());
+        }
+        names.push((labels, reached));
+    };
+    // The query name: no ladder for a forwarded or temporarily allowed query (steps 0–1); a
+    // block or rewrite at step 3 stopped at its bundle.
+    let mut q_ladder = Ladder::Passed { exception: false };
+    if let Some(q) = r.qname_value()
+        && let Value::Name(labels) = &q
+        && step >= 2
+    {
+        let stop = match decision {
+            Some(Decision::Block | Decision::Rewrite) if step == 3 => deciding_bundle,
+            _ => None,
+        };
+        let mut reached = Vec::new();
+        q_ladder = walk.walk(Stage::Query, &q, stop, &mut reached)?;
+        push(labels.clone(), reached, matches!(q_ladder, Ladder::Passed { .. }));
+    }
+    // The response checks (rules.md §5 step 5): run on an allowed answer, unless the profile
+    // skips them after an allow at steps 1–2 or an exception (`skip_after_allow`), or on every
+    // answer but a temporary allow's (`all`); a step-5 block ran them up to its deciding value.
+    let allowed = matches!(step, 1 | 2) || q_ladder == Ladder::Allowed;
+    let exception = matches!(q_ladder, Ladder::Passed { exception: true })
+        || (step == 3 && decision == Some(Decision::Allow) && deciding_bundle.is_some());
+    let checks = match decision {
+        Some(Decision::Block) => step == 5,
+        Some(Decision::Allow) if step >= 1 => match profile.response_checks {
+            ResponseChecks::All => step != 1,
+            ResponseChecks::SkipAfterAllow => !allowed && !exception,
+        },
+        _ => false,
+    };
+    if checks {
+        let av = r.answer_values();
+        // A step-5 block stopped at its deciding value: names after it weren't checked.
+        let deciding = (step == 5)
+            .then(|| reason.and_then(|x| x.value.as_deref()))
+            .flatten()
+            .and_then(|v| match v.parse::<std::net::IpAddr>() {
+                Ok(ip) => Some(Value::Ip(ip)),
+                Err(_) => Value::name_from_log(v),
+            });
+        let order: Vec<(Stage, &Value)> = av.staged();
+        let stop_index = deciding
+            .as_ref()
+            .and_then(|d| order.iter().position(|(_, v)| *v == d));
+        for (i, (stage, v)) in order.iter().enumerate() {
+            if stop_index.is_some_and(|s| i > s) {
+                break;
+            }
+            let Value::Name(labels) = v else { continue };
+            let stop = (stop_index == Some(i)).then_some(deciding_bundle).flatten();
+            let mut reached = Vec::new();
+            let l = walk.walk(*stage, v, stop, &mut reached)?;
+            push(labels.clone(), reached, matches!(l, Ladder::Passed { .. }));
+        }
+    }
+    let mut out = ColdOutcome {
+        result: "ok".into(),
+        missed: Vec::new(),
+    };
+    let reader = BlobPages {
+        data_dir: data_dir.to_path_buf(),
+    };
+    'names: for (labels, reached) in &names {
+        for bundle in reached {
+            if !unchecked.contains(&bundle) {
+                continue;
+            }
+            let Some(v) = versions.bundles.get(bundle) else {
+                continue;
+            };
+            match probe(env, data_dir, cache, &reader, bundle, v, labels, 0..labels.len())? {
+                Probe::Hit(key) => {
+                    out.missed.push((bundle.clone(), key));
+                    break 'names;
+                }
+                Probe::Miss | Probe::NoColdPart => {}
+                Probe::Unavailable => out.result = "unavailable".into(),
+            }
+        }
+    }
+    if !out.missed.is_empty() {
+        out.result = "missed".into();
+    }
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_shard_loads_retry_after_a_bounded_delay() {
+        let cache = ColdCache::default();
+        let key = ("bundle".to_owned(), "head".to_owned(), 1);
+        assert!(
+            cache
+                .load(key.clone(), || Err(ShardFailure::Unavailable))
+                .unwrap()
+                .is_none()
+        );
+        tokio::time::advance(FAILURE_TTL - Duration::from_millis(1)).await;
+        assert!(
+            cache
+                .load(key.clone(), || panic!("failure should be cached"))
+                .unwrap()
+                .is_none()
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let mut retried = false;
+        assert!(
+            cache
+                .load(key, || {
+                    retried = true;
+                    Err(ShardFailure::Unavailable)
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert!(retried);
+    }
+}

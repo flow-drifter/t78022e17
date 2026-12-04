@@ -1,0 +1,388 @@
+//! picket-edge-helper (edge-firewall.md §4, edge.md §15).
+
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, sync_channel};
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use notify::{RecursiveMode, Watcher};
+use picket_api::helper::DEFAULT_SOCKET;
+use picket_edge_helper::backend::RealBackend;
+use picket_edge_helper::engine::{self, Cmd, Engine};
+use picket_edge_helper::iptables::Platform;
+use picket_edge_helper::server::{self, Server, ServerConfig};
+use picket_edge_helper::shared::Shared;
+use picket_edge_helper::{cli, fast, users};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{oneshot, watch};
+
+/// UniFi's udapi state file: re-provisioning writes it (edge-unifi.md §4).
+const UDAPI_STATE: &str = "/data/udapi-config/ubios-udapi-server/ubios-udapi-server.state";
+/// Present on UniFi OS (as for `picket-edge-update install`'s platform default, edge-unifi.md §2).
+const UDAPI_DIR: &str = "/data/udapi-config/ubios-udapi-server";
+
+#[derive(Parser)]
+#[command(
+    name = "picket-edge-helper",
+    version = picket_api::release_version(),
+    about = "Picket's ipset and iptables helper"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PlatformArg {
+    Unifi,
+    Debian,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Service entry point (picket-edge-helper.service).
+    Run {
+        /// <helper_dir>: rules.json and, from a stop to the next start, snap.json.
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long, default_value = DEFAULT_SOCKET)]
+        socket: PathBuf,
+        /// The edge's user (name or UID); it and root may connect.
+        #[arg(long, default_value = "picket")]
+        edge_user: String,
+        /// The socket's group; default: the edge user's primary group.
+        #[arg(long)]
+        socket_group: Option<String>,
+        /// Jump placement; default: unifi if UniFi's udapi directory exists, else debian.
+        #[arg(long, value_enum)]
+        platform: Option<PlatformArg>,
+    },
+    /// Emergency: remove Picket's firewall rules and stop repairing them until `enable` (kept
+    /// across restarts).
+    Disable {
+        #[arg(long, default_value = DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
+    /// Re-add Picket's firewall rules after `disable`.
+    Enable {
+        #[arg(long, default_value = DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .without_time() // journald stamps each line
+        .init();
+    let cli = Cli::parse();
+    let res = match cli.cmd {
+        Command::Run {
+            state_dir,
+            socket,
+            edge_user,
+            socket_group,
+            platform,
+        } => run(&state_dir, &socket, &edge_user, socket_group.as_deref(), platform),
+        Command::Disable { socket } => control(&socket, "disable"),
+        Command::Enable { socket } => control(&socket, "enable"),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("picket-edge-helper: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let r = rt.block_on(cli::control(socket, what))?;
+    let state = if r.conditions.helper_disabled {
+        "disabled"
+    } else {
+        "enabled"
+    };
+    println!("firewall {state}; rules_ok={}", r.rules_ok);
+    if !r.pending.is_empty() {
+        println!("pending (retried every 2 s): {}", r.pending.join(", "));
+    }
+    println!("{}", serde_json::to_string_pretty(&r.conditions)?);
+    Ok(())
+}
+
+/// `<helper_dir>` must be a directory nobody else can write to (edge-firewall.md §4 "Unit").
+fn check_state_dir(dir: &Path) -> anyhow::Result<()> {
+    match std::fs::metadata(dir) {
+        Ok(md) => {
+            if !md.is_dir() {
+                bail!("{} is not a directory", dir.display());
+            }
+            if md.permissions().mode() & 0o022 != 0 {
+                bail!("{} is writable by group or others; expected 0700", dir.display());
+            }
+            if md.uid() != rustix::process::geteuid().as_raw() {
+                tracing::warn!(dir = %dir.display(), "state directory is owned by another user");
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display())),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", dir.display())),
+    }
+}
+
+/// inotify on UniFi's state file (watching its directory, as UniFi may replace the file).
+fn watch_udapi(etx: SyncSender<Cmd>) -> Option<notify::RecommendedWatcher> {
+    let path = Path::new(UDAPI_STATE);
+    let dir = path.parent()?;
+    if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let name = path.file_name()?.to_owned();
+    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res
+            && ev.paths.iter().any(|p| p.file_name() == Some(name.as_os_str()))
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort channel send; receiver may have dropped"
+            )]
+            let _ = etx.try_send(Cmd::Trigger);
+        }
+    })
+    .map_err(|e| tracing::warn!(error = %e, "inotify unavailable; relying on the 2 s check"))
+    .ok()?;
+    w.watch(dir, RecursiveMode::NonRecursive)
+        .map_err(|e| tracing::warn!(error = %e, "cannot watch UniFi's state file"))
+        .ok()?;
+    Some(w)
+}
+
+/// Resolves the firewall placement platform from an explicit `--platform` override or by probing
+/// the UniFi marker directory. Treats only `NotFound`, `NotADirectory`, or a non-directory entry
+/// as absence (selecting Debian); propagates permission or I/O errors so a UniFi host never
+/// silently falls back to Debian firewall hooks.
+fn detect_platform_with(platform: Option<PlatformArg>, marker: &Path) -> anyhow::Result<Platform> {
+    match platform {
+        Some(PlatformArg::Unifi) => Ok(Platform::Unifi),
+        Some(PlatformArg::Debian) => Ok(Platform::Debian),
+        None => match std::fs::metadata(marker) {
+            Ok(m) if m.is_dir() => Ok(Platform::Unifi),
+            Ok(_) => Ok(Platform::Debian),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(Platform::Debian)
+            }
+            Err(e) => Err(anyhow::Error::new(e)).with_context(|| {
+                format!(
+                    "detecting host platform via {}: cannot inspect UniFi marker",
+                    marker.display()
+                )
+            }),
+        },
+    }
+}
+
+fn run(
+    state_dir: &Path,
+    socket: &Path,
+    edge_user: &str,
+    socket_group: Option<&str>,
+    platform: Option<PlatformArg>,
+) -> anyhow::Result<()> {
+    check_state_dir(state_dir)?;
+    let platform = detect_platform_with(platform, Path::new(UDAPI_DIR))?;
+    let (edge_uid, edge_gid) = match users::lookup_user(edge_user) {
+        Some((u, g)) => (Some(u), g),
+        None => {
+            tracing::warn!(
+                user = edge_user,
+                "edge user not found; only root may connect until it exists"
+            );
+            (None, None)
+        }
+    };
+    let gid = match socket_group {
+        Some(g) => users::lookup_group(g),
+        None => edge_gid.or_else(|| users::lookup_group("picket")),
+    };
+
+    let b = Arc::new(RealBackend::new(state_dir.to_path_buf()));
+    let shared = Shared::new();
+    let listener = server::bind(socket, gid).with_context(|| format!("cannot bind {}", socket.display()))?;
+
+    // Start-up step 1 (edge-firewall.md §5), before READY=1.
+    let mut engine = Engine::new(b.clone(), shared.clone(), platform);
+    let rep = engine.startup();
+    tracing::info!(
+        platform = ?platform,
+        rules_ok = rep.rules_ok,
+        disabled = engine.disabled(),
+        pending = ?rep.pending,
+        "start-up done"
+    );
+    let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
+    let engine_thread = std::thread::Builder::new()
+        .name("engine".into())
+        .spawn(move || engine::run(engine, erx))?;
+    let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).context("cannot start fast worker")?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let _watcher = if platform == Platform::Unifi {
+            watch_udapi(etx.clone())
+        } else {
+            None
+        };
+        let cfg = ServerConfig {
+            edge_user: Some(edge_user.to_string()),
+            edge_uid,
+            ..ServerConfig::default()
+        };
+        let srv = Server::new(b.clone(), shared.clone(), etx.clone(), fast.clone(), cfg);
+        let serving = tokio::spawn(srv.serve(listener, stop_rx.clone()));
+        tokio::spawn(server::watchdog(
+            fast.clone(),
+            shared.clone(),
+            b.clone(),
+            stop_rx.clone(),
+        ));
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort systemd notification")]
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        tracing::info!("stopping");
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort systemd notification")]
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort channel send; receiver may have dropped"
+        )]
+        let _ = stop_tx.send(true);
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort server shutdown wait")]
+        let _ = serving.await;
+        // The engine writes the snapshot, then exits.
+        let (tx, rx) = oneshot::channel();
+        let etx2 = etx.clone();
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
+        let _ = tokio::task::spawn_blocking(move || etx2.send(Cmd::Shutdown(tx))).await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort wait for engine shutdown acknowledgment"
+        )]
+        let _ = rx.await;
+        anyhow::Ok(())
+    })?;
+    drop(etx);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort worker thread join during shutdown"
+    )]
+    let _ = engine_thread.join();
+    #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+    let _ = std::fs::remove_file(socket);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_flag_uses_release_version() {
+        let Err(err) = Cli::try_parse_from(["picket-edge-helper", "--version"]) else {
+            panic!("expected --version to exit with DisplayVersion");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string(),
+            format!("picket-edge-helper {}\n", picket_api::release_version())
+        );
+    }
+
+    #[test]
+    fn detect_platform_reports_unreadable_unifi_marker() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            detect_platform_with(None, &d.path().join("missing")).unwrap(),
+            Platform::Debian
+        );
+        assert_eq!(detect_platform_with(None, d.path()).unwrap(), Platform::Unifi);
+        let regular_file = d.path().join("not-a-dir");
+        std::fs::write(&regular_file, b"").unwrap();
+        assert_eq!(
+            detect_platform_with(None, &regular_file).unwrap(),
+            Platform::Debian
+        );
+        assert_eq!(
+            detect_platform_with(None, &regular_file.join("child")).unwrap(),
+            Platform::Debian
+        );
+        let loop_marker = d.path().join("loop");
+        std::os::unix::fs::symlink(&loop_marker, &loop_marker).unwrap();
+        let err = detect_platform_with(None, &loop_marker).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot inspect UniFi marker"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            detect_platform_with(Some(PlatformArg::Debian), &loop_marker).unwrap(),
+            Platform::Debian
+        );
+        assert_eq!(
+            detect_platform_with(Some(PlatformArg::Unifi), &loop_marker).unwrap(),
+            Platform::Unifi
+        );
+    }
+
+    #[test]
+    fn run_cli_accepts_explicit_platform_flag() {
+        for (flag, expected) in [("unifi", Platform::Unifi), ("debian", Platform::Debian)] {
+            let cli = Cli::try_parse_from([
+                "picket-edge-helper",
+                "run",
+                "--platform",
+                flag,
+                "--state-dir",
+                "/var/lib/picket-helper",
+            ])
+            .unwrap();
+            let Command::Run { platform, .. } = cli.cmd else {
+                panic!("expected run subcommand");
+            };
+            assert_eq!(
+                detect_platform_with(platform, Path::new("/nonexistent/udapi")).unwrap(),
+                expected
+            );
+        }
+    }
+}

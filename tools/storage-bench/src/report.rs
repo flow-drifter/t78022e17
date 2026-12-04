@@ -1,0 +1,527 @@
+//! Reads result files, checks that the layouts gave the same answers, and prints the comparison
+//! as Markdown tables (a value is the median of the repeats; the range follows when it differs).
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::LAYOUTS;
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+fn load(files: &[String]) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for f in files {
+        let v: Value = serde_json::from_slice(&std::fs::read(f).with_context(|| format!("read {f}"))?)
+            .with_context(|| format!("parse {f}"))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// Median and range of a set of numbers, formatted.
+fn stat(mut v: Vec<f64>, digits: usize) -> String {
+    if v.is_empty() {
+        return "–".to_string();
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = v[v.len() / 2];
+    let (lo, hi) = (v[0], v[v.len() - 1]);
+    let f = |x: f64| format!("{x:.digits$}");
+    if v.len() > 1 && f(lo) != f(hi) {
+        format!("{} ({}–{})", f(med), f(lo), f(hi))
+    } else {
+        f(med)
+    }
+}
+
+fn phase<'a>(r: &'a Value, name: &str) -> Option<&'a Value> {
+    r["phases"].as_array()?.iter().find(|p| p["name"] == name)
+}
+
+fn comp(p: &Value, field: &str, parts: &[&str]) -> f64 {
+    parts
+        .iter()
+        .map(|k| p[field][*k].as_f64().unwrap_or(0.0))
+        .sum::<f64>()
+        / MIB
+}
+
+const STORE: [&str; 4] = ["db", "wal", "feed_files", "bundle_files"];
+
+/// What must be equal between layouts, as a comparable value.
+fn answers(r: &Value) -> serde_json::Map<String, Value> {
+    let strip = |d: &Value| -> Value {
+        let mut out = serde_json::Map::new();
+        if let Some(m) = d.as_object() {
+            for (k, v) in m {
+                out.insert(
+                    k.clone(),
+                    serde_json::json!([v["open"], v["entries"], v["content"], v["raw"]]),
+                );
+            }
+        }
+        Value::Object(out)
+    };
+    let builds: Vec<Value> = r["builds"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|b| {
+                    serde_json::json!([
+                        b["bundle"],
+                        b["phase"],
+                        b["out"]["head_id"],
+                        b["out"]["keys"],
+                        b["out"]["changed"]
+                    ])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut obj = serde_json::Map::new();
+    obj.insert("heads".into(), r["heads"].clone());
+    obj.insert(
+        "feeds_after_import".into(),
+        strip(&r["extra"]["feeds_after_import"]),
+    );
+    obj.insert("feeds_final".into(), strip(&r["extra"]["feeds_final"]));
+    obj.insert(
+        "feeds_after_retention".into(),
+        strip(&r["extra"]["feeds_after_retention"]),
+    );
+    let queries = &r["extra"]["queries"];
+    let ordered = if queries["search_order"] == "key" {
+        "answers_in_key_order"
+    } else {
+        "answers_in_id_order"
+    };
+    obj.insert(ordered.into(), queries["answers_blake3"].clone());
+    if queries.get("search_order").is_some() {
+        for field in [
+            "non_search_answers_blake3",
+            "search_counts",
+            "search_complete_blake3",
+        ] {
+            obj.insert(field.into(), queries[field].clone());
+        }
+    }
+    let exports: Vec<Value> = queries["exports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| serde_json::json!([e["feed"], e["entries"], e["bytes"], e["blake3"]]))
+        .collect();
+    obj.insert("exports".into(), Value::Array(exports));
+    for field in [
+        "explain_head_rows",
+        "explain_head_unavailable",
+        "explain_history_rows",
+        "explain_history_unavailable",
+    ] {
+        obj.insert(field.into(), queries[field].clone());
+    }
+    obj.insert("ingests".into(), r["ingests"].clone());
+    obj.insert("builds".into(), Value::Array(builds));
+    obj
+}
+
+/// Compare each measure with the first compatible result that supplies it.
+fn mismatches<'a>(runs: &[&'a Value]) -> Vec<(String, &'a Value, &'a Value)> {
+    let mut first = BTreeMap::new();
+    let mut differences = Vec::new();
+    for &run in runs {
+        for (field, value) in answers(run) {
+            let (expected, layout) = first
+                .entry(field.clone())
+                .or_insert_with(|| (value.clone(), &run["layout"]));
+            if value != *expected {
+                differences.push((field, &run["layout"], *layout));
+            }
+        }
+    }
+    differences
+}
+
+fn table(header: &[String], rows: &[Vec<String>]) {
+    println!("| {} |", header.join(" | "));
+    println!("|{}|", header.iter().map(|_| "---").collect::<Vec<_>>().join("|"));
+    for r in rows {
+        println!("| {} |", r.join(" | "));
+    }
+    println!();
+}
+
+pub fn compare(files: &[String]) -> Result<()> {
+    let all = load(files)?;
+    let (crashes, runs): (Vec<&Value>, Vec<&Value>) =
+        all.iter().partition(|r| r.get("crash_points").is_some());
+    let mut by_workload: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    for r in runs {
+        by_workload
+            .entry(r["workload"].as_str().unwrap_or("?").to_string())
+            .or_default()
+            .push(r);
+    }
+    let mut failed = false;
+    for (w, rs) in &by_workload {
+        println!("## Workload `{w}`\n");
+        println!("{}\n", rs[0]["workload_description"].as_str().unwrap_or(""));
+        let src = rs[0]["source_bytes"].as_f64().unwrap_or(0.0) / MIB;
+        println!(
+            "Sources of the first revision: {src:.2} MiB. Results: {}.\n",
+            rs.len()
+        );
+        // 1. The layouts must agree.
+        let differences = mismatches(rs);
+        if differences.is_empty() {
+            println!(
+                "Verified heads, feed digests, ingest and build counts, exports and explanation counts across {} results. Ordered query digests agree within each search order. Reports with split digests also agree on explanations, unfiltered browse, search counts and complete search results.\n",
+                rs.len()
+            );
+        } else {
+            failed = true;
+            for (field, layout, first) in differences {
+                println!("**MISMATCH** in `{field}`: {layout} differs from {first}");
+            }
+        }
+        let layouts: Vec<&str> = LAYOUTS
+            .iter()
+            .copied()
+            .filter(|l| rs.iter().any(|r| r["layout"] == *l))
+            .collect();
+        let of = |l: &str| -> Vec<&Value> { rs.iter().copied().filter(|r| r["layout"] == l).collect() };
+        // 2. Disk.
+        println!("### Disk (MiB)\n");
+        println!(
+            "`store` is the layout's own data (database and WAL, or segment and compiled-set files); `sources` the \
+             kept source files; `artifacts` the published bundle blobs (the same in every layout); `scratch` what \
+             staging left behind. `× input` is `store` over the first revision's sources.\n"
+        );
+        let mut rows = Vec::new();
+        for l in &layouts {
+            let rs = of(l);
+            let at = |ph: &str, parts: &[&str]| -> Vec<f64> {
+                rs.iter()
+                    .filter_map(|r| phase(r, ph))
+                    .map(|p| comp(p, "disk_after", parts))
+                    .collect()
+            };
+            let peak = |names: &[&str]| -> Vec<f64> {
+                rs.iter()
+                    .map(|r| {
+                        r["phases"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter(|p| {
+                                        names
+                                            .iter()
+                                            .any(|n| p["name"].as_str().is_some_and(|x| x.starts_with(n)))
+                                    })
+                                    .map(|p| p["disk_peak_total"].as_f64().unwrap_or(0.0) / MIB)
+                                    .fold(0.0, f64::max)
+                            })
+                            .unwrap_or(0.0)
+                    })
+                    .collect()
+            };
+            let store = at("settle", &STORE);
+            let ratio: Vec<f64> = store.iter().map(|s| s / src.max(0.001)).collect();
+            rows.push(vec![
+                format!("`{l}`"),
+                stat(store, 1),
+                stat(ratio, 2),
+                stat(at("settle", &["sources"]), 1),
+                stat(at("settle", &["artifacts"]), 1),
+                stat(at("settle", &["scratch"]), 1),
+                stat(at("maintain", &STORE), 1),
+                stat(peak(&["import"]), 0),
+                stat(peak(&["build-fresh"]), 0),
+                stat(peak(&["update-"]), 0),
+                stat(peak(&["build-1", "build-2", "build-3"]), 0),
+                stat(peak(&["build-full"]), 0),
+            ]);
+        }
+        table(
+            &[
+                "layout",
+                "store after import + build",
+                "× input",
+                "sources",
+                "artifacts",
+                "scratch left",
+                "store at the end",
+                "peak: import",
+                "peak: fresh build",
+                "peak: updates",
+                "peak: incr. builds",
+                "peak: full build",
+            ]
+            .map(String::from),
+            &rows,
+        );
+        // 3. Work per phase.
+        let names: Vec<String> = rs[0]["phases"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| p["name"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (title, field, div, digits) in [
+            ("Elapsed (s)", "elapsed_ms", 1000.0, 1usize),
+            ("Bytes written to storage (MiB)", "written_bytes", MIB, 0),
+            ("Peak resident memory (MiB)", "peak_rss_bytes", MIB, 0),
+        ] {
+            println!("### {title}\n");
+            let mut rows = Vec::new();
+            for l in &layouts {
+                let rs = of(l);
+                let mut row = vec![format!("`{l}`")];
+                for n in &names {
+                    let v: Vec<f64> = rs
+                        .iter()
+                        .filter_map(|r| phase(r, n))
+                        .map(|p| p[field].as_f64().unwrap_or(0.0) / div)
+                        .collect();
+                    row.push(stat(v, digits));
+                }
+                rows.push(row);
+            }
+            let mut header = vec!["layout".to_string()];
+            header.extend(names.iter().cloned());
+            table(&header, &rows);
+        }
+        // 3b. Builds without the part every layout shares.
+        println!("### Build time without the shared special-rule compile (s)\n");
+        println!(
+            "Every build compiles the bundles' pattern, address and rich rules again with the same code on the same \
+             rules in every layout; this is the build's elapsed time less that part.\n"
+        );
+        let builds: Vec<&String> = names.iter().filter(|n| n.starts_with("build")).collect();
+        let mut rows = Vec::new();
+        for l in &layouts {
+            let rs = of(l);
+            let mut row = vec![format!("`{l}`")];
+            for n in &builds {
+                let v: Vec<f64> = rs
+                    .iter()
+                    .filter_map(|r| phase(r, n))
+                    .map(|p| {
+                        (p["elapsed_ms"].as_f64().unwrap_or(0.0)
+                            - p["detail"]["special_ms"].as_f64().unwrap_or(0.0))
+                            / 1000.0
+                    })
+                    .collect();
+                row.push(stat(v, 1));
+            }
+            rows.push(row);
+        }
+        let mut header = vec!["layout".to_string()];
+        header.extend(builds.iter().map(|n| n.to_string()));
+        table(&header, &rows);
+        // 4. What another writer of the durable database waits behind.
+        println!("### Durable-database contention (ms)\n");
+        println!(
+            "The longest write transaction of the layout on its durable database, and the commit latency of a \
+             second writer inserting one row every 20 ms into that database while the phase runs (p99 and worst).\n"
+        );
+        let mut rows = Vec::new();
+        for l in &layouts {
+            let rs = of(l);
+            let over = |names: &[&str], f: &dyn Fn(&Value) -> f64| -> Vec<f64> {
+                rs.iter()
+                    .map(|r| {
+                        r["phases"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter(|p| {
+                                        names
+                                            .iter()
+                                            .any(|n| p["name"].as_str().is_some_and(|x| x.starts_with(n)))
+                                    })
+                                    .map(f)
+                                    .fold(0.0, f64::max)
+                            })
+                            .unwrap_or(0.0)
+                    })
+                    .collect()
+            };
+            let mut row = vec![format!("`{l}`")];
+            for group in [
+                &["import", "update-"][..],
+                &["build-fresh", "build-full"][..],
+                &["build-1", "build-2", "build-3"][..],
+            ] {
+                row.push(stat(
+                    over(group, &|p| p["txn"]["max_us"].as_f64().unwrap_or(0.0) / 1000.0),
+                    0,
+                ));
+                row.push(stat(
+                    over(group, &|p| p["probe"]["p99_us"].as_f64().unwrap_or(0.0) / 1000.0),
+                    0,
+                ));
+                row.push(stat(
+                    over(group, &|p| p["probe"]["max_us"].as_f64().unwrap_or(0.0) / 1000.0),
+                    0,
+                ));
+            }
+            rows.push(row);
+        }
+        table(
+            &[
+                "layout",
+                "ingest: longest txn",
+                "probe p99",
+                "probe worst",
+                "full builds: longest txn",
+                "probe p99",
+                "probe worst",
+                "incr. builds: longest txn",
+                "probe p99",
+                "probe worst",
+            ]
+            .map(String::from),
+            &rows,
+        );
+        // 5. Queries.
+        println!("### Query latency (ms, median / p99 of the samples)\n");
+        let mut rows = Vec::new();
+        for l in &layouts {
+            let rs = of(l);
+            let mut row = vec![format!("`{l}`")];
+            for k in [
+                "explain_name_head_again",
+                "explain_name_history_again",
+                "explain_name_head_first",
+                "explain_ip_head_again",
+                "browse_page",
+                "search",
+                "export",
+            ] {
+                let p50: Vec<f64> = rs
+                    .iter()
+                    .filter_map(|r| r["extra"]["latency"][k]["p50_us"].as_f64())
+                    .map(|v| v / 1000.0)
+                    .collect();
+                let p99: Vec<f64> = rs
+                    .iter()
+                    .filter_map(|r| r["extra"]["latency"][k]["p99_us"].as_f64())
+                    .map(|v| v / 1000.0)
+                    .collect();
+                row.push(format!("{} / {}", stat(p50, 2), stat(p99, 2)));
+            }
+            rows.push(row);
+        }
+        table(
+            &[
+                "layout",
+                "explain name (head)",
+                "explain name (first version)",
+                "explain name, first pass",
+                "explain address",
+                "browse page of 100",
+                "search (100 hits or scan)",
+                "export a feed",
+            ]
+            .map(String::from),
+            &rows,
+        );
+    }
+    if !crashes.is_empty() {
+        println!("## Interruption\n");
+        println!(
+            "The process is aborted at each point of the first update and the following incremental build; a new \
+             process recovers. `unfinished work invisible` is true when a reader of the store as the abort left it \
+             (before any recovery) gets every feed's entry digest and every bundle's head as they were before the \
+             interrupted step: what a reader sees while a run or build is under way. `restored` is the same check \
+             after recovery. Disk in MiB.\n"
+        );
+        let mut rows = Vec::new();
+        for l in LAYOUTS {
+            for c in crashes.iter().filter(|c| c["layout"] == l) {
+                for p in c["crash_points"].as_array().into_iter().flatten() {
+                    if p.get("aborted").is_none() {
+                        continue;
+                    }
+                    let d = |k: &str| format!("{:.1}", p[k].as_f64().unwrap_or(0.0) / MIB);
+                    rows.push(vec![
+                        format!("`{l}`"),
+                        c["workload"].as_str().unwrap_or("").to_string(),
+                        p["point"].as_str().unwrap_or("").to_string(),
+                        p["aborted"].to_string(),
+                        p["reads_before_recovery_same"].to_string(),
+                        p["state_restored"].to_string(),
+                        p["recover_ms"].to_string(),
+                        d("disk_before"),
+                        d("disk_after_crash"),
+                        d("disk_after_recovery"),
+                    ]);
+                    if p["state_restored"] != true || p["aborted"] != true {
+                        failed = true;
+                    }
+                }
+            }
+        }
+        table(
+            &[
+                "layout",
+                "workload",
+                "aborted at",
+                "aborted",
+                "unfinished work invisible",
+                "restored",
+                "recovery ms",
+                "disk before",
+                "after the abort",
+                "after recovery",
+            ]
+            .map(String::from),
+            &rows,
+        );
+    }
+    if failed {
+        anyhow::bail!("the results do not agree");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_reports_preserve_every_comparable_digest() {
+        let legacy = json!({"layout": "old", "extra": {"queries": {"answers_blake3": "by-id"}}});
+        let make = |layout, order, digest| {
+            json!({
+                "layout": layout,
+                "extra": {"queries": {"search_order": order, "answers_blake3": digest,
+                    "non_search_answers_blake3": "browse", "search_counts": [100], "search_complete_blake3": "hits"}}
+            })
+        };
+        let by_id = make("segments-z", "id", "by-id");
+        let core = make("core", "key", "by-key");
+        assert!(mismatches(&[&legacy, &core, &by_id]).is_empty());
+        for field in [
+            "non_search_answers_blake3",
+            "search_counts",
+            "search_complete_blake3",
+            "answers_blake3",
+        ] {
+            let mut wrong = by_id.clone();
+            wrong["extra"]["queries"][field] = json!("wrong");
+            for runs in [[&legacy, &core, &wrong], [&wrong, &legacy, &core]] {
+                assert_eq!(mismatches(&runs).len(), 1, "{field}");
+            }
+        }
+        let mut second_core = core.clone();
+        second_core["extra"]["queries"]["answers_blake3"] = json!("wrong");
+        assert_eq!(mismatches(&[&legacy, &core, &by_id, &second_core]).len(), 1);
+    }
+}

@@ -1,0 +1,15 @@
+# clippy settings for the workspace (lints themselves: [workspace.lints.clippy] in Cargo.toml).
+# Tests may unwrap and expect: a failed test is the report.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Banned footgun stdlib methods in production code (test code is exempt in each crate root;
+# legitimate boundaries use `#[expect(clippy::disallowed_methods, reason = "...")]`).
+disallowed-methods = [
+    { path = "std::path::Path::exists", reason = "swallows EACCES/EIO as false; use try_exists() or fs::symlink_metadata()" },
+    { path = "std::path::Path::is_file", reason = "swallows metadata errors as false; inspect fs::metadata() or fs::symlink_metadata() explicitly" },
+    { path = "std::path::Path::is_dir", reason = "swallows metadata errors as false; inspect fs::metadata() or fs::symlink_metadata() explicitly" },
+    { path = "std::env::args", reason = "panics on non-UTF-8 arguments; use std::env::args_os()" },
+    { path = "std::time::SystemTime::now", reason = "prefer the injected Clock or jiff::Timestamp; #[expect] only at explicit wire/FS/FFI boundaries" },
+    { path = "std::net::IpAddr::is_unspecified", reason = "canonicalise IPv4-mapped IPv6 first; use picket_api::is_unspecified(ip)" },
+]

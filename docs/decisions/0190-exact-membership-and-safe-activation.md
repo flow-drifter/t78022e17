@@ -1,0 +1,104 @@
+# 0190: Exact membership and safe activation
+
+Issue: #153, step 7
+(#271). Implementation baseline: `8f60b8a9`.
+
+## Context
+
+A hash collision could make a query match another name or make a delta delete the wrong
+entry. Even with exact membership, swapping the shard with an exception before the shard
+with its block can briefly block a name that both complete revisions allow. Cyclic dependencies
+between shards defeat a fixed swap order. Loading both revisions whole would avoid this window
+but can exceed the edge's memory. The original reproductions and publication trace are in
+a92d0bd, results.
+
+## Options
+
+| Representation | Decision and evidence |
+|---|---|
+| Exact overlays | Keep the key bytes for comparisons, including tombstones and staged operations. On the real feed diff this cost 47.5 B/entry against 30.0 for hash slots. [Overlay measurements](../../tools/plan153/overlay.md) |
+| Cold pages | Front coding with restarts every 16 rows and no row cap used 11.92 B/key and averaged 13.5 row comparisons for both hits and misses. The capped prototype used 20.51 B/key. The hashfull control used 69 B/key. [Page measurements](../../tools/plan153/pages.md) |
+| SQLite cold shards | Reject the extra dependency and per-database cache. At scale13 the local lookup p99 was 24.6 µs against 1.8 µs for the page primitive. SQLite control, components.csv in evidence.zip |
+| Delta encoding | Choose gzip binary with front-coded keys. The prototype found plain binary larger on the wire than JSON on real keys. At the replay-ready boundary front coding matched plain binary's peak memory and used 51.0% and 42.8% less than JSON in the two cases. The earlier 81–88% saving measured cumulative allocation. [Prototype](../../tools/plan153/deltas.md), [decoder gate and live trials](../../tools/plan153/delta-replay-gate.md) |
+| IP and rich data | Keep gzip JSON lines for IP ranges. A fixed-width control won on generated ranges, but a production codec needs its own specification. Keep the charged rich JSON reader pending a representative comparison. [Range control](../../tools/plan153/delta-replay-gate.md), [plan §7](../plans/153-activation-plan.md) |
+| FST validation | Keep the current validator. The local node-once control used 490 MiB and 40.9 s against 137 MiB and 5.2 s for the current validator. components.csv in evidence.zip |
+| Base replacement | Keep incremental overlays. Fixed partitions, retiring overlays and replacing whole bases by default await real churn and write measurements. [Plan §6.2 and §7](../plans/153-activation-plan.md) |
+
+## Decision
+
+**Version boundaries.** Sources are `picket_bundle::FORMAT`, `page.rs::FRONT_CODEC`,
+`delta/codec.rs` and `apps/picket-core/src/db/schema.rs`. A head format change invalidates
+core's incremental build input. Page files, binary deltas and rich JSON have independent formats.
+
+| Change | Versions | Reason |
+|---|---|---|
+| Exact keys (2a, eb47a0ef) | core.db 14 → 15 | Charge overlay key bytes in bundle_shards. |
+| Cold pages (2b) | cold page codec 1 → 2, FORMAT stays 1 | Front-coded rows and a cold.idx blob in the existing manifest. |
+| Verdict names (2c) | verdict page codec 1 → 2, FORMAT 1 → 2, core.db 15 → 16 | Verdict manifest carries base_idx, deltas carry names, verdict_set_overlay stores names. |
+| Binary deltas (3) | unversioned JSON lines → delta codec 2, FORMAT 2 → 3 | DeltaRef supplies ops and raw for bounded replay. |
+| Part budgets (4a) | FORMAT 3 → 4 | Per-part resident and scratch hints for preflight. |
+| Override layers (5) | FORMAT 4 → 5 | Overrides reference and costs, answers_digest, has_answers and ranked answer order. |
+| Separate delivery channels | core.db 16 → 17 | Store edge manifests and secret envelopes independently (0131). |
+| Terminology (#246) | core.db 17 → 18 | Rename feed gate, safety check, bundle purpose and lookup timing columns. |
+| Transition replay (6b) | core.db 18 → 19 | Persist activation_windows for checking logged queries. |
+
+**Exact reads.** Hashes route a lookup. Equality compares the entire key. Cold and verdict bases
+use sorted front-coded pages with whole restart keys, checked offsets and per-page checksums.
+The verified resident directory selects one page. Its entries are shortest separating prefixes
+rather than the plan's full first keys ([0140](0140-shortest-page-separators.md)).
+Cold manifests name the directory as `cold.idx`. Verdict manifests name it as `base_idx`.
+Verdict bases, checksums and overlays use log-text names. Verdict rows use variable-length
+prefix and tail lengths. Binary key and verdict deltas group sorted upserts then sorted deletes,
+restart prefix compression between groups, and bound decompression and allocation from the
+frame and reference before applying operations.
+
+**Compiler and layers.** A block or lookup-scope head names a canonical allow-only
+`overrides.bin` containing keys, rich exceptions and their entities, admitted allow patterns
+and IP allow runs. Allow heads use a retained version instead. The reader checks the blob and
+its declared costs. Answer-side exceptions belong with rewrites and mappings. The compiler
+hashes answer rules with their conditions and ranked order into `answers_digest` and records
+their presence in `has_answers`. Allow and answer keys stay hot and allow patterns receive
+admission first. Core updates the previous head's allow/rich side index from changed keys and
+runs. The index is a retained blob in `BuildState.override_index`, a departure from the planned
+KV file. Bundle stats expose its compiled overrides' resident cost as `overrides_bytes`.
+See [0160](0160-the-layer-within-a-bundle.md) for the compiler, warning and layer invariants.
+
+**Admission and publication.** The edge plans the whole object before fetching part payloads.
+It costs the target steady state, overlays, serving and retained parts, build scratch, lingering
+readers and undo headroom. Hints bound admission and the loader enforces its allowance.
+[0150](0150-activation-budget-planner.md) records the allocation model and in-memory verdict
+delta runs. [0170](0170-the-whole-object-planner.md) records the overlay floor, taint closure
+and forward/undo batch fit. Coupled policy changes stage together. Independent changes can
+publish earlier under allow unions and override layers. The executed batches, degraded fallback
+and automatic undo are described in the [operator notes](../edge-activation.md).
+Secrets arrive separately and no longer feed activation taint ([0131](0131-delivery-channels-and-secrets.md)).
+
+**Replay and retention.** A query uses one published snapshot. Its attempt ID associates a late
+record with the right window. For attribution, a mixed bundle names its layer heads in
+`BundleParts.transition` and its retained version as a nested `BundleParts.previous`.
+`Versions.transitional` supplies the served allow lists for profiles that differ from the config.
+Core's `versions_heads` retains those heads and `running_heads` includes them in exports.
+Transition checking separately replays complete endpoint revisions and pins the manifests,
+configs, bundle and verdict heads needed by pending windows. See `logs/transition_check.rs`.
+[0180](0180-object-level-activation-and-the-revert.md) records the nested representation, the
+backoff-only revert retry, the mid-move cold-shard limitation, and the joint review's fixes
+and owner acceptances.
+
+## Consequences
+
+The bundle test kit's seed-scoped forced-hash guard makes collisions reproducible.
+The reference queries and transition corpus live in `crates/picket-bundle/tests/common`.
+The edge test kit observes publications through `BundleTuning.observe`. The object gate checks
+the intermediate publications and undo as well as complete revisions.
+
+0180 lists the gaps in that gate: verdict sets and attached provider scopes, a target superseded
+before its attempt starts, a successor arriving during pending undo, restart mid-attempt and
+mid-revert, response-stage CNAME chains, and client/ctag contexts. Its degraded variant omits
+queries whose profile lists a split bundle, including union-mode and transitional-runtime coverage.
+
+The delta-only live trial does not settle the full activation window. The outstanding measurement
+work includes layered update RSS, CPU and DNS p99 against the batch reserve, SSD churn and
+compaction, cold probes on ARM, production IP ranges, rich-rule parse cost, realistic override
+sizes, batch peaks and revert time. See [§7](../plans/153-activation-plan.md),
+#165 and
+#149.

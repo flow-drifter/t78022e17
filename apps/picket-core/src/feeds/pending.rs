@@ -1,0 +1,481 @@
+//! A feed's held or rejected update (#126, UI need A-7): what waits, why, what happens next, and
+//! the admin's two actions on it.
+//!
+//! - **What waits** is the feed's newest download while it is held by the change-ratio gate, or
+//!   rejected by a gate (`parse_errors`, `entries`, `drop`) and not discarded. An outcome no gate
+//!   judged (`superseded`, `import_stale`, `import_dropped`, `discarded`) waits for nothing.
+//! - **When it is judged again:** a held update waits from `feed_state.held_since` (a newer
+//!   download that differs too much restarts that clock); from `held_since + confirm_after` a
+//!   check that finds the same content, or a newer download within the held one's change limit,
+//!   applies it. Being judged again skips only the change-ratio gate. A rejected update is never
+//!   tried again by itself; a `update_gates` edit judges it again (`maybe_regate`).
+//! - **Accept** (`POST /feeds/{id}/runs/{run}/accept`, held only): exactly the content reviewed
+//!   (`blob`) is applied like a confirmation, without the change-ratio gate and judged by every
+//!   other gate with the current parameters, as a job ([`super::ingest::Work::Accept`]). A
+//!   retried request finds the job queued, running or done and answers its state. A rejected
+//!   update is not accepted by hand (`422 not_overridable`): its gates judge the content itself,
+//!   not how much it changed. One that waits for nothing (discarded, or an outcome no gate
+//!   judged) is `409 not_waiting`.
+//! - **Discard** (`POST …/discard`) ends the wait: a held update becomes rejected (gate
+//!   `discarded`), a rejected one is marked so a gate change no longer judges it again; the
+//!   feed keeps what it had and its `feed_held` alert is resolved.
+//!
+//! Every end of a wait is recorded on the run's row ([`Resolution`]), and a waiting run that is
+//! applied moves to a new id with `source_run` naming the old one, which `GET
+//! /feeds/{id}/runs/{old}` still finds.
+
+use axum::http::StatusCode;
+use rusqlite::{Connection, OptionalExtension, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::store::{self, Resolution, RunRow};
+use super::types::{RunKind, RunStatus, TypeCounts};
+use crate::config::model::UpdateGates;
+use crate::state::SharedState;
+use crate::web::error::{ApiError, ApiResult};
+
+/// One rule type's change against the content in use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct TypeChange {
+    /// `dns`, `ip` or `browser`.
+    pub rule_type: String,
+    pub added: u64,
+    pub removed: u64,
+    /// The entries of this type in use.
+    pub previous: u64,
+    /// The most changes the change-ratio gate allows against `previous` with the current
+    /// settings.
+    pub limit: u64,
+}
+
+/// The content still in use: the feed's newest applied run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct InUse {
+    pub run: i64,
+    /// When it was confirmed or applied (else downloaded).
+    pub at: Option<String>,
+    pub total: TypeCounts,
+}
+
+/// What happens next by itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Next {
+    /// `judged_again` (a held update) or `none` (a rejected one).
+    pub kind: String,
+    /// The ways it is judged again: `same_content` (a check finds the same content at the
+    /// source; a check that compares only the start of the file does not count) and
+    /// `close_download` (a newer download differs from it by no more than the change limit).
+    pub ways: Vec<String>,
+    /// The earliest time either can apply it: `since + update_gates.confirm_after`.
+    pub earliest: Option<String>,
+    /// In words; never promises acceptance (the other gates still judge it).
+    pub explanation: String,
+}
+
+/// A feed's held or rejected update (`FeedStatus.pending_update`, and the `feed_held` alert's
+/// `details.pending_update`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PendingUpdate {
+    pub run: i64,
+    /// `held` or `rejected`.
+    pub status: String,
+    pub gate: Option<String>,
+    /// Core's reason, in words.
+    pub reason: Option<String>,
+    /// Per rule type with changes or entries in use: the update against the content in use.
+    pub changes: Vec<TypeChange>,
+    /// Held: when the wait began (`feed_state.held_since`), the clock `confirm_after` counts
+    /// from; rejected: null.
+    pub since: Option<String>,
+    pub downloaded_at: Option<String>,
+    /// The content hash to send with an accept: the update reviewed.
+    pub blob: Option<String>,
+    pub in_use: Option<InUse>,
+    pub next: Next,
+    /// What an admin can do: `accept` (held), `discard`, `check_now` (a provider feed).
+    pub actions: Vec<String>,
+    /// An admin's accept of this run: `queued` (behind the feed's job in progress) or
+    /// `running`; null when none.
+    pub accept: Option<String>,
+    /// A re-judging after a `update_gates` edit waits for the feed to be free.
+    pub regate_queued: bool,
+    /// How the last attempt to judge it again ended (a rejected update an accept, a re-gate or
+    /// a check judged): its row's resolution.
+    pub last_judged: Option<Resolution>,
+}
+
+fn waiting(r: &RunRow) -> bool {
+    match r.status {
+        Some(RunStatus::Held) => true,
+        Some(RunStatus::Rejected) => {
+            r.gate.as_deref().is_some_and(|g| store::gate_kind(g) == "gate")
+                && r.resolution.as_ref().is_none_or(|x| x.how == "rejected")
+        }
+        _ => false,
+    }
+}
+
+/// The feed's waiting update, read on `c` (a transaction too, so the `feed_held` alert can carry
+/// it). `provider_feed`: whether a check can be asked for.
+pub fn read(
+    c: &Connection,
+    feed: &str,
+    update_gates: &UpdateGates,
+    provider_feed: bool,
+) -> rusqlite::Result<Option<PendingUpdate>> {
+    let Some(run) = store::newest_download(c, feed)?.filter(waiting) else {
+        return Ok(None);
+    };
+    let st = store::load_state(c, feed)?;
+    let in_use = store::latest_applied_source(c, feed)?;
+    let held = run.status == Some(RunStatus::Held);
+    let prev = in_use.as_ref().map(|r| r.total).unwrap_or_default();
+    let changes = picket_rules::RuleType::ALL
+        .iter()
+        .filter_map(|t| {
+            let (added, removed, previous) = (run.added.get(*t), run.removed.get(*t), prev.get(*t));
+            (added > 0 || removed > 0 || previous > 0).then(|| TypeChange {
+                rule_type: t.as_str().into(),
+                added,
+                removed,
+                previous,
+                limit: super::gates::allowance(update_gates, previous),
+            })
+        })
+        .collect();
+    let since = held.then_some(st.held_since).flatten().or_else(|| {
+        held.then(|| run.downloaded_at.as_deref().and_then(crate::util::parse_ts))
+            .flatten()
+    });
+    let earliest = since.map(|s| {
+        picket_api::time::saturating_add(
+            s,
+            jiff::SignedDuration::from_secs(crate::util::sat_i64(update_gates.confirm_after.as_secs())),
+        )
+    });
+    let next = if held {
+        Next {
+            kind: "judged_again".into(),
+            ways: vec!["same_content".into(), "close_download".into()],
+            earliest: earliest.map(|t| crate::util::ts(&t)),
+            explanation: "Judged again once a check finds the same content at the source after the \
+                          earliest time, or a newer download differs from it by no more than the \
+                          change limit; only the change limit is skipped, so the other gates can \
+                          still reject it"
+                .into(),
+        }
+    } else {
+        Next {
+            kind: "none".into(),
+            ways: vec![],
+            earliest: None,
+            explanation: "Not tried again by itself: a change of the feed's update gates judges it \
+                          again, and the feed's next download replaces it"
+                .into(),
+        }
+    };
+    let mut actions = Vec::new();
+    if held {
+        actions.push("accept".to_string());
+    }
+    actions.push("discard".to_string());
+    if provider_feed {
+        actions.push("check_now".to_string());
+    }
+    Ok(Some(PendingUpdate {
+        run: run.id,
+        status: if held { "held" } else { "rejected" }.into(),
+        gate: run.gate.clone(),
+        reason: run.error.clone(),
+        changes,
+        since: since.map(|t| crate::util::ts(&t)),
+        downloaded_at: run.downloaded_at.clone(),
+        blob: run.blob.clone(),
+        in_use: in_use.map(|r| InUse {
+            run: r.id,
+            at: r.confirmed_at.or(r.downloaded_at),
+            total: r.total,
+        }),
+        next,
+        actions,
+        accept: None,
+        regate_queued: false,
+        last_judged: run.resolution.clone(),
+    }))
+}
+
+/// [`read`] with what the runtime knows: an accept queued or running, a re-gate queued.
+pub async fn current(s: &SharedState, feed: &str) -> ApiResult<Option<PendingUpdate>> {
+    let Some(def) = s.feeds.def(feed) else {
+        return Ok(None);
+    };
+    let f = feed.to_string();
+    let provider = def.provider.is_some();
+    let update_gates = def.update_gates.clone();
+    let p =
+        s.db.read(move |c| Ok::<_, anyhow::Error>(read(c, &f, &update_gates, provider)?))
+            .await?;
+    Ok(p.map(|mut p| {
+        p.accept = s
+            .feeds
+            .accept_pending(feed)
+            .filter(|a| a.run == p.run)
+            .map(|a| if a.running { "running" } else { "queued" }.to_string());
+        p.regate_queued = s.feeds.regate_pending(feed);
+        p
+    }))
+}
+
+/// The body of an accept.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptBody {
+    /// The content hash of the update reviewed (`pending_update.blob`): only that content is
+    /// accepted.
+    pub blob: String,
+}
+
+/// Where an accept stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AcceptOutcome {
+    /// The run asked for.
+    pub run: i64,
+    /// `queued` (behind the feed's job in progress), `running`, `accepted` or `rejected` (another
+    /// gate rejected the content: `gate`, `reason`).
+    pub state: String,
+    /// `accepted`: the id the run moved to.
+    pub accepted_as: Option<i64>,
+    pub gate: Option<String>,
+    pub reason: Option<String>,
+    /// `accepted` or `rejected`: how its wait ended.
+    pub resolution: Option<Resolution>,
+}
+
+fn superseded(run: i64, newer: Option<i64>) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "superseded",
+        match newer {
+            Some(n) => format!("run {run} is no longer the feed's waiting update: run {n} replaced it"),
+            None => format!("run {run} is no longer the feed's waiting update"),
+        },
+    )
+    .with_details(json!({ "run": run, "newer": newer }))
+}
+
+fn not_waiting(run: i64, status: Option<RunStatus>) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "not_waiting",
+        format!(
+            "run {run} is not waiting ({})",
+            status.map_or("unknown", |s| s.as_str())
+        ),
+    )
+}
+
+/// What the store holds about run `run` of `feed`: its row, the row it moved to when applied,
+/// and the feed's newest download.
+fn rows(
+    c: &Connection,
+    feed: &str,
+    run: i64,
+) -> rusqlite::Result<(Option<RunRow>, Option<RunRow>, Option<i64>)> {
+    let row = store::run_by_id(c, run)?.filter(|r| r.feed_id == feed);
+    let moved = c
+        .query_row(
+            &format!(
+                "SELECT {} FROM feed_runs WHERE feed_id = ?1 AND source_run = ?2",
+                store::RUN_COLUMNS
+            ),
+            params![feed, run],
+            store::row_to_run,
+        )
+        .optional()?;
+    let newest = store::newest_download(c, feed)?.map(|r| r.id);
+    Ok((row, moved, newest))
+}
+
+/// `POST /feeds/{id}/runs/{run}/accept`.
+pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiResult<AcceptOutcome> {
+    if blob.is_empty() || blob.len() > 128 {
+        return Err(ApiError::bad_request(
+            "blob: the content hash of the update reviewed",
+        ));
+    }
+    let f = feed.to_string();
+    let (row, moved, newest) =
+        s.db.read(move |c| Ok::<_, anyhow::Error>(rows(c, &f, run)?))
+            .await?;
+    let done = |r: &RunRow, state: &str| AcceptOutcome {
+        run,
+        state: state.into(),
+        accepted_as: (state == "accepted").then_some(r.id),
+        gate: r.gate.clone(),
+        reason: r.error.clone(),
+        resolution: r.resolution.clone(),
+    };
+    // A retried accept of content already applied: its outcome.
+    if let Some(m) = moved {
+        if m.blob.as_deref() == Some(blob.as_str()) {
+            return Ok(done(&m, "accepted"));
+        }
+        return Err(superseded(run, Some(m.id)));
+    }
+    let Some(row) = row else {
+        return Err(ApiError::not_found("no such run"));
+    };
+    if row.blob.as_deref() != Some(blob.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "superseded",
+            format!("run {run} holds other content than the update reviewed"),
+        )
+        .with_details(json!({ "run": run, "newer": null })));
+    }
+    match row.status {
+        Some(RunStatus::Held) => {}
+        Some(RunStatus::Rejected) => {
+            let r = row.resolution.as_ref();
+            if r.is_some_and(|r| r.how == "rejected" && r.by == "admin") {
+                // A retried accept that another gate rejected: its outcome.
+                return Ok(done(&row, "rejected"));
+            }
+            if r.is_some_and(|r| r.how == "superseded") || row.gate.as_deref() == Some("superseded") {
+                return Err(superseded(run, r.map(|r| r.run).filter(|n| *n != run)));
+            }
+            // Discarded (held or rejected), or an outcome no gate judged: it waits for nothing.
+            if r.is_some_and(|r| r.how == "discarded")
+                || row.gate.as_deref().is_none_or(|g| store::gate_kind(g) != "gate")
+            {
+                return Err(not_waiting(run, row.status));
+            }
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_overridable",
+                format!(
+                    "run {run} was rejected by the {} gate, which judges the content itself; only a held update can be accepted",
+                    row.gate.as_deref().unwrap_or("unknown")
+                ),
+            ));
+        }
+        other => return Err(not_waiting(run, other)),
+    }
+    if newest != Some(run) {
+        return Err(superseded(run, newest));
+    }
+    if let Some(a) = s
+        .feeds
+        .accept_pending(feed)
+        .filter(|a| a.run == run && a.blob == blob)
+    {
+        return Ok(AcceptOutcome {
+            run,
+            state: if a.running { "running" } else { "queued" }.into(),
+            accepted_as: None,
+            gate: None,
+            reason: None,
+            resolution: None,
+        });
+    }
+    s.feeds.start_accept(s, feed, run, blob.clone());
+    let a = s.feeds.accept_pending(feed).filter(|a| a.run == run);
+    Ok(AcceptOutcome {
+        run,
+        state: match a {
+            Some(a) if !a.running => "queued",
+            _ => "running",
+        }
+        .into(),
+        accepted_as: None,
+        gate: None,
+        reason: None,
+        resolution: None,
+    })
+}
+
+/// `POST /feeds/{id}/runs/{run}/discard`: the run's row as it is now.
+pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow> {
+    // The feed is taken for the write, so no run of it (an accept, a confirmation) judges the
+    // update while it is discarded.
+    if !s.feeds.try_take(feed) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "busy",
+            "the feed has a run in progress or queued; try again when it ends",
+        ));
+    }
+    let _guard = super::JobGuard::new(s.clone(), feed);
+    let f = feed.to_string();
+    let alerts = s.alerts.clone();
+    let coalesced = s.events.coalesced().clone();
+    let r = s
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let (row, moved, newest) = rows(&tx, &f, run)?;
+            let Some(row) = row else {
+                return Ok::<_, anyhow::Error>(Err(match moved {
+                    Some(m) => not_waiting(m.id, m.status),
+                    None => ApiError::not_found("no such run"),
+                }));
+            };
+            if row.resolution.as_ref().is_some_and(|r| r.how == "discarded") {
+                // A retried discard: the row as it is.
+                return Ok(Ok((row, None)));
+            }
+            if !waiting(&row) {
+                return Ok(Err(if row.gate.as_deref() == Some("superseded") {
+                    superseded(run, row.resolution.as_ref().map(|r| r.run))
+                } else {
+                    not_waiting(run, row.status)
+                }));
+            }
+            if newest != Some(run) {
+                return Ok(Err(superseded(run, newest)));
+            }
+            let held = row.status == Some(RunStatus::Held);
+            let resolution = Resolution::new("discarded", "admin", run, None);
+            if held {
+                tx.execute(
+                    "UPDATE feed_runs SET status = 'rejected', gate = 'discarded', error = ?2, resolution_json = ?3 WHERE id = ?1",
+                    params![run, "discarded by an admin", resolution.json()],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE feed_runs SET resolution_json = ?2 WHERE id = ?1",
+                    params![run, resolution.json()],
+                )?;
+            }
+            store::set_held_since(&tx, &f, None)?;
+            let mut ch = crate::alerts::Changes::default();
+            alerts.resolve_in(
+                &tx,
+                &format!("feed_held:{f}"),
+                Some(&json!({"discarded": run})),
+                &mut ch,
+            )?;
+            let after = store::run_by_id(&tx, run)?;
+            tx.commit()?;
+            alerts.committed(&ch);
+            coalesced.feed_run(crate::web::events::FeedRunItem {
+                feed: f.clone(),
+                run,
+                kind: row.kind.unwrap_or(RunKind::Download).as_str().into(),
+                status: RunStatus::Rejected.as_str().into(),
+                gate: Some(if held { "discarded".into() } else { row.gate.clone().unwrap_or_default() }),
+                version: row.version.clone(),
+                saved_at: None,
+                source_run: None,
+            });
+            Ok(Ok((after.unwrap_or(row), Some(ch))))
+        })
+        .await?;
+    let (row, ch) = r?;
+    if let Some(ch) = ch {
+        s.alerts.announce(ch);
+    }
+    Ok(row)
+}

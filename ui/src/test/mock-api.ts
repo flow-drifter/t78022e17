@@ -1,0 +1,190 @@
+import { vi } from "vitest";
+import fixtures from "./fixtures/core.json";
+import alertKinds from "./fixtures/alert-kinds.json";
+import { answerViolations, contractViolations, isJsonType, refusalViolations } from "./contract";
+import { protectionAnswer, reachAnswer, withConfigured } from "./devices";
+import { withRollout } from "./rollout";
+import { w5Get } from "./core-w5";
+
+/**
+ * Requests a mock answered with success although core would refuse them (test/contract.ts). The
+ * test setup fails a test that leaves any here; a route that answers 4xx, or says it `refuses`,
+ * models core's refusal itself and isn't checked.
+ */
+const violations: string[] = [];
+
+export function takeViolations(): string[] {
+  return violations.splice(0);
+}
+
+/** Notes what core wouldn't send or answer (e.g. a UI event frame a test emits: test/setup.ts). */
+export function noteViolations(found: string[]) {
+  violations.push(...found);
+}
+
+export interface Call {
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  headers: Headers;
+  body: unknown;
+}
+
+export interface Route {
+  method?: string;
+  /** Path after /api/ui/v1, e.g. `/profiles` or a RegExp. */
+  path: string | RegExp;
+  status?: number;
+  /** The answer, or a function of the call giving it (or a promise of it, to hold the response back). */
+  body?: unknown;
+  headers?: Record<string, string>;
+  /** The route answers core's refusals itself (`reply(4xx, …)` for what core refuses): the contract check is left to it. */
+  refuses?: boolean;
+  /**
+   * A GET route whose body function only reads the test's state (no side effects): the contract
+   * may call it for core's state (e.g. the settings' LAN CA, which a stateful mock changes).
+   */
+  pure?: boolean;
+}
+
+const PREFIX = "/api/ui/v1";
+
+const REPLY = Symbol("reply");
+
+/** A route body function's answer with its own status (e.g. a 409 from a stateful mock of core). */
+export function reply(status: number, body: unknown): unknown {
+  return { [REPLY]: true, status, body };
+}
+
+function isReply(v: unknown): v is { status: number; body: unknown } {
+  return !!v && typeof v === "object" && Object.hasOwn(v, REPLY);
+}
+const NO_ENDPOINT = { error: { code: "not_found", message: "no such UI API endpoint" } };
+
+/**
+ * Replaces fetch with a router over `routes`, then the fixtures captured from a real core
+ * (GET only; core.json, the catalogue of alert kinds, then the wave-5 captures in core-w5.ts),
+ * then `{step_s, series: []}` for metrics, then core's 404 for unknown endpoints.
+ */
+export function mockApi(routes: Route[] = []) {
+  const calls: Call[] = [];
+  const fx = fixtures as Record<string, unknown>;
+  /**
+   * What a GET of `p` answers here without side effects: a static mock route's body or a `pure`
+   * route's answer now, else the fixture (test/contract.ts rules that need core's state).
+   */
+  const lookup = (p: string): unknown => {
+    for (const r of routes) {
+      if ((r.method ?? "GET") !== "GET" || (typeof r.path === "string" ? r.path !== p : !r.path.test(p))) continue;
+      if (typeof r.body !== "function") return r.body;
+      if (!r.pure) return undefined;
+      const b = (r.body as (c: Call) => unknown)({ method: "GET", path: p, query: new URLSearchParams(), headers: new Headers(), body: undefined });
+      return b instanceof Promise || isReply(b) ? undefined : b;
+    }
+    return fx[p];
+  };
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(String(input), init);
+    const url = new URL(req.url, window.location.origin);
+    const path = url.pathname.startsWith(PREFIX) ? url.pathname.slice(PREFIX.length) || "/" : url.pathname;
+    // A JSON body (by its Content-Type) is parsed; any other (a file sent as it is) stays text.
+    let body: unknown = undefined;
+    const text = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
+    const type = req.headers.get("content-type");
+    if (text) {
+      try {
+        body = isJsonType(type) ? JSON.parse(text) : text;
+      } catch {
+        body = text;
+      }
+    }
+    const call: Call = { method: req.method, path, query: url.searchParams, headers: req.headers, body };
+    calls.push(call);
+    const refused = url.pathname.startsWith(PREFIX) ? contractViolations(req.method, path, url.searchParams, body, lookup, text ? type : undefined) : [];
+    const respond = (status: number, b: unknown, headers: Record<string, string> = {}) =>
+      new Response(status === 204 ? null : typeof b === "string" ? b : JSON.stringify(b), {
+        status,
+        headers: { "content-type": typeof b === "string" ? "text/plain" : "application/json", ...headers },
+      });
+    for (const r of routes) {
+      if (r.method && r.method !== req.method) continue;
+      if (typeof r.path === "string" ? r.path !== path : !r.path.test(path)) continue;
+      if ((r.status ?? 200) < 400 && !r.refuses && refused.length) {
+        violations.push(...refused);
+        return respond(422, { error: { code: "invalid", message: `mock: core would refuse this: ${refused.join("; ")}` } });
+      }
+      // A body function may answer later (a promise): a response held back while the test acts.
+      const b = typeof r.body === "function" ? await (r.body as (c: Call) => unknown)(call) : r.body;
+      const [status, raw] = isReply(b) ? [b.status, b.body ?? {}] : [r.status ?? 200, b ?? {}];
+      const answer = withRollout(path, withConfigured(path, raw, lookup));
+      // An error core can't give on an endpoint whose refusals the UI tells apart, or not for this
+      // request (test/contract.ts), and an answer the UI reads a new field of in another shape.
+      if (url.pathname.startsWith(PREFIX)) violations.push(...refusalViolations(req.method, path, status, answer, refused), ...answerViolations(req.method, path, status, answer));
+      return respond(status, answer, r.headers);
+    }
+    if (refused.length) {
+      violations.push(...refused);
+      return respond(422, { error: { code: "invalid", message: `mock: core would refuse this: ${refused.join("; ")}` } });
+    }
+    if (req.method === "GET" && Object.hasOwn(fx, path)) return respond(200, withRollout(path, withConfigured(path, fx[path], lookup)));
+    // A device's protection, from the devices and clients served here (test/devices.ts).
+    const devicesToo = (p: string) => lookup(p) ?? (p === "/devices" ? w5Get(p, new URLSearchParams()) : undefined);
+    const protection = req.method === "GET" ? (protectionAnswer(path, devicesToo) ?? reachAnswer(path, devicesToo)) : undefined;
+    if (protection !== undefined) return respond(200, protection);
+    // A listener draft's check by a core whose edges have reported nothing yet (web/api.rs
+    // `validate_listener`): one entry per edge the draft names, nothing known to be wrong.
+    if (req.method === "POST" && path === "/listener-checks") {
+      const edges = [...new Set(((body as { edges?: string[] } | null)?.edges ?? []).filter((e) => typeof e === "string"))].sort();
+      return respond(200, { edges: edges.map((edge) => ({ edge, name: null, state: "unknown", inventory: "never", problems: [] })) });
+    }
+    // What needs a person (web/attention.rs), for a core that serves no route of its own for it:
+    // nothing on its way to an alert, and the open alerts served here counted exactly.
+    if (req.method === "GET" && path === "/attention") {
+      const open = ((lookup("/alerts") as { items?: { state?: string }[] } | undefined)?.items ?? []).filter((a) => a.state !== "resolved");
+      return respond(200, { alerts: [], waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true }, watched: [], counts: { total: open.length, by_area: {}, by_kind: {}, by_severity: {} }, state: "ok" });
+    }
+    // A bundle's status for a bundle served here that no capture holds (compiler/api.rs
+    // `BundleDetail`): the captured block bundle's, with its id, purpose and feeds, reaching no
+    // edge and in no safety check.
+    const statusOf = req.method === "GET" ? /^\/bundles\/([^/]+)\/status$/.exec(path) : null;
+    if (statusOf) {
+      const def = ((lookup("/bundles") as { items?: { id?: string; purpose?: string }[] } | undefined)?.items ?? []).find((b) => b.id === decodeURIComponent(statusOf[1]!));
+      const base = fx["/bundles/block-common/status"] as Record<string, unknown>;
+      if (def) return respond(200, { ...base, bundle: def.id, purpose: def.purpose ?? "block", edges: {}, safety_checks: [] });
+    }
+    // Core's catalogue of alert kinds, as a real core answered it (fixtures/alert-kinds.json).
+    if (req.method === "GET" && path === "/alert-kinds") return respond(200, alertKinds);
+    const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
+    if (w5 !== undefined) return respond(200, withConfigured(path, w5, lookup));
+    if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
+    // The shell's startup read (features/session): a signed-in browser (web/session.rs `SessionView`).
+    if (req.method === "GET" && path === "/session") {
+      return respond(200, { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600 });
+    }
+    return respond(404, NO_ENDPOINT);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return { calls, fetchMock, fixtures: fx };
+}
+
+/**
+ * `GET alerts` over these alerts as core answers it: its filters (`area`, `state`, `severity`,
+ * `kind`, `edge`, `bundle`) applied, in one page. For a test whose point is what a tab or a filter
+ * shows, so it need not repeat core's filtering.
+ */
+export function alertsRoute(alerts: readonly object[] | (() => readonly object[])): Route {
+  return {
+    method: "GET",
+    path: "/alerts",
+    body: (c: Call) => {
+      const want = (k: string, v: unknown) => !c.query.get(k) || c.query.get(k) === v;
+      const all = (typeof alerts === "function" ? alerts() : alerts) as Record<string, unknown>[];
+      return { items: all.filter((a) => ["area", "state", "severity", "kind", "edge", "bundle"].every((k) => want(k, a[k]))), next_cursor: null };
+    },
+  };
+}
+
+/** The calls that change something: every call but a GET and core's read-only POSTs (a listener draft's check). */
+export function mutations(calls: Call[]) {
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && c.path === "/listener-checks"));
+}

@@ -1,0 +1,336 @@
+import * as React from "react";
+import { useRouter } from "@tanstack/react-router";
+import { CalendarClockIcon, CheckIcon, ChevronDownIcon, LinkIcon, PauseIcon, PinIcon, PlayIcon } from "lucide-react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  RELATIVE_PRESETS,
+  coverage,
+  describeRange,
+  formatInstant,
+  fromInputValue,
+  pinRange,
+  presetAvailable,
+  presetLabel,
+  rangeSearch,
+  resolveRange,
+  spanText,
+  toInputValue,
+  toUrlInstant,
+  zoneLabel,
+  type RelativePreset,
+  type Resolved,
+  type TimeRange,
+  type Zone,
+} from "@/lib/time-range";
+import { cn } from "@/lib/utils";
+import type { Retention } from "./scope";
+
+const ZONE_KEY = "picket.tz";
+
+function readZone(): Zone {
+  try {
+    return window.localStorage.getItem(ZONE_KEY) === "utc" ? "utc" : "local";
+  } catch {
+    return "local";
+  }
+}
+
+const zoneListeners = new Set<() => void>();
+
+/** The zone times are shown in: the browser's by default, or UTC. A per-browser preference. */
+export function useZone(): [Zone, (z: Zone) => void] {
+  const zone = React.useSyncExternalStore(
+    (cb) => {
+      zoneListeners.add(cb);
+      return () => zoneListeners.delete(cb);
+    },
+    readZone,
+    (): Zone => "local",
+  );
+  const set = React.useCallback((z: Zone) => {
+    try {
+      window.localStorage.setItem(ZONE_KEY, z);
+    } catch {
+      // Not persisted: the page still follows the choice until reload.
+    }
+    for (const cb of zoneListeners) cb();
+  }, []);
+  return [zone, set];
+}
+
+/** The current time, refreshed on the live tick: for what depends on "now" but not on the range. */
+function useNow(): number {
+  const [now, setNow] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), LIVE_TICK_MS);
+    return () => window.clearInterval(id);
+  }, []);
+  return now;
+}
+
+/** How often a live relative range moves forward. */
+export const LIVE_TICK_MS = 30_000;
+
+/**
+ * The one interval a page reads (DESIGN §6.1): every panel gets this `[from, to)`, so totals and
+ * records agree. A relative range re-resolves on each tick while live; an absolute range, or a
+ * paused one, stays where it is. `refresh` moves a paused relative range to now once.
+ */
+export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): { resolved: Resolved; at: number; refresh: () => void } {
+  const [at, setAt] = React.useState(() => Date.now());
+  const moving = range.kind === "relative" && live;
+  const key = range.kind === "relative" ? range.preset : `${range.from}/${range.to}`;
+  const first = React.useRef(true);
+  React.useEffect(() => {
+    // A newly chosen range is resolved at the moment it was chosen, not at the last tick.
+    const once = first.current ? undefined : window.setTimeout(() => setAt(Date.now()), 0);
+    first.current = false;
+    const id = moving ? window.setInterval(() => setAt(Date.now()), LIVE_TICK_MS) : undefined;
+    return () => {
+      window.clearTimeout(once);
+      window.clearInterval(id);
+    };
+  }, [moving, key]);
+  const resolved = React.useMemo(() => resolveRange(range, at, zone), [range, at, zone]);
+  const refresh = React.useCallback(() => setAt(Date.now()), []);
+  return { resolved, at, refresh };
+}
+
+export interface TimeRangeBarProps {
+  value: TimeRange;
+  onChange: (r: TimeRange) => void;
+  zone: Zone;
+  onZoneChange: (z: Zone) => void;
+  /** The interval the page is showing. */
+  resolved: Resolved;
+  /** A relative range moves forward with time. False: it is held where it was when paused. */
+  following: boolean;
+  /** Left out where the page's reads always end now (preset windows): there is nothing to pause. */
+  onFollowingChange?: (following: boolean) => void;
+  /** How long each source the page reads is kept. Each is covered or not by itself (#123). */
+  retention: Retention[];
+  /** The search of a link to this page with range `r`: the page's filters and zone kept. */
+  linkSearch?: (r: TimeRange) => Record<string, unknown>;
+  /**
+   * The presets this page's reads can answer. Core's metric and summary reads take four preset
+   * windows only until API-NEEDS A-1; a page of those passes them here.
+   */
+  presets?: readonly RelativePreset[];
+  /** False where the page's reads take preset windows only: the exact-interval form says where it works. */
+  absolute?: boolean;
+  className?: string;
+}
+
+/**
+ * The shared time-range control (DESIGN §6.1; #123, #130): relative presets, calendar shortcuts
+ * and an exact interval with seconds; the active timezone; whether the range is moving, paused
+ * or pinned; what retention covers; links to the moving window or to exactly this interval.
+ */
+export function TimeRangeBar({ value, onChange, zone, onZoneChange, resolved, following, onFollowingChange, retention, linkSearch, presets = RELATIVE_PRESETS, absolute = true, className }: TimeRangeBarProps) {
+  const [open, setOpen] = React.useState(false);
+  const router = useRouter();
+  const now = resolved.to.getTime();
+  const clock = useNow();
+  // A preset is offered while any source still holds that much; each source's own gap is said below.
+  const retentionS = retention.some((r) => r.seconds === null) ? null : retention.reduce<number | null>((m, r) => (m === null || (r.seconds ?? 0) > m ? r.seconds : m), null);
+  const gaps = retention.map((r) => ({ ...r, cov: coverage(resolved, r.seconds, clock) })).filter((r) => r.cov.state !== "full");
+  const copy = async (r: TimeRange, what: string) => {
+    const href = router.buildLocation({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, window: undefined, ...(linkSearch ? linkSearch(r) : rangeSearch(r)) })) as never }).href;
+    try {
+      await navigator.clipboard.writeText(new URL(href, window.location.origin).toString());
+      toast.success(`Copied a link to ${what}`);
+    } catch {
+      toast.error("Could not copy the link");
+    }
+  };
+  return (
+    <div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1.5", className)} data-slot="time-range">
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <Button variant="outline" size="sm" aria-label={`Time range: ${describeRange(value, zone)}`} className="max-w-full font-normal">
+            <CalendarClockIcon aria-hidden />
+            <span className="truncate font-medium">{describeRange(value, zone)}</span>
+            <ChevronDownIcon className="text-muted-foreground" aria-hidden />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent align="start" className="w-[min(92vw,34rem)] p-0">
+          <div className="grid gap-0 sm:grid-cols-[11rem_1fr]">
+            <div className="border-b p-2 sm:border-r sm:border-b-0">
+              <div className="px-2 pb-1 text-caption font-medium text-muted-foreground">Moving window</div>
+              <ul>
+                {presets.map((p) => {
+                  const available = presetAvailable(p, retentionS);
+                  const active = value.kind === "relative" && value.preset === p;
+                  return (
+                    <li key={p}>
+                      <button
+                        type="button"
+                        disabled={!available}
+                        aria-pressed={active}
+                        onClick={() => {
+                          onChange({ kind: "relative", preset: p });
+                          setOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-body hover:bg-accent disabled:cursor-not-allowed disabled:text-muted-foreground disabled:hover:bg-transparent",
+                          active && "bg-accent font-medium",
+                        )}
+                      >
+                        <span>{presetLabel(p)}</span>
+                        {active && <CheckIcon className="size-3.5" aria-hidden />}
+                        {!available && retentionS !== null && <span className="text-caption">kept {spanText(retentionS)}</span>}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+            <div className="space-y-3 p-3">
+              {absolute ? (
+                <ExactForm
+                  key={`${zone}:${toUrlInstant(resolved.from)}:${toUrlInstant(resolved.to)}`}
+                  resolved={resolved}
+                  zone={zone}
+                  onApply={(r) => {
+                    onChange(r);
+                    setOpen(false);
+                  }}
+                />
+              ) : (
+                <p className="text-small text-muted-foreground">
+                  This page reads preset windows only. An exact interval with seconds is available in the query log, and will be here once core accepts it for
+                  these figures.
+                </p>
+              )}
+              <fieldset className="space-y-1">
+                <legend className="text-caption font-medium text-muted-foreground">Timezone</legend>
+                <div className="flex flex-wrap gap-1.5">
+                  {(["local", "utc"] as const).map((z) => (
+                    <Button key={z} type="button" size="sm" variant={zone === z ? "secondary" : "ghost"} aria-pressed={zone === z} onClick={() => onZoneChange(z)} className="font-normal">
+                      {zoneLabel(z, resolved.to)}
+                    </Button>
+                  ))}
+                </div>
+              </fieldset>
+              <div className="space-y-1 border-t pt-2">
+                <div className="text-caption font-medium text-muted-foreground">Share</div>
+                {value.kind === "relative" && (
+                  <Button type="button" variant="ghost" size="sm" className="w-full justify-start font-normal" onClick={() => void copy(value, `the moving window (${presetLabel(value.preset).toLowerCase()})`)}>
+                    <LinkIcon /> Copy link to this moving window
+                  </Button>
+                )}
+                {absolute && (
+                  <Button type="button" variant="ghost" size="sm" className="w-full justify-start font-normal" onClick={() => void copy(pinRange(value, now, zone), "exactly this interval")}>
+                    <PinIcon /> Copy link to exactly this interval
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+        </PopoverContent>
+      </Popover>
+
+      {value.kind === "relative" && !onFollowingChange ? (
+        <span className="inline-flex items-center gap-1 px-1 text-small text-muted-foreground" title="These figures are always read up to now; the page reads them again as time passes." data-slot="range-mode">
+          <PlayIcon className="size-3.5" aria-hidden /> Ends now
+        </span>
+      ) : value.kind === "relative" ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-pressed={following}
+          onClick={() => onFollowingChange?.(!following)}
+          title={following ? "The window moves forward as time passes and new data is read. Pause to hold this interval." : "Held at this interval: nothing newer is read. Resume to follow new data."}
+          className="font-normal"
+          data-slot="range-mode"
+        >
+          {following ? <PauseIcon aria-hidden /> : <PlayIcon aria-hidden />}
+          {following ? "Live" : "Paused"}
+        </Button>
+      ) : (
+        <span className="inline-flex items-center gap-1 px-1 text-small text-muted-foreground" title="An exact interval never moves.">
+          <PinIcon className="size-3.5" aria-hidden /> Pinned
+        </span>
+      )}
+
+      <span className="text-small text-muted-foreground" data-slot="range-resolved">
+        {value.kind === "relative" && (
+          <>
+            {formatInstant(resolved.from, zone)} – {formatInstant(resolved.to, zone, { date: toInputValue(resolved.from, zone).slice(0, 10) !== toInputValue(resolved.to, zone).slice(0, 10) })}
+            {" · "}
+          </>
+        )}
+        {spanText((resolved.to.getTime() - resolved.from.getTime()) / 1000)} · {zoneLabel(zone, resolved.to)}
+      </span>
+
+      {gaps.map(
+        (g) =>
+          g.cov.state !== "full" && (
+            <p key={g.source} role="status" className="basis-full text-small text-attention-foreground" data-slot="range-coverage" data-source={g.source}>
+              {g.cov.state === "none"
+                ? `Nothing in this interval is retained in ${g.what}: it keeps ${spanText(g.seconds ?? 0)}, back to ${formatInstant(g.cov.retainedFrom, zone)}.`
+                : `${capital(g.what)} before ${formatInstant(g.cov.retainedFrom, zone)} is not retained (kept for ${spanText(g.seconds ?? 0)}); the start of this interval is missing there.`}
+            </p>
+          ),
+      )}
+    </div>
+  );
+}
+
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone; onApply: (r: TimeRange) => void }) {
+  const [from, setFrom] = React.useState(() => toInputValue(resolved.from, zone));
+  const [to, setTo] = React.useState(() => toInputValue(resolved.to, zone));
+  const id = React.useId();
+  const f = fromInputValue(from, zone);
+  const t = fromInputValue(to, zone);
+  const problem = !f ? "From is not a date and time." : !t ? "To is not a date and time." : f.date.getTime() >= t.date.getTime() ? "To must be after From." : null;
+  const adjusted = (f?.adjusted && "From") || (t?.adjusted && "To") || null;
+  const twice = (f?.ambiguous && "From") || (t?.ambiguous && "To") || null;
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (problem || !f || !t) return;
+        onApply({ kind: "absolute", from: toUrlInstant(f.date), to: toUrlInstant(t.date) });
+      }}
+    >
+      <div className="text-caption font-medium text-muted-foreground">Exact interval ({zone === "utc" ? "UTC" : "browser time"})</div>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div className="space-y-1">
+          <Label htmlFor={`${id}-from`}>From</Label>
+          <Input id={`${id}-from`} type="datetime-local" step={1} value={from} onChange={(e) => setFrom(e.target.value)} />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={`${id}-to`}>To</Label>
+          <Input id={`${id}-to`} type="datetime-local" step={1} value={to} onChange={(e) => setTo(e.target.value)} />
+        </div>
+      </div>
+      {problem && (
+        <p role="alert" className="text-small text-critical-foreground">
+          {problem}
+        </p>
+      )}
+      {!problem && adjusted && (
+        <p role="status" className="text-small text-attention-foreground">
+          {adjusted} names a time the clocks skipped in this zone (a daylight-saving change); the next existing time is used. Switch to UTC to avoid this.
+        </p>
+      )}
+      {!problem && twice && (
+        <p role="status" className="text-small text-attention-foreground">
+          {twice} names a time that happened twice in this zone (the clocks went back); the first of the two is used. Switch to UTC to choose the other.
+        </p>
+      )}
+      <Button type="submit" size="sm" disabled={!!problem}>
+        Apply interval
+      </Button>
+    </form>
+  );
+}

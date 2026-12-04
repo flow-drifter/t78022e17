@@ -1,0 +1,2546 @@
+//! The scenario: one core and one or more edges on this machine, configured through core's UI
+//! API, fed synthetic lists, and put through the phases below while every phase's DNS latency
+//! and the processes' resources are recorded.
+//!
+//! 0. **control**: before core starts, the open-loop generator against the harness's own
+//!    responder ([`load::Echo`]): the latency the harness adds by itself.
+//! 1. **import**: the three feeds' files are saved at once (the large initial import); timed to
+//!    each feed's run, each bundle's publication and the edge answering by the new policy.
+//! 2. **warmup** (not reported) and **steady**: the open-loop query mix at the profile's rate.
+//! 3. **tls** (profiles with `tls_s`): DoT and DoH clients ([`crate::tls`]) beside the UDP
+//!    load, on listeners with LAN-CA certificates the edge requests from core.
+//! 4. **churn**: the same load while the hot feed changes `changes` times, one after the other;
+//!    each change is timed stage by stage from core's own timestamps (save, ingest, debounce,
+//!    heavy-lane wait, build, commit, edge config publication, edge apply), per edge when the
+//!    profile runs several, and DNS latency is also reported for the activation windows.
+//! 5. **restart**: the same load while core stops and starts again (the edge keeps answering
+//!    and spools its logs); timed to core healthy and the edge back online.
+//! 6. **saturate**: closed-loop load with a fixed number of queries outstanding.
+//! 7. **drain**: no load; how long core takes to ingest the logs still in flight.
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Digest;
+use tokio::process::{Child, Command};
+use tokio::time::Instant;
+
+use crate::api::{self, Core};
+use crate::dns::{self, Outcome, Upstream};
+use crate::feedgen::{self, Inputs};
+use crate::load::{self, ClientSock, Mix, QueryGen};
+use crate::procstat::{self, Machine, Sampler, Window, ms_to_s, to_f64};
+use crate::report::{self, Better, DnsFigures, LatencyStats, MetricSummary, RunMetrics};
+use crate::tls;
+
+/// The harness's own version, recorded with every result (bump with any change to what a
+/// scenario does or how a figure is computed).
+pub const HARNESS: &str = "picket-workload/4";
+
+/// How long the drain waits for the edge's next heartbeat (sent every 30 s).
+const HEARTBEAT_WAIT_S: f64 = 40.0;
+
+#[derive(Args, Clone, Debug)]
+pub struct RunArgs {
+    /// The picket-core binary (a release build).
+    #[arg(long)]
+    pub core_bin: PathBuf,
+    /// The picket-edge binary (a release build).
+    #[arg(long)]
+    pub edge_bin: PathBuf,
+    /// Where run-N.json, summary.json and summary.md go.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// A name for this build in reports (e.g. a short commit).
+    #[arg(long)]
+    pub label: String,
+    /// The full commit the binaries were built from, when known.
+    #[arg(long)]
+    pub commit: Option<String>,
+    /// How the binaries were built (profile, flags, toolchain), recorded as given.
+    #[arg(long, default_value = "")]
+    pub build: String,
+    /// The commit of the harness itself, when known.
+    #[arg(long)]
+    pub harness_rev: Option<String>,
+    /// `standard` or `quick`.
+    #[arg(long, default_value = "standard")]
+    pub profile: String,
+    #[arg(long, default_value_t = 3)]
+    pub repeat: usize,
+    /// The first run's number (run-N.json): several invocations can fill one results
+    /// directory, e.g. alternating two builds run by run so slow drifts in machine load fall on
+    /// both. The summary covers every run-N.json in the directory.
+    #[arg(long, default_value_t = 1)]
+    pub repeat_start: usize,
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Overrides the profile's open-loop rate (queries per second).
+    #[arg(long)]
+    pub rate: Option<f64>,
+    /// Scratch space for the data directories (default: <out>/work); emptied after each run.
+    #[arg(long)]
+    pub work_dir: Option<PathBuf>,
+    /// Keeps each run's data directories and logs.
+    #[arg(long)]
+    pub keep_work: bool,
+}
+
+/// A profile's parameters (all recorded with the results).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub hot_rules: usize,
+    pub cold_rules: usize,
+    pub allow_rules: usize,
+    pub popular_names: usize,
+    pub churn_changes: usize,
+    pub churn_rules: usize,
+    pub clients: usize,
+    pub rate_qps: f64,
+    pub warmup_s: f64,
+    pub steady_s: f64,
+    pub restart: bool,
+    pub saturate_s: f64,
+    pub saturate_concurrency: usize,
+    pub upstream_ttl: u32,
+    /// Seconds without a new ingested log record that end the drain.
+    pub drain_quiet_s: f64,
+    pub drain_max_s: f64,
+    /// Edges on the one core, each with a plain-DNS listener of its own. The loads go to the
+    /// first; churn times every edge's apply.
+    #[serde(default = "one")]
+    pub edges: usize,
+    /// Seconds of the control load (0: none).
+    #[serde(default)]
+    pub control_s: f64,
+    /// Seconds of the DoT and DoH load (0: none), clients per transport, each transport's rate
+    /// in queries a second, and the queries a connection carries before it reconnects.
+    #[serde(default)]
+    pub tls_s: f64,
+    #[serde(default)]
+    pub tls_clients: usize,
+    #[serde(default)]
+    pub tls_rate_qps: f64,
+    #[serde(default)]
+    pub tls_reconnect_every: u64,
+}
+
+fn one() -> usize {
+    1
+}
+
+pub fn profile(name: &str) -> Result<Profile> {
+    // A smoke run of every phase in about a minute and a half (half of it the drain's wait for
+    // a heartbeat); the fan-out and TLS profiles start from it.
+    let quick = Profile {
+        name: name.into(),
+        hot_rules: 20_000,
+        cold_rules: 40_000,
+        allow_rules: 500,
+        popular_names: 1_000,
+        churn_changes: 2,
+        churn_rules: 200,
+        clients: 16,
+        rate_qps: 500.0,
+        warmup_s: 2.0,
+        steady_s: 8.0,
+        restart: true,
+        saturate_s: 5.0,
+        saturate_concurrency: 32,
+        upstream_ttl: 300,
+        drain_quiet_s: 3.0,
+        drain_max_s: 60.0,
+        edges: 1,
+        control_s: 3.0,
+        tls_s: 0.0,
+        tls_clients: 0,
+        tls_rate_qps: 0.0,
+        tls_reconnect_every: 0,
+    };
+    Ok(match name {
+        // Sized for a 4-CPU machine: about 3–4 minutes per run. A home profile's lists (a
+        // 150k-rule ad list hot, a 300k-name threat list cold) at a busy household's peak rate.
+        "standard" => Profile {
+            hot_rules: 150_000,
+            cold_rules: 300_000,
+            allow_rules: 2_000,
+            popular_names: 5_000,
+            churn_changes: 3,
+            churn_rules: 1_000,
+            clients: 32,
+            rate_qps: 1000.0,
+            warmup_s: 5.0,
+            steady_s: 30.0,
+            saturate_s: 15.0,
+            saturate_concurrency: 64,
+            drain_quiet_s: 5.0,
+            drain_max_s: 180.0,
+            control_s: 5.0,
+            ..quick
+        },
+        "quick" => quick,
+        // Three edges on one core: each edge's apply after a feed change, and what publishing to
+        // several costs core. No restart (the edges' reconnects are the restart phase's subject).
+        "fanout" => Profile {
+            edges: 3,
+            churn_changes: 3,
+            restart: false,
+            ..quick
+        },
+        // DoT and DoH clients beside the UDP load: 8 connections per transport at 200 queries a
+        // second each, reconnecting every 50 queries (about every 2 s), so handshakes and
+        // admission are part of the mix.
+        "tls" => Profile {
+            tls_s: 15.0,
+            tls_clients: 8,
+            tls_rate_qps: 200.0,
+            tls_reconnect_every: 50,
+            restart: false,
+            ..quick
+        },
+        other => bail!("unknown profile {other:?} (standard, quick, fanout, tls)"),
+    })
+}
+
+/// A feed's identity in the results.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InputFile {
+    pub feed: String,
+    pub format: String,
+    pub rules: usize,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Binary {
+    /// The binary's file name (where it was built is no part of the result; `sha256` identifies
+    /// it).
+    pub path: String,
+    pub sha256: String,
+    pub version: String,
+    pub bytes: u64,
+}
+
+/// Everything a summary is about: build, inputs, configuration, machine.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Meta {
+    pub harness: String,
+    pub harness_rev: Option<String>,
+    pub generator: String,
+    pub label: String,
+    pub commit: Option<String>,
+    pub build: String,
+    pub core: Binary,
+    pub edge: Binary,
+    pub profile: Profile,
+    pub seed: u64,
+    pub mix: Value,
+    pub inputs: Vec<InputFile>,
+    pub machine: Machine,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Phase {
+    pub name: String,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub resources: Window,
+    pub contended: bool,
+    pub dns: Option<DnsFigures>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Import {
+    pub upload_ms: BTreeMap<String, f64>,
+    /// From the start of the import to each feed's run stored.
+    pub ingested_ms: BTreeMap<String, f64>,
+    /// From the start of the import to each bundle's version published (core's `built_at`).
+    pub published_ms: BTreeMap<String, f64>,
+    /// From the start of the import to the edge answering by the new policy.
+    pub effective_ms: f64,
+    pub bundle_stats: BTreeMap<String, Value>,
+}
+
+/// One feed change, stage by stage (milliseconds; `None` where a stage wasn't observed). The
+/// stages from the debounce on are core's own timestamps: the build's request (`built_at` less
+/// the build's `duration_ms`, which runs from the request), the end of its setup and its commit
+/// (core's log lines "bundle build started" and "bundle built"), the commit's start
+/// (`built_at`) and each edge's delivery object (`manifest_published_at`, or the historical
+/// `config_published_at`). Ingest and the edges'
+/// answers are polled (every 50 and 20 ms).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Change {
+    pub index: usize,
+    pub added: usize,
+    pub removed: usize,
+    /// The save request (upload and parse into staging).
+    pub save_ms: f64,
+    /// Save answered → the feed's run stored and the feed idle.
+    pub ingest_ms: Option<f64>,
+    /// Run stored → the bundle's build requested: the feed → bundle debounce (10 s by design).
+    pub debounce_ms: Option<f64>,
+    /// Requested → the build set up: the heavy-lane wait and the build's first step, which
+    /// reads the definition, the feeds' runs and the previous head (core logs "bundle build
+    /// started" at its end).
+    pub lane_wait_ms: Option<f64>,
+    /// Set up → its commit began: the build itself.
+    pub build_ms: Option<f64>,
+    /// Commit began → committed: the write transaction and what runs right after it.
+    pub commit_ms: Option<f64>,
+    /// Committed → the first edge's delivery object published: the publisher's 300 ms debounce
+    /// (by design), the render and its store.
+    pub config_ms: Option<f64>,
+    /// The first edge's delivery object published → it answers by the new version: the edge's fetch,
+    /// verify and activation.
+    pub apply_ms: Option<f64>,
+    /// Save started → the last edge answers by it.
+    pub total_ms: Option<f64>,
+    /// Save started → committed (where the activation window starts).
+    pub committed_at_ms: Option<f64>,
+    /// Per edge, in setup order: committed → its delivery object published, and that publication →
+    /// it answers by it.
+    pub edge_config_ms: Vec<Option<f64>>,
+    pub edge_apply_ms: Vec<Option<f64>>,
+    /// A pre-answer object observation and the publication log events used to attribute it.
+    /// Ambiguous publications leave config/apply unavailable, with the reason recorded here.
+    pub edge_delivery: Vec<DeliveryEvidence>,
+    /// Per edge: save started → it answers by the new version.
+    pub edge_effective_ms: Vec<f64>,
+    /// Core's CPU time from the commit to the last edge answering, between the sampler's samples
+    /// that bracket it (250 ms apart), and how much of it is above core's steady-phase rate over
+    /// that span: what publishing to the edges cost it.
+    pub fanout_core_cpu_ms: Option<f64>,
+    pub fanout_core_excess_ms: Option<f64>,
+    /// DNS latency for queries sent from the commit to one second after the last edge applied
+    /// it.
+    pub during_activation: Option<LatencyStats>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeliveryEvidence {
+    pub publication: Option<api::DeliveryPublication>,
+    pub observed_at_us: Option<i64>,
+    pub answered_at_us: Option<i64>,
+    pub log_publications: Vec<DeliveryMark>,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliveryMark {
+    pub at_us: i64,
+    /// Legacy config publication logs carry its 16-character short id; manifest logs do not.
+    pub id: Option<String>,
+}
+
+struct DeliveryWindow {
+    committed_at_us: Option<i64>,
+    built_at_us: Option<i64>,
+    saved_at_us: i64,
+    answered_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Restart {
+    pub stop_ms: f64,
+    /// Started → `/healthz` answers.
+    pub start_ms: f64,
+    /// Started → the edge's session is back (core shows it online).
+    pub edge_online_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Drain {
+    /// Load stopped → the last newly ingested log record.
+    pub secs: f64,
+    /// Records core ingested over the run (its counters restart with core, so this adds the
+    /// count before the restart).
+    pub log_records: f64,
+    /// Queries the edge answered over the run (every load, probes excluded).
+    pub answered: u64,
+}
+
+/// One encrypted transport's load.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TlsTransport {
+    pub dns: DnsFigures,
+    /// Connections made (DoT: connect and handshake; DoH: a new client's first exchange).
+    pub connects: u64,
+    pub connect_errors: u64,
+    pub connect_p50_us: u32,
+    pub connect_p99_us: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TlsResult {
+    pub dot: TlsTransport,
+    pub doh: TlsTransport,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunResult {
+    pub repeat: usize,
+    pub started_unix_s: i64,
+    pub phases: Vec<Phase>,
+    pub import: Import,
+    pub changes: Vec<Change>,
+    pub restart: Option<Restart>,
+    #[serde(default)]
+    pub tls: Option<TlsResult>,
+    pub drain: Drain,
+    pub core_data_bytes: u64,
+    pub core_data: BTreeMap<String, u64>,
+    pub edge_data_bytes: u64,
+    pub edge_data: BTreeMap<String, u64>,
+    /// Selected series of core's `/metrics` at the end (core's own and the edge's heartbeat).
+    pub core_metrics: BTreeMap<String, f64>,
+    /// Queries the local upstream answered (the edge's cache misses and refreshes).
+    pub upstream_answered: u64,
+    /// One row per second: t, core CPU, edge CPU, core RSS MiB, edge RSS MiB, foreign CPU.
+    pub timeline: Vec<[f64; 6]>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Summary {
+    pub meta: Meta,
+    pub runs: usize,
+    /// Phase windows (`run-N/phase`) where other processes used CPU.
+    pub contended: Vec<String>,
+    pub metrics: BTreeMap<String, MetricSummary>,
+}
+
+fn sha256_file(p: &Path) -> Result<(String, u64)> {
+    let b = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+    Ok((
+        hex(&sha2::Sha256::digest(&b)),
+        u64::try_from(b.len()).unwrap_or(u64::MAX),
+    ))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+async fn binary(p: &Path) -> Result<Binary> {
+    let (sha256, bytes) = sha256_file(p)?;
+    let out = Command::new(p).arg("--version").output().await?;
+    Ok(Binary {
+        path: p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        sha256,
+        version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        bytes,
+    })
+}
+
+fn free_port() -> Result<u16> {
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// Sends SIGTERM and waits up to `wait`; then SIGKILL. Returns how long it took to exit.
+async fn stop_child(child: &mut Child, wait: Duration) -> Duration {
+    let t = Instant::now();
+    if let Some(pid) = child.id() {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .await;
+    }
+    if tokio::time::timeout(wait, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+    t.elapsed()
+}
+
+async fn until<F, Fut>(what: &str, within: Duration, every: Duration, mut f: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let end = Instant::now() + within;
+    loop {
+        if f().await {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            bail!("timed out after {within:?} waiting for {what}");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// A directory removed when dropped, even when a run fails part way.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One edge of the run's core.
+struct EdgeProc {
+    /// Its name in the sampler, the results and its log file: `edge`, then `edge-2`, `edge-3`, …
+    name: String,
+    id: String,
+    dir: PathBuf,
+    /// Its runtime dir; held so it goes when the edge does.
+    _run_dir: TempDir,
+    /// `--config`, `--data-dir` and `--runtime-dir`.
+    common: Vec<String>,
+    /// Its plain-DNS listener.
+    dns: SocketAddr,
+    child: Option<Child>,
+}
+
+/// The suffix of edge `i`'s names: none for the first, then `-2`, `-3`, …
+fn edge_suffix(i: usize) -> String {
+    if i == 0 {
+        String::new()
+    } else {
+        format!("-{}", i + 1)
+    }
+}
+
+/// One run's processes and endpoints.
+struct Instance {
+    work: PathBuf,
+    core_bin: PathBuf,
+    edge_bin: PathBuf,
+    core_dir: PathBuf,
+    core: Option<Child>,
+    api: Core,
+    /// At least one. The loads go to the first.
+    edges: Vec<EdgeProc>,
+    /// The first edge's id and listener.
+    edge_id: String,
+    dns: SocketAddr,
+    upstream: Upstream,
+}
+
+impl Instance {
+    fn core_command(&self) -> Result<Command> {
+        let mut c = Command::new(&self.core_bin);
+        c.args(["run", "--data-dir"])
+            .arg(&self.core_dir)
+            // Pinned: the harness's machine may run no time service (README).
+            .env("PICKET_CLOCK_SYNCED", "1")
+            // What the service unit sets; `run` would otherwise re-exec itself to set them.
+            .env("SQLITE_TMPDIR", self.core_dir.join("tmp"))
+            .env("MALLOC_ARENA_MAX", "2")
+            // A plain log: the churn's stages read its build lines.
+            .env("NO_COLOR", "1")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log_file(&self.work.join("core.log"))?)
+            .kill_on_drop(true);
+        Ok(c)
+    }
+
+    async fn start_core(&mut self, sampler: &Sampler) -> Result<()> {
+        let child = self.core_command()?.spawn().context("starting picket-core")?;
+        if let Some(pid) = child.id() {
+            sampler.track("core", pid);
+        }
+        self.core = Some(child);
+        let api = self.api.clone();
+        until(
+            "core's /healthz",
+            Duration::from_secs(120),
+            Duration::from_millis(50),
+            || {
+                let api = api.clone();
+                async move { api.healthy().await }
+            },
+        )
+        .await
+    }
+}
+
+fn log_file(p: &Path) -> Result<Stdio> {
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+    Ok(Stdio::from(f))
+}
+
+async fn run_cmd(bin: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new(bin).args(args).stdin(Stdio::null()).output().await?;
+    if !out.status.success() {
+        bail!(
+            "{} {}: {}\n{}",
+            bin.display(),
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Creates the data directories, registers the edges, starts core and configures it, then
+/// starts the edges.
+async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> Result<Instance> {
+    let core_dir = work.join("core");
+    let (web, edge_api) = (free_port()?, free_port()?);
+    let upstream = Upstream::start(p.upstream_ttl)?;
+    let core_dir_s = core_dir.display().to_string();
+    let out = run_cmd(
+        &args.core_bin,
+        &[
+            "init",
+            "--data-dir",
+            &core_dir_s,
+            "--web-port",
+            &web.to_string(),
+            "--edge-port",
+            &edge_api.to_string(),
+        ],
+    )
+    .await?;
+    let fingerprint = out
+        .lines()
+        .find_map(|l| l.strip_prefix("Identity: "))
+        .and_then(|l| l.split_whitespace().next())
+        .ok_or_else(|| anyhow!("no identity in init's output"))?
+        .to_string();
+    let password = out
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .ok_or_else(|| anyhow!("no password in init's output"))?
+        .trim()
+        .to_string();
+    let cfg = work.join("edge.json");
+    std::fs::write(
+        &cfg,
+        serde_json::to_vec_pretty(&json!({
+            "core_url": format!("https://127.0.0.1:{edge_api}"),
+            "core_key": fingerprint,
+            "updates_enabled": false,
+        }))?,
+    )?;
+    let mut edges = Vec::new();
+    for i in 0..p.edges.max(1) {
+        let suffix = edge_suffix(i);
+        let name = format!("edge{suffix}");
+        let dir = work.join(&name);
+        // The edge's admin socket lives in its runtime dir and a Unix socket path holds at most
+        // 107 bytes, which a results directory deep in a checkout can exceed: a short directory
+        // of its own under the system temp dir instead.
+        let run_dir =
+            TempDir(std::env::temp_dir().join(format!("pwl-{}-{}", std::process::id(), free_port()?)));
+        std::fs::create_dir_all(&run_dir.0)?;
+        let common = vec![
+            "--config".to_string(),
+            cfg.display().to_string(),
+            "--data-dir".to_string(),
+            dir.display().to_string(),
+            "--runtime-dir".to_string(),
+            run_dir.0.display().to_string(),
+        ];
+        let mut key_args: Vec<&str> = vec!["key"];
+        key_args.extend(common.iter().map(String::as_str));
+        let key = run_cmd(&args.edge_bin, &key_args).await?.trim().to_string();
+        let bench = format!("bench{suffix}");
+        let id = run_cmd(
+            &args.core_bin,
+            &[
+                "edges",
+                "add",
+                "--data-dir",
+                &core_dir_s,
+                "--name",
+                &bench,
+                "--key",
+                &key,
+                "--platform",
+                "debian",
+            ],
+        )
+        .await?
+        .trim()
+        .to_string();
+        edges.push(EdgeProc {
+            name,
+            id,
+            dir,
+            _run_dir: run_dir,
+            common,
+            dns: SocketAddr::from(([127, 0, 0, 1], free_port()?)),
+            child: None,
+        });
+    }
+    let (edge_id, dns) = edges
+        .first()
+        .map(|e| (e.id.clone(), e.dns))
+        .ok_or_else(|| anyhow!("no edge"))?;
+    let mut inst = Instance {
+        work: work.to_path_buf(),
+        core_bin: args.core_bin.clone(),
+        edge_bin: args.edge_bin.clone(),
+        core_dir,
+        core: None,
+        api: Core::new(web, &password)?,
+        edges,
+        edge_id,
+        dns,
+        upstream,
+    };
+    inst.start_core(sampler).await?;
+    configure(&inst).await?;
+    for e in &mut inst.edges {
+        let mut edge_args: Vec<&str> = vec!["run"];
+        edge_args.extend(e.common.iter().map(String::as_str));
+        let child = Command::new(&inst.edge_bin)
+            .args(&edge_args)
+            .env("PICKET_CLOCK_SYNCED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log_file(&work.join(format!("{}.log", e.name)))?)
+            .kill_on_drop(true)
+            .spawn()
+            .context("starting picket-edge")?;
+        if let Some(pid) = child.id() {
+            sampler.track(&e.name, pid);
+        }
+        e.child = Some(child);
+    }
+    Ok(inst)
+}
+
+/// Pick the spelling an entity read from this binary's API actually exposes. Unknown write
+/// fields can be silently ignored by core, leaving the benchmark on its default upstream or
+/// turning its allow bundle into a block bundle.
+fn compatible_field(entity: &Value, current: &'static str, previous: &'static str) -> Result<&'static str> {
+    if entity.get(current).is_some() {
+        Ok(current)
+    } else if entity.get(previous).is_some() {
+        Ok(previous)
+    } else {
+        bail!("API entity exposes neither {current} nor {previous}")
+    }
+}
+
+/// The run's configuration through core's UI API: the local upstream, the three manual feeds,
+/// two bundles over them, the default profile, and each edge's limits and listener.
+async fn configure(inst: &Instance) -> Result<()> {
+    let a = &inst.api;
+    a.put_settings(json!({"metrics": {"allow_cidrs": ["127.0.0.0/8"]}}))
+        .await?;
+    a.put_entity(
+        "upstreams",
+        "bench-up",
+        json!({"id": "bench-up", "name": "bench-up", "protocol": "udp", "ip": "127.0.0.1",
+               "port": inst.upstream.addr.port(), "operator": "local"}),
+    )
+    .await?;
+    a.put_entity(
+        "upstream-groups",
+        "bench",
+        json!({"id": "bench", "name": "bench", "upstreams": ["bench-up"]}),
+    )
+    .await?;
+    // Category `privacy` for both block feeds: a `security` feed's blocks raise alerts, and at
+    // these rates alerts would be most of what core does.
+    a.manual_feed("bench-hot", "adblock", "privacy").await?;
+    a.manual_feed("bench-cold", "plain", "privacy").await?;
+    a.manual_feed("bench-allow", "adblock", "mixed").await?;
+    let common = a.get("/bundles/allow-common").await?;
+    let purpose = compatible_field(&common, "purpose", "action")?;
+    a.put_entity(
+        "bundles",
+        "bench-block",
+        json!({"id": "bench-block", "name": "bench-block", (purpose): "block",
+               "feeds": [{"feed": "bench-hot"}, {"feed": "bench-cold", "tier": "cold"}]}),
+    )
+    .await?;
+    a.put_entity(
+        "bundles",
+        "bench-allow",
+        json!({"id": "bench-allow", "name": "bench-allow", (purpose): "allow",
+               "feeds": [{"feed": "bench-allow"}]}),
+    )
+    .await?;
+    let mut prof = a.get("/profiles/default").await?;
+    let upstream = compatible_field(&prof, "upstream_group", "upstream")?;
+    prof[upstream] = json!("bench");
+    prof["allow"] = json!(["allow-common", "bench-allow"]);
+    prof["block"] = json!(["block-common", "bench-block"]);
+    // The firewall helper isn't part of this harness (#156 owns reply-side firewall costs).
+    prof["firewall"]["add_entries"] = json!(false);
+    a.send(reqwest::Method::PUT, "/profiles/default", &prof).await?;
+    // Keep the run off the network: the validator profile's group is Cloudflare's.
+    let _ = a
+        .patch_entity("profiles", "dnssec-validator", json!({(upstream): "bench"}))
+        .await;
+    for (i, e) in inst.edges.iter().enumerate() {
+        // The per-client admission limit (100 q/s by default) would make the saturate phase
+        // measure REFUSED answers. 100,000 is current core's maximum and stays above
+        // the generated rate; the results still report refusals if it ever binds (README).
+        let mut edge = a.get(&format!("/edges/{}", e.id)).await?;
+        edge["limits"]["client_qps"] = json!(100_000);
+        a.send(reqwest::Method::PUT, &format!("/edges/{}", e.id), &edge)
+            .await?;
+        let lid = format!("bench-dns{}", edge_suffix(i));
+        a.put_entity(
+            "listeners",
+            &lid,
+            json!({"id": lid, "name": lid, "proto": "dns", "bind": e.dns.to_string(), "edges": [e.id]}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// A probe socket on 127.0.0.1 with its own ids.
+struct Prober {
+    sock: tokio::net::UdpSocket,
+    id: std::sync::atomic::AtomicU16,
+    target: SocketAddr,
+}
+
+impl Prober {
+    async fn new(target: SocketAddr) -> Result<Self> {
+        Ok(Self {
+            sock: tokio::net::UdpSocket::bind("127.0.0.1:0").await?,
+            id: std::sync::atomic::AtomicU16::new(1),
+            target,
+        })
+    }
+
+    async fn ask(&self, name: &str) -> Option<Outcome> {
+        let id = self.id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        load::probe(&self.sock, self.target, name, dns::TYPE_A, id).await
+    }
+
+    async fn is(&self, name: &str, want: Outcome) -> bool {
+        self.ask(name).await == Some(want)
+    }
+}
+
+async fn import(inst: &Instance, inputs: &Inputs, prober: &Prober) -> Result<Import> {
+    let mut r = Import::default();
+    let a = &inst.api;
+    // The bundles were built empty when they were defined: the import's versions are the next.
+    let mut before = BTreeMap::new();
+    for b in ["bench-block", "bench-allow"] {
+        before.insert(b.to_string(), a.bundle_status(b).await?.head);
+    }
+    let t0 = Instant::now();
+    let mut versions = BTreeMap::new();
+    // Saved one after the other, as an operator adding three lists would; the runs overlap.
+    for f in [&inputs.hot, &inputs.cold, &inputs.allow] {
+        let t = Instant::now();
+        let v = a.save_file(f.id, &f.render()).await?;
+        r.upload_ms.insert(f.id.to_string(), ms_since(t));
+        versions.insert(f.id.to_string(), v);
+    }
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    let mut pending_feeds: Vec<String> = versions.keys().cloned().collect();
+    let mut pending_bundles = vec!["bench-block".to_string(), "bench-allow".to_string()];
+    let probes = [
+        (
+            inputs.hot_blocked.first().cloned().unwrap_or_default(),
+            Outcome::Blocked,
+        ),
+        (
+            inputs.cold_blocked.first().cloned().unwrap_or_default(),
+            Outcome::Blocked,
+        ),
+        (
+            inputs.allow.names.first().cloned().unwrap_or_default(),
+            Outcome::NoError,
+        ),
+    ];
+    let t0_us = api::now_us() - i64::try_from(t0.elapsed().as_micros()).unwrap_or(0);
+    loop {
+        if Instant::now() > deadline {
+            bail!(
+                "the import didn't finish in 30 minutes: feeds {pending_feeds:?}, bundles {pending_bundles:?}"
+            );
+        }
+        let mut still = Vec::new();
+        for f in pending_feeds.drain(..) {
+            let want = versions.get(&f).cloned().flatten();
+            let run = a.newest_run(&f).await.ok().flatten();
+            let done =
+                matches!(&run, Some((_, v, Some(_))) if *v == want) && !a.feed_busy(&f).await.unwrap_or(true);
+            if done {
+                r.ingested_ms.insert(f, ms_since(t0));
+            } else {
+                still.push(f);
+            }
+        }
+        pending_feeds = still;
+        if pending_feeds.is_empty() {
+            let mut still = Vec::new();
+            for b in pending_bundles.drain(..) {
+                let s = a.bundle_status(&b).await.unwrap_or_default();
+                if s.status == "ok" && !s.building && s.head.is_some() && before.get(&b) != Some(&s.head) {
+                    let at = s
+                        .built_at
+                        .as_deref()
+                        .and_then(api::parse_ts_us)
+                        .unwrap_or_else(api::now_us);
+                    r.published_ms.insert(b.clone(), (at - t0_us) as f64 / 1000.0);
+                    r.bundle_stats.insert(b, s.stats);
+                } else {
+                    still.push(b);
+                }
+            }
+            pending_bundles = still;
+        }
+        if pending_feeds.is_empty() && pending_bundles.is_empty() {
+            let mut all = true;
+            for (n, want) in &probes {
+                all &= prober.is(n, *want).await;
+            }
+            if all {
+                r.effective_ms = ms_since(t0);
+                return Ok(r);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The build lines of core's log that place a build in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogMark {
+    /// "bundle build started": the build's setup step is done (its first on the heavy lane).
+    Started,
+    /// "bundle built": the commit and what runs right after it are done.
+    Built,
+}
+
+/// `line` without ANSI escapes (core colours its log unless `NO_COLOR` is set).
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // CSI: ESC [ parameters, then a final byte in @..=~.
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `bundle`'s build lines in core's log, with their times (wall clock, microseconds). The log
+/// is `tracing`'s default format: the time, the level, the target, the message, then
+/// `key=value` fields.
+fn log_marks(log: &str, bundle: &str) -> Vec<(LogMark, i64)> {
+    let field = format!("bundle={bundle}");
+    log.lines()
+        .filter_map(|l| {
+            let l = strip_ansi(l);
+            let mark = if l.contains(" bundle build started ") {
+                LogMark::Started
+            } else if l.contains(" bundle built ") {
+                LogMark::Built
+            } else {
+                return None;
+            };
+            if !l.split_whitespace().any(|t| t == field) {
+                return None;
+            }
+            Some((mark, api::parse_ts_us(l.split_whitespace().next()?)?))
+        })
+        .collect()
+}
+
+/// Publications of one edge's delivery channel. Keep every event: selecting only the latest
+/// would hide a replacement between the API observation and the DNS answer.
+fn delivery_marks(log: &str, edge: &str, kind: api::DeliveryKind) -> Vec<DeliveryMark> {
+    let message = match kind {
+        api::DeliveryKind::Config => " edge config published ",
+        api::DeliveryKind::Manifest => " edge manifest published ",
+    };
+    let field = format!("edge={edge}");
+    log.lines()
+        .filter_map(|line| {
+            let line = strip_ansi(line);
+            if !line.contains(message) || !line.split_whitespace().any(|v| v == field) {
+                return None;
+            }
+            let id = if kind == api::DeliveryKind::Config {
+                line.split_whitespace()
+                    .find_map(|v| v.strip_prefix("config="))
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            Some(DeliveryMark {
+                at_us: api::parse_ts_us(line.split_whitespace().next()?)?,
+                id,
+            })
+        })
+        .collect()
+}
+
+/// Attribute only a unique publication observed before this edge's first successful probes.
+/// A later edge may answer after another publication; its status must not retime earlier edges.
+fn attributed_delivery(
+    log: &str,
+    edge: &str,
+    evidence: &mut DeliveryEvidence,
+    window: &DeliveryWindow,
+) -> Option<i64> {
+    let checked = (|| -> Result<i64, &'static str> {
+        let publication = evidence
+            .publication
+            .as_ref()
+            .ok_or("no pre-answer publication observation")?;
+        let observed = evidence.observed_at_us.ok_or("missing observation time")?;
+        let answered = evidence.answered_at_us.ok_or("missing answer time")?;
+        let bound = window
+            .committed_at_us
+            .or(window.built_at_us)
+            .ok_or("missing build boundary")?;
+        evidence.log_publications = delivery_marks(log, edge, publication.kind)
+            .into_iter()
+            .filter(|m| m.at_us >= bound && m.at_us <= answered)
+            .collect();
+        if !(bound <= publication.published_at_us
+            && publication.published_at_us <= observed
+            && observed <= answered)
+        {
+            return Err("publication was not observed between commit and answer");
+        }
+        if evidence.log_publications.len() != 1 {
+            return Err("publication log is missing or ambiguous before answer");
+        }
+        let mark = &evidence.log_publications[0];
+        if mark.at_us < publication.published_at_us || mark.at_us > observed {
+            return Err("publication log does not precede its API observation");
+        }
+        // Core logs the first 16 characters of legacy config hashes (ids::short_id).
+        let short_id = publication.id.get(..16).unwrap_or(&publication.id);
+        if publication.kind == api::DeliveryKind::Config && mark.id.as_deref() != Some(short_id) {
+            return Err("publication log names a different config");
+        }
+        let elapsed = window.answered_ms - ms_between(window.saved_at_us, publication.published_at_us);
+        if !elapsed.is_finite() || elapsed < 0.0 {
+            return Err("publication would produce a negative or invalid apply duration");
+        }
+        Ok(publication.published_at_us)
+    })();
+    match checked {
+        Ok(at) => Some(at),
+        Err(reason) => {
+            evidence.unavailable = Some(reason.into());
+            None
+        }
+    }
+}
+
+/// Milliseconds from `a` to `b` (microsecond timestamps).
+fn ms_between(a: i64, b: i64) -> f64 {
+    (b - a) as f64 / 1000.0
+}
+
+/// What a change is measured against.
+struct ChangeCtx<'a> {
+    inst: &'a Instance,
+    /// One per edge, in setup order.
+    probers: &'a [Prober],
+    sampler: &'a Sampler,
+    tck: f64,
+    /// Core's CPU in the steady phase, in cores (the fan-out's baseline).
+    steady_core_cores: f64,
+}
+
+/// One change to the hot feed: `remove` names out, `add` names in; timed stage by stage.
+async fn change(
+    cx: &ChangeCtx<'_>,
+    index: usize,
+    hot: &mut Vec<String>,
+    add: &[String],
+    remove: &[String],
+    cold: &HashSet<String>,
+) -> Change {
+    let mut c = Change {
+        index,
+        added: add.len(),
+        removed: remove.len(),
+        ..Change::default()
+    };
+    let (inst, probers) = (cx.inst, cx.probers);
+    let a = &inst.api;
+    let gone: HashSet<&String> = remove.iter().collect();
+    hot.retain(|n| !gone.contains(n));
+    hot.extend(add.iter().cloned());
+    let remaining: HashSet<String> = hot.iter().cloned().collect();
+    // A removed name nothing else covers, so its unblocking shows the new version.
+    let removed_probe = remove
+        .iter()
+        .find(|n| !feedgen::covered(n, &remaining) && !feedgen::covered(n, cold))
+        .cloned();
+    let added_probe = add.first().cloned().unwrap_or_default();
+    let prev_head = a.bundle_status("bench-block").await.ok().and_then(|s| s.head);
+    let content = feedgen::render("adblock", false, hot);
+    let t0 = Instant::now();
+    let t0_us = api::now_us();
+    let version = match a.save_file("bench-hot", &content).await {
+        Ok(v) => v,
+        Err(e) => {
+            c.error = Some(format!("{e:#}"));
+            return c;
+        }
+    };
+    c.save_ms = ms_since(t0);
+    let mut ingested: Option<f64> = None;
+    let mut published: Option<api::BundleStatus> = None;
+    let mut answered: Vec<Option<f64>> = vec![None; probers.len()];
+    c.edge_delivery = vec![DeliveryEvidence::default(); probers.len()];
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let last_answer_ms = loop {
+        if Instant::now() > deadline {
+            c.error = Some(format!(
+                "not effective within 10 minutes (ingested {ingested:?}, published {}, {} of {} edges answering by it)",
+                published.is_some(),
+                answered.iter().flatten().count(),
+                probers.len()
+            ));
+            return c;
+        }
+        if ingested.is_none() {
+            let run = a.newest_run("bench-hot").await.ok().flatten();
+            if matches!(&run, Some((_, v, Some(_))) if *v == version)
+                && !a.feed_busy("bench-hot").await.unwrap_or(true)
+            {
+                ingested = Some(ms_since(t0));
+            }
+        }
+        if published.is_none() {
+            let s = a.bundle_status("bench-block").await.unwrap_or_default();
+            if s.status == "ok" && s.head.is_some() && s.head != prev_head {
+                published = Some(s);
+            }
+        }
+        if published.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        for (i, (pr, at)) in probers.iter().zip(answered.iter_mut()).enumerate() {
+            if at.is_some() {
+                continue;
+            }
+            let evidence = &mut c.edge_delivery[i];
+            if evidence.publication.is_none() {
+                let candidate = a
+                    .get(&format!("/edges/{}/status", inst.edges[i].id))
+                    .await
+                    .ok()
+                    .and_then(|v| api::delivery_publication(&v))
+                    .filter(|p| {
+                        published
+                            .as_ref()
+                            .and_then(|s| s.built_at.as_deref())
+                            .and_then(api::parse_ts_us)
+                            .is_some_and(|b| p.published_at_us >= b)
+                    });
+                if let Some(candidate) = candidate {
+                    evidence.publication = Some(candidate);
+                    evidence.observed_at_us = Some(api::now_us());
+                }
+            }
+            let added_ok = pr.is(&added_probe, Outcome::Blocked).await;
+            let removed_ok = match &removed_probe {
+                Some(n) => pr.is(n, Outcome::NoError).await,
+                None => true,
+            };
+            if added_ok && removed_ok {
+                *at = Some(ms_since(t0));
+                evidence.answered_at_us = Some(api::now_us());
+            }
+        }
+        if answered.iter().all(Option::is_some) {
+            break cx.sampler.now_ms();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let answered: Vec<f64> = answered.into_iter().flatten().collect();
+    c.total_ms = answered.iter().copied().reduce(f64::max);
+    c.ingest_ms = ingested.map(|i| i - c.save_ms);
+    let rel = |us: i64| ms_between(t0_us, us);
+    // Core's own times of the stages.
+    let Some(s) = published else { return c };
+    let built_us = s.built_at.as_deref().and_then(api::parse_ts_us);
+    let requested_us = built_us.zip(
+        s.stats
+            .get("duration_ms")
+            .and_then(Value::as_u64)
+            .and_then(|d| i64::try_from(d).ok()),
+    );
+    let requested_us = requested_us.map(|(b, d)| b - d.saturating_mul(1000));
+    let core_log = tokio::fs::read_to_string(inst.work.join("core.log"))
+        .await
+        .unwrap_or_default();
+    let marks = log_marks(&core_log, "bench-block");
+    let lane_us = built_us.and_then(|b| {
+        marks
+            .iter()
+            .filter(|(m, t)| *m == LogMark::Started && *t >= t0_us && *t <= b)
+            .map(|(_, t)| *t)
+            .max()
+    });
+    let committed_us = built_us.and_then(|b| {
+        marks
+            .iter()
+            .filter(|(m, t)| *m == LogMark::Built && *t >= b)
+            .map(|(_, t)| *t)
+            .min()
+    });
+    let delivery_us: Vec<Option<i64>> = inst
+        .edges
+        .iter()
+        .zip(&mut c.edge_delivery)
+        .zip(&answered)
+        .map(|((edge, evidence), answered_ms)| {
+            attributed_delivery(
+                &core_log,
+                &edge.id,
+                evidence,
+                &DeliveryWindow {
+                    committed_at_us: committed_us,
+                    built_at_us: built_us,
+                    saved_at_us: t0_us,
+                    answered_ms: *answered_ms,
+                },
+            )
+        })
+        .collect();
+    c.debounce_ms = requested_us.zip(ingested).map(|(r, i)| rel(r) - i);
+    c.lane_wait_ms = requested_us.zip(lane_us).map(|(r, l)| ms_between(r, l));
+    c.build_ms = lane_us.zip(built_us).map(|(l, b)| ms_between(l, b));
+    c.commit_ms = built_us.zip(committed_us).map(|(b, k)| ms_between(b, k));
+    c.committed_at_ms = committed_us.or(built_us).map(rel);
+    c.edge_config_ms = delivery_us
+        .iter()
+        .map(|f| committed_us.zip(*f).map(|(k, f)| ms_between(k, f)))
+        .collect();
+    c.edge_apply_ms = delivery_us
+        .iter()
+        .zip(&answered)
+        .map(|(f, at)| f.map(|f| at - rel(f)))
+        .collect();
+    c.config_ms = c.edge_config_ms.first().copied().flatten();
+    c.apply_ms = c.edge_apply_ms.first().copied().flatten();
+    c.edge_effective_ms = answered;
+    // Core's CPU from the commit to the last edge answering: wait for a sample past the last
+    // answer, then read the samples that bracket the span.
+    if let Some(k) = committed_us.or(built_us) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let back = u64::try_from((api::now_us() - k) / 1000).unwrap_or(0);
+        let from = cx.sampler.now_ms().saturating_sub(back);
+        if let Some((cpu, span)) =
+            procstat::cpu_ms_between(&cx.sampler.snapshot(), "core", from, last_answer_ms, cx.tck)
+        {
+            c.fanout_core_cpu_ms = Some(cpu);
+            c.fanout_core_excess_ms = Some((cpu - cx.steady_core_cores * span).max(0.0));
+        }
+    }
+    c
+}
+
+fn phase(
+    name: &str,
+    from_ms: u64,
+    to_ms: u64,
+    samples: &[procstat::Sample],
+    tck: f64,
+    dns: Option<DnsFigures>,
+) -> Phase {
+    let resources = procstat::window(samples, from_ms, to_ms, tck);
+    Phase {
+        name: name.into(),
+        from_ms,
+        to_ms,
+        contended: resources.foreign_cpu_mean > report::CONTENDED_FOREIGN_CPU,
+        resources,
+        dns,
+    }
+}
+
+async fn log_records(a: &Core) -> f64 {
+    a.metric_sum("picket_log_records_total").await.unwrap_or(0.0)
+}
+
+/// The open loop on a blocking thread of its own, so the async runtime keeps serving the API
+/// polling and the probes; `stop` ends the sending early.
+fn open_loop_thread(
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    rate: f64,
+    secs: f64,
+    stop: Option<Arc<AtomicBool>>,
+) -> tokio::task::JoinHandle<load::Recorded> {
+    let socks = socks.to_vec();
+    tokio::task::spawn_blocking(move || load::open_loop(target, &socks, qgen, rate, secs, stop.as_deref()))
+}
+
+async fn joined(h: tokio::task::JoinHandle<load::Recorded>, what: &str) -> Result<load::Recorded> {
+    h.await.map_err(|e| anyhow!("{what} load: {e}"))
+}
+
+fn transport(l: &tls::TlsLoad) -> TlsTransport {
+    let mut c = l.connects_us.clone();
+    c.sort_unstable();
+    TlsTransport {
+        dns: report::dns_figures(&l.rec),
+        connects: u64::try_from(c.len()).unwrap_or(u64::MAX),
+        connect_errors: l.connect_errors,
+        connect_p50_us: report::pct(&c, 50.0),
+        connect_p99_us: report::pct(&c, 99.0),
+    }
+}
+
+/// The TLS phase: DoT and DoH listeners with LAN-CA certificates on the first edge, then the
+/// UDP load and both encrypted loads at once. Returns the UDP load, the encrypted ones, and the
+/// encrypted queries the edge served (it logs those too).
+async fn tls_phase(
+    inst: &Instance,
+    p: &Profile,
+    socks: &[Arc<ClientSock>],
+    qgen: &QueryGen,
+    seed: u64,
+    rate: f64,
+    allowed: &str,
+) -> Result<(load::Recorded, TlsResult, u64)> {
+    let a = &inst.api;
+    let dot = SocketAddr::from(([127, 0, 0, 1], free_port()?));
+    let doh = SocketAddr::from(([127, 0, 0, 1], free_port()?));
+    for (id, proto, bind) in [("bench-dot", "dot", dot), ("bench-doh", "doh", doh)] {
+        a.put_entity(
+            "listeners",
+            id,
+            json!({"id": id, "name": id, "proto": proto, "bind": bind.to_string(),
+                   "tls": {"managed": tls::TLS_NAME}, "edges": [inst.edge_id]}),
+        )
+        .await?;
+    }
+    let url = format!("https://{doh}/dns-query");
+    // The edge asks core to sign its certificate, then opens both listeners.
+    until(
+        "the edge's DoT and DoH listeners",
+        Duration::from_secs(180),
+        Duration::from_millis(250),
+        || {
+            let (url, name) = (url.clone(), allowed.to_string());
+            async move {
+                tls::dot_probe(dot, &name).await == Some(Outcome::NoError)
+                    && tls::doh_probe(&url, &name).await == Some(Outcome::NoError)
+            }
+        },
+    )
+    .await?;
+    let udp = open_loop_thread(inst.dns, socks, qgen.fork(seed, "tls-udp"), rate, p.tls_s, None);
+    let (d, h) = tokio::join!(
+        tls::dot(
+            dot,
+            p.tls_clients,
+            p.tls_rate_qps,
+            p.tls_s,
+            p.tls_reconnect_every,
+            qgen,
+            seed
+        ),
+        tls::doh(
+            &url,
+            p.tls_clients,
+            p.tls_rate_qps,
+            p.tls_s,
+            p.tls_reconnect_every,
+            qgen,
+            seed
+        ),
+    );
+    let udp = joined(udp, "UDP").await?;
+    let (d, h) = (d?, h?);
+    Ok((
+        udp,
+        TlsResult {
+            dot: transport(&d),
+            doh: transport(&h),
+        },
+        served(&d.rec) + served(&h.rec),
+    ))
+}
+
+async fn run_once(
+    args: &RunArgs,
+    p: &Profile,
+    inputs: &Inputs,
+    mix: &Mix,
+    rep: usize,
+    work: &Path,
+) -> Result<RunResult> {
+    let tck = procstat::clk_tck();
+    let sampler = Sampler::start(Duration::from_millis(250));
+    sampler.track("harness", std::process::id());
+    let mut r = RunResult {
+        repeat: rep,
+        started_unix_s: api::now_us() / 1_000_000,
+        ..RunResult::default()
+    };
+    let mut marks: Vec<(String, u64, u64, Option<DnsFigures>)> = Vec::new();
+    let mut answered: u64 = 0;
+    let socks = load::bind_clients(p.clients, 0)?;
+    let qgen = QueryGen::new(inputs, mix, args.seed, &format!("load-{rep}"));
+    let rate = args.rate.unwrap_or(p.rate_qps);
+
+    // 0. control: the same generator and sockets against the harness's own responder, before
+    // core or an edge runs.
+    if p.control_s > 0.0 {
+        let echo = load::Echo::start()?;
+        let from = sampler.now_ms();
+        let h = open_loop_thread(
+            echo.addr,
+            &socks,
+            qgen.fork(args.seed, &format!("control-{rep}")),
+            rate,
+            p.control_s,
+            None,
+        );
+        let rec = joined(h, "control").await?;
+        marks.push((
+            "control".into(),
+            from,
+            sampler.now_ms(),
+            Some(report::dns_figures(&rec)),
+        ));
+    }
+
+    let mut inst = setup(args, p, work, &sampler).await?;
+    let mut probers = Vec::new();
+    for e in &inst.edges {
+        probers.push(Prober::new(e.dns).await?);
+    }
+    let prober = probers.first().ok_or_else(|| anyhow!("no edge"))?;
+
+    // Every edge answers (allowed names go upstream) before any list is in.
+    let first = inputs.popular.first().cloned().unwrap_or_default();
+    for pr in &probers {
+        until(
+            "the edges' listeners",
+            Duration::from_secs(300),
+            Duration::from_millis(100),
+            || {
+                let n = first.clone();
+                async move { pr.is(&n, Outcome::NoError).await }
+            },
+        )
+        .await?;
+    }
+
+    // 1. import
+    let from = sampler.now_ms();
+    r.import = import(&inst, inputs, prober).await?;
+    // The other edges on the imported policy too, before the loads start.
+    let hot_probe = inputs.hot_blocked.first().cloned().unwrap_or_default();
+    for pr in probers.iter().skip(1) {
+        until(
+            "every edge on the imported policy",
+            Duration::from_secs(300),
+            Duration::from_millis(100),
+            || {
+                let n = hot_probe.clone();
+                async move { pr.is(&n, Outcome::Blocked).await }
+            },
+        )
+        .await?;
+    }
+    marks.push(("import".into(), from, sampler.now_ms(), None));
+
+    // 2. warmup, steady
+    let w = joined(
+        open_loop_thread(
+            inst.dns,
+            &socks,
+            qgen.fork(args.seed, &format!("warmup-{rep}")),
+            rate,
+            p.warmup_s,
+            None,
+        ),
+        "warmup",
+    )
+    .await?;
+    answered += served(&w);
+    let from = sampler.now_ms();
+    let rec = joined(
+        open_loop_thread(
+            inst.dns,
+            &socks,
+            qgen.fork(args.seed, &format!("steady-{rep}")),
+            rate,
+            p.steady_s,
+            None,
+        ),
+        "steady",
+    )
+    .await?;
+    let to = sampler.now_ms();
+    answered += served(&rec);
+    marks.push(("steady".into(), from, to, Some(report::dns_figures(&rec))));
+    let steady_core_cores = procstat::window(&sampler.snapshot(), from, to, tck)
+        .procs
+        .get("core")
+        .map_or(0.0, |w| w.cpu_mean);
+
+    // 3. tls
+    if p.tls_s > 0.0 {
+        let from = sampler.now_ms();
+        let seed = args.seed.wrapping_add(u64::try_from(rep).unwrap_or(0));
+        match tls_phase(&inst, p, &socks, &qgen, seed, rate, &first).await {
+            Ok((udp, t, tls_served)) => {
+                answered += served(&udp) + tls_served;
+                marks.push((
+                    "tls".into(),
+                    from,
+                    sampler.now_ms(),
+                    Some(report::dns_figures(&udp)),
+                ));
+                r.tls = Some(t);
+            }
+            Err(e) => r.errors.push(format!("tls: {e:#}")),
+        }
+    }
+
+    // 4. churn
+    let from = sampler.now_ms();
+    let stop = Arc::new(AtomicBool::new(false));
+    let load_start = Instant::now();
+    let churn_load = open_loop_thread(
+        inst.dns,
+        &socks,
+        qgen.fork(args.seed, &format!("churn-{rep}")),
+        rate,
+        3600.0,
+        Some(stop.clone()),
+    );
+    let mut hot = inputs.hot.names.clone();
+    let cold: HashSet<String> = inputs.cold.names.iter().cloned().collect();
+    let mut windows = Vec::new();
+    {
+        let cx = ChangeCtx {
+            inst: &inst,
+            probers: &probers,
+            sampler: &sampler,
+            tck,
+            steady_core_cores,
+        };
+        for k in 0..p.churn_changes {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let n = p.churn_rules;
+            let add = &inputs.churn_pool
+                [(k * n).min(inputs.churn_pool.len())..((k + 1) * n).min(inputs.churn_pool.len())];
+            let remove = &inputs.churn_remove
+                [(k * n).min(inputs.churn_remove.len())..((k + 1) * n).min(inputs.churn_remove.len())];
+            let base_ms = ms_since(load_start);
+            let c = change(&cx, k, &mut hot, add, remove, &cold).await;
+            if let (Some(from_ms), Some(total)) = (c.committed_at_ms, c.total_ms) {
+                // Load-relative window: the commit to one second after the last edge applied it.
+                windows.push((k, base_ms + from_ms, base_ms + total + 1000.0));
+            }
+            if let Some(e) = &c.error {
+                r.errors.push(format!("change {k}: {e}"));
+            }
+            r.changes.push(c);
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop.store(true, Ordering::Relaxed);
+    let rec = joined(churn_load, "churn").await?;
+    let to = sampler.now_ms();
+    answered += served(&rec);
+    for (k, f, t) in windows {
+        let during: Vec<load::Sample> = rec
+            .samples
+            .iter()
+            .filter(|s| f64::from(s.at_ms) >= f && f64::from(s.at_ms) <= t)
+            .copied()
+            .collect();
+        if let Some(c) = r.changes.get_mut(k) {
+            c.during_activation = Some(report::latency(during.iter()));
+        }
+    }
+    marks.push(("churn".into(), from, to, Some(report::dns_figures(&rec))));
+
+    // 5. restart
+    let mut records_before_restart = 0.0;
+    if p.restart {
+        let from = sampler.now_ms();
+        let stop = Arc::new(AtomicBool::new(false));
+        let restart_load = open_loop_thread(
+            inst.dns,
+            &socks,
+            qgen.fork(args.seed, &format!("restart-{rep}")),
+            rate,
+            3600.0,
+            Some(stop.clone()),
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        records_before_restart = log_records(&inst.api).await;
+        let mut res = Restart::default();
+        if let Some(mut c) = inst.core.take() {
+            res.stop_ms = stop_child(&mut c, Duration::from_secs(60)).await.as_secs_f64() * 1000.0;
+        }
+        let t = Instant::now();
+        inst.start_core(&sampler).await?;
+        res.start_ms = ms_since(t);
+        let (api, id) = (inst.api.clone(), inst.edge_id.clone());
+        let online = until(
+            "the edge back online",
+            Duration::from_secs(120),
+            Duration::from_millis(50),
+            || {
+                let (api, id) = (api.clone(), id.clone());
+                async move {
+                    api.get(&format!("/edges/{id}/status"))
+                        .await
+                        .is_ok_and(|v| v["online"].as_bool() == Some(true))
+                }
+            },
+        )
+        .await;
+        match online {
+            Ok(()) => res.edge_online_ms = Some(ms_since(t)),
+            Err(e) => r.errors.push(format!("restart: {e:#}")),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        stop.store(true, Ordering::Relaxed);
+        let rec = joined(restart_load, "restart").await?;
+        let to = sampler.now_ms();
+        answered += served(&rec);
+        marks.push(("restart".into(), from, to, Some(report::dns_figures(&rec))));
+        r.restart = Some(res);
+    }
+
+    // 6. saturate
+    let from = sampler.now_ms();
+    let csocks = load::bind_clients(p.saturate_concurrency, 100)?;
+    let (target, g, secs) = (inst.dns, qgen.fork(args.seed, "saturate"), p.saturate_s);
+    let seed = args.seed.wrapping_add(u64::try_from(rep).unwrap_or(0));
+    let rec = tokio::task::spawn_blocking(move || load::closed_loop(target, &csocks, &g, seed, secs))
+        .await
+        .map_err(|e| anyhow!("saturate load: {e}"))?;
+    let to = sampler.now_ms();
+    answered += served(&rec);
+    marks.push(("saturate".into(), from, to, Some(report::dns_figures(&rec))));
+
+    // 7. drain. The edge's own counts (queries, dropped log records) reach core only in its
+    // heartbeat, every 30 s: the drain also waits for the first heartbeat sent after the load
+    // ended, seen as a change in the edge's query count, so the counts read below are final.
+    let from = sampler.now_ms();
+    let t = Instant::now();
+    let edge_queries = |a: Core| async move { a.metric_sum("picket_queries_total").await.ok() };
+    let q_at_end = edge_queries(inst.api.clone()).await;
+    let mut heartbeat = false;
+    let mut last = log_records(&inst.api).await;
+    let mut last_change = Instant::now();
+    loop {
+        let quiet = last_change.elapsed().as_secs_f64() >= p.drain_quiet_s;
+        let waited = t.elapsed().as_secs_f64();
+        if waited >= p.drain_max_s || (quiet && (heartbeat || waited >= HEARTBEAT_WAIT_S)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = log_records(&inst.api).await;
+        if now > last {
+            last = now;
+            last_change = Instant::now();
+        }
+        if !heartbeat {
+            heartbeat = edge_queries(inst.api.clone()).await != q_at_end;
+        }
+    }
+    if !heartbeat {
+        r.errors.push(format!(
+            "drain: no edge heartbeat within {HEARTBEAT_WAIT_S} s of the load's end; the edge's \
+             dropped-record count may be stale"
+        ));
+    }
+    r.drain = Drain {
+        secs: last_change.duration_since(t).as_secs_f64(),
+        log_records: records_before_restart + last,
+        answered,
+    };
+    marks.push(("drain".into(), from, sampler.now_ms(), None));
+
+    r.core_metrics = inst
+        .api
+        .metrics(&[
+            "picket_job_ms",
+            "picket_log_",
+            "picket_logs_dropped",
+            "picket_queries_total",
+            "picket_cache_",
+            "picket_spool_",
+            "picket_queue_depth",
+            "picket_heavy_jobs",
+            "picket_jobs_dropped",
+            "picket_bundle_",
+            "picket_convergence_lag",
+            "picket_core_",
+            "picket_db_bytes",
+            "picket_latency_us_count",
+            "picket_latency_us_sum",
+        ])
+        .await
+        .unwrap_or_default();
+    // Histogram buckets are bulky; the sums and counts stay.
+    r.core_metrics.retain(|k, _| !k.contains("_bucket"));
+    (r.core_data_bytes, r.core_data) = procstat::dir_sizes(&inst.core_dir);
+    if let Some(e) = inst.edges.first() {
+        (r.edge_data_bytes, r.edge_data) = procstat::dir_sizes(&e.dir);
+    }
+    let samples = sampler.snapshot();
+    // The processes' high-water marks at the end of the run.
+    let end = sampler.now_ms();
+    marks.push(("run".into(), 0, end, None));
+    r.phases = marks
+        .into_iter()
+        .map(|(n, f, t, d)| phase(&n, f, t, &samples, tck, d))
+        .collect();
+    r.timeline = timeline(&samples, tck);
+    for e in &mut inst.edges {
+        if let Some(mut c) = e.child.take() {
+            stop_child(&mut c, Duration::from_secs(30)).await;
+        }
+    }
+    if let Some(mut c) = inst.core.take() {
+        stop_child(&mut c, Duration::from_secs(60)).await;
+    }
+    r.upstream_answered = inst.upstream.answered.load(Ordering::Relaxed);
+    Ok(r)
+}
+
+/// Queries the edge answered other than with REFUSED (refused ones aren't logged).
+fn served(r: &load::Recorded) -> u64 {
+    r.samples
+        .iter()
+        .filter(|s| s.outcome != Outcome::Timeout && s.outcome != Outcome::Refused)
+        .count()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+/// One row per second of the run. CPU follows each name across restarts (summed per pid), and
+/// foreign CPU is the machine's busy time less every tracked process's.
+fn timeline(samples: &[procstat::Sample], tck: f64) -> Vec<[f64; 6]> {
+    let s: Vec<&procstat::Sample> = samples.iter().collect();
+    let mut names: Vec<&String> = s.iter().flat_map(|x| x.procs.keys()).collect();
+    names.sort();
+    names.dedup();
+    let cpu_of: BTreeMap<&str, Vec<Option<u64>>> = names
+        .iter()
+        .map(|n| (n.as_str(), procstat::continuous(&s, n, |p| p.cpu_ticks)))
+        .collect();
+    let at = |v: &[Option<u64>], i: usize| v.get(i).copied().flatten().unwrap_or(0);
+    let ours: Vec<u64> = (0..s.len())
+        .map(|i| cpu_of.values().map(|v| at(v, i)).sum())
+        .collect();
+    let mut out = Vec::new();
+    let mut prev: Option<usize> = None;
+    for (i, a) in s.iter().enumerate() {
+        let Some(j) = prev else {
+            prev = Some(i);
+            continue;
+        };
+        let Some(b) = s.get(j) else { continue };
+        if a.t_ms.saturating_sub(b.t_ms) < 1000 {
+            continue;
+        }
+        let dt = ms_to_s(a.t_ms - b.t_ms);
+        let rate = |now: u64, then: u64| to_f64(now.saturating_sub(then)) / tck / dt;
+        let cpu = |k: &str| cpu_of.get(k).map_or(0.0, |v| rate(at(v, i), at(v, j)));
+        let rss = |k: &str| a.procs.get(k).map_or(0.0, |x| to_f64(x.rss_kib) / 1024.0);
+        let ours_cpu = rate(
+            ours.get(i).copied().unwrap_or(0),
+            ours.get(j).copied().unwrap_or(0),
+        );
+        let machine = rate(a.busy_ticks, b.busy_ticks);
+        let r2 = |x: f64| (x * 100.0).round() / 100.0;
+        out.push([
+            r2(ms_to_s(a.t_ms)),
+            r2(cpu("core")),
+            r2(cpu("edge")),
+            r2(rss("core")),
+            r2(rss("edge")),
+            r2((machine - ours_cpu).max(0.0)),
+        ]);
+        prev = Some(i);
+    }
+    out
+}
+
+fn add(m: &mut RunMetrics, k: &str, v: f64, b: Better, unit: &str) {
+    if v.is_finite() {
+        m.insert(k.to_string(), (v, b, unit.to_string()));
+    }
+}
+
+fn med(mut v: Vec<f64>) -> f64 {
+    v.retain(|x| x.is_finite());
+    v.sort_by(f64::total_cmp);
+    match v.len() {
+        0 => f64::NAN,
+        n if n % 2 == 1 => v[n / 2],
+        n => (v[n / 2 - 1] + v[n / 2]) / 2.0,
+    }
+}
+
+/// The DNS figures of a load as metrics under `prefix`: latency percentiles (`lat`), answered
+/// rate (`qps`), and the answers that weren't the expected ones.
+fn dns_metrics(m: &mut RunMetrics, prefix: &str, d: &DnsFigures, lat: Better, qps: Better) {
+    use Better::{Info, Lower};
+    let l = &d.latency;
+    for (k, v) in [
+        ("p50", l.p50_us),
+        ("p90", l.p90_us),
+        ("p99", l.p99_us),
+        ("p999", l.p999_us),
+    ] {
+        add(m, &format!("{prefix}.{k}"), f64::from(v), lat, "µs");
+    }
+    add(m, &format!("{prefix}.max"), f64::from(l.max_us), Info, "µs");
+    add(m, &format!("{prefix}.answered_qps"), d.answered_qps, qps, "q/s");
+    add(
+        m,
+        &format!("{prefix}.refused"),
+        to_f64(d.refused),
+        Lower,
+        "queries",
+    );
+    add(
+        m,
+        &format!("{prefix}.send_lag_p99"),
+        f64::from(d.send_lag_p99_us),
+        Info,
+        "µs",
+    );
+    add(
+        m,
+        &format!("{prefix}.timeouts"),
+        to_f64(l.timeouts),
+        Lower,
+        "queries",
+    );
+    add(
+        m,
+        &format!("{prefix}.unexpected"),
+        to_f64(d.unexpected.values().sum::<u64>()),
+        Lower,
+        "queries",
+    );
+}
+
+/// A slowest-edge interval is known only when every edge has an attributed interval.
+fn complete_max(values: &[Option<f64>]) -> Option<f64> {
+    let complete: Option<Vec<f64>> = values.iter().copied().collect();
+    complete?.into_iter().reduce(f64::max)
+}
+
+/// One of a change's stages.
+type Stage = fn(&Change) -> Option<f64>;
+
+/// One run's figures as named metrics (the names reports and comparisons use).
+pub fn metrics(r: &RunResult) -> RunMetrics {
+    use Better::{Higher, Info, Lower};
+    let mut m = RunMetrics::new();
+    let ph = |n: &str| r.phases.iter().find(|p| p.name == n);
+    add(
+        &mut m,
+        "import.effective_s",
+        r.import.effective_ms / 1000.0,
+        Lower,
+        "s",
+    );
+    for (f, v) in &r.import.ingested_ms {
+        add(&mut m, &format!("import.ingested_s.{f}"), v / 1000.0, Lower, "s");
+    }
+    for (b, v) in &r.import.published_ms {
+        add(&mut m, &format!("import.published_s.{b}"), v / 1000.0, Lower, "s");
+    }
+    // The control load: the harness's own floor, for reading the others (never a regression).
+    if let Some(d) = ph("control").and_then(|p| p.dns.as_ref()) {
+        let l = &d.latency;
+        for (k, v) in [("p50", l.p50_us), ("p99", l.p99_us), ("p999", l.p999_us)] {
+            add(&mut m, &format!("control.dns.{k}"), f64::from(v), Info, "µs");
+        }
+        add(
+            &mut m,
+            "control.dns.send_lag_p99",
+            f64::from(d.send_lag_p99_us),
+            Info,
+            "µs",
+        );
+        add(
+            &mut m,
+            "control.dns.timeouts",
+            to_f64(l.timeouts),
+            Info,
+            "queries",
+        );
+    }
+    for name in ["import", "steady", "tls", "churn", "restart", "saturate", "drain"] {
+        let Some(p) = ph(name) else { continue };
+        // Core and every edge (`edge`, `edge-2`, …).
+        for (proc, w) in p
+            .resources
+            .procs
+            .iter()
+            .filter(|(k, _)| k.as_str() == "core" || k.starts_with("edge"))
+        {
+            add(
+                &mut m,
+                &format!("{name}.{proc}.cpu_mean"),
+                w.cpu_mean,
+                Lower,
+                "cores",
+            );
+            add(
+                &mut m,
+                &format!("{name}.{proc}.cpu_peak_1s"),
+                w.cpu_peak_1s,
+                Lower,
+                "cores",
+            );
+            add(
+                &mut m,
+                &format!("{name}.{proc}.rss_peak"),
+                w.rss_peak_mib,
+                Lower,
+                "MiB",
+            );
+            add(&mut m, &format!("{name}.{proc}.write"), w.write_mib, Lower, "MiB");
+        }
+        add(
+            &mut m,
+            &format!("{name}.foreign_cpu"),
+            p.resources.foreign_cpu_mean,
+            Info,
+            "cores",
+        );
+        if let Some(d) = &p.dns {
+            let (lat_b, q_b) = if name == "saturate" {
+                (Info, Higher)
+            } else {
+                (Lower, Info)
+            };
+            dns_metrics(&mut m, &format!("{name}.dns"), d, lat_b, q_b);
+            if name == "steady" {
+                for (k, s) in &d.by_kind {
+                    add(
+                        &mut m,
+                        &format!("steady.dns.{k}.p50"),
+                        f64::from(s.p50_us),
+                        Lower,
+                        "µs",
+                    );
+                    add(
+                        &mut m,
+                        &format!("steady.dns.{k}.p99"),
+                        f64::from(s.p99_us),
+                        Lower,
+                        "µs",
+                    );
+                }
+            }
+        }
+    }
+    if let Some(t) = &r.tls {
+        for (k, x) in [("dot", &t.dot), ("doh", &t.doh)] {
+            dns_metrics(&mut m, &format!("tls.{k}"), &x.dns, Lower, Info);
+            add(
+                &mut m,
+                &format!("tls.{k}.connect_p50"),
+                f64::from(x.connect_p50_us),
+                Lower,
+                "µs",
+            );
+            add(
+                &mut m,
+                &format!("tls.{k}.connect_p99"),
+                f64::from(x.connect_p99_us),
+                Lower,
+                "µs",
+            );
+            add(
+                &mut m,
+                &format!("tls.{k}.connect_errors"),
+                to_f64(x.connect_errors),
+                Lower,
+                "connections",
+            );
+        }
+    }
+    if let Some(p) = ph("run") {
+        for (proc, w) in p
+            .resources
+            .procs
+            .iter()
+            .filter(|(k, _)| k.as_str() == "core" || k.starts_with("edge"))
+        {
+            add(&mut m, &format!("run.{proc}.hwm"), w.hwm_mib, Lower, "MiB");
+            add(&mut m, &format!("run.{proc}.write"), w.write_mib, Lower, "MiB");
+        }
+    }
+    let ok: Vec<&Change> = r.changes.iter().filter(|c| c.error.is_none()).collect();
+    let field = |f: &dyn Fn(&Change) -> Option<f64>| med(ok.iter().filter_map(|c| f(c)).collect());
+    let stages: [(&str, Stage); 9] = [
+        ("total", |c| c.total_ms),
+        ("save", |c| Some(c.save_ms)),
+        ("ingest", |c| c.ingest_ms),
+        ("debounce", |c| c.debounce_ms),
+        ("lane_wait", |c| c.lane_wait_ms),
+        ("build", |c| c.build_ms),
+        ("commit", |c| c.commit_ms),
+        ("config", |c| c.config_ms),
+        ("apply", |c| c.apply_ms),
+    ];
+    for (k, f) in stages {
+        add(&mut m, &format!("churn.change.{k}"), field(&f), Lower, "ms");
+    }
+    // Several edges: the slowest edge's apply and config, how far apart the edges took the
+    // version, and what publishing to all of them cost core.
+    if ok.iter().any(|c| c.edge_effective_ms.len() > 1) {
+        add(
+            &mut m,
+            "churn.change.apply_last",
+            field(&|c| complete_max(&c.edge_apply_ms)),
+            Lower,
+            "ms",
+        );
+        add(
+            &mut m,
+            "churn.change.config_last",
+            field(&|c| complete_max(&c.edge_config_ms)),
+            Lower,
+            "ms",
+        );
+        add(
+            &mut m,
+            "churn.change.apply_spread",
+            field(&|c| {
+                let v = &c.edge_effective_ms;
+                let hi = v.iter().copied().reduce(f64::max)?;
+                let lo = v.iter().copied().reduce(f64::min)?;
+                Some(hi - lo)
+            }),
+            Lower,
+            "ms",
+        );
+        add(
+            &mut m,
+            "churn.change.fanout_core_cpu",
+            field(&|c| c.fanout_core_cpu_ms),
+            Lower,
+            "ms",
+        );
+        add(
+            &mut m,
+            "churn.change.fanout_core_excess",
+            field(&|c| c.fanout_core_excess_ms),
+            Lower,
+            "ms",
+        );
+    }
+    add(
+        &mut m,
+        "churn.activation.dns.p99",
+        med(ok
+            .iter()
+            .filter_map(|c| c.during_activation.as_ref().map(|l| f64::from(l.p99_us)))
+            .collect()),
+        Lower,
+        "µs",
+    );
+    add(
+        &mut m,
+        "churn.change.failed",
+        to_f64(u64::try_from(r.changes.len() - ok.len()).unwrap_or(u64::MAX)),
+        Lower,
+        "changes",
+    );
+    if let Some(x) = &r.restart {
+        add(&mut m, "restart.core_stop", x.stop_ms, Lower, "ms");
+        add(&mut m, "restart.core_start", x.start_ms, Lower, "ms");
+        add(
+            &mut m,
+            "restart.edge_online",
+            x.edge_online_ms.unwrap_or(f64::NAN),
+            Lower,
+            "ms",
+        );
+    }
+    add(&mut m, "drain.secs", r.drain.secs, Lower, "s");
+    // The edge's own count of log records it dropped, from its first heartbeat after the load
+    // (the edge drops when its 10,000-record buffer is full, which the saturate phase's rate
+    // can do).
+    let dropped: f64 = r
+        .core_metrics
+        .iter()
+        .filter(|(k, _)| k.starts_with("picket_logs_dropped"))
+        .map(|(_, v)| v)
+        .sum();
+    add(&mut m, "drain.edge_logs_dropped", dropped, Lower, "records");
+    if r.drain.answered > 0 {
+        add(
+            &mut m,
+            "drain.logged_ratio",
+            r.drain.log_records / to_f64(r.drain.answered),
+            Info,
+            "ratio",
+        );
+    }
+    add(
+        &mut m,
+        "end.core_data",
+        to_f64(r.core_data_bytes) / 1_048_576.0,
+        Lower,
+        "MiB",
+    );
+    add(
+        &mut m,
+        "end.edge_data",
+        to_f64(r.edge_data_bytes) / 1_048_576.0,
+        Lower,
+        "MiB",
+    );
+    m
+}
+
+fn summary_of(meta: Meta, runs: &[RunResult]) -> Summary {
+    let per: Vec<RunMetrics> = runs.iter().map(metrics).collect();
+    let mut contended = Vec::new();
+    for r in runs {
+        for p in &r.phases {
+            if p.contended && p.name != "run" {
+                contended.push(format!(
+                    "run-{}/{} ({:.2} cores)",
+                    r.repeat, p.name, p.resources.foreign_cpu_mean
+                ));
+            }
+        }
+    }
+    Summary {
+        meta,
+        runs: runs.len(),
+        contended,
+        metrics: report::summarize(&per),
+    }
+}
+
+fn write_summary(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
+    std::fs::write(dir.join("summary.json"), serde_json::to_vec_pretty(s)?)?;
+    let m = &s.meta;
+    let mut md = format!("# Workload baseline: {}\n\n", m.label);
+    md.push_str(&format!(
+        "- harness: {} (rev {}), inputs {} seed {}, profile `{}`, {} run(s)\n",
+        m.harness,
+        m.harness_rev.as_deref().unwrap_or("unknown"),
+        m.generator,
+        m.seed,
+        m.profile.name,
+        s.runs
+    ));
+    md.push_str(&format!(
+        "- build: commit {}; {}\n- picket-core: `{}` sha256 {}\n- picket-edge: `{}` sha256 {}\n",
+        m.commit.as_deref().unwrap_or("unknown"),
+        if m.build.is_empty() {
+            "build not recorded"
+        } else {
+            &m.build
+        },
+        m.core.version,
+        &m.core.sha256[..16.min(m.core.sha256.len())],
+        m.edge.version,
+        &m.edge.sha256[..16.min(m.edge.sha256.len())]
+    ));
+    md.push_str(&format!(
+        "- machine: {} × {} ({}), {} MiB RAM, kernel {}, cgroup cpu.max {}, memory.max {}\n",
+        m.machine.cpus,
+        m.machine.cpu_model,
+        m.machine.arch,
+        m.machine.mem_total_mib,
+        m.machine.kernel,
+        m.machine.cgroup_cpu_max.as_deref().unwrap_or("-"),
+        m.machine.cgroup_memory_max.as_deref().unwrap_or("-")
+    ));
+    md.push_str("- inputs:\n");
+    for i in &m.inputs {
+        md.push_str(&format!(
+            "  - {} ({}, {} rules, {} bytes) sha256 {}\n",
+            i.feed, i.format, i.rules, i.bytes, i.sha256
+        ));
+    }
+    md.push_str("- load average (1 min) at each phase's start → end:\n");
+    for r in runs {
+        let mut parts = Vec::new();
+        for p in r.phases.iter().filter(|p| p.name != "run") {
+            parts.push(format!(
+                "{} {:.2}→{:.2} (foreign {:.2})",
+                p.name, p.resources.load1_start, p.resources.load1_end, p.resources.foreign_cpu_mean
+            ));
+        }
+        md.push_str(&format!("  - run-{}: {}\n", r.repeat, parts.join("; ")));
+    }
+    if s.contended.is_empty() {
+        md.push_str("\nNo phase ran with other processes using more than 0.25 cores on average.\n\n");
+    } else {
+        md.push_str(&format!(
+            "\n**Contended:** {} phase window(s) ran with other processes using more than 0.25 cores on average: {}. \
+             Treat their figures as upper bounds and prefer a rerun on a quiet machine.\n\n",
+            s.contended.len(),
+            s.contended.join(", ")
+        ));
+    }
+    let errors: Vec<String> = runs
+        .iter()
+        .flat_map(|r| r.errors.iter().map(move |e| format!("run-{}: {e}", r.repeat)))
+        .collect();
+    if !errors.is_empty() {
+        md.push_str("**Errors:**\n\n");
+        for e in errors {
+            md.push_str(&format!("- {e}\n"));
+        }
+        md.push('\n');
+    }
+    md.push_str(&report::markdown_table(&s.metrics));
+    std::fs::write(dir.join("summary.md"), md)?;
+    Ok(())
+}
+
+fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
+    let mut runs = Vec::new();
+    for e in std::fs::read_dir(dir)?.filter_map(Result::ok) {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("run-") && n.ends_with(".json") {
+            runs.push(serde_json::from_str::<RunResult>(&std::fs::read_to_string(
+                e.path(),
+            )?)?);
+        }
+    }
+    runs.sort_by_key(|r| r.repeat);
+    Ok(runs)
+}
+
+pub fn summarize_dir(dir: &Path) -> Result<()> {
+    let s: Summary = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json"))?)?;
+    let runs = read_runs(dir)?;
+    let s = summary_of(s.meta, &runs);
+    write_summary(dir, &s, &runs)
+}
+
+pub async fn run(args: RunArgs) -> Result<()> {
+    let p = profile(&args.profile)?;
+    std::fs::create_dir_all(&args.out)?;
+    let work_root = args.work_dir.clone().unwrap_or_else(|| args.out.join("work"));
+    let mix = Mix::default();
+    let churn = p.churn_changes * p.churn_rules;
+    eprintln!("generating inputs (seed {})", args.seed);
+    let inputs = feedgen::generate(
+        args.seed,
+        p.hot_rules,
+        p.cold_rules,
+        p.allow_rules,
+        p.popular_names,
+        churn,
+    );
+    let input_files = [&inputs.hot, &inputs.cold, &inputs.allow]
+        .iter()
+        .map(|f| {
+            let body = f.render();
+            InputFile {
+                feed: f.id.into(),
+                format: f.format.into(),
+                rules: f.names.len(),
+                bytes: body.len(),
+                sha256: hex(&sha2::Sha256::digest(body.as_bytes())),
+            }
+        })
+        .collect();
+    let meta = Meta {
+        harness: HARNESS.into(),
+        harness_rev: args.harness_rev.clone(),
+        generator: feedgen::GENERATOR.into(),
+        label: args.label.clone(),
+        commit: args.commit.clone(),
+        build: args.build.clone(),
+        core: binary(&args.core_bin).await?,
+        edge: binary(&args.edge_bin).await?,
+        profile: p.clone(),
+        seed: args.seed,
+        mix: serde_json::to_value(&mix)?,
+        inputs: input_files,
+        machine: procstat::machine(),
+    };
+    for rep in args.repeat_start..args.repeat_start + args.repeat {
+        let work = work_root.join(format!("run-{rep}"));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work)?;
+        eprintln!("run {rep}: {}", work.display());
+        let (l1, _, _) = procstat::loadavg();
+        let r = run_once(&args, &p, &inputs, &mix, rep, &work).await;
+        let (l2, _, _) = procstat::loadavg();
+        match r {
+            Ok(r) => {
+                eprintln!(
+                    "run {rep}: import {:.1}s, steady p99 {} µs, load average {l1:.2}→{l2:.2}{}",
+                    r.import.effective_ms / 1000.0,
+                    r.phases
+                        .iter()
+                        .find(|p| p.name == "steady")
+                        .and_then(|p| p.dns.as_ref())
+                        .map_or(0, |d| d.latency.p99_us),
+                    if r.errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} error(s)", r.errors.len())
+                    }
+                );
+                std::fs::write(args.out.join(format!("run-{rep}.json")), serde_json::to_vec(&r)?)?;
+            }
+            Err(e) => {
+                eprintln!("run {rep} failed: {e:#} (data kept in {})", work.display());
+                return Err(e);
+            }
+        }
+        if !args.keep_work {
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+    if !args.keep_work {
+        let _ = std::fs::remove_dir(&work_root);
+    }
+    // Every run in the directory, earlier invocations' included.
+    let all = read_runs(&args.out)?;
+    let s = summary_of(meta, &all);
+    write_summary(&args.out, &s, &all)?;
+    eprintln!(
+        "wrote {} ({} runs)",
+        args.out.join("summary.md").display(),
+        all.len()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slowest_edge_requires_all_edge_timings() {
+        assert_eq!(complete_max(&[Some(10.0), None, Some(20.0)]), None);
+        assert_eq!(complete_max(&[Some(10.0), Some(30.0), Some(20.0)]), Some(30.0));
+        assert_eq!(complete_max(&[None]), None);
+        assert_eq!(complete_max(&[]), None);
+    }
+
+    #[test]
+    fn configuration_uses_the_api_fields_exposed_by_each_binary() {
+        for (bundle, profile, purpose, upstream) in [
+            (
+                json!({"action": "allow"}),
+                json!({"upstream": "cloudflare"}),
+                "action",
+                "upstream",
+            ),
+            (
+                json!({"purpose": "allow"}),
+                json!({"upstream_group": "cloudflare"}),
+                "purpose",
+                "upstream_group",
+            ),
+        ] {
+            assert_eq!(compatible_field(&bundle, "purpose", "action").unwrap(), purpose);
+            assert_eq!(
+                compatible_field(&profile, "upstream_group", "upstream").unwrap(),
+                upstream
+            );
+        }
+        assert!(compatible_field(&json!({}), "purpose", "action").is_err());
+        assert!(compatible_field(&json!({}), "upstream_group", "upstream").is_err());
+    }
+
+    #[test]
+    fn build_lines_are_read_from_core_log() {
+        let log = concat!(
+            "2026-11-29T12:00:00.100000Z  INFO picket_core::compiler::build: bundle build started bundle=bench-block mode=incremental\n",
+            "2026-11-29T12:00:00.150000Z  INFO picket_core::compiler::build: bundle build started bundle=other mode=full\n",
+            "2026-11-29T12:00:00.200000Z  INFO picket_core::feeds: feed run stored feed=bench-hot\n",
+            // A coloured line (no NO_COLOR): the same once the escapes go.
+            "\u{1b}[2m2026-11-29T12:00:00.400000Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[2mpicket_core::compiler::commit\u{1b}[0m\u{1b}[2m:\u{1b}[0m bundle built ",
+            "\u{1b}[3mbundle\u{1b}[0m\u{1b}[2m=\u{1b}[0mbench-block \u{1b}[3mms\u{1b}[0m\u{1b}[2m=\u{1b}[0m300\n",
+        );
+        let t0 = api::parse_ts_us("2026-11-29T12:00:00Z").unwrap();
+        assert_eq!(
+            log_marks(log, "bench-block"),
+            vec![(LogMark::Started, t0 + 100_000), (LogMark::Built, t0 + 400_000)]
+        );
+    }
+
+    fn publication_line(kind: &str, edge: &str, second: u8, id: &str) -> String {
+        format!("1970-01-01T00:00:{second:02}Z INFO core: edge {kind} published edge={edge} config={id}\n")
+    }
+
+    fn delivery_fixture() -> (DeliveryEvidence, DeliveryWindow) {
+        (
+            DeliveryEvidence {
+                publication: Some(api::DeliveryPublication {
+                    kind: api::DeliveryKind::Manifest,
+                    id: "manifest-a".into(),
+                    published_at_us: 3_000_000,
+                }),
+                observed_at_us: Some(4_000_000),
+                answered_at_us: Some(5_000_000),
+                ..DeliveryEvidence::default()
+            },
+            DeliveryWindow {
+                committed_at_us: Some(2_000_000),
+                built_at_us: Some(1_500_000),
+                saved_at_us: 1_000_000,
+                answered_ms: 4000.0,
+            },
+        )
+    }
+
+    #[test]
+    fn later_publications_do_not_retime_an_earlier_edges_answer() {
+        let (mut evidence, window) = delivery_fixture();
+        let log = publication_line("manifest", "edge-a", 3, "config")
+            + &publication_line("manifest", "edge-a", 6, "config")
+            + &publication_line("manifest", "edge-b", 4, "config")
+            + &publication_line("config", "edge-a", 4, "config");
+        assert_eq!(
+            attributed_delivery(&log, "edge-a", &mut evidence, &window),
+            Some(3_000_000)
+        );
+        assert_eq!(evidence.log_publications.len(), 1);
+        assert!(evidence.unavailable.is_none());
+        // A later edge with the same observation has two possible publications before answering.
+        evidence.answered_at_us = Some(7_000_000);
+        assert_eq!(attributed_delivery(&log, "edge-a", &mut evidence, &window), None);
+        assert!(evidence.unavailable.as_deref().unwrap().contains("ambiguous"));
+    }
+
+    #[test]
+    fn unavailable_or_out_of_order_publications_never_report_apply_time() {
+        let log = publication_line("manifest", "edge-a", 3, "config");
+        for case in 0..6 {
+            let (mut evidence, mut window) = delivery_fixture();
+            let source = match case {
+                0 => "",
+                1 => {
+                    evidence.publication = None;
+                    &log
+                }
+                2 => {
+                    evidence.publication.as_mut().unwrap().published_at_us = 6_000_000;
+                    &log
+                }
+                3 => {
+                    evidence.observed_at_us = Some(6_000_000);
+                    &log
+                }
+                4 => {
+                    window.answered_ms = 1000.0;
+                    &log
+                }
+                5 => {
+                    evidence.observed_at_us = Some(2_500_000);
+                    &log
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                attributed_delivery(source, "edge-a", &mut evidence, &window),
+                None,
+                "case {case}"
+            );
+            assert!(evidence.unavailable.is_some(), "case {case}");
+        }
+    }
+
+    #[test]
+    fn legacy_publications_must_match_the_observed_config_identity() {
+        let (mut evidence, window) = delivery_fixture();
+        let publication = evidence.publication.as_mut().unwrap();
+        publication.kind = api::DeliveryKind::Config;
+        publication.id = "0123456789abcdef0123456789abcdef".into();
+        let log = publication_line("config", "edge-a", 3, "config-b");
+        assert_eq!(attributed_delivery(&log, "edge-a", &mut evidence, &window), None);
+        assert!(
+            evidence
+                .unavailable
+                .as_deref()
+                .unwrap()
+                .contains("different config")
+        );
+        evidence.unavailable = None;
+        let log = publication_line("config", "edge-a", 3, "0123456789abcdef");
+        assert_eq!(
+            attributed_delivery(&log, "edge-a", &mut evidence, &window),
+            Some(3_000_000)
+        );
+    }
+
+    #[test]
+    fn a_profile_an_older_harness_wrote_still_reads() {
+        let mut v = serde_json::to_value(profile("quick").unwrap()).unwrap();
+        for k in [
+            "edges",
+            "control_s",
+            "tls_s",
+            "tls_clients",
+            "tls_rate_qps",
+            "tls_reconnect_every",
+        ] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let p: Profile = serde_json::from_value(v).unwrap();
+        assert_eq!(p.edges, 1);
+        assert!(p.tls_s.abs() < 1e-12 && p.control_s.abs() < 1e-12);
+    }
+
+    #[test]
+    fn every_profile_resolves() {
+        for n in ["standard", "quick", "fanout", "tls"] {
+            assert_eq!(profile(n).unwrap().name, n);
+        }
+        assert_eq!(profile("fanout").unwrap().edges, 3);
+        assert!(profile("tls").unwrap().tls_s > 0.0);
+        assert!(profile("nope").is_err());
+    }
+}

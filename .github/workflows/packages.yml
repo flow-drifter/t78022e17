@@ -1,0 +1,368 @@
+name: packages
+# The assembled packages (#166, scripts/check-packages.sh): every artifact built from one commit
+# with a manifest of SHA-256s (A), their contents and the real UI served from the release binary
+# (B), core's install lifecycle on the runner's systemd plus a real reboot in a booted Debian 13
+# (trixie) systemd-nspawn container on the host's Ubuntu kernel covering RequiresMountsFor,
+# picket-accounts, boot ordering, serving, edge DNS filtering and host diagnostic checks (C), and
+# the edge release installed (D) and updated with a test signing key (E1) on both x86_64 and arm64
+# (ubuntu-24.04-arm, which also runs C reboot on Debian 13 arm64). A repackages copies as the next
+# patch version, with both edge releases signed by a key made for the run and compiled into every
+# binary: on a separate runner an enrolled edge filters DNS while core is updated with the edge
+# offline, through the operator's edge update, and while core is rolled back (E2). Every later job
+# checks the artifacts against A's manifest. A failure on main or on the weekly run opens an issue
+# (or comments on the open one), as fuzz.yml does.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'ui/**'
+      - 'browser-extension/**'
+      - 'packaging/**'
+      - 'build-support/**'
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .node-version
+      - scripts/check-packages.sh
+      - scripts/stamp-package-version.py
+      - scripts/package-transitions.py
+      - .github/workflows/packages.yml
+      - '!packaging/docker/**'
+      - '!browser-extension/test/**'
+      - '!browser-extension/playwright.config.ts'
+      - '!browser-extension/vitest.config.ts'
+      - '!**/*.md'
+  # What goes into a package, or how it is built: the UI and the extension (bundled into core),
+  # the edge apps, core's build script and web serving, the lockfile and the toolchains; and what
+  # E2 runs through: core's edge delivery and its releases.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    paths:
+      - 'packaging/**'
+      - 'build-support/**'
+      - 'ui/**'
+      - 'browser-extension/**'
+      - 'apps/picket-edge*/**'
+      - 'crates/picket-api/**'
+      - apps/picket-core/Cargo.toml
+      - apps/picket-core/build.rs
+      - 'apps/picket-core/src/web/**'
+      - 'apps/picket-core/src/edges/**'
+      - 'apps/picket-core/src/edge_api/**'
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .node-version
+      - scripts/check-packages.sh
+      - scripts/stamp-package-version.py
+      - scripts/package-transitions.py
+      - .github/workflows/packages.yml
+      - '!packaging/docker/**'
+      - '!browser-extension/test/**'
+      - '!browser-extension/playwright.config.ts'
+      - '!browser-extension/vitest.config.ts'
+      - '!**/*.md'
+  schedule:
+    - cron: '37 3 * * 3'
+  workflow_dispatch:
+permissions:
+  contents: read
+# bash with pipefail, as in ci.yml and fuzz.yml.
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: packages-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
+  # The pinned cargo-deb (crates.io, --locked).
+  CARGO_DEB_VERSION: 3.8.0
+jobs:
+  assemble:
+    name: Assemble and check contents
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # The distribution the packages are installed on in C, D, E1 and E2 (a VM with systemd, not a
+    # container). Its glibc (2.39) is older than Debian 13's (2.41), which B checks.
+    runs-on: ubuntu-24.04
+    # Build both test versions from one set of release binaries.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Pinned Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+
+      - name: Cargo cache (dependencies and their build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: packages
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo-deb
+        run: cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+
+      - name: minisign (the run's release key for the adjacent pair)
+        run: sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
+
+      - name: A. Assemble from one commit, with the next patch version
+        env:
+          PICKET_PACKAGES_PAIR: '1'
+        run: scripts/check-packages.sh assemble
+
+      - name: B. Contents and the served UI
+        run: scripts/check-packages.sh contents
+
+      - name: Stages left to later work
+        if: ${{ !cancelled() }}
+        run: scripts/check-packages.sh pending
+
+      - name: Upload the artifacts and their manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages
+          path: target/packages
+          retention-days: 7
+          if-no-files-found: error
+
+      # The shipped binary is stripped; these symbols turn its backtraces back into names.
+      - name: Upload core's debug symbols (-dbgsym .ddeb)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: picket-core-dbgsym
+          path: target/packages/deb/*.ddeb
+          retention-days: 30
+          if-no-files-found: error
+
+  core:
+    name: C. Core install lifecycle and reboot
+    needs: assemble
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download the assembled artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: gh run download "$RUN_ID" --name packages --dir target/packages
+
+      - name: C. Install, init, restart, reinstall, remove, purge
+        run: scripts/check-packages.sh core-lifecycle
+
+      - name: Tools for the Debian 13 (trixie) booted container
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends systemd-container mmdebstrap debian-archive-keyring
+
+      - name: C reboot. Real reboot in a Debian 13 (trixie) container
+        run: scripts/check-packages.sh core-reboot
+
+      - name: Keep the evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-evidence-core
+          path: target/packages/evidence
+          retention-days: 30
+          if-no-files-found: ignore
+
+  edge:
+    name: D, E1. Edge install and update
+    needs: assemble
+    # Its own runner: the helper holds CAP_NET_ADMIN and takes the xtables lock, and the edge's
+    # accounts use fixed IDs, so nothing else shares this host.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download the assembled artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: gh run download "$RUN_ID" --name packages --dir target/packages
+
+      - name: minisign (signs the test releases with a key made for this run)
+        run: sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
+
+      - name: D. Install on the debian platform
+        env:
+          PICKET_PACKAGES_REQUIRE_SIGNATURE: '1'
+        run: scripts/check-packages.sh edge-install
+
+      - name: E1. Signed updates, refusal, rollback, interruption, SSD absent
+        env:
+          # Manual and scheduled lifecycle runs exercise the production readiness deadline.
+          PICKET_PACKAGES_FAST_E1: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+        run: scripts/check-packages.sh edge-update
+
+      - name: Keep the evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-evidence-edge
+          path: target/packages/evidence
+          retention-days: 30
+          if-no-files-found: ignore
+
+  edge-arm64:
+    name: D, E1, C reboot. Arm64 packages
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Native arm64 runner: builds and signs the aarch64 edge release in its own cargo invocation,
+    # checks ELF/glibc/NEEDED invariants, builds the arm64 core .deb with embedded UI, runs
+    # edge-install with readiness and allowed/blocked DNS checks, runs E1 updates, and runs
+    # core-reboot in a Debian 13 (trixie) arm64 systemd-nspawn container on the host's kernel.
+    # Runs in parallel with the x86_64 assemble pipeline.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Pinned Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+
+      - name: Cargo cache (dependencies and their build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: packages-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo-deb
+        run: cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+
+      - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign systemd-container mmdebstrap debian-archive-keyring
+
+      - name: A (arm64). Assemble edge release and core .deb
+        run: scripts/check-packages.sh assemble-edge
+
+      - name: D (arm64). Install on the debian platform, readiness and DNS filtering
+        env:
+          PICKET_PACKAGES_EDGE_DNS: '1'
+          PICKET_PACKAGES_REQUIRE_SIGNATURE: '1'
+        run: scripts/check-packages.sh edge-install
+
+      - name: E1 (arm64). Signed updates, refusal, rollback, interruption, SSD absent
+        env:
+          # Manual and scheduled lifecycle runs exercise the production readiness deadline.
+          PICKET_PACKAGES_FAST_E1: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+        run: scripts/check-packages.sh edge-update
+
+      - name: C reboot (arm64). Real reboot in a Debian 13 (trixie) container
+        run: scripts/check-packages.sh core-reboot
+
+      - name: Keep the evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-evidence-edge-arm64
+          path: target/packages/evidence
+          retention-days: 30
+          if-no-files-found: ignore
+
+  transitions:
+    name: E2. Core offline and rollback with an enrolled edge
+    needs: assemble
+    # Its own runner: the edge's accounts use fixed IDs, and the edge and core stay installed
+    # from one step to the next.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download the assembled artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: gh run download "$RUN_ID" --name packages --dir target/packages
+
+      - name: E2. Core updated while the edge is offline, then the operator's edge update
+        run: scripts/check-packages.sh core-offline
+
+      - name: E2. Core rolled back while the edge runs the newer release
+        run: scripts/check-packages.sh core-rollback
+
+      - name: Keep the evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-evidence-transitions
+          path: target/packages/evidence
+          retention-days: 30
+          if-no-files-found: ignore
+
+  report:
+    name: Report a failure on main or the weekly run
+    needs: [assemble, core, edge, edge-arm64, transitions]
+    if: failure() && (github.event_name == 'push' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the packages issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          title="Package checks failed"
+          body="A package stage failed ($EVENT): $RUN_URL (evidence in the packages-evidence-* artifacts)"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

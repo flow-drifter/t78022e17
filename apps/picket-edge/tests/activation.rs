@@ -1,0 +1,11351 @@
+//! Bundle and verdict-set activation end to end (edge.md §3, §10, §13, §17; bundles.md §4–§7;
+//! build-and-test.md §5 "Convergence", "Bundles", "Hot and cold parts", "Verdict caches"): a real
+//! edge against an in-process mock core whose objects bucket serves bundles and verdict sets
+//! built with picket-bundle's writer.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::disallowed_methods,
+    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
+)]
+
+mod bundlekit;
+mod dnsh;
+mod helperkit;
+mod support;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use bundlekit::*;
+use dnsh::*;
+use picket_api::logs::BundleVersion;
+use picket_api::time::Timestamp;
+use picket_bundle::verdict::VerdictKind;
+use picket_edge::service::{self, Options, Running, Tuning};
+use support::{MockCore, wait_until, write_edge_json};
+
+const T: Duration = Duration::from_secs(30);
+
+struct Dirs {
+    _tmp: tempfile::TempDir,
+    config: PathBuf,
+    data: PathBuf,
+    run: PathBuf,
+}
+
+fn dirs() -> Dirs {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    Dirs {
+        config: root.join("dev/edge.json"),
+        data: root.join("dev/edge"),
+        run: root.join("dev/run"),
+        _tmp: tmp,
+    }
+}
+
+fn tuning(d: &Dirs, synced: bool) -> Tuning {
+    let mut t = Tuning {
+        platform: Some(picket_edge::paths::HostPlatform::Debian),
+        clock: Some(picket_edge::clock::Clock::fixed(synced)),
+        update_result: Some(d.data.join("no-update-result.json")),
+        service: Some(false),
+        firmware_file: d.data.join("no-such-version-file"),
+        ..Default::default()
+    };
+    t.session.heartbeat = Duration::from_millis(300);
+    t.session.backoff_min = Duration::from_millis(50);
+    t.session.backoff_max = Duration::from_millis(300);
+    t.convergence.retry_min = Duration::from_millis(50);
+    t.convergence.retry_max = Duration::from_millis(300);
+    t.shipper.tick = Duration::from_millis(50);
+    t.shipper.retry_min = Duration::from_millis(20);
+    t.shipper.retry_max = Duration::from_millis(100);
+    t.supervisor.min = Duration::from_millis(20);
+    t.bundles.start_retry = Duration::from_millis(200);
+    t.bundles.follow_every = Duration::from_millis(500);
+    // The tests of single steps see each step's publication (0180); the object-level ones
+    // (the object gate, the executed-plan checks) run the batches as planned.
+    t.bundles.step_by_step = true;
+    t.bundles.refetch_backoff = (Duration::from_millis(100), Duration::from_millis(500));
+    // Every delta of a chain on its own (a run per delta), as a big chain would go in runs.
+    t.bundles.chain_run = 1;
+    t.firewall.socket = d.run.join("no-helper.sock");
+    t
+}
+
+async fn start(d: &Dirs, t: Tuning) -> Running {
+    service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        t,
+        |_| {},
+    )
+    .await
+    .unwrap()
+}
+
+fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
+    |m: &Msg, _q: &[u8]| match m.qtype {
+        1 => Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 300)])),
+        _ => Act::Answer(Ans::records(vec![])),
+    }
+}
+
+fn config(up: &FakeUpstream, bundles: Value) -> Value {
+    json!({
+        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+        "default_profile": "default",
+        "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+        "upstreams": {"up1": plain_upstream(up, "udp")},
+        "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+        "bundles": bundles,
+        "logging": {"spool_after_s": 1},
+    })
+}
+
+/// True when `name` is blocked: NXDOMAIN with EDE 15.
+async fn blocked(r: &Running, name: &str) -> bool {
+    let addr = *r
+        .edge
+        .dns
+        .listeners
+        .local_addrs("lan-dns")
+        .first()
+        .expect("listener bound");
+    let m = udp_q(addr, &Q::new(name, 1)).await;
+    m.rcode == 3 && m.ede_codes().contains(&15)
+}
+
+async fn wait_live(r: &Running, id: &str) {
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(id)
+            && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await,
+        "object {id} live; convergence {:?}",
+        edge.convergence.load()
+    );
+}
+
+/// Waits until bundle `b` runs head `id` complete (a plain `versions` entry).
+async fn wait_head(r: &Running, b: &str, id: &str) {
+    let edge = Arc::clone(&r.edge);
+    let short = picket_api::ids::short_id(id).to_owned();
+    assert!(
+        wait_until(T, || {
+            let rec = edge.bundles.record();
+            rec.heads.get(b).is_some_and(|h| h.active == id && h.complete)
+                && edge
+                    .active()
+                    .versions
+                    .as_ref()
+                    .is_some_and(|v| v.bundles.get(b) == Some(&BundleVersion::Plain(short.clone())))
+        })
+        .await,
+        "bundle {b} at head {short}: versions {:?}, record {:?}",
+        edge.active().versions,
+        edge.bundles.record().heads.get(b)
+    );
+}
+
+/// Waits until every part of bundle `b` serves head `id` (a plain `versions` entry), whether or
+/// not its activation has completed.
+async fn wait_serving(r: &Running, b: &str, id: &str) {
+    let edge = Arc::clone(&r.edge);
+    let short = picket_api::ids::short_id(id).to_owned();
+    assert!(
+        wait_until(T, || edge
+            .active()
+            .versions
+            .as_ref()
+            .is_some_and(
+                |v| v.bundles.get(b) == Some(&BundleVersion::Plain(short.clone()))
+            ))
+        .await,
+        "bundle {b} serving head {short}: versions {:?}",
+        edge.active().versions
+    );
+}
+
+fn events(core: &MockCore, kind: &str) -> Vec<Value> {
+    core.with(|s| {
+        s.logs
+            .iter()
+            .filter(|l| l["t"] == "event" && l["kind"] == kind)
+            .cloned()
+            .collect()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_cold_shard_loads_alongside_active_hot_rules() {
+    use picket_bundle::head::{COLD_IDX, COLD_PAGES};
+    use picket_bundle::matcher::Cold;
+    use picket_bundle::writer::ColdBaseWriter;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let mut fixture = build_bundle(
+        "b",
+        &["||hot.example^", "||cold.example^"],
+        Some(&cold_if(&["cold"])),
+    );
+    let cold = &mut fixture.head.cold_shards[0];
+    let empty = ColdBaseWriter::new("b", cold.shard, fixture.head.hash_seed)
+        .finish()
+        .unwrap();
+    assert!(empty.file(COLD_IDX).unwrap().bytes.is_empty());
+    assert_eq!(
+        empty.file(COLD_PAGES).unwrap().bytes.len(),
+        picket_bundle::page::PAGE_SIZE
+    );
+    cold.base = empty.id().to_owned();
+    cold.checksum = empty.checksum;
+    for blob in empty.files.into_iter().map(|(_, b)| b).chain([empty.manifest]) {
+        fixture.blobs.insert(blob.id, blob.bytes);
+    }
+    let head = publish(&core, &fixture.head, &fixture.blobs);
+    let config_id = core.set_config(&config(&up, json!({"b": head})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &config_id).await;
+    wait_head(&r, "b", &head).await;
+    let active = r.edge.active();
+    assert!(matches!(active.bundles.get("b").unwrap().cold(), Cold::Loaded(c) if c.shards().len() == 1));
+    assert!(blocked(&r, "hot.example").await);
+    assert!(!blocked(&r, "cold.example").await);
+    drop(active);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn base_deltas_hot_cold_moves_and_a_head_without_a_cold_part() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // v1: one hot key, two cold.
+    let p1 = cold_if(&["cold1", "moveme"]);
+    let lines1 = ["||hot.example^", "||cold1.example^", "||moveme.example^"];
+    let b1 = build_bundle("b", &lines1, Some(&p1));
+    assert!(!b1.cold_keys.is_empty(), "a cold part");
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    assert_eq!(id1, b1.head_blob.id);
+    let cfg_id = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg_id).await;
+    wait_head(&r, "b", &id1).await;
+    for n in [
+        "hot.example",
+        "cold1.example",
+        "moveme.example",
+        "x.moveme.example",
+    ] {
+        assert!(blocked(&r, n).await, "{n} blocked by v1");
+    }
+    assert!(!blocked(&r, "other.example").await);
+    assert!(
+        r.edge
+            .metrics
+            .snapshot()
+            .cold
+            .get("b")
+            .is_some_and(|c| c.page_reads > 0),
+        "cold keys were read from the page file"
+    );
+    // The files are on disk (Debian: data_dir holds hot and cold parts), with active.json.
+    assert!(d.data.join("bundles/active.json").exists());
+    assert!(d.data.join(format!("bundles/b/heads/{id1}.json")).exists());
+    for f in page_files(&b1.head, &b1.blobs) {
+        assert!(
+            d.data.join(format!("bundles/b/cold/{f}")).exists(),
+            "page file on disk"
+        );
+    }
+
+    // v2 as deltas: `moveme` moves cold → hot, `hot` goes, `new` arrives (hot).
+    let p2 = cold_if(&["cold1"]);
+    let lines2 = ["||cold1.example^", "||moveme.example^", "||new.example^"];
+    let (h2, s2, _hot2, _cold2) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &lines2,
+        Some(&p2),
+        1,
+    );
+    assert!(h2.shards.iter().any(|s| !s.deltas.is_empty()), "hot deltas");
+    assert!(h2.cold_shards.iter().any(|s| !s.deltas.is_empty()), "cold deltas");
+    let id2 = publish(&core, &h2, &s2);
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    for n in ["cold1.example", "moveme.example", "new.example"] {
+        assert!(blocked(&r, n).await, "{n} blocked by v2");
+    }
+    // The first cold delta on a cold base frees nothing at its step (the base's overlay is
+    // empty), but it still installs a previous half, which the settle drops: planned without
+    // one, the head would only complete on a retry, after an `activation_failed`.
+    assert!(
+        events(&core, "activation_failed").is_empty(),
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    assert!(!blocked(&r, "hot.example").await, "removed by v2");
+    // Each step logged `activated` with its part, then the completion without one.
+    let short2 = picket_api::ids::short_id(&id2).to_owned();
+    assert!(
+        wait_until(T, || {
+            let ev = events(&core, "activated");
+            let of2: Vec<&Value> = ev
+                .iter()
+                .filter(|e| e["bundle"] == "b" && e["head"] == short2.as_str())
+                .collect();
+            of2.iter().any(|e| e["part"] == "head")
+                && of2
+                    .iter()
+                    .any(|e| e["part"].as_str().is_some_and(|p| p.starts_with("shards/")))
+                && of2
+                    .iter()
+                    .any(|e| e["part"].as_str().is_some_and(|p| p.starts_with("cold_shards/")))
+                && of2.iter().any(|e| e.get("part").is_none())
+        })
+        .await,
+        "{:#?}",
+        events(&core, "activated")
+    );
+    // `have` lists the active head first, then the previous one (api.md §3).
+    let have = picket_edge::report::have(&r.edge);
+    assert_eq!(have.bundles["b"], vec![id2.clone(), id1.clone()]);
+
+    // v3: a full rebuild without a cold part. The previous cold part stays until the hot swaps
+    // are done, then goes; every key it held is hot now.
+    let b3 = build_bundle("b", &lines2, None);
+    assert!(b3.head.cold_shards.is_empty());
+    let id3 = publish(&core, &b3.head, &b3.blobs);
+    let cfg3 = core.set_config(&config(&up, json!({"b": id3})));
+    core.changed(&cfg3);
+    wait_live(&r, &cfg3).await;
+    wait_head(&r, "b", &id3).await;
+    let b = r.edge.active().bundles.get("b").cloned().unwrap();
+    assert!(
+        matches!(b.cold(), picket_bundle::matcher::Cold::None),
+        "the previous cold part is gone"
+    );
+    for n in ["cold1.example", "moveme.example", "new.example"] {
+        assert!(blocked(&r, n).await, "{n} blocked by v3");
+    }
+    assert!(
+        events(&core, "activation_failed").is_empty(),
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    // Garbage: v1 is neither active nor previous any more; its head file goes.
+    assert!(
+        wait_until(T, || !d.data.join(format!("bundles/b/heads/{id1}.json")).exists()).await,
+        "v1's head deleted"
+    );
+    assert!(
+        d.data.join(format!("bundles/b/heads/{id2}.json")).exists(),
+        "previous head kept"
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_failing_its_checksum_fails_open_and_is_refetched() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let p1 = cold_if(&["cold"]);
+    let b1 = build_bundle("b", &["||hot.example^", "||cold.example^"], Some(&p1));
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg_id = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg_id).await;
+    wait_head(&r, "b", &id1).await;
+    assert!(blocked(&r, "cold.example").await);
+    // Corrupt the record page on disk.
+    let pf = page_files(&b1.head, &b1.blobs).remove(0);
+    let path = d.data.join(format!("bundles/b/cold/{pf}"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[4096 + 40] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    // The cold lookup fails open (unchecked), and the file is fetched again.
+    assert!(
+        !blocked(&r, "cold.example").await,
+        "fails open while the page can't be read"
+    );
+    assert!(
+        wait_until(T, || !events(&core, "page_file_refetched").is_empty()).await,
+        "page_file_refetched logged"
+    );
+    assert_eq!(events(&core, "page_file_refetched")[0]["bundle"], "b");
+    assert!(
+        wait_until(T, || r
+            .edge
+            .metrics
+            .snapshot()
+            .cold
+            .get("b")
+            .is_some_and(|c| c.unchecked > 0))
+        .await
+    );
+    assert!(
+        wait_until(T, || std::fs::read(&path)
+            .is_ok_and(|b| picket_api::ids::object_id(&b) == pf))
+        .await,
+        "the page file is back"
+    );
+    let mut ok = false;
+    for _ in 0..50 {
+        if blocked(&r, "cold.example").await {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "checked again once the file is back");
+    // The query that couldn't be checked says so in its record (api.md §5 `cold_unchecked`).
+    assert!(
+        wait_until(T, || core.with(|s| s.logs.iter().any(|l| l["t"] == "q"
+            && l["qname"] == "cold.example"
+            && l["cold_unchecked"]
+                .as_array()
+                .is_some_and(|a| a.contains(&json!("b"))))))
+        .await
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_over_the_budget_is_held_and_the_running_one_stays() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    // The next head would push the edge past `bundle_budget_mib` 0.
+    let b2 = build_bundle("b", &["||one.example^", "||two.example^"], None);
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let mut c2 = config(&up, json!({"b": id2}));
+    c2["memory"] = json!({"bundle_budget_mib": 0, "overlay_budget_mib": 4});
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "b" && e["stage"] == "budget"))
+        .await,
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        r.edge.active().object_id.as_deref(),
+        Some(cfg1.as_str()),
+        "the running object stays"
+    );
+    assert!(blocked(&r, "one.example").await);
+    assert!(!blocked(&r, "two.example").await);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_mid_activation_then_an_offline_start_from_disk() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let p1 = cold_if(&["cold"]);
+    let lines1 = ["||hot.example^", "||cold.example^"];
+    let b1 = build_bundle("b", &lines1, Some(&p1));
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
+    t.bundles.revert = false;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    // v2 can't finish: one of its deltas isn't served yet.
+    let lines2 = [
+        "||hot.example^",
+        "||cold.example^",
+        "||new.example^",
+        "||colder.example^",
+    ];
+    let (h2, s2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &lines2,
+        Some(&p1),
+        1,
+    );
+    let id2 = publish(&core, &h2, &s2);
+    let withheld = h2.shards[0].deltas[0].blake3.clone();
+    let withheld_bytes = core.with(|s| s.objects.remove(&format!("blobs/{withheld}")).unwrap());
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed").iter().any(
+            |e| e["bundle"] == "b" && e["head"] == picket_api::ids::short_id(&id2)
+        ))
+        .await
+    );
+    let rec = r.edge.bundles.record();
+    assert_eq!(rec.heads["b"].active, id2);
+    assert!(!rec.heads["b"].complete, "recorded part-way");
+    assert_eq!(rec.heads["b"].previous.as_deref(), Some(id1.as_str()));
+    assert!(
+        blocked(&r, "hot.example").await,
+        "the parts already active keep deciding"
+    );
+    r.shutdown().await;
+
+    // A restart with core up and the delta now served: the edge carries on to v2.
+    core.with(|s| s.objects.insert(format!("blobs/{withheld}"), withheld_bytes));
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
+    t.bundles.revert = false;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    assert!(blocked(&r, "new.example").await);
+    assert!(blocked(&r, "colder.example").await);
+    r.shutdown().await;
+
+    // Core down for good: the edge starts from what is on disk (active.json and the files).
+    drop(core);
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
+    t.bundles.revert = false;
+    let r = start(&d, t).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.active().config.is_some()
+            && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await,
+        "serves from disk without core"
+    );
+    wait_head(&r, "b", &id2).await;
+    for n in ["hot.example", "cold.example", "new.example", "colder.example"] {
+        assert!(blocked(&r, n).await, "{n} from disk");
+    }
+    r.shutdown().await;
+
+    // The stored config's head recorded part-way, its files gone and core down: the record's
+    // head is that same head, so the bundle is left out (#153 §3.7 Restart; the previous head
+    // isn't a fallback any more). The stored config's maps and the bundle's record stay.
+    let mut rec = picket_edge::bundles::record::Record::load(&d.data.join("bundles")).unwrap();
+    let e = rec.heads.get_mut("b").unwrap();
+    e.active = id2.clone();
+    e.previous = Some(id1.clone());
+    e.complete = false;
+    rec.save(&d.data.join("bundles")).unwrap();
+    std::fs::remove_file(d.data.join(format!("bundles/b/blobs/{withheld}"))).unwrap();
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
+    t.bundles.revert = false;
+    let r = start(&d, t).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.active().config.is_some()).await,
+        "starts without the bundle"
+    );
+    let v = edge.active().versions.clone().unwrap();
+    assert_eq!(v.bundles.get("b"), None, "{v:?}");
+    assert!(!blocked(&r, "hot.example").await);
+    let x = edge.bundles.executed();
+    assert!(
+        x.divergences
+            .iter()
+            .any(|d| d.contains("start from disk: bundle b")
+                && d.contains(picket_api::ids::short_id(&id2))
+                && d.ends_with("left out")),
+        "{x:#?}"
+    );
+    let rec = edge.bundles.record();
+    assert_eq!(rec.heads["b"].active, id2);
+    assert_eq!(
+        rec.bundles.get("b"),
+        Some(&id2),
+        "the stored config's maps are kept"
+    );
+    r.shutdown().await;
+}
+
+/// #153 §3.7 Restart: a start from disk whose stored head of a bundle loads from neither the store
+/// nor core serves the record's head, whole from the store, and says so (`activation_unstaged`,
+/// `start_from_disk`); the next attempt runs from that leftover (`after_degraded`) and its config
+/// swap ends it. With the record's head lost too, the bundle is left out. Either way the record
+/// keeps the stored config's maps, so a later start tries its heads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_from_disk_serves_the_records_head_or_leaves_the_bundle_out() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let b2 = build_bundle("b", &["||one.example^", "||two.example^"], None);
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    // The activation writes the record until it ends, and goes on past `shutdown`.
+    activation_ended(&r).await;
+    r.shutdown().await;
+    // A start from disk runs the stored config by its id (`state.json`'s object).
+    let hash2 = picket_edge::bundles::record::Record::load(&d.data.join("bundles"))
+        .unwrap()
+        .configs
+        .iter()
+        .find(|c| c.object == cfg2)
+        .unwrap()
+        .hash
+        .clone();
+    let started = |r: &Running| {
+        let edge = Arc::clone(&r.edge);
+        let hash = hash2.clone();
+        async move {
+            assert!(
+                wait_until(T, || edge.active().config_hash.as_deref() == Some(hash.as_str())
+                    && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
+                .await,
+                "started from disk"
+            );
+        }
+    };
+    // The stored config runs b at id1, while the record's head is id2 (as a later attempt left
+    // it); id1 is gone from the store and from core.
+    let lose = |id: &str| {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort test setup; head file may already be absent"
+        )]
+        let _ = std::fs::remove_file(d.data.join(format!("bundles/b/heads/{id}.json")));
+        core.with(|s| s.objects.remove(&format!("bundles/b/heads/{id}.json")));
+    };
+    let stored_at = |head: &str| {
+        let mut rec = picket_edge::bundles::record::Record::load(&d.data.join("bundles")).unwrap();
+        let c = rec.configs.iter_mut().find(|c| c.hash == hash2).unwrap();
+        c.bundles.insert("b".into(), head.to_owned());
+        let e = rec.heads.get_mut("b").unwrap();
+        e.active = id2.clone();
+        e.complete = true;
+        rec.save(&d.data.join("bundles")).unwrap();
+    };
+    stored_at(&id1);
+    lose(&id1);
+    // Core keeps its config to itself until the start's state is checked.
+    core.with(|s| s.forbid_config = true);
+    let unstaged = |reason: &str| -> Vec<Value> {
+        events(&core, "activation_unstaged")
+            .into_iter()
+            .filter(|e| e["reason"] == reason)
+            .collect()
+    };
+    let r = start(&d, tuning(&d, true)).await;
+    started(&r).await;
+    let v = r.edge.active().versions.clone().unwrap();
+    assert_eq!(
+        v.bundles.get("b"),
+        Some(&BundleVersion::Plain(picket_api::ids::short_id(&id2).to_owned())),
+        "the record's head serves"
+    );
+    assert!(blocked(&r, "two.example").await);
+    assert!(
+        wait_until(T, || !unstaged("start_from_disk").is_empty()).await,
+        "{:#?}",
+        events(&core, "activation_unstaged")
+    );
+    let e = &unstaged("start_from_disk")[0];
+    assert_eq!(e["target"], hash2.as_str());
+    assert!(e["newest"].is_null(), "{e}");
+    assert_eq!(e["bundles"]["b"]["head"], picket_api::ids::short_id(&id1));
+    assert_eq!(e["bundles"]["b"]["serves"], picket_api::ids::short_id(&id2));
+    // The window core judges the leftover in: against the stored config's object, its queries
+    // carrying the window's id.
+    assert_eq!(e["previous_object"], cfg2.as_str(), "{e}");
+    assert!(e["leftover_objects"].is_array(), "{e}");
+    let window = e["attempt_id"].as_str().expect("a window id").to_owned();
+    assert_eq!(r.edge.active().attempt_id.as_deref(), Some(window.as_str()));
+    let q = |name: &str| -> Option<Value> {
+        core.with(|s| {
+            s.logs
+                .iter()
+                .rev()
+                .find(|l| l["t"] == "q" && l["qname"] == name)
+                .cloned()
+        })
+    };
+    assert!(wait_until(T, || q("two.example").is_some()).await);
+    assert_eq!(q("two.example").unwrap()["attempt_id"], window.as_str());
+    assert!(
+        events(&core, "activation_failed").is_empty(),
+        "the fallback is the unstaged event's: {:#?}",
+        events(&core, "activation_failed")
+    );
+    let rec = r.edge.bundles.record();
+    assert_eq!(
+        rec.bundles.get("b"),
+        Some(&id1),
+        "the stored config's maps are kept"
+    );
+    // The next attempt runs from the leftover, and its config swap ends it.
+    core.with(|s| s.forbid_config = false);
+    assert!(
+        wait_until(T, || !unstaged("after_degraded").is_empty()).await,
+        "{:#?}",
+        events(&core, "activation_unstaged")
+    );
+    let e = &unstaged("after_degraded")[0];
+    assert_eq!(e["target"], cfg2.as_str());
+    assert!(e["leftover_of"].is_null(), "{e}");
+    assert!(
+        events(&core, "activation_started")
+            .iter()
+            .any(|e| e["target_object"] == cfg2 && e["mode"] == "after_degraded"),
+        "{:#?}",
+        events(&core, "activation_started")
+    );
+    assert!(
+        wait_until(T, || r.edge.bundles.record().bundles.get("b") == Some(&id2)).await,
+        "the config swap records core's heads"
+    );
+    // Else a write after the swap lands on the record edited below.
+    activation_ended(&r).await;
+    r.shutdown().await;
+
+    // The record's head lost too: the bundle is left out.
+    stored_at(&id1);
+    lose(&id2);
+    core.with(|s| {
+        s.forbid_config = true;
+        s.logs.clear();
+    });
+    let r = start(&d, tuning(&d, true)).await;
+    started(&r).await;
+    let v = r.edge.active().versions.clone().unwrap();
+    assert_eq!(v.bundles.get("b"), None, "{v:?}");
+    assert!(!blocked(&r, "one.example").await);
+    assert!(
+        wait_until(T, || !unstaged("start_from_disk").is_empty()).await,
+        "{:#?}",
+        events(&core, "activation_unstaged")
+    );
+    let e = &unstaged("start_from_disk")[0];
+    assert_eq!(e["bundles"]["b"]["head"], picket_api::ids::short_id(&id1));
+    assert!(e["bundles"]["b"]["serves"].is_null(), "{e}");
+    let rec = r.edge.bundles.record();
+    assert_eq!(rec.bundles.get("b"), Some(&id1));
+    assert_eq!(rec.heads["b"].active, id2);
+    r.shutdown().await;
+}
+
+/// Waits for the activation under way to end (`convergence.in_progress` empty): it persists the
+/// record after the config swap, up to its garbage collection, and a test that edits the record
+/// once the edge is shut down must not race it (`shutdown` stops neither).
+async fn activation_ended(r: &Running) {
+    assert!(
+        wait_until(T, || r.edge.convergence.load().in_progress.is_none()).await,
+        "the activation ends"
+    );
+}
+
+fn lookup_config(up: &FakeUpstream, sets: Value) -> Value {
+    let mut c = config(up, json!({}));
+    c["profiles"]["default"]["block"] = json!([]);
+    c["profiles"]["default"]["lookup_providers"] = json!([{"provider": "vp", "timing": "before_answer"}]);
+    c["profiles"]["default"]["before_answer_budget_ms"] = 500.into();
+    c["lookup_providers"] = json!({"vp": {"module": "scripted", "config": {}, "cache_generation": "0123456789abcdef",
+        "before_answer_timeout_ms": 500, "after_answer_timeout_ms": 2000, "fail_mode": "open",
+        "scope": {"exclude_bundles": [], "qtypes": ["A", "AAAA"]}}});
+    c["verdict_sets"] = sets;
+    c
+}
+
+fn scripted() -> (
+    Arc<picket_lookup::testkit::ScriptedModule>,
+    Arc<picket_lookup::Registry>,
+) {
+    use picket_lookup::{Answer, Verdict};
+    let module = picket_lookup::testkit::ScriptedModule::new("scripted", |_cfg, _name, _n| {
+        Box::pin(async move {
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module.clone());
+    (module, Arc::new(reg))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_sets_answer_before_the_provider_base_and_delta() {
+    check_verdict_base_and_delta(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_delta_repairs_a_page_that_denies_access() {
+    check_verdict_base_and_delta(Some(rustix::io::Errno::ACCESS)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_delta_repairs_a_page_returning_device_io_errors() {
+    check_verdict_base_and_delta(Some(rustix::io::Errno::IO)).await;
+}
+
+async fn check_verdict_base_and_delta(read_fault: Option<rustix::io::Errno>) {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // `testkit::force` overrides hashes process-wide for a given `verdict_hash_seed`. Give the
+    // forced-collision case its own generation so it never perturbs concurrent verdict tests in
+    // this binary that share the default generation.
+    let generation = if read_fault.is_none() {
+        "fedcba9876543210"
+    } else {
+        "0123456789abcdef"
+    };
+    let make_config = |sets| {
+        let mut c = lookup_config(&up, sets);
+        c["lookup_providers"]["vp"]["cache_generation"] = json!(generation);
+        c
+    };
+    let _collision = read_fault.is_none().then(|| {
+        picket_bundle::hash::testkit::force(
+            picket_bundle::hash::verdict_hash_seed("vp", generation),
+            &[
+                b"listed.example",
+                b"fine.example",
+                b"unknown.example",
+                b"later.example",
+            ],
+            picket_bundle::KeyHash(37),
+        )
+    });
+    let (vh, vs) = verdict_set(
+        "vp",
+        generation,
+        &[
+            ("listed.example", VerdictKind::Block),
+            ("fine.example", VerdictKind::Clean),
+        ],
+    );
+    let vid = publish_set(&core, &vh, &vs);
+    let cfg = core.set_config(&make_config(json!({"vp": vid})));
+    let (module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg).await;
+    assert!(
+        wait_until(T, || r
+            .edge
+            .active()
+            .versions
+            .as_ref()
+            .is_some_and(|v| v.not_loaded.is_empty()))
+        .await,
+        "the verdict set is loaded"
+    );
+    let addr = *r.edge.dns.listeners.local_addrs("lan-dns").first().unwrap();
+    let m = udp_q(addr, &Q::new("listed.example", 1)).await;
+    assert!(
+        m.ede()
+            .first()
+            .is_some_and(|e| e.1.starts_with("lookup=vp verdict=block")),
+        "{:?}",
+        m.ede()
+    );
+    let m = udp_q(addr, &Q::new("fine.example", 1)).await;
+    assert_eq!(m.rcode, 0);
+    assert_eq!(module.calls(), 0, "the verdict set answered both");
+    let _ = udp_q(addr, &Q::new("unknown.example", 1)).await;
+    assert_eq!(module.calls(), 1, "a name the set lacks calls the provider");
+    assert!(
+        d.data.join(format!("verdicts/vp/blobs/{}", vh.base)).exists(),
+        "the base page file on disk"
+    );
+
+    // A delta head: the same base plus one delta adding a Block.
+    let rec = picket_bundle::verdict::VerdictRecord {
+        verdict: VerdictKind::Block,
+        obtained_at: Timestamp::now(),
+        score: None,
+        reason: Some("later".into()),
+    };
+    // A cached base can become unreadable while its directory remains writable. Model
+    // the access error until the cached copy is replaced, independently of the test UID.
+    let base_path = d.data.join(format!("verdicts/vp/blobs/{}", vh.base));
+    let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let index = &vh.manifest.base_idx.blake3;
+    let index_path = d.data.join(format!("verdicts/vp/blobs/{index}"));
+    std::fs::remove_file(&index_path).unwrap();
+    if let Some(error) = read_fault {
+        std::fs::write(&base_path, []).unwrap();
+        let damaged = base_path.clone();
+        let seen = Arc::clone(&denied);
+        r.edge
+            .bundles
+            .pages
+            .set_read_hook(Some(Arc::new(move |path, read| {
+                if path == damaged && std::fs::metadata(path)?.len() == 0 {
+                    seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(error.into());
+                }
+                read()
+            })));
+    }
+    let (blob, hdr) = picket_bundle::verdict::write_delta(
+        "vp",
+        generation,
+        &vh.base,
+        1,
+        vh.checksum,
+        &[picket_bundle::verdict::VerdictChange {
+            name: "later.example".to_string(),
+            old: None,
+            new: Some(rec),
+        }],
+        CREATED,
+    )
+    .unwrap();
+    let mut vh2 = vh.clone();
+    vh2.deltas.push(blob.delta_ref(hdr.seq, hdr.ops, hdr.raw));
+    vh2.seq = 1;
+    vh2.checksum = hdr.new_checksum;
+    let mut vs2 = Store::new();
+    vs2.insert(blob.id.clone(), blob.bytes.clone());
+    if read_fault.is_none() {
+        for page_mismatch in [true, false] {
+            let mut inconsistent = vh2.clone();
+            if page_mismatch {
+                inconsistent.manifest.base_pages.size += picket_bundle::page::PAGE_SIZE as u64;
+            } else {
+                inconsistent.manifest.base_idx.size += 1;
+            }
+            let bad = publish_set(&core, &inconsistent, &vs2);
+            let target = core.set_config(&make_config(json!({"vp": bad})));
+            core.changed(&target);
+            assert!(
+                wait_until(T, || r.edge.convergence.load().activation.as_ref().is_some_and(
+                    |a| a.target.as_deref() == Some(&target)
+                        && a.failure
+                            .as_ref()
+                            .is_some_and(|f| f.stage == "verify" && f.retry_at.is_none())
+                ))
+                .await
+            );
+            assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg.as_str()));
+        }
+    }
+    let vid2 = publish_set(&core, &vh2, &vs2);
+    let cfg2 = core.set_config(&make_config(json!({"vp": vid2})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    assert_eq!(std::fs::read(&index_path).unwrap(), vs[index]);
+    if read_fault.is_some() {
+        assert!(denied.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(std::fs::read(base_path).unwrap(), vs[&vh.base]);
+    }
+    let client = r.edge.dns.lookups.get("vp").unwrap();
+    assert!(
+        matches!(
+            client.lookup_queued("unknown.example", false).await.result,
+            picket_lookup::AsyncResult::Cached {
+                verdict: picket_lookup::StoredVerdict::Clean,
+                source: picket_lookup::Source::Ram,
+                ..
+            }
+        ),
+        "the other full name kept its newer clean RAM verdict during activation"
+    );
+    let before = module.calls();
+    let m = udp_q(addr, &Q::new("later.example", 1)).await;
+    assert!(
+        m.ede()
+            .first()
+            .is_some_and(|e| e.1.starts_with("lookup=vp verdict=block")),
+        "{:?}",
+        m.ede()
+    );
+    assert_eq!(module.calls(), before, "answered by the delta");
+    assert_eq!(
+        picket_edge::report::have(&r.edge).verdict_sets["vp"],
+        vec![vid2.clone(), vid.clone()]
+    );
+    assert!(
+        wait_until(T, || {
+            events(&core, "activated")
+                .iter()
+                .any(|e| e["verdict_set"] == "vp" && e["part"] == "set")
+        })
+        .await,
+        "{:#?}",
+        events(&core, "activated")
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_verdict_directory_is_repaired_on_disk_before_offline_restart() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    let (head, blobs) = verdict_set("vp", generation, &[("listed.example", VerdictKind::Block)]);
+    let mut id = publish_set(&core, &head, &blobs);
+    let mut cfg = core.set_config(&lookup_config(&up, json!({"vp": id})));
+    let settings = || {
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(scripted().1);
+        t
+    };
+    let r = start(&d, settings()).await;
+    wait_live(&r, &cfg).await;
+    // A head-only update reuses this stored configuration and replaces its runtime maps. It is
+    // stored by the config's id, not the manifest's (decision record 0131).
+    assert!(
+        wait_until(T, || r
+            .edge
+            .state
+            .get()
+            .configs
+            .first()
+            .is_some_and(|c| c.object == core.config_id()))
+        .await
+    );
+    let idx = &head.manifest.base_idx.blake3;
+    let path = d.data.join(format!("verdicts/vp/blobs/{idx}"));
+    for (remove, kind) in [(true, VerdictKind::Clean), (false, VerdictKind::Block)] {
+        if remove {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, b"damaged").unwrap();
+        }
+        let (next, store) = verdict_set("vp", generation, &[("listed.example", kind)]);
+        assert_eq!(&next.manifest.base_idx.blake3, idx);
+        id = publish_set(&core, &next, &store);
+        cfg = core.set_config(&lookup_config(&up, json!({"vp": id})));
+        core.changed(&cfg);
+        wait_live(&r, &cfg).await;
+        assert_eq!(std::fs::read(&path).unwrap(), blobs[idx]);
+    }
+    let mut lowered = lookup_config(&up, json!({"vp": id}));
+    lowered["memory"] = json!({"bundle_budget_mib": 0, "overlay_budget_mib": 4});
+    let refused = core.set_config(&lowered);
+    core.changed(&refused);
+    assert!(
+        wait_until(T, || r
+            .edge
+            .convergence
+            .load()
+            .activation
+            .as_ref()
+            .and_then(|a| a.failure.as_ref())
+            .is_some_and(|f| f.stage == "budget"))
+        .await
+    );
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg.as_str()));
+    r.shutdown().await;
+    drop(core);
+    let r = start(&d, settings()).await;
+    assert!(
+        wait_until(T, || r
+            .edge
+            .active()
+            .config
+            .as_ref()
+            .is_some_and(|c| c.verdict_sets.get("vp") == Some(&id))
+            && !r.edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await
+    );
+    let addr = r.edge.dns.listeners.local_addrs("lan-dns")[0];
+    let answer = udp_q(addr, &Q::new("listed.example", 1)).await;
+    assert!(
+        answer
+            .ede()
+            .iter()
+            .any(|(_, reason)| reason.starts_with("lookup=vp verdict=block"))
+    );
+    r.shutdown().await;
+}
+
+/// A start from disk plans its verdict sets from their stored heads (#153 §3.7 Restart; #261
+/// item 12): with core gone, the stored config's set is given to the plan, which counts its
+/// directory. (It was planned with none, so the plan admitted a start it couldn't size.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_from_disk_plans_its_verdict_sets_from_their_stored_heads() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let (head, blobs) = verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    let id = publish_set(&core, &head, &blobs);
+    let cfg = core.set_config(&lookup_config(&up, json!({"vp": id})));
+    let settings = || {
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(scripted().1);
+        t
+    };
+    let r = start(&d, settings()).await;
+    wait_live(&r, &cfg).await;
+    assert_eq!(
+        r.edge.bundles.planned_sets(),
+        ["vp"],
+        "online, from the preflight"
+    );
+    assert!(
+        wait_until(T, || r
+            .edge
+            .state
+            .get()
+            .configs
+            .first()
+            .is_some_and(|c| c.object == core.config_id()))
+        .await,
+        "stored"
+    );
+    r.shutdown().await;
+    drop(core);
+    let r = start(&d, settings()).await;
+    assert!(
+        wait_until(T, || r
+            .edge
+            .active()
+            .config
+            .as_ref()
+            .is_some_and(|c| c.verdict_sets.get("vp") == Some(&id)))
+        .await
+    );
+    assert_eq!(r.edge.bundles.planned_sets(), ["vp"], "from the store");
+    r.shutdown().await;
+}
+
+/// The bytes a head's parts hold on the edge, from its hints (#153 §5.1): what the edge counts.
+fn hinted_bytes(h: &picket_bundle::head::Head) -> u64 {
+    h.shards.iter().map(|r| r.ram).sum::<u64>()
+        + h.cold_shards.iter().map(|r| r.ram).sum::<u64>()
+        + h.ip_shards.iter().map(|r| r.ram).sum::<u64>()
+        + h.segment_hints.values().map(|x| x.ram).sum::<u64>()
+}
+
+/// The CodeRabbit #234 case (9 MiB running directory, a distinct 9 MiB replacement, a 16 MiB
+/// budget), at test scale (#153 §5.2, §3.9): a directory that fits only once the running one it
+/// replaces is released isn't refused for good. The running set is detached first, lookups go to
+/// the provider until the new set is live, and `activation_unstaged` reports the peak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verdict_directory_that_fits_only_without_the_running_one_is_replaced_degraded() {
+    degraded_replacement(false).await;
+}
+
+/// The same with a reader holding the detached directory past `wait_freed` (review of step 4a,
+/// 3): the directory counts once, as retired, never again as a lingering part, so the new one
+/// waits for the reader instead of being refused for good; released, it goes live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detached_directory_held_past_its_deadline_is_waited_for_not_refused() {
+    degraded_replacement(true).await;
+}
+
+async fn degraded_replacement(held_reader: bool) {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    // Names behind one fixed 192-byte prefix, so every page separator repeats it and the
+    // directory is large (decision 0140's deliberate shared prefix).
+    let set = |tag: u64| {
+        let mut x = tag;
+        let mut hex = || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            format!("{:016x}", x)
+        };
+        let fixed = ["c".repeat(63), "c".repeat(63), "c".repeat(63)].join(".");
+        let names: Vec<String> = (0..60_000)
+            .map(|_| format!("{fixed}.{}{}.example", hex(), hex()))
+            .collect();
+        let records: Vec<(&str, VerdictKind)> =
+            names.iter().map(|n| (n.as_str(), VerdictKind::Clean)).collect();
+        verdict_set("vp", generation, &records)
+    };
+    let (v1h, v1s) = set(1);
+    let (v2h, v2s) = set(2);
+    let (d1, d2) = (v1h.manifest.base_idx.size, v2h.manifest.base_idx.size);
+    // Large enough that the bundle's own load (its largest scratch and verify tolerance) fits
+    // beside the room left for one directory.
+    assert!(
+        d1 > 160 << 10 && d2 > 160 << 10,
+        "directories of {d1} and {d2} bytes"
+    );
+    // A bundle that leaves room for either directory but not both: budget - d1 - d2 < bundle and
+    // bundle + max(d1, d2) <= budget.
+    let budget: u64 = 1 << 20;
+    let (lo, hi) = (budget - d1 - d2, budget - d1.max(d2));
+    let target = lo + (hi - lo) / 2;
+    // Names that share little, so the bundle is mostly its FST, not the filter its load copies.
+    let lines = |n: usize| -> Vec<String> {
+        let mut x: u64 = 99;
+        (0..n)
+            .map(|i| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                format!("||filler{i}-{:012x}.example^", x >> 16)
+            })
+            .collect()
+    };
+    let mut n = 20_000usize;
+    let mut built = None;
+    for _ in 0..8 {
+        let l = lines(n);
+        // One shard: the whole-head load's verify tolerance stays small.
+        let b = build_sharded(
+            "b",
+            &l.iter().map(String::as_str).collect::<Vec<_>>(),
+            None,
+            1 << 20,
+        );
+        let m = hinted_bytes(&b.head);
+        if m > lo && m <= hi {
+            built = Some(b);
+            break;
+        }
+        n = usize::try_from(u64::try_from(n).unwrap() * target / m.max(1))
+            .unwrap()
+            .max(1);
+    }
+    let b = built.expect("a bundle between the two bounds");
+    let (ram, scratch, margin) = picket_edge::bundles::plan::whole_cost(&b.head, true);
+    assert!(
+        ram + scratch + margin <= budget,
+        "the bundle loads alone: {ram} + {scratch} + {margin} bytes"
+    );
+    let bid = publish(&core, &b.head, &b.blobs);
+    let cfg = |vid: &str| {
+        let mut c = lookup_config(&up, json!({"vp": vid}));
+        c["bundles"] = json!({"b": bid});
+        c["profiles"]["default"]["block"] = json!(["b"]);
+        c["memory"] = json!({"bundle_budget_mib": 1, "overlay_budget_mib": 4});
+        c
+    };
+    let v1 = publish_set(&core, &v1h, &v1s);
+    let cfg1 = core.set_config(&cfg(&v1));
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    if held_reader {
+        t.bundles.wait_freed = Duration::from_millis(300);
+    }
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let edge = Arc::clone(&r.edge);
+    let set_head = |id: &str| {
+        let id = id.to_owned();
+        let e = Arc::clone(&edge);
+        move || {
+            e.bundles.record().sets.get("vp").is_some_and(|s| s.active == id)
+                && e.active()
+                    .versions
+                    .as_ref()
+                    .is_some_and(|v| v.not_loaded.is_empty())
+        }
+    };
+    assert!(wait_until(T, set_head(&v1)).await, "v1 loads beside the bundle");
+
+    // A lookup still reading v1's directory, past the deadline the detach waits for.
+    let reader = held_reader.then(|| r.edge.bundles.hold_set("vp").expect("v1 runs"));
+    let v2 = publish_set(&core, &v2h, &v2s);
+    let cfg2 = core.set_config(&cfg(&v2));
+    core.changed(&cfg2);
+    if let Some(reader) = reader {
+        // v2 can't sit beside the directory the reader still holds: retried, not refused.
+        let waiting = || {
+            events(&core, "activation_failed").iter().any(|e| {
+                e["verdict_set"] == "vp"
+                    && e["stage"] == "budget"
+                    && e["reason"].as_str().is_some_and(|r| r.contains("readers"))
+            })
+        };
+        assert!(
+            wait_until(T, waiting).await,
+            "waiting for the reader: {:#?}",
+            events(&core, "activation_failed")
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            r.edge.active().object_id.as_deref(),
+            Some(cfg1.as_str()),
+            "the running config stays"
+        );
+        // Detached, v1 keeps its page file while the reader holds it (#153 §3.6).
+        assert!(
+            r.edge.bundles.pages.get(&v1h.base).is_some(),
+            "the detached set a reader holds keeps its page file"
+        );
+        drop(reader);
+    }
+    wait_live(&r, &cfg2).await;
+    assert!(wait_until(T, set_head(&v2)).await, "v2 replaces it");
+    // The attempt that went live ran exactly what its plan approved. Without the reader, that
+    // plan detached v1 before its staged step, which swapped v2 in with the config (#153 §3.9);
+    // with it, v1 was detached by an earlier attempt and stays so until the swap.
+    let x = r.edge.bundles.executed();
+    assert_eq!(x.object, cfg2, "{x:#?}");
+    assert_eq!(x.ran, x.approved, "{x:#?}");
+    assert!(x.divergences.is_empty(), "{x:#?}");
+    if !held_reader {
+        assert!(x.outcome.starts_with("degraded: Headroom"), "{x:#?}");
+        assert_eq!(
+            x.ran.last().map(Vec::as_slice),
+            Some(["staged detach=vp".to_owned()].as_slice()),
+            "{x:#?}"
+        );
+    }
+    if !held_reader {
+        assert!(
+            !events(&core, "activation_failed")
+                .iter()
+                .any(|e| e["stage"] == "budget"),
+            "not refused: {:#?}",
+            events(&core, "activation_failed")
+        );
+    }
+    let unstaged = events_soon(&core, "activation_unstaged").await;
+    let e = unstaged
+        .iter()
+        .find(|e| e["verdict_set"] == "vp")
+        .unwrap_or_else(|| panic!("reported: {unstaged:#?}"));
+    assert_eq!(e["reason"], "headroom");
+    assert!(e["peak_bytes"].as_u64().unwrap() > budget, "{e}");
+    let one = lines(2)[1]
+        .trim_start_matches("||")
+        .trim_end_matches('^')
+        .to_owned();
+    assert!(blocked(&r, &one).await, "the bundle serves throughout");
+    assert!(
+        wait_until(T, || r.edge.bundles.pages.get(&v1h.base).is_none()).await,
+        "v1's page file is released once nothing holds the set"
+    );
+    r.shutdown().await;
+}
+
+/// A verdict set replaced by a new base keeps its page file registered through the swap's
+/// garbage collection while a reader still holds it (#153 §3.6): a query whose snapshot took the
+/// old set reads it to the end. The first collection after the reader lets go releases it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_verdict_set_keeps_its_page_file_while_a_reader_holds_it() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    let (v1h, v1s) = verdict_set("vp", generation, &[("one.example", VerdictKind::Block)]);
+    let (v2h, v2s) = verdict_set("vp", generation, &[("two.example", VerdictKind::Block)]);
+    assert_ne!(v1h.base, v2h.base, "a new base");
+    // Each config after the first changes only a block TTL: it collects garbage as it ends.
+    let cfg = |vid: &str, ttl: u64| {
+        let mut c = lookup_config(&up, json!({"vp": vid}));
+        c["profiles"]["default"]["block_response"]["ttl"] = json!(ttl);
+        c
+    };
+    let v1 = publish_set(&core, &v1h, &v1s);
+    let cfg1 = core.set_config(&cfg(&v1, 20));
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let edge = Arc::clone(&r.edge);
+    let set_head = |id: &str| {
+        let id = id.to_owned();
+        let e = Arc::clone(&edge);
+        move || {
+            e.bundles.record().sets.get("vp").is_some_and(|s| s.active == id)
+                && e.active()
+                    .versions
+                    .as_ref()
+                    .is_some_and(|v| v.not_loaded.is_empty())
+        }
+    };
+    assert!(wait_until(T, set_head(&v1)).await, "v1 loads");
+    assert!(
+        r.edge.bundles.pages.get(&v1h.base).is_some(),
+        "v1's page file is registered"
+    );
+
+    // A lookup holding v1, as a query's snapshot does, while v2 replaces it.
+    let reader = r.edge.bundles.hold_set("vp").expect("v1 runs");
+    let v2 = publish_set(&core, &v2h, &v2s);
+    let cfg2 = core.set_config(&cfg(&v2, 20));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    assert!(wait_until(T, set_head(&v2)).await, "v2 replaces it");
+    // A later activation starts only once the one before it ended, its garbage collection
+    // included: past cfg3, cfg2's collection has run.
+    let cfg3 = core.set_config(&cfg(&v2, 21));
+    core.changed(&cfg3);
+    wait_live(&r, &cfg3).await;
+    let held = r.edge.bundles.pages.get(&v1h.base);
+    assert!(
+        held.as_ref().is_some_and(|f| f.path.exists()),
+        "the replaced set a reader holds keeps its page file, registered and on disk: {held:?}"
+    );
+
+    drop(reader);
+    let cfg4 = core.set_config(&cfg(&v2, 22));
+    core.changed(&cfg4);
+    wait_live(&r, &cfg4).await;
+    assert!(
+        wait_until(T, || r.edge.bundles.pages.get(&v1h.base).is_none()).await,
+        "released by the first collection after the reader let go"
+    );
+    assert!(r.edge.bundles.pages.get(&v2h.base).is_some(), "v2's stays");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_sets_wait_for_a_synchronised_clock() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let (vh, vs) = verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    let vid = publish_set(&core, &vh, &vs);
+    let cfg = core.set_config(&lookup_config(&up, json!({"vp": vid})));
+    let (module, reg) = scripted();
+    let mut t = tuning(&d, false);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg).await;
+    let addr = *r.edge.dns.listeners.local_addrs("lan-dns").first().unwrap();
+    let m = udp_q(addr, &Q::new("listed.example", 1)).await;
+    assert_eq!(
+        m.rcode, 0,
+        "a record's expiry can't be judged yet: the set answers nothing"
+    );
+    assert_eq!(module.calls(), 1, "the provider answers instead");
+    r.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The SSD (edge-unifi.md §1), with its checks stood in for: the real ones need a second
+// filesystem. Its files are hidden (renamed away) while it counts as unmounted.
+
+struct Ssd {
+    ok: Arc<std::sync::atomic::AtomicBool>,
+    vol: PathBuf,
+    root: PathBuf,
+    own: PathBuf,
+}
+
+fn ssd(d: &Dirs) -> Ssd {
+    let vol = d._tmp.path().join("volume1");
+    let root = vol.join(".picket");
+    for sub in ["bundles", "spool", "verdicts"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    let own = d._tmp.path().join("own-mountinfo");
+    std::fs::write(&own, "0").unwrap();
+    Ssd {
+        ok: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        vol,
+        root,
+        own,
+    }
+}
+
+impl Ssd {
+    fn tune(&self, t: &mut Tuning) {
+        t.mounts = picket_edge::storage::MountTables {
+            host: self.own.clone(),
+            own: self.own.clone(),
+        };
+        let ok = Arc::clone(&self.ok);
+        t.storage.ssd_check = Some(Arc::new(move || {
+            if ok.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(picket_edge::storage::SsdFailure::Unmounted)
+            }
+        }));
+    }
+    /// Mounts or unmounts it (the edge notices the mount table change within a second).
+    fn set(&self, on: bool) {
+        self.ok.store(on, std::sync::atomic::Ordering::SeqCst);
+        let n: u64 = std::fs::read_to_string(&self.own).unwrap().parse().unwrap();
+        std::fs::write(&self.own, (n + 1).to_string()).unwrap();
+    }
+    fn hide(&self) {
+        std::fs::rename(&self.vol, self.vol.with_file_name("volume1-away")).unwrap();
+    }
+    fn unhide(&self) {
+        std::fs::rename(self.vol.with_file_name("volume1-away"), &self.vol).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_reboot_with_core_down_the_edge_starts_once_the_ssd_mounts() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    assert!(
+        s.root.join("bundles/active.json").exists(),
+        "the record is on the SSD"
+    );
+    assert!(!d.data.join("bundles/active.json").exists(), "no eMMC copy");
+    assert!(
+        wait_until(T, || r
+            .edge
+            .state
+            .get()
+            .configs
+            .first()
+            .is_some_and(|c| c.hash == core.config_id()))
+        .await,
+        "the config is stored"
+    );
+    r.shutdown().await;
+
+    // Simulate a reboot with core down and the SSD mounted after the edge starts.
+    drop(core);
+    s.hide();
+    s.set(false);
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let r = start(&d, t).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        r.edge.dns.listeners.local_addrs("lan-dns").is_empty(),
+        "no bundles yet: nothing bound (edge.md §3)"
+    );
+    s.unhide();
+    s.set(true);
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.active().config.is_some()
+            && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await,
+        "serves from the SSD once it mounts; record {:?}",
+        edge.bundles.record()
+    );
+    assert!(blocked(&r, "one.example").await);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_emmc_copy_is_kept_until_the_ssd_holds_everything_and_a_failed_move_is_retried() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    // The SSD fails from the start, past the start window: the hot files go to an eMMC copy.
+    s.set(false);
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    t.storage.start_window = Duration::ZERO;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let emmc = d.data.join("bundles");
+    assert!(
+        wait_until(T, || emmc.join("active.json").exists()).await,
+        "the eMMC copy"
+    );
+    // The drive returns, but writes there fail between checks (UniFi pulling it, say).
+    std::fs::write(s.root.join("bundles/b"), "in the way").unwrap();
+    s.set(true);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        emmc.join("active.json").exists() && emmc.join(format!("b/heads/{id1}.json")).exists(),
+        "the eMMC copy stays while the SSD lacks its files"
+    );
+    assert!(blocked(&r, "one.example").await);
+    // Once writes work again, the move is retried without another state change.
+    std::fs::remove_file(s.root.join("bundles/b")).unwrap();
+    assert!(
+        wait_until(T, || !emmc.join("active.json").exists()
+            && s.root.join("bundles/active.json").exists()
+            && s.root.join(format!("bundles/b/heads/{id1}.json")).exists())
+        .await,
+        "moved to the SSD"
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uncheckable_emmc_record_keeps_emmc_write_root_and_placement_pending() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    // Start with SSD failing so hot files are persisted to the eMMC copy.
+    s.set(false);
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    t.storage.start_window = Duration::ZERO;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let emmc = d.data.join("bundles");
+    let emmc_record = emmc.join("active.json");
+    assert!(
+        wait_until(T, || emmc_record.exists()).await,
+        "the eMMC copy is written first"
+    );
+    let saved_record = std::fs::read(&emmc_record).unwrap();
+
+    // Make emmc/active.json fail metadata/try_exists with ELOOP (even as root).
+    std::fs::remove_file(&emmc_record).unwrap();
+    std::os::unix::fs::symlink(&emmc_record, &emmc_record).unwrap();
+
+    // Bring SSD online: hot_write_root must NOT switch to the SSD while the eMMC record
+    // cannot be checked, and migration must stay pending without writing the SSD record.
+    s.set(true);
+    assert!(
+        wait_until(T, || r.edge.storage.ssd_passing()).await,
+        "SSD passes checks"
+    );
+    assert_eq!(
+        picket_edge::bundles::store::hot_write_root(&r.edge),
+        Some(emmc.clone()),
+        "uncheckable eMMC active.json must keep eMMC as write root"
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !s.root.join("bundles/active.json").exists(),
+        "SSD record must not be written while eMMC record state is unknown"
+    );
+
+    // Restoring the readable eMMC record lets the pending migration complete on retry.
+    std::fs::remove_file(&emmc_record).unwrap();
+    std::fs::write(&emmc_record, &saved_record).unwrap();
+    assert!(
+        wait_until(T, || !emmc_record.exists()
+            && s.root.join("bundles/active.json").exists()
+            && s.root.join(format!("bundles/b/heads/{id1}.json")).exists())
+        .await,
+        "pending migration completes once the eMMC record is checkable again"
+    );
+    assert_eq!(
+        picket_edge::bundles::store::hot_write_root(&r.edge),
+        Some(s.root.join("bundles"))
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_emmc_cleanup_retries_after_active_json_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerms {
+        path: PathBuf,
+        perms: std::fs::Permissions,
+    }
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort permission restoration during test Drop cleanup"
+            )]
+            let _ = std::fs::set_permissions(&self.path, self.perms.clone());
+        }
+    }
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+
+    // Start with SSD failing so hot files are persisted to the eMMC copy.
+    s.set(false);
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    t.storage.start_window = Duration::ZERO;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+
+    let emmc = d.data.join("bundles");
+    let emmc_record = emmc.join("active.json");
+    let emmc_heads = emmc.join("b/heads");
+    assert!(
+        wait_until(T, || emmc_record.exists()
+            && emmc_heads.join(format!("{id1}.json")).exists())
+        .await,
+        "the eMMC copy is written first"
+    );
+
+    // Prevent unlinking inside emmc/b/heads while keeping it readable so SSD placement succeeds
+    // and recursive removal of the eMMC directory fails.
+    let probe = emmc_heads.join("probe-ro");
+    std::fs::write(&probe, b"probe").unwrap();
+    let orig_perms = std::fs::metadata(&emmc_heads).unwrap().permissions();
+    let restore = RestorePerms {
+        path: emmc_heads.clone(),
+        perms: orig_perms,
+    };
+    std::fs::set_permissions(&emmc_heads, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::remove_file(&probe).is_ok() {
+        // Root bypasses directory mode bits; skip mode-based cleanup failure injection.
+        drop(restore);
+        r.shutdown().await;
+        return;
+    }
+
+    s.set(true);
+    assert!(
+        wait_until(T, || {
+            s.root.join("bundles/active.json").exists() && r.edge.bundles.emmc_cleanup_pending()
+        })
+        .await,
+        "failed remove_dir_all after SSD placement must record pending eMMC cleanup"
+    );
+
+    // Ensure active.json is absent (as happens when remove_dir_all unlinks active.json before
+    // hitting the unreadable/non-writable subdirectory) so subsequent rounds see has_copy == false.
+    if emmc_record.exists() {
+        std::fs::remove_file(&emmc_record).unwrap();
+    }
+    assert_eq!(
+        picket_edge::bundles::store::hot_write_root(&r.edge),
+        Some(s.root.join("bundles")),
+        "SSD remains the write root once emmc active.json is removed"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        r.edge.bundles.emmc_cleanup_pending() && emmc_heads.exists(),
+        "cleanup must stay pending across rounds even when emmc active.json is already gone"
+    );
+
+    // Restore write permission and confirm a subsequent round retries and removes the leftover copy.
+    drop(restore);
+    assert!(
+        wait_until(T, || !emmc.exists() && !r.edge.bundles.emmc_cleanup_pending()).await,
+        "pending eMMC cleanup must retry and delete leftover files once writable again"
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_that_fits_only_alone_waits_for_a_budget_that_fits_both() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // Names that don't share structure, so the FST can't fold them away.
+    let lines = |p: &str| {
+        let mut x: u64 = if p == "x" { 7 } else { 11 };
+        (0..45_000)
+            .map(|i| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                format!("||{p}{}-{:012x}.example^", i, x >> 16)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (lx, ly) = (lines("x"), lines("y"));
+    let bx = build_bundle("x", &lx.iter().map(String::as_str).collect::<Vec<_>>(), None);
+    let by = build_bundle("y", &ly.iter().map(String::as_str).collect::<Vec<_>>(), None);
+    let idx = publish(&core, &bx.head, &bx.blobs);
+    let idy = publish(&core, &by.head, &by.blobs);
+    let mem = json!({"bundle_budget_mib": 1, "overlay_budget_mib": 4});
+    let mut c1 = config(&up, json!({"x": idx}));
+    c1["profiles"]["default"]["block"] = json!(["x"]);
+    c1["memory"] = mem.clone();
+    let cfg1 = core.set_config(&c1);
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    let mx = r.edge.active().bundles.get("x").unwrap().memory_usage();
+    assert!(
+        mx <= 1 << 20 && 2 * mx > 1 << 20,
+        "x takes {mx} bytes: each bundle fits 1 MiB alone, both don't"
+    );
+    // Replace x with y: y alone fits, but the running config keeps using x until the new one is
+    // live (#70), so the activation is refused with a budget reason and x stays.
+    let mut c2 = config(&up, json!({"y": idy}));
+    c2["profiles"]["default"]["block"] = json!(["y"]);
+    c2["memory"] = mem;
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "y" && e["stage"] == "budget"))
+        .await,
+        "refused at stage budget; convergence {:?}",
+        r.edge.convergence.load()
+    );
+    let reason = events(&core, "activation_failed")
+        .into_iter()
+        .find(|e| e["bundle"] == "y" && e["stage"] == "budget")
+        .map(|e| e["reason"].as_str().unwrap_or_default().to_owned())
+        .unwrap_or_default();
+    assert!(
+        reason.contains("keeps using x") && reason.contains("bundle_budget_mib"),
+        "an actionable reason: {reason}"
+    );
+    let name = |l: &str| l.trim_start_matches("||").trim_end_matches('^').to_owned();
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    assert!(blocked(&r, &name(&lx[7])).await, "x still blocks");
+    // A budget that fits both: the swap goes through and x is unloaded.
+    let mut c3 = c2.clone();
+    c3["memory"]["bundle_budget_mib"] = json!(4);
+    let cfg3 = core.set_config(&c3);
+    core.changed(&cfg3);
+    wait_live(&r, &cfg3).await;
+    assert!(blocked(&r, &name(&ly[7])).await);
+    assert!(!blocked(&r, &name(&lx[7])).await);
+    assert!(
+        r.edge.active().bundles.get("x").is_none(),
+        "x unloaded after the swap"
+    );
+    r.shutdown().await;
+}
+
+/// x runs; the next config names y1 (small) and y2 (as large as x) instead, with x kept for
+/// the running config until it is live (#70).
+struct Refusal {
+    up: FakeUpstream,
+    core: MockCore,
+    d: Dirs,
+    cfg1: String,
+    idy1: String,
+    idy2: String,
+    by1: picket_bundle::compile::BuiltBundle,
+    by2: picket_bundle::compile::BuiltBundle,
+}
+
+impl Refusal {
+    async fn start(budget_mib: u32) -> (Self, Running) {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let lines = |p: &str, n: usize| {
+            let mut x: u64 = if p == "x" { 7 } else { 13 };
+            (0..n)
+                .map(|i| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    format!("||{p}{}-{:012x}.example^", i, x >> 16)
+                })
+                .collect::<Vec<_>>()
+        };
+        fn refs(l: &[String]) -> Vec<&str> {
+            l.iter().map(String::as_str).collect()
+        }
+        let (lx, ly1, ly2) = (lines("x", 45_000), lines("y1", 20), lines("y2", 45_000));
+        let bx = build_bundle("x", &refs(&lx), None);
+        let by1 = build_bundle("y1", &refs(&ly1), None);
+        let by2 = build_bundle("y2", &refs(&ly2), None);
+        let idx = publish(&core, &bx.head, &bx.blobs);
+        let idy1 = publish(&core, &by1.head, &by1.blobs);
+        let idy2 = publish(&core, &by2.head, &by2.blobs);
+        let mut c1 = config(&up, json!({"x": idx}));
+        c1["profiles"]["default"]["block"] = json!(["x"]);
+        c1["memory"] = json!({"bundle_budget_mib": budget_mib, "overlay_budget_mib": 4});
+        let cfg1 = core.set_config(&c1);
+        let r = start(&d, tuning(&d, true)).await;
+        wait_live(&r, &cfg1).await;
+        (
+            Self {
+                up,
+                core,
+                d,
+                cfg1,
+                idy1,
+                idy2,
+                by1,
+                by2,
+            },
+            r,
+        )
+    }
+
+    fn offer(&self, budget_mib: u32) -> String {
+        let mut c2 = config(&self.up, json!({"y1": self.idy1, "y2": self.idy2}));
+        c2["profiles"]["default"]["block"] = json!(["y1", "y2"]);
+        c2["memory"] = json!({"bundle_budget_mib": budget_mib, "overlay_budget_mib": 4});
+        let cfg2 = self.core.set_config(&c2);
+        self.core.changed(&cfg2);
+        cfg2
+    }
+
+    /// Payload fetches (blobs, not heads) of y1 and y2.
+    fn payload_gets(&self) -> u32 {
+        self.core.with(|s| {
+            self.by1
+                .blobs
+                .keys()
+                .chain(self.by2.blobs.keys())
+                .map(|k| s.object_gets.get(&format!("blobs/{k}")).copied().unwrap_or(0))
+                .sum()
+        })
+    }
+
+    async fn after_refusal(&self, r: &Running) {
+        let edge = Arc::clone(&r.edge);
+        assert!(
+            wait_until(T, || edge.active().bundles.get("y1").is_none()).await,
+            "y1, loaded only for the refused config, is unloaded"
+        );
+        assert_eq!(edge.active().object_id.as_deref(), Some(self.cfg1.as_str()));
+        assert!(edge.active().bundles.get("x").is_some());
+        let n = self.core.with(|s| s.heartbeats.len());
+        assert!(
+            wait_until(T, || self.core.with(|s| s.heartbeats.len() > n + 1)).await,
+            "heartbeats go on"
+        );
+        let hb = self.core.with(|s| s.heartbeats.last().cloned().unwrap());
+        assert!(
+            hb.have.in_progress.bundles.is_empty(),
+            "nothing reported in progress after the refusal: {:?}",
+            hb.have.in_progress
+        );
+        let _ = &self.d;
+    }
+}
+
+/// #153 §5.3, §5.5: a config whose heads show it can't fit is refused at stage `budget` before
+/// any payload is fetched (the preflight plans every bundle from its hints), naming the bundle
+/// and step that would pass the budget; nothing loads, and the running config stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_its_heads_show_cant_fit_is_refused_with_nothing_fetched() {
+    let (t, r) = Refusal::start(1).await;
+    // Empty segments are the same blobs in every bundle: x fetched those.
+    let before = t.payload_gets();
+    t.offer(1);
+    let refused = || {
+        events(&t.core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "y2" && e["stage"] == "budget")
+    };
+    assert!(
+        wait_until(T, refused).await,
+        "y2 refused at stage budget; {:#?}",
+        events(&t.core, "activation_failed")
+    );
+    let f = events(&t.core, "activation_failed");
+    let reason = f.iter().find(|e| e["bundle"] == "y2").unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.contains("bundle y2") && reason.contains("would peak at") && reason.contains("x"),
+        "names the step, the peak and what the running config keeps: {reason}"
+    );
+    // The object's plan refused it (#153 §5.3): nothing approved, nothing ran.
+    let x = r.edge.bundles.executed();
+    assert!(x.outcome.starts_with("refused: "), "{x:#?}");
+    assert!(x.approved.is_empty() && x.ran.is_empty(), "{x:#?}");
+    assert_eq!(
+        t.payload_gets(),
+        before,
+        "no payload fetched for a refused config"
+    );
+    assert!(
+        !events(&t.core, "activated").iter().any(|e| e["bundle"] == "y1"),
+        "y1 never loaded"
+    );
+    t.after_refusal(&r).await;
+    r.shutdown().await;
+}
+
+/// #153 §5.3, §5.5: a head whose `ram` hints understate its parts. Under an ample budget the
+/// built part is refused at stage `verify` (over its hint past the tolerance); under a tight one
+/// the build stops within its allowance, at stage `verify` too, before the budget is passed. The
+/// running config stays either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn understated_ram_hints_fail_verify_within_the_budget() {
+    let (t, r) = Refusal::start(64).await;
+    let offer = |b: &picket_bundle::compile::BuiltBundle, budget_mib: u32, f: &dyn Fn(u64) -> u64| {
+        let mut head = b.head.clone();
+        for s in &mut head.shards {
+            s.ram = f(s.ram);
+        }
+        let id = publish(&t.core, &head, &b.blobs);
+        let mut c = config(&t.up, json!({"y2": id}));
+        c["profiles"]["default"]["block"] = json!(["y2"]);
+        c["memory"] = json!({"bundle_budget_mib": budget_mib, "overlay_budget_mib": 64});
+        let cfg = t.core.set_config(&c);
+        t.core.changed(&cfg);
+        id
+    };
+    let failed = |id: &str| {
+        let short = picket_api::ids::short_id(id).to_owned();
+        events(&t.core, "activation_failed")
+            .into_iter()
+            .filter(|e| e["bundle"] == "y2" && e["head"] == short.as_str())
+            .collect::<Vec<_>>()
+    };
+    // Ample budget: the part builds, then fails its hint.
+    let half = offer(&t.by2, 64, &|ram| ram / 2);
+    assert!(wait_until(T, || !failed(&half).is_empty()).await, "refused");
+    let f = failed(&half);
+    assert_eq!(f[0]["stage"], "verify", "{f:#?}");
+    assert!(
+        f[0]["reason"].as_str().unwrap().contains("its head claims"),
+        "{f:#?}"
+    );
+    // A tight budget: the head claims almost nothing, so the plan admits it; the build stops at
+    // the allowance (the budget less what is resident) instead of passing the budget.
+    let tiny = offer(&t.by2, 1, &|_| 1);
+    assert!(wait_until(T, || !failed(&tiny).is_empty()).await, "refused");
+    let f = failed(&tiny);
+    assert_eq!(f[0]["stage"], "verify", "{f:#?}");
+    assert!(f[0]["reason"].as_str().unwrap().contains("allowance"), "{f:#?}");
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(t.cfg1.as_str()));
+    assert!(r.edge.active().bundles.get("y2").is_none());
+    r.shutdown().await;
+}
+
+/// A config refused for good after a bundle it added loaded (a blob core doesn't have: 404 is
+/// a lost blob, not a fault to retry, #153 §5.3) gives back what it loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_activation_gives_back_the_bundles_it_loaded() {
+    let (t, r) = Refusal::start(64).await;
+    let lost = t.by2.blobs.keys().next().cloned().unwrap();
+    t.core.with(|s| s.objects.remove(&format!("blobs/{lost}")));
+    t.offer(64);
+    let refused = || {
+        events(&t.core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "y2" && e["stage"] == "fetch")
+    };
+    assert!(
+        wait_until(T, refused).await,
+        "y2 refused at stage fetch; convergence {:?}",
+        r.edge.convergence.load()
+    );
+    assert!(
+        events(&t.core, "activated").iter().any(|e| e["bundle"] == "y1"),
+        "y1 loaded first"
+    );
+    let a = r.edge.convergence.load();
+    let st = a.activation.as_ref().unwrap();
+    assert_eq!(st.state, ActivationState::Blocked, "{st:?}");
+    t.after_refusal(&r).await;
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_firewall_changes_only_when_the_config_goes_live() {
+    let h = helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let mut c1 = config(&up, json!({"b": id1}));
+    c1["firewall"] = json!({"interfaces": [{"name": "br0", "mode": "enforce"}], "ack_wait_ms": 1000});
+    let cfg1 = core.set_config(&c1);
+    let mut t = tuning(&d, true);
+    t.firewall.socket = h.path.clone();
+    t.firewall.seed_wait = Duration::from_millis(500);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let edge = Arc::clone(&r.edge);
+    let jumped = || {
+        h.rules("UBIOS_LAN_WAN_USER")
+            .iter()
+            .any(|x| x.contains("PICKET-FWD"))
+    };
+    assert!(wait_until(T, jumped).await, "the jump is in");
+    // A config without the helper whose bundle can't be fetched: it never goes live.
+    let b2 = build_bundle("b2", &["||two.example^"], None);
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    core.with(|s| {
+        let k = b2.blobs.keys().next().unwrap();
+        s.objects.remove(&format!("blobs/{k}"));
+    });
+    let mut c2 = config(&up, json!({"b2": id2}));
+    c2["profiles"]["default"]["block"] = json!(["b2"]);
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "b2"))
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    assert!(edge.fw.needed(), "the running config still uses the helper");
+    assert!(
+        jumped(),
+        "its jump is still in: {:?}",
+        h.rules("UBIOS_LAN_WAN_USER")
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manifest_for_another_shard_is_refused() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let lines: Vec<String> = (0..40).map(|i| format!("||n{i}.example^")).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let c = compile(&refs);
+    let mut o = picket_bundle::compile::BuildOptions::new("b", picket_rules::matcher::BundlePurpose::Block);
+    o.max_shard_keys = 16;
+    let b1 = picket_bundle::compile::build(&c, &o).unwrap();
+    assert!(b1.head.shards.len() >= 2, "{} shards", b1.head.shards.len());
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    // The next head names shard 1's base for shard 0 (with its seq and checksum).
+    let mut h2 = b1.head.clone();
+    let s1 = h2.shards[1].clone();
+    h2.shards[0].base = s1.base.clone();
+    h2.shards[0].base_seq = s1.base_seq;
+    h2.shards[0].seq = s1.seq;
+    h2.shards[0].checksum = s1.checksum;
+    h2.shards[0].deltas = s1.deltas.clone();
+    h2.issued_at = "2026-11-21T02:00:00Z".into();
+    let id2 = publish(&core, &h2, &b1.blobs);
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "b" && e["stage"] == "verify"))
+        .await,
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delta_bigger_than_the_budget_is_refused_before_it_is_fetched() {
+    // The head says the delta is 100 MiB: more than this edge's overlays could ever hold.
+    delta_refused_before_fetch(|d| d.size = 100 << 20).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delta_that_decompresses_past_the_budget_is_refused_before_it_is_fetched() {
+    // Small on the wire, but its head lists 60 MiB decompressed (within the reader's 64 MiB):
+    // past what 4 MiB of overlays could take.
+    delta_refused_before_fetch(|d| d.raw = 60 << 20).await;
+}
+
+/// A head whose first delta `edit` makes too large for the edge's budgets fails `verify`
+/// without fetching it.
+async fn delta_refused_before_fetch(edit: fn(&mut picket_bundle::head::DeltaRef)) {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let lines1 = ["||one.example^"];
+    let b1 = build_bundle("b", &lines1, None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let (mut h2, s2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &["||one.example^", "||two.example^"],
+        None,
+        1,
+    );
+    let dk = h2.shards[0].deltas[0].blake3.clone();
+    edit(&mut h2.shards[0].deltas[0]);
+    let id2 = publish(&core, &h2, &s2);
+    let mut c2 = config(&up, json!({"b": id2}));
+    c2["memory"] = json!({"bundle_budget_mib": 64, "overlay_budget_mib": 4});
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "b" && e["stage"] == "verify"))
+        .await,
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    assert_eq!(
+        core.with(|s| s.object_gets.get(&format!("blobs/{dk}")).copied().unwrap_or(0)),
+        0,
+        "never fetched"
+    );
+    r.shutdown().await;
+}
+
+/// A whole head is checked against the overlay budget as each part is built: the hints don't
+/// split a part's `ram` into base and overlay, so admission can't, but a head whose overlays pass
+/// the budget stops at the part that passes it, before the parts after it are fetched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_head_past_the_overlay_budget_stops_at_the_part_that_passes_it() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let v1: Vec<String> = (0..64).map(|i| format!("||k{i}.overlay.demo^")).collect();
+    let b1 = build_sharded("b", &str_refs(&v1), None, 16);
+    assert!(b1.head.shards.len() >= 2, "several hot shards");
+    let v2: Vec<String> = (0..256).map(|i| format!("||k{i}.overlay.demo^")).collect();
+    let (h2, s2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &str_refs(&v2),
+        None,
+        1,
+    );
+    assert!(
+        h2.shards.iter().all(|s| !s.deltas.is_empty()),
+        "every shard has a delta"
+    );
+    let last = h2.shards.last().unwrap().base.clone();
+    let id2 = publish(&core, &h2, &s2);
+    let mut c = config(&up, json!({"b": id2}));
+    c["memory"] = json!({"bundle_budget_mib": 64, "overlay_budget_mib": 0});
+    let cfg = core.set_config(&c);
+    let r = start(&d, tuning(&d, true)).await;
+    assert!(
+        wait_until(T, || events(&core, "activation_failed").iter().any(|e| {
+            e["bundle"] == "b"
+                && e["stage"] == "budget"
+                && e["reason"].as_str().is_some_and(|r| r.contains("overlays take"))
+        }))
+        .await,
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    assert_eq!(
+        core.with(|s| s.object_gets.get(&format!("blobs/{last}")).copied().unwrap_or(0)),
+        0,
+        "the last shard was never fetched"
+    );
+    assert_ne!(r.edge.active().object_id.as_deref(), Some(cfg.as_str()));
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verdict_delta_that_decompresses_past_the_budget_is_refused_before_it_is_fetched() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    let (vh, vs) = verdict_set("vp", generation, &[("listed.example", VerdictKind::Block)]);
+    let vid = publish_set(&core, &vh, &vs);
+    let cfg1 = core.set_config(&lookup_config(&up, json!({"vp": vid})));
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let (blob, hdr) = picket_bundle::verdict::write_delta(
+        "vp",
+        generation,
+        &vh.base,
+        1,
+        vh.checksum,
+        &[picket_bundle::verdict::VerdictChange {
+            name: "later.example".to_string(),
+            old: None,
+            new: Some(picket_bundle::verdict::VerdictRecord {
+                verdict: VerdictKind::Block,
+                obtained_at: Timestamp::now(),
+                score: None,
+                reason: None,
+            }),
+        }],
+        CREATED,
+    )
+    .unwrap();
+    let mut vh2 = vh.clone();
+    // Small on the wire, but listed at 60 MiB decompressed: past what 4 MiB of overlays take.
+    let mut listed = blob.delta_ref(hdr.seq, hdr.ops, hdr.raw);
+    listed.raw = 60 << 20;
+    vh2.deltas.push(listed);
+    vh2.seq = 1;
+    vh2.checksum = hdr.new_checksum;
+    let mut vs2 = Store::new();
+    vs2.insert(blob.id.clone(), blob.bytes.clone());
+    let vid2 = publish_set(&core, &vh2, &vs2);
+    let mut c2 = lookup_config(&up, json!({"vp": vid2}));
+    c2["memory"] = json!({"bundle_budget_mib": 64, "overlay_budget_mib": 4});
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed").iter().any(|e| {
+            e["verdict_set"] == "vp"
+                && e["stage"] == "verify"
+                && e["reason"].as_str().is_some_and(|r| r.contains("decompressed"))
+        }))
+        .await,
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    assert_eq!(
+        core.with(|s| s
+            .object_gets
+            .get(&format!("blobs/{}", blob.id))
+            .copied()
+            .unwrap_or(0)),
+        0,
+        "never fetched"
+    );
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verdict_set_head_that_fails_leaves_the_running_configs_versions_alone() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    let (vh, vs) = verdict_set("vp", generation, &[("listed.example", VerdictKind::Block)]);
+    let vid = publish_set(&core, &vh, &vs);
+    let cfg1 = core.set_config(&lookup_config(&up, json!({"vp": vid})));
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let edge = Arc::clone(&r.edge);
+    let loaded = || {
+        edge.active()
+            .versions
+            .as_ref()
+            .is_some_and(|v| v.not_loaded.is_empty())
+    };
+    assert!(wait_until(T, loaded).await);
+    // The next config adds provider vq, whose set can't be fetched: it never goes live.
+    let (qh, qs) = verdict_set("vq", generation, &[("other.example", VerdictKind::Block)]);
+    let qid = publish_set(&core, &qh, &qs);
+    core.with(|s| s.objects.remove(&format!("blobs/{}", qh.base)));
+    let mut c2 = lookup_config(&up, json!({"vp": vid, "vq": qid}));
+    c2["lookup_providers"]["vq"] = c2["lookup_providers"]["vp"].clone();
+    c2["profiles"]["default"]["lookup_providers"] =
+        json!([{"provider": "vp", "timing": "before_answer"}, {"provider": "vq", "timing": "before_answer"}]);
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["verdict_set"] == "vq"))
+        .await
+    );
+    // A few follower rounds later, the running config's versions still say all is loaded.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    assert!(loaded(), "{:?}", edge.active().versions);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_file_still_bad_after_its_refetch_backs_off() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let p1 = cold_if(&["cold"]);
+    let b1 = build_bundle("b", &["||hot.example^", "||cold.example^"], Some(&p1));
+    // Core itself serves a page file with a broken page (its BLAKE3 matches what it names).
+    let mut head = b1.head.clone();
+    let mut blobs = b1.blobs.clone();
+    let base = head.cold_shards[0].base.clone();
+    let mut m = picket_bundle::head::Manifest::from_bytes(&blobs[&base]).unwrap();
+    let pf = m.files[picket_bundle::head::COLD_PAGES].blake3.clone();
+    let mut bad = blobs[&pf].clone();
+    bad[4096 + 40] ^= 0xff;
+    let bad_id = picket_api::ids::object_id(&bad);
+    blobs.insert(bad_id.clone(), bad);
+    m.files.get_mut(picket_bundle::head::COLD_PAGES).unwrap().blake3 = bad_id.clone();
+    let (mb, mid) = m.to_blob();
+    blobs.insert(mid.clone(), mb);
+    head.cold_shards[0].base = mid;
+    let id1 = publish(&core, &head, &blobs);
+    let cfg = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    t.bundles.refetch_backoff = (Duration::from_millis(300), Duration::from_secs(30));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg).await;
+    wait_head(&r, "b", &id1).await;
+    let gets = || {
+        core.with(|s| {
+            s.object_gets
+                .get(&format!("blobs/{bad_id}"))
+                .copied()
+                .unwrap_or(0)
+        })
+    };
+    let first = gets();
+    let on_disk = d.data.join(format!("bundles/b/cold/{bad_id}"));
+    let written = std::fs::metadata(&on_disk).unwrap().modified().unwrap();
+    // The file on disk is the one core names: fetching it again would bring the same bytes, so
+    // it is neither deleted nor downloaded, however many reads fail. Reads that go on failing
+    // are reported once, as `still_bad`.
+    let mut told = false;
+    for _ in 0..40 {
+        assert!(!blocked(&r, "cold.example").await, "fails open");
+        told = events(&core, "page_file_refetched")
+            .iter()
+            .any(|e| e["still_bad"] == true);
+        if told {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(told, "{:#?}", events(&core, "page_file_refetched"));
+    for _ in 0..10 {
+        assert!(!blocked(&r, "cold.example").await, "fails open");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(gets(), first, "nothing downloaded again");
+    assert_eq!(
+        std::fs::metadata(&on_disk).unwrap().modified().unwrap(),
+        written,
+        "the file was left as it is"
+    );
+    let evs = events(&core, "page_file_refetched");
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(cold_reason(&r, "b").as_deref(), Some("page_file_bad"));
+    r.shutdown().await;
+}
+
+/// A config that moves an existing provider to a new set head and then fails leaves the running
+/// config's set as it was: no head flips back and forth between the follower and the retries
+/// (edge.md §13).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_config_never_swaps_a_running_providers_set() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    let (vh, vs) = verdict_set("vp", generation, &[("listed.example", VerdictKind::Block)]);
+    let vid = publish_set(&core, &vh, &vs);
+    let cfg1 = core.set_config(&lookup_config(&up, json!({"vp": vid})));
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let edge = Arc::clone(&r.edge);
+    let loaded = || {
+        edge.active()
+            .versions
+            .as_ref()
+            .is_some_and(|v| v.not_loaded.is_empty())
+    };
+    assert!(wait_until(T, loaded).await);
+    // The next config moves vp to a new head and adds vq, whose set can't be fetched.
+    let (vh2, vs2) = verdict_set("vp", generation, &[("listed2.example", VerdictKind::Block)]);
+    let vid2 = publish_set(&core, &vh2, &vs2);
+    let (qh, qs) = verdict_set("vq", generation, &[("other.example", VerdictKind::Block)]);
+    let qid = publish_set(&core, &qh, &qs);
+    core.with(|s| s.objects.remove(&format!("blobs/{}", qh.base)));
+    let mut c2 = lookup_config(&up, json!({"vp": vid2, "vq": qid}));
+    c2["lookup_providers"]["vq"] = c2["lookup_providers"]["vp"].clone();
+    c2["profiles"]["default"]["lookup_providers"] =
+        json!([{"provider": "vp", "timing": "before_answer"}, {"provider": "vq", "timing": "before_answer"}]);
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["verdict_set"] == "vq"))
+        .await
+    );
+    let mut heads = Vec::new();
+    let mut not_loaded = 0;
+    for _ in 0..40 {
+        if let Some(s) = edge.bundles.record().sets.get("vp")
+            && heads.last() != Some(&s.active)
+        {
+            heads.push(s.active.clone());
+        }
+        if !loaded() {
+            not_loaded += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let acts = events(&core, "activated")
+        .iter()
+        .filter(|e| e["verdict_set"] == "vp" && e.get("part").is_none())
+        .count();
+    assert_eq!(edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    assert_eq!(heads, vec![vid.clone()], "the running config's head throughout");
+    assert_eq!((acts, not_loaded), (1, 0), "no flip-flop");
+    r.shutdown().await;
+}
+
+/// The eMMC copy's fill is tracked as such: an activation step writing the copy's `active.json`
+/// doesn't make a fill that failed count as done (edge-unifi.md §1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_emmc_fill_is_retried_after_an_activation_writes_the_record() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let ba = build_bundle("a", &["||one.example^"], None);
+    let ida = publish(&core, &ba.head, &ba.blobs);
+    let bb1 = build_bundle("b", &["||two.example^"], None);
+    let idb1 = publish(&core, &bb1.head, &bb1.blobs);
+    let mut c1 = config(&up, json!({"a": ida, "b": idb1}));
+    c1["profiles"]["default"]["block"] = json!(["a", "b"]);
+    let cfg1 = core.set_config(&c1);
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    t.storage.start_window = Duration::ZERO;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "a", &ida).await;
+    wait_head(&r, "b", &idb1).await;
+    // Core loses bundle a's files for a while, then the SSD fails: the fill fails.
+    let saved: Vec<(String, Vec<u8>)> = core.with(|st| {
+        let keys: Vec<String> = st
+            .objects
+            .keys()
+            .filter(|k| k.starts_with("bundles/a/") || ba.blobs.keys().any(|b| **k == format!("blobs/{b}")))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .map(|k| {
+                let v = st.objects.remove(&k).unwrap();
+                (k, v)
+            })
+            .collect()
+    });
+    s.set(false);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // A new head of b goes live: its steps write active.json into the eMMC copy.
+    let bb2 = build_bundle("b", &["||three.example^"], None);
+    let idb2 = publish(&core, &bb2.head, &bb2.blobs);
+    let mut c2 = config(&up, json!({"a": ida, "b": idb2}));
+    c2["profiles"]["default"]["block"] = json!(["a", "b"]);
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    // Core has a's files again: a later follower round completes the fill.
+    core.with(|st| {
+        for (k, v) in saved {
+            st.objects.insert(k, v);
+        }
+    });
+    let emmc = d.data.join("bundles");
+    assert!(
+        wait_until(T, || emmc.join(format!("a/heads/{ida}.json")).exists()).await,
+        "the eMMC copy lacks bundle a: a restart with core down couldn't start"
+    );
+    r.shutdown().await;
+}
+
+/// Moving to the SSD copies every head a restart may load, not just each bundle's newest: while
+/// a config that moved a bundle to a new head hasn't gone live, the running config still needs
+/// the old head's files (edge-unifi.md §1; edge.md §3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_to_the_ssd_keeps_the_running_configs_heads() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let bc1 = build_bundle("c", &["||three.example^"], None);
+    let idc1 = publish(&core, &bc1.head, &bc1.blobs);
+    let mut c1 = config(&up, json!({"b": id1, "c": idc1}));
+    c1["profiles"]["default"]["block"] = json!(["b", "c"]);
+    let cfg1 = core.set_config(&c1);
+    // The SSD fails from the start, past the start window: the hot files go to an eMMC copy.
+    s.set(false);
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
+    t.bundles.revert = false;
+    s.tune(&mut t);
+    t.storage.start_window = Duration::ZERO;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    wait_head(&r, "c", &idc1).await;
+    let emmc = d.data.join("bundles");
+    assert!(wait_until(T, || emmc.join("active.json").exists()).await);
+    // The next config moves b to a new head (complete) and c to one whose files can't be
+    // fetched (its head can: the preflight passes): it never goes live, so the running config
+    // still names b's first head.
+    let b2 = build_bundle("b", &["||two.example^"], None);
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let bc = build_bundle("c", &["||three.example^", "||four.example^"], None);
+    let idc = publish(&core, &bc.head, &bc.blobs);
+    core.with(|st| {
+        for k in bc
+            .blobs
+            .keys()
+            .filter(|k| !bc1.blobs.contains_key(*k) && !b2.blobs.contains_key(*k))
+        {
+            st.objects.remove(&format!("blobs/{k}"));
+        }
+    });
+    let mut c2 = config(&up, json!({"b": id2, "c": idc}));
+    c2["profiles"]["default"]["block"] = json!(["b", "c"]);
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "c"))
+        .await
+    );
+    assert!(
+        wait_until(T, || r
+            .edge
+            .active()
+            .bundles
+            .get("b")
+            .is_some_and(|x| x.head() == id2))
+        .await
+    );
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    // The SSD returns: the move copies what a restart needs, then deletes the eMMC copy.
+    s.set(true);
+    assert!(
+        wait_until(T, || !emmc.join("active.json").exists()).await,
+        "moved to the SSD"
+    );
+    let dir = s.root.join("bundles/b");
+    assert!(
+        dir.join(format!("heads/{id1}.json")).exists(),
+        "the running config's head"
+    );
+    for id in b1.blobs.keys() {
+        assert!(
+            dir.join(format!("blobs/{id}")).exists(),
+            "blob {id} of the running head"
+        );
+    }
+    r.shutdown().await;
+}
+
+/// Once the hot files are on the SSD, a follower round with nothing to move rewrites nothing
+/// (here every round runs: a verdict set waits for a blob core lacks).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_round_with_nothing_to_move_writes_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let generation = "0123456789abcdef";
+    let (vh, vs) = verdict_set("vp", generation, &[("listed.example", VerdictKind::Block)]);
+    let vid = publish_set(&core, &vh, &vs);
+    core.with(|st| st.objects.remove(&format!("blobs/{}", vh.base)));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let mut c1 = lookup_config(&up, json!({"vp": vid}));
+    c1["bundles"] = json!({"b": id1});
+    c1["profiles"]["default"]["block"] = json!(["b"]);
+    let cfg1 = core.set_config(&c1);
+    // The config goes live while the SSD fails (verdict sets don't hold it up), then it passes.
+    s.set(false);
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    s.set(true);
+    let rec = s.root.join("bundles/active.json");
+    assert!(wait_until(T, || rec.exists()).await);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let ino = std::fs::metadata(&rec).unwrap().ino();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        !r.edge
+            .active()
+            .versions
+            .as_ref()
+            .unwrap()
+            .not_loaded
+            .verdict_sets
+            .is_empty(),
+        "the set still waits"
+    );
+    assert_eq!(
+        std::fs::metadata(&rec).unwrap().ino(),
+        ino,
+        "active.json rewritten with nothing to move"
+    );
+    r.shutdown().await;
+}
+
+/// A page file still bad after its refetch isn't downloaded again when the failing reads come
+/// further apart than the backoff (bundles.md §4 "Reading").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_file_still_bad_is_not_downloaded_again_by_rare_reads() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let p1 = cold_if(&["cold"]);
+    let b1 = build_bundle("b", &["||hot.example^", "||cold.example^"], Some(&p1));
+    // Core itself serves a page file with a broken page (its BLAKE3 matches what it names).
+    let mut head = b1.head.clone();
+    let mut blobs = b1.blobs.clone();
+    let base = head.cold_shards[0].base.clone();
+    let mut m = picket_bundle::head::Manifest::from_bytes(&blobs[&base]).unwrap();
+    let pf = m.files[picket_bundle::head::COLD_PAGES].blake3.clone();
+    let mut bad = blobs[&pf].clone();
+    bad[4096 + 40] ^= 0xff;
+    let bad_id = picket_api::ids::object_id(&bad);
+    blobs.insert(bad_id.clone(), bad);
+    m.files.get_mut(picket_bundle::head::COLD_PAGES).unwrap().blake3 = bad_id.clone();
+    let (mb, mid) = m.to_blob();
+    blobs.insert(mid.clone(), mb);
+    head.cold_shards[0].base = mid;
+    let id1 = publish(&core, &head, &blobs);
+    let cfg = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    t.bundles.refetch_backoff = (Duration::from_millis(100), Duration::from_millis(300));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg).await;
+    wait_head(&r, "b", &id1).await;
+    let gets = || {
+        core.with(|s| {
+            s.object_gets
+                .get(&format!("blobs/{bad_id}"))
+                .copied()
+                .unwrap_or(0)
+        })
+    };
+    let first = gets();
+    for _ in 0..6 {
+        assert!(!blocked(&r, "cold.example").await, "fails open");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    assert_eq!(gets(), first, "the file core names is never downloaded again");
+    assert!(
+        events(&core, "page_file_refetched")
+            .iter()
+            .any(|e| e["still_bad"] == true),
+        "{:#?}",
+        events(&core, "page_file_refetched")
+    );
+    r.shutdown().await;
+}
+
+/// A bundle built with `action`: its rules compiled for it, hot shards of at most `max_keys`.
+fn built(
+    name: &str,
+    action: picket_rules::matcher::BundlePurpose,
+    lines: &[String],
+    max_keys: u64,
+) -> picket_bundle::compile::BuiltBundle {
+    use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules};
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut o = BuildOptions::new(name, action);
+    o.max_shard_keys = max_keys;
+    build(
+        &compile_rules(&parse_rules(&refs), &CompileOptions::new(action, None)),
+        &o,
+    )
+    .unwrap()
+}
+
+/// `n` names that share no structure, as block rules.
+fn spread(p: &str, seed: u64, n: usize) -> Vec<String> {
+    let mut x = seed;
+    (0..n)
+        .map(|i| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            format!("||{p}{}-{:012x}.example^", i, x >> 16)
+        })
+        .collect()
+}
+
+/// #70: the running config's block (x), allow (a) and scope (s) bundles, and a config dropping
+/// all three for a new block bundle (y) whose load is watched.
+struct Coverage {
+    up: FakeUpstream,
+    core: MockCore,
+    d: Dirs,
+    r: Running,
+    cfg1: String,
+    lx: Vec<String>,
+    by: picket_bundle::compile::BuiltBundle,
+    gone: Arc<std::sync::Mutex<Vec<String>>>,
+    watch: tokio::task::JoinHandle<()>,
+}
+
+impl Coverage {
+    async fn start(budget_mib: u32) -> Self {
+        use picket_rules::matcher::BundlePurpose;
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let (lx, ly) = (spread("x", 7, 45_000), spread("y", 11, 45_000));
+        let bx = built("x", BundlePurpose::Block, &lx, 6_000);
+        let ba = built("a", BundlePurpose::Allow, &["||ok.example^".to_owned()], 6_000);
+        let bs = built(
+            "s",
+            BundlePurpose::LookupScope,
+            &["||scoped.example^".to_owned()],
+            6_000,
+        );
+        let by = built("y", BundlePurpose::Block, &ly, 6_000);
+        assert!(by.head.shards.len() >= 4, "{} shards", by.head.shards.len());
+        let (idx, ida, ids) = (
+            publish(&core, &bx.head, &bx.blobs),
+            publish(&core, &ba.head, &ba.blobs),
+            publish(&core, &bs.head, &bs.blobs),
+        );
+        let mut c1 = config(&up, json!({"x": idx, "a": ida, "s": ids}));
+        c1["profiles"]["default"]["block"] = json!(["x"]);
+        c1["profiles"]["default"]["allow"] = json!(["a"]);
+        c1["memory"] = json!({"bundle_budget_mib": budget_mib, "overlay_budget_mib": 4});
+        let cfg1 = core.set_config(&c1);
+        let r = start(&d, tuning(&d, true)).await;
+        wait_live(&r, &cfg1).await;
+        let gone = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let watch = {
+            let (edge, gone) = (Arc::clone(&r.edge), Arc::clone(&gone));
+            tokio::spawn(async move {
+                loop {
+                    let ab = edge.active().bundles.clone();
+                    for k in ["x", "a", "s"] {
+                        if ab.get(k).is_none() {
+                            let mut g = gone.lock().unwrap();
+                            if !g.iter().any(|x| x == k) {
+                                g.push(k.to_owned());
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        };
+        Self {
+            up,
+            core,
+            d,
+            r,
+            cfg1,
+            lx,
+            by,
+            gone,
+            watch,
+        }
+    }
+
+    /// The config dropping x, a and s for y, under `budget_mib`.
+    fn target(&self, budget_mib: u32) -> String {
+        self.target_then(budget_mib, |_| {})
+    }
+
+    /// [`Self::target`], `before` changing core's objects once y is published.
+    fn target_then(&self, budget_mib: u32, before: impl FnOnce(&MockCore)) -> String {
+        let idy = publish(&self.core, &self.by.head, &self.by.blobs);
+        before(&self.core);
+        let mut c = config(&self.up, json!({"y": idy}));
+        c["profiles"]["default"]["block"] = json!(["y"]);
+        c["memory"] = json!({"bundle_budget_mib": budget_mib, "overlay_budget_mib": 4});
+        let id = self.core.set_config(&c);
+        self.core.changed(&id);
+        id
+    }
+
+    fn y_failures(&self) -> Vec<Value> {
+        events(&self.core, "activation_failed")
+            .into_iter()
+            .filter(|e| e["bundle"] == "y")
+            .collect()
+    }
+
+    /// The running config still runs, with all three bundles and x blocking.
+    async fn running_intact(&self) {
+        let edge = &self.r.edge;
+        assert_eq!(edge.active().object_id.as_deref(), Some(self.cfg1.as_str()));
+        for k in ["x", "a", "s"] {
+            assert!(edge.active().bundles.get(k).is_some(), "{k} loaded");
+        }
+        let name = self.lx[7].trim_start_matches("||").trim_end_matches('^');
+        assert!(blocked(&self.r, name).await, "the running config blocks with x");
+        assert!(edge.active().bundles.get("y").is_none(), "y isn't held unused");
+        assert!(
+            self.gone.lock().unwrap().is_empty(),
+            "unloaded meanwhile: {:?}",
+            self.gone.lock().unwrap()
+        );
+    }
+}
+
+/// #70 (bundles.md §6 "if memory is short"): a config whose activation peak doesn't fit unless
+/// the running config's bundles go first is refused at stage `budget` with what would make it
+/// fit. The running block, allow and scope bundles stay loaded throughout (the target drops all
+/// three), the failure isn't retried (no load-and-unload cycle), and a budget that fits the peak
+/// lets the same change through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_running_configs_bundles_stay_loaded_when_the_activation_peak_doesnt_fit() {
+    let c = Coverage::start(1).await;
+    let mx = c.r.edge.active().bundles.get("x").unwrap().memory_usage();
+    assert!(mx <= 1 << 20 && 2 * mx > 1 << 20, "x takes {mx} bytes");
+    let _ = c.target(1);
+    assert!(wait_until(T, || !c.y_failures().is_empty()).await);
+    let f = c.y_failures();
+    assert_eq!(f[0]["stage"], "budget", "{f:#?}");
+    let reason = f[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("keeps using a, s, x")
+            && reason.contains("raise memory.bundle_budget_mib to at least")
+            && reason.contains("two configs"),
+        "{reason}"
+    );
+    c.running_intact().await;
+    // Refused for good: the same object isn't tried again.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(c.y_failures().len(), 1, "{:#?}", c.y_failures());
+    c.running_intact().await;
+    // A budget that fits the peak: the change goes through, the old bundles unloaded once it's live.
+    c.watch.abort();
+    let cfg3 = c.target(8);
+    wait_live(&c.r, &cfg3).await;
+    let name = |l: &str| l.trim_start_matches("||").trim_end_matches('^').to_owned();
+    let ly0 = name(&spread("y", 11, 8)[7]);
+    assert!(blocked(&c.r, &ly0).await);
+    assert!(
+        wait_until(T, || c.r.edge.active().bundles.get("x").is_none()).await,
+        "x goes once the new config is live"
+    );
+    c.r.shutdown().await;
+    drop(c.d);
+}
+
+/// #70: a fetch failure after the activation began (y's last shard can't be fetched) leaves the
+/// running config's bundles loaded; the retry, once the blob is back, goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_failure_mid_activation_leaves_the_running_bundles_loaded() {
+    let c = Coverage::start(64).await;
+    let last = c.by.head.shards.iter().max_by_key(|s| s.shard).unwrap();
+    let m = picket_bundle::head::Manifest::from_bytes(&c.by.blobs[&last.base]).unwrap();
+    let fst = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    let key = format!("blobs/{fst}");
+    let mut blob = None;
+    let cfg2 = c.target_then(64, |core| {
+        blob = core.with(|st| {
+            st.unavailable.insert(key.clone());
+            st.objects.get(&key).cloned()
+        })
+    });
+    let blob = blob.expect("the blob was published");
+    assert!(wait_until(T, || !c.y_failures().is_empty()).await);
+    assert_ne!(c.y_failures()[0]["stage"], "budget", "{:#?}", c.y_failures());
+    assert!(
+        c.core.with(|st| st.object_gets.get(&key).copied().unwrap_or(0)) > 0,
+        "the failure came from asking for the missing blob"
+    );
+    c.running_intact().await;
+    assert!(!blob.is_empty());
+    c.core.with(|st| st.unavailable.remove(&key));
+    wait_live(&c.r, &cfg2).await;
+    c.watch.abort();
+    c.r.shutdown().await;
+}
+
+/// The X1 pair (#153 step 0, plan §3.1): a block and the exception that overrides it below it.
+const X1_RULES: [&str; 2] = ["||except.demo^", "@@||safe.except.demo^"];
+
+/// The X1 pair, `n` unrelated blocks, and `||added.demo^` when `added`.
+fn x1_rules(n: usize, added: bool) -> Vec<String> {
+    let mut v: Vec<String> = X1_RULES.iter().map(|r| (*r).to_owned()).collect();
+    v.extend((0..n).map(|i| format!("||f{i}.feed.demo^")));
+    if added {
+        v.push("||added.demo^".to_owned());
+    }
+    v
+}
+
+fn str_refs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
+/// #153 step 0 (X1): the first layout, in a fixed search order, where bundle `b` runs revision
+/// `old` in the directory a build of `first` planned (deltas over that build), and the next head
+/// is a build of `new` from scratch, numbering its shards from 1 as a head built without the
+/// previous one's numbering does. The block and the exception sit in different shards of both
+/// directories, the new directory numbers a shard the old one doesn't (so some shards swap at
+/// once), and a shard number the new directory gives another range hides the exception: at the
+/// end of the per-shard swaps, were the shards paired by number under the old directory,
+/// `demo.except.safe` would be missing while `demo.except` still serves. Returns `first`, `old`,
+/// `new` and the shard cap.
+fn x1_layout(added: bool) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
+    use picket_bundle::shard_dir::ShardDir;
+    let seed = picket_bundle::hash::bundle_hash_seed("b");
+    let at = |k: &str| picket_bundle::hash::KeyHash::of(seed, k.as_bytes());
+    let dir = |rules: &[String], cap: u64| {
+        picket_bundle::compile::shard_dir_for(compile(&str_refs(rules)).keys.keys(), seed, cap).0
+    };
+    let (block, exception) = ("demo.except", "demo.except.safe");
+    for cap in 2..=4 {
+        for (na, nb) in (1..32).flat_map(|a| (1..32).map(move |b| (a, b))) {
+            let (first, old, new) = (x1_rules(na, false), x1_rules(nb, false), x1_rules(nb, added));
+            let (d1, d2) = (dir(&first, cap), dir(&new, cap));
+            // A number both directories name holds the new shard, which holds a key only when
+            // its new range does; any other number still holds the old shard.
+            let found = |k: &str| {
+                let n = d1.shard_of(at(k));
+                d2.entry(n).is_none() || d2.shard_of(at(k)) == n
+            };
+            let apart = |d: &ShardDir| d.shard_of(at(block)) != d.shard_of(at(exception));
+            let numbered = d2.entries().iter().any(|e| d1.entry(e.shard).is_none());
+            if apart(&d1) && apart(&d2) && numbered && found(block) && !found(exception) {
+                return (first, old, new, cap);
+            }
+        }
+    }
+    panic!("no layout gives a shard number another range");
+}
+
+/// #153 step 0 (X1; plan §3.1, §3.11): a head built without the previous head's shard numbering
+/// (a lost head blob, a bundle recreated under its id) gives a shard number another hash range.
+/// Paired by number and swapped alone under the running directory, that shard would serve its
+/// number's old range: `@@||safe.except.demo^` unreachable while `||except.demo^` (another shard)
+/// still serves, so `safe.except.demo` answered Block though neither revision blocks it. A shard
+/// swaps alone only while its directory entry is unchanged; the renumbered ones swap at once with
+/// the new directory. Both a fresh build of the same revision and of a changed one: the shards
+/// swapped at once are held (their new files withheld), so the state every per-shard swap left
+/// is served, and must leave `safe.except.demo` unblocked; released, the head completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shard_number_naming_another_range_swaps_with_the_new_directory() {
+    for added in [false, true] {
+        renumbered_head_activates(added).await;
+    }
+}
+
+async fn renumbered_head_activates(added: bool) {
+    let (first, old, new, cap) = x1_layout(added);
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b0 = build_sharded("b", &str_refs(&first), None, cap);
+    let (h1, s1, _, _) = incremental(
+        &b0.head,
+        &b0.blobs,
+        &b0.hot_keys,
+        &b0.cold_keys,
+        &str_refs(&old),
+        None,
+        1,
+    );
+    let b2 = build_sharded("b", &str_refs(&new), None, cap);
+    let id1 = publish(&core, &h1, &s1);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
+    t.bundles.revert = false;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    assert!(blocked(&r, "except.demo").await);
+    assert!(!blocked(&r, "safe.except.demo").await);
+
+    // The new head, with the domains.fst of every shard whose number the running directory
+    // doesn't name withheld: those shards swap at once, after every shard that swaps alone.
+    let d1 = h1.dir().unwrap();
+    let held: Vec<String> = b2
+        .head
+        .shards
+        .iter()
+        .filter(|s| d1.entry(s.shard).is_none())
+        .map(|s| {
+            let m = picket_bundle::head::Manifest::from_bytes(&b2.blobs[&s.base]).unwrap();
+            format!("blobs/{}", m.files[picket_bundle::head::DOMAINS_FST].blake3)
+        })
+        .collect();
+    assert!(!held.is_empty());
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let saved: Vec<String> = core.with(|s| {
+        held.iter()
+            .filter(|k| s.objects.contains_key(*k))
+            .inspect(|k| {
+                s.unavailable.insert((*k).clone());
+            })
+            .cloned()
+            .collect()
+    });
+    assert_eq!(saved.len(), held.len(), "only the new head names them");
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    let stuck = || {
+        events(&core, "activation_failed").iter().any(|e| {
+            e["bundle"] == "b"
+                && e["part"]
+                    .as_str()
+                    .and_then(|p| p.strip_prefix("shards/"))
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| d1.entry(n).is_none())
+        })
+    };
+    assert!(
+        wait_until(T, stuck).await,
+        "held at the shards swapped at once: {:#?}",
+        events(&core, "activation_failed")
+    );
+    let served = r.edge.active().bundles.get("b").cloned().unwrap();
+    assert_eq!(served.head(), id2, "the head step is done");
+    assert_eq!(served.hot_dir(), &d1, "the running directory still serves");
+    // Held, it would hold the shards the group replaces, which the next step waits for.
+    drop(served);
+    assert!(
+        !blocked(&r, "safe.except.demo").await,
+        "an exception both revisions keep is still reachable after the per-shard swaps (added: {added})"
+    );
+    assert!(blocked(&r, "except.demo").await);
+
+    // Released: the head completes, in the new directory.
+    core.with(|s| s.unavailable.retain(|k| !saved.contains(k)));
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    let served = r.edge.active().bundles.get("b").cloned().unwrap();
+    assert_eq!(served.hot_dir().entries(), b2.head.shard_dir.as_slice());
+    assert!(!blocked(&r, "safe.except.demo").await);
+    assert!(blocked(&r, "except.demo").await);
+    assert!(blocked(&r, "x.except.demo").await);
+    assert_eq!(blocked(&r, "added.demo").await, added);
+    r.shutdown().await;
+}
+
+/// `b` with cold shard `n` split in two new shards (numbered after every shard it has) and every
+/// other cold shard unchanged, as an incremental build that splits one full shard writes it.
+fn split_cold(b: &picket_bundle::compile::BuiltBundle, n: u32) -> (picket_bundle::head::Head, Store) {
+    use picket_bundle::hash::KeyHash;
+    use picket_bundle::shard_dir::ShardDir;
+    use picket_bundle::writer::ColdBaseWriter;
+    let seed = b.head.hash_seed;
+    let d1 = ShardDir::new(b.head.cold_shard_dir.clone()).unwrap();
+    let mut next = b.head.next_cold_shard;
+    let (d2, pair) = d1.split(n, &mut next).unwrap();
+    let mut head = b.head.clone();
+    let mut store = b.blobs.clone();
+    head.cold_shard_dir = d2.entries().to_vec();
+    head.next_cold_shard = next;
+    head.cold_shards.retain(|r| r.shard != n);
+    for e in pair {
+        let mut w = ColdBaseWriter::new(&head.bundle, e.shard, seed);
+        for (k, v) in &b.cold_keys {
+            if d2.shard_of(KeyHash::of(seed, k.as_bytes())) == e.shard {
+                w.insert(k.as_bytes(), *v).unwrap();
+            }
+        }
+        let base = w.finish().unwrap();
+        for (_, f) in &base.files {
+            store.insert(f.id.clone(), f.bytes.clone());
+        }
+        store.insert(base.manifest.id.clone(), base.manifest.bytes.clone());
+        head.cold_shards.push(picket_bundle::head::ShardRef {
+            shard: e.shard,
+            base: base.id().to_owned(),
+            seq: 0,
+            checksum: base.checksum,
+            deltas: Vec::new(),
+            base_seq: 0,
+            ram: 0,
+            scratch: 0,
+        });
+    }
+    head.cold_shards.sort_by_key(|r| r.shard);
+    picket_bundle::alloc::rehint(&mut head, &|id| store.get(id).cloned()).unwrap();
+    (head, store)
+}
+
+/// Cold rules `c{i}.cold.demo` for `range`, and one hot rule.
+fn cold_lines(range: std::ops::Range<usize>) -> Vec<String> {
+    let mut v: Vec<String> = range.map(|i| format!("||c{i}.cold.demo^")).collect();
+    v.push("||hot.example^".into());
+    v
+}
+
+/// How many previous halves bundle `b`'s cold part keeps, one inside the other.
+fn cold_depth(r: &Running, b: &str) -> usize {
+    use picket_bundle::matcher::Cold;
+    let served = r.edge.active().bundles.get(b).cloned().unwrap();
+    match served.cold() {
+        Cold::Loaded(c) => std::iter::successors(c.previous(), |p| p.previous()).count(),
+        _ => 0,
+    }
+}
+
+/// #153 §5.4 (review of step 4a, B1): a cold split while the other cold shards stay unchanged
+/// completes. The unchanged shards move to the new head at the head step, as hot ones do; left
+/// under the old head, the head never counted as complete and every retry planned nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_split_beside_unchanged_cold_shards_completes() {
+    use picket_bundle::matcher::Cold;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let lines = cold_lines(0..48);
+    let p = cold_if(&["cold"]);
+    let b1 = build_sharded("b", &str_refs(&lines), Some(&p), 8);
+    assert!(b1.head.cold_shard_dir.len() >= 3, "{:?}", b1.head.cold_shard_dir);
+    let n = b1.head.cold_shards[0].shard;
+    let (h2, s2) = split_cold(&b1, n);
+    let kept = h2
+        .cold_shards
+        .iter()
+        .filter(|r| b1.head.cold_shard(r.shard).is_some())
+        .count();
+    assert_eq!(kept, b1.head.cold_shards.len() - 1, "only shard {n} changes");
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+
+    let id2 = publish(&core, &h2, &s2);
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    let served = r.edge.active().bundles.get("b").cloned().unwrap();
+    let Cold::Loaded(c) = served.cold() else {
+        panic!("the cold part is loaded")
+    };
+    assert_eq!(c.dir().entries(), h2.cold_shard_dir.as_slice());
+    assert!(c.previous().is_none(), "settled");
+    assert!(
+        c.shards().iter().all(|s| *s.head == *id2),
+        "every shard under the new head"
+    );
+    drop(served);
+    for i in [0, 17, 47] {
+        assert!(blocked(&r, &format!("c{i}.cold.demo")).await, "c{i}.cold.demo");
+    }
+    assert!(blocked(&r, "hot.example").await);
+    r.shutdown().await;
+}
+
+/// #153 §5.4 (review of step 4a, 5): a cold phase that starts while an earlier one stopped
+/// part-way keeps the older half that one left (the last complete version) instead of nesting
+/// another: the union holds at most one previous, however many phases stop part-way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_cold_phases_keep_one_previous_half() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let p = cold_if(&["cold"]);
+    let b1 = build_sharded("b", &str_refs(&cold_lines(0..48)), Some(&p), 8);
+    let (h2, s2, hot2, cold2) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &str_refs(&cold_lines(0..64)),
+        Some(&p),
+        1,
+    );
+    let (h3, s3, _, _) = incremental(
+        &h2,
+        &s2,
+        &hot2,
+        &cold2,
+        &str_refs(&cold_lines(0..80)),
+        Some(&p),
+        2,
+    );
+    // The shards each version changes, in the order their steps run.
+    let changed = |h: &picket_bundle::head::Head, seq: u64| -> Vec<u32> {
+        h.cold_shards
+            .iter()
+            .filter(|r| r.seq == seq)
+            .map(|r| r.shard)
+            .collect()
+    };
+    let (c2, c3) = (changed(&h2, 1), changed(&h3, 2));
+    assert!(c2.len() >= 2 && c3.len() >= 2, "{c2:?} {c3:?}");
+    // The last shard each phase changes stays withheld: each phase stops part-way.
+    let last_delta = |h: &picket_bundle::head::Head, n: u32| {
+        format!("blobs/{}", h.cold_shard(n).unwrap().deltas.last().unwrap().blake3)
+    };
+    let held2 = last_delta(&h2, *c2.last().unwrap());
+    let held3 = last_delta(&h3, *c3.last().unwrap());
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
+    t.bundles.revert = false;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    assert_eq!(cold_depth(&r, "b"), 0);
+
+    let stuck_at = |id: &str, n: u32| {
+        let (id, part) = (
+            picket_api::ids::short_id(id).to_owned(),
+            format!("cold_shards/{n}"),
+        );
+        let core = &core;
+        move || {
+            events(core, "activation_failed")
+                .iter()
+                .any(|e| e["bundle"] == "b" && e["head"] == id.as_str() && e["part"] == part.as_str())
+        }
+    };
+    let id2 = publish(&core, &h2, &s2);
+    core.with(|s| s.unavailable.insert(held2.clone()));
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, stuck_at(&id2, *c2.last().unwrap())).await,
+        "the first phase stops part-way: {:#?}",
+        events(&core, "activation_failed")
+    );
+    assert_eq!(
+        cold_depth(&r, "b"),
+        1,
+        "the first phase keeps the version it started from"
+    );
+
+    let id3 = publish(&core, &h3, &s3);
+    core.with(|s| {
+        s.unavailable.remove(&held2);
+        s.unavailable.insert(held3.clone());
+    });
+    let cfg3 = core.set_config(&config(&up, json!({"b": id3})));
+    core.changed(&cfg3);
+    assert!(
+        wait_until(T, stuck_at(&id3, *c3.last().unwrap())).await,
+        "the second phase stops part-way: {:#?}",
+        events(&core, "activation_failed")
+    );
+    {
+        use picket_bundle::matcher::Cold;
+        let b = r.edge.active().bundles.get("b").cloned().unwrap();
+        let Cold::Loaded(c) = b.cold() else {
+            panic!("the cold part is loaded")
+        };
+        assert!(
+            c.shards()
+                .iter()
+                .any(|s| s.number == c3[0] && *s.head == *id3 && s.seq() == 2),
+            "the second phase swapped shard {} before it stopped",
+            c3[0]
+        );
+    }
+    assert_eq!(cold_depth(&r, "b"), 1, "one previous half, not one per phase");
+    for i in [0, 30] {
+        assert!(blocked(&r, &format!("c{i}.cold.demo")).await, "c{i}.cold.demo");
+    }
+
+    core.with(|s| s.unavailable.remove(&held3));
+    wait_live(&r, &cfg3).await;
+    wait_head(&r, "b", &id3).await;
+    assert_eq!(cold_depth(&r, "b"), 0, "settled");
+    for i in [0, 30, 50, 63, 79] {
+        assert!(blocked(&r, &format!("c{i}.cold.demo")).await, "c{i}.cold.demo");
+    }
+    r.shutdown().await;
+}
+
+/// #153 §5.3 (review of step 4a, 6): an edge that keeps no files (the memory-only window after a
+/// start with the SSD not passing) applies a long chain in runs, each delta in memory. The
+/// allowance holds the deltas fetched into memory, and one overlay of the chain: each run's new
+/// overlay replaces the one the run before built. Charged once per run, the overlays of a
+/// 30-delta chain would pass the budget many times over, though the shard it builds fits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_chain_on_a_memory_only_edge_holds_one_overlay() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    s.set(false);
+    let names = |n: usize| -> Vec<String> {
+        let mut x: u64 = 7;
+        (0..n)
+            .map(|i| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                format!("||k{i}-{:012x}.chain.demo^", x >> 16)
+            })
+            .collect()
+    };
+    const DELTAS: usize = 30;
+    const PER: usize = 100;
+    let b0 = build_sharded("b", &str_refs(&names(10)), None, 1 << 20);
+    let mut versions = vec![(b0.head.clone(), b0.blobs.clone(), b0.hot_keys.clone())];
+    for i in 1..=DELTAS {
+        let (h, st, hot, _) = {
+            let (ph, ps, phot) = versions.last().unwrap();
+            incremental(
+                ph,
+                ps,
+                phot,
+                &std::collections::BTreeMap::new(),
+                &str_refs(&names(10 + i * PER)),
+                None,
+                i as u64,
+            )
+        };
+        versions.push((h, st, hot));
+    }
+    let base_ram = b0.head.shards[0].ram;
+    let overlay = |h: &picket_bundle::head::Head| h.shards[0].ram - base_ram;
+    let (last, store, _) = versions.last().unwrap();
+    assert_eq!(last.shards.len(), 1);
+    assert_eq!(last.shards[0].deltas.len(), DELTAS);
+    let budget: u64 = 1 << 20;
+    let room = budget - hinted_bytes(&b0.head);
+    let every_run: u64 = versions.iter().skip(1).map(|(h, _, _)| overlay(h)).sum();
+    let r0 = &last.shards[0];
+    assert!(
+        every_run > room,
+        "the overlays of every run ({every_run} bytes) pass the room ({room})"
+    );
+    assert!(
+        overlay(last) + r0.scratch + picket_bundle::alloc::tolerance(r0.ram) + 64 * 1024 < room,
+        "the shard fits: {} + {} bytes",
+        overlay(last),
+        r0.scratch
+    );
+
+    let cfg = |id: &str| {
+        let mut c = config(&up, json!({"b": id}));
+        c["memory"] = json!({"bundle_budget_mib": 1, "overlay_budget_mib": 4});
+        c
+    };
+    let id0 = publish(&core, &b0.head, &b0.blobs);
+    let cfg0 = core.set_config(&cfg(&id0));
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg0).await;
+    wait_head(&r, "b", &id0).await;
+    assert_eq!(
+        r.edge.storage.bundles_location(),
+        picket_edge::storage::BundlesLocation::MemoryOnly
+    );
+
+    let id = publish(&core, last, store);
+    let cfg1 = core.set_config(&cfg(&id));
+    core.changed(&cfg1);
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id).await;
+    assert!(
+        !events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "b"),
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    let one = names(10 + DELTAS * PER)[10 + DELTAS * PER - 1]
+        .trim_start_matches("||")
+        .trim_end_matches('^')
+        .to_owned();
+    assert!(blocked(&r, &one).await);
+    r.shutdown().await;
+}
+
+/// #153 step 0 with bundles.md §6 "Activation" and edge.md §17: the shards a step swaps at once
+/// (here nearly the whole hot part: the same rules split finer and numbered from 1 again) are
+/// resident beside the shards they replace until those are freed. The budget check counts both:
+/// under a `bundle_budget_mib` that holds either hot part but not the two, the step fails at
+/// stage `budget` naming the peak, and the running shards keep serving under their directory; a
+/// budget that holds the peak lets the same head through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shards_swapped_at_once_count_the_shards_they_replace() {
+    use picket_rules::matcher::BundlePurpose;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let rules = spread("g", 7, 45_000);
+    let b1 = built("b", BundlePurpose::Block, &rules, 6_000);
+    let b2 = built("b", BundlePurpose::Block, &rules, 3_000);
+    let (d1, d2) = (b1.head.dir().unwrap(), b2.head.dir().unwrap());
+    let kept = d2.entries().iter().filter(|e| d1.entries().contains(e)).count();
+    assert!(
+        kept * 4 < d2.entries().len(),
+        "nearly every shard swaps at once: {kept} of {} entries kept",
+        d2.entries().len()
+    );
+    let cfg = |id: &str, budget_mib: u32| {
+        let mut c = config(&up, json!({"b": id}));
+        c["memory"] = json!({"bundle_budget_mib": budget_mib, "overlay_budget_mib": 4});
+        c
+    };
+    let name = rules[7].trim_start_matches("||").trim_end_matches('^').to_owned();
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&cfg(&id1, 1));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let m1 = r.edge.active().bundles.get("b").unwrap().memory_usage();
+    assert!(blocked(&r, &name).await);
+
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let cfg2 = core.set_config(&cfg(&id2, 1));
+    core.changed(&cfg2);
+    let failures = || {
+        events(&core, "activation_failed")
+            .into_iter()
+            .filter(|e| e["bundle"] == "b")
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        wait_until(T, || !failures().is_empty()).await,
+        "the group is refused"
+    );
+    let f = failures();
+    assert_eq!(f[0]["stage"], "budget", "{f:#?}");
+    let reason = f[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("would peak at") && reason.contains("raise memory.bundle_budget_mib to at least"),
+        "{reason}"
+    );
+    let served = r.edge.active().bundles.get("b").cloned().unwrap();
+    assert_eq!(
+        served.hot_dir(),
+        &d1,
+        "the running shards serve, under their directory"
+    );
+    drop(served);
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    assert!(blocked(&r, &name).await);
+
+    // A budget that holds both hot parts.
+    let cfg3 = core.set_config(&cfg(&id2, 8));
+    core.changed(&cfg3);
+    wait_live(&r, &cfg3).await;
+    wait_head(&r, "b", &id2).await;
+    let served = r.edge.active().bundles.get("b").cloned().unwrap();
+    assert_eq!(served.hot_dir().entries(), b2.head.shard_dir.as_slice());
+    let m2 = served.memory_usage();
+    drop(served);
+    // Either hot part alone fits the budget the step was refused under.
+    assert!(
+        m1 <= 1 << 20 && m2 <= 1 << 20 && m1 + m2 > 1 << 20,
+        "{m1} and {m2} bytes"
+    );
+    assert!(blocked(&r, &name).await);
+    r.shutdown().await;
+}
+
+/// build-and-test.md §5 "queries held across back-to-back swaps" (bundles.md §6 Activation: the
+/// old part is freed when the last in-flight query drops it, and the next swap waits until it is
+/// freed). A query held in a slow lookup keeps the state it loaded, hence the replaced shard,
+/// alive; the second of two back-to-back hot swaps waits for it however long it takes (well past
+/// the 2 s the edge used to wait), queries keep being answered meanwhile, and the held query
+/// answers from the versions it started with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_held_across_back_to_back_swaps() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // A lookup that holds `held.example` until the test lets it go.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered = Arc::new(AtomicBool::new(false));
+    let (g, en) = (Arc::clone(&gate), Arc::clone(&entered));
+    let module = picket_lookup::testkit::ScriptedModule::new("scripted", move |_cfg, name, _n| {
+        let (g, en) = (Arc::clone(&g), Arc::clone(&en));
+        Box::pin(async move {
+            if name == "held.example" {
+                en.store(true, Ordering::SeqCst);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
+                let _ = g.acquire().await;
+            }
+            Ok(picket_lookup::Answer {
+                verdict: picket_lookup::Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module);
+    // v1: several hot shards; v2 adds keys to at least two of them (two hot swaps).
+    let v1: Vec<String> = (0..8).map(|i| format!("||k{i}.example^")).collect();
+    let v1: Vec<&str> = v1.iter().map(String::as_str).collect();
+    let b1 = build_sharded("b", &v1, None, 2);
+    assert!(b1.head.shards.len() >= 2, "several hot shards");
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let mut v2: Vec<String> = v1.iter().map(|s| s.to_string()).collect();
+    v2.extend((0..20).map(|i| format!("||n{i}.example^")));
+    let v2: Vec<&str> = v2.iter().map(String::as_str).collect();
+    let (h2, s2, _, _) = incremental(&b1.head, &b1.blobs, &b1.hot_keys, &b1.cold_keys, &v2, None, 1);
+    let changed: Vec<u32> = h2
+        .shards
+        .iter()
+        .filter(|s| !s.deltas.is_empty())
+        .map(|s| s.shard)
+        .collect();
+    assert!(changed.len() >= 2, "two hot swaps: {changed:?}");
+    let id2 = publish(&core, &h2, &s2);
+    let cfg = |bundle: &str| {
+        let mut c = config(&up, json!({"b": bundle}));
+        c["profiles"]["default"]["lookup_providers"] = json!([{"provider": "vp", "timing": "before_answer"}]);
+        c["profiles"]["default"]["before_answer_budget_ms"] = 30_000.into();
+        c["lookup_providers"] = json!({"vp": {"module": "scripted", "config": {},
+            "cache_generation": "0123456789abcdef", "before_answer_timeout_ms": 30_000,
+            "after_answer_timeout_ms": 30_000, "fail_mode": "open",
+            "scope": {"exclude_bundles": [], "qtypes": ["A", "AAAA"]}}});
+        c
+    };
+    let cfg1 = core.set_config(&cfg(&id1));
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(Arc::new(reg));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let addr = r.edge.dns.listeners.local_addrs("lan-dns")[0];
+    // The held query: in flight, holding the active state it loaded (pipeline.rs).
+    let held = tokio::spawn(async move {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.send_to(&Q::new("held.example", 1).bytes(), addr).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(60), s.recv_from(&mut buf))
+            .await
+            .expect("the held query is answered")
+            .unwrap();
+        parse(&buf[..n])
+    });
+    assert!(wait_until(T, || entered.load(Ordering::SeqCst)).await);
+    // Back-to-back swaps: the first goes through, the second waits for the held query.
+    let edge = Arc::clone(&r.edge);
+    let on_v1 = move || {
+        let b = edge.active().bundles.get("b").cloned().unwrap();
+        b.hot_shards()
+            .iter()
+            .filter(|s| changed.contains(&s.number) && *s.head == *id1)
+            .count()
+    };
+    let n = on_v1();
+    let cfg2 = core.set_config(&cfg(&id2));
+    core.changed(&cfg2);
+    assert!(wait_until(T, || on_v1() == n - 1).await, "the first hot swap");
+    let first = std::time::Instant::now();
+    while first.elapsed() < Duration::from_secs(4) {
+        assert_eq!(
+            on_v1(),
+            n - 1,
+            "the next swap waits until the replaced shard is freed"
+        );
+        assert!(blocked(&r, "k1.example").await, "queries are answered meanwhile");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    gate.add_permits(1);
+    let m = held.await.unwrap();
+    assert_eq!(m.rcode, 0);
+    assert_eq!(m.answers.len(), 1, "the held query answers");
+    wait_head(&r, "b", &id2).await;
+    assert!(blocked(&r, "n7.example").await, "v2 is live");
+    // The held query logged the versions it loaded: v1 whole.
+    let short1 = picket_api::ids::short_id(&b1.head_blob.id).to_owned();
+    assert!(
+        wait_until(T, || core.with(|s| s.logs.iter().any(|l| l["t"] == "q"
+            && l["qname"] == "held.example"
+            && l["versions"]["bundles"]["b"] == short1.as_str())))
+        .await,
+        "{:?}",
+        core.with(|s| s
+            .logs
+            .iter()
+            .filter(|l| l["qname"] == "held.example")
+            .cloned()
+            .collect::<Vec<_>>())
+    );
+    r.shutdown().await;
+}
+
+/// One snapshot per query (#153 §3.6): a query whose sync lookup is in flight when a config with
+/// a new provider definition (another `cache_generation` and config) goes live decides with the
+/// provider as its snapshot held it: the old definition's call answers it (a Block), with no
+/// restart under the new one, and isn't stored. The next query runs under the new definition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_held_across_a_config_swap_decides_with_its_snapshots_provider() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // Answers by its config's `verdict`, holding `held.example` until the test lets it go.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered = Arc::new(AtomicBool::new(false));
+    let (g, en) = (Arc::clone(&gate), Arc::clone(&entered));
+    let module = picket_lookup::testkit::ScriptedModule::new("scripted", move |cfg, name, _n| {
+        let (g, en) = (Arc::clone(&g), Arc::clone(&en));
+        Box::pin(async move {
+            if name == "held.example" && !en.swap(true, Ordering::SeqCst) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test gate barrier; semaphore drop releases waiter on shutdown"
+                )]
+                let _ = g.acquire().await;
+            }
+            Ok(picket_lookup::Answer {
+                verdict: if cfg["verdict"] == "block" {
+                    picket_lookup::Verdict::Block {
+                        score: None,
+                        reason: "listed".into(),
+                    }
+                } else {
+                    picket_lookup::Verdict::Clean
+                },
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module.clone());
+    let cfg = |verdict: &str, generation: &str| {
+        let mut c = lookup_config(&up, json!({}));
+        c["profiles"]["default"]["before_answer_budget_ms"] = 30_000.into();
+        c["lookup_providers"]["vp"]["config"] = json!({"verdict": verdict});
+        c["lookup_providers"]["vp"]["cache_generation"] = generation.into();
+        c["lookup_providers"]["vp"]["before_answer_timeout_ms"] = 30_000.into();
+        c["lookup_providers"]["vp"]["after_answer_timeout_ms"] = 30_000.into();
+        c
+    };
+    let cfg1 = core.set_config(&cfg("block", "0123456789abcdef"));
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(Arc::new(reg));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let addr = r.edge.dns.listeners.local_addrs("lan-dns")[0];
+    let held = tokio::spawn(async move {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.send_to(&Q::new("held.example", 1).bytes(), addr).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(60), s.recv_from(&mut buf))
+            .await
+            .expect("the held query is answered")
+            .unwrap();
+        parse(&buf[..n])
+    });
+    assert!(wait_until(T, || entered.load(Ordering::SeqCst)).await);
+    let cfg2 = core.set_config(&cfg("clean", "fedcba9876543210"));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    gate.add_permits(1);
+    let m = held.await.unwrap();
+    assert!(
+        m.rcode == 3 && m.ede_codes().contains(&15),
+        "blocked by the call its snapshot's provider made: {m:?}"
+    );
+    assert_eq!(module.calls(), 1, "no restart under the new definition");
+    assert!(
+        !blocked(&r, "held.example").await,
+        "the new definition's call, the old one not stored"
+    );
+    assert_eq!(module.calls(), 2);
+    r.shutdown().await;
+}
+
+/// #44: only providers a profile attaches `before_answer` get a client and a verdict set, whatever else
+/// the config lists; providers of one module share its instance, and the last one to go
+/// releases it, its client and its set; attaching a provider again builds them anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_sync_attached_providers_run_and_the_last_one_releases_its_module() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    let mut sets = serde_json::Map::new();
+    for p in ["vp", "vq", "spare", "later"] {
+        let (h, s) = verdict_set(p, generation, &[(&format!("{p}.example"), VerdictKind::Block)]);
+        sets.insert(p.to_owned(), publish_set(&core, &h, &s).into());
+    }
+    // Every provider listed with its verdict set; `attach` names the ones attached sync, and
+    // `later` is attached async only.
+    let cfg_with = |attach: &[&str]| {
+        let mut c = lookup_config(&up, Value::Object(sets.clone()));
+        let def = c["lookup_providers"]["vp"].clone();
+        for p in ["vq", "spare", "later"] {
+            c["lookup_providers"][p] = def.clone();
+        }
+        let mut atts: Vec<Value> = attach
+            .iter()
+            .map(|p| json!({"provider": p, "timing": "before_answer"}))
+            .collect();
+        atts.push(json!({"provider": "later", "timing": "after_answer"}));
+        c["profiles"]["default"]["lookup_providers"] = atts.into();
+        for p in ["vp", "vq", "spare", "later"] {
+            c["lookup_providers"][p]["module"] = "counted".into();
+        }
+        c
+    };
+    let counters = Arc::new(picket_lookup::testkit::ModuleCounters::default());
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert_factory(
+        "counted",
+        picket_lookup::testkit::CountedModule::factory(1 << 20, Arc::clone(&counters)),
+    );
+    let reg = Arc::new(reg);
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(Arc::clone(&reg));
+    let r = start(&d, t).await;
+    let edge = Arc::clone(&r.edge);
+    let sets_held = || {
+        let mut v: Vec<String> = picket_edge::report::have(&edge)
+            .verdict_sets
+            .into_keys()
+            .collect();
+        v.sort();
+        v
+    };
+    let addr = || *edge.dns.listeners.local_addrs("lan-dns").first().unwrap();
+    let blocked_by = async |p: &str| {
+        udp_q(addr(), &Q::new(&format!("{p}.example"), 1))
+            .await
+            .ede()
+            .first()
+            .is_some_and(|e| e.1.starts_with(&format!("lookup={p} verdict=block")))
+    };
+    let goes_live = async |c: Value| {
+        let id = core.set_config(&c);
+        core.changed(&id);
+        wait_live(&r, &id).await;
+        assert!(
+            wait_until(T, || edge
+                .active()
+                .versions
+                .as_ref()
+                .is_some_and(|v| v.not_loaded.is_empty()))
+            .await,
+            "{:?}",
+            edge.active().versions
+        );
+    };
+
+    // vp attached: one client, one module, one set; `spare` and `later` (async) get nothing.
+    goes_live(cfg_with(&["vp"])).await;
+    assert_eq!(edge.dns.lookups.ids(), ["vp"]);
+    assert_eq!(counters.get(), (1, 0));
+    assert_eq!(sets_held(), ["vp"]);
+    assert!(blocked_by("vp").await, "vp's set answers");
+    for p in ["spare", "later"] {
+        assert_eq!(
+            core.with(|s| s
+                .object_gets
+                .keys()
+                .filter(|k| k.contains(&format!("verdict-sets/{p}/")))
+                .count()),
+            0,
+            "{p}'s set fetched"
+        );
+        assert!(
+            !d.data.join(format!("verdicts/{p}")).exists(),
+            "{p}'s set on disk"
+        );
+    }
+
+    // vq joins: it shares vp's module.
+    goes_live(cfg_with(&["vp", "vq"])).await;
+    assert_eq!(edge.dns.lookups.ids(), ["vp", "vq"]);
+    assert_eq!(counters.get(), (1, 0), "one shared instance");
+    assert_eq!(sets_held(), ["vp", "vq"]);
+    assert!(blocked_by("vq").await);
+
+    // vp goes async: vq keeps the module; vp's client and set go.
+    goes_live(cfg_with(&["vq"])).await;
+    assert_eq!(edge.dns.lookups.ids(), ["vq"]);
+    assert_eq!(counters.get(), (1, 0));
+    assert!(wait_until(T, || sets_held() == ["vq"]).await, "{:?}", sets_held());
+
+    // None attached: the module is dropped once nothing holds it, and the sets go.
+    goes_live(cfg_with(&[])).await;
+    assert!(edge.dns.lookups.ids().is_empty());
+    assert!(
+        wait_until(T, || counters.get() == (1, 1)).await,
+        "module released"
+    );
+    assert!(!reg.is_live("counted"));
+    assert!(
+        wait_until(T, || sets_held().is_empty()).await,
+        "{:?}",
+        sets_held()
+    );
+    assert!(!blocked_by("vq").await);
+    let totals = edge.dns.lookups.metrics();
+    assert!(
+        totals.contains_key("vp") && totals.contains_key("vq"),
+        "running totals kept"
+    );
+
+    // vp again: a new instance, client and set.
+    goes_live(cfg_with(&["vp"])).await;
+    assert_eq!(counters.get(), (2, 1));
+    assert_eq!(edge.dns.lookups.ids(), ["vp"]);
+    assert!(blocked_by("vp").await);
+    r.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cold reads under a failing drive (#120)
+
+/// The reason of bundle `b`'s `cold_unchecked` condition, if it holds.
+fn cold_reason(r: &Running, b: &str) -> Option<String> {
+    r.edge
+        .conditions
+        .snapshot()
+        .into_iter()
+        .find(|c| c.kind == "cold_unchecked" && c.key.as_deref() == Some(b))
+        .and_then(|c| c.detail)
+        .and_then(|d| d["reason"].as_str().map(str::to_owned))
+}
+
+/// An edge running bundle `b` with `cold.example` (and its subdomains) in the cold part.
+/// Returns it with the cold page file's id and path.
+async fn cold_edge(
+    d: &Dirs,
+    core: &MockCore,
+    up: &FakeUpstream,
+    tune: impl FnOnce(&mut Tuning),
+) -> (Running, String, PathBuf) {
+    write_edge_json(&d.config, Some(core), json!({}));
+    let p1 = cold_if(&["cold"]);
+    let b1 = build_bundle("b", &["||hot.example^", "||cold.example^"], Some(&p1));
+    let id1 = publish(core, &b1.head, &b1.blobs);
+    let cfg_id = core.set_config(&config(up, json!({"b": id1})));
+    let mut t = tuning(d, true);
+    t.dns.cold_hold = Duration::from_millis(1500);
+    tune(&mut t);
+    let r = start(d, t).await;
+    wait_live(&r, &cfg_id).await;
+    wait_head(&r, "b", &id1).await;
+    // The activation has ended, its garbage collection included: page files a test registers
+    // from here on aren't forgotten by it.
+    assert!(wait_until(T, || r.edge.convergence.load().in_progress.is_none()).await);
+    assert!(blocked(&r, "cold.example").await);
+    assert_eq!(cold_reason(&r, "b"), None);
+    let pf = page_files(&b1.head, &b1.blobs).remove(0);
+    let path = d.data.join(format!("bundles/b/cold/{pf}"));
+    (r, pf, path)
+}
+
+async fn blocked_again(r: &Running, name: &str) -> bool {
+    for _ in 0..100 {
+        if blocked(r, name).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// The `kind` events, once at least one has reached core.
+async fn events_soon(core: &MockCore, kind: &str) -> Vec<Value> {
+    assert!(
+        wait_until(T, || !events(core, kind).is_empty()).await,
+        "a {kind} event"
+    );
+    events(core, kind)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_file_gone_or_cut_short_is_fetched_again_under_the_same_head() {
+    for cut_short in [false, true] {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        let (r, pf, path) = cold_edge(&d, &core, &up, |_| {}).await;
+        let gets = || core.with(|s| s.object_gets.get(&format!("blobs/{pf}")).copied().unwrap_or(0));
+        assert_eq!(gets(), 1);
+        if cut_short {
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(4096).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        // The lookup fails open, visibly: the query's record and the bundle's condition say so.
+        assert!(
+            !blocked(&r, "cold.example").await,
+            "cut_short {cut_short}: fails open"
+        );
+        assert!(
+            wait_until(T, || cold_reason(&r, "b").as_deref() == Some("page_file_bad")).await,
+            "cut_short {cut_short}: {:?}",
+            cold_reason(&r, "b")
+        );
+        // Core sees it in the edge's reports.
+        assert!(
+            wait_until(T, || core.with(|s| s
+                .heartbeats
+                .iter()
+                .any(|h| h.conditions.iter().any(
+                    |c| c.kind == "cold_unchecked" && c.key.as_deref() == Some("b")
+                ))))
+            .await
+        );
+        // The head didn't change, and the file comes back all the same: one download.
+        assert!(
+            wait_until(T, || std::fs::read(&path)
+                .is_ok_and(|b| picket_api::ids::object_id(&b) == pf))
+            .await,
+            "cut_short {cut_short}: the page file is back"
+        );
+        assert!(blocked_again(&r, "cold.example").await, "cut_short {cut_short}");
+        assert_eq!(gets(), 2, "cut_short {cut_short}");
+        let evs = events_soon(&core, "page_file_refetched").await;
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0]["bundle"], "b");
+        assert_eq!(evs[0]["missing"], true);
+        // Once lookups are checked again the condition ends.
+        assert!(wait_until(T, || cold_reason(&r, "b").is_none()).await);
+        r.shutdown().await;
+    }
+}
+
+/// The directory a page file was placed in is gone while the storage passes its checks (wiped,
+/// or a drive replaced). The refetch makes no directory; the bundle's cold part is unloaded and
+/// placed again by the follower, the way it was first placed, and lookups are checked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_file_whose_directory_is_gone_is_placed_again_by_the_follower() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, pf, path) = cold_edge(&d, &core, &up, |t| {
+        t.bundles.refetch_backoff = (Duration::from_millis(50), Duration::from_millis(100));
+    })
+    .await;
+    let dir = path.parent().unwrap().to_path_buf();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!blocked(&r, "cold.example").await, "fails open");
+    // The cold part is back, loaded from files fetched anew.
+    assert!(
+        wait_until(T, || std::fs::read(&path)
+            .is_ok_and(|b| picket_api::ids::object_id(&b) == pf))
+        .await,
+        "the page file is back in its directory"
+    );
+    assert!(blocked_again(&r, "cold.example").await);
+    assert_eq!(
+        core.with(|s| s.object_gets.get(&format!("blobs/{pf}")).copied().unwrap_or(0)),
+        2,
+        "fetched once more, by the placement"
+    );
+    // Not a refetch into the old place: none was logged.
+    assert!(events(&core, "page_file_refetched").is_empty());
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge
+            .active()
+            .versions
+            .as_ref()
+            .is_some_and(|v| v.not_loaded.cold.is_empty()))
+        .await,
+        "{:?}",
+        edge.active().versions
+    );
+    assert!(wait_until(T, || cold_reason(&r, "b").is_none()).await);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inaccessible_directory_keeps_its_cold_bundle_loaded() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, id, path) = cold_edge(&d, &core, &up, |t| {
+        t.bundles.refetch_backoff = (Duration::from_secs(60), Duration::from_secs(60));
+    })
+    .await;
+    let cold = path.parent().unwrap();
+    let bundle = cold.parent().unwrap();
+    let original = std::fs::metadata(bundle).unwrap().permissions();
+    std::fs::set_permissions(bundle, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let parked = bundle.with_extension("parked");
+    if std::fs::metadata(cold).is_ok() {
+        // Root bypasses mode bits. Make the directory inaccessible even to root and trigger
+        // the same DNS refetch signal while the worker examines the real filesystem.
+        std::fs::rename(bundle, &parked).unwrap();
+        symlink(bundle, bundle).unwrap();
+        let target = path.clone();
+        r.edge.bundles.pages.set_read_hook(Some(Arc::new(move |p, read| {
+            if p == target {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                read()
+            }
+        })));
+    }
+    assert!(!blocked(&r, "cold.example").await);
+    let events = events_soon(&core, "page_file_refetched").await;
+    assert_eq!(events[0]["bundle"], "b");
+    assert!(wait_until(T, || r.edge.bundles.pages.get(&id).is_some_and(|f| !f.refetching)).await);
+
+    if parked.exists() {
+        std::fs::remove_file(bundle).unwrap();
+        std::fs::rename(&parked, bundle).unwrap();
+        r.edge.bundles.pages.set_read_hook(None);
+    }
+    std::fs::set_permissions(bundle, original).unwrap();
+    assert!(blocked_again(&r, "cold.example").await);
+    assert_eq!(core.with(|s| s.object_gets[&format!("blobs/{id}")]), 1);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inaccessible_shards_leave_refetch_slots_for_other_bundles() {
+    check_unrelated_page_repair(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_core_blobs_leave_refetch_slots_for_other_bundles() {
+    check_unrelated_page_repair(false).await;
+}
+
+async fn check_unrelated_page_repair(inaccessible_directory: bool) {
+    use picket_edge::bundles::pages::{MAX_REFETCH_QUEUE, Owner};
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, id, path) = cold_edge(&d, &core, &up, |t| {
+        t.bundles.refetch_backoff = (Duration::from_secs(300), Duration::from_secs(300));
+    })
+    .await;
+    let denied = d.data.join("bundles/denied");
+    if inaccessible_directory {
+        // Even a privileged runner cannot stat this directory.
+        std::os::unix::fs::symlink(&denied, &denied).unwrap();
+    } else {
+        // The directory is writable, but each requested blob returns 404 from core.
+        std::fs::create_dir_all(denied.join("cold")).unwrap();
+    }
+    let shards: Vec<_> = (0..=MAX_REFETCH_QUEUE)
+        .map(|i| picket_api::ids::object_id(&i.to_le_bytes()))
+        .collect();
+    let manager = &r.edge.bundles;
+    for shard in &shards {
+        manager.pages.register(
+            shard,
+            denied.join("cold").join(shard),
+            Owner::Bundle("denied".into()),
+            Some(8192),
+        );
+    }
+    let attempts = || {
+        events(&core, "page_file_refetched")
+            .into_iter()
+            .filter(|e| e["bundle"] == "denied")
+            .count()
+    };
+    for shard in &shards[..MAX_REFETCH_QUEUE] {
+        manager.request_refetch(shard);
+    }
+    assert!(
+        wait_until(T, || attempts() == MAX_REFETCH_QUEUE).await,
+        "first 64 shards reached the worker"
+    );
+    manager.request_refetch(&shards[MAX_REFETCH_QUEUE]);
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, vec![0; good.len()]).unwrap();
+    assert!(!blocked(&r, "cold.example").await);
+    assert!(
+        wait_until(T, || std::fs::read(&path).is_ok_and(|bytes| bytes == good)).await,
+        "another bundle was repaired during backoff"
+    );
+    assert!(
+        wait_until(T, || {
+            attempts() == shards.len()
+                && manager
+                    .pages
+                    .get(&shards[MAX_REFETCH_QUEUE])
+                    .is_some_and(|f| !f.refetching)
+        })
+        .await,
+        "the 65th shard also got a slot"
+    );
+    let attempted_downloads = core.with(|s| {
+        shards
+            .iter()
+            .filter(|shard| s.object_gets.contains_key(&format!("blobs/{shard}")))
+            .count()
+    });
+    assert_eq!(
+        attempted_downloads,
+        if inaccessible_directory { 0 } else { shards.len() }
+    );
+    assert!(blocked_again(&r, "cold.example").await);
+    assert_eq!(core.with(|s| s.object_gets[&format!("blobs/{id}")]), 2);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_download_recovers_without_another_read() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, id, path) = cold_edge(&d, &core, &up, |_| {}).await;
+    let key = format!("blobs/{id}");
+    let good = core.with(|s| s.objects.remove(&key).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    assert!(!blocked(&r, "cold.example").await);
+    assert!(wait_until(T, || core.with(|s| s.object_gets[&key] >= 2)).await);
+    core.with(|s| s.objects.insert(key, good.clone()));
+    assert!(wait_until(T, || std::fs::read(&path).is_ok_and(|bytes| bytes == good)).await);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inaccessible_directory_is_reported_after_a_fetch_deferral() {
+    use picket_edge::bundles::pages::Owner;
+    use std::os::unix::fs::symlink;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, _, _) = cold_edge(&d, &core, &up, |_| {}).await;
+    let id = picket_api::ids::object_id(b"absent from core");
+    let alias = d.data.join("episode");
+    symlink(&d.data, &alias).unwrap();
+    r.edge
+        .bundles
+        .pages
+        .register(&id, alias.join(&id), Owner::Bundle("episode".into()), Some(8192));
+    r.edge.bundles.request_refetch(&id);
+    assert!(
+        wait_until(T, || core
+            .with(|s| s.object_gets.contains_key(&format!("blobs/{id}"))))
+        .await
+    );
+
+    // Atomically make the directory unreadable even to root before the next retry.
+    let replacement = d.data.join("unreadable");
+    symlink(&alias, &replacement).unwrap();
+    std::fs::rename(replacement, alias).unwrap();
+    // The first (404) attempt reported a missing file. The separate directory failure also
+    // needs a warning, even though this same file already had a fetch backoff.
+    assert!(
+        wait_until(T, || events(&core, "page_file_refetched")
+            .iter()
+            .any(|e| e["bundle"] == "episode" && e.get("missing").is_none()))
+        .await
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_page_survives_a_failed_replacement() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, id, path) = cold_edge(&d, &core, &up, |t| {
+        t.bundles.refetch_backoff = (Duration::from_millis(500), Duration::from_secs(1));
+    })
+    .await;
+    let key = format!("blobs/{id}");
+    // Establish a successful refetch before access fails, so the worker remembers Done.
+    std::fs::remove_file(&path).unwrap();
+    assert!(!blocked(&r, "cold.example").await);
+    assert!(blocked_again(&r, "cold.example").await);
+    core.with(|s| s.objects.remove(&key));
+    let original = std::fs::metadata(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let parked = path.with_extension("parked");
+    if std::fs::File::open(&path).is_ok() {
+        // Privileged test runners bypass mode bits. Keep a directory entry that cannot be
+        // hashed and inject the same access error on the DNS read.
+        std::fs::rename(&path, &parked).unwrap();
+        symlink(&path, &path).unwrap();
+        let target = path.clone();
+        r.edge.bundles.pages.set_read_hook(Some(Arc::new(move |p, read| {
+            if p == target {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                read()
+            }
+        })));
+    }
+    let entry = std::fs::symlink_metadata(&path).unwrap().ino();
+    let gets = || core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0));
+    let before = gets();
+    assert!(!blocked(&r, "cold.example").await);
+    assert!(
+        wait_until(T, || gets() > before).await,
+        "the worker requested the unavailable blob"
+    );
+    assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), entry);
+    let fetch =
+        picket_edge::bundles::store::ensure_page_file(&r.edge, &path, &id, &key, Some(original.len()), false)
+            .await;
+    assert!(fetch.is_err());
+    assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), entry);
+    if parked.exists() {
+        std::fs::rename(&parked, &path).unwrap();
+        r.edge.bundles.pages.set_read_hook(None);
+    }
+    std::fs::set_permissions(&path, original.permissions()).unwrap();
+    assert!(blocked_again(&r, "cold.example").await);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), original.ino());
+    // After the failed replacement, the retry sees intact bytes. A later request beyond
+    // its first intact backoff reports still_bad exactly once, on that second intact check.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        events(&core, "page_file_refetched")
+            .iter()
+            .all(|e| e["still_bad"] != true)
+    );
+    r.edge.bundles.request_refetch(&id);
+    assert!(
+        wait_until(T, || events(&core, "page_file_refetched")
+            .iter()
+            .any(|e| e["still_bad"] == true))
+        .await
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_page_replacements_download_and_charge_the_file_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use picket_edge::logs::spool::Loc;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, id, path) = cold_edge(&d, &core, &up, |_| {}).await;
+    // Keep the core client, but stop the shipper and background writers so disk use is stable.
+    let edge = Arc::clone(&r.edge);
+    r.shutdown().await;
+    let key = format!("blobs/{id}");
+    let gets = || core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0));
+    let before = gets();
+    let good = tokio::fs::read(&path).await.unwrap();
+    tokio::fs::write(&path, vec![0xa5; good.len() + 65536])
+        .await
+        .unwrap();
+    tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+        .await
+        .unwrap();
+    edge.storage.recount();
+    let before_bytes = edge.storage.disk.get(Loc::DataDir);
+    let repair = || {
+        picket_edge::bundles::store::ensure_page_file(&edge, &path, &id, &key, Some(good.len() as u64), false)
+    };
+    let (first, second) = tokio::join!(repair(), repair());
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(gets(), before + 1);
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), good);
+    let charged = edge.storage.disk.get(Loc::DataDir);
+    assert!(charged < before_bytes, "the larger, damaged file released blocks");
+    edge.storage.recount();
+    assert_eq!(charged, edge.storage.disk.get(Loc::DataDir));
+}
+
+/// A drive that went away for a moment: a read fails as "not there", and by the time the edge
+/// looks, the file is back and is the one core names. It is left alone: nothing is deleted and
+/// nothing is downloaded, with or without a core to download from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_is_intact_when_looked_at_is_never_deleted() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, pf, path) = cold_edge(&d, &core, &up, |_| {}).await;
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    // One read fails as if the file weren't there; the file itself is untouched.
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let fail = Arc::clone(&fail);
+        r.edge.bundles.pages.set_read_hook(Some(Arc::new(move |_, read| {
+            if fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            } else {
+                read()
+            }
+        })));
+    }
+    assert!(!blocked(&r, "cold.example").await, "the failed read fails open");
+    assert!(blocked_again(&r, "cold.example").await, "the next reads work");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        written,
+        "the file was neither deleted nor written again"
+    );
+    assert_eq!(
+        core.with(|s| s.object_gets.get(&format!("blobs/{pf}")).copied().unwrap_or(0)),
+        1,
+        "nothing downloaded"
+    );
+    assert!(events(&core, "page_file_refetched").is_empty());
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_returning_errors_fails_open_and_nothing_is_fetched() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, pf, _path) = cold_edge(&d, &core, &up, |_| {}).await;
+    // EIO from every read: the file may be fine, so it is neither deleted nor fetched again.
+    r.edge
+        .bundles
+        .pages
+        .set_read_hook(Some(Arc::new(|_, _| Err(std::io::Error::from_raw_os_error(5)))));
+    for _ in 0..5 {
+        assert!(!blocked(&r, "cold.example").await, "fails open");
+    }
+    assert_eq!(cold_reason(&r, "b").as_deref(), Some("read_error"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(events(&core, "page_file_refetched").is_empty());
+    assert_eq!(
+        core.with(|s| s.object_gets.get(&format!("blobs/{pf}")).copied().unwrap_or(0)),
+        1
+    );
+    // The drive reads again: lookups are checked, and the condition ends.
+    r.edge.bundles.pages.set_read_hook(None);
+    assert!(blocked(&r, "cold.example").await);
+    assert!(wait_until(T, || cold_reason(&r, "b").is_none()).await);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stalled_drive_delays_no_query_beyond_its_budget_and_starts_no_more_reads_than_slots() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, _pf, _path) = cold_edge(&d, &core, &up, |t| {
+        t.dns.cold_budget = Duration::from_millis(150);
+        t.dns.cold_stall_floor = Duration::from_millis(100);
+    })
+    .await;
+    // Every read blocks until released, as on a drive that stopped answering.
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let started = Arc::new(AtomicUsize::new(0));
+    {
+        let (gate, started) = (Arc::clone(&gate), Arc::clone(&started));
+        r.edge.bundles.pages.set_read_hook(Some(Arc::new(move |_, read| {
+            started.fetch_add(1, SeqCst);
+            let (lock, cv) = &*gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            drop(open);
+            read()
+        })));
+    }
+    // One query: answered after its budget, unchecked.
+    let t0 = std::time::Instant::now();
+    assert!(!blocked(&r, "one.cold.example").await, "fails open");
+    assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+    assert_eq!(cold_reason(&r, "b").as_deref(), Some("slow"));
+    // Many at once: each still answered in time, and the reads in flight stay within the slots,
+    // however many queries arrive.
+    let t0 = std::time::Instant::now();
+    let mut qs = Vec::new();
+    for i in 0..80 {
+        let r = &r;
+        qs.push(async move { blocked(r, &format!("q{i}.cold.example")).await });
+    }
+    let out = futures_util::future::join_all(qs).await;
+    assert!(out.iter().all(|b| !b), "every one fails open");
+    assert!(t0.elapsed() < Duration::from_millis(3000), "{:?}", t0.elapsed());
+    let slots = picket_edge::dns::cold::COLD_SLOTS;
+    assert_eq!(r.edge.dns.cold.gate.in_flight(), slots);
+    assert_eq!(started.load(SeqCst), slots);
+    // With the slots held by reads that never returned, later queries don't wait at all.
+    let t0 = std::time::Instant::now();
+    for i in 0..20 {
+        assert!(!blocked(&r, &format!("later{i}.cold.example")).await);
+    }
+    assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+    assert_eq!(started.load(SeqCst), slots);
+    // The record of an unchecked query names the bundle.
+    assert!(
+        wait_until(T, || core.with(|s| s.logs.iter().any(|l| l["t"] == "q"
+            && l["qname"] == "one.cold.example"
+            && l["cold_unchecked"] == json!(["b"]))))
+        .await
+    );
+    // The drive answers again: the slots come back and lookups are checked.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let edge = Arc::clone(&r.edge);
+    assert!(wait_until(T, || edge.dns.cold.gate.in_flight() == 0).await);
+    assert!(blocked_again(&r, "one.cold.example").await);
+    assert!(wait_until(T, || cold_reason(&r, "b").is_none()).await);
+    r.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The preflight and the activation status (#119), as core sees them in heartbeats
+
+use picket_api::session::{ActivationState, ActivationStatus, Heartbeat};
+
+/// The newest heartbeat core received.
+fn last_heartbeat(core: &MockCore) -> Option<Heartbeat> {
+    core.with(|s| s.heartbeats.last().cloned())
+}
+
+/// Waits for a heartbeat whose `have.activation` passes `f`, and returns the heartbeat.
+async fn heartbeat_when(core: &MockCore, what: &str, f: impl Fn(&ActivationStatus) -> bool) -> Heartbeat {
+    let pass = |h: &Heartbeat| h.have.activation.as_ref().is_some_and(&f);
+    assert!(
+        wait_until(T, || last_heartbeat(core).is_some_and(|h| pass(&h))).await,
+        "{what}: {:#?}",
+        last_heartbeat(core).map(|h| h.have)
+    );
+    last_heartbeat(core).unwrap()
+}
+
+/// A config with the block bundles `a` and `z`.
+fn two_bundles(up: &FakeUpstream, a: &str, z: &str) -> Value {
+    let mut c = config(up, json!({"a": a, "z": z}));
+    c["profiles"]["default"]["block"] = json!(["a", "z"]);
+    c
+}
+
+fn plain(id: &str) -> BundleVersion {
+    BundleVersion::Plain(picket_api::ids::short_id(id).to_owned())
+}
+
+/// An edge running `a` and `z` at their first heads, and the next head of each, published.
+struct TwoBundles {
+    up: FakeUpstream,
+    core: MockCore,
+    _d: Dirs,
+    r: Running,
+    cfg1: String,
+    a1: String,
+    z1: String,
+    a2: String,
+    z2: String,
+    /// The blobs only `z`'s second head names.
+    z2_only: Vec<String>,
+}
+
+impl TwoBundles {
+    async fn start() -> Self {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let ba1 = build_bundle("a", &["||a-one.example^"], None);
+        let bz1 = build_bundle("z", &["||z-one.example^"], None);
+        let a1 = publish(&core, &ba1.head, &ba1.blobs);
+        let z1 = publish(&core, &bz1.head, &bz1.blobs);
+        let cfg1 = core.set_config(&two_bundles(&up, &a1, &z1));
+        let r = start(&d, tuning(&d, true)).await;
+        wait_live(&r, &cfg1).await;
+        wait_head(&r, "a", &a1).await;
+        wait_head(&r, "z", &z1).await;
+        let ba2 = build_bundle("a", &["||a-one.example^", "||a-two.example^"], None);
+        let bz2 = build_bundle("z", &["||z-one.example^", "||z-two.example^"], None);
+        let a2 = publish(&core, &ba2.head, &ba2.blobs);
+        let z2 = publish(&core, &bz2.head, &bz2.blobs);
+        let z2_only = bz2
+            .blobs
+            .keys()
+            .filter(|k| {
+                !bz1.blobs.contains_key(*k) && !ba2.blobs.contains_key(*k) && !ba1.blobs.contains_key(*k)
+            })
+            .map(|k| format!("blobs/{k}"))
+            .collect();
+        Self {
+            up,
+            core,
+            _d: d,
+            r,
+            cfg1,
+            a1,
+            z1,
+            a2,
+            z2,
+            z2_only,
+        }
+    }
+
+    /// Makes core answer `keys` with 503 (a fault it recovers from) until [`Self::restore`].
+    fn withhold(&self, keys: &[String]) -> Vec<String> {
+        self.core.with(|s| {
+            keys.iter()
+                .filter(|k| s.objects.contains_key(*k))
+                .inspect(|k| {
+                    s.unavailable.insert((*k).clone());
+                })
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn restore(&self, saved: Vec<String>) {
+        self.core.with(|s| s.unavailable.retain(|k| !saved.contains(k)));
+    }
+
+    /// Serves the object naming both second heads, with `extra` merged in; returns its id.
+    fn offer(&self, extra: Value) -> String {
+        let mut c = two_bundles(&self.up, &self.a2, &self.z2);
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        let id = self.core.set_config(&c);
+        self.core.changed(&id);
+        id
+    }
+}
+
+/// A head that can't be fetched ends the attempt before any bundle is changed: the bundle
+/// before it in the object keeps its running head whole. Core sees the object in progress
+/// although its config didn't change, which part it is stuck on, and for how long: a fetch that
+/// only confirms the object changes none of that, and neither does a new object that names
+/// the same heads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_that_cant_be_fetched_stops_the_object_before_any_bundle_changes() {
+    let t = TwoBundles::start().await;
+    let head_key = format!("bundles/z/heads/{}.json", t.z2);
+    let saved = t.withhold(std::slice::from_ref(&head_key));
+    assert_eq!(saved.len(), 1);
+    let cfg2 = t.offer(json!({}));
+
+    let stuck = |a: &ActivationStatus| a.state == ActivationState::Retrying && a.failure.is_some();
+    let h = heartbeat_when(&t.core, "retrying on z's head", stuck).await;
+    let a = h.have.activation.clone().unwrap();
+    assert_eq!(a.target.as_deref(), Some(cfg2.as_str()));
+    let f = a.failure.clone().unwrap();
+    assert_eq!(
+        (
+            f.component.as_str(),
+            f.id.as_deref(),
+            f.head.as_deref(),
+            f.part.as_deref()
+        ),
+        ("bundle", Some("z"), Some(t.z2.as_str()), Some("head"))
+    );
+    assert_eq!(f.stage, "fetch");
+    assert!(f.retry_at.is_some(), "{f:?}");
+    let steps = a.steps.expect("the attempt's steps");
+    assert_eq!((steps.done, steps.total), (0, 2), "nothing was swapped");
+    // In progress, although only bundle heads changed.
+    assert_eq!(h.have.in_progress.config.as_deref(), Some(cfg2.as_str()));
+    assert!(h.have.in_progress.bundles.contains_key("a") && h.have.in_progress.bundles.contains_key("z"));
+    // Bundle a wasn't touched: its running head, whole.
+    let v = h.versions.clone().expect("versions");
+    assert_eq!(v.bundles.get("a"), Some(&plain(&t.a1)));
+    assert_eq!(v.bundles.get("z"), Some(&plain(&t.z1)));
+    assert_eq!(t.r.edge.active().object_id.as_deref(), Some(t.cfg1.as_str()));
+    assert!(!blocked(&t.r, "a-two.example").await);
+    assert!(
+        events(&t.core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "z" && e["part"] == "head"),
+        "{:#?}",
+        events(&t.core, "activation_failed")
+    );
+
+    // Later rounds (fetches answered 304 among them): still stuck, the same failure, older.
+    let fetches = t.core.with(|s| s.fetches.len());
+    t.core.changed(&cfg2);
+    assert!(wait_until(T, || t.core.with(|s| s.fetches.len()) > fetches).await);
+    let h = heartbeat_when(&t.core, "more attempts", |a| {
+        a.failure.as_ref().is_some_and(|x| x.attempts > f.attempts + 1)
+    })
+    .await;
+    let a = h.have.activation.unwrap();
+    assert_eq!(a.state, ActivationState::Retrying);
+    assert_eq!(a.failure.as_ref().unwrap().since, f.since);
+    assert_eq!(h.have.in_progress.config.as_deref(), Some(cfg2.as_str()));
+
+    // A new object (a flush request) names the same heads: the failure keeps its age.
+    let before = a.failure.unwrap();
+    let cfg3 = t.offer(json!({"flush": {"dns": "1111111111111111"}}));
+    assert_ne!(cfg3, cfg2);
+    let h = heartbeat_when(&t.core, "the new object fails on the same head", |a| {
+        a.target.as_deref() == Some(cfg3.as_str())
+            && a.state == ActivationState::Retrying
+            && a.failure.as_ref().is_some_and(|x| x.attempts > before.attempts)
+    })
+    .await;
+    let f3 = h.have.activation.unwrap().failure.unwrap();
+    assert_eq!(f3.since, f.since, "the same stuck head, not a new failure");
+    assert_eq!(f3.head.as_deref(), Some(t.z2.as_str()));
+
+    // The head arrives: the object runs and the failure is gone.
+    t.restore(saved);
+    wait_live(&t.r, &cfg3).await;
+    wait_head(&t.r, "a", &t.a2).await;
+    wait_head(&t.r, "z", &t.z2).await;
+    let h = heartbeat_when(&t.core, "applied", |a| {
+        a.state == ActivationState::Applied && a.target.as_deref() == Some(cfg3.as_str())
+    })
+    .await;
+    let a = h.have.activation.unwrap();
+    assert_eq!(a.failure, None);
+    assert_eq!(a.steps, None);
+    assert_eq!(h.have.in_progress.config, None);
+    assert!(blocked(&t.r, "z-two.example").await);
+    t.r.shutdown().await;
+}
+
+/// What the preflight can't know: a file of the second bundle that fails after the first bundle
+/// was swapped. The attempt goes back to the old object (#153 §3.7, `activation_reverted`), the
+/// failure naming the second bundle, and is retried until the file comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_after_the_preflight_reverts_the_swaps_made_and_names_the_stuck_bundle() {
+    let t = TwoBundles::start().await;
+    assert!(!t.z2_only.is_empty());
+    let saved = t.withhold(&t.z2_only);
+    let cfg2 = t.offer(json!({}));
+
+    let h = heartbeat_when(&t.core, "retrying on z", |a| {
+        a.state == ActivationState::Retrying && a.failure.as_ref().is_some_and(|f| f.attempts > 1)
+    })
+    .await;
+    let a = h.have.activation.clone().unwrap();
+    let f = a.failure.clone().unwrap();
+    assert_eq!(
+        (f.component.as_str(), f.id.as_deref(), f.head.as_deref()),
+        ("bundle", Some("z"), Some(t.z2.as_str()))
+    );
+    assert_ne!(f.stage, "budget", "{f:?}");
+    // Each failed attempt went back to the old object, which still runs; z never moved.
+    assert!(
+        !events(&t.core, "activation_reverted").is_empty(),
+        "the swap of a is undone"
+    );
+    let v = h.versions.clone().expect("versions");
+    assert_ne!(v.bundles.get("z"), Some(&plain(&t.z2)));
+    assert_eq!(t.r.edge.active().object_id.as_deref(), Some(t.cfg1.as_str()));
+    assert_eq!(h.have.in_progress.config.as_deref(), Some(cfg2.as_str()));
+    assert!(blocked(&t.r, "z-one.example").await, "z still blocks what it did");
+
+    t.restore(saved);
+    wait_live(&t.r, &cfg2).await;
+    wait_head(&t.r, "z", &t.z2).await;
+    heartbeat_when(&t.core, "applied", |a| {
+        a.state == ActivationState::Applied && a.failure.is_none()
+    })
+    .await;
+    t.r.shutdown().await;
+}
+
+/// A head whose bytes are the ones its id names but that can't be read as a head is refused
+/// until core names another: fetching it again would return the same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_that_verifies_but_cant_be_read_blocks_until_core_names_another() {
+    let t = TwoBundles::start().await;
+    let bytes = b"this is not a head".to_vec();
+    let bad = picket_api::ids::object_id(&bytes);
+    let key = format!("bundles/z/heads/{bad}.json");
+    t.core.with(|s| s.objects.insert(key.clone(), bytes));
+    let c = two_bundles(&t.up, &t.a2, &bad);
+    let cfg2 = t.core.set_config(&c);
+    t.core.changed(&cfg2);
+
+    let h = heartbeat_when(&t.core, "blocked", |a| a.state == ActivationState::Blocked).await;
+    let a = h.have.activation.clone().unwrap();
+    assert_eq!(a.target.as_deref(), Some(cfg2.as_str()));
+    let f = a.failure.unwrap();
+    assert_eq!(
+        (
+            f.component.as_str(),
+            f.id.as_deref(),
+            f.head.as_deref(),
+            f.stage.as_str()
+        ),
+        ("bundle", Some("z"), Some(bad.as_str()), "parse")
+    );
+    assert_eq!(f.retry_at, None);
+    assert_eq!(h.have.in_progress.config, None, "refused: no longer in progress");
+    // Not asked for again, and nothing changed (bundle a kept its head too: the preflight
+    // ended the attempt).
+    let gets = t.core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0));
+    assert!(gets >= 1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        t.core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0)),
+        gets
+    );
+    let v = last_heartbeat(&t.core).unwrap().versions.unwrap();
+    assert_eq!(v.bundles.get("a"), Some(&plain(&t.a1)));
+    assert_eq!(t.r.edge.active().object_id.as_deref(), Some(t.cfg1.as_str()));
+
+    // Core names a head that reads: the object runs.
+    let cfg3 = t.offer(json!({}));
+    wait_live(&t.r, &cfg3).await;
+    heartbeat_when(&t.core, "applied", |a| {
+        a.state == ActivationState::Applied
+            && a.target.as_deref() == Some(cfg3.as_str())
+            && a.failure.is_none()
+    })
+    .await;
+    t.r.shutdown().await;
+}
+
+/// An object the edge refuses when it fetches it (not a config object at all, here) never
+/// becomes its target; without a report the edge would call the old object applied for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_refused_at_fetch_is_reported_as_blocked() {
+    let t = TwoBundles::start().await;
+    heartbeat_when(&t.core, "applied", |a| {
+        a.state == ActivationState::Applied && a.target.as_deref() == Some(t.cfg1.as_str())
+    })
+    .await;
+    let bytes = b"[1, 2, 3]".to_vec();
+    let bad = picket_api::ids::object_id(&bytes);
+    t.core.with(|s| s.config = Some(bytes));
+    t.core.changed(&bad);
+
+    let h = heartbeat_when(&t.core, "blocked at fetch", |a| {
+        a.state == ActivationState::Blocked
+    })
+    .await;
+    let a = h.have.activation.unwrap();
+    assert_eq!(a.target.as_deref(), Some(bad.as_str()));
+    let f = a.failure.unwrap();
+    assert_eq!((f.component.as_str(), f.stage.as_str()), ("config", "fetch"));
+    assert_eq!(t.r.edge.active().object_id.as_deref(), Some(t.cfg1.as_str()));
+    assert!(
+        blocked(&t.r, "a-one.example").await,
+        "the running object keeps serving"
+    );
+
+    // Core serves an object the edge can take: it becomes the target and runs.
+    let cfg2 = t.offer(json!({}));
+    wait_live(&t.r, &cfg2).await;
+    heartbeat_when(&t.core, "applied", |a| {
+        a.state == ActivationState::Applied
+            && a.target.as_deref() == Some(cfg2.as_str())
+            && a.failure.is_none()
+    })
+    .await;
+    t.r.shutdown().await;
+}
+
+/// The refusal stays the status while an older object is still being tried, and when that older
+/// object goes live: neither says anything about core's newest object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_object_stays_reported_while_an_older_one_is_tried_and_goes_live() {
+    let t = TwoBundles::start().await;
+    let head_key = format!("bundles/z/heads/{}.json", t.z2);
+    let saved = t.withhold(std::slice::from_ref(&head_key));
+    let cfg2 = t.offer(json!({}));
+    heartbeat_when(&t.core, "retrying the older object", |a| {
+        a.state == ActivationState::Retrying && a.target.as_deref() == Some(cfg2.as_str())
+    })
+    .await;
+
+    let bytes = b"[1, 2, 3]".to_vec();
+    let bad = picket_api::ids::object_id(&bytes);
+    t.core.with(|s| s.config = Some(bytes));
+    t.core.changed(&bad);
+    let refused = |a: &ActivationStatus| {
+        a.state == ActivationState::Blocked
+            && a.target.as_deref() == Some(bad.as_str())
+            && a.failure
+                .as_ref()
+                .is_some_and(|f| f.component == "config" && f.stage == "fetch")
+    };
+    heartbeat_when(&t.core, "blocked at fetch", refused).await;
+    // The older object keeps failing meanwhile: the status doesn't go back to it.
+    let seen = t.core.with(|s| s.heartbeats.len());
+    assert!(wait_until(T, || t.core.with(|s| s.heartbeats.len()) >= seen + 3).await);
+    assert!(
+        t.core.with(|s| s.heartbeats[seen..].iter().all(|h| h
+            .have
+            .activation
+            .as_ref()
+            .is_some_and(&refused))),
+        "{:#?}",
+        last_heartbeat(&t.core).map(|h| h.have)
+    );
+    // The older object's head arrives and it goes live: the newest is still the refused one.
+    t.restore(saved);
+    wait_live(&t.r, &cfg2).await;
+    let seen = t.core.with(|s| s.heartbeats.len());
+    assert!(wait_until(T, || t.core.with(|s| s.heartbeats.len()) >= seen + 2).await);
+    let h = last_heartbeat(&t.core).unwrap();
+    assert!(h.have.activation.as_ref().is_some_and(&refused), "{:#?}", h.have);
+    assert_eq!(h.have.in_progress.config, None);
+
+    // Core serves the object again in a form the edge can take: applied.
+    let c = two_bundles(&t.up, &t.a2, &t.z2);
+    assert_eq!(t.core.set_config(&c), cfg2);
+    t.core.changed(&cfg2);
+    heartbeat_when(&t.core, "applied", |a| {
+        a.state == ActivationState::Applied
+            && a.target.as_deref() == Some(cfg2.as_str())
+            && a.failure.is_none()
+    })
+    .await;
+    t.r.shutdown().await;
+}
+
+/// "Applied" isn't "all loaded": an object goes live without its bundle's cold part while
+/// there is no usable SSD, and the status says which part isn't loaded and why, until the drive
+/// is back and the follower loads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_applied_object_lists_the_parts_it_runs_without() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let p1 = cold_if(&["cold"]);
+    let b1 = build_bundle("b", &["||hot.example^", "||cold.example^"], Some(&p1));
+    assert!(!b1.cold_keys.is_empty());
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    s.set(false);
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    t.storage.start_window = Duration::ZERO;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+
+    let h = heartbeat_when(&core, "applied without the cold part", |a| {
+        a.state == ActivationState::Applied && !a.not_loaded.is_empty()
+    })
+    .await;
+    let a = h.have.activation.unwrap();
+    assert_eq!(a.target.as_deref(), Some(cfg1.as_str()));
+    assert_eq!(a.not_loaded.len(), 1, "{:?}", a.not_loaded);
+    let p = &a.not_loaded[0];
+    assert_eq!(
+        (p.component.as_str(), p.id.as_str(), p.reason.as_str()),
+        ("bundle", "b", "storage_unavailable")
+    );
+    assert_eq!(h.versions.unwrap().not_loaded.cold, ["b"]);
+    assert!(blocked(&r, "hot.example").await);
+
+    // The drive is back: the follower loads the cold part, and nothing is listed any more.
+    s.set(true);
+    heartbeat_when(&core, "all loaded", |a| {
+        a.state == ActivationState::Applied && a.not_loaded.is_empty()
+    })
+    .await;
+    assert!(blocked_again(&r, "cold.example").await);
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn unavailable_sync_module_preserves_the_active_dns_configuration() {
+    use picket_edge::hooks::{Activation, ActivationTarget, Activator};
+    let d = dirs();
+    write_edge_json(&d.config, None, json!({}));
+    let r = start(&d, tuning(&d, true)).await;
+    let mut cfg = json!({"default_profile":"main","profiles":{"main":{"upstream_group":"g"}},
+        "upstreams":{"u":{"protocol":"udp","ip":"127.0.0.1","port":9}},"upstream_groups":{"g":{"upstreams":["u"]}}});
+    let target = |v, n: u8| ActivationTarget {
+        object_id: format!("{n:064x}"),
+        config_version: format!("{n:064x}"),
+        config_hash: format!("{n:064x}"),
+        config: Arc::new(picket_edge::desired::Desired::from_policy(
+            serde_json::from_value(v).unwrap(),
+        )),
+        config_changed: true,
+        from_disk: false,
+        attempt_id: None,
+    };
+    let activator = picket_edge::dns::activation::DnsActivator;
+    assert_eq!(
+        activator.activate(&r.edge, &target(cfg.clone(), 1)).await,
+        Activation::Active
+    );
+    let before = r.edge.active();
+    cfg["profiles"]["main"]["lookup_providers"] = json!([{"provider":"custom","timing":"before_answer"}]);
+    cfg["lookup_providers"] =
+        json!({"custom":{"module":"fixture","config":{},"cache_generation":"0123456789abcdef"}});
+    let candidate = target(cfg, 2);
+    for result in [
+        activator.activate(&r.edge, &candidate).await,
+        r.edge.bundles.activate(&r.edge, &candidate).await,
+    ] {
+        assert!(
+            matches!(result,Activation::Failed {ref reason,..} if reason.contains("fixture") && reason.contains("custom")),
+            "{result:?}"
+        );
+        assert!(Arc::ptr_eq(&before, &r.edge.active()));
+    }
+    r.shutdown().await;
+}
+
+#[path = "support/publications.rs"]
+mod publications;
+
+/// Check each actual publisher snapshot, including cold upserts before deletes settle. The
+/// config publication signals completion, so a fast intermediate swap cannot escape sampling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block_transitions_match_the_reference_at_every_publication() {
+    let count = if std::env::var_os("PICKET_PARITY_LIVE").is_some_and(|v| v == "1") {
+        200
+    } else {
+        12
+    };
+    let mut coverage = TransitionCoverage::default();
+    for seed in 0..count {
+        check_block_transition(seed, &mut coverage).await;
+    }
+    assert!(coverage.hot_removed && coverage.cold_removed, "{coverage:?}");
+    assert!(
+        coverage.to_hot && coverage.to_cold && coverage.flipped,
+        "{coverage:?}"
+    );
+    assert!(
+        coverage.hot_delta && coverage.cold_delta && coverage.settling,
+        "{coverage:?}"
+    );
+    assert!(
+        coverage.single_hot_shard && coverage.multiple_hot_shards,
+        "{coverage:?}"
+    );
+    assert!(
+        coverage.hot_renumbered && coverage.cold_renumbered,
+        "{coverage:?}"
+    );
+}
+
+#[derive(Default, Debug)]
+struct TransitionCoverage {
+    hot_removed: bool,
+    cold_removed: bool,
+    to_hot: bool,
+    to_cold: bool,
+    flipped: bool,
+    hot_delta: bool,
+    cold_delta: bool,
+    settling: bool,
+    single_hot_shard: bool,
+    multiple_hot_shards: bool,
+    /// The fresh phase's head gives a running shard number another range.
+    hot_renumbered: bool,
+    cold_renumbered: bool,
+}
+
+async fn check_block_transition(seed: u64, coverage: &mut TransitionCoverage) {
+    use picket_bundle::shard_dir::ShardEntry;
+    use picket_rules::Flags;
+    use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
+    use publications::{Observer, transition::Transition, until_config};
+
+    let name = "transition";
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let bundle_config = |head: &str| {
+        let mut c = config(&up, json!({(name): head}));
+        c["profiles"]["default"]["block"] = json!([name]);
+        c
+    };
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let corpus = Transition::new(seed);
+    let queries = Arc::new(corpus.queries);
+    let old: Vec<_> = corpus.old.rules.iter().map(String::as_str).collect();
+    let new: Vec<_> = corpus.new.rules.iter().map(String::as_str).collect();
+    let reference = |lines| queries.reference(&BundleMatcher::new(BundlePurpose::Block, parse_rules(lines)));
+    let old_ref = reference(&old);
+    let new_ref = reference(&new);
+    let empty = vec![Outcome::None; old_ref.len()];
+    assert_ne!(old_ref, new_ref, "seed {seed}");
+    let old_place = |k: &str, flags| corpus.old.part(k, flags);
+    let new_place = |k: &str, flags| corpus.new.part(k, flags);
+    let base = build_sharded(name, &old, Some(&old_place), corpus.cap);
+    coverage.single_hot_shard |= base.head.shards.len() == 1;
+    coverage.multiple_hot_shards |= base.head.shards.len() > 1;
+    let old_id = publish(&core, &base.head, &base.blobs);
+    let cfg_id = core.set_config(&bundle_config(&old_id));
+    let observe = || {
+        let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+        let mut t = tuning(&d, true);
+        t.bundles.observe = Some(Arc::new(Observer {
+            bundle: name.into(),
+            queries: Arc::clone(&queries),
+            send,
+        }));
+        (t, recv)
+    };
+    let (t, mut recv) = observe();
+    let r = start(&d, t).await;
+    until_config(
+        &mut recv,
+        &queries,
+        &cfg_id,
+        &[&empty, &old_ref],
+        &old_ref,
+        &format!("seed {seed} initial"),
+    )
+    .await;
+
+    let (head, store, hot, cold) = incremental(
+        &base.head,
+        &base.blobs,
+        &base.hot_keys,
+        &base.cold_keys,
+        &new,
+        Some(&new_place),
+        1,
+    );
+    coverage.hot_delta |= head.shards.iter().any(|s| !s.deltas.is_empty());
+    coverage.cold_delta |= head.cold_shards.iter().any(|s| !s.deltas.is_empty());
+    let removed = |k: &String| !hot.contains_key(k) && !cold.contains_key(k);
+    coverage.hot_removed |= base.hot_keys.keys().any(removed);
+    coverage.cold_removed |= base.cold_keys.keys().any(removed);
+    coverage.to_hot |= base.cold_keys.keys().any(|k| hot.contains_key(k));
+    coverage.to_cold |= base.hot_keys.keys().any(|k| cold.contains_key(k));
+    coverage.flipped |= base.hot_keys.iter().chain(&base.cold_keys).any(|(k, v)| {
+        hot.get(k).or_else(|| cold.get(k)).is_some_and(|n| {
+            v.is_plain_block()
+                && n.is_plain_block()
+                && v.flags().contains(Flags::B_SUBS) != n.flags().contains(Flags::B_SUBS)
+        })
+    });
+    let delta_id = publish(&core, &head, &store);
+    let cfg_delta = core.set_config(&bundle_config(&delta_id));
+    core.changed(&cfg_delta);
+    coverage.settling |= until_config(
+        &mut recv,
+        &queries,
+        &cfg_delta,
+        &[&old_ref, &new_ref],
+        &new_ref,
+        &format!("seed {seed} delta"),
+    )
+    .await;
+    // Convergence persists the config and active maps after the observer sees the store.
+    assert!(wait_until(T, || r.edge.convergence.load().in_progress.is_none()).await);
+    // Bundle-only updates keep the stored config's version; active.json names its new heads.
+    let disk_config = r.edge.active().config_version.clone().unwrap();
+    r.shutdown().await;
+
+    // Withhold both the config and its objects: the restarted edge must replay the stored chain.
+    core.with(|s| {
+        s.config = None;
+        s.objects.clear();
+    });
+    let (t, mut recv) = observe();
+    let r = start(&d, t).await;
+    until_config(
+        &mut recv,
+        &queries,
+        &disk_config,
+        &[&empty, &new_ref],
+        &new_ref,
+        &format!("seed {seed} disk"),
+    )
+    .await;
+
+    wait_head(&r, name, &delta_id).await;
+
+    // A build from scratch numbers its shards from 1, as a head built without the running
+    // one's numbering does (a lost head blob, a bundle recreated under its id): a number can name
+    // another hash range than it does in the running head, and those shards swap at once with
+    // the new directory (#153 step 0, X1).
+    let full = build_sharded(name, &new, Some(&new_place), corpus.cap);
+    let renumbered = |new: &[ShardEntry], old: &[ShardEntry]| {
+        new.iter()
+            .any(|e| old.iter().any(|o| o.shard == e.shard && o != e))
+    };
+    coverage.hot_renumbered |= renumbered(&full.head.shard_dir, &head.shard_dir);
+    coverage.cold_renumbered |= renumbered(&full.head.cold_shard_dir, &head.cold_shard_dir);
+    let full_id = publish(&core, &full.head, &full.blobs);
+    let cfg_full = core.set_config(&bundle_config(&full_id));
+    core.changed(&cfg_full);
+    until_config(
+        &mut recv,
+        &queries,
+        &cfg_full,
+        &[&new_ref],
+        &new_ref,
+        &format!("seed {seed} fresh"),
+    )
+    .await;
+    r.shutdown().await;
+}
+
+// ------------------------------------------------------------------------------------------------
+// #153 step 5: the layer within a bundle (§3.2; §3.11 "within-bundle cases")
+
+/// One within-bundle transition: two revisions of block bundle `layered`, the names its cold
+/// part holds (forward), and its hot shards' cap.
+struct LayerCase {
+    label: &'static str,
+    old: Vec<String>,
+    new: Vec<String>,
+    cold: Vec<String>,
+    cap: u64,
+    /// The new revision built from scratch with this cap (a split or merge of the hot shards),
+    /// instead of as deltas over the old one.
+    fresh_cap: Option<u64>,
+    /// Held to the intermediate assertion (false for a case step 5 leaves without a layer).
+    intermediate: bool,
+    /// A lookup provider's scope excludes the bundle ([`excluding_config`]).
+    exclude: bool,
+}
+
+fn lines(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+impl LayerCase {
+    fn new(label: &'static str, old: &[&str], new: &[&str], cold: &[&str], cap: u64) -> Self {
+        Self {
+            label,
+            old: lines(old),
+            new: lines(new),
+            cold: lines(cold),
+            cap,
+            fresh_cap: None,
+            intermediate: true,
+            exclude: false,
+        }
+    }
+
+    /// The same case the other way round (the addition direction of a removal).
+    fn reversed(&self) -> Self {
+        Self {
+            label: self.label,
+            old: self.new.clone(),
+            new: self.old.clone(),
+            cold: self.cold.clone(),
+            cap: self.fresh_cap.unwrap_or(self.cap),
+            fresh_cap: self.fresh_cap.map(|_| self.cap),
+            intermediate: self.intermediate,
+            exclude: self.exclude,
+        }
+    }
+}
+
+/// The names `||name^`, `|name^`, `/regex/` and `@@…` rules in `revisions` name, each with a
+/// subdomain, a near miss and its parent: the corpus a case is checked on.
+fn layer_probes(revisions: &[&[String]]) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for l in revisions.iter().flat_map(|r| r.iter()) {
+        let body = l.trim_start_matches("@@");
+        // A regex pattern names the text it matches, its dots escaped.
+        let name = match body.strip_prefix('/').and_then(|b| b.split_once('/')) {
+            Some((re, _)) => re.trim_start_matches('^').trim_end_matches('$').replace('\\', ""),
+            None => {
+                let body = body.trim_start_matches('|');
+                let Some(end) = body.find(['^', '$']) else {
+                    continue;
+                };
+                body[..end].to_owned()
+            }
+        };
+        let name = name.as_str();
+        if name.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        out.insert(name.to_owned());
+        out.insert(format!("sub.{name}"));
+        out.insert(format!("near{name}"));
+        if let Some((_, parent)) = name.split_once('.') {
+            out.insert(parent.to_owned());
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn layer_config(up: &FakeUpstream, name: &str, head: &str) -> Value {
+    let mut c = config(up, json!({(name): head}));
+    c["profiles"]["default"]["block"] = json!([name]);
+    c
+}
+
+/// [`layer_config`] with a lookup provider (the scripted module, [`scripted`]) attached to the
+/// profile, whose scope excludes bundle `name`.
+fn excluding_config(up: &FakeUpstream, name: &str, head: &str) -> Value {
+    let mut c = layer_config(up, name, head);
+    c["profiles"]["default"]["lookup_providers"] = json!([{"provider": "vp", "timing": "before_answer"}]);
+    c["profiles"]["default"]["before_answer_budget_ms"] = 500.into();
+    c["lookup_providers"] = json!({"vp": {"module": "scripted", "config": {}, "cache_generation": "0123456789abcdef",
+        "before_answer_timeout_ms": 500, "after_answer_timeout_ms": 2000, "fail_mode": "open",
+        "scope": {"exclude_bundles": [name], "qtypes": ["A", "AAAA"]}}});
+    c
+}
+
+/// Runs `c` on a fresh edge: the old revision loaded whole, then the new one activated part by
+/// part, every publication checked ([`run_layer`]).
+async fn layer_transition(c: &LayerCase, way: &str) -> publications::Seen {
+    use picket_rules::compile::Part;
+    use picket_rules::name::reverse_dotted;
+    let old = str_refs(&c.old);
+    let new = str_refs(&c.new);
+    let cold: std::collections::BTreeSet<String> = c.cold.iter().map(|n| reverse_dotted(n)).collect();
+    let place = |k: &str, _: picket_rules::Flags| if cold.contains(k) { Part::Cold } else { Part::Hot };
+    let base = build_sharded(LAYERED, &old, Some(&place), c.cap);
+    let (head, store) = match c.fresh_cap {
+        Some(cap) => {
+            let b = build_sharded(LAYERED, &new, Some(&place), cap);
+            (b.head, b.blobs)
+        }
+        None => {
+            let (h, s, _, _) = incremental(
+                &base.head,
+                &base.blobs,
+                &base.hot_keys,
+                &base.cold_keys,
+                &new,
+                Some(&place),
+                1,
+            );
+            (h, s)
+        }
+    };
+    run_layer(
+        &format!("{} ({way})", c.label),
+        (&c.old, &base.head, &base.blobs),
+        (&c.new, &head, &store),
+        c.intermediate,
+        c.exclude,
+    )
+    .await
+}
+
+const LAYERED: &str = "layered";
+
+/// One revision: its rules, its head and the blobs it names.
+type Rev<'a> = (&'a [String], &'a picket_bundle::head::Head, &'a Store);
+
+/// Loads `old` whole on a fresh edge, then activates `new` part by part, every publication
+/// checked ([`publications::until_layered`]). Returns what it saw. `exclude`: a lookup
+/// provider's scope excludes the bundle ([`excluding_config`]).
+async fn run_layer(
+    label: &str,
+    old: Rev<'_>,
+    new: Rev<'_>,
+    intermediate: bool,
+    exclude: bool,
+) -> publications::Seen {
+    use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
+    use publications::query::Query;
+    use publications::transition::Queries;
+    use publications::{Observer, until_layered};
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let queries = Arc::new(Queries::new(
+        layer_probes(&[old.0, new.0]).iter().map(|n| Query::name(n)),
+    ));
+    let reference = |l: &[String]| {
+        queries.reference(&BundleMatcher::new(
+            BundlePurpose::Block,
+            parse_rules(&str_refs(l)),
+        ))
+    };
+    let (old_ref, new_ref) = (reference(old.0), reference(new.0));
+    let empty = vec![Outcome::None; old_ref.len()];
+    let cfg_of = |id: &str| {
+        if exclude {
+            excluding_config(&up, LAYERED, id)
+        } else {
+            layer_config(&up, LAYERED, id)
+        }
+    };
+    let old_id = publish(&core, old.1, old.2);
+    let cfg_old = core.set_config(&cfg_of(&old_id));
+    let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = tuning(&d, true);
+    if exclude {
+        t.lookup_registry = Some(scripted().1);
+    }
+    t.bundles.observe = Some(Arc::new(Observer {
+        bundle: LAYERED.into(),
+        queries: Arc::clone(&queries),
+        send,
+    }));
+    let r = start(&d, t).await;
+    until_layered(
+        &mut recv,
+        &queries,
+        &cfg_old,
+        &[&empty, &old_ref],
+        &old_ref,
+        &format!("{label} initial"),
+        true,
+    )
+    .await;
+    let new_id = publish(&core, new.1, new.2);
+    let cfg_new = core.set_config(&cfg_of(&new_id));
+    core.changed(&cfg_new);
+    let seen = until_layered(
+        &mut recv,
+        &queries,
+        &cfg_new,
+        &[&old_ref, &new_ref],
+        &new_ref,
+        label,
+        intermediate,
+    )
+    .await;
+    wait_head(&r, LAYERED, &new_id).await;
+    assert!(
+        r.edge
+            .active()
+            .bundles
+            .get(LAYERED)
+            .is_some_and(|b| b.layer().is_empty()),
+        "{label}: no layer once the config is live"
+    );
+    // Each head's overrides.bin is kept for a later layer (§3.8), through the GC after the swap.
+    let kept = |h: &picket_bundle::head::Head| {
+        let blob = &h.overrides.as_ref().unwrap().blob;
+        d.data.join(format!("bundles/{LAYERED}/blobs/{blob}")).exists()
+    };
+    assert!(
+        wait_until(T, || kept(new.1) && kept(old.1)).await,
+        "{label}: overrides.bin kept"
+    );
+    r.shutdown().await;
+    seen
+}
+
+/// Runs `c` both ways, each on its own edge, asserting a layer was attached each way.
+async fn layered_both_ways(c: &LayerCase) {
+    for (case, way) in [(c, "forward"), (&c.reversed(), "reverse")] {
+        let seen = layer_transition(case, way).await;
+        assert!(seen.layer > 0, "{} ({way}): a layer attached: {seen:?}", c.label);
+        assert!(
+            seen.publications > 2,
+            "{} ({way}): published step by step: {seen:?}",
+            c.label
+        );
+    }
+}
+
+/// The owner's reported case (a92d0bd `wire-publications.json`), both ways: a cold `||parent^`
+/// and a hot `@@||shop.parent^` removed (the old cold block survives the hot swap through the
+/// cold union until the settle), and added (the cold upsert comes before the hot swap). The
+/// layer keeps `shop.parent` unblocked at every publication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reported_cold_block_and_hot_exception_stay_unblocked_both_ways() {
+    let c = LayerCase::new(
+        "reported",
+        &[
+            "||parent.demo^",
+            "@@||shop.parent.demo^",
+            "||anchor.demo^",
+            "||keep.demo^",
+        ],
+        &["||anchor.demo^", "||keep.demo^"],
+        &["parent.demo", "anchor.demo"],
+        8,
+    );
+    layered_both_ways(&c).await;
+}
+
+/// Hot–hot: the parent's block and the child's exception in different hot shards, both removed
+/// (and added).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_and_its_exception_in_two_hot_shards_stay_unblocked_both_ways() {
+    let c = LayerCase::new(
+        "hot-hot",
+        &[
+            "||parent.demo^",
+            "@@||shop.parent.demo^",
+            "||a.filler.demo^",
+            "||b.filler.demo^",
+            "||anchor.demo^",
+        ],
+        &["||a.filler.demo^", "||b.filler.demo^", "||anchor.demo^"],
+        &["anchor.demo"],
+        1,
+    );
+    layered_both_ways(&c).await;
+}
+
+/// Hot–patterns: a key's block with a pattern's exception, and a pattern's block with a key's
+/// exception, each removed and added: the patterns step runs after the hot steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_and_a_pattern_overriding_each_other_stay_unblocked_both_ways() {
+    for (label, pair) in [
+        (
+            "hot-patterns (key block)",
+            ["||parent.demo^", "@@/shop\\.parent\\.demo/"],
+        ),
+        (
+            "hot-patterns (pattern block)",
+            ["/parent\\.demo/", "@@||shop.parent.demo^"],
+        ),
+    ] {
+        let c = LayerCase::new(
+            label,
+            &[pair[0], pair[1], "||filler.demo^", "||anchor.demo^"],
+            &["||filler.demo^", "||anchor.demo^"],
+            &["anchor.demo"],
+            8,
+        );
+        layered_both_ways(&c).await;
+    }
+}
+
+/// Names for the cycle: parents `px`, `py` hashing to one hot shard of a head capped at two keys
+/// per shard, their children `c.px`, `c.py` to another, with a filler on each side so the
+/// directory splits there.
+fn cycle_names() -> [String; 6] {
+    use picket_bundle::hash::KeyHash;
+    use picket_rules::name::reverse_dotted;
+    for i in 0..4096u32 {
+        let px = format!("x{i}.cycle.demo");
+        let py = format!("y{i}.cycle.demo");
+        let (cx, cy) = (format!("c.{px}"), format!("c.{py}"));
+        for j in 0..64u32 {
+            let (f0, f1) = (format!("f{j}a.cycle.demo"), format!("f{j}b.cycle.demo"));
+            let old = [
+                format!("||{px}^"),
+                format!("@@||{cx}^"),
+                format!("||{f0}^"),
+                format!("||{f1}^"),
+            ];
+            let b = build_sharded("layered", &str_refs(&old), None, 2);
+            let dir = b.head.dir().unwrap();
+            let shard = |n: &str| dir.shard_of(KeyHash::of(b.head.hash_seed, reverse_dotted(n).as_bytes()));
+            if dir.entries().len() == 2
+                && shard(&px) == shard(&py)
+                && shard(&px) == shard(&f0)
+                && shard(&cx) == shard(&cy)
+                && shard(&cx) == shard(&f1)
+                && shard(&px) != shard(&cx)
+            {
+                return [px, py, cx, cy, f0, f1];
+            }
+            if j > 8 {
+                break;
+            }
+        }
+    }
+    panic!("no names for the cycle");
+}
+
+/// The cycle (§3.1): shard 1 drops the block of `px` and adds that of `py`; shard 2 drops the
+/// exception for `c.px` and adds one for `c.py`. Every order of the two swaps exposes a name
+/// without the layer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_between_two_shards_stays_unblocked_both_ways() {
+    let [px, py, cx, cy, f0, f1] = cycle_names();
+    let fill = [format!("||{f0}^"), format!("||{f1}^")];
+    let old = [
+        format!("||{px}^"),
+        format!("@@||{cx}^"),
+        fill[0].clone(),
+        fill[1].clone(),
+    ];
+    let new = [
+        format!("||{py}^"),
+        format!("@@||{cy}^"),
+        fill[0].clone(),
+        fill[1].clone(),
+    ];
+    let c = LayerCase::new("cycle", &str_refs(&old), &str_refs(&new), &[], 2);
+    layered_both_ways(&c).await;
+}
+
+/// `head` (whose hot keys are `hot`) with hot shard `n` split by the next hash bit into two new
+/// shards numbered on from the head's, each a new base: the split core makes when a shard passes
+/// its cap.
+fn split_hot(
+    head: &picket_bundle::head::Head,
+    store: &Store,
+    hot: &std::collections::BTreeMap<String, picket_bundle::Value>,
+    n: u32,
+) -> (picket_bundle::head::Head, Store) {
+    use picket_bundle::hash::KeyHash;
+    use picket_bundle::writer::HotBaseWriter;
+    let seed = head.hash_seed;
+    let mut next = head.next_shard;
+    let (d2, pair) = head.dir().unwrap().split(n, &mut next).unwrap();
+    let mut h = head.clone();
+    let mut store = store.clone();
+    h.shard_dir = d2.entries().to_vec();
+    h.next_shard = next;
+    h.shards.retain(|r| r.shard != n);
+    for e in pair {
+        let mut w = HotBaseWriter::new(&h.bundle, e.shard, seed);
+        for (k, v) in hot {
+            if d2.shard_of(KeyHash::of(seed, k.as_bytes())) == e.shard {
+                w.insert(k.as_bytes(), *v).unwrap();
+            }
+        }
+        let base = w.finish().unwrap();
+        for (_, f) in &base.files {
+            store.insert(f.id.clone(), f.bytes.clone());
+        }
+        store.insert(base.manifest.id.clone(), base.manifest.bytes.clone());
+        h.shards.push(picket_bundle::head::ShardRef {
+            shard: e.shard,
+            base: base.id().to_owned(),
+            seq: 0,
+            checksum: base.checksum,
+            deltas: Vec::new(),
+            base_seq: 0,
+            ram: 0,
+            scratch: 0,
+        });
+    }
+    h.shards.sort_by_key(|r| r.shard);
+    picket_bundle::alloc::rehint(&mut h, &|id| store.get(id).cloned()).unwrap();
+    (h, store)
+}
+
+/// A hot split carrying an exception's shard, and the merge back (§3.11): the parent's block
+/// and the child's exception sit in two hot shards; the next revision drops both while the
+/// exception's shard splits (a group under an intermediate directory, after the shard swapped
+/// alone), and the way back merges it while both come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_and_a_merge_carrying_an_exception_stay_unblocked() {
+    use picket_bundle::hash::KeyHash;
+    use picket_rules::name::reverse_dotted;
+    let place = cold_if(&["anchor.demo"]);
+    let found = (0..512u32).find_map(|i| {
+        let (p, e) = (format!("p{i}.split.demo"), format!("shop.p{i}.split.demo"));
+        let a = lines(&[
+            &format!("||{p}^"),
+            &format!("@@||{e}^"),
+            &format!("||g{i}a.split.demo^"),
+            &format!("||g{i}b.split.demo^"),
+            "||anchor.demo^",
+        ]);
+        let base = build_sharded(LAYERED, &str_refs(&a), Some(&place), 2);
+        let dir = base.head.dir().unwrap();
+        let seed = base.head.hash_seed;
+        let shard = |n: &str| dir.shard_of(KeyHash::of(seed, reverse_dotted(n).as_bytes()));
+        let (sp, se) = (shard(&p), shard(&e));
+        (sp != se).then_some((i, a, base, se))
+    });
+    let (i, a, base, n) = found.expect("a layout with the block and its exception apart");
+    let b = lines(&[
+        &format!("||g{i}a.split.demo^"),
+        &format!("||g{i}b.split.demo^"),
+        &format!("||h{i}a.split.demo^"),
+        &format!("||h{i}b.split.demo^"),
+        "||anchor.demo^",
+    ]);
+    let (h0, s0, hot, _) = incremental(
+        &base.head,
+        &base.blobs,
+        &base.hot_keys,
+        &base.cold_keys,
+        &str_refs(&b),
+        Some(&place),
+        1,
+    );
+    let (split, store) = split_hot(&h0, &s0, &hot, n);
+    assert!(split.shard_dir.len() > base.head.shard_dir.len());
+    for (label, old, new) in [
+        (
+            "split",
+            (&a[..], &base.head, &base.blobs),
+            (&b[..], &split, &store),
+        ),
+        (
+            "merge",
+            (&b[..], &split, &store),
+            (&a[..], &base.head, &base.blobs),
+        ),
+    ] {
+        let seen = run_layer(label, old, new, true, false).await;
+        assert!(seen.layer > 0, "{label}: a layer attached: {seen:?}");
+    }
+}
+
+/// A rewrite and a self-CNAME rewrite of `q` in two parts (a key and a pattern) beside `||q^`,
+/// with block lines added above the first, then removed: block-only edits keep the overrides
+/// and the answers digest, so the fast path takes them with no layer, and every publication
+/// answers `q` as both revisions do (§3.1 "rewrite order"; §3.2: orders stored as ranks).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rewrite_order_holds_on_the_fast_path_both_ways() {
+    let rewrites = [
+        "||q.demo^",
+        "||q.demo^$dnsrewrite=a.example",
+        "/^q\\.demo$/$dnsrewrite=q.demo",
+        "||anchor.demo^",
+    ];
+    let mut above = vec!["||b1.demo^", "||b2.demo^", "||b3.demo^"];
+    above.extend(rewrites);
+    let c = LayerCase::new("rewrite order", &rewrites, &above, &["anchor.demo"], 1);
+    for (case, way) in [(&c, "forward"), (&c.reversed(), "reverse")] {
+        let seen = layer_transition(case, way).await;
+        assert_eq!(
+            seen.layer, 0,
+            "rewrite order ({way}): the fast path attaches no layer"
+        );
+    }
+}
+
+/// §3.2's response-stage case, in step 5: a bundle whose heads hold answers (a host mapping and
+/// a rewrite) attaches no layer, so it activates as before; the intermediate assertion comes
+/// with step 6's answer rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_holding_answers_attaches_no_layer() {
+    let c = LayerCase {
+        intermediate: false,
+        ..LayerCase::new(
+            "has_answers",
+            &[
+                "||parent.demo^",
+                "@@||shop.parent.demo^",
+                "||t.demo^",
+                "||mapped.demo^$dnsrewrite=192.0.2.7",
+                "||anchor.demo^",
+            ],
+            &["||mapped.demo^$dnsrewrite=192.0.2.7", "||anchor.demo^"],
+            &["parent.demo", "anchor.demo"],
+            8,
+        )
+    };
+    for (case, way) in [(&c, "forward"), (&c.reversed(), "reverse")] {
+        let seen = layer_transition(case, way).await;
+        assert_eq!(seen.layer, 0, "has_answers ({way}): no layer: {seen:?}");
+    }
+}
+
+/// #153 step 5 review, 4: a bundle a lookup provider's scope excludes takes no layer. Its old
+/// `||n^$important` with `@@||n^` and its new `||n^` both keep `n` in the bundle, so out of the
+/// provider's scope. A layer holding the old exception would take `n` out of the exclusion once
+/// the new part swaps in, until the config swap: the run without the exclusion shows it does.
+/// The object's plan alone keeps it off (step 6): the exclusion beside the block role stages
+/// the bundle (`TwoRoles`), and a staged bundle takes no layer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_excluded_bundle_attaches_no_layer_and_keeps_its_names_excluded() {
+    let c = LayerCase::new(
+        "excluded",
+        &["||n.demo^$important", "@@||n.demo^", "||anchor.demo^"],
+        &["||n.demo^", "||anchor.demo^"],
+        &[],
+        8,
+    );
+    let control = layer_transition(&c, "not excluded").await;
+    assert!(control.layer > 0, "not excluded: a layer attached: {control:?}");
+    assert!(
+        control.left_scope.iter().any(|q| q.starts_with("n.demo ")),
+        "not excluded: the layer lifts the exclusion meanwhile: {control:?}"
+    );
+    let excluded = LayerCase { exclude: true, ..c };
+    for (case, way) in [(&excluded, "forward"), (&excluded.reversed(), "reverse")] {
+        let seen = layer_transition(case, way).await;
+        assert_eq!(seen.layer, 0, "excluded ({way}): no layer: {seen:?}");
+        assert!(
+            seen.left_scope.is_empty(),
+            "excluded ({way}): every name both revisions exclude stays excluded: {seen:?}"
+        );
+    }
+}
+
+/// #153 step 5 review, 8: a layer file that can't be had for now (core answers 503) fails the
+/// attempt at phase 1, which attaches the layers (step 6; the bundle's `overrides`), so it is
+/// retried with its layer rather than going on without one; nothing was published, and the head
+/// step never ran without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layer_file_unavailable_for_now_fails_phase_1_for_a_retry_with_it() {
+    use picket_rules::matcher::{BundleMatcher, BundlePurpose};
+    use publications::query::Query;
+    use publications::transition::Queries;
+    use publications::{Observer, until_layered};
+
+    let old = lines(&["||parent.demo^", "@@||shop.parent.demo^", "||anchor.demo^"]);
+    let new = lines(&["||parent.demo^", "||anchor.demo^", "||more.demo^"]);
+    let b1 = build_sharded(LAYERED, &str_refs(&old), None, 8);
+    let (h2, s2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &str_refs(&new),
+        None,
+        1,
+    );
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let queries = Arc::new(Queries::new(
+        layer_probes(&[&old, &new]).iter().map(|n| Query::name(n)),
+    ));
+    let reference = |l: &[String]| {
+        queries.reference(&BundleMatcher::new(
+            BundlePurpose::Block,
+            parse_rules(&str_refs(l)),
+        ))
+    };
+    let (old_ref, new_ref) = (reference(&old), reference(&new));
+    let empty = vec![picket_rules::matcher::Outcome::None; old_ref.len()];
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&layer_config(&up, LAYERED, &id1));
+    let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = tuning(&d, true);
+    t.bundles.observe = Some(Arc::new(Observer {
+        bundle: LAYERED.into(),
+        queries: Arc::clone(&queries),
+        send,
+    }));
+    let r = start(&d, t).await;
+    until_layered(
+        &mut recv,
+        &queries,
+        &cfg1,
+        &[&empty, &old_ref],
+        &old_ref,
+        "initial",
+        true,
+    )
+    .await;
+    // The new head's overrides.bin is unavailable for now.
+    let key = format!("blobs/{}", h2.overrides.as_ref().unwrap().blob);
+    core.with(|s| {
+        s.unavailable.insert(key.clone());
+    });
+    let id2 = publish(&core, &h2, &s2);
+    let cfg2 = core.set_config(&layer_config(&up, LAYERED, &id2));
+    core.changed(&cfg2);
+    let failed = || {
+        events(&core, "activation_failed")
+            .into_iter()
+            .filter(|e| e["bundle"] == LAYERED && e["part"] == "overrides")
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        wait_until(T, || !failed().is_empty()).await,
+        "phase 1 fails while the file is unavailable: {:#?}",
+        events(&core, "activation_failed")
+    );
+    assert!(
+        failed()[0]["reason"].as_str().unwrap().contains(&key),
+        "{:#?}",
+        failed()
+    );
+    let b = r.edge.active().bundles.get(LAYERED).cloned().unwrap();
+    assert_eq!(
+        b.head(),
+        id1.as_str(),
+        "the head step didn't run without its layer"
+    );
+    assert!(b.layer().is_empty(), "phase 1 published nothing");
+    drop(b);
+    core.with(|s| {
+        s.unavailable.remove(&key);
+    });
+    let seen = until_layered(
+        &mut recv,
+        &queries,
+        &cfg2,
+        &[&old_ref, &new_ref],
+        &new_ref,
+        "retried",
+        true,
+    )
+    .await;
+    assert!(seen.layer > 0, "the retry attaches the layer: {seen:?}");
+    wait_head(&r, LAYERED, &id2).await;
+    let head_events: Vec<Value> = events(&core, "activated")
+        .into_iter()
+        .filter(|e| {
+            e["bundle"] == LAYERED && e["part"] == "head" && e["head"] == picket_api::ids::short_id(&id2)
+        })
+        .collect();
+    assert!(
+        head_events.iter().all(|e| e.get("no_layer").is_none()),
+        "{head_events:#?}"
+    );
+    r.shutdown().await;
+}
+
+/// #153 step 5 review, 3: the activation layers count against the budget of the whole config.
+/// Bundle `la` (many exceptions, one dropped) needs a layer of both its files, which its own plan
+/// holds; but the layer stays resident until the config swap, and with it bundle `lb`'s next step
+/// (its hot part split finer, every shard swapping at once) would peak over the budget. Without
+/// the layer everything fits: the object's plan leaves the layer off, `la`'s head step runs
+/// without one (`no_layer` on its `activated` event), and the config goes live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layer_that_would_push_a_later_bundle_over_the_budget_is_left_off() {
+    use picket_bundle::head::{PATTERNS, RICH};
+    use picket_edge::bundles::plan::{Current, Layer, plan};
+    use picket_rules::matcher::BundlePurpose;
+    const MIB: u64 = 1 << 20;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let mut a_old = vec!["||la.demo^".to_owned()];
+    a_old.extend((0..22_000).map(|i| format!("@@||e{i}.la.demo^")));
+    let a_new: Vec<String> = a_old
+        .iter()
+        .filter(|l| *l != "@@||e7.la.demo^")
+        .cloned()
+        .collect();
+    let a1 = built("la", BundlePurpose::Block, &a_old, 1_000_000);
+    let a2 = built("la", BundlePurpose::Block, &a_new, 1_000_000);
+    assert_ne!(a1.head.overrides, a2.head.overrides);
+    let b_rules = spread("lb", 5, 100_000);
+    let b1 = built("lb", BundlePurpose::Block, &b_rules, 12_000);
+    let b2 = built("lb", BundlePurpose::Block, &b_rules, 6_000);
+    let cfg = |a: &str, b: &str, budget_mib: u64| {
+        let mut c = config(&up, json!({"la": a, "lb": b}));
+        c["profiles"]["default"]["block"] = json!(["la", "lb"]);
+        c["memory"] = json!({"bundle_budget_mib": budget_mib, "overlay_budget_mib": 64});
+        c
+    };
+    let (ida1, idb1) = (
+        publish(&core, &a1.head, &a1.blobs),
+        publish(&core, &b1.head, &b1.blobs),
+    );
+    let cfg1 = core.set_config(&cfg(&ida1, &idb1, 256));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "la", &ida1).await;
+    wait_head(&r, "lb", &idb1).await;
+    // Each bundle's plan from what is resident: `la` then `lb` (both running, in name order),
+    // with and without `la`'s layer.
+    let (ida2, idb2) = (a2.head.to_blob().1, b2.head.to_blob().1);
+    let (pa, pa_without, pb, pb_without) = {
+        let active = r.edge.active();
+        let (ba, bb) = (
+            active.bundles.get("la").unwrap(),
+            active.bundles.get("lb").unwrap(),
+        );
+        let start = picket_bundle::matcher::Bundle::memory_of([&**ba, &**bb]) as u64;
+        fn current<'a>(
+            b: &'a picket_bundle::matcher::Bundle,
+            h: &'a picket_bundle::head::Head,
+        ) -> Current<'a> {
+            Current {
+                bundle: Some(b),
+                rich_id: h.segment(RICH),
+                patterns_id: h.segment(PATTERNS),
+            }
+        }
+        let ca = current(ba, &a1.head);
+        let cb = current(bb, &b1.head);
+        let pa = plan(&ca, &a2.head, &ida2, true, start, u64::MAX);
+        // Under a budget its layer passes, the plan leaves the layer off.
+        let pa_without = plan(&ca, &a2.head, &ida2, true, start, pa.peak - 1);
+        let pb = plan(&cb, &b2.head, &idb2, true, pa.end, u64::MAX);
+        let pb_without = plan(&cb, &b2.head, &idb2, true, pa_without.end, u64::MAX);
+        (pa, pa_without, pb, pb_without)
+    };
+    assert!(matches!(pa.layer, Layer::Attach(_)), "{:?}", pa.layer);
+    assert!(
+        matches!(pa_without.layer, Layer::Refused(..)),
+        "{:?}",
+        pa_without.layer
+    );
+    // The smallest budget that holds every step without the layer, and `la`'s own plan with it.
+    let fits = pa.peak.max(pa_without.peak).max(pb_without.peak);
+    let budget_mib = fits.div_ceil(MIB);
+    assert!(
+        pb.peak > budget_mib * MIB,
+        "with the layer `lb` would peak over {budget_mib} MiB: la {} / {}, lb {} / {} bytes \
+         (with / without the layer)",
+        pa.peak,
+        pa_without.peak,
+        pb.peak,
+        pb_without.peak
+    );
+    let idb2 = publish(&core, &b2.head, &b2.blobs);
+    let ida2 = publish(&core, &a2.head, &a2.blobs);
+    let cfg2 = core.set_config(&cfg(&ida2, &idb2, budget_mib));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "la", &ida2).await;
+    wait_head(&r, "lb", &idb2).await;
+    assert!(
+        events(&core, "activation_failed").is_empty(),
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    let head_event = || {
+        events(&core, "activated").into_iter().find(|e| {
+            e["bundle"] == "la" && e["part"] == "head" && e["head"] == picket_api::ids::short_id(&ida2)
+        })
+    };
+    assert!(
+        wait_until(T, || head_event().is_some()).await,
+        "la's head step is reported"
+    );
+    let ev = head_event().unwrap();
+    // The object's plan leaves the layer off (step 6): its degraded re-plan drops each layer
+    // that doesn't fit beside the later steps (#153 §3.9).
+    assert!(
+        ev["no_layer"]
+            .as_str()
+            .is_some_and(|w| w.contains("its layer doesn't fit the budget")),
+        "{ev:#}"
+    );
+    r.shutdown().await;
+}
+
+/// An edge running block bundle `layered` at revision O, observed, for the cases that stop an
+/// activation part-way.
+struct Stuck {
+    up: FakeUpstream,
+    core: MockCore,
+    _d: Dirs,
+    r: Running,
+    recv: tokio::sync::mpsc::UnboundedReceiver<publications::Publication>,
+    queries: Arc<publications::transition::Queries>,
+}
+
+/// Where the stuck cases' keys go: `parent.demo` and `anchor.demo` cold, the rest hot.
+fn stuck_part(k: &str, _: picket_rules::Flags) -> picket_rules::compile::Part {
+    if ["parent.demo", "anchor.demo"]
+        .iter()
+        .any(|n| picket_rules::name::reverse_dotted(n) == k)
+    {
+        picket_rules::compile::Part::Cold
+    } else {
+        picket_rules::compile::Part::Hot
+    }
+}
+
+const STUCK_O: &[&str] = &[
+    "||parent.demo^",
+    "@@||shop.parent.demo^",
+    "||x.demo^",
+    "||w.demo^",
+    "||anchor.demo^",
+];
+const STUCK_T1: &[&str] = &["||x.demo^", "||w.demo^", "||y.demo^", "||anchor.demo^"];
+const STUCK_T2: &[&str] = &[
+    "||parent.demo^",
+    "@@||shop.parent.demo^",
+    "@@||w.demo^",
+    "||w.demo^",
+    "||anchor.demo^",
+];
+
+impl Stuck {
+    async fn start(o: &picket_bundle::compile::BuiltBundle) -> Self {
+        Self::start_with(o, true).await
+    }
+
+    /// `revert`: a failed attempt goes back to O ([`BundleTuning::revert`]); off, it stays
+    /// part-way, the leftover a revert that can't run leaves.
+    async fn start_with(o: &picket_bundle::compile::BuiltBundle, revert: bool) -> Self {
+        use publications::query::Query;
+        use publications::transition::Queries;
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let all: Vec<String> = [STUCK_O, STUCK_T1, STUCK_T2]
+            .concat()
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let queries = Arc::new(Queries::new(layer_probes(&[&all]).iter().map(|n| Query::name(n))));
+        let o_id = publish(&core, &o.head, &o.blobs);
+        let cfg = core.set_config(&layer_config(&up, "layered", &o_id));
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let mut t = tuning(&d, true);
+        t.bundles.revert = revert;
+        t.bundles.observe = Some(Arc::new(publications::Observer {
+            bundle: "layered".into(),
+            queries: Arc::clone(&queries),
+            send,
+        }));
+        let r = start(&d, t).await;
+        let o_ref = Self::reference_of(&queries, STUCK_O);
+        let empty = vec![picket_rules::matcher::Outcome::None; o_ref.len()];
+        publications::until_layered(&mut recv, &queries, &cfg, &[&empty, &o_ref], &o_ref, "O", true).await;
+        Self {
+            up,
+            core,
+            _d: d,
+            r,
+            recv,
+            queries,
+        }
+    }
+
+    fn reference_of(
+        queries: &publications::transition::Queries,
+        l: &[&str],
+    ) -> Vec<picket_rules::matcher::Outcome> {
+        use picket_rules::matcher::{BundleMatcher, BundlePurpose};
+        queries.reference(&BundleMatcher::new(BundlePurpose::Block, parse_rules(l)))
+    }
+
+    /// Offers `head`; returns the config id.
+    fn offer(&self, head: &str) -> String {
+        let id = self.core.set_config(&layer_config(&self.up, "layered", head));
+        self.core.changed(&id);
+        id
+    }
+
+    /// Waits for an attempt that failed on a hot shard after phase 1 attached the layer: with the
+    /// revert on, until it went back to O (no layer, O's versions); off, with the layer still
+    /// attached. Checks every publication so far against `revisions`, the revert's included;
+    /// with the revert on, the revert's last publication (the live bundle can already be the
+    /// retry's, whose phase 1 attaches the layer again), else the live bundle.
+    async fn until_stuck(&mut self, revisions: &[&[picket_rules::matcher::Outcome]], phase: &str) {
+        let core = &self.core;
+        if self.r.edge.bundles.tuning.revert {
+            assert!(
+                wait_until(T, || !events(core, "activation_reverted").is_empty()).await,
+                "{phase}: the failed attempt goes back to O: {:#?}",
+                events(core, "activation_failed")
+            );
+            // Every publication of the revert went out before its event: after the attempt's
+            // layered ones, one with no layer and O whole is the revert's last.
+            let (mut layered, mut back) = (false, None);
+            while let Ok(p) = self.recv.try_recv() {
+                self.queries.check_unblocked(revisions, &p.outcomes, phase);
+                if p.layer > 0 {
+                    layered = true;
+                } else if layered && back.is_none() {
+                    back = Some(p.versions);
+                }
+            }
+            assert!(layered, "{phase}: the attempt attached the layer");
+            assert!(
+                matches!(back, Some(Some(BundleVersion::Plain(_)))),
+                "{phase}: the revert drops the layer, O whole again: {back:?}"
+            );
+            return;
+        }
+        assert!(
+            wait_until(T, || events(core, "activation_failed")
+                .iter()
+                .any(|e| e["bundle"] == "layered"
+                    && e["part"].as_str().is_some_and(|p| p.starts_with("shards/"))))
+            .await,
+            "{phase}: an attempt failed on a hot shard: {:#?}",
+            events(core, "activation_failed")
+        );
+        while let Ok(p) = self.recv.try_recv() {
+            self.queries.check_unblocked(revisions, &p.outcomes, phase);
+        }
+        let b = self.r.edge.active().bundles.get("layered").cloned().unwrap();
+        assert_eq!(
+            b.layer().len(),
+            2,
+            "{phase}: O's and T1's overrides stay attached"
+        );
+        assert!(
+            matches!(b.versions(), BundleVersion::Parts(ref p) if p.transition.len() == 2),
+            "{phase}: versions name the layer's heads: {:?}",
+            b.versions()
+        );
+        let active = self.r.edge.active();
+        let empty = picket_bundle::page::MemPages::default();
+        let pages = active.bundles.pages.as_deref().unwrap_or(&empty);
+        self.queries
+            .check_unblocked(revisions, &self.queries.published(Some(&b), pages), phase);
+    }
+}
+
+/// The hot shards' delta files `head` names that `before` doesn't.
+fn hot_delta_keys(head: &picket_bundle::head::Head, before: &picket_bundle::head::Head) -> Vec<String> {
+    head.shards
+        .iter()
+        .flat_map(|s| s.deltas.iter())
+        .filter(|d| {
+            !before
+                .shards
+                .iter()
+                .flat_map(|s| s.deltas.iter())
+                .any(|x| x.blake3 == d.blake3)
+        })
+        .map(|d| format!("blobs/{}", d.blake3))
+        .collect()
+}
+
+/// A start state left mixed by a stuck activation (§3.11), a leftover (the revert off stands in for
+/// one that can't run, §3.7): O → T1 stops at a hot shard whose delta core can't serve now, after
+/// its head step attached O's and T1's overrides and the cold part moved; the layer stays while
+/// it retries. Then T2, built over T1, arrives and stops on the
+/// same files; once they are back its head step has added T2's overrides to the layer, and no
+/// publication blocks what O, T1 and T2 all leave unblocked. The config swap drops the layer, and
+/// the bundle runs T2 whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_left_mixed_by_a_stuck_activation_keeps_its_layer_into_the_next() {
+    let o = build_sharded(LAYERED, STUCK_O, Some(&stuck_part), 1);
+    assert!(o.head.has_cold());
+    // The revert off: the attempt stays part-way, the leftover a revert that can't run leaves.
+    let mut s = Stuck::start_with(&o, false).await;
+    let (t1, t1_store, t1_hot, t1_cold) = incremental(
+        &o.head,
+        &o.blobs,
+        &o.hot_keys,
+        &o.cold_keys,
+        STUCK_T1,
+        Some(&stuck_part),
+        1,
+    );
+    let (t2, t2_store, _, _) = incremental(&t1, &t1_store, &t1_hot, &t1_cold, STUCK_T2, Some(&stuck_part), 2);
+    let t1_id = publish(&s.core, &t1, &t1_store);
+    let held = hot_delta_keys(&t1, &o.head);
+    assert!(!held.is_empty());
+    s.core.with(|st| st.unavailable.extend(held.iter().cloned()));
+    s.offer(&t1_id);
+    let o_ref = Stuck::reference_of(&s.queries, STUCK_O);
+    let t1_ref = Stuck::reference_of(&s.queries, STUCK_T1);
+    let t2_ref = Stuck::reference_of(&s.queries, STUCK_T2);
+    s.until_stuck(&[&o_ref, &t1_ref], "O → T1, stuck").await;
+
+    let t2_id = publish(&s.core, &t2, &t2_store);
+    let cfg = s.offer(&t2_id);
+    // The files come back only once T2's own attempt has stopped on them too: T1, still stuck,
+    // can then never complete before T2 runs (its retry would leave T2 two layer files).
+    let t2_short = picket_api::ids::short_id(&t2_id).to_owned();
+    assert!(
+        wait_until(T, || events(&s.core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "layered" && e["head"] == t2_short.as_str()))
+        .await,
+        "T2's attempt stops on the files T1 is stuck on: {:#?}",
+        events(&s.core, "activation_failed")
+    );
+    s.core.with(|st| st.unavailable.retain(|k| !held.contains(k)));
+    let seen = publications::until_layered(
+        &mut s.recv,
+        &s.queries,
+        &cfg,
+        &[&o_ref, &t1_ref, &t2_ref],
+        &t2_ref,
+        "T1 → T2",
+        true,
+    )
+    .await;
+    assert_eq!(seen.layer, 3, "O's, T1's and T2's overrides: {seen:?}");
+    wait_head(&s.r, "layered", &t2_id).await;
+    s.r.shutdown().await;
+}
+
+/// A corrupt replacement after an earlier swap (§3.11): a hot shard's delta fails its checks
+/// after the head step and the cold swap; the attempt goes back to O (step 6's revert), every
+/// publication meanwhile leaves unblocked what O and T leave unblocked, and once core serves the
+/// right file the retry completes with T's head ids and no layer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrupt_replacement_keeps_the_layer_until_a_valid_retry_completes() {
+    let o = build_sharded(LAYERED, STUCK_O, Some(&stuck_part), 1);
+    let mut s = Stuck::start(&o).await;
+    let (t, t_store, _, _) = incremental(
+        &o.head,
+        &o.blobs,
+        &o.hot_keys,
+        &o.cold_keys,
+        STUCK_T1,
+        Some(&stuck_part),
+        1,
+    );
+    let t_id = publish(&s.core, &t, &t_store);
+    let bad = hot_delta_keys(&t, &o.head);
+    let good: Vec<(String, Vec<u8>)> = s.core.with(|st| {
+        bad.iter()
+            .map(|k| {
+                let v = st.objects.get(k).cloned().unwrap();
+                let mut x = v.clone();
+                let n = x.len() / 2;
+                x[n] ^= 0x5a;
+                st.objects.insert(k.clone(), x);
+                (k.clone(), v)
+            })
+            .collect()
+    });
+    let cfg = s.offer(&t_id);
+    let o_ref = Stuck::reference_of(&s.queries, STUCK_O);
+    let t_ref = Stuck::reference_of(&s.queries, STUCK_T1);
+    s.until_stuck(&[&o_ref, &t_ref], "O → T, corrupt").await;
+
+    s.core.with(|st| {
+        for (k, v) in &good {
+            st.objects.insert(k.clone(), v.clone());
+        }
+    });
+    s.core.changed(&cfg);
+    publications::until_layered(
+        &mut s.recv,
+        &s.queries,
+        &cfg,
+        &[&o_ref, &t_ref],
+        &t_ref,
+        "the retry",
+        true,
+    )
+    .await;
+    wait_head(&s.r, "layered", &t_id).await;
+    let v = s.r.edge.active().versions.clone().unwrap();
+    assert_eq!(v.bundles.get("layered"), Some(&plain(&t_id)));
+    s.r.shutdown().await;
+}
+
+/// The parity gate over transitions whose exceptions change (#153 step 5): random old and new
+/// rule sets with `@@` rules, `$important` and modifiers, random shard caps and hot/cold
+/// placement; no publication blocks what both revisions leave unblocked, and each complete
+/// revision equals its reference. Then a fresh build of the old revision (another numbering),
+/// the same way back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exception_transitions_never_block_what_both_revisions_allow() {
+    let count = if std::env::var_os("PICKET_PARITY_LIVE").is_some_and(|v| v == "1") {
+        100
+    } else {
+        8
+    };
+    let mut layered = 0;
+    for seed in 0..count {
+        layered += usize::from(check_exception_transition(seed).await);
+    }
+    assert!(layered > 0, "a layer attached in some seed");
+}
+
+async fn check_exception_transition(seed: u64) -> bool {
+    use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
+    use publications::{Observer, transition::Transition, until_layered};
+
+    let name = "transition";
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let corpus = Transition::with_exceptions(seed);
+    let queries = Arc::new(corpus.queries);
+    let old: Vec<_> = corpus.old.rules.iter().map(String::as_str).collect();
+    let new: Vec<_> = corpus.new.rules.iter().map(String::as_str).collect();
+    let reference = |l| queries.reference(&BundleMatcher::new(BundlePurpose::Block, parse_rules(l)));
+    let (old_ref, new_ref) = (reference(&old), reference(&new));
+    let empty = vec![Outcome::None; old_ref.len()];
+    let old_place = |k: &str, flags| corpus.old.part(k, flags);
+    let new_place = |k: &str, flags| corpus.new.part(k, flags);
+    let base = build_sharded(name, &old, Some(&old_place), corpus.cap);
+    let old_id = publish(&core, &base.head, &base.blobs);
+    let cfg_old = core.set_config(&layer_config(&up, name, &old_id));
+    let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = tuning(&d, true);
+    t.bundles.observe = Some(Arc::new(Observer {
+        bundle: name.into(),
+        queries: Arc::clone(&queries),
+        send,
+    }));
+    let r = start(&d, t).await;
+    let phase = |p: &str| format!("seed {seed} {p}");
+    until_layered(
+        &mut recv,
+        &queries,
+        &cfg_old,
+        &[&empty, &old_ref],
+        &old_ref,
+        &phase("initial"),
+        true,
+    )
+    .await;
+    let (head, store, _, _) = incremental(
+        &base.head,
+        &base.blobs,
+        &base.hot_keys,
+        &base.cold_keys,
+        &new,
+        Some(&new_place),
+        1,
+    );
+    let delta_id = publish(&core, &head, &store);
+    let cfg_delta = core.set_config(&layer_config(&up, name, &delta_id));
+    core.changed(&cfg_delta);
+    let seen = until_layered(
+        &mut recv,
+        &queries,
+        &cfg_delta,
+        &[&old_ref, &new_ref],
+        &new_ref,
+        &phase("delta"),
+        true,
+    )
+    .await;
+    wait_head(&r, name, &delta_id).await;
+    let back = build_sharded(name, &old, Some(&old_place), 1 + (corpus.cap + seed) % 64);
+    let back_id = publish(&core, &back.head, &back.blobs);
+    let cfg_back = core.set_config(&layer_config(&up, name, &back_id));
+    core.changed(&cfg_back);
+    let seen_back = until_layered(
+        &mut recv,
+        &queries,
+        &cfg_back,
+        &[&new_ref, &old_ref],
+        &old_ref,
+        &phase("fresh back"),
+        true,
+    )
+    .await;
+    wait_head(&r, name, &back_id).await;
+    r.shutdown().await;
+    seen.layer > 0 || seen_back.layer > 0
+}
+
+/// A version of a bundle whose hot shards carry overlays: a delta over a from-scratch build.
+struct Overlaid {
+    head: picket_bundle::head::Head,
+    store: Store,
+    hot: std::collections::BTreeMap<String, picket_bundle::value::Value>,
+    cold: std::collections::BTreeMap<String, picket_bundle::value::Value>,
+    lines: Vec<String>,
+    /// The overlay bytes the edge holds for it.
+    overlay: usize,
+}
+
+/// The edge's bundle for `head` loaded whole from `store`, as a start does.
+fn loaded(head: &picket_bundle::head::Head, store: &Store) -> picket_bundle::matcher::Bundle {
+    let (bytes, _) = head.to_blob();
+    picket_bundle::compile::load_bundle(&bytes, store, None, picket_bundle::patterns::DEFAULT_BUDGET).unwrap()
+}
+
+/// A delta (seq 1) over `b1` (built from `lines1`) adding keys under `p` until the edge holds
+/// about `target` bytes of overlays for it (within a tenth).
+fn overlaid(b1: &picket_bundle::compile::BuiltBundle, lines1: &[String], p: &str, target: usize) -> Overlaid {
+    let mut n = 2_000usize;
+    for _ in 0..6 {
+        let mut lines = lines1.to_vec();
+        lines.extend((0..n).map(|i| format!("||{p}{i}.overlay.demo^")));
+        let (head, store, hot, cold) = incremental(
+            &b1.head,
+            &b1.blobs,
+            &b1.hot_keys,
+            &b1.cold_keys,
+            &str_refs(&lines),
+            None,
+            1,
+        );
+        let overlay = loaded(&head, &store).overlay_bytes();
+        if overlay.abs_diff(target) * 10 <= target {
+            return Overlaid {
+                head,
+                store,
+                hot,
+                cold,
+                lines,
+                overlay,
+            };
+        }
+        n = (n * target / overlay.max(1)).max(1);
+    }
+    panic!("no delta near {target} bytes of overlays");
+}
+
+/// #153 §5.5 (4b, on a synthetic state): an edge at 60% of `overlay_budget_mib` plans a routine
+/// delta touching most shards as a normal activation. The budget holds the target's overlays
+/// (§5.2), each continuation's the overlay it rebuilds, never the old one beside it.
+#[test]
+fn an_edge_at_60_percent_of_its_overlay_budget_plans_a_routine_delta_as_normal() {
+    use picket_edge::bundles::plan::object::{Outcome, Start, plan_object};
+    use picket_edge::desired::Desired;
+    use picket_edge::hooks::ActivationTarget;
+    use std::collections::{BTreeMap, HashMap};
+
+    let budget = 1usize << 20;
+    let base: Vec<String> = (0..64).map(|i| format!("||k{i}.overlay.demo^")).collect();
+    let b1 = build_sharded("b", &str_refs(&base), None, 8);
+    assert!(b1.head.shards.len() >= 6, "several hot shards");
+    let o = overlaid(&b1, &base, "n", budget * 6 / 10);
+    // The routine delta: a key or two more in most shards.
+    let mut lines = o.lines.clone();
+    lines.extend((0..64).map(|i| format!("||routine{i}.overlay.demo^")));
+    let (t, ts, _, _) = incremental(&o.head, &o.store, &o.hot, &o.cold, &str_refs(&lines), None, 2);
+    let touched = t.shards.iter().filter(|s| s.seq == 2).count();
+    assert!(
+        touched * 4 >= t.shards.len() * 3,
+        "most shards: {touched} of {}",
+        t.shards.len()
+    );
+    let o_id = o.head.to_blob().1;
+    let t_id = t.to_blob().1;
+    let running: HashMap<Arc<str>, Arc<picket_bundle::matcher::Bundle>> =
+        HashMap::from([(Arc::<str>::from("b"), Arc::new(loaded(&o.head, &o.store)))]);
+    let heads: HashMap<String, picket_bundle::head::Head> =
+        HashMap::from([(o_id.clone(), o.head.clone()), (t_id.clone(), t.clone())]);
+    let mut policy: picket_api::edge_config::EdgeConfig = serde_json::from_value(config_policy()).unwrap();
+    policy.memory.bundle_budget_mib = 64;
+    policy.memory.overlay_budget_mib = 1;
+    let desired = |id: &str| Desired {
+        policy: Arc::new(policy.clone()),
+        bundles: BTreeMap::from([("b".to_owned(), id.to_owned())]),
+        ..Desired::default()
+    };
+    let old = desired(&o_id);
+    let target = ActivationTarget {
+        object_id: "object".into(),
+        config_version: "config".into(),
+        config_hash: "config".into(),
+        config: Arc::new(desired(&t_id)),
+        config_changed: false,
+        from_disk: false,
+        attempt_id: None,
+    };
+    let p = plan_object(&Start {
+        target: &target,
+        old: Some(&old),
+        active: &running,
+        heads: &heads,
+        sets: &BTreeMap::new(),
+        set_heads: &BTreeMap::new(),
+        cold_ok: false,
+        outside: 0,
+        waitable: 0,
+        leftover: false,
+        step_by_step: false,
+        split_staged: false,
+    });
+    assert_eq!(p.outcome, Outcome::Normal, "{p:#?}");
+    assert!(p.tainted.profiles.is_empty(), "{:?}", p.tainted);
+    let o_overlay = u64::try_from(o.overlay).unwrap();
+    assert!(
+        p.overlays >= o_overlay && p.overlays <= p.overlay_budget,
+        "{} bytes of the target's overlays",
+        p.overlays
+    );
+    assert!(
+        p.overlays + o_overlay > p.overlay_budget,
+        "counting the old overlays beside the new would pass the budget"
+    );
+    // What the edge holds once it is live is within the floor's reach.
+    let live = loaded(&t, &ts).overlay_bytes();
+    assert!(u64::try_from(live).unwrap() >= p.overlays, "{live} bytes live");
+}
+
+/// The policy of [`config`] without its upstream (the planner reads no upstream).
+fn config_policy() -> Value {
+    json!({
+        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "default_profile": "default",
+        "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+        "upstream_groups": {"g": {"upstreams": [], "strategy": "failover"}},
+    })
+}
+
+/// Record 0150's step 4b carry: a config that adds bundle `a` while compacting `b` checks a's
+/// overlays against b's compacted overlay, not the one b holds until its own step. Before, the
+/// adds-first order loaded `a` beside b's old overlay and failed it for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_added_while_another_compacts_fits_beside_the_compacted_overlay() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let budget = 1usize << 20;
+    let base_b: Vec<String> = (0..64).map(|i| format!("||k{i}.b.demo^")).collect();
+    let b1 = build_sharded("b", &str_refs(&base_b), None, 1 << 20);
+    let b2 = overlaid(&b1, &base_b, "b", budget * 8 / 10);
+    // b compacted: its lines in a fresh base, no overlay.
+    let b3 = build_sharded("b", &str_refs(&b2.lines), None, 1 << 20);
+    let base_a: Vec<String> = (0..64).map(|i| format!("||k{i}.a.demo^")).collect();
+    let a1 = build_sharded("a", &str_refs(&base_a), None, 1 << 20);
+    let a2 = overlaid(&a1, &base_a, "a", budget * 3 / 10);
+    assert!(
+        b2.overlay + a2.overlay > budget,
+        "a doesn't fit beside b's running overlay: {} + {}",
+        b2.overlay,
+        a2.overlay
+    );
+    let cfg = |bundles: Value| {
+        let mut c = config(&up, bundles);
+        c["profiles"]["default"]["block"] = json!(["a", "b"]);
+        c["memory"] = json!({"bundle_budget_mib": 64, "overlay_budget_mib": 1});
+        c
+    };
+    let b2_id = publish(&core, &b2.head, &b2.store);
+    let cfg1 = core.set_config(&cfg(json!({"b": b2_id})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &b2_id).await;
+    assert_eq!(
+        r.edge.active().bundles.get("b").unwrap().overlay_bytes(),
+        b2.overlay
+    );
+
+    let a2_id = publish(&core, &a2.head, &a2.store);
+    let b3_id = publish(&core, &b3.head, &b3.blobs);
+    let cfg2 = core.set_config(&cfg(json!({"a": a2_id, "b": b3_id})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "a", &a2_id).await;
+    wait_head(&r, "b", &b3_id).await;
+    assert!(
+        !events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["stage"] == "budget"),
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    assert!(blocked(&r, "a5.overlay.demo").await);
+    assert!(blocked(&r, "b5.overlay.demo").await);
+    r.shutdown().await;
+}
+
+/// #153 §5.5: a reader holding the state (as a query in flight does) keeps the replaced shard
+/// through a one-to-eight split, and the eight through the merge back. Each replaced part held
+/// past `wait_freed` stays counted, every shared allocation once, until the reader lets go, and
+/// the edge's accounted memory stays within the budget the plan holds it to throughout. (The
+/// fits-alone refusal is `shards_swapped_at_once_count_the_shards_they_replace`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_reader_keeps_replaced_shards_through_a_split_and_a_merge() {
+    use picket_bundle::matcher::Bundle;
+    use picket_rules::matcher::BundlePurpose;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let rules = spread("h", 11, 3_000);
+    let one = built("b", BundlePurpose::Block, &rules, 1 << 20);
+    let eight = built("b", BundlePurpose::Block, &rules, 400);
+    let mut more = rules.clone();
+    more.push("||merged.example^".to_owned());
+    let back = built("b", BundlePurpose::Block, &more, 1 << 20);
+    assert_eq!(one.head.shards.len(), 1);
+    assert!(eight.head.shards.len() >= 8, "{} shards", eight.head.shards.len());
+    assert_eq!(back.head.shards.len(), 1);
+    let budget = 1usize << 20;
+    for (a, b) in [(&one, &eight), (&eight, &back)] {
+        let (ram, scratch, margin) = picket_edge::bundles::plan::whole_cost(&b.head, false);
+        assert!(
+            hinted_bytes(&a.head) + ram + scratch + margin < budget as u64,
+            "both versions fit the budget at once"
+        );
+    }
+    let cfg = |id: &str| {
+        let mut c = config(&up, json!({"b": id}));
+        c["memory"] = json!({"bundle_budget_mib": 1, "overlay_budget_mib": 4});
+        c
+    };
+    let mut t = tuning(&d, true);
+    t.bundles.wait_freed = Duration::from_millis(300);
+    let id1 = publish(&core, &one.head, &one.blobs);
+    let cfg1 = core.set_config(&cfg(&id1));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let name = rules[3].trim_start_matches("||").trim_end_matches('^').to_owned();
+    // The edge's accounted memory, sampled throughout.
+    let stop = Arc::new(AtomicBool::new(false));
+    let most = Arc::new(AtomicUsize::new(0));
+    let sampler = {
+        let (edge, stop, most) = (Arc::clone(&r.edge), Arc::clone(&stop), Arc::clone(&most));
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                most.fetch_max(edge.bundles.accounted(&edge).0, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let lingering = |r: &Running| r.edge.bundles.accounted(&r.edge).1;
+
+    for (next, label) in [(&eight, "split"), (&back, "merge")] {
+        // A reader holding what serves now.
+        let held = r.edge.active().bundles.get("b").cloned().unwrap();
+        let id = publish(&core, &next.head, &next.blobs);
+        let c = core.set_config(&cfg(&id));
+        core.changed(&c);
+        wait_live(&r, &c).await;
+        wait_head(&r, "b", &id).await;
+        let live = r.edge.active().bundles.get("b").cloned().unwrap();
+        assert_eq!(
+            live.hot_dir().entries(),
+            next.head.shard_dir.as_slice(),
+            "{label}"
+        );
+        let (resident, held_bytes) = r.edge.bundles.accounted(&r.edge);
+        assert!(
+            held_bytes > 0,
+            "{label}: the replaced shards are held past the deadline"
+        );
+        assert_eq!(
+            resident,
+            Bundle::memory_of([&*held, &*live]),
+            "{label}: counted once beside what serves"
+        );
+        assert!(blocked(&r, &name).await, "{label}");
+        drop(held);
+        assert!(
+            wait_until(T, || lingering(&r) == 0).await,
+            "{label}: freed once let go"
+        );
+        assert_eq!(r.edge.bundles.accounted(&r.edge).0, live.memory_usage());
+    }
+    stop.store(true, Ordering::SeqCst);
+    sampler.await.unwrap();
+    assert!(
+        most.load(Ordering::SeqCst) <= budget,
+        "{} bytes at most",
+        most.load(Ordering::SeqCst)
+    );
+    assert!(
+        !events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["stage"] == "budget"),
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    assert!(blocked(&r, "merged.example").await);
+    r.shutdown().await;
+}
+
+/// A one-shard block bundle `name` of `n` spread rules.
+fn one_shard(name: &str, seed: u64, n: usize) -> picket_bundle::compile::BuiltBundle {
+    let b = built(
+        name,
+        picket_rules::matcher::BundlePurpose::Block,
+        &spread(name, seed, n),
+        1 << 20,
+    );
+    assert_eq!(b.head.shards.len(), 1);
+    b
+}
+
+/// The peak of `b`'s hot step by its hints: its `ram`, `scratch` and verify tolerance.
+fn hot_step_cost(b: &picket_bundle::compile::BuiltBundle) -> u64 {
+    let r = &b.head.shards[0];
+    r.ram + r.scratch + (r.ram / 100).max(4096)
+}
+
+/// #153 §5.5: retained bundle snapshots are counted, and a `wait_freed` past its deadline
+/// re-plans what comes next with the part retained. A reader holds the serving state while `a`
+/// and then `z` replace their shard (#119's order): a's replaced shard outlives the deadline and
+/// stays counted, so z's step, which fits beside a's new shard, no longer fits beside the old
+/// one too. The attempt stops there at stage `budget` (step 6 reverts it), retried while only
+/// the reader is in the way; let go, the part is freed and z swaps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_held_past_its_deadline_is_counted_and_the_next_step_planned_with_it() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let budget = 1u64 << 20;
+    // Sized so that three shards and a step fit the budget and four don't.
+    let mut n = 6_000usize;
+    let mut sized = None;
+    for _ in 0..6 {
+        let (a1, z1, a2, z2) = (
+            one_shard("a", 1, n),
+            one_shard("z", 2, n),
+            one_shard("a", 3, n),
+            one_shard("z", 4, n),
+        );
+        let (sa1, sz1, sa2) = (
+            hinted_bytes(&a1.head),
+            hinted_bytes(&z1.head),
+            hinted_bytes(&a2.head),
+        );
+        let a_step = sa1 + sz1 + hot_step_cost(&a2);
+        let z_step = sa2 + sz1 + hot_step_cost(&z2);
+        let held = a1.head.shards[0].ram;
+        if a_step <= budget * 95 / 100 && z_step <= budget * 95 / 100 && z_step + held >= budget * 105 / 100 {
+            sized = Some((a1, z1, a2, z2));
+            break;
+        }
+        // Aim between the two bounds.
+        let aim = budget - held / 2;
+        n = usize::try_from(u64::try_from(n).unwrap() * aim / z_step.max(1)).unwrap();
+    }
+    let (a1, z1, a2, z2) = sized.expect("bundles between the bounds");
+    let cfg = |a: &str, z: &str| {
+        let mut c = config(&up, json!({"a": a, "z": z}));
+        c["profiles"]["default"]["block"] = json!(["a", "z"]);
+        c["memory"] = json!({"bundle_budget_mib": 1, "overlay_budget_mib": 4});
+        c
+    };
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
+    t.bundles.revert = false;
+    t.bundles.wait_freed = Duration::from_millis(300);
+    let (ia1, z_head1) = (
+        publish(&core, &a1.head, &a1.blobs),
+        publish(&core, &z1.head, &z1.blobs),
+    );
+    let cfg1 = core.set_config(&cfg(&ia1, &z_head1));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "z", &z_head1).await;
+    assert_eq!(r.edge.bundles.accounted(&r.edge).1, 0);
+
+    // A query's snapshot of the serving state, held.
+    let reader = r.edge.active();
+    let (ia2, z_head2) = (
+        publish(&core, &a2.head, &a2.blobs),
+        publish(&core, &z2.head, &z2.blobs),
+    );
+    let cfg2 = core.set_config(&cfg(&ia2, &z_head2));
+    core.changed(&cfg2);
+    let stopped = || {
+        events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "z" && e["stage"] == "budget")
+    };
+    assert!(
+        wait_until(T, stopped).await,
+        "z's step no longer fits: {:#?}",
+        events(&core, "activation_failed")
+    );
+    // Every part of a's head serves; `complete` waits for the config swap (#153 §3.7).
+    wait_serving(&r, "a", &ia2).await;
+    let (resident, held) = r.edge.bundles.accounted(&r.edge);
+    let serving = r.edge.active().bundles.clone();
+    let a_now = serving.get("a").cloned().unwrap();
+    let z_now = serving.get("z").cloned().unwrap();
+    assert_eq!(*z_now.hot_shards()[0].head, *z_head1, "z keeps its shard");
+    assert!(held > 0, "a's replaced shard is held past the deadline");
+    let old_a = reader.bundles.get("a").cloned().unwrap();
+    assert_eq!(
+        resident,
+        picket_bundle::matcher::Bundle::memory_of([&*a_now, &*z_now, &*old_a]),
+        "the retained snapshot counts, each allocation once"
+    );
+    assert_ne!(r.edge.active().object_id.as_deref(), Some(cfg2.as_str()));
+    drop((old_a, a_now, z_now, serving));
+    drop(reader);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "z", &z_head2).await;
+    assert_eq!(r.edge.bundles.accounted(&r.edge).1, 0);
+    let z_name = spread("z", 4, n)[5]
+        .trim_start_matches("||")
+        .trim_end_matches('^')
+        .to_owned();
+    assert!(blocked(&r, &z_name).await);
+    r.shutdown().await;
+}
+
+/// Boundary events (`activation_started`, `activation_completed`, `activation_failed` with window
+/// fields), per-query snapshot ids (`attempt_id`, `publication_id`), fast-path config swaps,
+/// failed-before-publish vs failed-after-publish retries, and `start_from_disk` emitting no
+/// boundary events (#260 / #153 §4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boundary_events_snapshot_ids_and_failed_attempts() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+
+    let p1 = cold_if(&["cold"]);
+    let b1 = build_bundle("b", &["||hot.example^", "||cold.example^"], Some(&p1));
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+
+    let mut t = tuning(&d, true);
+    // The revert off holds the post-swap partial state so mid-window queries can be checked.
+    t.bundles.revert = false;
+    type AttemptPubLog = Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>, Option<u64>)>>>;
+    #[derive(Debug)]
+    struct AttemptPubs(AttemptPubLog);
+    impl picket_edge::bundles::PublicationObserver for AttemptPubs {
+        fn published(&self, _: &picket_edge::edge::Edge, state: &picket_edge::edge::ActiveState) {
+            self.0.lock().unwrap().push((
+                state.object_id.clone(),
+                state.attempt_id.clone(),
+                state.publication_id,
+            ));
+        }
+    }
+    let pubs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    t.bundles.observe = Some(Arc::new(AttemptPubs(Arc::clone(&pubs))));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+
+    // Initial activation emitted one activation_started and one activation_completed with matching
+    // attempt_id, no previous_object, target_object == cfg1, and seq_start <= seq_end (with
+    // `activation_completed` emitted after the target's `activated` events).
+    assert!(
+        wait_until(T, || {
+            events(&core, "activation_completed")
+                .iter()
+                .any(|e| e["target_object"] == cfg1)
+        })
+        .await,
+        "completed event for initial activation: {:?}",
+        events(&core, "activation_completed")
+    );
+    let starts1: Vec<Value> = events(&core, "activation_started")
+        .into_iter()
+        .filter(|e| e["target_object"] == cfg1)
+        .collect();
+    let ends1: Vec<Value> = events(&core, "activation_completed")
+        .into_iter()
+        .filter(|e| e["target_object"] == cfg1)
+        .collect();
+    assert_eq!(starts1.len(), 1, "one start for cfg1: {starts1:?}");
+    assert_eq!(ends1.len(), 1, "one completion for cfg1: {ends1:?}");
+    assert_eq!(starts1[0]["attempt_id"], ends1[0]["attempt_id"]);
+    assert!(starts1[0].get("previous_object").is_none());
+    let s1 = starts1[0]["seq_start"].as_u64().unwrap();
+    let e1 = ends1[0]["seq_end"].as_u64().unwrap();
+    assert_eq!(ends1[0]["seq_start"].as_u64().unwrap(), s1);
+    assert!(e1 >= s1);
+    let max_act_seq_cfg1 = core.with(|s| {
+        s.logs
+            .iter()
+            .filter(|l| l["t"] == "event" && l["kind"] == "activated" && l["bundle"] == "b")
+            .filter_map(|l| l["seq"].as_u64())
+            .max()
+            .unwrap_or(0)
+    });
+    assert!(
+        e1 > max_act_seq_cfg1,
+        "activation_completed ({e1}) must follow complete_heads activated events ({max_act_seq_cfg1})"
+    );
+
+    // Config-only fast path (same bundle head, different block_response TTL): emits one
+    // activation_started and one activation_completed with previous_object == cfg1, and publishes
+    // an attempt-tagged ActiveState before mutating shared DNS settings and swapping to cfg2.
+    pubs.lock().unwrap().clear();
+    let mut c2 = config(&up, json!({"b": id1}));
+    c2["profiles"]["default"]["block_response"]["ttl"] = json!(25);
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    assert!(
+        wait_until(T, || {
+            events(&core, "activation_completed")
+                .iter()
+                .any(|e| e["target_object"] == cfg2)
+        })
+        .await
+    );
+    let starts2: Vec<Value> = events(&core, "activation_started")
+        .into_iter()
+        .filter(|e| e["target_object"] == cfg2)
+        .collect();
+    let ends2: Vec<Value> = events(&core, "activation_completed")
+        .into_iter()
+        .filter(|e| e["target_object"] == cfg2)
+        .collect();
+    assert_eq!(starts2.len(), 1, "one start for fast path cfg2: {starts2:?}");
+    assert_eq!(ends2.len(), 1, "one end for fast path cfg2: {ends2:?}");
+    assert_eq!(starts2[0]["attempt_id"], ends2[0]["attempt_id"]);
+    assert_eq!(starts2[0]["previous_object"], cfg1);
+    assert_eq!(ends2[0]["previous_object"], cfg1);
+    let aid2 = starts2[0]["attempt_id"].as_str().unwrap().to_owned();
+    let cfg2_pubs = pubs.lock().unwrap().clone();
+    assert!(
+        cfg2_pubs
+            .iter()
+            .any(|(obj, aid, _)| obj.as_deref() == Some(cfg1.as_str())
+                && aid.as_deref() == Some(aid2.as_str())),
+        "config-only transition must publish an attempt-tagged state before mutating live DNS state: {cfg2_pubs:?}"
+    );
+    assert!(
+        cfg2_pubs
+            .iter()
+            .any(|(obj, aid, _)| obj.as_deref() == Some(cfg2.as_str()) && aid.is_none()),
+        "final cfg2 publication must clear attempt_id: {cfg2_pubs:?}"
+    );
+
+    // Query outside any transition: no attempt_id, has a publication_id.
+    assert!(blocked(&r, "hot.example").await);
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.logs
+                    .iter()
+                    .any(|l| l["t"] == "q" && l["qname"] == "hot.example")
+            })
+        })
+        .await
+    );
+    let q_steady = core.with(|s| {
+        s.logs
+            .iter()
+            .find(|l| l["t"] == "q" && l["qname"] == "hot.example")
+            .cloned()
+            .unwrap()
+    });
+    assert!(q_steady.get("attempt_id").is_none(), "{q_steady}");
+    let pub_steady = q_steady["publication_id"]
+        .as_u64()
+        .expect("steady query carries publication_id");
+
+    // Preflight failure (missing head blob): refused before `run_plan`, so NO `activation_started`
+    // and NO window-tagged `activation_failed` events are emitted.
+    let bad_head = "f".repeat(64);
+    let bad_short = picket_api::ids::short_id(&bad_head).to_owned();
+    let cfg_bad = core.set_config(&config(&up, json!({"b": bad_head})));
+    core.changed(&cfg_bad);
+    assert!(
+        wait_until(T, || {
+            events(&core, "activation_failed")
+                .iter()
+                .any(|e| e["head"].as_str() == Some(bad_short.as_str()))
+        })
+        .await,
+        "preflight failure should emit untagged activation_failed: {:?}",
+        events(&core, "activation_failed")
+    );
+    assert!(
+        events(&core, "activation_started")
+            .iter()
+            .all(|e| e["target_object"] != cfg_bad),
+        "preflight refusal must not open a window: {:?}",
+        events(&core, "activation_started")
+    );
+    assert!(
+        events(&core, "activation_failed")
+            .iter()
+            .filter(|e| e["head"].as_str() == Some(bad_short.as_str()))
+            .all(|e| e.get("attempt_id").is_none()),
+        "preflight refusal must not tag activation_failed with attempt_id: {:?}",
+        events(&core, "activation_failed")
+    );
+
+    // Post-plan pre-publish failure (first blob withheld during `run_plan`): emits one
+    // `activation_started` and exactly ONE `activation_failed { published: false }` per retry,
+    // with fresh distinct `attempt_id`s and no duplicate from `Convergence::fail`.
+    // Adding a host mapping gives `h_pre` a fresh `rich` segment (and `has_answers == true`, so
+    // phase 1 attaches no layer); withholding `rich` fails the first (`head`) step before any
+    // publication even with `step_by_step = true`.
+    let (h_pre, s_pre, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &["||hot.example^", "||cold.example^", "1.2.3.4 prepub-host.example"],
+        Some(&p1),
+        1,
+    );
+    let pre_rich = h_pre
+        .segment(picket_bundle::head::RICH)
+        .expect("rich segment")
+        .to_owned();
+    assert_ne!(
+        Some(pre_rich.as_str()),
+        b1.head.segment(picket_bundle::head::RICH),
+        "host mapping must produce a fresh rich blob"
+    );
+    let id_pre = publish(&core, &h_pre, &s_pre);
+    let withheld_pre = format!("blobs/{pre_rich}");
+    core.with(|s| s.unavailable.insert(withheld_pre.clone()));
+    let mut c_pre = c2.clone();
+    c_pre["bundles"] = json!({"b": id_pre});
+    let cfg_pre = core.set_config(&c_pre);
+    core.changed(&cfg_pre);
+    assert!(
+        wait_until(T, || {
+            let ids: std::collections::HashSet<String> = events(&core, "activation_failed")
+                .into_iter()
+                .filter(|e| e["target_object"] == cfg_pre)
+                .filter_map(|e| e["attempt_id"].as_str().map(str::to_owned))
+                .collect();
+            ids.len() >= 2
+        })
+        .await,
+        "post-plan pre-publish retries should each emit activation_failed with a fresh attempt_id: {:?}",
+        events(&core, "activation_failed")
+    );
+    let pre_fails: Vec<Value> = events(&core, "activation_failed")
+        .into_iter()
+        .filter(|e| e["target_object"] == cfg_pre)
+        .collect();
+    assert_eq!(pre_fails[0]["published"], false, "{pre_fails:?}");
+    assert_eq!(pre_fails[0]["previous_object"], cfg2, "{pre_fails:?}");
+    assert!(pre_fails[0]["seq_start"].is_u64());
+    assert!(pre_fails[0]["seq_end"].is_u64());
+    let mut pre_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for ev in &pre_fails {
+        let aid = ev["attempt_id"].as_str().unwrap().to_owned();
+        *pre_counts.entry(aid).or_insert(0) += 1;
+    }
+    assert!(
+        pre_counts.len() >= 2,
+        "distinct attempt_ids per retry: {pre_counts:?}"
+    );
+    for (aid, count) in &pre_counts {
+        assert_eq!(
+            *count, 1,
+            "exactly one activation_failed per attempt {aid}: {pre_fails:?}"
+        );
+    }
+    core.with(|s| s.unavailable.remove(&withheld_pre));
+
+    // Post-swap failure: incremental update whose cold delta is withheld, so the hot shard swaps
+    // first (`published == true`) and then the cold step fails.
+    let (h2, s2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &[
+            "||hot.example^",
+            "||cold.example^",
+            "||newhot.example^",
+            "||newcold.example^",
+        ],
+        Some(&p1),
+        1,
+    );
+    let id2 = publish(&core, &h2, &s2);
+    let withheld = format!("blobs/{}", h2.cold_shards[0].deltas[0].blake3);
+    core.with(|s| s.unavailable.insert(withheld.clone()));
+    let mut c3 = c2.clone();
+    c3["bundles"] = json!({"b": id2});
+    let cfg3 = core.set_config(&c3);
+    core.changed(&cfg3);
+    assert!(
+        wait_until(T, || {
+            events(&core, "activation_failed")
+                .iter()
+                .any(|e| e["target_object"] == cfg3 && e["published"] == true)
+        })
+        .await,
+        "post-swap failure should set published: true: {:?}",
+        events(&core, "activation_failed")
+    );
+    let post_fail = events(&core, "activation_failed")
+        .into_iter()
+        .find(|e| e["target_object"] == cfg3 && e["published"] == true)
+        .unwrap();
+    let failed_aid = post_fail["attempt_id"].as_str().unwrap().to_owned();
+    assert_eq!(post_fail["previous_object"], cfg2);
+
+    // Queries served while the partial swap is live carry the attempt's attempt_id and a newer
+    // publication_id.
+    assert!(!blocked(&r, "mid-window.example").await);
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.logs
+                    .iter()
+                    .any(|l| l["t"] == "q" && l["qname"] == "mid-window.example")
+            })
+        })
+        .await
+    );
+    let q_mid = core.with(|s| {
+        s.logs
+            .iter()
+            .find(|l| l["t"] == "q" && l["qname"] == "mid-window.example")
+            .cloned()
+            .unwrap()
+    });
+    let mid_aid = q_mid["attempt_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("mid-window query carries attempt_id: {q_mid}"));
+    let cfg3_starts = events(&core, "activation_started");
+    assert!(
+        cfg3_starts.iter().any(|e| {
+            e["attempt_id"].as_str() == Some(mid_aid)
+                && e["target_object"].as_str() == Some(cfg3.as_str())
+                && e["previous_object"].as_str() == Some(cfg2.as_str())
+        }),
+        "mid-window attempt_id {mid_aid} must match an activation_started for cfg3 from cfg2: {cfg3_starts:?}"
+    );
+    let pub_mid = q_mid["publication_id"].as_u64().unwrap();
+    assert!(pub_mid > pub_steady, "{pub_mid} > {pub_steady}");
+    let _ = failed_aid;
+
+    // Restoring the withheld blob completes cfg3; queries afterward have no attempt_id and a
+    // strictly higher publication_id.
+    core.with(|s| s.unavailable.remove(&withheld));
+    wait_live(&r, &cfg3).await;
+    wait_head(&r, "b", &id2).await;
+    assert!(
+        wait_until(T, || {
+            events(&core, "activation_completed")
+                .iter()
+                .any(|e| e["target_object"] == cfg3)
+        })
+        .await
+    );
+    assert!(blocked(&r, "newhot.example").await);
+    assert!(blocked(&r, "newcold.example").await);
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.logs
+                    .iter()
+                    .any(|l| l["t"] == "q" && l["qname"] == "newcold.example")
+            })
+        })
+        .await
+    );
+    let q_after = core.with(|s| {
+        s.logs
+            .iter()
+            .find(|l| l["t"] == "q" && l["qname"] == "newcold.example")
+            .cloned()
+            .unwrap()
+    });
+    assert!(q_after.get("attempt_id").is_none(), "{q_after}");
+    let pub_after = q_after["publication_id"].as_u64().unwrap();
+    assert!(pub_after > pub_mid, "{pub_after} > {pub_mid}");
+    r.shutdown().await;
+
+    // Offline start_from_disk emits NO activation_started / activation_completed events.
+    drop(core);
+    let r = start(&d, tuning(&d, true)).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || {
+            edge.active().config.is_some() && !edge.dns.listeners.local_addrs("lan-dns").is_empty()
+        })
+        .await
+    );
+    wait_head(&r, "b", &id2).await;
+    assert!(edge.active().attempt_id.is_none());
+    assert!(blocked(&r, "newhot.example").await);
+    r.shutdown().await;
+
+    // Check every spooled line written during the offline boot: zero activation boundary events.
+    let spool_dir = d.data.join("spool");
+    if spool_dir.exists() {
+        for entry in std::fs::read_dir(&spool_dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_file()
+                && let Ok(text) = std::fs::read_to_string(&p)
+            {
+                for line in text.lines() {
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v["t"] == "event"
+                    {
+                        assert!(
+                            !matches!(
+                                v["kind"].as_str(),
+                                Some("activation_started" | "activation_completed" | "activation_reverted")
+                            ),
+                            "start_from_disk must not emit boundary events: {v}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An in-flight query that loaded steady `O` (`attempt_id == None`) before a config-only
+/// transition drops lookup provider `vp`, and resumes into `run_lookups` only after `T` is
+/// live, reads `vp`'s set from its snapshot (#153 §3.6): the dropped set's page file stays
+/// registered while the snapshot holds the set, so the query blocks as `O` does, and its record
+/// (no `attempt_id`, `O`'s versions) is judged against `O`. Steady-state queries before and
+/// after stay untagged; the page file is released once the query lets go (#153 §4; 0180 records
+/// why #262's tag for such a query is gone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_query_across_shared_lookup_reconfig_is_judged_against_o() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+
+    // `b` holds an exact-only cold rule on `race.example`: querying `child.race.example` reads
+    // `b`'s cold page file (giving a deterministic pause point before `run_lookups`), then does
+    // not match because `0.0.0.0 race.example` is exact-only (`at_name == false`).
+    let b = build_bundle(
+        "b",
+        &["||hot-only.example^", "0.0.0.0 race.example"],
+        Some(&cold_if(&["race"])),
+    );
+    let b_id = publish(&core, &b.head, &b.blobs);
+    // `b2` is already resident under `O` (not attached to the profile) and attached by `T`, so
+    // `O -> T` is a config-only transition with no bundle swap.
+    let b2 = build_bundle("b2", &["||child.race.example^"], None);
+    let b2_id = publish(&core, &b2.head, &b2.blobs);
+
+    // The provider itself answers clean (`scripted`): a block from `vp` is its set's.
+    let (vh, vs) = verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("child.race.example", VerdictKind::Block)],
+    );
+    let vid = publish_set(&core, &vh, &vs);
+
+    let mut o_cfg = lookup_config(&up, json!({"vp": vid}));
+    o_cfg["bundles"] = json!({"b": b_id, "b2": b2_id});
+    o_cfg["profiles"]["default"]["block"] = json!(["b"]);
+    let cfg_o = core.set_config(&o_cfg);
+
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    // The in-flight query waits out its paused cold read, however long: it holds `O`'s snapshot
+    // until the test lets the read go, after `T` dropped `vp`.
+    t.dns.cold_budget = T;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg_o).await;
+    wait_head(&r, "b", &b_id).await;
+    wait_head(&r, "b2", &b2_id).await;
+    assert!(
+        wait_until(T, || {
+            r.edge
+                .active()
+                .versions
+                .as_ref()
+                .is_some_and(|v| v.not_loaded.is_empty())
+        })
+        .await,
+        "cold shard and verdict set loaded"
+    );
+
+    // Steady O blocks `child.race.example` via `vp` and logs with `attempt_id == None`.
+    let addr = *r.edge.dns.listeners.local_addrs("lan-dns").first().unwrap();
+    let by_vp = |a: &Msg| {
+        a.ede()
+            .first()
+            .is_some_and(|e| e.1.starts_with("lookup=vp verdict=block"))
+    };
+    let steady_before = udp_q(addr, &Q::new("child.race.example", 1)).await;
+    assert!(by_vp(&steady_before), "{:?}", steady_before.ede());
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.logs
+                    .iter()
+                    .any(|l| l["t"] == "q" && l["qname"] == "child.race.example")
+            })
+        })
+        .await
+    );
+    let before_log = core.with(|s| {
+        s.logs
+            .iter()
+            .find(|l| l["t"] == "q" && l["qname"] == "child.race.example")
+            .cloned()
+            .unwrap()
+    });
+    assert!(before_log.get("attempt_id").is_none(), "{before_log}");
+
+    // Pause the next read of `b`'s cold page file so an in-flight `O` query waits in the cold
+    // ladder while `O -> T` drops provider `vp`.
+    let cold_manifest =
+        picket_bundle::head::Manifest::from_bytes(&b.blobs[&b.head.cold_shards[0].base]).unwrap();
+    let cold_pages = cold_manifest.files[picket_bundle::head::COLD_PAGES]
+        .blake3
+        .clone();
+    let cold_path = r.edge.bundles.pages.get(&cold_pages).unwrap().path;
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let armed = Arc::new(AtomicBool::new(true));
+    let hook_path = cold_path.clone();
+    r.edge
+        .bundles
+        .pages
+        .set_read_hook(Some(Arc::new(move |path, read| {
+            if path == hook_path && armed.swap(false, Ordering::SeqCst) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test barrier signal; receiver may already have exited"
+                )]
+                let _ = entered_tx.send(());
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test barrier wait; timeout or disconnect ends the hook"
+                )]
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recv_timeout(T);
+            }
+            read()
+        })));
+
+    // Launch the in-flight query under steady `O` (`attempt_id == None`).
+    let inflight = tokio::spawn(async move { udp_q(addr, &Q::new("child.race.example", 1)).await });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(T))
+        .await
+        .unwrap()
+        .expect("in-flight query reached cold shard read");
+
+    // Apply config-only `T`: drops lookup provider `vp` and attaches already-resident `b2`.
+    let mut t_cfg = config(&up, json!({"b": b_id, "b2": b2_id}));
+    t_cfg["profiles"]["default"]["block"] = json!(["b", "b2"]);
+    let cfg_t = core.set_config(&t_cfg);
+    core.changed(&cfg_t);
+    wait_live(&r, &cfg_t).await;
+    // `vp`'s set is dropped (phase 3 then waits for its directory, which the in-flight query's
+    // snapshot holds), but its page file stays registered for that snapshot.
+    assert!(
+        wait_until(T, || r.edge.bundles.hold_set("vp").is_none()).await,
+        "T drops vp's set"
+    );
+    assert!(
+        r.edge.bundles.pages.get(&vh.base).is_some(),
+        "the set a snapshot still holds keeps its page file"
+    );
+
+    // Release the in-flight `O` query: it reads `vp`'s set from its snapshot and blocks, as `O`.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test barrier release; hook may already have exited"
+    )]
+    let _ = release_tx.send(());
+    let raced = inflight.await.unwrap();
+    assert!(
+        by_vp(&raced),
+        "in-flight O query blocked by its snapshot's vp set: {:?}",
+        raced.ede()
+    );
+
+    assert!(
+        wait_until(T, || {
+            events(&core, "activation_completed")
+                .iter()
+                .any(|e| e["target_object"] == cfg_t)
+        })
+        .await
+    );
+    // Its holder gone, the dropped set's page file is released (the swap's garbage collection).
+    assert!(
+        wait_until(T, || r.edge.bundles.pages.get(&vh.base).is_none()).await,
+        "vp's page file released once no snapshot holds the set"
+    );
+
+    // Wait for the raced query's log record (the second `child.race.example` record).
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.logs
+                    .iter()
+                    .filter(|l| l["t"] == "q" && l["qname"] == "child.race.example")
+                    .count()
+                    >= 2
+            })
+        })
+        .await
+    );
+    let q_logs: Vec<Value> = core.with(|s| {
+        s.logs
+            .iter()
+            .filter(|l| l["t"] == "q" && l["qname"] == "child.race.example")
+            .cloned()
+            .collect()
+    });
+    let raced_log = &q_logs[1];
+    // Judged against `O`: a steady `O` snapshot's record (no attempt, `O`'s versions).
+    assert_eq!(raced_log["decision"], "block", "{raced_log}");
+    assert!(raced_log.get("attempt_id").is_none(), "{raced_log}");
+    assert_eq!(raced_log["versions"], before_log["versions"], "{raced_log}");
+
+    // A steady-state query started after `T` is live is blocked by `b2` with `attempt_id == None`.
+    assert!(blocked(&r, "child.race.example").await);
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.logs
+                    .iter()
+                    .filter(|l| l["t"] == "q" && l["qname"] == "child.race.example")
+                    .count()
+                    >= 3
+            })
+        })
+        .await
+    );
+    let after_log = core.with(|s| {
+        s.logs
+            .iter()
+            .filter(|l| l["t"] == "q" && l["qname"] == "child.race.example")
+            .nth(2)
+            .cloned()
+            .unwrap()
+    });
+    assert_eq!(after_log["decision"], "block", "{after_log}");
+    assert!(after_log.get("attempt_id").is_none(), "{after_log}");
+    assert_ne!(after_log["versions"], before_log["versions"], "{after_log}");
+    let pub_id = |l: &Value| l["publication_id"].as_u64().unwrap();
+    assert!(
+        pub_id(&before_log) <= pub_id(raced_log) && pub_id(raced_log) < pub_id(&after_log),
+        "{before_log} {raced_log} {after_log}"
+    );
+
+    r.edge.bundles.pages.set_read_hook(None);
+    r.shutdown().await;
+}
+
+/// A failed step-by-step attempt with `revert` enabled emits `activation_failed` (with attempt
+/// window fields and `published == true`), reverts to O, emits `activation_reverted` carrying both
+/// the revert and step-6b boundary fields (`attempt_id`, `previous_object`, `target_object`,
+/// `seq_start`, `seq_end`), and clears `ActiveState.attempt_id` so post-revert queries carry no
+/// `attempt_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reverted_attempt_emits_boundary_fields_and_clears_attempt_id() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 6, 1_000);
+    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let case = PlanCase::start(&[("b", &o)], &cfg, |tu| {
+        tu.bundles.step_by_step = true;
+        tu.bundles.revert = true;
+        tu.convergence.retry_min = Duration::from_secs(10);
+        tu.convergence.retry_max = Duration::from_secs(10);
+    })
+    .await;
+    let prev_obj = case.r.edge.active().object_id.clone().unwrap();
+    let pub_before = case.r.edge.active().publication_id.unwrap();
+
+    let last = t
+        .head
+        .shards
+        .iter()
+        .rev()
+        .find(|s| o.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+        .expect("a hot shard T changes");
+    let held = format!("blobs/{}", last.base);
+    case.core.with(|st| st.unavailable.insert(held.clone()));
+    let t_id = publish(&case.core, &t.head, &t.blobs);
+    let target_obj = case.core.set_config(&cfg(&case.up, &[("b", t_id.clone())]));
+    case.core.changed(&target_obj);
+
+    assert!(
+        wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
+        "failed attempt should revert"
+    );
+    let rev = events(&case.core, "activation_reverted").pop().unwrap();
+    assert_eq!(rev["object"], prev_obj, "{rev}");
+    assert_eq!(rev["target"], target_obj, "{rev}");
+    assert_eq!(rev["previous_object"], prev_obj, "{rev}");
+    assert_eq!(rev["target_object"], target_obj, "{rev}");
+    let aid = rev["attempt_id"]
+        .as_str()
+        .expect("activation_reverted carries attempt_id")
+        .to_owned();
+    let rev_start = rev["seq_start"].as_u64().unwrap();
+    let rev_end = rev["seq_end"].as_u64().unwrap();
+    assert!(rev_end >= rev_start, "{rev}");
+
+    // Matching activation_started and bundle-level activation_failed share attempt_id and
+    // record published == true.
+    let started = events(&case.core, "activation_started")
+        .into_iter()
+        .find(|e| e["attempt_id"] == aid)
+        .expect("matching activation_started");
+    assert_eq!(started["previous_object"], prev_obj, "{started}");
+    assert_eq!(started["target_object"], target_obj, "{started}");
+    assert_eq!(started["seq_start"].as_u64().unwrap(), rev_start);
+
+    let fails_for_aid: Vec<Value> = events(&case.core, "activation_failed")
+        .into_iter()
+        .filter(|e| e["attempt_id"] == aid)
+        .collect();
+    assert_eq!(
+        fails_for_aid.len(),
+        1,
+        "reverted attempt must emit exactly one activation_failed: {fails_for_aid:?}"
+    );
+    let bundle_fail = &fails_for_aid[0];
+    assert_eq!(bundle_fail["bundle"], "b", "{bundle_fail}");
+    assert_eq!(bundle_fail["published"], true, "{bundle_fail}");
+    assert_eq!(bundle_fail["previous_object"], prev_obj, "{bundle_fail}");
+    assert_eq!(bundle_fail["target_object"], target_obj, "{bundle_fail}");
+    assert!(
+        bundle_fail["seq_end"].as_u64().unwrap() <= rev_end,
+        "activation_failed must precede activation_reverted: fail={bundle_fail} rev={rev}"
+    );
+
+    // Final revert publication cleared attempt_id and advanced publication_id.
+    assert!(
+        case.r.edge.active().attempt_id.is_none(),
+        "post-revert ActiveState must clear attempt_id"
+    );
+    let pub_after = case.r.edge.active().publication_id.unwrap();
+    assert!(pub_after > pub_before, "{pub_after} > {pub_before}");
+
+    // A DNS query served after revert carries no attempt_id and the post-revert publication_id.
+    let _ = blocked(&case.r, "post-revert.example").await;
+    assert!(
+        wait_until(T, || {
+            case.core.with(|s| {
+                s.logs
+                    .iter()
+                    .any(|l| l["t"] == "q" && l["qname"] == "post-revert.example")
+            })
+        })
+        .await
+    );
+    let q_post = case.core.with(|s| {
+        s.logs
+            .iter()
+            .find(|l| l["t"] == "q" && l["qname"] == "post-revert.example")
+            .cloned()
+            .unwrap()
+    });
+    assert!(q_post.get("attempt_id").is_none(), "{q_post}");
+    assert_eq!(q_post["publication_id"].as_u64(), Some(pub_after), "{q_post}");
+    case.r.shutdown().await;
+}
+
+/// When a prior revert is pending (`recovery_unavailable`), an `after_degraded` attempt on a new
+/// target `T2` that publishes a step and rolls back to `T1`'s leftover must NOT clear
+/// `ActiveState.attempt_id` or emit `activation_reverted` (since `O` is not yet restored). Once
+/// `O`'s files return, `pending_revert` restores `O`, clears `attempt_id`, and emits
+/// `activation_reverted` for the open `T2` attempt (not the already-superseded `T1` attempt).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_degraded_rollback_to_leftover_keeps_attempt_open_until_o_restored() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 6, 1_000);
+    let t1 = excepted("b", 2, 4_000, 3, 1_000);
+    let t2 = excepted("b", 3, 4_000, 3, 1_000);
+    let case = PlanCase::start(&[("b", &o)], &cfg, |tu| {
+        tu.bundles.step_by_step = true;
+        tu.convergence.retry_min = Duration::from_millis(120);
+        tu.convergence.retry_max = Duration::from_millis(120);
+    })
+    .await;
+    let prev_obj = case.r.edge.active().object_id.clone().unwrap();
+
+    // 1. Fail O -> T1 mid-activation with O's files missing so `recovery_unavailable` fires.
+    let t1_changed: Vec<&picket_bundle::head::ShardRef> = t1
+        .head
+        .shards
+        .iter()
+        .filter(|s| o.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+        .collect();
+    assert!(t1_changed.len() > 1, "T1 swaps several hot shards");
+    let held_t1 = format!("blobs/{}", t1_changed.last().unwrap().base);
+    let o_files: Vec<String> = t1_changed
+        .iter()
+        .filter_map(|s| o.head.shard(s.shard))
+        .map(|s| {
+            let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&s.base]).unwrap();
+            m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
+        })
+        .collect();
+    assert!(remove_named(&case._d.data, &o_files) > 0);
+    case.core.with(|st| {
+        st.unavailable.insert(held_t1.clone());
+        st.unavailable
+            .extend(o_files.iter().map(|f| format!("blobs/{f}")));
+    });
+    let t1_id = publish(&case.core, &t1.head, &t1.blobs);
+    let t1_obj = case.core.set_config(&cfg(&case.up, &[("b", t1_id)]));
+    case.core.changed(&t1_obj);
+    assert!(
+        wait_until(T, || !events(&case.core, "recovery_unavailable").is_empty()).await,
+        "failed revert should raise recovery_unavailable"
+    );
+
+    // 2. Push a new target T2 whose last hot shard is withheld while O's files remain missing.
+    // T2 starts `after_degraded` carrying `leftover_objects = [T1]`, publishes batch 1, fails on
+    // its last shard, and rolls back to T1's leftover without clearing `attempt_id` or emitting
+    // `activation_reverted`.
+    let t2_last = t2
+        .head
+        .shards
+        .iter()
+        .rev()
+        .find(|s| t1.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+        .expect("a hot shard T2 changes");
+    let held_t2 = format!("blobs/{}", t2_last.base);
+    let t2_id = publish(&case.core, &t2.head, &t2.blobs);
+    case.core.with(|st| st.unavailable.insert(held_t2.clone()));
+    let t2_obj = case.core.set_config(&cfg(&case.up, &[("b", t2_id.clone())]));
+    case.core.changed(&t2_obj);
+    assert!(
+        wait_until(T, || {
+            events(&case.core, "activation_failed")
+                .iter()
+                .any(|e| e["target_object"] == t2_obj && e["published"] == true)
+        })
+        .await,
+        "T2 should fail after publishing batch 1: {:?}",
+        events(&case.core, "activation_failed")
+    );
+    let t2_starts: Vec<Value> = events(&case.core, "activation_started")
+        .into_iter()
+        .filter(|e| e["target_object"] == t2_obj)
+        .collect();
+    assert!(!t2_starts.is_empty(), "T2 emitted activation_started");
+    assert_eq!(t2_starts[0]["mode"], "after_degraded", "{t2_starts:?}");
+    assert_eq!(t2_starts[0]["leftover_objects"], json!([t1_obj]), "{t2_starts:?}");
+    assert!(
+        events(&case.core, "activation_reverted").is_empty(),
+        "rolling back to T1's leftover must not emit activation_reverted before O is restored"
+    );
+    assert!(
+        case.r.edge.active().attempt_id.is_some(),
+        "ActiveState.attempt_id must stay set while serving T1's leftover"
+    );
+
+    // 3. Restore O's files and offer an uncached missing head T3 so the next activation runs
+    // `pending_revert` (restoring O, closing T2's open attempt via `activation_reverted`, and
+    // clearing `ActiveState.attempt_id`), and T3 then fails preflight before publishing anything.
+    let t3_bad = "e".repeat(64);
+    let t3_obj = case.core.set_config(&cfg(&case.up, &[("b", t3_bad)]));
+    case.core.with(|st| {
+        for f in &o_files {
+            st.unavailable.remove(&format!("blobs/{f}"));
+        }
+    });
+    case.core.changed(&t3_obj);
+    assert!(
+        wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
+        "pending_revert should restore O once O's files return"
+    );
+    let revs = events(&case.core, "activation_reverted");
+    assert_eq!(
+        revs.len(),
+        1,
+        "one activation_reverted once O is restored: {revs:?}"
+    );
+    let rev = &revs[0];
+    assert_eq!(rev["object"], prev_obj, "{rev}");
+    assert_eq!(rev["target"], t2_obj, "{rev}");
+    assert_eq!(rev["target_object"], t2_obj, "{rev}");
+    assert_eq!(rev["previous_object"], prev_obj, "{rev}");
+    let rev_aid = rev["attempt_id"].as_str().expect("reverted attempt_id");
+    let t2_aids: std::collections::HashSet<String> = events(&case.core, "activation_started")
+        .into_iter()
+        .filter(|e| e["target_object"] == t2_obj)
+        .filter_map(|e| e["attempt_id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        t2_aids.contains(rev_aid),
+        "activation_reverted must close the open T2 attempt, not superseded T1: rev={rev} t2_aids={t2_aids:?}"
+    );
+    assert!(
+        case.r.edge.active().attempt_id.is_none(),
+        "restoring O via pending_revert must clear ActiveState.attempt_id"
+    );
+    case.r.shutdown().await;
+}
+
+// ------------------------------------------------------------------------------------------------
+// #153 step 6: the object-level parity gate (§3.11)
+
+#[path = "support/objects.rs"]
+mod objects;
+
+/// What the object-level gate's seeds exercised.
+#[derive(Debug, Default)]
+struct ObjectCoverage {
+    seeds: usize,
+    /// Some query's client-visible result differs between the revisions.
+    differs: usize,
+    profiles_changed: usize,
+    clients_changed: usize,
+    /// An injected failure fired `activation_failed`.
+    failed: usize,
+    /// A failure injected after the attempt published a state of its own (not O exactly).
+    reverted: usize,
+    intermediate: usize,
+    /// Publications with a bundle under its activation layer.
+    layered: usize,
+    /// Attempts that ran as degraded transitions.
+    degraded: usize,
+    /// Attempts that published the transitional runtime.
+    transitional: usize,
+    /// Of a degraded attempt's queries, those its split leaves alone, held to the assertion.
+    untouched: usize,
+    /// Attempts that ran at once: one batch, published with the config.
+    at_once: usize,
+    /// Attempts in several batches, no staged group split.
+    several: usize,
+    /// Attempts in several batches, a staged group split (degraded).
+    several_degraded: usize,
+    /// Reverts with a publication undoing several of the attempt's (#153 §3.7).
+    merged: usize,
+    /// Revert publications held to the state before the publications they undid (#261 item 19).
+    undo_states: usize,
+    /// Plans refused for a budget too small for one of their steps, offered again with more.
+    refused: usize,
+    /// Failed attempts after which core skipped their target for another (O, T never
+    /// activated, T2).
+    skipped: usize,
+    /// Failed attempts whose target went live after all (the retry, the rollback first or not).
+    retried: usize,
+}
+
+/// The object gate's variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    /// The batches as planned: these objects fit at once.
+    Plain,
+    /// Every step its own batch (`step_by_step`).
+    StepByStep,
+    /// Every staged group split part by part, each step its own batch (`split_staged`).
+    Degraded,
+    /// The batches as planned, over block bundles padded to shards of 30 to 110 KiB, under a
+    /// budget drawn per seed (random headroom, so random batches, a staged group split or not)
+    /// and a revert budget drawn per seed (the testkit's `revert_budget_mib`, so reverts batched
+    /// otherwise than the attempt).
+    Headroom,
+}
+
+/// The parity gate over object-level transitions (#153 §3.11, step 6's first commit): random old
+/// and new objects whose allow and block bundles, profile lists and client table change, every
+/// publication's client-visible result checked on the DNS pipeline. Forward, with a failure at a
+/// random part reverting to O (then the retry, or the rollback first; or core skipping the failed
+/// target for another, the edge going from O to that one), and the way back.
+///
+/// Passing since the object plan's executor (step 6): its objects fit at once, so each goes live
+/// in the config's publication and an attempt that fails publishes nothing of its own, which the
+/// coverage asserts. The batches that publish before the swap, and their revert, are the
+/// `step_by_step` variant's ([`object_transitions_step_by_step_never_block_what_every_revision_allows`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_transitions_never_block_what_every_revision_allows() {
+    object_gate(Gate::Plain).await;
+}
+
+/// The object gate with every step its own batch (`step_by_step`): each step state is published
+/// before the config swap, and a failure lands after published batches, so the revert undoes
+/// them from the journal, every state it publishes held to the same assertion, its last one O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_transitions_step_by_step_never_block_what_every_revision_allows() {
+    object_gate(Gate::StepByStep).await;
+}
+
+/// The object gate through degraded transitions (#153 §3.9): every staged group split part by
+/// part (`split_staged`), each step its own batch. The split can block a name both revisions
+/// allow (accepted, alerted), so the intermediate assertion holds the queries it leaves alone,
+/// those served under both revisions by profiles holding no split bundle
+/// ([`objects::untouched`]; half the seeds keep one profile so), through the layers, unions and
+/// transitional runtime of the bundles around them. The swap equals T's reference, and a failed
+/// attempt's revert ends on O exactly: its versions, its answers and each profile's allow list
+/// (the transitional runtime undone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_transitions_degraded_never_block_what_the_split_leaves_alone() {
+    object_gate(Gate::Degraded).await;
+}
+
+/// The object gate under random headroom (#153 §3.11): the block bundles `a` and `b` padded with
+/// names no query asks ([`objects::ObjectRevision::pad`]), so a transition swaps up to about
+/// 1.7 MiB in shards of 30 to 110 KiB, and `p`, whose sixteen shards of about 80 KiB each swap
+/// on their own, under a `bundle_budget_mib` drawn per seed for each way, from what either
+/// revision holds (a plan refused for it is offered again with 1 MiB more) to ample. Half the
+/// seeds keep `a`, `b` and the client table as O has them, so the staged groups stay small. So
+/// an attempt runs at once, in random batches as planned, or degraded where a staged group
+/// doesn't fit. Every seed fails, at a padded bundle's last shard, and reverts under a revert
+/// budget drawn per seed (its attempt's, or more), as the batches went out or several at once.
+/// Every publication is held to the same assertions as the other variants'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_transitions_under_random_headroom_never_block_what_every_revision_allows() {
+    object_gate(Gate::Headroom).await;
+}
+
+async fn object_gate(gate: Gate) {
+    let count = if std::env::var_os("PICKET_PARITY_LIVE").is_some_and(|v| v == "1") {
+        48
+    } else {
+        8
+    };
+    let mut violations = objects::Violations::default();
+    let mut coverage = ObjectCoverage::default();
+    for seed in 0..count {
+        check_object_transition(seed, gate, &mut violations, &mut coverage).await;
+    }
+    assert!(
+        violations.0.is_empty(),
+        "{} violations:\n{}\n{coverage:?}",
+        violations.0.len(),
+        violations.summary()
+    );
+    assert!(
+        coverage.differs > 0 && coverage.profiles_changed > 0 && coverage.clients_changed > 0,
+        "{coverage:?}"
+    );
+    assert!(
+        coverage.failed > 0 && coverage.skipped > 0 && coverage.retried > 0,
+        "{coverage:?}"
+    );
+    match gate {
+        // States published before the swap, and failures after them reverted.
+        Gate::StepByStep | Gate::Degraded => {
+            assert!(
+                coverage.reverted > 0 && coverage.intermediate > 0 && coverage.undo_states > 0,
+                "{coverage:?}"
+            );
+        }
+        // Batches as planned: these objects fit at once, so an attempt goes live in the config's
+        // publication, and one that fails has published nothing of its own to revert.
+        Gate::Plain => assert!(coverage.at_once > 0 && coverage.reverted == 0, "{coverage:?}"),
+        // Random batches, with and without a staged group split, and a revert undoing several
+        // of them in one publication.
+        Gate::Headroom => assert!(
+            coverage.several > 0
+                && coverage.several_degraded > 0
+                && coverage.reverted > 0
+                && coverage.merged > 0
+                && coverage.undo_states > 0,
+            "{coverage:?}"
+        ),
+    }
+    if gate == Gate::Degraded {
+        assert!(
+            coverage.degraded > 0 && coverage.transitional > 0 && coverage.untouched > 0,
+            "{coverage:?}"
+        );
+    }
+}
+
+/// The queries the gate's intermediate assertion holds for the attempt `x` recorded: all of
+/// them, or, in a degraded transition, those its split leaves alone ([`objects::untouched`]).
+fn held_queries(
+    x: &Executed,
+    old: &objects::ObjectRevision,
+    new: &objects::ObjectRevision,
+    queries: &[objects::ObjectQuery],
+    cov: &mut ObjectCoverage,
+) -> Vec<bool> {
+    cov.at_once += usize::from(x.outcome == "at once");
+    let several = x.approved.len() > 1;
+    if !x.outcome.starts_with("degraded") {
+        cov.several += usize::from(several);
+        return vec![true; queries.len()];
+    }
+    cov.several_degraded += usize::from(several);
+    cov.degraded += 1;
+    cov.transitional += usize::from(x.ran.iter().flatten().any(|s| s == "transitional"));
+    let held = objects::untouched(old, new, &x.split, queries);
+    cov.untouched += held.iter().filter(|h| **h).count();
+    held
+}
+
+/// The heads of every bundle of `rev`, built as core would, and their blobs. A bundle `prev`'s
+/// revision holds the same is taken from `prev`'s heads instead of built again, and `p` (one of
+/// [`objects::PAD_DRAWS`] draws) is built once a run (a build is deterministic).
+fn object_heads(
+    rev: &objects::ObjectRevision,
+    prev: Option<(&objects::ObjectRevision, &[(picket_bundle::head::Head, Store)])>,
+) -> Vec<(picket_bundle::head::Head, Store)> {
+    type Built = (picket_bundle::head::Head, Store);
+    static PAD: std::sync::Mutex<Vec<(objects::BundleSpec, Built)>> = std::sync::Mutex::new(Vec::new());
+    let build = |name: &str| -> Built {
+        let b = rev.build(name);
+        (b.head, b.blobs)
+    };
+    rev.bundles
+        .iter()
+        .map(|(name, spec)| {
+            let same = prev.and_then(|(pr, heads)| {
+                (pr.bundles.get(name) == Some(spec))
+                    .then(|| heads.iter().find(|(h, _)| h.bundle == *name))
+                    .flatten()
+            });
+            match same {
+                Some(built) => built.clone(),
+                None if name == "p" => {
+                    let mut pad = PAD.lock().unwrap();
+                    if let Some((_, built)) = pad.iter().find(|(s, _)| s == spec) {
+                        return built.clone();
+                    }
+                    let built = build(name);
+                    pad.push((spec.clone(), built.clone()));
+                    built
+                }
+                None => build(name),
+            }
+        })
+        .collect()
+}
+
+/// Offers `cfg` until it goes live: its publications up to its swap go to `each`, and the swap's
+/// comes back. With `bump`, a plan refused for the budget (random headroom too small for one of
+/// its steps, #153 §5.3: nothing published) is offered again with 1 MiB more, as an admin would;
+/// without, it is a plan that never goes live.
+async fn offer_until_live(
+    core: &MockCore,
+    r: &Running,
+    recv: &mut tokio::sync::mpsc::UnboundedReceiver<objects::ObjectPublication>,
+    mut cfg: Value,
+    bump: bool,
+    refused: &mut usize,
+    mut each: impl FnMut(&objects::ObjectPublication),
+) -> Option<objects::ObjectPublication> {
+    let deadline = tokio::time::Instant::now() + T;
+    loop {
+        let id = core.set_config(&cfg);
+        core.changed(&id);
+        let out = tokio::time::timeout_at(deadline, async {
+            loop {
+                tokio::select! {
+                    p = recv.recv() => {
+                        let p = p.expect("observer installed");
+                        if p.object.as_deref() == Some(id.as_str()) {
+                            return Some(p);
+                        }
+                        each(&p);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                        let x = r.edge.bundles.executed();
+                        if x.object == id && x.outcome.starts_with("refused") {
+                            return None;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        match out {
+            Ok(Some(p)) => return Some(p),
+            Ok(None) if bump => {
+                *refused += 1;
+                let mib = cfg["memory"]["bundle_budget_mib"].as_u64().unwrap();
+                cfg["memory"]["bundle_budget_mib"] = json!(mib + 1);
+            }
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
+fn publish_heads(
+    core: &MockCore,
+    heads: &[(picket_bundle::head::Head, Store)],
+) -> std::collections::BTreeMap<String, String> {
+    heads
+        .iter()
+        .map(|(h, s)| (h.bundle.clone(), publish(core, h, s)))
+        .collect()
+}
+
+/// The publications up to `id`'s config swap, each given to `each`; the swap's own comes back.
+async fn until_object(
+    recv: &mut tokio::sync::mpsc::UnboundedReceiver<objects::ObjectPublication>,
+    id: &str,
+    mut each: impl FnMut(&objects::ObjectPublication),
+) -> Option<objects::ObjectPublication> {
+    tokio::time::timeout(T, async {
+        loop {
+            let p = recv.recv().await.expect("observer installed");
+            if p.object.as_deref() == Some(id) {
+                return p;
+            }
+            each(&p);
+        }
+    })
+    .await
+    .ok()
+}
+
+/// What an edge started fresh on `rev` answers, and the bundle memory it holds.
+async fn object_reference(
+    up: &FakeUpstream,
+    rev: &objects::ObjectRevision,
+    heads: &[(picket_bundle::head::Head, Store)],
+    queries: &[objects::ObjectQuery],
+) -> (Vec<objects::Seen>, u64) {
+    let core = MockCore::start().await;
+    let ids = publish_heads(&core, heads);
+    let id = core.set_config(&rev.config(up, &ids));
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &id).await;
+    let seen = objects::evaluate(&r.edge, queries).await;
+    let resident = r.edge.bundles.accounted(&r.edge).0 as u64;
+    r.shutdown().await;
+    (seen, resident)
+}
+
+/// The publication recorded last in `x` is a revert's.
+fn reverts(x: &Executed) -> bool {
+    x.ran
+        .last()
+        .is_some_and(|b| b.iter().any(|s| s.starts_with("revert ")))
+}
+
+/// Each publication of an attempt has its own entry in the attempt's record, made as it goes out
+/// (#261 item 20, `Executed::ran`): from the attempt's first entry to its last publication, the
+/// record grows by one at each publication, and by no more at any. Before the first (while the
+/// record is an attempt's that has published nothing, or one's that ended), another publisher's
+/// may come, such as the location follower's.
+fn records(phase: &str, xs: &[&Executed], v: &mut objects::Violations) {
+    let mut prev: Option<(&str, usize)> = None;
+    let mut started = false;
+    for (i, x) in xs.iter().enumerate() {
+        let n = x.ran.len();
+        match prev {
+            Some((o, m)) if o == x.object && n >= m => {
+                if n > m + 1 {
+                    v.0.push(format!(
+                        "{phase}: publication {i} brought {} entries to the record: {:?}",
+                        n - m,
+                        x.ran
+                    ));
+                } else if n == m && started {
+                    v.0.push(format!(
+                        "{phase}: publication {i} has no entry of its own in the record: {:?}",
+                        x.ran
+                    ));
+                }
+                started |= n > m;
+            }
+            // Another attempt's record: a new object's, or a retry's.
+            Some(_) => {
+                if n > 1 {
+                    v.0.push(format!(
+                        "{phase}: publication {i}, an attempt's first, brought {n} entries to the \
+                         record: {:?}",
+                        x.ran
+                    ));
+                }
+                started = n == 1;
+            }
+            None => started = false,
+        }
+        prev = Some((x.object.as_str(), n));
+    }
+}
+
+/// Each state a revert publishes is one its attempt published, or O (#153 §3.7, §3.11 "every
+/// step state"; #261 item 19): an undo of whole batches lands on the state before the earliest of
+/// them, its object, versions and allow lists alike. Only an undo that splits a batch lands on a
+/// state the batch skipped, which nothing published. `chain`: the attempt's publications and its
+/// revert's, in order; `o`: O's.
+fn revert_states(
+    phase: &str,
+    chain: &[&objects::ObjectPublication],
+    o: &objects::ObjectPublication,
+    v: &mut objects::Violations,
+    cov: &mut ObjectCoverage,
+) {
+    let same = |a: &objects::ObjectPublication, b: &objects::ObjectPublication| {
+        a.object == b.object && a.versions == b.versions && a.allow == b.allow
+    };
+    let mut forward: Vec<(&[String], &objects::ObjectPublication)> = Vec::new();
+    let mut undone: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (i, p) in chain.iter().enumerate() {
+        let names: &[String] = p.executed.ran.last().map_or(&[], Vec::as_slice);
+        if !reverts(&p.executed) {
+            forward.push((names, p));
+            continue;
+        }
+        undone.extend(names.iter().filter_map(|s| s.strip_prefix("revert ")));
+        // The publications undone so far, when they are whole: the attempt's last, from `k`.
+        let whole = (0..forward.len()).find(|&k| {
+            let tail: std::collections::BTreeSet<&str> = forward[k..]
+                .iter()
+                .flat_map(|(n, _)| n.iter().map(String::as_str))
+                .collect();
+            tail == undone
+        });
+        let Some(k) = whole else { continue };
+        let want = if k == 0 { o } else { forward[k - 1].1 };
+        cov.undo_states += 1;
+        if !same(p, want) {
+            v.0.push(format!(
+                "{phase}: revert publication {i} ({names:?}) isn't the state before publication \
+                 {} of the attempt: {:?} / {:?}",
+                k + 1,
+                p.versions,
+                want.versions
+            ));
+        }
+    }
+}
+
+/// A revert publication of the attempt `x` recorded undoes several of its publications.
+fn merged_undo(x: &Executed) -> bool {
+    let k = x
+        .ran
+        .iter()
+        .take_while(|b| !b.iter().any(|s| s.starts_with("revert ")))
+        .count();
+    let batch_of = |name: &str| x.ran[..k].iter().position(|b| b.iter().any(|s| s == name));
+    x.ran[k..].iter().any(|b| {
+        let mut of: Vec<usize> = b
+            .iter()
+            .filter_map(|s| s.strip_prefix("revert "))
+            .filter_map(batch_of)
+            .collect();
+        of.sort_unstable();
+        of.dedup();
+        of.len() > 1
+    })
+}
+
+async fn check_object_transition(
+    seed: u64,
+    gate: Gate,
+    v: &mut objects::Violations,
+    cov: &mut ObjectCoverage,
+) {
+    use objects::{ObjectObserver, ObjectRevision, Rng, Seen};
+
+    let step_by_step = matches!(gate, Gate::StepByStep | Gate::Degraded);
+    let degraded = gate == Gate::Degraded;
+    let headroom = gate == Gate::Headroom;
+    let mut rng = Rng(seed ^ 0x6f62_6a65_6374);
+    let mut old = ObjectRevision::random(&mut rng, None);
+    if headroom {
+        old.pad(&mut rng, &[]);
+    }
+    let mut new = ObjectRevision::random(&mut rng, Some(&old));
+    while new == old {
+        new = ObjectRevision::random(&mut rng, Some(&old));
+    }
+    // Under random headroom, half the seeds keep `a`, `b` and the client table as O has them (the
+    // client table is a global field: a change taints every profile, `pad` too). The staged
+    // groups are then small, and `p`'s shards swap on their own, in batches as planned with no
+    // group split.
+    let keep = headroom && rng.below(2) == 0;
+    fn kept(rev: &mut ObjectRevision, o: &ObjectRevision) {
+        for name in ["a", "b"] {
+            if let Some(spec) = o.bundles.get(name) {
+                rev.bundles.insert(name.to_owned(), spec.clone());
+            }
+        }
+        rev.clients.clone_from(&o.clients);
+    }
+    if keep {
+        kept(&mut new, &old);
+    }
+    if headroom {
+        new.pad(&mut rng, &[&old]);
+    }
+    // Half the seeds fail, by index, and every one under random headroom: its reverts are
+    // batched (#261 item 21). The draw that decided it stays, so the others are as they were.
+    let _ = rng.below(2);
+    let fail = headroom || seed.is_multiple_of(2);
+    let rollback = rng.below(2) == 0;
+    // Half the degraded seeds keep one profile out of the split: `kids` lists only the bundles the
+    // transition leaves as they are or adds or drops whole (the same in both revisions, or in one
+    // only), and the tablet is on it in both. Its queries are those the split leaves alone.
+    if degraded && rng.below(2) == 0 {
+        let whole = |b: &String| match (old.bundles.get(b), new.bundles.get(b)) {
+            (Some(o), Some(n)) => o == n,
+            _ => true,
+        };
+        let (mut o, mut n) = (old.clone(), new.clone());
+        for r in [&mut o, &mut n] {
+            if let Some((allow, block)) = r.profiles.get_mut("kids") {
+                allow.retain(whole);
+                block.retain(whole);
+            }
+            r.clients[0] = Some("kids".to_owned());
+        }
+        if o != n {
+            (old, new) = (o, n);
+        }
+    }
+    // Half the failing seeds skip T (O, T never activated, T2), by index: once T's attempt
+    // fails, core moves on to T2, drawn from T, and the edge goes from O to T2 and back. Drawn
+    // apart, so the other draws stay as they were.
+    let mut skip_rng = Rng(seed ^ 0x736b_6970_2074);
+    if fail {
+        let _ = skip_rng.below(2);
+    }
+    let skip = fail && seed.is_multiple_of(if headroom { 2 } else { 4 });
+    let t2 = skip.then(|| {
+        let mut t2 = ObjectRevision::random(&mut skip_rng, Some(&new));
+        while t2 == new || t2 == old {
+            t2 = ObjectRevision::random(&mut skip_rng, Some(&new));
+        }
+        if keep {
+            kept(&mut t2, &old);
+        }
+        if headroom {
+            t2.pad(&mut skip_rng, &[&old, &new]);
+        }
+        t2
+    });
+    let phase = |p: &str| {
+        let variant = match gate {
+            Gate::Plain => "",
+            Gate::StepByStep => " step by step",
+            Gate::Degraded => " degraded",
+            Gate::Headroom => " headroom",
+        };
+        format!("seed {seed}{variant} {p}")
+    };
+    cov.seeds += 1;
+    cov.profiles_changed += usize::from(old.profiles != new.profiles);
+    cov.clients_changed += usize::from(old.clients != new.clients);
+
+    let queries = Arc::new(objects::corpus());
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let upstream = Seen::Answer(vec!["93.184.216.34".parse().unwrap()]);
+    let old_heads = object_heads(&old, None);
+    let new_heads = object_heads(&new, Some((&old, &old_heads)));
+    let (ref_new, new_resident) = object_reference(&up, &new, &new_heads, &queries).await;
+    // T2 ready before T is offered: its heads at core, its reference and its config.
+    let t2 = match t2 {
+        Some(rev) => {
+            let heads = object_heads(&rev, Some((&new, &new_heads)));
+            let (reference, resident) = object_reference(&up, &rev, &heads, &queries).await;
+            Some((rev, heads, reference, resident))
+        }
+        None => None,
+    };
+
+    let core = MockCore::start().await;
+    let old_ids = publish_heads(&core, &old_heads);
+    let new_ids = publish_heads(&core, &new_heads);
+    let old_cfg = old.config(&up, &old_ids);
+    let mut new_cfg = new.config(&up, &new_ids);
+    let mut t2 = t2.map(|(rev, heads, reference, resident)| {
+        let cfg = rev.config(&up, &publish_heads(&core, &heads));
+        (rev, reference, resident, cfg)
+    });
+    // The way back: O again, under its own budget with random headroom.
+    let mut back_cfg = old_cfg.clone();
+    let cfg_old = core.set_config(&old_cfg);
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = tuning(&d, true);
+    // The batches as planned, or each step its own.
+    t.bundles.step_by_step = step_by_step;
+    // Every staged group split, as when it doesn't fit (§3.9).
+    t.bundles.split_staged = degraded;
+    // A retry well after a revert, so the revert's last publication is seen before it. Under
+    // random headroom, where every seed fails, a second: the gate reads the failed attempt's
+    // record as soon as its revert ends. Past the seed's end on a seed that skips T: T is never
+    // offered again, and its retry must not race T2 (a new object converges at once).
+    let retry = Duration::from_secs(if t2.is_some() {
+        30
+    } else if headroom {
+        1
+    } else {
+        2
+    });
+    t.convergence.retry_min = retry;
+    t.convergence.retry_max = retry;
+    let revert_budget = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    t.bundles.revert_budget_mib = Arc::clone(&revert_budget);
+    t.bundles.observe = Some(Arc::new(ObjectObserver {
+        queries: Arc::clone(&queries),
+        send,
+    }));
+    let r = start(&d, t).await;
+    let Some(at_old) = until_object(&mut recv, &cfg_old, |_| {}).await else {
+        v.0.push(phase("initial: O never went live"));
+        r.shutdown().await;
+        return;
+    };
+    let ref_old = at_old.seen.clone();
+    let old_versions = at_old.versions.clone();
+    if headroom {
+        // Each way's budget: from what either revision holds (less than a MiB of headroom, 1 MiB
+        // more each time a plan is refused for it) to ample. The revert's: its attempt's, a
+        // little more, or ample.
+        let held = (r.edge.bundles.accounted(&r.edge).0 as u64)
+            .max(new_resident)
+            .max(t2.as_ref().map_or(0, |t| t.2));
+        let budget = |rng: &mut Rng| held.div_ceil(1 << 20) + *rng.pick(&[0u64, 0, 0, 0, 0, 1, 64]);
+        let (forward, back) = (budget(&mut rng), budget(&mut rng));
+        new_cfg["memory"] = json!({"bundle_budget_mib": forward, "overlay_budget_mib": 4});
+        back_cfg["memory"] = json!({"bundle_budget_mib": back, "overlay_budget_mib": 4});
+        if let Some(t) = t2.as_mut() {
+            t.3["memory"] = new_cfg["memory"].clone();
+        }
+        let revert = *rng.pick(&[0, forward + 2, 256]);
+        revert_budget.store(
+            u32::try_from(revert).unwrap(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+    // O exactly: its object, its versions, no layer and each profile's allow list.
+    let is_o = |p: &objects::ObjectPublication| {
+        p.object.as_deref() == Some(cfg_old.as_str())
+            && p.versions == old_versions
+            && p.layered == at_old.layered
+            && p.allow == at_old.allow
+    };
+    if ref_old != ref_new {
+        cov.differs += 1;
+    }
+    let revisions: [&[Seen]; 2] = [&ref_old, &ref_new];
+
+    let mut t_failed = false;
+    if fail {
+        // A blob only the target holds answers 503: the attempt fails at that part. Page files
+        // are read when a query needs them, not by the activation, and an `overrides.bin` the
+        // activation can do without (it keeps a layer it can't attach off): neither is drawn
+        // (#261 item 21).
+        let old_blobs: std::collections::BTreeSet<&String> =
+            old_heads.iter().flat_map(|(_, s)| s.keys()).collect();
+        let pages: std::collections::BTreeSet<String> =
+            new_heads.iter().flat_map(|(h, s)| page_files(h, s)).collect();
+        let overrides: std::collections::BTreeSet<&String> = new_heads
+            .iter()
+            .filter_map(|(h, _)| h.overrides.as_ref().map(|o| &o.blob))
+            .collect();
+        let fresh: Vec<&String> = new_heads
+            .iter()
+            .flat_map(|(_, s)| s.keys())
+            .filter(|k| !old_blobs.contains(k) && !pages.contains(*k) && !overrides.contains(k))
+            .collect();
+        if !fresh.is_empty() {
+            // Under random headroom, a late one: the last shard of a padded bundle, so the
+            // failure comes after batches went out, and their revert is batched.
+            let late: Vec<&String> = new_heads
+                .iter()
+                .filter(|(h, _)| headroom && ["a", "b", "p"].contains(&h.bundle.as_str()))
+                .flat_map(|(h, _)| h.shards.iter().map(|s| &s.base))
+                .filter(|k| fresh.contains(k))
+                .collect();
+            let blob = match late.last() {
+                Some(l) => format!("blobs/{l}"),
+                None => format!("blobs/{}", rng.pick(&fresh)),
+            };
+            let failed_before = events(&core, "activation_failed").len();
+            let reverted_before = events(&core, "activation_reverted").len();
+            core.with(|s| s.unavailable.insert(blob.clone()));
+            let cfg_new = core.set_config(&new_cfg);
+            core.changed(&cfg_new);
+            let failed = wait_until(Duration::from_secs(10), || {
+                events(&core, "activation_failed").len() > failed_before
+            })
+            .await;
+            cov.failed += usize::from(failed);
+            if !failed {
+                v.0.push(phase(&format!("forward: the attempt didn't fail at {blob}")));
+            }
+            t_failed = failed;
+            let mut published = Vec::new();
+            while failed && let Ok(p) = recv.try_recv() {
+                published.push(p);
+            }
+            if !published.iter().any(|p| !is_o(p)) {
+                // Nothing of its own (an attempt at once publishes only with the config): a
+                // publication under O exactly is another publisher's, such as the location
+                // follower's republishing a bundle, and serves O's answers.
+                for p in &published {
+                    v.complete(&phase("forward, failing"), &queries, &ref_old, &p.seen);
+                }
+            } else {
+                cov.reverted += 1;
+                // Every publication up to O exactly, the revert's last, whether it came before
+                // the failure was seen or after: once `activation_reverted` is out, all are in the
+                // channel (the observer sends each as it is published).
+                wait_until(Duration::from_secs(10), || {
+                    events(&core, "activation_reverted").len() > reverted_before
+                })
+                .await;
+                let mut all = published;
+                let start = all.iter().position(|p| !is_o(p)).unwrap_or(0);
+                if !all[start..].iter().any(&is_o) {
+                    while let Ok(p) = recv.try_recv() {
+                        let o = is_o(&p);
+                        all.push(p);
+                        if o {
+                            break;
+                        }
+                    }
+                }
+                let end = all[start..].iter().position(is_o).map(|i| start + i);
+                let attempt = &all[start..end.unwrap_or(all.len())];
+                let back = end.map(|e| &all[e]);
+                // The failed attempt's record as its last publication saw it: the retry may have
+                // replaced it since (#261 item 22).
+                let x = back
+                    .or(attempt.last())
+                    .map(|p| p.executed.clone())
+                    .unwrap_or_default();
+                cov.merged += usize::from(merged_undo(&x));
+                let held = held_queries(&x, &old, &new, &queries, cov);
+                // Another publisher's under O before the attempt's first.
+                for p in &all[..start] {
+                    v.complete(&phase("forward, failing"), &queries, &ref_old, &p.seen);
+                }
+                for p in attempt {
+                    let what = if reverts(&p.executed) {
+                        "revert"
+                    } else {
+                        "forward, failing"
+                    };
+                    v.intermediate(&phase(what), &queries, &revisions, &p.seen, &upstream, &held);
+                }
+                let chain: Vec<&objects::ObjectPublication> = attempt.iter().chain(back).collect();
+                let xs: Vec<&Executed> = chain.iter().map(|p| &p.executed).collect();
+                records(&phase("failing"), &xs, v);
+                revert_states(&phase("revert"), &chain, &at_old, v, cov);
+                match back {
+                    Some(p) => v.complete(&phase("revert"), &queries, &ref_old, &p.seen),
+                    None => v.0.push(phase("the failed attempt didn't revert to O")),
+                }
+            }
+            if rollback {
+                let again = core.set_config(&old_cfg);
+                core.changed(&again);
+            }
+            core.with(|s| s.unavailable.remove(&blob));
+        }
+    }
+
+    // Core skipped T, which never went live: T2 is the target from here on, the way there and
+    // back held to O's and T2's answers.
+    let (new, ref_new, new_cfg, (to, from)) = match t2 {
+        Some((rev, reference, _, cfg)) if t_failed => {
+            cov.skipped += 1;
+            (rev, reference, cfg, (" to T2", " from T2"))
+        }
+        _ => {
+            cov.retried += usize::from(t_failed);
+            (new, ref_new, new_cfg, ("", ""))
+        }
+    };
+    let revisions: [&[Seen]; 2] = [&ref_old, &ref_new];
+    let mut seen = Vec::new();
+    let mut xs = Vec::new();
+    let mut refused = 0;
+    let fwd = offer_until_live(&core, &r, &mut recv, new_cfg, headroom, &mut refused, |p| {
+        cov.intermediate += 1;
+        cov.layered += usize::from(p.layered > 0);
+        seen.push(p.seen.clone());
+        xs.push(p.executed.clone());
+    })
+    .await;
+    let forward = phase(&format!("forward{to}"));
+    // The attempt's record as its swap saw it.
+    let x = fwd
+        .as_ref()
+        .map_or_else(|| r.edge.bundles.executed(), |p| p.executed.clone());
+    xs.extend(fwd.as_ref().map(|p| p.executed.clone()));
+    records(&forward, &xs.iter().collect::<Vec<_>>(), v);
+    let held = held_queries(&x, &old, &new, &queries, cov);
+    for s in &seen {
+        v.intermediate(&forward, &queries, &revisions, s, &upstream, &held);
+    }
+    match fwd {
+        Some(p) => v.complete(&forward, &queries, &ref_new, &p.seen),
+        None => v.0.push(format!("{forward}: the target never went live")),
+    }
+
+    let back_revisions: [&[Seen]; 2] = [&ref_new, &ref_old];
+    let mut seen = Vec::new();
+    let mut xs = Vec::new();
+    let back = offer_until_live(&core, &r, &mut recv, back_cfg, headroom, &mut refused, |p| {
+        cov.intermediate += 1;
+        cov.layered += usize::from(p.layered > 0);
+        seen.push(p.seen.clone());
+        xs.push(p.executed.clone());
+    })
+    .await;
+    cov.refused += refused;
+    let back_phase = phase(&format!("back{from}"));
+    let x = back
+        .as_ref()
+        .map_or_else(|| r.edge.bundles.executed(), |p| p.executed.clone());
+    xs.extend(back.as_ref().map(|p| p.executed.clone()));
+    records(&back_phase, &xs.iter().collect::<Vec<_>>(), v);
+    let held = held_queries(&x, &new, &old, &queries, cov);
+    for s in &seen {
+        v.intermediate(&back_phase, &queries, &back_revisions, s, &upstream, &held);
+    }
+    match back {
+        Some(p) => v.complete(&back_phase, &queries, &ref_old, &p.seen),
+        None => v.0.push(format!("{back_phase}: O never went live again")),
+    }
+    r.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Executed plan (#153 §3.5, step 6): live activation executes exactly the steps its preflight
+// approved. The edge records the object plan's batches as their steps' names (each bundle step
+// with its part, a head step with the layer it attaches), and each publication it made the same
+// way (`BundleManager::executed`). A departure (a re-plan after a held reader, a layer whose file
+// core no longer has) must be recorded with why, never silent.
+
+/// What one attempt approved and ran.
+type Executed = picket_edge::bundles::executed::Executed;
+
+/// A config from the bundle heads: (bundle, head id).
+type PlanConfig<'a> = dyn Fn(&FakeUpstream, &[(&str, String)]) -> Value + 'a;
+
+/// The attempt ran exactly what its preflight approved, with nothing to explain.
+fn assert_ran_as_approved(x: &Executed, scenario: &str) {
+    assert!(!x.approved.is_empty(), "{scenario}: an object plan ran: {x:#?}");
+    assert_eq!(
+        x.ran, x.approved,
+        "{scenario}: ran what the preflight approved: {x:#?}"
+    );
+    assert!(x.divergences.is_empty(), "{scenario}: nothing to explain: {x:#?}");
+}
+
+/// The attempt ran what it planned, each departure from what the preflight approved recorded
+/// with why; `want`: a recorded departure starting so.
+fn assert_ran_as_replanned(x: &Executed, scenario: &str, want: &str) {
+    assert!(!x.approved.is_empty(), "{scenario}: an object plan ran: {x:#?}");
+    assert_eq!(x.ran, x.planned, "{scenario}: ran what it planned: {x:#?}");
+    assert!(
+        x.divergences.iter().any(|d| d.starts_with(want)),
+        "{scenario}: the departure is recorded ({want}): {x:#?}"
+    );
+    assert!(
+        x.divergences.iter().all(|d| !d.starts_with("unexplained")),
+        "{scenario}: every departure says why: {x:#?}"
+    );
+}
+
+/// One edge running O, the config built by `cfg` from the bundle heads, and the core serving
+/// both revisions' heads.
+struct PlanCase {
+    up: FakeUpstream,
+    core: MockCore,
+    r: Running,
+    _d: Dirs,
+}
+
+impl PlanCase {
+    /// Starts an edge running `o` (bundle id → its built bundle) under `cfg`, its batches as
+    /// planned unless `tweak` sets `step_by_step` (every step its own batch and never everything
+    /// at once, the tuning the tests of single steps run with).
+    async fn start(
+        o: &[(&str, &picket_bundle::compile::BuiltBundle)],
+        cfg: &PlanConfig<'_>,
+        tweak: impl FnOnce(&mut Tuning),
+    ) -> Self {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let ids: Vec<(&str, String)> = o
+            .iter()
+            .map(|(b, x)| (*b, publish(&core, &x.head, &x.blobs)))
+            .collect();
+        let c = core.set_config(&cfg(&up, &ids));
+        let mut t = tuning(&d, true);
+        t.bundles.step_by_step = false;
+        tweak(&mut t);
+        let r = start(&d, t).await;
+        wait_live(&r, &c).await;
+        for (b, id) in &ids {
+            wait_head(&r, b, id).await;
+        }
+        PlanCase { up, core, r, _d: d }
+    }
+
+    /// Activates `t` under `cfg` and returns the attempt's record once it is live.
+    async fn activate(
+        &self,
+        t: &[(&str, &picket_bundle::compile::BuiltBundle)],
+        cfg: &PlanConfig<'_>,
+    ) -> Executed {
+        let ids: Vec<(&str, String)> = t
+            .iter()
+            .map(|(b, x)| (*b, publish(&self.core, &x.head, &x.blobs)))
+            .collect();
+        let c = self.core.set_config(&cfg(&self.up, &ids));
+        self.core.changed(&c);
+        wait_live(&self.r, &c).await;
+        for (b, id) in &ids {
+            wait_head(&self.r, b, id).await;
+        }
+        let x = self.r.edge.bundles.executed();
+        assert_eq!(x.object, c, "the record is the live object's: {x:#?}");
+        x
+    }
+}
+
+/// The bundles each publication serves, with its object and the publications the attempt's
+/// record holds then.
+#[derive(Debug, Default)]
+struct LiveBundles(std::sync::Mutex<Vec<Served>>);
+
+/// A publication's object, its bundles, and the publications its attempt's record holds then.
+type Served = (Option<String>, Vec<String>, usize);
+
+impl picket_edge::bundles::PublicationObserver for LiveBundles {
+    fn published(&self, edge: &picket_edge::edge::Edge, state: &picket_edge::edge::ActiveState) {
+        let mut keys: Vec<String> = state.bundles.bundles.keys().map(|k| k.to_string()).collect();
+        keys.sort();
+        let ran = edge.bundles.executed().ran.len();
+        self.0.lock().unwrap().push((state.object_id.clone(), keys, ran));
+    }
+}
+
+/// The publication that makes the target live serves its bundles alone: one the running config
+/// names and the target doesn't leaves with the config swap. (It left in a publication of its
+/// own after the swap, so a query in between found the target live with it still loaded, as
+/// `a_replacement_that_fits_only_alone_waits_for_a_budget_that_fits_both` did under load.) And
+/// the attempt's record holds that publication before it is made. (It was recorded after, so a
+/// test that saw the target live could read a record without it, as
+/// `a_detached_directory_held_past_its_deadline_is_waited_for_not_refused` did under load.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_config_swap_serves_the_targets_bundles_alone() {
+    use picket_rules::matcher::BundlePurpose;
+    let x = built("x", BundlePurpose::Block, &spread("x", 1, 100), 1_000);
+    let y = built("y", BundlePurpose::Block, &spread("y", 2, 100), 1_000);
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let watch = Arc::new(LiveBundles::default());
+    let observer = Arc::clone(&watch) as Arc<dyn picket_edge::bundles::PublicationObserver>;
+    let case = PlanCase::start(&[("x", &x)], &cfg, move |t| t.bundles.observe = Some(observer)).await;
+    let ex = case.activate(&[("y", &y)], &cfg).await;
+    let seen = watch.0.lock().unwrap().clone();
+    let live: Vec<(&Vec<String>, usize)> = seen
+        .iter()
+        .filter(|(o, _, _)| o.as_deref() == Some(ex.object.as_str()))
+        .map(|(_, b, n)| (b, *n))
+        .collect();
+    assert!(!live.is_empty(), "{seen:?}");
+    assert!(live.iter().all(|(b, _)| **b == ["y"]), "{seen:?}");
+    assert_eq!(live[0].1, ex.ran.len(), "{seen:?} {ex:#?}");
+    case.r.shutdown().await;
+}
+
+/// Every step its own batch ([`PlanCase::start`]).
+fn step_by_step(t: &mut Tuning) {
+    t.bundles.step_by_step = true;
+}
+
+/// A config reading each bundle of `ids` as a block bundle of the default profile, except those
+/// `unread` names (no role: staged), within `budget_mib`.
+fn plan_config(up: &FakeUpstream, ids: &[(&str, String)], unread: &[&str], budget_mib: u64) -> Value {
+    let bundles: serde_json::Map<String, Value> = ids
+        .iter()
+        .map(|(b, id)| ((*b).to_owned(), Value::String(id.clone())))
+        .collect();
+    let mut c = config(up, Value::Object(bundles));
+    let block: Vec<&str> = ids
+        .iter()
+        .map(|(b, _)| *b)
+        .filter(|b| !unread.contains(b))
+        .collect();
+    c["profiles"]["default"]["block"] = json!(block);
+    c["memory"] = json!({"bundle_budget_mib": budget_mib, "overlay_budget_mib": 64});
+    c
+}
+
+/// Block rules with exceptions: `n` blocked names and an exception under each of the first
+/// `exceptions`, as a bundle of `name` split into shards of `max_keys`.
+fn excepted(
+    name: &str,
+    seed: u64,
+    n: usize,
+    exceptions: usize,
+    max_keys: u64,
+) -> picket_bundle::compile::BuiltBundle {
+    let mut lines = spread(name, seed, n);
+    lines.push(format!("||{name}.demo^"));
+    lines.extend((0..exceptions).map(|i| format!("@@||x{i}.{name}.demo^")));
+    built(
+        name,
+        picket_rules::matcher::BundlePurpose::Block,
+        &lines,
+        max_keys,
+    )
+}
+
+/// The fast path: a small change that fits at once is one batch publishing only the target
+/// with the config, no layer or union; and with each step its own batch, a block bundle whose
+/// heads share one `overrides.bin` swaps part by part without a layer (`FastPath`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fast_path_executes_what_the_preflight_approved() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 4, 1_000);
+    let t = excepted("b", 2, 4_000, 4, 1_000);
+    assert_eq!(o.head.overrides, t.head.overrides, "one overrides.bin");
+    let case = PlanCase::start(&[("b", &o)], &cfg, |_| {}).await;
+    let x = case.activate(&[("b", &t)], &cfg).await;
+    assert_eq!(x.outcome, "at once", "{x:#?}");
+    assert_eq!(x.approved.len(), 1, "one batch: {x:#?}");
+    assert_ran_as_approved(&x, "at once");
+    case.r.shutdown().await;
+
+    let case = PlanCase::start(&[("b", &o)], &cfg, step_by_step).await;
+    let x = case.activate(&[("b", &t)], &cfg).await;
+    assert_eq!(x.modes.get("b").map(String::as_str), Some("FastPath"), "{x:#?}");
+    assert!(x.approved.len() > 3, "a batch per step: {x:#?}");
+    assert_ran_as_approved(&x, "fast path");
+    case.r.shutdown().await;
+}
+
+/// A layered head step: the exceptions change, so phase 1 attaches the layer the plan gave the
+/// bundle, of both heads' files, in its own publication before any part swaps, and the head
+/// step keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layered_head_step_executes_what_the_preflight_approved() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 6, 1_000);
+    let t = excepted("b", 2, 4_000, 3, 1_000);
+    assert_ne!(o.head.overrides, t.head.overrides, "the exceptions change");
+    let (seen, observer) = LayerSeen::observer("b");
+    let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
+        step_by_step(t);
+        t.bundles.observe = Some(observer);
+    })
+    .await;
+    let o_id = picket_api::ids::short_id(&o.head_blob.id).to_owned();
+    let x = case.activate(&[("b", &t)], &cfg).await;
+    assert!(
+        x.modes.get("b").is_some_and(|m| m.starts_with("Layer(Attach")),
+        "{x:#?}"
+    );
+    assert_eq!(
+        x.ran.first().map(Vec::as_slice),
+        Some(["begin layers=b".to_owned()].as_slice()),
+        "phase 1 attaches the layer, in a publication of its own: {x:#?}"
+    );
+    assert!(
+        x.ran.iter().flatten().any(|s| s == "tier2 b head layer=kept"),
+        "the head step keeps it: {x:#?}"
+    );
+    assert_ran_as_approved(&x, "layered head step");
+    // Phase 1's publication: O's head under the layer of O's and T's files.
+    let t_id = picket_api::ids::short_id(&t.head_blob.id).to_owned();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().find(|(_, layer)| !layer.is_empty()),
+        Some(&(o_id.clone(), vec![o_id, t_id])),
+        "phase 1 attaches both files while O's head serves: {seen:#?}"
+    );
+    case.r.shutdown().await;
+}
+
+/// A bundle's head and its layer's heads (short ids), publication by publication, each change
+/// once.
+type HeadsSeen = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+
+/// What each publication of bundle `bundle` was ([`HeadsSeen`]).
+#[derive(Debug)]
+struct LayerSeen {
+    bundle: String,
+    seen: HeadsSeen,
+}
+
+impl LayerSeen {
+    fn observer(bundle: &str) -> (HeadsSeen, Arc<dyn picket_edge::bundles::PublicationObserver>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let o = LayerSeen {
+            bundle: bundle.to_owned(),
+            seen: Arc::clone(&seen),
+        };
+        (seen, Arc::new(o))
+    }
+}
+
+impl picket_edge::bundles::PublicationObserver for LayerSeen {
+    fn published(&self, _: &picket_edge::edge::Edge, state: &picket_edge::edge::ActiveState) {
+        let Some(b) = state.bundles.get(&self.bundle) else {
+            return;
+        };
+        let short = |h: &str| picket_api::ids::short_id(h).to_owned();
+        let now = (
+            short(b.head()),
+            b.layer().iter().map(|o| short(&o.head)).collect::<Vec<_>>(),
+        );
+        let mut g = self.seen.lock().unwrap();
+        if g.last() != Some(&now) {
+            g.push(now);
+        }
+    }
+}
+
+/// A staged bundle: no profile reads it, so it is built beside the version serving and
+/// published with the config by the staged step; the block bundle beside it swaps part by part
+/// before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_bundle_executes_what_the_preflight_approved() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &["s"], 256);
+    let (bo, bt) = (
+        excepted("b", 1, 3_000, 4, 1_000),
+        excepted("b", 2, 3_000, 4, 1_000),
+    );
+    let (so, st) = (
+        excepted("s", 3, 3_000, 2, 1_000),
+        excepted("s", 4, 3_000, 2, 1_000),
+    );
+    let case = PlanCase::start(&[("b", &bo), ("s", &so)], &cfg, step_by_step).await;
+    let x = case.activate(&[("b", &bt), ("s", &st)], &cfg).await;
+    assert!(
+        x.modes.get("s").is_some_and(|m| m.starts_with("Staged")),
+        "{x:#?}"
+    );
+    assert_eq!(
+        x.ran.last().map(Vec::as_slice),
+        Some(["staged s".to_owned()].as_slice()),
+        "the staged step goes out last, with the config: {x:#?}"
+    );
+    assert_ran_as_approved(&x, "staged");
+    case.r.shutdown().await;
+}
+
+/// A degraded re-plan: the staged group doesn't fit beside the version serving, so the plan
+/// splits it part by part (#153 §3.9) and the attempt runs that split, step by step. It sends one
+/// `activation_unstaged` (`headroom`): the split bundle, its parts, why it staged (no profile
+/// reads it), the staged step's peak and the headroom it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_degraded_split_executes_what_the_preflight_approved() {
+    const MIB: u64 = 1 << 20;
+    // Big enough that the budget's MiB matter: the staged group holds two versions at once.
+    let so = built(
+        "s",
+        picket_rules::matcher::BundlePurpose::Block,
+        &spread("s", 5, 200_000),
+        20_000,
+    );
+    let st = built(
+        "s",
+        picket_rules::matcher::BundlePurpose::Block,
+        &spread("s", 6, 200_000),
+        20_000,
+    );
+    let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &["s"], 256);
+    let case = PlanCase::start(&[("s", &so)], &roomy, |_| {}).await;
+    let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
+    // Room for the target beside a part of the old, not for both whole.
+    let budget_mib = (resident + resident / 2).div_ceil(MIB);
+    let tight = move |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &["s"], budget_mib);
+    let x = case.activate(&[("s", &st)], &tight).await;
+    assert!(x.outcome.starts_with("degraded"), "{budget_mib} MiB: {x:#?}");
+    assert!(x.approved.len() >= 2, "split into batches of its parts: {x:#?}");
+    assert_ran_as_approved(&x, "degraded split");
+    let ev = events_soon(&case.core, "activation_unstaged").await;
+    assert_eq!(ev.len(), 1, "once for the attempt: {ev:#?}");
+    let e = &ev[0];
+    assert_eq!(
+        (e["reason"].as_str(), e["target"].as_str()),
+        (Some("headroom"), Some(x.object.as_str())),
+        "{e}"
+    );
+    assert_eq!(e["bundles"], json!(["s"]), "{e}");
+    assert_eq!(e["taint"], json!({"s": ["no_role"]}), "{e}");
+    let parts = e["parts"]["s"].as_array().map_or(0, Vec::len);
+    let swapped = x
+        .ran
+        .iter()
+        .flatten()
+        .filter(|s| s.starts_with("tier2 s "))
+        .count();
+    assert!(
+        parts > 0 && parts == swapped,
+        "a part for each step it swaps: {e} {x:#?}"
+    );
+    let budget = budget_mib * MIB;
+    let (peak, headroom) = (
+        e["peak_bytes"].as_u64().unwrap(),
+        e["headroom_bytes"].as_u64().unwrap(),
+    );
+    assert!(peak > budget && headroom < budget, "{e}");
+    case.r.shutdown().await;
+}
+
+/// Each publication's object, the default profile's allow list as it served, what each query
+/// got through the DNS pipeline, and the `versions` its records carry ([`Watch`]).
+type Watched = Arc<std::sync::Mutex<Vec<Sight>>>;
+type Sight = (
+    Option<String>,
+    Vec<String>,
+    Vec<objects::Seen>,
+    Option<Arc<picket_api::logs::Versions>>,
+);
+
+/// Runs its queries through the DNS pipeline at every publication, on the publisher's thread
+/// while the activation holds its lock ([`objects::evaluate`]).
+#[derive(Debug)]
+struct Watch {
+    queries: Vec<objects::ObjectQuery>,
+    seen: Watched,
+}
+
+impl Watch {
+    /// The observer asking each of `names` from a client of the default profile, and what it
+    /// sees.
+    fn observer(names: &[String]) -> (Watched, Arc<dyn picket_edge::bundles::PublicationObserver>) {
+        let seen: Watched = Arc::default();
+        let queries = names
+            .iter()
+            .map(|n| objects::ObjectQuery {
+                client: "10.0.0.1".parse().unwrap(),
+                name: n.clone(),
+            })
+            .collect();
+        let o = Watch {
+            queries,
+            seen: Arc::clone(&seen),
+        };
+        (seen, Arc::new(o))
+    }
+}
+
+impl picket_edge::bundles::PublicationObserver for Watch {
+    fn published(&self, edge: &picket_edge::edge::Edge, state: &picket_edge::edge::ActiveState) {
+        let Some(rt) = state.dns.as_ref() else {
+            return;
+        };
+        let allow = rt
+            .profiles
+            .get("default")
+            .map(|p| p.cfg.allow.clone())
+            .unwrap_or_default();
+        let seen = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(objects::evaluate(edge, &self.queries))
+        });
+        self.seen
+            .lock()
+            .unwrap()
+            .push((state.object_id.clone(), allow, seen, state.versions.clone()));
+    }
+}
+
+/// A config whose default profile blocks with `s` and allows with `allow` (`x`, when it names
+/// it, read only there), within `budget_mib`.
+fn allow_list_config(up: &FakeUpstream, ids: &[(&str, String)], allow: &[&str], budget_mib: u64) -> Value {
+    let mut c = plan_config(up, ids, &["x"], budget_mib);
+    c["profiles"]["default"]["allow"] = json!(allow);
+    c
+}
+
+/// The degraded transition's transitional runtime (#153 §3.9): the target adds allow bundle `x`
+/// to the default profile's allow list and blocks `n.demo` in `s`, where O leaves it unblocked.
+/// The profile's change stages `s`, which the budget splits part by part. From the step after
+/// `x` loads until the swap the profile allows with O's list and T's, so `n.demo`, which both
+/// revisions leave unblocked, is never blocked while `s`'s parts swap. The attempt runs as
+/// approved. A failure after the transitional runtime went out reverts it with the rest
+/// (`revert transitional`), the last publication serving O's allow list again; the retry then
+/// completes T. Each attempt sends one `activation_unstaged` (`headroom`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_degraded_transition_allows_by_both_allow_lists_until_the_swap() {
+    use picket_rules::matcher::BundlePurpose;
+    const MIB: u64 = 1 << 20;
+    let so = built("s", BundlePurpose::Block, &spread("s", 5, 200_000), 20_000);
+    let mut lines = spread("s", 6, 200_000);
+    lines.push("||n.demo^".into());
+    let st = built("s", BundlePurpose::Block, &lines, 20_000);
+    let xa = built("x", BundlePurpose::Allow, &["||n.demo^".to_owned()], 1_000);
+    let names = vec!["n.demo".to_owned()];
+    for fail in [false, true] {
+        let way = if fail { "failing" } else { "forward" };
+        let (seen, observer) = Watch::observer(&names);
+        let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| allow_list_config(up, ids, &[], 256);
+        let case = PlanCase::start(&[("s", &so)], &roomy, |t| {
+            step_by_step(t);
+            t.bundles.observe = Some(observer);
+            t.bundles.revert = true;
+            t.convergence.retry_min = Duration::from_secs(2);
+            t.convergence.retry_max = Duration::from_secs(2);
+        })
+        .await;
+        let o_object = case.r.edge.active().object_id.clone();
+        let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
+        // Room for the target beside a part of the old, not for both whole.
+        let budget_mib = (resident + resident / 2).div_ceil(MIB);
+        let tight =
+            move |up: &FakeUpstream, ids: &[(&str, String)]| allow_list_config(up, ids, &["x"], budget_mib);
+        seen.lock().unwrap().clear();
+        let x = if fail {
+            let last = st
+                .head
+                .shards
+                .iter()
+                .rev()
+                .find(|s| so.head.shard(s.shard).is_none_or(|o| o.base != s.base))
+                .expect("a hot shard T changes");
+            let held = format!("blobs/{}", last.base);
+            case.core.with(|c| c.unavailable.insert(held.clone()));
+            let ids = vec![
+                ("s", publish(&case.core, &st.head, &st.blobs)),
+                ("x", publish(&case.core, &xa.head, &xa.blobs)),
+            ];
+            let c = case.core.set_config(&tight(&case.up, &ids));
+            case.core.changed(&c);
+            assert!(
+                wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
+                "the failed attempt reverts"
+            );
+            let reverted = case.r.edge.bundles.executed();
+            let undone: Vec<&String> = reverted
+                .ran
+                .iter()
+                .flatten()
+                .filter(|s| s.starts_with("revert"))
+                .collect();
+            assert!(
+                undone.iter().any(|s| *s == "revert transitional"),
+                "the revert undoes the transitional runtime: {reverted:#?}"
+            );
+            let active = case.r.edge.active();
+            let allow = &active.dns.as_ref().unwrap().profiles["default"].cfg.allow;
+            assert!(allow.is_empty(), "O's allow list serves again: {allow:?}");
+            assert!(active.bundles.get("x").is_none(), "x leaves with the revert");
+            assert_eq!(active.object_id, o_object);
+            drop(active);
+            case.core.with(|c| c.unavailable.remove(&held));
+            wait_live(&case.r, &c).await;
+            case.r.edge.bundles.executed()
+        } else {
+            case.activate(&[("s", &st), ("x", &xa)], &tight).await
+        };
+        let seen = seen.lock().unwrap().clone();
+        for (o, allow, s, v) in &seen {
+            assert_ne!(
+                s[0],
+                objects::Seen::Blocked,
+                "{way}: n.demo, unblocked by both revisions, blocked at {o:?} under {allow:?}"
+            );
+            // The records say which allow list served (#153 §6.8): the transitional runtime's
+            // under O's object, the published config's otherwise.
+            let transitional = *o == o_object && !allow.is_empty();
+            let want: std::collections::BTreeMap<String, Vec<String>> = if transitional {
+                [("default".to_owned(), allow.clone())].into()
+            } else {
+                Default::default()
+            };
+            assert_eq!(
+                v.as_ref().map(|v| &v.transitional),
+                Some(&want),
+                "{way}: versions.transitional at {o:?} under {allow:?}"
+            );
+        }
+        assert!(
+            seen.iter()
+                .any(|(o, allow, _, _)| *o == o_object && allow.as_slice() == ["x".to_owned()]),
+            "{way}: the transitional runtime served before the swap: {seen:#?}"
+        );
+        let after = case.r.edge.active();
+        assert!(
+            after.versions.as_ref().unwrap().transitional.is_empty(),
+            "{way}: the swap ends it"
+        );
+        drop(after);
+        assert!(
+            x.outcome.starts_with("degraded"),
+            "{way}, {budget_mib} MiB: {x:#?}"
+        );
+        let ran: Vec<&String> = x.ran.iter().flatten().collect();
+        let at = |p: &dyn Fn(&str) -> bool| ran.iter().position(|s| p(s));
+        let transitional = at(&|s| s == "transitional").unwrap_or_else(|| panic!("{way}: {x:#?}"));
+        assert!(
+            at(&|s| s.starts_with("add x")).is_some_and(|i| i < transitional),
+            "{way}: after the target's new bundle loads: {x:#?}"
+        );
+        assert!(
+            at(&|s| s.starts_with("tier2 s")).is_some_and(|i| i > transitional),
+            "{way}: before the split bundle's parts swap: {x:#?}"
+        );
+        assert_ran_as_approved(&x, way);
+        let attempts = 1 + events(&case.core, "activation_reverted").len();
+        assert!(
+            wait_until(T, || events(&case.core, "activation_unstaged").len() >= attempts).await,
+            "{way}: {:#?}",
+            events(&case.core, "activation_unstaged")
+        );
+        let ev = events(&case.core, "activation_unstaged");
+        assert_eq!(ev.len(), attempts, "{way}: one per attempt: {ev:#?}");
+        for e in &ev {
+            assert_eq!(e["reason"], "headroom", "{way}: {e}");
+            assert_eq!(e["bundles"], json!(["s"]), "{way}: {e}");
+            assert_eq!(e["taint"], json!({"s": ["profile: default"]}), "{way}: {e}");
+        }
+        // `status` counts each attempt degraded, its `activation_unstaged`, and the taints: O's
+        // first activation (every profile new) and the profile whose allow list changes.
+        let counts = case.r.edge.bundles.counts();
+        let n = u64::try_from(attempts).unwrap();
+        assert_eq!(counts.by_mode.get("degraded"), Some(&n), "{way}: {counts:?}");
+        assert_eq!(counts.unstaged.get("headroom"), Some(&n), "{way}: {counts:?}");
+        assert!(
+            counts.taints.get("global_field").is_some_and(|c| *c >= 1)
+                && counts.taints.get("profile_field").is_some_and(|c| *c >= n),
+            "{way}: {counts:?}"
+        );
+        case.r.shutdown().await;
+    }
+}
+
+/// A config reading `s` with no role (staged, and big enough that a budget of `budget_mib`
+/// splits the staged group) and `e` only in the scope of a lookup provider, which excludes it;
+/// the provider ([`blocking_lookups`]) blocks every name it is asked.
+fn excluding_split_config(up: &FakeUpstream, ids: &[(&str, String)], budget_mib: u64) -> Value {
+    let mut c = plan_config(up, ids, &["s", "e"], budget_mib);
+    c["profiles"]["default"]["lookup_providers"] = json!([{"provider": "vp", "timing": "before_answer"}]);
+    c["profiles"]["default"]["before_answer_budget_ms"] = 500.into();
+    c["lookup_providers"] = json!({"vp": {"module": "scripted", "config": {}, "cache_generation": "0123456789abcdef",
+        "before_answer_timeout_ms": 500, "after_answer_timeout_ms": 2000, "fail_mode": "open",
+        "scope": {"exclude_bundles": ["e"], "qtypes": ["A", "AAAA"]}}});
+    // Every publication asks every name from one client.
+    c["limits"] = json!({"client_qps": 1_000_000, "client_inflight": 10_000});
+    c
+}
+
+/// A lookup module (`scripted`) blocking every name.
+fn blocking_lookups() -> Arc<picket_lookup::Registry> {
+    use picket_lookup::{Answer, Verdict};
+    let module = picket_lookup::testkit::ScriptedModule::new("scripted", |_cfg, _name, _n| {
+        Box::pin(async move {
+            Ok(Answer {
+                verdict: Verdict::Block {
+                    score: None,
+                    reason: "every name".into(),
+                },
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module);
+    Arc::new(reg)
+}
+
+/// Union mode for an exclude-role bundle (#153 §3.9): `e`, in no ladder and excluded by a lookup
+/// provider's scope, stages, and a budget too small for the staged group splits it, in union
+/// mode. Its names move to other keys (`a<i>.p<i>.demo` from its own key to its parent's), so a
+/// name both revisions exclude can be in neither part while the parts swap; the exclusion also
+/// consults the version it ran before, so none of them is ever looked up (the provider would
+/// block it). A name `e` never holds is looked up throughout. The attempt runs as approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_excluded_bundle_split_by_a_degraded_transition_keeps_its_names_excluded() {
+    use picket_rules::matcher::BundlePurpose;
+    const MIB: u64 = 1 << 20;
+    const PAIRS: usize = 40;
+    let so = built("s", BundlePurpose::Block, &spread("s", 5, 200_000), 20_000);
+    let st = built("s", BundlePurpose::Block, &spread("s", 6, 200_000), 20_000);
+    // T as deltas over O, its shard map O's: each changed shard is a step of its own.
+    let eo: Vec<String> = (0..PAIRS).map(|i| format!("||a{i}.p{i}.demo^")).collect();
+    let et: Vec<String> = (0..PAIRS).map(|i| format!("||p{i}.demo^")).collect();
+    let eo = build_sharded("e", &str_refs(&eo), None, 4);
+    let (et_head, et_blobs, _, _) = incremental(
+        &eo.head,
+        &eo.blobs,
+        &eo.hot_keys,
+        &eo.cold_keys,
+        &str_refs(&et),
+        None,
+        1,
+    );
+    let mut names: Vec<String> = (0..PAIRS).map(|i| format!("a{i}.p{i}.demo")).collect();
+    names.push("other.demo".into());
+    let (seen, observer) = Watch::observer(&names);
+    let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| excluding_split_config(up, ids, 256);
+    let case = PlanCase::start(&[("s", &so), ("e", &eo)], &roomy, |t| {
+        step_by_step(t);
+        t.lookup_registry = Some(blocking_lookups());
+        t.bundles.observe = Some(observer);
+    })
+    .await;
+    let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
+    let budget_mib = (resident + resident / 2).div_ceil(MIB);
+    let tight = move |up: &FakeUpstream, ids: &[(&str, String)]| excluding_split_config(up, ids, budget_mib);
+    let e_o = case.r.edge.active().bundles.get("e").unwrap().versions();
+    seen.lock().unwrap().clear();
+    let ids = vec![
+        ("s", publish(&case.core, &st.head, &st.blobs)),
+        ("e", publish(&case.core, &et_head, &et_blobs)),
+    ];
+    let c = case.core.set_config(&tight(&case.up, &ids));
+    case.core.changed(&c);
+    wait_live(&case.r, &c).await;
+    for (b, id) in &ids {
+        wait_head(&case.r, b, id).await;
+    }
+    let x = case.r.edge.bundles.executed();
+    assert!(x.outcome.starts_with("degraded"), "{budget_mib} MiB: {x:#?}");
+    assert_eq!(x.modes.get("e").map(String::as_str), Some("Union"), "{x:#?}");
+    assert!(
+        x.ran
+            .iter()
+            .flatten()
+            .filter(|s| s.starts_with("tier2 e"))
+            .count()
+            > 1,
+        "e swaps part by part: {x:#?}"
+    );
+    assert_ran_as_approved(&x, "excluded, split");
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.len() > 3, "{seen:#?}");
+    // While `e` swaps in union mode its records name the retained version (#153 §6.8), O's.
+    let retained = |v: &picket_api::logs::Versions| match v.bundles.get("e") {
+        Some(BundleVersion::Parts(p)) => p.previous.as_deref().cloned(),
+        _ => None,
+    };
+    assert!(
+        seen.iter()
+            .filter_map(|(.., v)| v.as_deref().and_then(retained))
+            .any(|p| p == e_o),
+        "e's retained version, O's {e_o:?}, is in the records' versions: {seen:#?}"
+    );
+    for (.., v) in &seen {
+        let v = v.as_deref().unwrap();
+        assert!(
+            retained(v).is_none_or(|p| p == e_o),
+            "only O's version is retained: {v:#?}"
+        );
+    }
+    let after = case.r.edge.active();
+    assert_eq!(
+        retained(after.versions.as_deref().unwrap()),
+        None,
+        "the config swap drops the retained version"
+    );
+    drop(after);
+    for (o, _, s, _) in &seen {
+        let (control, excluded) = s.split_last().unwrap();
+        assert_eq!(
+            *control,
+            objects::Seen::Blocked,
+            "a name e never holds is looked up at {o:?}"
+        );
+        let left: Vec<&String> = excluded
+            .iter()
+            .zip(&names)
+            .filter(|(s, _)| **s == objects::Seen::Blocked)
+            .map(|(_, n)| n)
+            .collect();
+        assert!(
+            left.is_empty(),
+            "names both revisions exclude were looked up at {o:?}: {left:?}"
+        );
+    }
+    case.r.shutdown().await;
+}
+
+/// A batch that waits on `wait_freed`: a reader holds the version serving past the deadline,
+/// so the rest is planned again with what it holds, and the record says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_held_past_wait_freed_records_its_replan() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 4, 1_000);
+    let t = excepted("b", 2, 4_000, 4, 1_000);
+    let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
+        t.bundles.step_by_step = true;
+        t.bundles.wait_freed = Duration::from_millis(300);
+    })
+    .await;
+    // A query in flight holds the state it loaded, every part O's version shares with it.
+    let reader = case.r.edge.active();
+    let x = case.activate(&[("b", &t)], &cfg).await;
+    drop(reader);
+    assert_ran_as_replanned(&x, "held reader", "re-planned after batch");
+    case.r.shutdown().await;
+}
+
+/// At each publication where allow bundle `w` is in union mode and its version serving no
+/// longer allows `n.demo`, what `explain` decides for `n.demo`.
+#[derive(Default)]
+struct ExplainUnion {
+    edge: std::sync::OnceLock<Arc<picket_edge::edge::Edge>>,
+    decisions: std::sync::Mutex<Vec<Value>>,
+}
+
+impl std::fmt::Debug for ExplainUnion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExplainUnion")
+            .field("decisions", &self.decisions)
+            .finish_non_exhaustive()
+    }
+}
+
+impl picket_edge::bundles::PublicationObserver for ExplainUnion {
+    fn published(&self, _: &picket_edge::edge::Edge, state: &picket_edge::edge::ActiveState) {
+        let Some(edge) = self.edge.get() else { return };
+        let Some(w) = state.bundles.bundles.get("w") else {
+            return;
+        };
+        let q = picket_rules::QueryCtx {
+            qtype: 1,
+            client_ip: None,
+            client_names: &[],
+            client_tags: &[],
+        };
+        let allows = |b: &picket_bundle::matcher::Bundle| {
+            b.lookup_labels(&[b"n".as_slice(), b"demo".as_slice()], &q)
+                .outcome
+                == picket_rules::matcher::Outcome::Allow
+        };
+        if w.previous().is_none() || allows(w) {
+            return;
+        }
+        let edge = Arc::clone(edge);
+        let v = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(picket_edge::dns::explain::explain(
+                edge,
+                json!({"name": "n.demo"}),
+            ))
+        });
+        self.decisions
+            .lock()
+            .unwrap()
+            .push(v.map_or_else(|e| json!(format!("{e:?}")), |v| v["decision"].clone()));
+    }
+}
+
+/// `explain` asks a union's retained version, as the pipeline does (#153 §3.5, #261 item 15):
+/// allow bundle `w` drops `n.demo`, which block bundle `b` blocks. While `w`'s parts swap in
+/// union mode, the version it ran before still allows `n.demo`: at every publication where the
+/// version serving no longer does, `explain` says `allow`. (It said `block`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_asks_a_unions_retained_version() {
+    use picket_rules::matcher::BundlePurpose;
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| {
+        let mut c = plan_config(up, ids, &["w"], 256);
+        c["profiles"]["default"]["allow"] = json!(["w"]);
+        c
+    };
+    let b = built("b", BundlePurpose::Block, &["||n.demo^".to_owned()], 1_000);
+    let mut lines = spread("w", 1, 4_000);
+    lines.push("||n.demo^".into());
+    let wo = built("w", BundlePurpose::Allow, &lines, 1_000);
+    let wt = built("w", BundlePurpose::Allow, &spread("w", 2, 4_000), 1_000);
+    let watch = Arc::new(ExplainUnion::default());
+    let observer = Arc::clone(&watch) as Arc<dyn picket_edge::bundles::PublicationObserver>;
+    let case = PlanCase::start(&[("b", &b), ("w", &wo)], &cfg, move |t| {
+        step_by_step(t);
+        t.bundles.observe = Some(observer);
+    })
+    .await;
+    assert!(watch.edge.set(Arc::clone(&case.r.edge)).is_ok());
+    let x = case.activate(&[("b", &b), ("w", &wt)], &cfg).await;
+    assert_eq!(x.modes.get("w").map(String::as_str), Some("Union"), "{x:#?}");
+    let seen = watch.decisions.lock().unwrap().clone();
+    assert!(
+        !seen.is_empty(),
+        "w swapped n.demo's part before the swap: {x:#?}"
+    );
+    assert!(seen.iter().all(|d| d == "allow"), "{seen:?}");
+    case.r.shutdown().await;
+}
+
+/// A failure before planning emits one `activation_failed` (#262): T's head is gone from core
+/// (404), so the preflight fails before its attempt begins; the activator's event names the
+/// bundle and head, and convergence emits none of its own. (It emitted a second, the config's.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_before_planning_emits_one_activation_failed() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 4, 1_000);
+    let t = excepted("b", 2, 4_000, 4, 1_000);
+    // One attempt in the test's time: the retry is due in a minute.
+    let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
+        t.convergence.retry_min = Duration::from_secs(60);
+        t.convergence.retry_max = Duration::from_secs(60);
+    })
+    .await;
+    let t_id = publish(&case.core, &t.head, &t.blobs);
+    case.core
+        .with(|st| st.objects.remove(&format!("bundles/b/heads/{t_id}.json")));
+    let c = case.core.set_config(&cfg(&case.up, &[("b", t_id.clone())]));
+    case.core.changed(&c);
+    let edge = Arc::clone(&case.r.edge);
+    // The status takes the failure after convergence emitted any event of its own.
+    assert!(
+        wait_until(T, || picket_edge::report::have(&edge)
+            .activation
+            .is_some_and(|a| a.state == ActivationState::Retrying))
+        .await,
+        "T failed: {:?}",
+        picket_edge::report::have(&edge).activation
+    );
+    let short_t = picket_api::ids::short_id(&t_id).to_owned();
+    let named = || {
+        events(&case.core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "b" && e["head"] == short_t.as_str())
+    };
+    assert!(
+        wait_until(T, named).await,
+        "{:#?}",
+        events(&case.core, "activation_failed")
+    );
+    // Anything else the edge emits after it is shipped by now: one more event, its own.
+    case.r.edge.logs.event(
+        "test_marker",
+        serde_json::Map::from_iter([("n".to_owned(), json!(1))]),
+    );
+    assert!(wait_until(T, || !events(&case.core, "test_marker").is_empty()).await);
+    let failed = events(&case.core, "activation_failed");
+    assert_eq!(failed.len(), 1, "one, the bundle's: {failed:#?}");
+    case.r.shutdown().await;
+}
+
+/// Forgets every parsed head at the first publication once armed, as the head cache does when
+/// it outgrows its bounds.
+#[derive(Debug, Default)]
+struct ForgetHeads {
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl picket_edge::bundles::PublicationObserver for ForgetHeads {
+    fn published(&self, edge: &picket_edge::edge::Edge, _: &picket_edge::edge::ActiveState) {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            edge.bundles.forget_heads();
+        }
+    }
+}
+
+/// Phase 3 writes `complete` from the heads its plan read (#261 item 10): the head cache reset
+/// after the attempt's first publication, `b`'s head is still written complete, with its
+/// partless `activated`. (Phase 3 read the cache, and skipped a head no longer in it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase_3_completes_a_head_the_cache_dropped_meanwhile() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 4, 1_000);
+    let t = excepted("b", 2, 4_000, 4, 1_000);
+    let forget = Arc::new(ForgetHeads::default());
+    let observer = Arc::clone(&forget) as Arc<dyn picket_edge::bundles::PublicationObserver>;
+    let case = PlanCase::start(&[("b", &o)], &cfg, move |t| {
+        step_by_step(t);
+        t.bundles.observe = Some(observer);
+    })
+    .await;
+    forget.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let x = case.activate(&[("b", &t)], &cfg).await;
+    assert!(x.ran.len() > 2, "publications before the config's: {x:#?}");
+    assert!(
+        !forget.armed.load(std::sync::atomic::Ordering::SeqCst),
+        "the cache was reset mid-attempt"
+    );
+    let t_id = case.r.edge.bundles.record().heads["b"].active.clone();
+    let complete = || case.r.edge.bundles.record().heads["b"].complete;
+    assert!(
+        wait_until(T, complete).await,
+        "{:?}",
+        case.r.edge.bundles.record().heads["b"]
+    );
+    let short_t = picket_api::ids::short_id(&t_id).to_owned();
+    let partless = || {
+        events(&case.core, "activated")
+            .iter()
+            .any(|e| e["bundle"] == "b" && e["head"] == short_t.as_str() && e.get("part").is_none())
+    };
+    assert!(
+        wait_until(T, partless).await,
+        "the partless activated: {:#?}",
+        events(&case.core, "activated")
+    );
+    case.r.shutdown().await;
+}
+
+/// Phase 3 records, completes and reports before it frees (#153 §3.7): a query holding the
+/// version the config swap replaces, past `wait_freed`, holds back neither `complete` nor
+/// `activation_completed`; the version is freed once the query ends. (Phase 3 waited for it
+/// first, up to `wait_freed`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase_3_completes_before_it_frees_what_the_swap_replaced() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 4, 1_000);
+    let t = excepted("b", 2, 4_000, 4, 1_000);
+    let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
+        t.bundles.wait_freed = Duration::from_secs(600);
+    })
+    .await;
+    // A query in flight holds the version serving.
+    let reader = case.r.edge.active().bundles.get("b").cloned();
+    let weak = reader.as_ref().map(Arc::downgrade);
+    let t_id = publish(&case.core, &t.head, &t.blobs);
+    let c = case.core.set_config(&cfg(&case.up, &[("b", t_id.clone())]));
+    case.core.changed(&c);
+    let completed = || {
+        events(&case.core, "activation_completed")
+            .iter()
+            .any(|e| e["target_object"] == c.as_str())
+    };
+    assert!(
+        wait_until(T, completed).await,
+        "completed with the swap: {:#?}",
+        case.r.edge.bundles.executed()
+    );
+    let rec = case.r.edge.bundles.record();
+    assert_eq!(
+        (rec.heads["b"].active.as_str(), rec.heads["b"].complete),
+        (t_id.as_str(), true),
+        "{:?}",
+        rec.heads["b"]
+    );
+    assert!(
+        weak.as_ref().is_some_and(|w| w.strong_count() > 0),
+        "the replaced version is still held"
+    );
+    drop(reader);
+    assert!(
+        wait_until(T, || weak.as_ref().is_some_and(|w| w.strong_count() == 0)).await,
+        "freed once the query ends"
+    );
+    case.r.shutdown().await;
+}
+
+/// A batch of several steps short at a step's allowance (#153 §3.7): every bundle step after the
+/// first of its batch is short beside the earlier ones (`short_beside`). Each such batch
+/// publishes the steps before the short one, and the rest of it runs as single steps, recorded;
+/// every approved step runs once, in order, and the attempt reaches T. (The short step failed
+/// the attempt, every retry alike.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_short_at_a_steps_allowance_runs_the_rest_as_single_steps() {
+    let (so, st) = headroom_pair();
+    let ao = excepted("a", 1, 4_000, 4, 1_000);
+    let at = excepted("a", 2, 4_000, 4, 1_000);
+    let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let case = PlanCase::start(&[("a", &ao), ("s", &so)], &roomy, |t| {
+        t.bundles.short_beside = true;
+        t.convergence.retry_min = Duration::from_millis(100);
+        t.convergence.retry_max = Duration::from_millis(100);
+    })
+    .await;
+    let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
+    let budget = resident.div_ceil(1 << 20) + 1;
+    let tight = move |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], budget);
+    let x = case.activate(&[("a", &at), ("s", &st)], &tight).await;
+    assert!(
+        x.approved
+            .iter()
+            .any(|b| b.iter().filter(|s| s.starts_with("tier")).count() > 1),
+        "a batch of several bundle steps: {x:#?}"
+    );
+    assert_ran_as_replanned(&x, "short beside", "re-planned batch");
+    assert!(
+        x.ran
+            .iter()
+            .all(|b| b.iter().filter(|s| s.starts_with("tier")).count() <= 1),
+        "every bundle step after a batch's first ran alone: {x:#?}"
+    );
+    let steps = |b: &[Vec<String>]| -> Vec<String> { b.iter().flatten().cloned().collect() };
+    assert_eq!(
+        steps(&x.ran),
+        steps(&x.approved),
+        "each approved step ran once, in order: {x:#?}"
+    );
+    assert!(
+        events(&case.core, "activation_failed").is_empty(),
+        "no attempt failed: {:#?}",
+        events(&case.core, "activation_failed")
+    );
+    case.r.shutdown().await;
+}
+
+/// A held reader with batches of several steps (the default): a query holding bundle `a`'s
+/// version past `wait_freed` keeps the parts batch 1 replaced, so the rest is planned again from
+/// the step after batch 1, from what is resident then. Every approved step runs once, in order,
+/// and the attempt reaches T. (The re-plan took batch 1's last step index for a count of batches
+/// done: it skipped steps, or ran batch 1 again.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_reader_replans_batches_of_several_steps_from_the_step_after() {
+    let (so, st) = headroom_pair();
+    let ao = excepted("a", 1, 4_000, 4, 1_000);
+    let at = excepted("a", 2, 4_000, 4, 1_000);
+    let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let case = PlanCase::start(&[("a", &ao), ("s", &so)], &roomy, |t| {
+        t.bundles.wait_freed = Duration::from_millis(300);
+    })
+    .await;
+    let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
+    let budget = resident.div_ceil(1 << 20) + 1;
+    let tight = move |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], budget);
+    // A query in flight holds `a`'s version serving, every part of it.
+    let reader = case.r.edge.active().bundles.get("a").cloned();
+    let x = case.activate(&[("a", &at), ("s", &st)], &tight).await;
+    drop(reader);
+    assert!(
+        x.approved.len() > 2 && x.approved[0].len() > 1,
+        "batches of several steps: {x:#?}"
+    );
+    assert!(
+        x.approved[0].iter().any(|s| s.split(' ').nth(1) == Some("a")),
+        "batch 1 replaces parts of a: {x:#?}"
+    );
+    assert_ran_as_replanned(&x, "held reader, several steps", "re-planned after batch 1");
+    let steps = |b: &[Vec<String>]| -> Vec<String> { b.iter().flatten().cloned().collect() };
+    assert_eq!(
+        steps(&x.ran),
+        steps(&x.approved),
+        "each approved step ran once, in order: {x:#?}"
+    );
+    case.r.shutdown().await;
+}
+
+/// Each publication's activation state as `have` reports it then ([`picket_edge::report::have`]).
+#[derive(Debug, Default)]
+struct StateWatch(std::sync::Mutex<Vec<Option<ActivationState>>>);
+
+impl picket_edge::bundles::PublicationObserver for StateWatch {
+    fn published(&self, edge: &picket_edge::edge::Edge, _: &picket_edge::edge::ActiveState) {
+        let state = picket_edge::report::have(edge).activation.map(|a| a.state);
+        self.0.lock().unwrap().push(state);
+    }
+}
+
+/// A revert: a hot shard of T core can't serve fails the attempt after its first batches went
+/// out; the edge undoes them from its journal, the last first, its last publication O exactly
+/// (`activation_reverted`), and the record shows the batches approved up to the failure, then
+/// each of them undone in reverse order. Once core serves the file, the retry completes T.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_attempt_reverts_what_it_published() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 6, 1_000);
+    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let watch = Arc::new(StateWatch::default());
+    let observer = Arc::clone(&watch);
+    let case = PlanCase::start(&[("b", &o)], &cfg, move |t| {
+        t.bundles.step_by_step = true;
+        t.bundles.revert = true;
+        t.convergence.retry_min = Duration::from_secs(2);
+        t.convergence.retry_max = Duration::from_secs(2);
+        t.bundles.observe = Some(observer);
+    })
+    .await;
+    let before = case.r.edge.active().bundles.get("b").unwrap().versions();
+    let last = t
+        .head
+        .shards
+        .iter()
+        .rev()
+        .find(|s| o.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+        .expect("a hot shard T changes");
+    let held = format!("blobs/{}", last.base);
+    case.core.with(|st| st.unavailable.insert(held.clone()));
+    let t_id = publish(&case.core, &t.head, &t.blobs);
+    let c = case.core.set_config(&cfg(&case.up, &[("b", t_id.clone())]));
+    case.core.changed(&c);
+    assert!(
+        wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
+        "the failed attempt reverts"
+    );
+    let x = case.r.edge.bundles.executed();
+    let b = case.r.edge.active().bundles.get("b").cloned().unwrap();
+    assert_o_exactly(
+        &b,
+        &before,
+        &o.head_blob.id,
+        &t_id,
+        &format!("the revert's last publication: {x:#?}"),
+    );
+    drop(b);
+    let k = x
+        .ran
+        .iter()
+        .take_while(|b| !b.iter().any(|s| s.starts_with("revert")))
+        .count();
+    assert!(k > 1, "batches went out before the failure: {x:#?}");
+    assert_eq!(
+        x.ran[..k],
+        x.approved[..k],
+        "the batches approved, up to the failure: {x:#?}"
+    );
+    assert_eq!(x.ran[0], ["begin layers=b"], "phase 1 attached the layer: {x:#?}");
+    // The journal undone: each publication of the attempt, the last first, the state before it
+    // republished, phase 1's layer taken back last.
+    let undone: Vec<Vec<String>> = x.ran[..k]
+        .iter()
+        .rev()
+        .map(|b| b.iter().map(|s| format!("revert {s}")).collect())
+        .collect();
+    assert_eq!(
+        x.ran[k..],
+        undone[..],
+        "then the revert's publications, the attempt's undone in reverse: {x:#?}"
+    );
+    assert_eq!(
+        x.ran.last().map(Vec::as_slice),
+        Some(["revert begin layers=b".to_owned()].as_slice()),
+        "{x:#?}"
+    );
+    assert!(x.divergences.is_empty(), "{x:#?}");
+    // `have` reports `reverting` while the edge goes back (#153 §3.7): at each of the revert's
+    // publications, at none before them, and no more once it is back.
+    let seen = watch.0.lock().unwrap().clone();
+    let is_reverting = |s: &Option<ActivationState>| *s == Some(ActivationState::Reverting);
+    let first = seen.iter().position(is_reverting).expect("reverting reported");
+    let last = seen.iter().rposition(is_reverting).unwrap();
+    assert!(
+        seen[first..=last].iter().all(is_reverting) && last + 1 - first >= x.ran.len() - k,
+        "each undo's publication reports reverting: {seen:?}, {x:#?}"
+    );
+    let now = picket_edge::report::have(&case.r.edge).activation.unwrap();
+    assert_ne!(now.state, ActivationState::Reverting, "back at O: {now:?}");
+    case.core.with(|st| st.unavailable.remove(&held));
+    wait_live(&case.r, &c).await;
+    wait_head(&case.r, "b", &t_id).await;
+    // `status` counts it all since the edge started (#153 §7): O's attempt and T's, the revert
+    // (none stopped), and O's and T's completed activations (T's counted as its activation ends,
+    // just after the swap).
+    let completions = || case.r.edge.bundles.counts().batches.values().sum::<u64>();
+    assert!(
+        wait_until(T, || completions() == 2).await,
+        "{:?}",
+        case.r.edge.bundles.counts()
+    );
+    let counts = case.r.edge.bundles.counts();
+    assert!(counts.reverts.completed >= 1, "{counts:?}");
+    assert_eq!(counts.reverts.failed, 0, "{counts:?}");
+    assert!(counts.by_mode.values().sum::<u64>() >= 3, "{counts:?}");
+    let status = picket_edge::commands::status(&case.r.edge);
+    assert_eq!(
+        status["activations"]["reverts"]["completed"],
+        json!(counts.reverts.completed),
+        "{status}"
+    );
+    case.r.shutdown().await;
+}
+
+/// `b` runs O exactly (#153 §3.7): O's versions and head, every part O's, no layer, no retained
+/// version, and no record of T's head `t_id` (phase 1's attachment taken back with its layer).
+fn assert_o_exactly(
+    b: &picket_bundle::matcher::Bundle,
+    o: &BundleVersion,
+    o_id: &str,
+    t_id: &str,
+    what: &str,
+) {
+    assert_eq!(b.versions(), *o, "{what}: O's versions");
+    assert_eq!(b.head(), o_id, "{what}: O's head");
+    assert_eq!(
+        b.part_heads(),
+        vec![Arc::<str>::from(o_id)],
+        "{what}: every part O's"
+    );
+    assert!(b.layer().is_empty(), "{what}: no layer");
+    assert!(b.previous().is_none(), "{what}: no retained version");
+    assert!(b.head_meta(o_id).is_some(), "{what}: O's record");
+    assert!(b.head_meta(t_id).is_none(), "{what}: no record of T's head");
+}
+
+/// T of [`excepted`]'s `b` with three exceptions and a `$dnstype` rule, so its `rich.json`
+/// differs from O's (its head step reads it) while it holds no answer.
+fn excepted_with_rich() -> picket_bundle::compile::BuiltBundle {
+    let mut lines = spread("b", 2, 4_000);
+    lines.push("||b.demo^".into());
+    lines.extend((0..3).map(|i| format!("@@||x{i}.b.demo^")));
+    lines.push("||r.b.demo^$dnstype=AAAA".into());
+    built("b", picket_rules::matcher::BundlePurpose::Block, &lines, 1_000)
+}
+
+/// Phase 1 attaching the layer (#153 §3.5) when it can't for now, and an attempt failing right
+/// after it. T's `overrides.bin` unavailable for now (503) fails the attempt at phase 1 (the
+/// bundle's `overrides`) with nothing published, so nothing to revert. Once core serves it,
+/// phase 1 attaches the layer in a publication of its own and the head step fails on T's
+/// `rich.json` (still unavailable): the revert takes phase 1's attachment back, alone, to O
+/// exactly. Once core serves that too, the retry completes T, the config swap dropping the layer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_after_phase_1_takes_its_layer_back_to_o_exactly() {
+    use picket_bundle::head::RICH;
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 6, 1_000);
+    let t = excepted_with_rich();
+    assert_ne!(o.head.overrides, t.head.overrides, "the exceptions change");
+    assert_ne!(
+        o.head.segment(RICH),
+        t.head.segment(RICH),
+        "T reads another rich.json"
+    );
+    assert!(!t.head.has_answers, "a layer may attach");
+    let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
+        t.bundles.step_by_step = true;
+        t.bundles.revert = true;
+        t.convergence.retry_min = Duration::from_secs(2);
+        t.convergence.retry_max = Duration::from_secs(2);
+    })
+    .await;
+    let before = case.r.edge.active().bundles.get("b").unwrap().versions();
+    let o_id = o.head_blob.id.clone();
+    let overrides = format!("blobs/{}", t.head.overrides.as_ref().unwrap().blob);
+    let rich = format!("blobs/{}", t.head.segment(RICH).unwrap());
+    case.core.with(|st| {
+        st.unavailable.insert(overrides.clone());
+        st.unavailable.insert(rich.clone());
+    });
+    let t_id = publish(&case.core, &t.head, &t.blobs);
+    let t_short = picket_api::ids::short_id(&t_id).to_owned();
+    let c = case.core.set_config(&cfg(&case.up, &[("b", t_id.clone())]));
+    case.core.changed(&c);
+    let failed_at = |part: &str| {
+        events(&case.core, "activation_failed")
+            .into_iter()
+            .filter(|e| e["bundle"] == "b" && e["head"] == t_short.as_str() && e["part"] == part)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        wait_until(T, || !failed_at("overrides").is_empty()).await,
+        "phase 1 fails while T's file is unavailable: {:#?}",
+        events(&case.core, "activation_failed")
+    );
+    assert!(
+        failed_at("overrides")[0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(&overrides)),
+        "{:#?}",
+        failed_at("overrides")
+    );
+    let x = case.r.edge.bundles.executed();
+    assert_eq!(
+        x.approved.first().map(Vec::as_slice),
+        Some(["begin layers=b".to_owned()].as_slice()),
+        "{x:#?}"
+    );
+    assert!(x.ran.is_empty(), "phase 1 published nothing: {x:#?}");
+    assert!(x.divergences.is_empty(), "{x:#?}");
+    let b = case.r.edge.active().bundles.get("b").cloned().unwrap();
+    assert_o_exactly(&b, &before, &o_id, &t_id, "phase 1 failed");
+    drop(b);
+    assert!(
+        events(&case.core, "activation_reverted").is_empty(),
+        "nothing to revert"
+    );
+
+    case.core.with(|st| st.unavailable.remove(&overrides));
+    assert!(
+        wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
+        "the attempt failing after phase 1 reverts: {:#?}",
+        events(&case.core, "activation_failed")
+    );
+    assert!(
+        !failed_at("head").is_empty(),
+        "the head step failed on T's rich.json: {:#?}",
+        events(&case.core, "activation_failed")
+    );
+    let x = case.r.edge.bundles.executed();
+    assert_eq!(
+        x.ran,
+        vec![
+            vec!["begin layers=b".to_owned()],
+            vec!["revert begin layers=b".to_owned()]
+        ],
+        "phase 1, then its undo: {x:#?}"
+    );
+    assert_eq!(x.ran[0], x.approved[0], "{x:#?}");
+    assert!(x.divergences.is_empty(), "{x:#?}");
+    let b = case.r.edge.active().bundles.get("b").cloned().unwrap();
+    assert_o_exactly(&b, &before, &o_id, &t_id, "phase 1 taken back");
+    drop(b);
+
+    case.core.with(|st| st.unavailable.remove(&rich));
+    wait_live(&case.r, &c).await;
+    wait_head(&case.r, "b", &t_id).await;
+    let x = case.r.edge.bundles.executed();
+    assert_ran_as_approved(&x, "the retry");
+    let b = case.r.edge.active().bundles.get("b").cloned().unwrap();
+    assert!(b.layer().is_empty(), "the config swap drops the layer");
+    assert!(
+        b.head_meta(&o_id).is_none(),
+        "no record of O's head once T runs whole"
+    );
+    drop(b);
+    case.r.shutdown().await;
+}
+
+/// A layer file core no longer has (404, and never kept here): phase 1 leaves the bundle
+/// unlayered and records why; the head step runs without the layer, records that too, and its
+/// `activated` event says why (`no_layer`); T completes. Every departure from the approved plan
+/// is explained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layer_file_core_no_longer_has_leaves_the_bundle_unlayered_and_says_why() {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 6, 1_000);
+    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let case = PlanCase::start(&[("b", &o)], &cfg, step_by_step).await;
+    let t_id = publish(&case.core, &t.head, &t.blobs);
+    let lost = format!("blobs/{}", t.head.overrides.as_ref().unwrap().blob);
+    case.core.with(|st| st.objects.remove(&lost));
+    let c = case.core.set_config(&cfg(&case.up, &[("b", t_id.clone())]));
+    case.core.changed(&c);
+    wait_live(&case.r, &c).await;
+    wait_head(&case.r, "b", &t_id).await;
+    let x = case.r.edge.bundles.executed();
+    assert_eq!(x.object, c, "the record is the live object's: {x:#?}");
+    assert_eq!(x.planned, x.approved, "nothing re-planned: {x:#?}");
+    // Phase 1, its own batch, attached nothing, so published nothing: the record holds the
+    // publications that went out, the rest (#261 item 20).
+    assert_eq!(x.approved[0], ["begin layers=b"], "{x:#?}");
+    assert_eq!(x.ran.len() + 1, x.approved.len(), "{x:#?}");
+    for (ran, approved) in x.ran.iter().zip(&x.approved[1..]) {
+        let unlayered: Vec<String> = approved
+            .iter()
+            .map(|s| match s.as_str() {
+                "tier2 b head layer=kept" => "tier2 b head no layer".to_owned(),
+                s => s.to_owned(),
+            })
+            .collect();
+        assert_eq!(*ran, unlayered, "the approved steps, unlayered: {x:#?}");
+    }
+    assert!(
+        x.divergences
+            .iter()
+            .any(|d| d.starts_with("batch 1 published nothing: begin")),
+        "{x:#?}"
+    );
+    let why = |start: &str| {
+        x.divergences
+            .iter()
+            .any(|d| d.starts_with(start) && d.contains(&lost))
+    };
+    assert!(
+        why("bundle b: phase 1 attached no layer: "),
+        "phase 1 says why: {x:#?}"
+    );
+    assert!(
+        why("bundle b head: ran without its layer: "),
+        "the head step says why: {x:#?}"
+    );
+    assert_eq!(x.divergences.len(), 3, "nothing else departs: {x:#?}");
+    let t_short = picket_api::ids::short_id(&t_id);
+    assert!(
+        wait_until(T, || {
+            events(&case.core, "activated")
+                .iter()
+                .any(|e| e["bundle"] == "b" && e["part"] == "head" && e["head"] == t_short)
+        })
+        .await,
+        "activated event for unlayered head: {:#?}",
+        events(&case.core, "activated")
+    );
+    let head_event = events(&case.core, "activated")
+        .into_iter()
+        .find(|e| e["bundle"] == "b" && e["part"] == "head" && e["head"] == t_short);
+    assert!(
+        head_event
+            .as_ref()
+            .and_then(|e| e["no_layer"].as_str())
+            .is_some_and(|w| w.contains(&lost)),
+        "{head_event:#?}"
+    );
+    case.r.shutdown().await;
+}
+
+/// Removes every file under `root` named one of `names`; returns how many.
+fn remove_named(root: &std::path::Path, names: &[String]) -> usize {
+    let mut n = 0;
+    let Ok(rd) = std::fs::read_dir(root) else { return 0 };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            n += remove_named(&p, names);
+        } else if p
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| names.iter().any(|x| x == f))
+            && std::fs::remove_file(&p).is_ok()
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// A revert that can't run (#153 §3.7): the attempt fails at T's last hot shard, and O's files
+/// for the shards it swapped are gone from the store and from core. The revert stays pending,
+/// tried first by each retry; the third failure raises `recovery_unavailable` once, and from
+/// then on T resumes from the leftover. Once core serves T's file, T completes. A resume isn't
+/// degraded: no `activation_unstaged`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_that_cant_run_raises_recovery_unavailable_and_the_target_resumes() {
+    unrecoverable_revert(Then::Resume).await;
+}
+
+/// A newer target from the leftover a revert that can't run left (#153 §3.7): as in
+/// [`a_revert_that_cant_run_raises_recovery_unavailable_and_the_target_resumes`], but T's file
+/// stays unavailable and core sends T2 after `recovery_unavailable`. Its attempt runs from the
+/// leftover, so it is degraded (`after_degraded`) even though it fits: one
+/// `activation_unstaged` naming T2 and the object whose revert left the state, and T2 completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_target_from_a_leftover_runs_degraded_and_says_so() {
+    unrecoverable_revert(Then::Newer).await;
+}
+
+/// The leftover's head stays held while a newer target fails from it (#153 §3.7, "Store
+/// retention"): as in [`a_newer_target_from_a_leftover_runs_degraded_and_says_so`], but one of
+/// T2's files is unavailable at first. T2's attempt replaces T's head in the record while T's
+/// parts serve, so T moves to `held`; T2 fails, its revert undoes its batches and stops at T's
+/// again. Meanwhile the record keeps O as `previous` and T held (on disk too), and `have` lists
+/// T2, O and T. Once core serves the file T2 completes, and the config swap clears `held`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_a_newer_target_replaced_under_a_leftover_is_held_until_the_swap() {
+    unrecoverable_revert(Then::NewerFailing).await;
+}
+
+/// A newer target that doesn't fit from the leftover waits (#153 §3.7): as in
+/// [`a_newer_target_from_a_leftover_runs_degraded_and_says_so`], but T2's budget is too small for
+/// it. Its admission refuses it, and it is retried on the backoff all the same, each retry trying
+/// the revert first: once core serves O's files the revert completes, and T2, refused from O, is
+/// refused for good. (A refusal used to stop every retry, so the revert never ran again.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_target_that_doesnt_fit_from_a_leftover_waits_for_the_revert() {
+    unrecoverable_revert(Then::NewerTooBig).await;
+}
+
+/// What runs after the leftover in [`unrecoverable_revert`].
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    /// T resumes.
+    Resume,
+    /// T2 runs from the leftover.
+    Newer,
+    /// T2 runs from the leftover and fails at first.
+    NewerFailing,
+    /// T2 doesn't fit.
+    NewerTooBig,
+}
+
+/// T fails and its revert can't run ([`a_revert_that_cant_run_raises_recovery_unavailable_and_the_target_resumes`]);
+/// then what `then` says.
+async fn unrecoverable_revert(then: Then) {
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let o = excepted("b", 1, 4_000, 6, 1_000);
+    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
+        t.bundles.step_by_step = true;
+        t.convergence.retry_min = Duration::from_millis(100);
+        t.convergence.retry_max = Duration::from_millis(100);
+    })
+    .await;
+    let o_id = case.r.edge.bundles.record().heads["b"].active.clone();
+    let changed: Vec<&picket_bundle::head::ShardRef> = t
+        .head
+        .shards
+        .iter()
+        .filter(|s| o.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+        .collect();
+    assert!(changed.len() > 1, "T swaps several hot shards");
+    let last = changed.last().unwrap();
+    let held = format!("blobs/{}", last.base);
+    // O's files for those shards: gone from the store, and core can't serve them.
+    let o_files: Vec<String> = changed
+        .iter()
+        .filter_map(|s| o.head.shard(s.shard))
+        .map(|s| {
+            let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&s.base]).unwrap();
+            m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
+        })
+        .collect();
+    assert!(
+        remove_named(&case._d.data, &o_files) > 0,
+        "O's files were in the store"
+    );
+    case.core.with(|st| {
+        st.unavailable.insert(held.clone());
+        st.unavailable
+            .extend(o_files.iter().map(|f| format!("blobs/{f}")));
+    });
+    let t_id = publish(&case.core, &t.head, &t.blobs);
+    let c = case.core.set_config(&cfg(&case.up, &[("b", t_id.clone())]));
+    case.core.changed(&c);
+    assert!(
+        wait_until(T, || !events(&case.core, "recovery_unavailable").is_empty()).await,
+        "the third failed revert raises recovery_unavailable: {:#?}",
+        events(&case.core, "activation_failed")
+    );
+    assert!(
+        events(&case.core, "activation_reverted").is_empty(),
+        "nothing went back"
+    );
+    // The revert that stopped is pending: `have` reports `reverting` since it began (#153 §3.7),
+    // through the tries that run it again, until a later attempt completes from the leftover.
+    let reverting = |edge: &picket_edge::edge::Edge| {
+        picket_edge::report::have(edge)
+            .activation
+            .filter(|a| a.state == ActivationState::Reverting)
+            .map(|a| a.since)
+    };
+    let since = reverting(&case.r.edge).expect("reverting while the revert is pending");
+    let counts = case.r.edge.bundles.counts();
+    assert!(counts.reverts.failed >= 3, "{counts:?}");
+    assert_eq!(
+        (counts.reverts.completed, counts.recovery_unavailable),
+        (0, 1),
+        "{counts:?}"
+    );
+    if then == Then::NewerTooBig {
+        let t2 = excepted("b", 3, 4_000, 3, 1_000);
+        let t2_id = publish(&case.core, &t2.head, &t2.blobs);
+        let c2 = case
+            .core
+            .set_config(&plan_config(&case.up, &[("b", t2_id.clone())], &[], 0));
+        case.core.changed(&c2);
+        let edge = Arc::clone(&case.r.edge);
+        let refused = || {
+            events(&case.core, "activation_failed")
+                .iter()
+                .filter(|e| e["stage"] == "budget")
+                .count()
+        };
+        assert!(
+            wait_until(T, || refused() > 0).await,
+            "T2 doesn't fit: {:#?}",
+            events(&case.core, "activation_failed")
+        );
+        // Retried: the activator runs again (each time trying the revert first).
+        let tries = edge.bundles.counts().reverts.failed;
+        assert!(
+            wait_until(T, || edge.bundles.counts().reverts.failed > tries).await,
+            "T2 is retried, the revert first: {:?}",
+            edge.bundles.counts()
+        );
+        assert_eq!(reverting(&edge), Some(since), "still going back to O");
+        case.core.with(|st| {
+            for f in &o_files {
+                st.unavailable.remove(&format!("blobs/{f}"));
+            }
+        });
+        assert!(
+            wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
+            "a retry finishes the revert: {:#?}",
+            edge.bundles.executed()
+        );
+        assert!(
+            wait_until(T, || picket_edge::report::have(&edge)
+                .activation
+                .is_some_and(|a| a.state == ActivationState::Blocked))
+            .await,
+            "T2 refused from O: {:?}",
+            picket_edge::report::have(&edge).activation
+        );
+        assert!(
+            edge.active().bundles.get("b").is_some_and(|b| b.head() == o_id),
+            "back at O"
+        );
+        case.r.shutdown().await;
+        return;
+    }
+    if then == Then::NewerFailing {
+        let t2 = excepted("b", 3, 4_000, 3, 1_000);
+        let t2_last = t2
+            .head
+            .shards
+            .iter()
+            .rfind(|s| t.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+            .unwrap();
+        let t2_held = format!("blobs/{}", t2_last.base);
+        case.core.with(|st| st.unavailable.insert(t2_held.clone()));
+        let t2_id = publish(&case.core, &t2.head, &t2.blobs);
+        let c2 = case.core.set_config(&cfg(&case.up, &[("b", t2_id.clone())]));
+        case.core.changed(&c2);
+        let edge = Arc::clone(&case.r.edge);
+        let t2_short = picket_api::ids::short_id(&t2_id).to_owned();
+        assert!(
+            wait_until(T, || events(&case.core, "activation_failed")
+                .iter()
+                .any(|e| e["head"] == t2_short.as_str()))
+            .await,
+            "T2 fails from the leftover: {:#?}",
+            events(&case.core, "activation_failed")
+        );
+        // Its revert undid its batches and stopped at T's leftover again.
+        assert!(
+            wait_until(T, || edge
+                .active()
+                .bundles
+                .get("b")
+                .is_some_and(|b| b.head() == t_id))
+            .await,
+            "back at T's leftover"
+        );
+        assert_eq!(reverting(&edge), Some(since), "still going back to O");
+        let rec = edge.bundles.record();
+        let e = &rec.heads["b"];
+        assert_eq!(
+            (e.active.as_str(), e.previous.as_deref(), e.complete),
+            (t2_id.as_str(), Some(o_id.as_str()), false),
+            "{e:?}"
+        );
+        assert_eq!(
+            e.held,
+            std::slice::from_ref(&t_id),
+            "T's parts served when T2 replaced it"
+        );
+        let have = picket_edge::report::have(&edge).bundles["b"].clone();
+        assert_eq!(
+            have,
+            [t2_id.clone(), o_id.clone(), t_id.clone()],
+            "active, previous, held"
+        );
+        let on_disk = case._d.data.join("bundles/active.json");
+        assert!(
+            wait_until(T, || std::fs::read(&on_disk).ok().is_some_and(|b| {
+                picket_edge::bundles::record::Record::parse(&b).is_ok_and(|r| {
+                    r.heads
+                        .get("b")
+                        .is_some_and(|h| h.held == std::slice::from_ref(&t_id))
+                })
+            }))
+            .await,
+            "held on disk"
+        );
+        case.core.with(|st| st.unavailable.remove(&t2_held));
+        wait_live(&case.r, &c2).await;
+        wait_head(&case.r, "b", &t2_id).await;
+        let rec = edge.bundles.record();
+        let e = &rec.heads["b"];
+        assert!(e.held.is_empty(), "the config swap clears held: {e:?}");
+        assert_eq!(e.previous.as_deref(), Some(o_id.as_str()), "{e:?}");
+        assert_eq!(
+            picket_edge::report::have(&edge).bundles["b"],
+            [t2_id.clone(), o_id.clone()]
+        );
+    } else if then == Then::Newer {
+        let t2 = excepted("b", 3, 4_000, 3, 1_000);
+        let t2_id = publish(&case.core, &t2.head, &t2.blobs);
+        let c2 = case.core.set_config(&cfg(&case.up, &[("b", t2_id.clone())]));
+        case.core.changed(&c2);
+        wait_live(&case.r, &c2).await;
+        wait_head(&case.r, "b", &t2_id).await;
+        let ev = events_soon(&case.core, "activation_unstaged").await;
+        assert_eq!(ev.len(), 1, "once, for T2's attempt: {ev:#?}");
+        assert_eq!(
+            (
+                ev[0]["reason"].as_str(),
+                ev[0]["target"].as_str(),
+                ev[0]["leftover_of"].as_str()
+            ),
+            (Some("after_degraded"), Some(c2.as_str()), Some(c.as_str())),
+            "{ev:#?}"
+        );
+    } else {
+        case.core.with(|st| st.unavailable.remove(&held));
+        wait_live(&case.r, &c).await;
+        wait_head(&case.r, "b", &t_id).await;
+        assert!(
+            events(&case.core, "activation_unstaged").is_empty(),
+            "a resume isn't degraded: {:#?}",
+            events(&case.core, "activation_unstaged")
+        );
+    }
+    assert_eq!(
+        events(&case.core, "recovery_unavailable").len(),
+        1,
+        "raised once for the leftover"
+    );
+    let edge = Arc::clone(&case.r.edge);
+    assert!(
+        wait_until(T, || picket_edge::report::have(&edge)
+            .activation
+            .is_some_and(|a| a.state == ActivationState::Applied))
+        .await,
+        "the completed attempt ends the leftover, and with it `reverting`: {:?}",
+        picket_edge::report::have(&edge).activation
+    );
+    let counts = edge.bundles.counts();
+    let after_degraded = counts.unstaged.get("after_degraded").copied().unwrap_or(0);
+    match then {
+        Then::Resume => assert!(counts.resumes >= 1, "T resumed: {counts:?}"),
+        Then::Newer => assert_eq!(after_degraded, 1, "T2 from the leftover: {counts:?}"),
+        // T2's attempt that failed, and each after it, the last completing.
+        Then::NewerFailing => assert!(after_degraded >= 2, "T2 from the leftover: {counts:?}"),
+        Then::NewerTooBig => unreachable!(),
+    }
+    assert_eq!(counts.recovery_unavailable, 1, "{counts:?}");
+    case.r.shutdown().await;
+}
+
+/// While a journal is pending only it publishes bundles (#153 §3.7, "Other writers"): T fails
+/// at its last hot shard with no usable SSD, and its revert can't run (O's files for the shards
+/// it swapped are gone), so the edge serves T's step state with the revert pending and no retry
+/// due yet. The SSD comes back: the follower, which would load the cold part of the head the
+/// bundle runs, leaves the bundle alone, so the served state stays the journal's and `complete`
+/// stays unwritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_follower_leaves_bundles_alone_while_a_revert_is_pending() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let cold = cold_if(&["cold"]);
+    let bundle = |seed: u64| {
+        let mut lines = spread("b", seed, 4_000);
+        lines.extend((0..20).map(|i| format!("||cold{i}-{seed}.example^")));
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        build_sharded("b", &refs, Some(&cold), 1_000)
+    };
+    let o = bundle(1);
+    let t = bundle(2);
+    assert!(!o.cold_keys.is_empty() && !t.cold_keys.is_empty());
+    let cfg = |ids: &[(&str, String)]| plan_config(&up, ids, &[], 256);
+    let o_id = publish(&core, &o.head, &o.blobs);
+    let c1 = core.set_config(&cfg(&[("b", o_id.clone())]));
+    s.set(false);
+    let mut tn = tuning(&d, true);
+    s.tune(&mut tn);
+    tn.storage.start_window = Duration::ZERO;
+    tn.bundles.step_by_step = true;
+    // One try, then the revert stays pending with no retry due while the SSD comes back.
+    tn.convergence.retry_min = Duration::from_secs(120);
+    tn.convergence.retry_max = Duration::from_secs(120);
+    let r = start(&d, tn).await;
+    wait_live(&r, &c1).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge
+            .bundles
+            .record()
+            .heads
+            .get("b")
+            .is_some_and(|h| h.active == o_id && h.complete))
+        .await
+    );
+    let changed: Vec<&picket_bundle::head::ShardRef> = t
+        .head
+        .shards
+        .iter()
+        .filter(|x| o.head.shard(x.shard).is_none_or(|y| y.base != x.base))
+        .collect();
+    assert!(changed.len() > 1, "T swaps several hot shards");
+    let held = format!("blobs/{}", changed.last().unwrap().base);
+    let o_files: Vec<String> = changed
+        .iter()
+        .filter_map(|x| o.head.shard(x.shard))
+        .map(|x| {
+            let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&x.base]).unwrap();
+            m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
+        })
+        .collect();
+    assert!(remove_named(&d.data, &o_files) > 0, "O's files were in the store");
+    core.with(|st| {
+        st.unavailable.insert(held.clone());
+        st.unavailable
+            .extend(o_files.iter().map(|f| format!("blobs/{f}")));
+    });
+    let t_id = publish(&core, &t.head, &t.blobs);
+    let c2 = core.set_config(&cfg(&[("b", t_id.clone())]));
+    core.changed(&c2);
+    assert!(
+        wait_until(T, || {
+            edge.convergence.load().activation.as_ref().is_some_and(|a| {
+                a.target.as_deref() == Some(c2.as_str()) && a.state == ActivationState::Retrying
+            })
+        })
+        .await,
+        "T failed: {:#?}",
+        events(&core, "activation_failed")
+    );
+    assert!(
+        events(&core, "activation_reverted").is_empty(),
+        "the revert stopped"
+    );
+    let leftover = edge.bundles.record().heads["b"].clone();
+    assert_eq!(
+        (leftover.active.as_str(), leftover.complete),
+        (t_id.as_str(), false),
+        "{leftover:?}"
+    );
+    let served = edge.active().bundles.get("b").cloned().unwrap();
+    assert_eq!(served.head(), t_id, "T's step state serves");
+    assert!(matches!(served.cold(), picket_bundle::matcher::Cold::NotLoaded));
+    drop(served);
+    // The SSD comes back: the follower runs (at once, and each round) and leaves b alone, for
+    // the journal (#261 item 22: waited for, where a fixed sleep let the check pass unrun).
+    assert!(!edge.bundles.follow_deferred(), "nothing deferred yet");
+    s.set(true);
+    assert!(wait_until(T, || edge.storage.cold_root().is_some()).await);
+    assert!(
+        wait_until(T, || edge.bundles.follow_deferred()).await,
+        "the follower ran and left b alone"
+    );
+    let served = edge.active().bundles.get("b").cloned().unwrap();
+    assert!(
+        matches!(served.cold(), picket_bundle::matcher::Cold::NotLoaded),
+        "nothing but the journal publishes b"
+    );
+    assert_eq!(served.head(), t_id);
+    assert!(!edge.bundles.record().heads["b"].complete, "no complete written");
+    assert_eq!(edge.active().object_id.as_deref(), Some(c1.as_str()));
+    r.shutdown().await;
+}
+
+/// A step whose undo doesn't fit is taken all the same (#153 §3.5), the attempt normal: O's hints
+/// give every shard a scratch over the budget, so undoing any step that replaces one can't fit,
+/// while each step fits going forward. One `activation_unstaged` (`revert_headroom`) for the
+/// attempt names the first such step, both peaks and the headroom, and lists them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_whose_undo_cant_fit_is_taken_and_reported_once() {
+    const MIB: u64 = 1 << 20;
+    let mut o = excepted("b", 1, 4_000, 6, 1_000);
+    for s in &mut o.head.shards {
+        s.scratch = 64 * MIB;
+    }
+    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let case = PlanCase::start(&[("b", &o)], &roomy, step_by_step).await;
+    let tight = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 32);
+    let x = case.activate(&[("b", &t)], &tight).await;
+    assert_eq!(x.outcome, "normal", "{x:#?}");
+    assert_ran_as_approved(&x, "undo over the headroom");
+    let ev = events_soon(&case.core, "activation_unstaged").await;
+    assert_eq!(ev.len(), 1, "once for the attempt: {ev:#?}");
+    let e = &ev[0];
+    assert_eq!(
+        (e["reason"].as_str(), e["target"].as_str()),
+        (Some("revert_headroom"), Some(x.object.as_str())),
+        "{e}"
+    );
+    let steps: Vec<&str> = e["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        steps.len() > 1 && Some(steps[0]) == e["step"].as_str(),
+        "each step replacing one of O's shards: {e}"
+    );
+    let budget = 32 * MIB;
+    assert!(e["peak_bytes"].as_u64().unwrap() <= budget, "{e}");
+    assert!(e["revert_peak_bytes"].as_u64().unwrap() > budget, "{e}");
+    assert!(e["headroom_bytes"].as_u64().unwrap() < budget, "{e}");
+    case.r.shutdown().await;
+}
+
+// ------------------------------------------------------------------------------------------------
+// #153 §3.7: the revert batched by headroom
+
+/// O and T of a block bundle `s` whose sixteen hot shards all change, each about 240 KiB, so a
+/// budget in whole MiB holds a few of them at a time.
+fn headroom_pair() -> (
+    picket_bundle::compile::BuiltBundle,
+    picket_bundle::compile::BuiltBundle,
+) {
+    use picket_rules::matcher::BundlePurpose::Block;
+    (
+        built("s", Block, &spread("s", 5, 200_000), 20_000),
+        built("s", Block, &spread("s", 6, 200_000), 20_000),
+    )
+}
+
+/// An edge running O of [`headroom_pair`], about to be offered T.
+struct Headroom {
+    case: PlanCase,
+    o: picket_bundle::compile::BuiltBundle,
+    t: picket_bundle::compile::BuiltBundle,
+    /// O's version of `s`.
+    before: BundleVersion,
+    /// T's config's budget: `extra_mib` over what O holds.
+    budget_mib: u64,
+}
+
+impl Headroom {
+    /// Starts the edge; `knob` is the revert's budget ([`picket_edge::bundles::BundleTuning`]'s
+    /// `revert_budget_mib`), and `observe` watches every publication.
+    async fn start(
+        extra_mib: u64,
+        knob: &Arc<std::sync::atomic::AtomicU32>,
+        observe: Option<Arc<dyn picket_edge::bundles::PublicationObserver>>,
+        retry: Duration,
+    ) -> Self {
+        let (o, t) = headroom_pair();
+        let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+        let knob = Arc::clone(knob);
+        let case = PlanCase::start(&[("s", &o)], &roomy, move |tu| {
+            tu.bundles.revert_budget_mib = knob;
+            tu.bundles.observe = observe;
+            tu.convergence.retry_min = retry;
+            tu.convergence.retry_max = retry;
+        })
+        .await;
+        let before = case.r.edge.active().bundles.get("s").unwrap().versions();
+        let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
+        let budget_mib = resident.div_ceil(1 << 20) + extra_mib;
+        Headroom {
+            case,
+            o,
+            t,
+            before,
+            budget_mib,
+        }
+    }
+
+    /// The hot shards T changes, in order.
+    fn changed(&self) -> Vec<&picket_bundle::head::ShardRef> {
+        self.t
+            .head
+            .shards
+            .iter()
+            .filter(|s| self.o.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+            .collect()
+    }
+
+    /// Offers T under its budget, its last hot shard unavailable, so the attempt fails after its
+    /// first batches went out and reverts. Returns T's head and config.
+    fn offer(&self) -> (String, String) {
+        let changed = self.changed();
+        assert!(changed.len() > 8, "T swaps its shards: {}", changed.len());
+        let held = format!("blobs/{}", changed.last().unwrap().base);
+        self.case.core.with(|st| st.unavailable.insert(held.clone()));
+        let t_id = publish(&self.case.core, &self.t.head, &self.t.blobs);
+        let c = self.case.core.set_config(&plan_config(
+            &self.case.up,
+            &[("s", t_id.clone())],
+            &[],
+            self.budget_mib,
+        ));
+        self.case.core.changed(&c);
+        (t_id, c)
+    }
+
+    /// `s` runs O exactly.
+    fn assert_o(&self, t_id: &str, what: &str) {
+        let s = self.case.r.edge.active().bundles.get("s").cloned().unwrap();
+        assert_o_exactly(&s, &self.before, &self.o.head_blob.id, t_id, what);
+    }
+}
+
+/// The attempt's publications and the revert's, from the record of what ran.
+fn forward_and_undone(x: &Executed) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    let k = x
+        .ran
+        .iter()
+        .take_while(|b| !b.iter().any(|s| s.starts_with("revert")))
+        .count();
+    (x.ran[..k].to_vec(), x.ran[k..].to_vec())
+}
+
+/// Every step of `forward`, undone in reverse, as the revert names them.
+fn undone_in_reverse(forward: &[Vec<String>]) -> Vec<String> {
+    forward
+        .iter()
+        .flatten()
+        .rev()
+        .map(|s| format!("revert {s}"))
+        .collect()
+}
+
+/// The batches of `forward` undone the last first, as the revert names them: each undone whole
+/// keeps its publication's names.
+fn batches_undone(forward: &[Vec<String>]) -> Vec<String> {
+    forward
+        .iter()
+        .rev()
+        .flatten()
+        .map(|s| format!("revert {s}"))
+        .collect()
+}
+
+/// Sets the revert's budget at each publication of the attempt (not the revert's) to what is
+/// resident then plus `extra` bytes, in whole MiB: room to undo a step, not a batch of them.
+#[derive(Debug)]
+struct RoomFor {
+    knob: Arc<std::sync::atomic::AtomicU32>,
+    extra: u64,
+}
+
+impl picket_edge::bundles::PublicationObserver for RoomFor {
+    fn published(&self, edge: &picket_edge::edge::Edge, _: &picket_edge::edge::ActiveState) {
+        let reverting = picket_edge::report::have(edge)
+            .activation
+            .is_some_and(|a| a.state == ActivationState::Reverting);
+        if !reverting {
+            let resident = edge.bundles.accounted(edge).0 as u64;
+            let mib = (resident + self.extra).div_ceil(1 << 20);
+            self.knob
+                .store(u32::try_from(mib).unwrap(), std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// The revert batched by headroom (#153 §3.7): with room to undo the attempt's batches together,
+/// it undoes them all in one publication, to O exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_with_room_undoes_the_attempts_batches_in_one_publication() {
+    let knob = Arc::new(std::sync::atomic::AtomicU32::new(256));
+    let h = Headroom::start(1, &knob, None, Duration::from_secs(30)).await;
+    let (t_id, _) = h.offer();
+    assert!(
+        wait_until(T, || !events(&h.case.core, "activation_reverted").is_empty()).await,
+        "the failed attempt reverts"
+    );
+    let x = h.case.r.edge.bundles.executed();
+    let (forward, undone) = forward_and_undone(&x);
+    assert!(forward.len() >= 2, "batches went out before the failure: {x:#?}");
+    assert_eq!(undone, [batches_undone(&forward)], "one publication: {x:#?}");
+    h.assert_o(&t_id, &format!("the revert's publication: {x:#?}"));
+    assert!(x.divergences.is_empty(), "{x:#?}");
+    h.case.r.shutdown().await;
+}
+
+/// With room to undo a step but not a batch (the headroom shrank since the attempt's batches
+/// were cut), the revert undoes a batch's steps over several publications (#153 §3.7), stopping
+/// at step states the attempt never published, each step once, the last first, to O exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_short_of_a_batchs_room_undoes_its_steps_over_several_publications() {
+    let knob = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let room = Arc::new(RoomFor {
+        knob: Arc::clone(&knob),
+        extra: 400 << 10,
+    });
+    let h = Headroom::start(2, &knob, Some(room), Duration::from_secs(30)).await;
+    let (t_id, _) = h.offer();
+    assert!(
+        wait_until(T, || !events(&h.case.core, "activation_reverted").is_empty()).await,
+        "the failed attempt reverts"
+    );
+    let x = h.case.r.edge.bundles.executed();
+    let (forward, undone) = forward_and_undone(&x);
+    assert!(
+        forward.iter().any(|b| b.len() > 2),
+        "a batch of several steps went out: {x:#?}"
+    );
+    assert_eq!(
+        undone.concat(),
+        undone_in_reverse(&forward),
+        "each step undone once, the last first: {x:#?}"
+    );
+    assert!(
+        undone.len() > forward.len(),
+        "a batch's steps undone over several publications: {x:#?}"
+    );
+    h.assert_o(&t_id, &format!("the revert's last publication: {x:#?}"));
+    h.case.r.shutdown().await;
+}
+
+/// A publication undoing several batches that doesn't go through gives way to the last alone
+/// (#153 §3.7): O's file for the shard T's first batch replaces first is gone from the store and
+/// core can't serve it, so each undo reaching the first batch fails. The revert undoes the
+/// batches after it one at a time, then stops at it, a leftover, still `reverting`. Once core
+/// serves the file, the next config (O's head again, under another budget: a new object) finishes
+/// the revert first, to O exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_that_cant_undo_batches_together_undoes_them_one_at_a_time() {
+    let knob = Arc::new(std::sync::atomic::AtomicU32::new(256));
+    let h = Headroom::start(1, &knob, None, Duration::from_secs(30)).await;
+    let first = h.changed()[0].shard;
+    let base = &h.o.head.shard(first).unwrap().base;
+    let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[base]).unwrap();
+    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    assert!(
+        remove_named(&h.case._d.data, std::slice::from_ref(&file)) > 0,
+        "O's file was in the store"
+    );
+    let gone = format!("blobs/{file}");
+    h.case.core.with(|st| st.unavailable.insert(gone.clone()));
+    let (t_id, _) = h.offer();
+    let edge = Arc::clone(&h.case.r.edge);
+    let stopped = || {
+        edge.bundles
+            .executed()
+            .divergences
+            .iter()
+            .any(|d| d.starts_with("the revert stopped"))
+    };
+    assert!(wait_until(T, stopped).await, "{:#?}", edge.bundles.executed());
+    let x = edge.bundles.executed();
+    let (forward, undone) = forward_and_undone(&x);
+    assert!(forward.len() >= 3, "batches went out before the failure: {x:#?}");
+    let after_first: Vec<Vec<String>> = forward[1..]
+        .iter()
+        .rev()
+        .map(|b| batches_undone(std::slice::from_ref(b)))
+        .collect();
+    assert_eq!(undone, after_first, "one batch per publication: {x:#?}");
+    assert_eq!(
+        picket_edge::report::have(&edge).activation.map(|a| a.state),
+        Some(ActivationState::Reverting),
+        "a leftover"
+    );
+    assert!(events(&h.case.core, "activation_reverted").is_empty());
+    h.case.core.with(|st| st.unavailable.remove(&gone));
+    let next = plan_config(&h.case.up, &[("s", h.o.head_blob.id.clone())], &[], 255);
+    let c = h.case.core.set_config(&next);
+    h.case.core.changed(&c);
+    assert!(
+        wait_until(T, || !events(&h.case.core, "activation_reverted").is_empty()).await,
+        "the next config finishes the revert first: {:#?}",
+        edge.bundles.executed()
+    );
+    wait_live(&h.case.r, &c).await;
+    h.assert_o(&t_id, "back at O");
+    h.case.r.shutdown().await;
+}
+
+/// Core going back to O itself while a revert is pending is that revert (#153 §3.7): the
+/// revert stops at the first batch (O's file for the shard it replaces gone from the store and
+/// core), a leftover. Core serves the file again and goes back to O, its own manifest, so the
+/// object the edge last converged on, with no newer object and no retry due (its backoff is five
+/// minutes). The revert goes on and completes, and that ends it: no attempt at O, the edge
+/// applied at O exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_going_back_to_o_finishes_a_pending_revert() {
+    let knob = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let h = Headroom::start(2, &knob, None, Duration::from_secs(300)).await;
+    let o_object = h.case.r.edge.active().object_id.clone().unwrap();
+    let first = h.changed()[0].shard;
+    let base = &h.o.head.shard(first).unwrap().base;
+    let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[base]).unwrap();
+    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    assert!(remove_named(&h.case._d.data, std::slice::from_ref(&file)) > 0);
+    let gone = format!("blobs/{file}");
+    h.case.core.with(|st| st.unavailable.insert(gone.clone()));
+    let (t_id, _) = h.offer();
+    let edge = Arc::clone(&h.case.r.edge);
+    let stopped = || {
+        edge.bundles
+            .executed()
+            .divergences
+            .iter()
+            .any(|d| d.starts_with("the revert stopped"))
+    };
+    assert!(wait_until(T, stopped).await, "{:#?}", edge.bundles.executed());
+    let reverting = || picket_edge::report::have(&edge).activation.map(|a| a.state);
+    assert_eq!(reverting(), Some(ActivationState::Reverting), "a leftover");
+    let started_at_o = || {
+        events(&h.case.core, "activation_started")
+            .iter()
+            .filter(|e| e["target_object"] == o_object.as_str())
+            .count()
+    };
+    let before = started_at_o();
+    h.case.core.with(|st| st.unavailable.remove(&gone));
+    let back = h.case.core.set_config(&plan_config(
+        &h.case.up,
+        &[("s", h.o.head_blob.id.clone())],
+        &[],
+        256,
+    ));
+    assert_eq!(back, o_object, "O's own object");
+    h.case.core.changed(&back);
+    assert!(
+        wait_until(T, || !events(&h.case.core, "activation_reverted").is_empty()).await,
+        "core going back to O finishes the revert: {:#?}",
+        edge.bundles.executed()
+    );
+    assert!(
+        wait_until(T, || reverting() == Some(ActivationState::Applied)).await,
+        "{:?}",
+        picket_edge::report::have(&edge).activation
+    );
+    assert_eq!(events(&h.case.core, "activation_reverted").len(), 1);
+    assert_eq!(started_at_o(), before, "no attempt at O: the revert was it");
+    assert_eq!(edge.active().object_id.as_deref(), Some(o_object.as_str()));
+    h.assert_o(&t_id, "back at O");
+    h.case.r.shutdown().await;
+}
+
+/// A failure for good whose revert stops (#153 §3.7): T's last hot shard is gone from core (404),
+/// so the attempt fails for good after its first batches went out, and its revert stops at the
+/// first batch's undo (O's file for that shard gone from the store, core answering 503 for now).
+/// The edge serves the leftover, `reverting`. The revert pending, the failure is retried on the
+/// backoff all the same: once core serves O's file again, a retry finishes the revert, and the
+/// edge is back at O exactly, T refused for good. (A failure for good used to stop every retry,
+/// so the revert never ran again.) Nothing swept the store meanwhile: the revert read O's other
+/// files from it, core asked for none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_for_good_whose_revert_stops_is_retried_until_the_revert_completes() {
+    let knob = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let h = Headroom::start(2, &knob, None, Duration::from_secs(1)).await;
+    let changed = h.changed();
+    let first = changed[0].shard;
+    let base = &h.o.head.shard(first).unwrap().base;
+    let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[base]).unwrap();
+    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    assert!(remove_named(&h.case._d.data, std::slice::from_ref(&file)) > 0);
+    let gone = format!("blobs/{file}");
+    h.case.core.with(|st| st.unavailable.insert(gone.clone()));
+    // O's other files, read from the store when the revert rebuilds O's parts.
+    let others: Vec<String> = changed[1..]
+        .iter()
+        .filter_map(|s| h.o.head.shard(s.shard))
+        .flat_map(|s| {
+            let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[&s.base]).unwrap();
+            m.files
+                .values()
+                .map(|f| format!("blobs/{}", f.blake3))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let gets = |k: &String| h.case.core.with(|st| st.object_gets.get(k).copied().unwrap_or(0));
+    let before: Vec<u32> = others.iter().map(gets).collect();
+    let lost = format!("blobs/{}", changed.last().unwrap().base);
+    let t_id = publish(&h.case.core, &h.t.head, &h.t.blobs);
+    h.case.core.with(|st| st.objects.remove(&lost));
+    let c = h.case.core.set_config(&plan_config(
+        &h.case.up,
+        &[("s", t_id.clone())],
+        &[],
+        h.budget_mib,
+    ));
+    h.case.core.changed(&c);
+    let edge = Arc::clone(&h.case.r.edge);
+    let stopped = || {
+        edge.bundles
+            .executed()
+            .divergences
+            .iter()
+            .any(|d| d.starts_with("the revert stopped"))
+    };
+    assert!(wait_until(T, stopped).await, "{:#?}", edge.bundles.executed());
+    let state = || picket_edge::report::have(&edge).activation.map(|a| a.state);
+    assert_eq!(state(), Some(ActivationState::Reverting), "a leftover");
+    h.case.core.with(|st| st.unavailable.remove(&gone));
+    assert!(
+        wait_until(T, || !events(&h.case.core, "activation_reverted").is_empty()).await,
+        "the retry finishes the revert: {:#?}",
+        edge.bundles.executed()
+    );
+    // The retry goes on with T once the revert completes, fails for good again and reverts in
+    // full: T is refused.
+    assert!(
+        wait_until(T, || state() == Some(ActivationState::Blocked)).await,
+        "{:?}",
+        picket_edge::report::have(&edge).activation
+    );
+    let o_object = h.case.r.edge.active().object_id.clone();
+    assert_ne!(o_object.as_deref(), Some(c.as_str()), "T never went live");
+    h.assert_o(&t_id, "back at O");
+    let asked: Vec<&String> = others
+        .iter()
+        .zip(&before)
+        .filter(|(k, n)| gets(k) > **n)
+        .map(|(k, _)| k)
+        .collect();
+    assert!(asked.is_empty(), "O's files kept in the store: {asked:?}");
+    h.case.r.shutdown().await;
+}
+
+/// A degraded attempt failing for good, whose revert stops (#153 §3.7, §3.9): it adds allow
+/// bundle `x` and publishes the transitional runtime before `s`'s parts swap one by one; `s`'s
+/// last changed shard is gone from core (404), and the revert stops at `s`'s first (O's file for
+/// it gone from the store, core answering 503 for now). The leftover serves `x` and the
+/// transitional runtime, and nothing unloads `x` outside the journal meanwhile (the refused
+/// attempt's clean-up waits until no journal is pending). Once core serves O's file, a retry
+/// finishes the revert, `x` leaving with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_revert_keeps_its_leftover_for_the_journal_to_undo() {
+    let StoppedDegraded {
+        case, o_object, gone, ..
+    } = StoppedDegraded::start(Duration::from_secs(1)).await;
+    let edge = Arc::clone(&case.r.edge);
+    let state = || picket_edge::report::have(&edge).activation.map(|a| a.state);
+    assert_eq!(state(), Some(ActivationState::Reverting), "a leftover");
+    // Past the attempt's own clean-up: the outcome is out once the convergence loop has it.
+    assert!(
+        wait_until(T, || !events(&case.core, "activation_failed").is_empty()).await,
+        "the attempt failed"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        edge.active().bundles.get("x").is_some(),
+        "the leftover keeps x for its journal to undo"
+    );
+    case.core.with(|c| c.unavailable.remove(&gone));
+    assert!(
+        wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
+        "a retry finishes the revert: {:#?}",
+        edge.bundles.executed()
+    );
+    // The retry goes on with T once the revert completes, fails for good again and reverts in
+    // full: T is refused, the edge back at O.
+    assert!(
+        wait_until(T, || state() == Some(ActivationState::Blocked)).await,
+        "{:?}",
+        picket_edge::report::have(&edge).activation
+    );
+    let active = edge.active();
+    assert!(active.bundles.get("x").is_none(), "x leaves with the revert");
+    assert_eq!(active.object_id, o_object);
+    let allow = &active.dns.as_ref().unwrap().profiles["default"].cfg.allow;
+    assert!(allow.is_empty(), "O's allow list serves again: {allow:?}");
+    drop(active);
+    case.r.shutdown().await;
+}
+
+/// A resume of a degraded attempt is degraded too (#153 §3.7: a resume is a normal attempt
+/// unless T's was degraded; #261 item 25): as in
+/// [`a_stopped_revert_keeps_its_leftover_for_the_journal_to_undo`], but core serves `s`'s lost
+/// shard again once the revert has stopped, and O's file stays unavailable. The third revert
+/// that fails raises `recovery_unavailable`, and T resumes from the leftover and completes: one
+/// `activation_unstaged` `after_degraded` for it. (It was planned as a normal attempt, nothing
+/// saying it was degraded.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_of_a_degraded_attempt_is_degraded_too() {
+    let StoppedDegraded {
+        case, c, s_id, lost, ..
+    } = StoppedDegraded::start(Duration::from_millis(200)).await;
+    case.core
+        .with(|st| st.objects.insert(lost.0.clone(), lost.1.clone()));
+    assert!(
+        wait_until(T, || !events(&case.core, "recovery_unavailable").is_empty()).await,
+        "{:#?}",
+        case.r.edge.bundles.executed()
+    );
+    wait_live(&case.r, &c).await;
+    wait_head(&case.r, "s", &s_id).await;
+    let counts = case.r.edge.bundles.counts();
+    assert!(counts.resumes >= 1, "T resumed: {counts:?}");
+    let ev = events_soon(&case.core, "activation_unstaged").await;
+    let after: Vec<&serde_json::Value> = ev.iter().filter(|e| e["reason"] == "after_degraded").collect();
+    assert_eq!(after.len(), 1, "once, for the resume: {ev:#?}");
+    assert_eq!(
+        (after[0]["target"].as_str(), after[0]["leftover_of"].as_str()),
+        (Some(c.as_str()), Some(c.as_str())),
+        "{ev:#?}"
+    );
+    assert!(
+        events(&case.core, "activation_reverted").is_empty(),
+        "nothing went back"
+    );
+    case.r.shutdown().await;
+}
+
+/// A degraded attempt failing for good whose revert stops
+/// ([`a_stopped_revert_keeps_its_leftover_for_the_journal_to_undo`]).
+struct StoppedDegraded {
+    case: PlanCase,
+    /// The object O.
+    o_object: Option<String>,
+    /// The object T.
+    c: String,
+    /// `s`'s head in T.
+    s_id: String,
+    /// O's file for `s`'s first changed shard: gone from the store, core answers 503.
+    gone: String,
+    /// T's manifest of `s`'s last changed shard, gone from core (404), and its bytes.
+    lost: (String, Vec<u8>),
+}
+
+impl StoppedDegraded {
+    /// Runs T until its revert stops, convergence retrying every `retry`.
+    async fn start(retry: Duration) -> Self {
+        use picket_rules::matcher::BundlePurpose;
+        const MIB: u64 = 1 << 20;
+        let so = built("s", BundlePurpose::Block, &spread("s", 5, 200_000), 20_000);
+        let mut lines = spread("s", 6, 200_000);
+        lines.push("||n.demo^".into());
+        let st = built("s", BundlePurpose::Block, &lines, 20_000);
+        let xa = built("x", BundlePurpose::Allow, &["||n.demo^".to_owned()], 1_000);
+        let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| allow_list_config(up, ids, &[], 256);
+        let case = PlanCase::start(&[("s", &so)], &roomy, |t| {
+            step_by_step(t);
+            t.bundles.revert = true;
+            t.convergence.retry_min = retry;
+            t.convergence.retry_max = retry;
+        })
+        .await;
+        let o_object = case.r.edge.active().object_id.clone();
+        let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
+        let budget_mib = (resident + resident / 2).div_ceil(MIB);
+        let tight =
+            move |up: &FakeUpstream, ids: &[(&str, String)]| allow_list_config(up, ids, &["x"], budget_mib);
+        let changed: Vec<&picket_bundle::head::ShardRef> = st
+            .head
+            .shards
+            .iter()
+            .filter(|s| so.head.shard(s.shard).is_none_or(|o| o.base != s.base))
+            .collect();
+        let first = so.head.shard(changed[0].shard).unwrap();
+        let m = picket_bundle::head::Manifest::from_bytes(&so.blobs[&first.base]).unwrap();
+        let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+        assert!(remove_named(&case._d.data, std::slice::from_ref(&file)) > 0);
+        let gone = format!("blobs/{file}");
+        case.core.with(|c| c.unavailable.insert(gone.clone()));
+        let lost = format!("blobs/{}", changed.last().unwrap().base);
+        let ids = vec![
+            ("s", publish(&case.core, &st.head, &st.blobs)),
+            ("x", publish(&case.core, &xa.head, &xa.blobs)),
+        ];
+        let lost_bytes = case.core.with(|c| c.objects.remove(&lost)).unwrap();
+        let c = case.core.set_config(&tight(&case.up, &ids));
+        case.core.changed(&c);
+        let edge = Arc::clone(&case.r.edge);
+        let stopped = || {
+            edge.bundles
+                .executed()
+                .divergences
+                .iter()
+                .any(|d| d.starts_with("the revert stopped"))
+        };
+        assert!(wait_until(T, stopped).await, "{:#?}", edge.bundles.executed());
+        assert!(
+            edge.bundles.executed().outcome.starts_with("degraded"),
+            "{:#?}",
+            edge.bundles.executed()
+        );
+        let s_id = ids[0].1.clone();
+        StoppedDegraded {
+            case,
+            o_object,
+            c,
+            s_id,
+            gone,
+            lost: (lost, lost_bytes),
+        }
+    }
+}
+
+/// A revert with no room for even one step stops at once (#153 §3.7, 15:12): refused at
+/// `budget`, it raises `recovery_unavailable` and publishes nothing, the edge serving the step
+/// state the attempt reached. With the revert's budget its attempt's again (the knob off: the
+/// budget the journal recorded), the next try completes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_without_room_for_a_step_stops_and_completes_within_its_attempts_budget() {
+    let knob = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let pubs = Arc::new(Publications::default());
+    let observer = Arc::clone(&pubs) as Arc<dyn picket_edge::bundles::PublicationObserver>;
+    let h = Headroom::start(2, &knob, Some(observer), Duration::from_millis(300)).await;
+    let forward_before = pubs.forward.load(std::sync::atomic::Ordering::SeqCst);
+    let (t_id, _) = h.offer();
+    assert!(
+        wait_until(T, || !events(&h.case.core, "recovery_unavailable").is_empty()).await,
+        "{:#?}",
+        h.case.r.edge.bundles.executed()
+    );
+    let ev = events(&h.case.core, "recovery_unavailable");
+    assert!(
+        ev[0]["reason"].as_str().unwrap().contains("bundle_budget_mib 1"),
+        "{ev:#?}"
+    );
+    // Counted as published (#261 item 22: the record, read after the event, could be a retry's
+    // by then).
+    assert!(
+        pubs.forward.load(std::sync::atomic::Ordering::SeqCst) > forward_before,
+        "T published steps"
+    );
+    assert_eq!(
+        pubs.reverting.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing undone"
+    );
+    knob.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        wait_until(T, || !events(&h.case.core, "activation_reverted").is_empty()).await,
+        "within T's budget the revert completes: {:#?}",
+        h.case.r.edge.bundles.executed()
+    );
+    assert_eq!(events(&h.case.core, "recovery_unavailable").len(), 1);
+    let _ = t_id;
+    h.case.r.shutdown().await;
+}
+
+/// Counts the publications made while the activation reverts, and the others.
+#[derive(Debug, Default)]
+struct Publications {
+    forward: std::sync::atomic::AtomicUsize,
+    reverting: std::sync::atomic::AtomicUsize,
+}
+
+impl picket_edge::bundles::PublicationObserver for Publications {
+    fn published(&self, edge: &picket_edge::edge::Edge, _: &picket_edge::edge::ActiveState) {
+        // The record names each publication before it goes out: a revert's undoes steps (a
+        // resume's, from the leftover, is forward).
+        let n = if reverts(&edge.bundles.executed()) {
+            &self.reverting
+        } else {
+            &self.forward
+        };
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Holds the attempt's latest publication as a stuck query would, and notes when the revert
+/// publishes.
+#[derive(Debug, Default)]
+struct HeldReader {
+    state: std::sync::Mutex<Option<Arc<picket_edge::edge::ActiveState>>>,
+    reverts: std::sync::Mutex<Vec<std::time::Instant>>,
+}
+
+impl picket_edge::bundles::PublicationObserver for HeldReader {
+    fn published(&self, edge: &picket_edge::edge::Edge, _: &picket_edge::edge::ActiveState) {
+        let reverting = picket_edge::report::have(edge)
+            .activation
+            .is_some_and(|a| a.state == ActivationState::Reverting);
+        if reverting {
+            self.reverts.lock().unwrap().push(std::time::Instant::now());
+        } else {
+            *self.state.lock().unwrap() = Some(edge.active());
+        }
+    }
+}
+
+/// The `wait_freed` deadline of [`StuckQuery`]'s edge.
+const STUCK_WAIT: Duration = Duration::from_secs(2);
+
+/// A revert short of the budget by what a stuck query pins (#153 §3.7): T swaps `s`'s shards step
+/// by step, adds `big` and fails adding `late`. A query holds the state with `big`, so once the
+/// revert's first publication takes `big` out it is still held past the deadline, counted as
+/// lingering, and undoing `s`'s last step doesn't fit beside it, only without it.
+struct StuckQuery {
+    case: PlanCase,
+    reader: Arc<HeldReader>,
+    so: picket_bundle::compile::BuiltBundle,
+    /// O's version of `s`.
+    before: BundleVersion,
+    t_id: String,
+    /// When the revert's first publication went out.
+    first: std::time::Instant,
+}
+
+impl StuckQuery {
+    /// Runs until the revert's first publication.
+    async fn start() -> Self {
+        use picket_rules::matcher::BundlePurpose::Block;
+        let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+        let (so, st) = headroom_pair();
+        let big = built("big", Block, &spread("big", 7, 200_000), 20_000);
+        let late = built("late", Block, &spread("late", 8, 4_000), 1_000);
+        let knob = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let reader = Arc::new(HeldReader::default());
+        let (k, observer) = (Arc::clone(&knob), Arc::clone(&reader));
+        let case = PlanCase::start(&[("s", &so)], &cfg, move |t| {
+            step_by_step(t);
+            t.bundles.wait_freed = STUCK_WAIT;
+            t.bundles.revert_budget_mib = k;
+            t.bundles.observe = Some(observer);
+            t.convergence.retry_min = Duration::from_secs(30);
+            t.convergence.retry_max = Duration::from_secs(30);
+        })
+        .await;
+        let before = case.r.edge.active().bundles.get("s").unwrap().versions();
+        // Room to undo `s`'s steps (1 to 2 MiB over what O holds), not beside `big`.
+        let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
+        let room = u32::try_from((resident + (1 << 20)).div_ceil(1 << 20)).unwrap();
+        assert!(
+            (big.head.shards.iter().map(|s| s.ram).sum::<u64>() >> 20) > 2,
+            "big is bigger than the room"
+        );
+        knob.store(room, std::sync::atomic::Ordering::SeqCst);
+        let held = format!("blobs/{}", late.head.shards[0].base);
+        case.core.with(|c| c.unavailable.insert(held.clone()));
+        let t_id = publish(&case.core, &st.head, &st.blobs);
+        let ids = vec![
+            ("s", t_id.clone()),
+            ("big", publish(&case.core, &big.head, &big.blobs)),
+            ("late", publish(&case.core, &late.head, &late.blobs)),
+        ];
+        // No profile reads `big` or `late`: `s`'s profile isn't tainted, so its shards swap in
+        // tier 2.
+        let c = case
+            .core
+            .set_config(&plan_config(&case.up, &ids, &["big", "late"], 256));
+        case.core.changed(&c);
+        assert!(
+            wait_until(T, || !reader.reverts.lock().unwrap().is_empty()).await,
+            "the failed attempt reverts: {:#?}",
+            case.r.edge.bundles.executed()
+        );
+        let x = case.r.edge.bundles.executed();
+        let first_undo = x.ran.iter().find(|b| b[0].starts_with("revert")).unwrap();
+        assert!(
+            first_undo.len() == 1 && first_undo[0].starts_with("revert add big"),
+            "{x:#?}"
+        );
+        let first = reader.reverts.lock().unwrap()[0];
+        StuckQuery {
+            case,
+            reader,
+            so,
+            before,
+            t_id,
+            first,
+        }
+    }
+
+    /// Waits for the revert's pin wait (#153 §3.7), past `big`'s own deadline: returns when it
+    /// began.
+    async fn pin_wait(&self) -> std::time::Instant {
+        let bundles = &self.case.r.edge.bundles;
+        assert!(
+            wait_until(T, || bundles.pin_wait_since().is_some()).await,
+            "the revert waits for the query: {:#?}",
+            bundles.executed()
+        );
+        let since = bundles.pin_wait_since().unwrap();
+        assert!(since >= self.first + STUCK_WAIT, "past big's own deadline");
+        since
+    }
+}
+
+/// [`StuckQuery`]: past `big`'s own deadline the revert waits one more instead of stopping; the
+/// query ends meanwhile, and it completes without a failed try, to O exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_short_by_what_a_stuck_query_pins_waits_for_it() {
+    let q = StuckQuery::start().await;
+    q.pin_wait().await;
+    assert_eq!(
+        q.reader.reverts.lock().unwrap().len(),
+        1,
+        "the undo after `big`'s waits for the query: {:#?}",
+        q.case.r.edge.bundles.executed()
+    );
+    assert!(events(&q.case.core, "activation_reverted").is_empty());
+    q.reader.state.lock().unwrap().take();
+    assert!(
+        wait_until(T, || !events(&q.case.core, "activation_reverted").is_empty()).await,
+        "the revert goes on once the query ends: {:#?}",
+        q.case.r.edge.bundles.executed()
+    );
+    let counts = q.case.r.edge.bundles.counts();
+    assert_eq!(counts.reverts.failed, 0, "no try failed: {counts:?}");
+    assert!(events(&q.case.core, "recovery_unavailable").is_empty());
+    let active = q.case.r.edge.active();
+    assert!(active.bundles.get("big").is_none(), "big leaves with the revert");
+    let s = active.bundles.get("s").cloned().unwrap();
+    drop(active);
+    assert_o_exactly(&s, &q.before, &q.so.head_blob.id, &q.t_id, "back at O");
+    q.case.r.shutdown().await;
+}
+
+/// [`StuckQuery`] with a query that doesn't end: the revert waits one more deadline, no longer,
+/// then stops (15:12) with nothing more undone, and raises `recovery_unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_short_by_what_a_stuck_query_pins_stops_after_one_more_deadline() {
+    let q = StuckQuery::start().await;
+    let since = q.pin_wait().await;
+    assert!(
+        wait_until(T, || !events(&q.case.core, "recovery_unavailable").is_empty()).await,
+        "{:#?}",
+        q.case.r.edge.bundles.executed()
+    );
+    assert!(since.elapsed() >= STUCK_WAIT, "it waited the whole deadline");
+    let ev = events(&q.case.core, "recovery_unavailable");
+    assert!(
+        ev[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("over bundle_budget_mib"),
+        "{ev:#?}"
+    );
+    let x = q.case.r.edge.bundles.executed();
+    let undone = x.ran.iter().filter(|b| b[0].starts_with("revert")).count();
+    assert_eq!(undone, 1, "only `big`'s undo: {x:#?}");
+    assert_eq!(q.case.r.edge.bundles.counts().reverts.failed, 1);
+    assert!(events(&q.case.core, "activation_reverted").is_empty());
+    q.case.r.shutdown().await;
+}

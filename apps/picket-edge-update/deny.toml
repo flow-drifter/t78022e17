@@ -1,0 +1,46 @@
+# picket-edge-update's dependency allowlist (build-and-test.md §4, "Updater dependencies";
+# security.md §3). The updater runs as root, so its dependencies are JSON, minisign verification
+# and tar.gz unpacking only: no DNS, network, TLS or async code.
+#
+# Checked by scripts/check-updater-deps.sh, which runs cargo-deny's bans check scoped to this
+# crate (`--manifest-path apps/picket-edge-update/Cargo.toml`) with this file as its config.
+# Every crate in the updater's resolved graph, on every target, through normal and build
+# dependencies (dev-dependencies excluded), must appear in `allow` below. The workspace-wide
+# policy (advisories, licences, duplicates, sources) stays in the root deny.toml.
+#
+# One entry per crate, with the reason it is acceptable. Versions come from Cargo.lock.
+# The wrapper fails when this file is missing or `allow`, as TOML parses it, names no crate
+# (commented-out entries don't count): an empty list would make cargo-deny allow every crate.
+
+[graph]
+# No `targets`: every target, so a dependency gated on aarch64 (the gateway) is seen from x86_64.
+exclude-dev = true
+
+[bans]
+# Duplicates and wildcards are the root deny.toml's job; this file is only the allowlist.
+multiple-versions = "allow"
+wildcards = "allow"
+allow = [
+    { crate = "picket-edge-update", reason = "the updater itself" },
+    { crate = "serde", reason = "JSON" },
+    { crate = "serde_core", reason = "JSON (serde's core traits)" },
+    { crate = "serde_derive", reason = "JSON (derive macros; compile time only)" },
+    { crate = "proc-macro2", reason = "serde_derive, compile time only" },
+    { crate = "quote", reason = "serde_derive, compile time only" },
+    { crate = "syn", reason = "serde_derive, compile time only" },
+    { crate = "unicode-ident", reason = "serde_derive, compile time only" },
+    { crate = "serde_json", reason = "JSON" },
+    { crate = "itoa", reason = "serde_json (integer formatting)" },
+    { crate = "memchr", reason = "serde_json (string scanning)" },
+    { crate = "zmij", reason = "serde_json (float formatting)" },
+    { crate = "minisign-verify", reason = "minisign verification (no dependencies of its own)" },
+    { crate = "tar", reason = "tar unpacking (default features off: no xattr)" },
+    { crate = "filetime", reason = "tar" },
+    { crate = "libc", reason = "tar and filetime (bindings only; the updater itself uses std)" },
+    { crate = "cfg-if", reason = "filetime, crc32fast" },
+    { crate = "flate2", reason = "gzip (pure-Rust miniz_oxide backend)" },
+    { crate = "miniz_oxide", reason = "flate2's pure-Rust inflate" },
+    { crate = "adler2", reason = "miniz_oxide (zlib checksums)" },
+    { crate = "simd-adler32", reason = "miniz_oxide (zlib checksums)" },
+    { crate = "crc32fast", reason = "flate2 (gzip checksums)" },
+]

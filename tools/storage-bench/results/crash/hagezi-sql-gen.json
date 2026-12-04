@@ -1,0 +1,80 @@
+{
+  "crash_points": [
+    {
+      "aborted": true,
+      "disk_after_crash": 215785472,
+      "disk_after_recovery": 169607168,
+      "disk_before": 161349632,
+      "point": "ingest-mid",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "failed_runs": 1,
+        "rows_undone": 491,
+        "stale_generation_keys": 0
+      },
+      "recover_ms": 106,
+      "state_restored": true
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 229519360,
+      "disk_after_recovery": 183676928,
+      "disk_before": 161349632,
+      "point": "ingest-before-publish",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "failed_runs": 1,
+        "rows_undone": 4100,
+        "stale_generation_keys": 0
+      },
+      "recover_ms": 195,
+      "state_restored": true
+    },
+    {
+      "disk": 162131968,
+      "ms": 14647,
+      "point": "ingest-uninterrupted"
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 162435072,
+      "disk_after_recovery": 162131968,
+      "disk_before": 162131968,
+      "point": "build-mid",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "failed_runs": 0,
+        "rows_undone": 0,
+        "stale_generation_keys": 0
+      },
+      "recover_ms": 110,
+      "state_restored": true
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 162758656,
+      "disk_after_recovery": 162131968,
+      "disk_before": 162131968,
+      "point": "build-before-publish",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 65379,
+        "failed_runs": 0,
+        "rows_undone": 0,
+        "stale_generation_keys": 0
+      },
+      "recover_ms": 110,
+      "state_restored": true
+    },
+    {
+      "disk": 162217984,
+      "ms": 932,
+      "point": "build-uninterrupted"
+    }
+  ],
+  "layout": "sql-gen",
+  "workload": "hagezi"
+}

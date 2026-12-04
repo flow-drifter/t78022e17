@@ -1,0 +1,92 @@
+# 0040: What DNSSEC assures before and after an answer is served
+
+Issue: #180 (and its comment on retrospective evidence). Related: #173's stale answers
+(decision record 0006 §3).
+
+## Context
+
+Picket has three things that sound alike and assure different things: encrypted upstream
+connections (DoT, DoH), the upstream's DNSSEC validation, and core's audit of logged answers
+(`apps/picket-core/src/dnssec`). Encryption protects the path to the upstream; it says nothing
+about whether that upstream validates. Core's audit runs after the client has the answer. What
+protects an answer before it is served, which paths sit outside that, and what the audit can and
+can't conclude, was written nowhere as one contract.
+
+## Options
+
+(a) Validate on the edge before answering (a validating resolver in the serving path).
+(b) Rely on the upstreams to validate, make the edge preserve their verdict on every path it
+controls (CD, DO, cache, stale serving, retries, hedging), name the paths outside the guarantee,
+and state what the audit's evidence supports.
+
+## Decision
+
+(b). The edge doesn't validate, and claims nothing: AD is clear in every reply (hard rule 6).
+Validation before delivery is the upstream's, and the operator chooses upstreams that validate.
+Picket doesn't check that an upstream validates (there is no setting for it and no probe).
+
+**Before the answer (the edge).** For a query answered from an upstream group:
+
+- **The guarantee is the group's weakest upstream's.** Failover moves a query to the next
+  upstream on a timeout, a transport error or an invalid answer, and a hedge sends it to a second
+  upstream when the first is slow; the first valid answer wins. An answer from an upstream that
+  doesn't validate is as good as any other to the edge, so every upstream of a group must
+  validate for the group to.
+- **A validating upstream's refusal isn't routed around.** Its SERVFAIL for a bogus name is a
+  well-formed answer: the client gets it, and the query doesn't move to another upstream
+  (test `a_validating_upstreams_servfail_is_not_routed_around`).
+- **CD is the client's.** A client that sets CD validates for itself (RFC 6840 §5.9): its CD goes
+  upstream with the query, and the upstream returns data it may judge bogus. That answer is
+  cached and coalesced apart (the cache and coalescing keys carry CD and the upstream DO), so it
+  never reaches a client that left checking on, fresh or stale (test
+  `answers_got_with_cd_never_reach_clients_that_left_checking_on`; coalescing:
+  `coalescing_keys_on_cd_and_upstream_do`).
+- **DO.** Queries to an encrypted group always carry DO=1, so the upstream returns the
+  signatures core's audit checks; a client without DO gets a copy with the DNSSEC records
+  stripped (decision record 0006 §1). A plain (UDP or TCP) group and a forward zone get the
+  client's DO.
+- **Stale answers** (served past their TTL when the group is optimistic or every upstream
+  fails, and an upstream's own EDE 3 or 19 answer) never reach a client that set DO; a client
+  without DO gets them with EDE 3 or 19 (decision record 0006 §3). A stale answer is one the
+  upstream gave earlier for the same CD, so it carries that upstream's verdict, but it may be past
+  its signatures' validity.
+
+**Outside the guarantee** (no upstream validation applies, and core's audit doesn't count them as
+checked): the edge's own answers (local and managed names, private reverse lookups, its own
+SERVFAIL), blocks and rewrites (Picket's answers, unsigned by nature), forward zones (the
+operator's local resolvers, coverage class `forward_zone`), and plain groups (coverage class
+`plain_upstream`: DO follows the client, so there may be nothing to audit). A legitimately
+unsigned answer from a validating upstream is Insecure, never a failure; the cross-check
+(`crosscheck`, off by default) is the only check of unsigned answers.
+
+**After the answer (core's audit).** It detects, it doesn't prevent: a Bogus outcome raises
+`dnssec_bogus` about an answer the client already has. Its conclusions depend on its evidence:
+
+- **Captured answer** (the logged wire is held; counted in `dnssec_coverage` under its
+  outcome). The answer's own
+  records are what the client received; their signatures are checked as of the record's
+  `received_at`. The chain (DNSKEY and DS) is fetched at audit time and checked as of then. So
+  the audit is not a replay of the original chain: a zone that re-signed since still validates,
+  but a key retired since the answer was received leaves a signature no current key covers, and
+  the outcome is Bogus or Indeterminate though the answer validated when received; the alert
+  carries the validator's proof error and the chain answers it used, so an operator can tell.
+  Historical chain data is not kept anywhere.
+- **Fallback** (class `fallback`: the answer is over 4 KiB or missing). Core asks again and validates
+  the fresh answer as of now: it says what the name resolves to now, not what the client got.
+- **An upstream SERVFAIL**: core's own query, never retried, tells a bogus name from an
+  upstream failure.
+- **Vantage point.** Chain and fallback queries go over DoH to an edge listener on the
+  `dnssec-validator` profile, so they see what that edge's upstream group returns, with DO=1 and
+  CD=1 (the upstream returns data it judges bogus, for core to judge). Moving the resolver path
+  into core would change that vantage point; this contract holds whichever path it takes, and the
+  path must stay named in the alert (`details.validator_group`).
+
+## Consequences
+
+- Operators read "encrypted" as a property of the path only; a group's DNSSEC protection is a
+  property of its upstreams, which Picket doesn't verify. Coverage per class is visible in
+  `dnssec_coverage{edge, class, outcome}`.
+- Honouring CD is not a defect and stays; what the edge guarantees is that a CD answer stays with
+  CD clients.
+- Not built (follow-ups for the owner): an upstream self-test that asks a known-bogus name to show
+  whether an upstream validates; keeping historical chain data for captured audits.

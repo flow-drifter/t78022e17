@@ -1,0 +1,27 @@
+# The fuzzing canary (#159, docs/decisions/0011-fuzz-execution.md): one target with a crash
+# planted behind an eight-byte comparison. `scripts/fuzz.sh canary` builds it with the same
+# flags as every other fuzz target and fails unless libFuzzer finds the crash within its time
+# limit, so a rustc release that stops honouring the coverage flags fails loudly instead of
+# leaving every campaign blind. It tests no Picket code and is not part of the campaigns.
+[package]
+name = "picket-fuzz-canary"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace; the main workspace doesn't build it.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "planted"
+path = "fuzz_targets/planted.rs"
+test = false
+doc = false
+bench = false

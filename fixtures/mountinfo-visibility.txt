@@ -1,0 +1,75 @@
+# Shared `/proc/<pid>/mountinfo` visibility test vectors executed by both
+# `picket-edge-update::hostinfo` and `picket-edge::storage` to keep mount-tree
+# overmount semantics in lockstep.
+#
+# Format: blocks separated by `===` lines.
+#   name: <case name>
+#   query: <path> => <expected dev or NONE>
+#   ---
+#   <mountinfo lines>
+
+name: standard overmount hides older mount and its child
+query: /volume1 => 259:3
+query: /volume1/.srv => 259:3
+---
+22 1 179:2 / / rw - ext4 /dev/root rw
+30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw
+40 22 259:1 / /volume1 rw - ext4 /dev/nvme0n1p1 rw
+41 40 259:2 / /volume1/.srv rw - ext4 /dev/nvme0n1p2 rw
+50 40 259:3 / /volume1 rw - ext4 /dev/nvme1n1p1 rw
+===
+name: visible child mounted beneath an overmount wins
+query: /volume1 => 259:3
+query: /volume1/.srv => 259:4
+---
+22 1 179:2 / / rw - ext4 /dev/root rw
+40 22 259:1 / /volume1 rw - ext4 /dev/nvme0n1p1 rw
+41 40 259:2 / /volume1/.srv rw - ext4 /dev/nvme0n1p2 rw
+50 40 259:3 / /volume1 rw - ext4 /dev/nvme1n1p1 rw
+51 50 259:4 / /volume1/.srv rw - ext4 /dev/nvme1n1p2 rw
+===
+name: linux 6.8 recycled lower mnt_id overmount listed before parent
+query: /volume1 => 259:3
+query: /volume1/.srv => 259:3
+---
+22 1 179:2 / / rw - ext4 /dev/root rw
+30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw
+45 100 259:3 / /volume1 rw - ext4 /dev/nvme1n1p1 rw
+100 22 259:1 / /volume1 rw - ext4 /dev/nvme0n1p1 rw
+101 100 259:2 / /volume1/.srv rw - ext4 /dev/nvme0n1p2 rw
+===
+name: hidden child listed after visible child at same path cannot shadow it
+query: /volume1 => 259:3
+query: /volume1/.srv => 259:4
+---
+22 1 179:2 / / rw - ext4 /dev/root rw
+12 50 259:4 / /volume1/.srv rw - ext4 /dev/nvme1n1p2 rw
+40 22 259:1 / /volume1 rw - ext4 /dev/nvme0n1p1 rw
+50 40 259:3 / /volume1 rw - ext4 /dev/nvme1n1p1 rw
+99 40 259:2 / /volume1/.srv rw - ext4 /dev/nvme0n1p2 rw
+===
+name: stacked triple overmount hides all lower layers and their children
+query: /volume1 => 259:5
+query: /volume1/.srv => 259:5
+---
+22 1 179:2 / / rw - ext4 /dev/root rw
+40 22 259:1 / /volume1 rw - ext4 /dev/nvme0n1p1 rw
+41 40 259:2 / /volume1/.srv rw - ext4 /dev/nvme0n1p2 rw
+50 40 259:3 / /volume1 rw - ext4 /dev/nvme1n1p1 rw
+51 50 259:4 / /volume1/.srv rw - ext4 /dev/nvme1n1p2 rw
+60 50 259:5 / /volume1 rw - ext4 /dev/nvme2n1p1 rw
+===
+name: initramfs self-parent root overmount stays visible
+query: / => 179:2
+query: /data => 179:5
+---
+1 1 0:2 / / rw - rootfs rootfs rw
+22 1 179:2 / / rw - ext4 /dev/root rw
+30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw
+===
+name: malformed parent cycle hides cyclic entries without looping
+query: /volume1 => 179:2
+---
+22 1 179:2 / / rw - ext4 /dev/root rw
+40 50 259:1 / /volume1 rw - ext4 /dev/nvme0n1p1 rw
+50 40 259:2 / /volume1 rw - ext4 /dev/nvme1n1p1 rw

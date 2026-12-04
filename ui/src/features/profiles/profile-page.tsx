@@ -1,0 +1,258 @@
+import { QueryPreview } from "@/features/preview/query-preview";
+// One profile (DESIGN §3 object page): Overview, Protection, Settings and History. Protection and
+// Settings edit one draft, held above the tabs, so a tab switch keeps it; while it holds unsaved
+// changes the Save bar and what saving changes are on every tab, and each tab says when it holds
+// unsaved changes or problems.
+import * as React from "react";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { CopyIcon, Trash2Icon } from "lucide-react";
+import { AttentionCallout } from "@/components/patterns/attention";
+import { FormShell } from "@/components/patterns/form-shell";
+import { ConfirmImpact } from "@/components/patterns/impact";
+import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
+import { Explain, PageHeader, Panel } from "@/components/patterns/page";
+import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
+import { LoadingState, QueryView } from "@/components/patterns/states";
+import { StatusBadge } from "@/components/patterns/status";
+import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
+import { SafeText } from "@/components/patterns/text";
+import { Button } from "@/components/ui/button";
+import { useDeleteEntity, useEntity } from "@/api/queries";
+import type { ProfileDef } from "@/api/types";
+import { endFollow } from "@/features/rollout/follow";
+import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { profileFollowKey, useReach } from "./data";
+import { ProfileHistory } from "./history";
+import { ProfileImpact } from "./impact";
+import { FIELDS, bodyOf, copyOf, fieldOf } from "./model";
+import { ProfileOverview } from "./overview";
+import { useProfileForm, type ProfileFormApi } from "./profile-form";
+import { PROFILES_FOLLOW } from "./profiles-page";
+import { ProtectionFields } from "./protection-fields";
+import type { NewProfileSearch } from "./search";
+import { AdvancedFields, BasicsFields } from "./settings-fields";
+
+const TAB_IDS = [{ id: "overview", label: "Overview" }, { id: "protection", label: "Protection" }, { id: "settings", label: "Settings" }, { id: "history", label: "History" }] as const;
+
+/** A tab's label with what it holds: problems first, else unsaved changes. */
+const marked = (name: string, m: { dirty: boolean; errors: number }) => (m.errors > 0 ? `${name} · ${m.errors} ${m.errors === 1 ? "problem" : "problems"}` : m.dirty ? `${name} · unsaved` : name);
+
+/** What core warned about on the last save: the profile was saved, and may not do what is meant. */
+function SaveWarnings({ api }: { api: ProfileFormApi }) {
+  if (api.warnings.length === 0) return null;
+  return (
+    <AttentionCallout
+      item={{
+        tone: "attention",
+        title: api.warnings.length === 1 ? "Saved, with a warning from core" : `Saved, with ${api.warnings.length} warnings from core`,
+        effect: api.warnings
+          .map((w) => {
+            const f = w.field ? fieldOf(w.field) : null;
+            return `${f ? `${FIELDS[f].label}: ` : ""}${w.message}`;
+          })
+          .join(" · "),
+      }}
+    />
+  );
+}
+
+/** Deleting a profile, or why it cannot be deleted: core refuses while something still names it. */
+function DeleteProfile({ profile, api }: { profile: ProfileDef; api: ProfileFormApi }) {
+  const id = profile.id ?? "";
+  const navigate = useNavigate();
+  const { reach, failed, defaultProfile } = useReach(id);
+  const edges = useEdgeStatuses();
+  const remove = useDeleteEntity("profiles");
+  const removal = useOutcome();
+  const [confirming, setConfirming] = React.useState(false);
+  let body: React.ReactNode;
+  if (profile.system) body = <Explain>Picket made this profile and needs it: a system profile cannot be deleted.</Explain>;
+  else if (!reach) body = <Explain>{failed ? "Whether anything still uses this profile could not be read. Core refuses the delete if a client entry assigns it or it is the default." : "Checking what uses this profile…"}</Explain>;
+  else if (reach.isDefault || reach.entries.length > 0)
+    body = (
+      <div className="space-y-1.5 text-body">
+        <p>Core refuses to delete a profile that is still named. Change these first:</p>
+        <ul className="list-disc space-y-0.5 pl-5">
+          {reach.isDefault && (
+            <li>
+              It is the default profile ({defaultProfile}).{" "}
+              <Link to="/devices" search={{ tab: "clients" }} className="underline underline-offset-2">
+                Choose another default
+              </Link>
+              .
+            </li>
+          )}
+          {reach.entries.map((c) => (
+            <li key={c.name}>
+              The client entry{" "}
+              <Link to="/clients/$clientName" params={{ clientName: c.name ?? "" }} className="underline underline-offset-2">
+                <SafeText>{c.name}</SafeText>
+              </Link>{" "}
+              assigns it.
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  else
+    body = (
+      <div className="space-y-2">
+        <Explain>No client entry assigns this profile and it is not the default, so core accepts deleting it.</Explain>
+        <Button type="button" variant="outline" className="text-critical-foreground" onClick={() => setConfirming(true)} disabled={removal.busy}>
+          <Trash2Icon /> Delete profile
+        </Button>
+      </div>
+    );
+  return (
+    <Panel title="Delete this profile">
+      {body}
+      <OutcomeNote outcome={removal.outcome} onDismiss={removal.clear} className="mt-3" />
+      <ConfirmImpact
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={`Delete the profile ${profile.name || id}?`}
+        effect="A device set up with this profile's DoH URL or DoT name is refused at that address afterwards; which devices use those is not known here. Its queries already in the query log stay until retention removes them."
+        consumers={{ state: "known", items: [] }}
+        none="No client entry assigns it and it is not the default profile."
+        confirmLabel="Delete profile"
+        destructive
+        onConfirm={() => {
+          followConfigChange(PROFILES_FOLLOW, `Profile ${id} deleted`, edges);
+          void removal.run({ doing: "Deleting the profile…", done: "Profile deleted", failed: "The profile was not deleted" }, () => remove.mutateAsync(id)).then((ok) => {
+            if (ok === undefined) {
+              endFollow(PROFILES_FOLLOW);
+              return;
+            }
+            api.guard.allowNext();
+            void navigate({ to: "/profiles" });
+          });
+        }}
+      />
+    </Panel>
+  );
+}
+
+function ProfileBody({ profile }: { profile: ProfileDef }) {
+  const id = profile.id ?? "";
+  const tab = useTab(TAB_IDS);
+  const api = useProfileForm({ saved: profile, onSaved: () => undefined, tab });
+  const tabs = [
+    TAB_IDS[0],
+    { id: "protection", label: marked("Protection", api.marks.protection) },
+    { id: "settings", label: marked("Settings", api.marks.settings) },
+    TAB_IDS[3],
+  ] as const;
+  const panel = (
+    <div {...tabPanelProps(tab)} className="space-y-4 outline-none">
+      {tab === "overview" && <ProfileOverview profile={profile} dirty={api.form.dirty} />}
+      {tab === "protection" && <ProtectionFields api={api} />}
+      {tab === "settings" && (
+        <>
+          <BasicsFields api={api} />
+          <AdvancedFields api={api} />
+          <DeleteProfile profile={profile} api={api} />
+        </>
+      )}
+      {tab === "history" && <ProfileHistory profileId={id} />}
+    </div>
+  );
+  // The form's frame (problems, the choice after a change elsewhere, the save bar) is on the two
+  // tabs that edit, and on the others for as long as there is something of the form's to show:
+  // a tab that only reads has no Save button under it.
+  const editing = tab === "protection" || tab === "settings";
+  const framed = editing || api.form.dirty || api.form.conflict !== null || api.form.submitting || api.form.failure !== null || Object.keys(api.form.errors).length > 0;
+  return (
+    // A problem's link in the form's summary is caught here: its field may be on another tab.
+    <div className="space-y-4" onClickCapture={api.onProblemLink}>
+      <ConfigRollout followKey={profileFollowKey(id)} title="This profile's way to the edges" />
+      <SaveWarnings api={api} />
+      <ObjectTabs tabs={tabs} value={tab} label="Profile" />
+      {framed ? (
+        <FormShell form={api.form} label="Edit profile" labels={api.labels} unshown={api.unshown} saveLabel="Save profile" guard={api.guard}>
+          {panel}
+          {api.form.dirty && <ProfileImpact profileId={id} savedProfile={profile} saved={api.savedValues} draft={api.v} creating={false} />}
+        </FormShell>
+      ) : (
+        panel
+      )}
+      <QueryPreview profile={id} proposedChange={api.form.dirty ? { kind: "profile", id, op: "put", body: bodyOf(api.v, profile) } : undefined} />
+      {api.dialogs}
+    </div>
+  );
+}
+
+export function ProfilePage() {
+  const { profileId = "" } = useParams({ strict: false });
+  const profile = useEntity("profiles", profileId);
+  const { defaultProfile } = useReach(profileId);
+  const p = profile.data;
+  return (
+    <div className="mx-auto max-w-4xl space-y-4">
+      <PageHeader
+        title={<SafeText>{p?.name || profileId}</SafeText>}
+        documentTitle={p?.name || profileId}
+        crumbs={[{ label: "Profiles", to: "/profiles" }, { label: <SafeText>{p?.name || profileId}</SafeText> }]}
+        badges={
+          <PairBadges>
+            <PairBadge k="Profile id" mono>
+              {profileId}
+            </PairBadge>
+            {defaultProfile === profileId && <StatusBadge tone="info">Default profile</StatusBadge>}
+            {p?.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
+          </PairBadges>
+        }
+        description="The protection its devices get: what it blocks and allows with, what is on trial, which lookups it asks, and how it answers."
+        actions={
+          <Button asChild variant="outline">
+            <Link to="/new/profile" search={{ from: profileId }}>
+              <CopyIcon /> Duplicate
+            </Link>
+          </Button>
+        }
+      />
+      <QueryView query={profile} what="The profile" rows={8}>
+        {(saved) => <ProfileBody key={saved.id} profile={saved} />}
+      </QueryView>
+    </div>
+  );
+}
+
+function NewProfileForm({ initial }: { initial?: Partial<ProfileDef> }) {
+  const navigate = useNavigate();
+  const api = useProfileForm({ initial, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
+  return (
+    <div className="space-y-4" onClickCapture={api.onProblemLink}>
+      <FormShell form={api.form} label="New profile" labels={api.labels} unshown={api.unshown} saveLabel="Create profile" savingLabel="Creating…" guard={api.guard}>
+        <BasicsFields api={api} />
+        <ProtectionFields api={api} />
+        <AdvancedFields api={api} />
+        <ProfileImpact profileId="" saved={api.savedValues} draft={api.v} creating />
+      </FormShell>
+      {api.dialogs}
+    </div>
+  );
+}
+
+export function NewProfilePage() {
+  const search: NewProfileSearch = useSearch({ strict: false });
+  const source = useEntity("profiles", search.from);
+  // The form starts from the copied profile once it is read; one that cannot be read starts empty.
+  const waiting = !!search.from && source.data === undefined && !source.error;
+  const initial = React.useMemo(() => (source.data ? copyOf(source.data) : undefined), [source.data]);
+  return (
+    <div className="mx-auto max-w-4xl space-y-4">
+      <PageHeader
+        title="New profile"
+        crumbs={[{ label: "Profiles", to: "/profiles" }, { label: "New profile" }]}
+        description="A profile is the protection a set of devices gets. It reaches no device until a client entry assigns it, it is made the default, or a device uses its DoH URL or DoT name."
+      />
+      {source.data && (
+        <Explain>
+          Started as a copy of <SafeText>{source.data.name || source.data.id}</SafeText>: everything but its name and id. The two profiles are separate from here on.
+        </Explain>
+      )}
+      {search.from && source.error && !source.data ? <Explain>The profile to copy could not be read, so the form starts empty.</Explain> : null}
+      {waiting ? <LoadingState rows={6} /> : <NewProfileForm key={source.data?.id ?? ""} initial={initial} />}
+    </div>
+  );
+}

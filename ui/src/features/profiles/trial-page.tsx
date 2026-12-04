@@ -1,0 +1,480 @@
+// One bundle on trial in one profile (DESIGN §11 area 2, journey 5): what it would have blocked,
+// for whom, how far those figures can be trusted, and the decision to keep observing, stop, or
+// enforce it for the whole profile.
+import * as React from "react";
+import { Link, useParams, useSearch } from "@tanstack/react-router";
+import { MetricPanel } from "@/components/charts/metric-panel";
+import { AttentionCallout } from "@/components/patterns/attention";
+import { CollectionTable, type Column } from "@/components/patterns/collection";
+import { type DataValue, Value } from "@/components/patterns/data-state";
+import { ConfirmImpact } from "@/components/patterns/impact";
+import { useInvestigation } from "@/components/patterns/investigation";
+import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
+import { Empty, Explain, Figure, PageHeader, Panel } from "@/components/patterns/page";
+import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
+import { EdgeSelector } from "@/components/patterns/scope";
+import { QueryView } from "@/components/patterns/states";
+import { ModeBadge, StatusBadge, StatusText } from "@/components/patterns/status";
+import { SafeText } from "@/components/patterns/text";
+import { TimeRangeBar } from "@/components/patterns/time-range";
+import { Button } from "@/components/ui/button";
+import { errorMessage } from "@/api/errors";
+import { StaleEntity, useBundleStatuses, useEntity, useSaveEntity } from "@/api/queries";
+import type { ProfileDef, TrialResults } from "@/api/types";
+import { formatNumber, formatTime } from "@/lib/format";
+import { MATCH_ROLE, QUERY_LOG, label } from "@/lib/terms";
+import { escapeControl } from "@/lib/text";
+import { describeRange } from "@/lib/time-range";
+import { useSeenDevices } from "@/features/devices/devices-page";
+import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
+import { stageText } from "@/features/queries/reason";
+import { endFollow } from "@/features/rollout/follow";
+import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { CHANGES_READ, TRIAL_SERIES, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
+import { endpointLine, reachConsumers, reachLines } from "./impact";
+import { TRIAL_FACTS, awaitingFirstBuild, enforceTrial, stopTrial, trialCoverage, trialDevices, trialNames, trialStart, trialTotal, unknownLimits } from "./model";
+import type { TrialSearch } from "./search";
+
+type TrialName = TrialResults["names"][number];
+type TrialDevice = TrialResults["devices"][number];
+
+/** When the trial began, as far as the configuration journal's newest rows tell. */
+function useTrialSince(profileId: string, bundleId: string): string {
+  const changes = useNewestChanges(profileId);
+  if (!changes.data) return changes.error ? "Not known: the change journal could not be read" : "Reading…";
+  const start = trialStart(changes.data.items, profileId, bundleId, !changes.data.next_cursor);
+  return start.known ? formatTime(start.at) : `Not known: its start is not among the profile's last ${CHANGES_READ} recorded changes`;
+}
+
+/** The decision (journey 5): keep observing, stop, or enforce for the whole profile. */
+function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId: string; onTrial: boolean }) {
+  const id = profile.id ?? "";
+  const save = useSaveEntity("profiles");
+  const fresh = useEntity("profiles", id);
+  const edges = useEdgeStatuses();
+  const { reach, failed } = useReach(id);
+  const action = useOutcome();
+  const [asking, setAsking] = React.useState<"enforce" | "stop" | null>(null);
+  // The profile changed between this page's read and the confirmation: it is read again and the question asked again.
+  const [changed, setChanged] = React.useState(false);
+  const run = async (what: "enforce" | "stop") => {
+    const next = what === "enforce" ? enforceTrial(profile, bundleId) : stopTrial(profile, bundleId);
+    if (!next) return;
+    const key = profileFollowKey(id);
+    followConfigChange(key, what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, edges);
+    setChanged(false);
+    const stale =
+      (await action.run(
+        what === "enforce"
+          ? { doing: "Enforcing…", done: `${bundleId} now blocks for this profile`, failed: "Not enforced" }
+          : { doing: "Stopping the trial…", done: `The trial of ${bundleId} is stopped`, failed: "The trial was not stopped" },
+        async () => {
+          try {
+            // Sent only while the profile is still the one this page showed: never merged here.
+            await save.mutateAsync({ id, body: next, base: profile });
+            return false;
+          } catch (e) {
+            endFollow(key);
+            if (!(e instanceof StaleEntity)) throw e;
+            return true;
+          }
+        },
+      )) === true;
+    if (!stale) return;
+    // Changed elsewhere since this page read it: nothing was saved. Read it again and ask again.
+    action.clear();
+    setChanged(true);
+    const again = await fresh.refetch();
+    if ((again.data?.trial_bundles ?? []).includes(bundleId)) setAsking(what);
+  };
+  const changedNote = changed ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
+  const who = reach ? reachLines(reach) : [failed ? "Who gets this profile could not be read." : "Who gets this profile is still being read."];
+  return (
+    <Panel title="Decide" description="A trial runs until you stop it or enforce the bundle. Nothing here changes a reply until you confirm.">
+      <div className="space-y-3">
+        {!onTrial ? (
+          <Explain>
+            {(profile.block ?? []).includes(bundleId)
+              ? "This bundle is enforced in this profile now: it blocks. What is shown above is what its trial counted while it ran."
+              : "This bundle is not on trial in this profile now. What is shown above is what an earlier trial counted, while the query log still holds it."}
+          </Explain>
+        ) : (
+          <>
+            <ul className="list-disc space-y-1 pl-5 text-body">
+              <li>
+                <span className="font-medium">Keep observing.</span> Do nothing: the trial goes on counting.
+              </li>
+              <li>
+                <span className="font-medium">Stop the trial.</span> Core stops checking. No reply changes, and the results counted so far stay until the query log&apos;s retention removes them.
+              </li>
+              <li>
+                <span className="font-medium">Enforce.</span> The bundle moves to the end of the profile&apos;s block list. Names it matches are then blocked for every device that gets this profile, not only the devices listed above.
+              </li>
+            </ul>
+            <p className="text-small text-muted-foreground">{who.join(" ")}</p>
+            {changed && (
+              <p role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
+                The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again: check the page, then decide again.
+              </p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" onClick={() => setAsking("enforce")} disabled={action.busy}>
+                Enforce…
+              </Button>
+              <Button type="button" variant="outline" onClick={() => setAsking("stop")} disabled={action.busy}>
+                Stop trial…
+              </Button>
+            </div>
+          </>
+        )}
+        <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
+        <p className="flex flex-wrap gap-x-4 gap-y-1 text-small">
+          <Link to="/bundles/$bundleId" params={{ bundleId }} search={{ tab: "findings" }} className="underline underline-offset-2">
+            The bundle&apos;s list safety check findings
+          </Link>
+          <Link to="/bundles/$bundleId" params={{ bundleId }} className="underline underline-offset-2">
+            The bundle and its delivery to edges
+          </Link>
+          <Link to="/profiles/$profileId" params={{ profileId: id }} search={{ tab: "protection" }} className="underline underline-offset-2">
+            The profile&apos;s protection
+          </Link>
+        </p>
+      </div>
+      <ConfirmImpact
+        open={asking === "enforce"}
+        onOpenChange={(o) => !o && setAsking(null)}
+        title={`Enforce ${bundleId} for the whole profile ${profile.name || id}?`}
+        effect={`${changedNote}The bundle leaves the trial list and joins the end of the block list. Names it matches are blocked for every device that gets this profile, once the edges apply the change. ${endpointLine(reach?.endpoint)}`}
+        consumers={reachConsumers(reach, failed, "names the bundle matches are blocked")}
+        none="No client entry assigns this profile and no seen device gets it by the default."
+        confirmLabel="Enforce for the whole profile"
+        onConfirm={() => {
+          setAsking(null);
+          void run("enforce");
+        }}
+      />
+      <ConfirmImpact
+        open={asking === "stop"}
+        onOpenChange={(o) => !o && setAsking(null)}
+        title={`Stop the trial of ${bundleId} in ${profile.name || id}?`}
+        effect={`${changedNote}Core stops checking this profile's queries against the bundle. The results counted so far stay until the query log's retention removes them. A trial started again later counts from then; it does not look back.`}
+        consumers={{ state: "known", items: [] }}
+        none="No device is affected: a trial changes no reply, and neither does stopping it."
+        confirmLabel="Stop trial"
+        onConfirm={() => {
+          setAsking(null);
+          void run("stop");
+        }}
+      />
+    </Panel>
+  );
+}
+
+export function TrialPage() {
+  const { profileId = "", bundleId = "" } = useParams({ strict: false });
+  const search: TrialSearch & { from?: string; to?: string; range?: string } = useSearch({ strict: false });
+  // Core's trial read takes a preset window ending now and nothing else (API-NEEDS A-1).
+  const inv = useInvestigation({ sources: ["logs", "metrics"], windowsOnly: true });
+  const window = inv.window ?? "24h";
+  const profile = useEntity("profiles", profileId);
+  const results = useTrialResults(profileId, bundleId, window, inv.edge, inv.refetchInterval);
+  const counts = useTrialCounts(window, inv.edge);
+  const statuses = useBundleStatuses();
+  const devices = useSeenDevices();
+  const since = useTrialSince(profileId, bundleId);
+  const { reach } = useReach(profileId);
+  const p = profile.data;
+  const onTrial = (p?.trial_bundles ?? []).includes(bundleId);
+  const waiting = onTrial && awaitingFirstBuild(bundleId, statuses.data) === true;
+  const coverage = p ? trialCoverage(p.query_log ?? "all") : null;
+  const links = inv.linkSearch({ profile: profileId });
+  const rangeWords = describeRange(inv.range, inv.zone);
+  const substituted = (search.from !== undefined && search.to !== undefined) || (search.range !== undefined && search.range !== inv.window);
+
+  // The total: core's count over the logged records, cut at a known limit; while that cannot be
+  // read, the same count from the metric, which is binned and has no detail.
+  const fromMetric = trialCount(counts.data?.series, profileId, bundleId);
+  const total: DataValue = waiting
+    ? { state: "no_data", why: "The bundle has no built version yet, so nothing has been checked against it." }
+    : results.data
+      ? trialTotal(results.data.total)
+      : fromMetric !== null && results.error
+        ? { state: "ok", value: fromMetric }
+        : results.error
+          ? { state: "unavailable", why: errorMessage(results.error) }
+          : { state: "loading" };
+  const totalHint = waiting
+    ? "Waiting for the bundle's first build"
+    : !results.data && results.error && fromMetric !== null
+      ? `${rangeWords} · from the metric, because the detailed results could not be read`
+      : `${rangeWords}${inv.edge === "all" ? "" : " · one edge"}`;
+
+  const labelOf = (key: string) => {
+    const d = devices.data?.items.find((x) => x.key === key);
+    return d ? deviceLabel(d) : key;
+  };
+  const nameColumns: Column<TrialName>[] = [
+    {
+      id: "name",
+      header: "Name",
+      priority: "primary",
+      cell: (n) => (
+        <Link to="/queries" search={{ ...links, name: n.name, match: "exact" }} className="font-mono text-small break-all underline underline-offset-2" aria-label={`All queries for ${escapeControl(n.name)} under this profile`}>
+          {escapeControl(n.name)}
+        </Link>
+      ),
+    },
+    { id: "count", header: "Would have blocked", priority: "status", align: "right", sort: (a, b) => a.count - b.count, cell: (n) => <span className="tabular-nums">{formatNumber(n.count)}</span> },
+    { id: "stage", header: "First matched in", priority: "detail", from: "md", cell: (n) => stageText(n.stage ?? undefined) },
+    {
+      id: "rules",
+      header: "Matching rules",
+      priority: "detail",
+      from: "lg",
+      cell: (n) =>
+        n.matches.length === 0 ? (
+          <span className="text-muted-foreground">Not reported</span>
+        ) : (
+          <ul className="space-y-0.5">
+            {n.matches.map((m, i) => (
+              <li key={i} className="text-small">
+                <Link to="/feeds/$feedId" params={{ feedId: m.feed }} className="underline underline-offset-2">
+                  <SafeText>{m.feed}</SafeText>
+                </Link>
+                : <SafeText mono>{m.rule}</SafeText> <span className="text-muted-foreground">({label(MATCH_ROLE, m.role)})</span>
+              </li>
+            ))}
+          </ul>
+        ),
+    },
+  ];
+  const deviceColumns: Column<TrialDevice>[] = [
+    {
+      id: "device",
+      header: "Device",
+      priority: "primary",
+      cell: (d) => {
+        // A record with neither a device nor a source address: there is nothing to open.
+        if (d.key === "") return <span className="text-muted-foreground">No device or source address recorded</span>;
+        const address = sourceAddressOf(d.key);
+        const shown = labelOf(d.key);
+        return (
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            {/* An address key is a device's key too (core lists the device under it): its page is the device's. */}
+            <Link to="/devices/$deviceKey" params={{ deviceKey: d.key }} search={{ range: links.range, edge: links.edge }} className="underline underline-offset-2">
+              <SafeText>{shown}</SafeText>
+            </Link>
+            {address !== null && (
+              <span className="text-small text-muted-foreground">
+                {shown === address ? "Source address: the edges did not identify the device" : <>Source address {escapeControl(address)}: the edges did not identify the device</>}
+              </span>
+            )}
+            {search.device === d.key && <StatusText tone="info">The device you came from</StatusText>}
+          </span>
+        );
+      },
+    },
+    { id: "count", header: "Would have blocked", priority: "status", align: "right", sort: (a, b) => a.count - b.count, cell: (d) => <span className="tabular-nums">{formatNumber(d.count)}</span> },
+    {
+      id: "queries",
+      header: "Queries",
+      headerHidden: true,
+      priority: "action",
+      cell: (d) => {
+        if (d.key === "") return null;
+        // By the device's key, an address key included: core matches the key `/devices` lists (A-60).
+        return (
+          <Link to="/queries" search={{ ...links, device: d.key }} className="text-small underline underline-offset-2" aria-label={`All queries of ${escapeControl(labelOf(d.key))} under this profile`}>
+            All its queries
+          </Link>
+        );
+      },
+    },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title={
+          <span>
+            Trial of <SafeText mono>{bundleId}</SafeText>
+          </span>
+        }
+        documentTitle={`Trial of ${bundleId} in ${profileId}`}
+        crumbs={[
+          { label: "Profiles", to: "/profiles" },
+          { label: <SafeText>{p?.name || profileId}</SafeText>, to: "/profiles/$profileId", params: { profileId }, search: { tab: "protection" } },
+          { label: <>Trial of {escapeControl(bundleId)}</> },
+        ]}
+        badges={
+          <PairBadges>
+            {/* What the bundle does in this profile now: a trial that was enforced no longer observes. */}
+            {p && (onTrial ? <ModeBadge mode="observing" /> : (p.block ?? []).includes(bundleId) ? <ModeBadge mode="enforcing" /> : <StatusBadge>Not on trial</StatusBadge>)}
+            <PairBadge k="Profile" to="/profiles/$profileId" params={{ profileId }} mono>
+              {profileId}
+            </PairBadge>
+            <PairBadge k="Bundle" to="/bundles/$bundleId" params={{ bundleId }} mono>
+              {bundleId}
+            </PairBadge>
+          </PairBadges>
+        }
+        description="What this block bundle would have blocked for the devices that get this profile, had it been enforced. A trial changes no reply."
+      />
+      <ConfigRollout followKey={profileFollowKey(profileId)} title="This profile's way to the edges" />
+
+      {search.device && (
+        <AttentionCallout
+          item={{
+            tone: "info",
+            title: `You came here from the device ${escapeControl(labelOf(search.device))}`,
+            effect: `A trial, and enforcing it, cover the whole profile, not this device alone.${reach ? ` ${reachLines(reach)[0]}` : ""}`,
+            next: results.data
+              ? results.data.devices.some((d) => d.key === search.device)
+                ? "It is marked in the list of devices below."
+                : "It is not in the list of devices below: it had no match in this time range, or the list was cut before it."
+              : undefined,
+          }}
+        />
+      )}
+      {p && !onTrial && (
+        <AttentionCallout
+          item={{
+            tone: "info",
+            title: (p.block ?? []).includes(bundleId) ? "This bundle is enforced in this profile now" : "This bundle is not on trial in this profile now",
+            effect: "The figures below are what a trial counted while it ran, for as long as the query log keeps them. Nothing new is being counted.",
+          }}
+        />
+      )}
+      {waiting && (
+        <AttentionCallout
+          item={{
+            tone: "attention",
+            title: "Waiting for the bundle's first build",
+            effect: "The bundle has no built version yet, so no query has been checked against it. The figures stay empty, not zero, until it has one.",
+            next: "Core checks the queries that waited once the bundle is built, while the query log still holds them.",
+            action: {
+              label: "Open the bundle",
+              link: (c, cls) => (
+                <Link to="/bundles/$bundleId" params={{ bundleId }} className={cls}>
+                  {c}
+                </Link>
+              ),
+            },
+          }}
+        />
+      )}
+      {onTrial && coverage && coverage.tone !== "ok" && (
+        <AttentionCallout
+          item={{
+            tone: coverage.tone === "critical" ? "critical" : "attention",
+            title: `Query log is ${label(QUERY_LOG, p?.query_log ?? "all")}`,
+            effect: coverage.text,
+            action: {
+              label: "Open the profile's settings",
+              link: (c, cls) => (
+                <Link to="/profiles/$profileId" params={{ profileId }} search={{ tab: "settings" }} className={cls}>
+                  {c}
+                </Link>
+              ),
+            },
+          }}
+        />
+      )}
+
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <TimeRangeBar {...inv.bar} />
+        <EdgeSelector value={inv.edge} onChange={inv.setEdge} />
+      </div>
+      {substituted && (
+        <Explain>
+          Trial results can only be read for the last hour, 6 hours, 24 hours or 3 days, ending now; this page shows the last 24 hours instead of the range in the link.
+        </Explain>
+      )}
+
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Figure label="Would have blocked" value={<Value value={total} />} hint={totalHint} />
+        <Figure label="On trial since" value={<span className="text-body font-medium">{onTrial ? since : "Not on trial now"}</span>} hint="Queries from before the start are not checked." />
+        <Figure
+          label="Checked now"
+          value={<span className="text-body font-medium">{p ? label(QUERY_LOG, p.query_log ?? "all") : "…"}</span>}
+          hint={coverage ? (coverage.tone === "ok" ? "Every query the profile answers now is checked." : "Only what the profile logs can be checked.") : undefined}
+        />
+      </div>
+
+      <MetricPanel
+        title="Would have blocked over time"
+        description="Counted when each query happened, per edge."
+        series={[TRIAL_SERIES]}
+        investigation={inv}
+        transform={(lines) => trialLines(lines, profileId, bundleId)}
+        specs={[{ match: () => true, label: "Would have blocked" }]}
+      />
+
+      {/* The names carry their rules, so they get the page's width until it is wide enough for both. */}
+      <div className="grid gap-4 2xl:grid-cols-[3fr_2fr]">
+        <Panel
+          title="Names it would have blocked"
+          description="Each name opens its queries under this profile in this range. The query list cannot show only the ones this bundle would have blocked, so it shows all queries for the name."
+          flush
+        >
+          <div className="px-4 pb-4">
+            <QueryView query={results} what="Trial results" rows={5}>
+              {(d) => (
+                <div className="space-y-2">
+                  <CollectionTable
+                    label="Names it would have blocked"
+                    columns={nameColumns}
+                    rows={d.names}
+                    rowKey={(n) => n.name}
+                    rowLabel={(n) => n.name}
+                    empty={<Empty title={waiting ? "Nothing checked yet." : "Nothing it would have blocked in this time range."}>{waiting ? "The bundle has no built version yet." : undefined}</Empty>}
+                  />
+                  {d.names.length > 0 && <Explain>{trialNames(d.total, d.names.length).note}</Explain>}
+                </div>
+              )}
+            </QueryView>
+          </div>
+        </Panel>
+        <Panel
+          title="Devices it would have affected"
+          description="A device's link opens the device; All its queries opens every query of the device under this profile, not only the matches. For a row that is a source address, the link opens every query from that address."
+          flush
+        >
+          <div className="px-4 pb-4">
+            <QueryView query={results} what="Trial results" rows={5}>
+              {(d) => (
+                <div className="space-y-2">
+                  <CollectionTable
+                    label="Devices it would have affected"
+                    columns={deviceColumns}
+                    rows={d.devices}
+                    rowKey={(x) => x.key}
+                    rowLabel={(x) => labelOf(x.key)}
+                    empty={<Empty title={waiting ? "Nothing checked yet." : "No device in this time range."} />}
+                  />
+                  {(d.devices.length > 0 || d.total > 0) && <Explain>{trialDevices(d.total, d.devices.length, d.names.length).note}</Explain>}
+                </div>
+              )}
+            </QueryView>
+          </div>
+        </Panel>
+      </div>
+
+      <Panel title="What a trial checks, and what it does not">
+        <ul className="list-disc space-y-1 pl-5 text-body" aria-label="What a trial checks">
+          {TRIAL_FACTS.map((f) => (
+            <li key={f}>{f}</li>
+          ))}
+          <li>How many queries are still waiting to be checked is not reported by core, so a figure here can still grow for a range that has passed.</li>
+          {unknownLimits(results.data?.limits ?? []).map((l) => (
+            <li key={l}>
+              Core adds: <SafeText>{l}</SafeText>
+            </li>
+          ))}
+        </ul>
+      </Panel>
+
+      {p ? <Decide profile={p} bundleId={bundleId} onTrial={onTrial} /> : <Explain>{profile.error ? "The profile could not be read, so the trial cannot be stopped or enforced from here." : "Reading the profile…"}</Explain>}
+    </div>
+  );
+}

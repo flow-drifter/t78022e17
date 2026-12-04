@@ -1,0 +1,33 @@
+# Reconstructed from issue #254 excerpts — UCG-Fiber 6.0.19 IPv4 *nat: Content Filtering / Ad Blocking active.
+# UBIOS_DNSFILTER_JUMP precedes UBIOS_PREROUTING_USER_HOOK and diverts port 53 to 127.0.0.1:1053.
+# Expect: unifi_conflict: dnsfilter AND redirect_missing: ipv4.
+-P PREROUTING ACCEPT
+-P INPUT ACCEPT
+-P OUTPUT ACCEPT
+-P POSTROUTING ACCEPT
+-N DNSFILTER
+-N UBIOS_DNSFILTER_JUMP
+-N UBIOS_BLOCKPAGE_JUMP
+-N UBIOS_PREROUTING_JUMP
+-N UBIOS_PREROUTING_USER_HOOK
+-N UBIOS_WF_PRE_JUMP
+-N UBIOS_POSTROUTING_JUMP
+-A PREROUTING -j UBIOS_PREROUTING_JUMP
+-A POSTROUTING -j UBIOS_POSTROUTING_JUMP
+# Verbatim scrubbed excerpt from issue #254 (*nat PREROUTING order & rules):
+-A UBIOS_PREROUTING_JUMP -j UBIOS_DNSFILTER_JUMP
+-A UBIOS_PREROUTING_JUMP -j UBIOS_BLOCKPAGE_JUMP
+-A UBIOS_PREROUTING_JUMP -j UBIOS_PREROUTING_USER_HOOK
+-A UBIOS_PREROUTING_JUMP -j UBIOS_WF_PRE_JUMP
+-A UBIOS_DNSFILTER_JUMP -j DNSFILTER
+-A DNSFILTER -i br99 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.1:1053
+-A DNSFILTER -i br99 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.1:1053
+-A UBIOS_PREROUTING_USER_HOOK -i br0 -p udp -m udp --dport 53 -m comment --comment 00000000008589934593 -j DNAT --to-destination 192.0.2.1:5335
+-A UBIOS_PREROUTING_USER_HOOK -i br0 -p tcp -m tcp --dport 53 -m comment --comment 00000000008589934594 -j DNAT --to-destination 192.0.2.1:5335
+-A UBIOS_PREROUTING_USER_HOOK -i br99 -p udp -m udp --dport 53 -m comment --comment 00000000008589934595 -j DNAT --to-destination 198.51.100.1:5335
+-A UBIOS_PREROUTING_USER_HOOK -i br99 -p tcp -m tcp --dport 53 -m comment --comment 00000000008589934596 -j DNAT --to-destination 198.51.100.1:5335
+-A UBIOS_WF_PRE_JUMP -i eth4 -j RETURN
+-A UBIOS_WF_PRE_JUMP -i eth6 -j RETURN
+-A UBIOS_WF_PRE_JUMP -p udp -m udp --dport 53 -m addrtype --dst-type LOCAL -m mark --mark 0x21940000/0x3ffe0000 -j REDIRECT --to-ports 20201
+-A UBIOS_WF_PRE_JUMP -p tcp -m tcp --dport 53 -m addrtype --dst-type LOCAL -m mark --mark 0x21940000/0x3ffe0000 -j REDIRECT --to-ports 20201
+-A UBIOS_POSTROUTING_JUMP -o eth4 -m comment --comment 00000001095216690500 -j MASQUERADE

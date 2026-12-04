@@ -1,0 +1,596 @@
+//! The UI API routes over the query log (core.md §12; api.md §7):
+//!
+//! | Route | |
+//! |---|---|
+//! | `GET logs` | search: time range, edge, client, device, qname (exact, suffix, substring), decision, profile, bundle; newest partition first, cursor pagination |
+//! | `GET logs/{id}` | one record: the reply the client got, the upstream answer, attribution with roles, lookups, would-blocks, versions |
+//! | `GET top?kind=blocked\|allowed\|clients&window&edge&limit` | the dashboard's top panels (api.md §7) |
+//! | `GET devices` | the devices in the logged records (Clients page) |
+//! | `GET query-summary?device=…\|profile=…&window&edge` | the device and per-profile views |
+//! | `GET trial-results?profile&bundle&window&edge` | a trial bundle's would-blocks |
+//! | `GET alerts/{id}/evidence` | an alert's evidence copies, counts, answers and `wire_mismatch` examples |
+//!
+//! A window longer than the query-log retention is refused (`422`, api.md §7).
+
+use axum::Json;
+use axum::extract::State;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use super::query::{self, BadQuery, Scope, Subject};
+use crate::state::SharedState;
+use crate::web::error::{ApiError, ApiPath, ApiQuery, ApiResult};
+use crate::web::openapi::{Op, Routes};
+use crate::web::range::{RangeQuery, RangeUsed};
+
+fn map_err(e: anyhow::Error) -> ApiError {
+    match e.downcast_ref::<BadQuery>() {
+        Some(b) => ApiError::bad_request(b.0.clone()),
+        None => ApiError::from(e),
+    }
+}
+
+/// The window or range and the edge of a chart-like call (A-1), with the range it reads: a
+/// window longer than the query-log retention is `422`; a range is clipped to what the log keeps
+/// (`422 range_not_retained` wholly before it).
+fn scope(
+    s: &SharedState,
+    window: Option<&str>,
+    range: &RangeQuery,
+    edge: Option<&str>,
+) -> ApiResult<(Scope, RangeUsed)> {
+    let now = jiff::Timestamp::now();
+    let retention = crate::util::sat_i64(s.settings().retention.query_logs.as_secs());
+    let retained = now - jiff::SignedDuration::from_secs(retention);
+    if let Some(r) = range.parse(window.is_some(), now)? {
+        let (r, clipped) = r.retained(retained)?;
+        let step = crate::web::range::step_for(r.secs(), 30);
+        let mut sc = Scope::parse(None, edge, now).ok_or_else(|| ApiError::bad_request("bad scope"))?;
+        (sc.from, sc.to, sc.step_s) = (r.from, r.to, step);
+        return Ok((sc, RangeUsed::new(r, Some(retained), clipped).step(step)));
+    }
+    let sc = Scope::parse(window, edge, now)
+        .ok_or_else(|| ApiError::bad_request("window is 1h, 6h, 24h or 72h"))?;
+    if sc.secs() > retention {
+        return Err(ApiError::unprocessable(format!(
+            "the window is longer than the query-log retention ({retention} s)"
+        )));
+    }
+    let used = RangeUsed::new(
+        crate::web::range::Range {
+            from: sc.from,
+            to: sc.to,
+        },
+        Some(retained),
+        false,
+    )
+    .step(sc.step_s);
+    Ok((sc, used))
+}
+
+async fn search(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<query::LogQuery>,
+) -> ApiResult<Json<query::LogPage>> {
+    let store = s.logs.writer().store().clone();
+    let retention = s.settings().retention.query_logs.as_duration();
+    let page =
+        tokio::task::spawn_blocking(move || query::search(&store, &q, retention, jiff::Timestamp::now()))
+            .await
+            .map_err(|e| ApiError::from(anyhow::anyhow!("search task: {e}")))?
+            .map_err(map_err)?;
+    Ok(Json(page))
+}
+
+async fn totals(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<query::LogTotalsQuery>,
+) -> ApiResult<Json<query::LogTotals>> {
+    let store = s.logs.writer().store().clone();
+    let retention = s.settings().retention.query_logs.as_duration();
+    let q: query::LogQuery = q.into();
+    let t = tokio::task::spawn_blocking(move || query::totals(&store, &q, retention, jiff::Timestamp::now()))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("totals task: {e}")))?
+        .map_err(map_err)?;
+    Ok(Json(t))
+}
+
+async fn detail(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<query::LogDetail>> {
+    let store = s.logs.writer().store().clone();
+    let d =
+        s.db.read(move |c| query::detail(&store, c, &id))
+            .await
+            .map_err(map_err)?
+            .ok_or_else(|| ApiError::not_found("no such record (it may have aged out of the log)"))?;
+    Ok(Json(d))
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct TopQuery {
+    /// blocked, allowed or clients.
+    #[schemars(extend("enum" = ["blocked", "allowed", "clients"]))]
+    pub kind: String,
+    /// 1h, 6h, 24h (default) or 72h, ending now; 422 past the query-log retention. Not with
+    /// from and to.
+    #[schemars(extend("enum" = crate::metrics::query::WINDOWS))]
+    pub window: Option<String>,
+    /// all (default) or an edge id.
+    pub edge: Option<String>,
+    /// Default 10, 1 to 100 (else 400).
+    #[schemars(range(min = 1, max = query::TOP_MAX))]
+    pub limit: Option<usize>,
+    #[serde(flatten)]
+    pub range: RangeQuery,
+}
+
+// `TopQuery::limit`'s description states them.
+const _: () = assert!(query::TOP_DEFAULT == 10 && query::TOP_MAX == 100);
+
+async fn top(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<TopQuery>,
+) -> ApiResult<Json<query::TopList>> {
+    let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
+    let store = s.logs.writer().store().clone();
+    let limit = crate::web::api::limit_param(q.limit, query::TOP_DEFAULT, query::TOP_MAX)?;
+    let mut t = tokio::task::spawn_blocking(move || query::top(&store, &q.kind, &sc, limit))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("top task: {e}")))?
+        .map_err(map_err)?;
+    t.range = Some(used);
+    Ok(Json(t))
+}
+
+/// `GET devices` (UI need A-28).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct DeviceQuery {
+    /// Part of the key, the client name, an address or a MAC (case-insensitive).
+    pub q: Option<String>,
+    /// Devices whose records in the range name this profile.
+    pub profile: Option<String>,
+    /// Devices the client entry with this name names now.
+    pub client: Option<String>,
+    /// Records of this edge only.
+    pub edge: Option<String>,
+    pub cursor: Option<String>,
+    /// Items per page (default 1000, 1 to 1000; else 400).
+    #[schemars(range(min = 1, max = DEVICES_MAX))]
+    pub limit: Option<usize>,
+    #[serde(flatten)]
+    pub range: RangeQuery,
+}
+
+/// The largest (and default) `GET devices` page; its `limit` description states it.
+pub const DEVICES_MAX: usize = 1000;
+
+async fn devices(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<DeviceQuery>,
+) -> ApiResult<Json<query::DeviceList>> {
+    let model = s.config.model().await?;
+    let store = s.logs.writer().store().clone();
+    let limit = crate::web::api::limit_param(q.limit, DEVICES_MAX, DEVICES_MAX)?;
+    let offset = match q.cursor.as_deref() {
+        None => 0,
+        Some(c) => crate::web::api::decode_cursor(c)
+            .and_then(|c| c.strip_prefix('o').and_then(|n| n.parse::<usize>().ok()))
+            .ok_or_else(|| ApiError::bad_request("cursor: not one this list gave"))?,
+    };
+    let (range, used) = match q.range.parse(false, jiff::Timestamp::now())? {
+        Some(r) => {
+            let now = jiff::Timestamp::now();
+            let retention = crate::util::sat_i64(s.settings().retention.query_logs.as_secs());
+            let retained = now - jiff::SignedDuration::from_secs(retention);
+            let (r, clipped) = r.retained(retained)?;
+            (Some(r), Some(RangeUsed::new(r, Some(retained), clipped)))
+        }
+        None => (None, None),
+    };
+    let f = query::DeviceFilter {
+        q: q.q.clone(),
+        profile: q.profile.clone(),
+        client: q.client.clone(),
+        edge: q.edge.clone().filter(|e| e != "all"),
+        from: range.map(|r| r.from),
+        to: range.map(|r| r.to),
+    };
+    let (items, complete) = tokio::task::spawn_blocking(move || query::devices(&store, &model, &f))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("devices task: {e}")))?
+        .map_err(map_err)?;
+    let total = items.len() as u64;
+    let page: Vec<query::Device> = items.into_iter().skip(offset).take(limit + 1).collect();
+    let more = page.len() > limit;
+    let page: Vec<query::Device> = page.into_iter().take(limit).collect();
+    let mut used = used;
+    if let (Some(u), false) = (used.as_mut(), complete) {
+        u.cut("device_cap");
+    }
+    Ok(Json(query::DeviceList {
+        next_cursor: more.then(|| crate::web::api::encode_cursor(&format!("o{}", offset + limit))),
+        items: page,
+        total,
+        complete,
+        range: used,
+    }))
+}
+
+/// The range of a device's or a profile's view (UI need A-4): `window` or `from`/`to`, else
+/// the last 24 hours.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct ProtectionQuery {
+    /// 1h, 6h, 24h (default) or 72h, ending now. Not with from and to.
+    #[schemars(extend("enum" = crate::metrics::query::WINDOWS))]
+    pub window: Option<String>,
+    /// all (default) or an edge id.
+    pub edge: Option<String>,
+    #[serde(flatten)]
+    pub range: RangeQuery,
+}
+
+async fn device_protection(
+    State(s): State<SharedState>,
+    ApiPath(key): ApiPath<String>,
+    ApiQuery(q): ApiQuery<ProtectionQuery>,
+) -> ApiResult<Json<super::protection::Protection>> {
+    let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
+    let model = s.config.model().await?;
+    let store = s.logs.writer().store().clone();
+    let k = key.clone();
+    let sc2 = sc.clone();
+    let (observed, last_ip, complete) =
+        tokio::task::spawn_blocking(move || super::protection::observed(&store, &k, &sc2))
+            .await
+            .map_err(|e| ApiError::from(anyhow::anyhow!("protection task: {e}")))?
+            .map_err(map_err)?;
+    let (mac, ip, client) = super::protection::identity(&model, &key, last_ip.as_deref());
+    let mut used = used;
+    if !complete {
+        used.cut("row_cap");
+    }
+    Ok(Json(super::protection::Protection {
+        configured: super::protection::configured(&model, mac.as_deref(), ip),
+        device: key,
+        client,
+        observed,
+        complete,
+        range: used,
+    }))
+}
+
+async fn profile_reach(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<ProtectionQuery>,
+) -> ApiResult<Json<super::protection::Reach>> {
+    let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
+    let model = s.config.model().await?;
+    if !model.profiles.contains_key(&id) {
+        return Err(ApiError::not_found(format!("no profile {id:?}")));
+    }
+    let store = s.logs.writer().store().clone();
+    let p = id.clone();
+    let (devices, complete) = tokio::task::spawn_blocking(move || super::protection::reach(&store, &p, &sc))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("reach task: {e}")))?
+        .map_err(map_err)?;
+    let (by_reason, devices_total) = super::protection::by_reason(&devices);
+    let mut used = used;
+    if !complete {
+        used.cut("row_cap");
+    }
+    Ok(Json(super::protection::Reach {
+        clients: model
+            .clients
+            .iter()
+            .filter(|c| c.profile.as_deref() == Some(id.as_str()))
+            .map(|c| c.name.clone())
+            .collect(),
+        is_default: model.settings.default_profile.as_deref() == Some(id.as_str()),
+        profile: id,
+        devices,
+        by_reason,
+        devices_total,
+        complete,
+        range: used,
+    }))
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SummaryQuery {
+    /// A device key (its client name, MAC or address).
+    pub device: Option<String>,
+    /// A profile id (instead of device).
+    pub profile: Option<String>,
+    /// 1h, 6h, 24h (default) or 72h, ending now; 422 past the query-log retention. Not with
+    /// from and to.
+    #[schemars(extend("enum" = crate::metrics::query::WINDOWS))]
+    pub window: Option<String>,
+    /// all (default) or an edge id.
+    pub edge: Option<String>,
+    #[serde(flatten)]
+    pub range: RangeQuery,
+}
+
+async fn summary(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<SummaryQuery>,
+) -> ApiResult<Json<query::Summary>> {
+    let subject = match (
+        q.device.filter(|d| !d.is_empty()),
+        q.profile.filter(|p| !p.is_empty()),
+    ) {
+        (Some(d), None) if d.len() <= 256 => Subject::Device(d),
+        (None, Some(p)) if p.len() <= 128 => Subject::Profile(p),
+        _ => return Err(ApiError::bad_request("name one device or one profile")),
+    };
+    let (sc, mut used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
+    if sc.secs() > crate::util::sat_i64(query::SUMMARY_MAX_PARTITIONS - 1) * 3600 {
+        used.cut(format!(
+            "a summary reads at most {} hourly partitions: the oldest hours are left out",
+            query::SUMMARY_MAX_PARTITIONS
+        ));
+    }
+    // core.db first, its reader released before the partitions are read (README §2 Bounded: the
+    // read pool is small and shared).
+    let allows = {
+        let (subject, sc) = (subject.clone(), sc.clone());
+        s.db.read(move |c| query::summary_allows(c, &subject, &sc))
+            .await
+            .map_err(map_err)?
+    };
+    let store = s.logs.writer().store().clone();
+    let (sub, sc2) = (subject.clone(), sc.clone());
+    let (mut out, devices) = tokio::task::spawn_blocking(move || query::summary(&store, &sub, &sc2, allows))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("summary task: {e}")))?
+        .map_err(map_err)?;
+    // A profile's devices are known once the partitions are read: their allows come after, in a
+    // read of their own (core.md §12 per-profile view).
+    if matches!(subject, Subject::Profile(_)) {
+        out.temporary_allows =
+            s.db.read(move |c| query::profile_allows(c, &devices, &sc))
+                .await
+                .map_err(map_err)?;
+    }
+    out.range = Some(used);
+    Ok(Json(out))
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct TrialQuery {
+    /// The profile id.
+    pub profile: String,
+    /// The trial bundle id.
+    pub bundle: String,
+    /// 1h, 6h, 24h (default) or 72h, ending now; 422 past the query-log retention. Not with
+    /// from and to.
+    #[schemars(extend("enum" = crate::metrics::query::WINDOWS))]
+    pub window: Option<String>,
+    /// all (default) or an edge id.
+    pub edge: Option<String>,
+    /// Only this device's would-blocks: a device key as `/devices` lists it (A-19).
+    pub device: Option<String>,
+    #[serde(flatten)]
+    pub range: RangeQuery,
+}
+
+async fn trial_results(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<TrialQuery>,
+) -> ApiResult<Json<query::TrialResults>> {
+    if q.profile.is_empty() || q.profile.len() > 128 || q.bundle.is_empty() || q.bundle.len() > 128 {
+        return Err(ApiError::bad_request("profile and bundle: ids"));
+    }
+    let device = q.device.clone().filter(|d| !d.is_empty());
+    if device.as_ref().is_some_and(|d| d.len() > 256) {
+        return Err(ApiError::bad_request("device: a device key"));
+    }
+    let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
+    let log = s
+        .config
+        .model_of(crate::config::EntityKind::Profile)
+        .await?
+        .profiles
+        .get(&q.profile)
+        .map(|p| p.edge.query_log);
+    // A-19: what core.db says of the coverage, read and released before the partitions.
+    let rows = {
+        let (p, b, from, to) = (q.profile.clone(), q.bundle.clone(), sc.from, sc.to);
+        s.db.read(move |c| Ok::<_, anyhow::Error>(super::trial::coverage_rows(c, &p, &b, from, to)?))
+            .await
+            .map_err(map_err)?
+    };
+    let store = s.logs.writer().store().clone();
+    let mut out = tokio::task::spawn_blocking(move || {
+        let mut out = query::trial_results(&store, &q.profile, &q.bundle, &sc, device.as_deref(), log)?;
+        let behind = super::trial::unanalysed(&store, &q.profile, &rows.progress, sc.from, sc.to)?;
+        out.coverage.records_pending = behind + rows.waiting_for_build;
+        out.coverage.state = if !rows.has_build {
+            "unavailable"
+        } else if out.coverage.records_pending > 0 {
+            "pending"
+        } else {
+            "complete"
+        }
+        .into();
+        out.observing_since = rows.observing_since;
+        Ok::<_, anyhow::Error>(out)
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow::anyhow!("trial task: {e}")))?
+    .map_err(map_err)?;
+    out.range = Some(used);
+    Ok(Json(out))
+}
+
+/// `GET alerts/{id}/evidence` paging (api.md §7 cursor pagination).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct EvidenceQuery {
+    /// The `next_cursor` of the previous page (absent: the first page, the newest copies).
+    pub cursor: Option<String>,
+    /// Copies per page (default 100, 1 to 500; else 400).
+    #[schemars(range(min = 1, max = query::EVIDENCE_PAGE_MAX))]
+    pub limit: Option<usize>,
+}
+
+// `EvidenceQuery::limit`'s description states them.
+const _: () = assert!(query::EVIDENCE_PAGE == 100 && query::EVIDENCE_PAGE_MAX == 500);
+
+async fn evidence(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<i64>,
+    ApiQuery(q): ApiQuery<EvidenceQuery>,
+) -> ApiResult<Json<query::EvidenceView>> {
+    let limit = crate::web::api::limit_param(q.limit, query::EVIDENCE_PAGE, query::EVIDENCE_PAGE_MAX)?;
+    let v =
+        s.db.read(move |c| query::evidence(c, id, q.cursor.as_deref(), limit))
+            .await
+            .map_err(map_err)?
+            .ok_or_else(|| ApiError::not_found(format!("no alert {id}")))?;
+    Ok(Json(v))
+}
+
+async fn evidence_copy(
+    State(s): State<SharedState>,
+    ApiPath((id, record)): ApiPath<(i64, String)>,
+) -> ApiResult<Json<query::EvidenceCopy>> {
+    let v =
+        s.db.read(move |c| query::evidence_copy(c, id, &record))
+            .await
+            .map_err(map_err)?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "alert {id} keeps no such copy (it may never have been copied, or the alert was deleted)"
+                ))
+            })?;
+    Ok(Json(v))
+}
+
+/// The routes with their operations (`web::openapi`), merged into `/api/ui/v1`.
+pub fn routes() -> Routes {
+    Routes::new()
+        .route(
+            Op::get(
+                "/logs",
+                "searchLogs",
+                "Search the query log, newest partition first (cursor pagination)",
+                "logs",
+            )
+            .query::<query::LogQuery>()
+            .ok::<query::LogPage>(),
+            search,
+        )
+        .route(
+            Op::get(
+                "/logs/totals",
+                "getLogTotals",
+                "How many records the query log's filters match in the range, by decision, counted in full (A-31)",
+                "logs",
+            )
+            .query::<query::LogTotalsQuery>()
+            .ok::<query::LogTotals>(),
+            totals,
+        )
+        .route(
+            Op::get(
+                "/logs/{id}",
+                "getLogRecord",
+                "One record: the reply the client got, the upstream answer, attribution with roles, lookups, trial would-blocks, versions",
+                "logs",
+            )
+            .ok::<query::LogDetail>(),
+            detail,
+        )
+        .route(
+            Op::get(
+                "/top",
+                "getTop",
+                "Top blocked names, allowed names or devices from the query log over a window",
+                "logs",
+            )
+            .query::<TopQuery>()
+            .ok::<query::TopList>(),
+            top,
+        )
+        .route(
+            Op::get(
+                "/devices",
+                "listDevices",
+                "The devices in the logged records of the range (else the retention window), filtered by q, profile, client and edge, paged; each with its blocked count and what the configuration gives it now",
+                "logs",
+            )
+            .query::<DeviceQuery>()
+            .ok::<query::DeviceList>(),
+            devices,
+        )
+        .route(
+            Op::get(
+                "/devices/{key}/protection",
+                "getDeviceProtection",
+                "A device's effective protection (A-4): the profile the configuration gives it now and why, and the profiles its records name in the range with how the edge chose each",
+                "logs",
+            )
+            .query::<ProtectionQuery>()
+            .ok::<super::protection::Protection>(),
+            device_protection,
+        )
+        .route(
+            Op::get(
+                "/profiles/{id}/reach",
+                "getProfileReach",
+                "The devices whose records name the profile in the range, by how the edge chose it (A-4), with the client entries and default that give it now",
+                "logs",
+            )
+            .query::<ProtectionQuery>()
+            .ok::<super::protection::Reach>(),
+            profile_reach,
+        )
+        .route(
+            Op::get(
+                "/query-summary",
+                "getQuerySummary",
+                "A device's or a profile's view over a window: queries, block rate, decisions over time, top names, temporary allows",
+                "logs",
+            )
+            .query::<SummaryQuery>()
+            .ok::<query::Summary>(),
+            summary,
+        )
+        .route(
+            Op::get(
+                "/trial-results",
+                "getTrialResults",
+                "A trial bundle's would-blocks in one profile over a window",
+                "logs",
+            )
+            .query::<TrialQuery>()
+            .ok::<query::TrialResults>(),
+            trial_results,
+        )
+        .route(
+            Op::get(
+                "/alerts/{id}/evidence",
+                "getAlertEvidence",
+                "An alert's evidence, a page of copied records at a time, newest stored first (the order core stored them, not their event times; next_cursor leads to the copies stored before, and copies stored meanwhile come on a fresh first page), with the answers they reference and the exact total as the page was read; the first page also holds the counts per client and name, the wire_mismatch examples (each wire is a fuzz case) and the answers no copy references",
+                "alerts",
+            )
+            .query::<EvidenceQuery>()
+            .ok::<query::EvidenceView>(),
+            evidence,
+        )
+        .route(
+            Op::get(
+                "/alerts/{id}/evidence/{record}",
+                "getAlertEvidenceCopy",
+                "One evidence copy of an alert, by the copy's record id, with the upstream answer it references (A-61)",
+                "alerts",
+            )
+            .ok::<query::EvidenceCopy>(),
+            evidence_copy,
+        )
+}

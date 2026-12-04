@@ -1,0 +1,80 @@
+{
+  "crash_points": [
+    {
+      "aborted": true,
+      "disk_after_crash": 331423744,
+      "disk_after_recovery": 331268096,
+      "disk_before": 331202560,
+      "point": "ingest-mid",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "failed_runs": 1,
+        "rows_undone": 3,
+        "stale_generation_keys": 0
+      },
+      "recover_ms": 233,
+      "state_restored": true
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 331464704,
+      "disk_after_recovery": 331296768,
+      "disk_before": 331202560,
+      "point": "ingest-before-publish",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "failed_runs": 1,
+        "rows_undone": 6,
+        "stale_generation_keys": 0
+      },
+      "recover_ms": 244,
+      "state_restored": true
+    },
+    {
+      "disk": 332599296,
+      "ms": 43351,
+      "point": "ingest-uninterrupted"
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 333062144,
+      "disk_after_recovery": 332591104,
+      "disk_before": 332599296,
+      "point": "build-mid",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "failed_runs": 0,
+        "rows_undone": 0,
+        "stale_generation_keys": 0
+      },
+      "recover_ms": 201,
+      "state_restored": true
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 337113088,
+      "disk_after_recovery": 332591104,
+      "disk_before": 332599296,
+      "point": "build-before-publish",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 3197872,
+        "failed_runs": 0,
+        "rows_undone": 0,
+        "stale_generation_keys": 0
+      },
+      "recover_ms": 390,
+      "state_restored": true
+    },
+    {
+      "disk": 338984960,
+      "ms": 7864,
+      "point": "build-uninterrupted"
+    }
+  ],
+  "layout": "sql-compact",
+  "workload": "scale-10"
+}

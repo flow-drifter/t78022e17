@@ -1,0 +1,14 @@
+core on scale-10 (./work/272/storage/stores/scale-10.l4YcjqrX)
+  [import] 28.99s written=54.6MiB rss_peak=48.8MiB disk=48.1MiB peak=128.8MiB txn_max=4ms probe_p99=8.7ms
+  [build-fresh] 50.95s written=79.5MiB rss_peak=89.4MiB disk=106.6MiB peak=292.6MiB txn_max=3ms probe_p99=3.5ms
+  [settle] 0.04s written=0.5MiB rss_peak=41.9MiB disk=102.9MiB peak=106.6MiB txn_max=0ms probe_p99=1.5ms
+  [update-1] 22.00s written=25.1MiB rss_peak=75.6MiB disk=122.8MiB peak=186.7MiB txn_max=5ms probe_p99=4.8ms
+  [build-1] 34.98s written=21.4MiB rss_peak=50.0MiB disk=129.1MiB peak=131.3MiB txn_max=4ms probe_p99=2.8ms
+  [update-2] 20.98s written=28.0MiB rss_peak=79.7MiB disk=148.7MiB peak=207.2MiB txn_max=2ms probe_p99=2.9ms
+  [build-2] 620.25s written=277.3MiB rss_peak=77.3MiB disk=155.6MiB peak=196.6MiB txn_max=15ms probe_p99=4.2ms
+  [update-3] 1.33s written=1.9MiB rss_peak=51.2MiB disk=156.6MiB peak=159.2MiB txn_max=2ms probe_p99=2.8ms
+  [build-3] 4.17s written=3.4MiB rss_peak=54.0MiB disk=156.7MiB peak=156.8MiB txn_max=5ms probe_p99=2.5ms
+  [build-full] 24.74s written=35.4MiB rss_peak=98.5MiB disk=170.1MiB peak=368.8MiB txn_max=9ms probe_p99=2.5ms
+  [retain] 0.01s written=0.7MiB rss_peak=51.5MiB disk=164.2MiB peak=170.1MiB txn_max=6ms probe_p99=0.8ms
+  [maintain] 4.96s written=33.3MiB rss_peak=59.6MiB disk=157.4MiB peak=211.8MiB txn_max=1ms probe_p99=2.7ms
+core: done in 831.0s → ./tools/storage-bench/results/8f60b8a/scale-10/core-1.json

@@ -1,0 +1,247 @@
+// Profiles (DESIGN §9 journeys 2 and 5, §11 area 2): the collection, a profile's page with its
+// tabs over one draft, creating one, the impact of a protection change before it is saved, what
+// happens when the profile changed elsewhere, and the change's way to the edges. Against core's
+// captured answers with a small stateful profile list of its own.
+import { afterEach, describe, expect, it } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { mutations, reply } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
+import { clearFollows } from "@/features/rollout/follow";
+import { DEFAULT, KIDS, T, VALIDATOR, core, impact, puts, tab } from "./testing";
+
+// A followed change is kept across pages: not across tests.
+afterEach(() => clearFollows());
+
+
+describe("the profiles collection", () => {
+  it("lists each profile with who gets it, what it blocks with and what is on trial", async () => {
+    core();
+    renderApp("/profiles");
+    const table = await screen.findByRole("table", { name: "Profiles" }, T);
+    const kids = within(table).getByRole("link", { name: "Kids" }).closest("tr")!;
+    await waitFor(() => expect(kids).toHaveTextContent(/1 client entry: \d+ seen device/), T);
+    expect(within(kids).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
+    // A trial observes: its link leads to what it would have blocked.
+    expect(within(kids).getByRole("link", { name: "block-new" })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
+    expect(kids).toHaveTextContent("Observing");
+    const def = within(table).getByRole("link", { name: "Default" }).closest("tr")!;
+    expect(def).toHaveTextContent("Default profile");
+    expect(def).toHaveTextContent(/The default profile: \d+ seen device/);
+    // The system profile says it filters nothing on purpose, rather than warning that it blocks nothing.
+    const validator = within(table).getByText("dnssec-validator").closest("tr")!;
+    expect(validator).toHaveTextContent("System");
+    expect(validator).toHaveTextContent("Nothing, by design");
+    expect(screen.getByRole("link", { name: "New profile" })).toHaveAttribute("href", "/new/profile");
+    expect(within(kids).getByRole("link", { name: "Duplicate Kids" })).toHaveAttribute("href", "/new/profile?from=kids");
+  });
+});
+
+describe("creating a profile", () => {
+  it("derives the id from the name until the id is typed, creates it and opens it", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    const { router } = renderApp("/new/profile");
+    const name = await screen.findByLabelText("Name", undefined, T);
+    const id = screen.getByLabelText("Id");
+    await user.type(name, "Kids' Tablet");
+    expect(id).toHaveValue("kids-tablet");
+    // Emptied, the field shows the derived id as its placeholder; the next change to the name fills it in again.
+    await user.clear(id);
+    expect(id).toHaveValue("");
+    expect(id).toHaveAttribute("placeholder", "kids-tablet");
+    await user.type(name, "s");
+    expect(id).toHaveValue("kids-tablets");
+    // Typed, it stays.
+    await user.clear(id);
+    await user.type(id, "tablets");
+    await user.type(name, "!");
+    expect(id).toHaveValue("tablets");
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("It reaches no device until a client entry assigns it");
+    await user.click(screen.getByRole("button", { name: "Create profile" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/profiles/tablets"), T);
+    const post = mutations(calls).find((c) => c.path === "/profiles")!;
+    expect(post.headers.get("x-picket-ui")).toBe("1");
+    expect(post.headers.get("content-type")).toMatch(/application\/json/);
+    expect(post.body).toMatchObject({ id: "tablets", name: "Kids' Tablets!", upstream_group: "cloudflare", query_log: "all", block: [], trial_bundles: [] });
+    // The new profile's page follows the change to the edges.
+    expect(await screen.findByRole("region", { name: "This profile's way to the edges" }, T)).toHaveTextContent("Profile created");
+  });
+
+  it("starts as a copy of another profile, without its identity", async () => {
+    core();
+    renderApp("/new/profile?from=kids");
+    expect(await screen.findByText(/Started as a copy of/, undefined, T)).toHaveTextContent("Kids");
+    expect(screen.getByLabelText("Name")).toHaveValue("Kids copy");
+    expect(screen.getByLabelText("Id")).toHaveValue("kids-copy");
+    const blocks = screen.getByRole("group", { name: "Block bundles" });
+    expect(within(blocks).getByRole("link", { name: "block-common" })).toBeInTheDocument();
+    // A copied trial has not started: it starts when the copy is saved.
+    expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("Starts when the profile is saved");
+  });
+
+  it("puts core's problem on its field, in the summary, and marks the field", async () => {
+    const user = userEvent.setup();
+    core(undefined, [
+      {
+        method: "POST",
+        path: "/profiles",
+        status: 422,
+        refuses: true,
+        body: { error: { code: "validation", message: "the change was refused", issues: [{ severity: "error", entity: "profile", id: "bad", field: "id", code: "bad_profile_id", message: '"bad" is not a profile id' }] } },
+      },
+    ]);
+    renderApp("/new/profile");
+    await user.type(await screen.findByLabelText("Name", undefined, T), "Bad");
+    await user.click(screen.getByRole("button", { name: "Create profile" }));
+    const summary = await waitFor(() => {
+      const el = document.querySelector("[data-slot=error-summary]");
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    }, T);
+    expect(summary).toHaveTextContent('Id: "bad" is not a profile id');
+    expect(screen.getByLabelText("Id")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByLabelText("Id")).toHaveAccessibleDescription(/"bad" is not a profile id/);
+    // The name typed is still there.
+    expect(screen.getByLabelText("Name")).toHaveValue("Bad");
+  });
+
+  it("checks the id before sending, as core would", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/new/profile");
+    await user.type(await screen.findByLabelText("Name", undefined, T), "Default");
+    await user.click(screen.getByRole("button", { name: "Create profile" }));
+    expect(await screen.findByText("Another profile has this id.", { selector: "p" }, T)).toBeInTheDocument();
+    expect(mutations(calls)).toHaveLength(0);
+  });
+});
+
+describe("a profile's page: one draft across its tabs", () => {
+  it("shows who gets the profile, how it is reached and what it does", async () => {
+    core();
+    renderApp("/profiles/kids");
+    expect(await screen.findByRole("heading", { name: "Kids", level: 1 }, T)).toBeInTheDocument();
+    expect(tab(/^Overview/)).toHaveAttribute("aria-selected", "true");
+    const entries = await screen.findByRole("list", { name: "Client entries that assign this profile" }, T);
+    expect(within(entries).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/clients/tablet");
+    // The addresses that select the profile, whatever the client list says.
+    const addresses = await screen.findByRole("list", { name: "Addresses that select this profile" }, T);
+    expect(addresses).toHaveTextContent("https://dns.home.arpa/dns-query/kids");
+    expect(within(addresses).getByRole("button", { name: "Copy the DoH URL of DoH LAN" })).toBeInTheDocument();
+    // Who chose it by an endpoint is core's count from the records (API-NEEDS A-4).
+    expect(await screen.findByText(/No device chose it by its DoH URL or DoT name in the last 24 hours of logged queries/, undefined, T)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "See its devices and what they asked" })).toHaveAttribute("href", "/profiles/kids/devices");
+    expect(screen.getByRole("link", { name: /New client with this profile/ })).toHaveAttribute("href", "/new/client?profile=kids");
+    expect(screen.getByRole("link", { name: /block-new/ })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
+    // A tab that only reads, with nothing unsaved, has no Save button under it.
+    expect(screen.queryByRole("button", { name: "Save profile" })).toBeNull();
+  });
+
+  it("warns on the overview when the profile blocks nothing and no device gets it", async () => {
+    core([DEFAULT, VALIDATOR, { ...KIDS, id: "spare", name: "Spare", block: [], trial_bundles: [] }]);
+    renderApp("/profiles/spare");
+    expect(await screen.findByText("This profile blocks nothing", undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText("No device gets this profile by the client list or the default", undefined, T)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Assign it to a new client" })).toHaveAttribute("href", "/new/client?profile=spare");
+    expect(screen.getAllByRole("link", { name: "Open Protection" })[0]).toHaveAttribute("href", "/profiles/spare?tab=protection");
+  });
+
+  it("keeps a draft when the tab changes, marks the tab, and says what saving does on every tab", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/profiles/kids?tab=protection");
+    await user.click(await screen.findByRole("button", { name: "Enforce block-new" }, T));
+    // Staged, not saved: the row says what Save will do, and nothing was written.
+    const blocks = screen.getByRole("group", { name: "Block bundles" });
+    expect(within(blocks).getByRole("link", { name: "block-new" }).closest("li")).toHaveTextContent("Will block after Save (enforced from its trial)");
+    expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("No bundle is on trial.");
+    expect(puts(calls)).toHaveLength(0);
+    expect(impact()).toHaveTextContent("block-new: from trial to enforcing. Names it matches are blocked for every device that gets this profile.");
+    await waitFor(() => expect(impact()).toHaveTextContent(/1 client entry assigns it\. \d+ seen devices? gets? it that way\./), T);
+    await waitFor(() => expect(impact()).toHaveTextContent("No device chose it by its DoH URL or DoT name in the last 24 hours of logged queries."), T);
+    expect(tab(/^Protection/)).toHaveAccessibleName("Protection · unsaved");
+
+    // Another tab of the same page is not leaving: no question, the draft and its impact stay.
+    await user.click(tab(/^Settings/));
+    expect(await screen.findByLabelText("Name", undefined, T)).toHaveValue("Kids");
+    expect(screen.queryByText("Discard your changes?")).toBeNull();
+    expect(impact()).toHaveTextContent("block-new: from trial to enforcing.");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    await user.click(tab(/^Overview/));
+    expect(await screen.findByText(/This tab shows the profile as it is saved/, undefined, T)).toBeInTheDocument();
+    expect(impact()).toHaveTextContent("block-new: from trial to enforcing.");
+
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toMatchObject({ id: "kids", block: ["block-common", "block-new"], trial_bundles: [] });
+    expect(await screen.findByRole("region", { name: "This profile's way to the edges" }, T)).toHaveTextContent("Profile saved");
+    await waitFor(() => expect(tab(/^Protection/)).toHaveAccessibleName("Protection"), T);
+    expect(document.querySelector("[data-slot=impact]")).toBeNull();
+  });
+
+  it("asks before leaving the page with unsaved changes", async () => {
+    const user = userEvent.setup();
+    core();
+    const { router } = renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    await user.click(within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("link", { name: "Profiles" }));
+    expect(await screen.findByText("Discard your changes?", undefined, T)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(router.state.location.pathname).toBe("/profiles/kids");
+    expect(screen.getByLabelText("Name")).toHaveValue("Kids two");
+  });
+
+  it("takes a problem's link in the summary to its field on another tab", async () => {
+    const user = userEvent.setup();
+    core(undefined, [
+      {
+        method: "PUT",
+        path: "/profiles/kids",
+        status: 422,
+        refuses: true,
+        body: { error: { code: "validation", message: "the change was refused", issues: [{ severity: "error", entity: "profile", id: "kids", field: "block_response.ttl", code: "bad_ttl", message: "block_response.ttl is at most 86400" }] } },
+      },
+    ]);
+    renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    await user.click(tab(/^Protection/));
+    await screen.findByRole("group", { name: "Block bundles" }, T);
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    const summary = await waitFor(() => {
+      const el = document.querySelector("[data-slot=error-summary]");
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    }, T);
+    // Core's path is named by the field's label, and the tab that holds it says so.
+    expect(summary).toHaveTextContent("Blocked reply lifetime: block_response.ttl is at most 86400");
+    expect(tab(/^Settings/)).toHaveAccessibleName("Settings · 1 problem");
+    await user.click(within(summary).getByRole("link", { name: "Blocked reply lifetime" }));
+    // The tab opens, the closed section opens for its problem, and the field has the focus.
+    const field = await screen.findByLabelText("Blocked reply lifetime", undefined, T);
+    await waitFor(() => expect(field).toHaveFocus(), T);
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    await user.clear(field);
+    await user.type(field, "60");
+    expect(document.querySelector("[data-slot=error-summary]")).toBeNull();
+    expect(tab(/^Settings/)).toHaveAccessibleName("Settings · unsaved");
+  });
+
+  it("keeps the draft when a refresh of the profile fails, says so, and Retry keeps it", async () => {
+    const user = userEvent.setup();
+    let fail = false;
+    core(undefined, [{ method: "GET", path: "/profiles/kids", refuses: true, body: () => (fail ? reply(500, { error: { code: "internal", message: "core is busy" } }) : KIDS) }]);
+    const { queryClient } = renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    fail = true;
+    await queryClient.invalidateQueries({ queryKey: ["config", "profiles"] });
+    expect(await screen.findByTestId("refetch-error", undefined, T)).toHaveTextContent("core is busy");
+    expect(screen.queryByTestId("error-state")).toBeNull();
+    expect(screen.getByLabelText("Name")).toHaveValue("Kids two");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fail = false;
+    await user.click(within(screen.getByTestId("refetch-error")).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
+    expect(screen.getByLabelText("Name")).toHaveValue("Kids two");
+  });
+});

@@ -1,0 +1,231 @@
+// The demo's stand-in for what the profile and trial pages read and write (DESIGN §10): profiles
+// created, replaced and deleted with the refusals core makes, the change journal those leave,
+// trial results and the trial metric counted from the seeded queries, and one lookup provider.
+// A trial counts from when it starts and never looks back, as in core.
+import type { ConfigChange, LogRecord, ProfileDef } from "../src/api/types";
+import { LISTED, iso, type DemoState } from "./seed";
+
+interface Answer {
+  status: number;
+  body: unknown;
+}
+
+const ok = (body: unknown): Answer => ({ status: 200, body });
+const HOUR = 3_600_000;
+const WINDOW_S: Record<string, number> = { "1h": 3600, "6h": 21_600, "24h": 86_400, "72h": 259_200 };
+
+/** Names the demo's social-network feed lists that devices outside the Kids profile ask for. */
+const SOCIAL: Record<string, { feed: string; rule: string; line: number }> = {
+  "music.example.fm": { feed: "kids-social", rule: "||music.example.fm^", line: 21 },
+  "photos.example.cloud": { feed: "kids-social", rule: "||photos.example.cloud^", line: 33 },
+};
+
+interface Trial {
+  profile: string;
+  bundle: string;
+  from: number;
+  to: number | null;
+}
+
+interface Protect {
+  journal: ConfigChange[];
+  trials: Trial[];
+  seq: number;
+}
+
+const states = new WeakMap<DemoState, Protect>();
+
+const change = (id: number, at: number, profile: string, diff: Record<string, unknown>): ConfigChange => ({ id, at: iso(at), entity: "profile", entity_id: profile, source_ip: "192.168.1.20", diff: { source: "ui", ...diff } });
+
+/** The Protect part of the demo's state: made on first use, so the seed stays as it is. */
+function protectOf(s: DemoState): Protect {
+  const had = states.get(s);
+  if (had) return had;
+  const t = s.startedAt;
+  const kids = s.profiles.find((p) => p.id === "kids");
+  // The Kids profile asks a lookup provider before answering.
+  if (kids) kids.lookup_providers = [{ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }];
+  // The system profile core keeps for the DNSSEC audit, as core's captures have it.
+  const validator = (s.fixtures["/profiles"] as { items: ProfileDef[] }).items.find((x) => x.system);
+  if (validator && !s.profiles.some((x) => x.id === validator.id)) s.profiles.push(validator);
+  const made: Protect = {
+    seq: 400,
+    trials: [{ profile: "default", bundle: "block-social-trial", from: t - 22 * HOUR, to: null }],
+    journal: [
+      change(312, t - 5 * HOUR, "kids", { op: "update", changes: { temporary_allows: { before: { self_service: false }, after: { self_service: true } } } }),
+      change(305, t - 22 * HOUR, "default", { op: "update", changes: { trial_bundles: { before: [], after: ["block-social-trial"] } } }),
+      change(298, t - 49 * HOUR, "guests", { op: "update", changes: { query_log: { before: "all", after: "blocked_and_problems" } } }),
+      change(290, t - 9 * 24 * HOUR, "kids", { op: "update", changes: { block: { before: ["block-common"], after: ["block-common", "block-kids"] } } }),
+    ],
+  };
+  states.set(s, made);
+  return made;
+}
+
+/** The rule of `bundle` that lists a name, if one does. */
+function ruleOf(s: DemoState, bundle: string, name: string): { feed: string; rule: string; line: number } | null {
+  const def = s.bundles.find((b) => b.def.id === bundle)?.def;
+  if (!def) return null;
+  const feeds = (def.feeds ?? []).map((f) => f.feed);
+  const listed = LISTED[name];
+  if (listed && feeds.includes(listed.feed)) return listed;
+  const social = SOCIAL[name];
+  return social && feeds.includes(social.feed) ? social : null;
+}
+
+/**
+ * The trials a record counts under: it was allowed, its profile had the bundle on trial when it
+ * was answered, and the bundle lists its name.
+ */
+export function wouldBlocks(s: DemoState, r: LogRecord): { bundle: string; feed: string; rule: string; line: number }[] {
+  if (r.decision !== "allow") return [];
+  const at = Date.parse(r.ts);
+  const out: { bundle: string; feed: string; rule: string; line: number }[] = [];
+  for (const t of protectOf(s).trials) {
+    if (t.profile !== r.profile || at < t.from || (t.to !== null && at >= t.to)) continue;
+    const rule = ruleOf(s, t.bundle, r.qname);
+    if (rule && !out.some((o) => o.bundle === t.bundle)) out.push({ bundle: t.bundle, ...rule });
+  }
+  return out;
+}
+
+function matching(s: DemoState, q: URLSearchParams, now: number): LogRecord[] {
+  const profile = q.get("profile");
+  const bundle = q.get("bundle");
+  const from = now - (WINDOW_S[q.get("window") ?? "24h"] ?? 86_400) * 1000;
+  const edge = q.get("edge");
+  return s.logs.filter((r) => Date.parse(r.ts) >= from && r.profile === profile && (!edge || edge === "all" || r.edge === edge) && wouldBlocks(s, r).some((w) => w.bundle === bundle));
+}
+
+function trialResults(s: DemoState, q: URLSearchParams, now: number) {
+  const bundle = q.get("bundle") ?? "";
+  const records = matching(s, q, now);
+  const tally = (key: (r: LogRecord) => string | null | undefined) => {
+    const counts = new Map<string, number>();
+    for (const r of records) {
+      const k = key(r);
+      if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 100);
+  };
+  return {
+    total: records.length,
+    names: tally((r) => r.qname).map(([name, count]) => {
+      const rule = ruleOf(s, bundle, name);
+      return { name, count, stage: "query", matches: rule ? [{ feed: rule.feed, rule: rule.rule, role: "would_block" }] : [] };
+    }),
+    devices: tally((r) => r.device ?? r.source_addr).map(([key, count]) => ({ key, count })),
+    limits: [
+      "Query log is All queries: every query is logged, so every query a trial takes is checked.",
+      "Results arrive after ingest.",
+      "The ladder isn't replayed with the bundle added: a name response checks would still let through counts too, and before-answer lookups are approximated from the logged verdicts.",
+    ],
+  };
+}
+
+/** `trial_would_block`: one line per profile and bundle on trial, counted when each query happened. */
+function trialMetric(s: DemoState, q: URLSearchParams, now: number) {
+  const span = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
+  const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
+  const start = Math.floor((now / 1000 - span) / step) * step;
+  const n = Math.ceil(span / step);
+  const edge = q.get("edge");
+  const lines = new Map<string, { profile: string; bundle: string; points: [number, number][] }>();
+  for (const r of s.logs) {
+    if (edge && edge !== "all" && r.edge !== edge) continue;
+    const i = Math.floor((Date.parse(r.ts) / 1000 - start) / step);
+    if (i < 0 || i >= n) continue;
+    for (const w of wouldBlocks(s, r)) {
+      const key = `${r.profile}\n${w.bundle}`;
+      const line = lines.get(key) ?? { profile: r.profile ?? "", bundle: w.bundle, points: Array.from({ length: n }, (_, k): [number, number] => [start + k * step, 0]) };
+      line.points[i][1] += 1;
+      lines.set(key, line);
+    }
+  }
+  return { step_s: step, series: [...lines.values()].map((l) => ({ name: "trial_would_block", labels: { profile: l.profile, bundle: l.bundle }, edge: edge && edge !== "all" ? edge : null, points: l.points })) };
+}
+
+const refused = (issues: { field?: string; code: string; message: string }[], profile: string): Answer => ({
+  status: 422,
+  body: { error: { code: "validation", message: "the change was refused", issues: issues.map((i) => ({ severity: "error", entity: "profile", id: profile, ...i })) } },
+});
+
+const isProfileId = (id: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(id);
+
+/** What changed between two saved profiles, as the journal records it. */
+function diffOf(before: ProfileDef, after: ProfileDef): Record<string, { before: unknown; after: unknown }> {
+  const out: Record<string, { before: unknown; after: unknown }> = {};
+  const a = before as Record<string, unknown>;
+  const b = after as Record<string, unknown>;
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) out[k] = { before: a[k], after: b[k] };
+  return out;
+}
+
+/** Moves the demo's trials with a profile's trial list: a trial starts when it is saved and ends when it leaves the list. */
+function followTrials(p: Protect, profile: string, before: string[], after: string[], now: number) {
+  for (const t of p.trials) if (t.profile === profile && t.to === null && !after.includes(t.bundle)) t.to = now;
+  for (const b of after) if (!before.includes(b)) p.trials.push({ profile, bundle: b, from: now, to: null });
+}
+
+/**
+ * Answers what the Protect pages need, or null for anything else. `publish` is what a saved
+ * configuration change does next: core names a new configuration for every edge.
+ */
+export function protect(s: DemoState, method: string, path: string, seg: string[], q: URLSearchParams, body: unknown, now: number, publish: () => void): Answer | null {
+  const p = protectOf(s);
+  if (method === "GET") {
+    if (path === "/trial-results") return ok(trialResults(s, q, now));
+    if (path === "/metrics" && q.get("series") === "trial_would_block") return ok(trialMetric(s, q, now));
+    if (path === "/config-changes") {
+      const older = (s.fixtures["/config-changes"] as { items: ConfigChange[] }).items;
+      const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
+      return ok({ items: [...p.journal, ...older].slice(0, limit), next_cursor: null });
+    }
+    if (path === "/lookup-providers") return ok({ items: [s.fixtures["/lookup-providers/q9"]], next_cursor: null });
+    return null;
+  }
+  if (seg[0] !== "profiles") return null;
+  const def = body as ProfileDef;
+  if (method === "POST" && seg.length === 1) {
+    const id = def.id ?? "";
+    if (!isProfileId(id)) return refused([{ field: "id", code: "bad_profile_id", message: `"${id}" is not a profile id` }], id);
+    if (s.profiles.some((x) => x.id === id)) return { status: 409, body: { error: { code: "conflict", message: `a profile with the id ${id} exists` } } };
+    const created = { ...def, system: false };
+    s.profiles.push(created);
+    followTrials(p, id, [], created.trial_bundles ?? [], now);
+    p.journal.unshift(change(++p.seq, now, id, { op: "create", after: created }));
+    publish();
+    return { status: 201, body: { id, entity: created, warnings: [] } };
+  }
+  const i = s.profiles.findIndex((x) => x.id === seg[1]);
+  if (seg.length !== 2 || i < 0) return method === "PUT" || method === "DELETE" ? { status: 404, body: { error: { code: "not_found", message: "no such profile" } } } : null;
+  const before = s.profiles[i];
+  if (method === "PUT") {
+    const after = { ...def, id: before.id, system: before.system };
+    const twice = (after.trial_bundles ?? []).filter((b) => (after.block ?? []).includes(b));
+    if (twice.length > 0) return refused([{ field: "trial_bundles", code: "trial_in_block", message: `${twice.join(", ")} is also a block bundle of the profile` }], seg[1]);
+    const changes = diffOf(before, after);
+    s.profiles[i] = after;
+    if (Object.keys(changes).length > 0) {
+      followTrials(p, seg[1], before.trial_bundles ?? [], after.trial_bundles ?? [], now);
+      p.journal.unshift(change(++p.seq, now, seg[1], { op: "update", changes }));
+      publish();
+    }
+    return ok({ id: seg[1], entity: after, warnings: [] });
+  }
+  if (method === "DELETE") {
+    if (before.system) return { status: 409, body: { error: { code: "conflict", message: "a system profile cannot be deleted" } } };
+    // Core refuses a change that leaves a reference to nothing.
+    const named = [
+      ...(s.defaultProfile === seg[1] ? [{ field: "default_profile", code: "unknown_profile", message: `settings.default_profile names the profile ${seg[1]}, which does not exist` }] : []),
+      ...s.clients.filter((c) => c.profile === seg[1]).map((c) => ({ field: "profile", code: "unknown_profile", message: `the client ${c.name} names the profile ${seg[1]}, which does not exist` })),
+    ];
+    if (named.length > 0) return refused(named, seg[1]);
+    s.profiles.splice(i, 1);
+    followTrials(p, seg[1], before.trial_bundles ?? [], [], now);
+    p.journal.unshift(change(++p.seq, now, seg[1], { op: "delete", before }));
+    publish();
+    return ok({ id: seg[1], entity: null, warnings: [] });
+  }
+  return null;
+}

@@ -1,0 +1,57 @@
+{
+  "Build and ingest": [
+    "churn.change.build",
+    "churn.change.ingest",
+    "churn.change.lane_wait",
+    "churn.change.total",
+    "churn.core.cpu_peak_1s",
+    "import.core.cpu_mean",
+    "import.core.cpu_peak_1s",
+    "import.effective_s",
+    "import.published_s.bench-allow",
+    "import.published_s.bench-block"
+  ],
+  "Core writes": [
+    "churn.core.write",
+    "import.core.write"
+  ],
+  "Idle-edge RSS after churn": [
+    "churn.edge-2.rss_peak",
+    "churn.edge-3.rss_peak",
+    "drain.edge-2.rss_peak",
+    "drain.edge-3.rss_peak",
+    "run.edge-2.hwm",
+    "run.edge-3.hwm",
+    "saturate.edge-2.rss_peak",
+    "saturate.edge-3.rss_peak"
+  ],
+  "Idle-edge churn CPU": [
+    "churn.edge-3.cpu_mean",
+    "churn.edge-3.cpu_peak_1s"
+  ],
+  "Edge writes and disk": [
+    "end.edge_data",
+    "run.edge-2.write",
+    "run.edge-3.write",
+    "run.edge.write"
+  ],
+  "Core RSS": [
+    "churn.core.rss_peak",
+    "drain.core.rss_peak",
+    "run.core.hwm",
+    "saturate.core.rss_peak"
+  ],
+  "Import mean edge CPU": [
+    "import.edge-2.cpu_mean",
+    "import.edge-3.cpu_mean",
+    "import.edge.cpu_mean"
+  ],
+  "Early idle-edge RSS": [
+    "import.edge-2.rss_peak",
+    "steady.edge-2.rss_peak"
+  ],
+  "Idle-edge steady CPU": [
+    "steady.edge-3.cpu_mean",
+    "steady.edge-3.cpu_peak_1s"
+  ]
+}

@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Builds picket-core and picket-edge (release) at each given commit in a scratch directory,
+# runs the workload harness against each build, alternating the builds run by run in ABBA order
+# (the order reverses every round, so neither build always runs first or on a machine that has
+# drifted further), and writes one results directory per build plus a comparison of each build
+# against the first.
+#
+#   tools/workload/baseline.sh [options] COMMIT [COMMIT...]
+#
+# Options:
+#   --profile P     standard (default), quick, fanout or tls
+#   --repeat N      runs per build (default 3; compare calls nothing below 3)
+#   --out DIR       results root (default tools/workload/results)
+#   --scratch DIR   where sources, targets and binaries go (default: a new temp directory,
+#                   deleted at the end unless --keep)
+#   --bins DIR      reuse binaries from DIR/<short-commit>/picket-{core,edge} when present
+#   --keep          keep the scratch directory
+#
+# Each build gets its own exported tree (git archive) and its own target directory, removed as
+# soon as its binaries are copied out. Honour the machine's build limits through the usual
+# environment (CARGO_BUILD_JOBS, RUSTFLAGS); the script doesn't set them. Run it on a quiet
+# machine: summary.md flags phases where other processes used CPU.
+set -euo pipefail
+
+profile=standard
+repeat=3
+out=""
+scratch=""
+bins=""
+keep=0
+commits=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) profile="$2"; shift 2 ;;
+    --repeat) repeat="$2"; shift 2 ;;
+    --out) out="$2"; shift 2 ;;
+    --scratch) scratch="$2"; shift 2 ;;
+    --bins) bins="$2"; shift 2 ;;
+    --keep) keep=1; shift ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -*) echo "unknown option $1" >&2; exit 2 ;;
+    *) commits+=("$1"); shift ;;
+  esac
+done
+[[ ${#commits[@]} -gt 0 ]] || { echo "usage: $0 [options] COMMIT [COMMIT...]" >&2; exit 2; }
+
+repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+tool="$repo/tools/workload"
+out=${out:-$tool/results}
+if [[ -z "$scratch" ]]; then
+  scratch=$(mktemp -d)
+  [[ $keep -eq 1 ]] || trap 'rm -rf "$scratch"' EXIT
+fi
+mkdir -p "$scratch/bins" "$out"
+rustc_v=$(rustc --version)
+harness_rev=$(git -C "$repo" rev-parse --short HEAD)
+
+labels=()
+for c in "${commits[@]}"; do
+  sha=$(git -C "$repo" rev-parse --verify "$c^{commit}")
+  short=${sha:0:7}
+  labels+=("$short")
+  dest="$scratch/bins/$short"
+  if [[ -n "$bins" && -x "$bins/$short/picket-core" && -x "$bins/$short/picket-edge" ]]; then
+    mkdir -p "$dest"
+    cp "$bins/$short/picket-core" "$bins/$short/picket-edge" "$dest/"
+    echo "== $short: reusing binaries from $bins/$short"
+    continue
+  fi
+  echo "== $short: exporting and building (release)"
+  src="$scratch/src-$short"
+  rm -rf "$src" && mkdir -p "$src"
+  git -C "$repo" archive "$sha" | tar -x -C "$src"
+  (cd "$src" && CARGO_TARGET_DIR="$scratch/target-$short" cargo build --release --locked -p picket-core -p picket-edge)
+  mkdir -p "$dest"
+  cp "$scratch/target-$short/release/picket-core" "$scratch/target-$short/release/picket-edge" "$dest/"
+  rm -rf "$src" "$scratch/target-$short"
+  echo "$sha" > "$dest/COMMIT"
+done
+
+echo "== building the harness"
+(cd "$tool" && CARGO_TARGET_DIR="$scratch/target-harness" cargo build --release --locked)
+harness="$scratch/target-harness/release/picket-workload"
+
+order=("${!commits[@]}")
+for ((i = 1; i <= repeat; i++)); do
+  # ABBA: odd rounds in the given order, even rounds reversed.
+  if (( i % 2 == 0 )); then
+    round=()
+    for ((k = ${#order[@]} - 1; k >= 0; k--)); do round+=("${order[$k]}"); done
+  else
+    round=("${order[@]}")
+  fi
+  for idx in "${round[@]}"; do
+    short=${labels[$idx]}
+    sha=$(git -C "$repo" rev-parse --verify "${commits[$idx]}^{commit}")
+    echo "== run $i/$repeat: $short (load average $(cut -d' ' -f1-3 /proc/loadavg))"
+    "$harness" run \
+      --core-bin "$scratch/bins/$short/picket-core" \
+      --edge-bin "$scratch/bins/$short/picket-edge" \
+      --out "$out/$short" --label "$short" --commit "$sha" \
+      --build "cargo build --release --locked; $rustc_v; RUSTFLAGS=${RUSTFLAGS:-}" \
+      --harness-rev "$harness_rev" \
+      --profile "$profile" --repeat 1 --repeat-start "$i" \
+      --work-dir "$scratch/work"
+  done
+done
+
+base=${labels[0]}
+for short in "${labels[@]:1}"; do
+  "$harness" compare "$out/$base" "$out/$short" --out "$out/compare-$base-$short.md" > /dev/null
+  echo "== wrote $out/compare-$base-$short.md"
+done

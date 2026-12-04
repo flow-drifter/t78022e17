@@ -1,0 +1,301 @@
+import * as React from "react";
+import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, ChevronsUpDownIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { cn } from "@/lib/utils";
+
+/** Below Tailwind's `sm`: where the table's columns have set widths and every detail column is folded away. */
+const NARROW = "(max-width: 639.98px)";
+
+function useNarrow(): boolean {
+  return React.useSyncExternalStore(
+    (fn) => {
+      const mq = window.matchMedia(NARROW);
+      mq.addEventListener("change", fn);
+      return () => mq.removeEventListener("change", fn);
+    },
+    () => window.matchMedia(NARROW).matches,
+    () => false,
+  );
+}
+
+/** The widths a detail column can first appear as a column at (Tailwind's breakpoints). */
+export type Breakpoint = "sm" | "md" | "lg" | "xl";
+
+export interface Column<R> {
+  id: string;
+  /** The column's heading, and the label of its value in a row's disclosure. */
+  header: string;
+  cell: (row: R) => React.ReactNode;
+  /**
+   * What the column is to the row (DESIGN §7 "Tables at phone width"):
+   * - `primary`: what identifies the row. Always visible.
+   * - `status`: the row's state or the reason for it. Always visible.
+   * - `action`: the row's main action. Always visible.
+   * - `detail`: everything else. A column from `from` up; below that width it is in the row's
+   *   disclosure ("More"), so nothing is lost and nothing scrolls sideways.
+   */
+  priority: "primary" | "status" | "action" | "detail";
+  /** The width from which a `detail` column is a column. Default `sm`. */
+  from?: Breakpoint;
+  /**
+   * For a `primary`, `status` or `action` column: not shown below `sm`, and not in the row's
+   * disclosure either, because the page shows its value inside another column at that width (a
+   * state under the row's name, where a name, a state and an action do not fit side by side).
+   * The heading and the cells are `display: none` there, so they are out of the accessibility
+   * tree, and the disclosure does not span them.
+   */
+  hiddenBelowSm?: boolean;
+  /** Compares two rows for this column; giving it makes the heading a sort button. */
+  sort?: (a: R, b: R) => number;
+  align?: "right";
+  /** The heading is for screen readers only (an action column). */
+  headerHidden?: boolean;
+  className?: string;
+}
+
+export interface Sort {
+  id: string;
+  dir: "asc" | "desc";
+}
+
+export interface Selection<R> {
+  selected: ReadonlySet<string>;
+  onChange: (next: Set<string>) => void;
+  /** What a row is called by its checkbox: "Select hagezi-pro". */
+  label: (row: R) => string;
+  /** The actions on the selected rows, shown in the bar above the table while any is selected. */
+  actions: (keys: string[]) => React.ReactNode;
+  /** Rows that cannot be selected. */
+  disabled?: (row: R) => boolean;
+}
+
+const ORDER: Breakpoint[] = ["sm", "md", "lg", "xl"];
+// Written out in full: Tailwind finds class names by reading the source.
+const COLUMN_FROM: Record<Breakpoint, string> = { sm: "hidden sm:table-cell", md: "hidden md:table-cell", lg: "hidden lg:table-cell", xl: "hidden xl:table-cell" };
+const CELL_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden" };
+const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden" };
+
+/**
+ * The table every collection uses (DESIGN §6.12). One table in the document at every width: the
+ * identifying column, the status column and the row's action are always visible; lower-priority
+ * columns fold into a per-row disclosure below their breakpoint, so nothing scrolls sideways at
+ * phone width. Sorting is by heading buttons with `aria-sort`; a selection brings up a bar with
+ * the bulk actions; "load more" sits under the rows.
+ *
+ * Filters live in the page's URL (its `validateSearch`), not here: the table shows the rows it is
+ * given.
+ */
+export function CollectionTable<R>({
+  label,
+  columns,
+  rows,
+  rowKey,
+  rowLabel,
+  empty,
+  sort: sortProp,
+  onSortChange,
+  selection,
+  selectedRow,
+  onRowClick,
+  more,
+  className,
+}: {
+  /** The table's accessible name. */
+  label: string;
+  columns: Column<R>[];
+  rows: R[];
+  rowKey: (row: R) => string;
+  /** What a row is called in its disclosure button: "More about ads.example". */
+  rowLabel: (row: R) => string;
+  /** Shown in place of the table when there are no rows. */
+  empty?: React.ReactNode;
+  /** The sort, when the page keeps it (in its URL). Left out, the table keeps its own. */
+  sort?: Sort | null;
+  onSortChange?: (sort: Sort | null) => void;
+  selection?: Selection<R>;
+  /** The row whose detail is open. */
+  selectedRow?: string;
+  /** Opens the row (its detail). The row's primary cell must still hold a link or button for the keyboard. */
+  onRowClick?: (row: R) => void;
+  more?: { hasMore: boolean; loading: boolean; onMore: () => void; label: string };
+  className?: string;
+}) {
+  const [ownSort, setOwnSort] = React.useState<Sort | null>(null);
+  const sort = sortProp !== undefined ? sortProp : ownSort;
+  const setSort = onSortChange ?? setOwnSort;
+  const [open, setOpen] = React.useState<ReadonlySet<string>>(new Set());
+  const id = React.useId();
+  const narrow = useNarrow();
+
+  const details = columns.filter((c) => c.priority === "detail");
+  // The disclosure is needed below the widest breakpoint any detail column waits for.
+  const widest = details.reduce<Breakpoint | null>((m, c) => (m === null || ORDER.indexOf(c.from ?? "sm") > ORDER.indexOf(m) ? (c.from ?? "sm") : m), null);
+
+  const sorted = React.useMemo(() => {
+    const col = sort && columns.find((c) => c.id === sort.id);
+    if (!sort || !col?.sort) return rows;
+    const by = col.sort;
+    const out = [...rows].sort(by);
+    return sort.dir === "desc" ? out.reverse() : out;
+  }, [rows, sort, columns]);
+
+  if (rows.length === 0 && empty) return <>{empty}</>;
+
+  const selectable = selection ? sorted.filter((r) => !selection.disabled?.(r)) : [];
+  const allSelected = selection !== undefined && selectable.length > 0 && selectable.every((r) => selection.selected.has(rowKey(r)));
+  const someSelected = selection !== undefined && selection.selected.size > 0;
+  const toggleAll = () => selection?.onChange(allSelected ? new Set() : new Set(selectable.map(rowKey)));
+  const toggle = (key: string) => {
+    if (!selection) return;
+    const next = new Set(selection.selected);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    selection.onChange(next);
+  };
+  const cycle = (c: Column<R>) => setSort(sort?.id !== c.id ? { id: c.id, dir: "asc" } : sort.dir === "asc" ? { id: c.id, dir: "desc" } : null);
+  // A row's disclosure spans the columns that exist at this width. With set widths (below `sm`)
+  // a span over folded columns would make them columns again and take their share of the width.
+  const hidden = columns.filter((c) => c.priority !== "detail" && c.hiddenBelowSm).length;
+  const span = (narrow ? columns.length - details.length - hidden : columns.length) + (selection ? 1 : 0) + (widest ? 1 : 0);
+
+  return (
+    <div data-slot="collection" className={cn("space-y-2", className)}>
+      {selection && someSelected && (
+        <div role="region" aria-label="Selected rows" data-slot="bulk-bar" className="flex flex-wrap items-center gap-2 rounded-md border border-primary/40 bg-accent px-3 py-2 text-body">
+          <span className="font-medium" aria-live="polite">
+            {selection.selected.size} selected
+          </span>
+          <span className="flex flex-wrap items-center gap-2">{selection.actions([...selection.selected])}</span>
+          <Button type="button" variant="ghost" size="sm" className="ml-auto" onClick={() => selection.onChange(new Set())}>
+            Clear selection
+          </Button>
+        </div>
+      )}
+      <div className="rounded-lg border bg-card">
+        {/* Below `sm` the columns' widths are set, not measured: the table is exactly as wide as the
+            screen, whatever a cell holds (DESIGN §7). The primary and status columns share what the
+            fixed-width ones leave. */}
+        <table aria-label={label} className="w-full text-left text-body max-sm:table-fixed">
+          <thead>
+            <tr className="border-b text-small text-muted-foreground">
+              {selection && (
+                <th scope="col" className="w-9 py-2 pl-3">
+                  <Checkbox checked={allSelected ? true : someSelected ? "indeterminate" : false} onCheckedChange={toggleAll} aria-label="Select all rows" disabled={selectable.length === 0} />
+                </th>
+              )}
+              {columns.map((c) => {
+                const active = sort?.id === c.id ? sort.dir : null;
+                return (
+                  <th
+                    key={c.id}
+                    scope="col"
+                    aria-sort={c.sort ? (active === "asc" ? "ascending" : active === "desc" ? "descending" : "none") : undefined}
+                    className={cn("px-3 py-2 font-medium max-sm:px-2", c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"], c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden", c.priority === "action" && "max-sm:w-24", c.align === "right" && "text-right", c.className)}
+                  >
+                    {c.headerHidden ? (
+                      <span className="sr-only">{c.header}</span>
+                    ) : c.sort ? (
+                      <button type="button" onClick={() => cycle(c)} className="-mx-1 inline-flex h-7 items-center gap-1 rounded px-1 hover:text-foreground">
+                        {c.header}
+                        {active === "asc" ? <ArrowUpIcon className="size-3.5" aria-hidden /> : active === "desc" ? <ArrowDownIcon className="size-3.5" aria-hidden /> : <ChevronsUpDownIcon className="size-3.5 opacity-60" aria-hidden />}
+                      </button>
+                    ) : (
+                      c.header
+                    )}
+                  </th>
+                );
+              })}
+              {widest && (
+                <th scope="col" className={cn("w-10 py-2 pr-2", ROW_BELOW[widest])}>
+                  <span className="sr-only">More</span>
+                </th>
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {sorted.map((r) => {
+              const key = rowKey(r);
+              const expanded = open.has(key);
+              const detailId = `${id}-${key}`;
+              return (
+                <React.Fragment key={key}>
+                  <tr
+                    data-state={selectedRow === key || selection?.selected.has(key) ? "selected" : undefined}
+                    onClick={onRowClick ? () => onRowClick(r) : undefined}
+                    className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", onRowClick && "cursor-pointer", expanded && "border-b-0")}
+                  >
+                    {selection && (
+                      <td className="py-2 pl-3 align-top" onClick={(e) => e.stopPropagation()}>
+                        <Checkbox checked={selection.selected.has(key)} onCheckedChange={() => toggle(key)} aria-label={selection.label(r)} disabled={selection.disabled?.(r)} />
+                      </td>
+                    )}
+                    {columns.map((c) => (
+                      <td
+                        key={c.id}
+                        className={cn(
+                          "px-3 py-2 align-top max-sm:px-2",
+                          // Long names wrap anywhere rather than widen the table past the screen.
+                          c.priority === "primary" && "min-w-0 [overflow-wrap:anywhere]",
+                          c.priority !== "action" && "max-sm:break-words",
+                          c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
+                          c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
+                          c.align === "right" && "text-right",
+                          c.className,
+                        )}
+                        onClick={c.priority === "action" ? (e) => e.stopPropagation() : undefined}
+                      >
+                        {c.cell(r)}
+                      </td>
+                    ))}
+                    {widest && (
+                      <td className={cn("py-1.5 pr-2 text-right align-top", ROW_BELOW[widest])} onClick={(e) => e.stopPropagation()}>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-expanded={expanded}
+                          aria-controls={detailId}
+                          aria-label={`${expanded ? "Less" : "More"} about ${rowLabel(r)}`}
+                          onClick={() =>
+                            setOpen((s) => {
+                              const next = new Set(s);
+                              if (next.has(key)) next.delete(key);
+                              else next.add(key);
+                              return next;
+                            })
+                          }
+                        >
+                          <ChevronDownIcon className={cn("transition-transform", expanded && "rotate-180")} />
+                        </Button>
+                      </td>
+                    )}
+                  </tr>
+                  {widest && expanded && (
+                    <tr id={detailId} data-slot="row-detail" className={cn("border-b bg-muted/30 last:border-0", ROW_BELOW[widest])}>
+                      <td colSpan={span} className="px-3 pt-0 pb-3">
+                        <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-small">
+                          {details.map((c) => (
+                            <div key={c.id} className={cn("contents", CELL_BELOW[c.from ?? "sm"])}>
+                              <dt className={cn("text-muted-foreground", CELL_BELOW[c.from ?? "sm"])}>{c.header}</dt>
+                              <dd className={cn("min-w-0 [overflow-wrap:anywhere]", CELL_BELOW[c.from ?? "sm"])}>{c.cell(r)}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      </td>
+                    </tr>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {more?.hasMore && (
+        <Button variant="outline" onClick={more.onMore} disabled={more.loading}>
+          {more.loading ? "Loading…" : more.label}
+        </Button>
+      )}
+    </div>
+  );
+}

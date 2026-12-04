@@ -1,0 +1,30 @@
+# Reconstructed from issue #254 excerpts — UCG-Fiber 6.0.19 IPv6 *nat: Content Filtering disabled (empty :DNSFILTER and
+# :UBIOS_DNSFILTER_JUMP chains remain until reboot), user port-53 DNAT in
+# UBIOS_PREROUTING_USER_HOOK before UBIOS_WF_PRE_JUMP.
+# Expect: redirect present for br0 and br99 on port 5335, no dnsfilter conflict.
+-P PREROUTING ACCEPT
+-P INPUT ACCEPT
+-P OUTPUT ACCEPT
+-P POSTROUTING ACCEPT
+-N DNSFILTER
+-N UBIOS_DNSFILTER_JUMP
+-N UBIOS_BLOCKPAGE_JUMP
+-N UBIOS_PREROUTING_JUMP
+-N UBIOS_PREROUTING_USER_HOOK
+-N UBIOS_WF_PRE_JUMP
+-N UBIOS_POSTROUTING_JUMP
+-A PREROUTING -j UBIOS_PREROUTING_JUMP
+-A POSTROUTING -j UBIOS_POSTROUTING_JUMP
+# Verbatim scrubbed excerpt from issue #254 (*nat PREROUTING order & rules):
+-A UBIOS_PREROUTING_JUMP -j UBIOS_DNSFILTER_JUMP
+-A UBIOS_PREROUTING_JUMP -j UBIOS_BLOCKPAGE_JUMP
+-A UBIOS_PREROUTING_JUMP -j UBIOS_PREROUTING_USER_HOOK
+-A UBIOS_PREROUTING_JUMP -j UBIOS_WF_PRE_JUMP
+-A UBIOS_PREROUTING_USER_HOOK -i br0 -p udp -m udp --dport 53 -m comment --comment 00000000008589934595 -j DNAT --to-destination [2001:db8:1::1]:5335
+-A UBIOS_PREROUTING_USER_HOOK -i br0 -p tcp -m tcp --dport 53 -m comment --comment 00000000008589934596 -j DNAT --to-destination [2001:db8:1::1]:5335
+-A UBIOS_PREROUTING_USER_HOOK -i br99 -p udp -m udp --dport 53 -m comment --comment 00000000008589934597 -j DNAT --to-destination [2001:db8:99::1]:5335
+-A UBIOS_PREROUTING_USER_HOOK -i br99 -p tcp -m tcp --dport 53 -m comment --comment 00000000008589934598 -j DNAT --to-destination [2001:db8:99::1]:5335
+-A UBIOS_WF_PRE_JUMP -i eth4 -j RETURN
+-A UBIOS_WF_PRE_JUMP -i eth6 -j RETURN
+-A UBIOS_WF_PRE_JUMP -p udp -m udp --dport 53 -m addrtype --dst-type LOCAL -m mark --mark 0x21940000/0x3ffe0000 -j REDIRECT --to-ports 20201
+-A UBIOS_WF_PRE_JUMP -p tcp -m tcp --dport 53 -m addrtype --dst-type LOCAL -m mark --mark 0x21940000/0x3ffe0000 -j REDIRECT --to-ports 20201

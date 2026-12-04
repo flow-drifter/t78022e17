@@ -1,0 +1,79 @@
+// The formats the UI offers are core's (`FeedFormat`), a download module's feeds take only the
+// formats it writes (#194), and two settings read a file alike by their effective options (#195).
+import { describe, expect, it } from "vitest";
+import doc from "@/api/openapi.json";
+import fixtures from "@/test/fixtures/core.json";
+import type { ModuleInfo } from "@/api/types";
+import { FEED_FORMATS, LINE_FORMATS, defaultFeed, defaultFormat, effectiveOptions, formatRefusal, formatsNote, moduleFormats, readsAlike } from "./feed-formats";
+import { FEED_FORMAT } from "./terms";
+
+const modules = fixtures["/download-modules"] as unknown as ModuleInfo[];
+const module = (id: string) => modules.find((m) => m.id === id)!;
+
+describe("feed formats", () => {
+  it("lists exactly core's formats, each with its words", () => {
+    const core = (doc as unknown as { components: { schemas: { FeedFormat: { enum: string[] } } } }).components.schemas.FeedFormat.enum;
+    expect([...FEED_FORMATS].sort()).toEqual([...core].sort());
+    expect(Object.keys(FEED_FORMAT).sort()).toEqual([...core].sort());
+    for (const f of LINE_FORMATS) expect(core).toContain(f);
+  });
+
+  it("offers a module's feeds only the formats it writes, and every format while the module is not known", () => {
+    expect(moduleFormats(module("alphamountain_threat_1000"))).toEqual(["plain"]);
+    expect(moduleFormats(module("github"))).toEqual([...FEED_FORMATS]);
+    expect(moduleFormats(undefined)).toEqual([...FEED_FORMATS]);
+    // A core that does not say (older): every format, and core checks the save.
+    expect(moduleFormats({ id: "http" })).toEqual([...FEED_FORMATS]);
+    // In the order they are offered, whatever order core lists them in.
+    expect(moduleFormats({ id: "x", formats: ["plain", "adblock"] })).toEqual(["adblock", "plain"]);
+  });
+
+  it("starts a file's feed from the module's default feed, else adblock", () => {
+    expect(defaultFeed(module("alphamountain_threat_1000"))).toEqual({ format: "plain" });
+    expect(defaultFeed(module("github"))).toEqual({ format: "adblock" });
+    expect(defaultFeed(undefined)).toEqual({ format: "adblock" });
+    expect(defaultFeed({ id: "old", default_feed: null })).toEqual({ format: "adblock" });
+    // A copy: editing a new entry never changes what the next one starts with.
+    const m = module("http");
+    expect(defaultFeed(m)).not.toBe(m.default_feed);
+  });
+
+  it("starts the picker on the default feed's format when the module writes it, else on the first it writes", () => {
+    expect(defaultFormat(module("alphamountain_threat_1000"))).toBe("plain");
+    expect(defaultFormat(module("github"))).toBe("adblock");
+    expect(defaultFormat({ id: "x", formats: ["hosts", "plain"], default_feed: { format: "adblock" } })).toBe("hosts");
+    expect(defaultFormat({ id: "x", formats: ["hosts", "plain"], default_feed: { format: "plain" } })).toBe("plain");
+    expect(defaultFormat(undefined)).toBe("adblock");
+  });
+
+  it("says why fewer formats are offered, in the module's name, and nothing for a module that writes all", () => {
+    expect(formatsNote(module("alphamountain_threat_1000"))).toBe("alphamountain_threat_1000 writes plain files, so its feeds read them as that.");
+    expect(formatsNote({ id: "x", formats: ["hosts", "plain"] })).toBe("x writes hosts or plain files, so its feeds read them as one of those.");
+    expect(formatsNote(module("github"))).toBeNull();
+    expect(formatsNote(module("http"))).toBeNull();
+    expect(formatsNote(undefined)).toBeNull();
+  });
+
+  it("knows the save core would refuse, in core's words", () => {
+    expect(formatRefusal(module("alphamountain_threat_1000"), "adblock")).toBe("a alphamountain_threat_1000 feed's format must be plain");
+    expect(formatRefusal({ id: "x", formats: ["hosts", "plain"] }, "adblock")).toBe("a x feed's format must be hosts or plain");
+    expect(formatRefusal(module("alphamountain_threat_1000"), "plain")).toBeNull();
+    expect(formatRefusal(module("github"), "hosts")).toBeNull();
+    // No format given takes the module's default; an unknown module is core's to check.
+    expect(formatRefusal(module("alphamountain_threat_1000"), undefined)).toBeNull();
+    expect(formatRefusal(undefined, "adblock")).toBeNull();
+  });
+
+  it("reads a plain list's omitted names-match as exact, and gives other formats no option", () => {
+    expect(effectiveOptions({ format: "plain" })).toEqual({ domains_as: "exact" });
+    expect(effectiveOptions({ format: "plain", format_options: { domains_as: null } })).toEqual({ domains_as: "exact" });
+    expect(effectiveOptions({ format: "plain", format_options: { domains_as: "subdomains" } })).toEqual({ domains_as: "subdomains" });
+    expect(effectiveOptions({ format: "adblock", format_options: { domains_as: "subdomains" } })).toEqual({});
+    expect(effectiveOptions({})).toEqual({});
+    expect(readsAlike({ format: "plain" }, { format: "plain", format_options: { domains_as: "exact" } })).toBe(true);
+    expect(readsAlike({ format: "plain", format_options: { domains_as: "exact" } }, { format: "plain", format_options: { domains_as: "subdomains" } })).toBe(false);
+    expect(readsAlike({ format: "hosts", format_options: { domains_as: "subdomains" } }, { format: "hosts" })).toBe(true);
+    expect(readsAlike({ format: "hosts" }, { format: "plain" })).toBe(false);
+    expect(readsAlike({}, { format: "adblock" })).toBe(true);
+  });
+});

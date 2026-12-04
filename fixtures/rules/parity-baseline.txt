@@ -1,0 +1,25 @@
+# The AdGuard parity baseline (decision 0013, crates/picket-rules/PARITY.md §8): what the recorded
+# tables below and the results in PARITY.md were produced with.
+#
+# The version lines are exactly what `urlfilter-oracle -version` prints: the AdGuard Home release
+# whose filtering the oracle ports, the Go release that built it, and every module of the build.
+# tests/parity_baseline.rs checks them against tools/urlfilter-oracle (go.mod and main.go) and the
+# tables against their SHA-256, on every `cargo test`; a live run (PICKET_PARITY_LIVE=1) also
+# requires the oracle in use to print exactly these lines.
+#
+# A new baseline (a Dependabot update of the oracle's modules, another Go release, or a newer
+# AdGuard Home release) changes this file in the same change as the regenerated tables, after
+# their differences have been reviewed (PARITY.md §8).
+adguardhome v1.0.0
+go go1.27.4
+github.com/AdguardTeam/golibs v0.35.21
+github.com/AdguardTeam/urlfilter v0.23.4
+github.com/c2h5oh/datasize v0.0.0-20231215233829-aa82cc1e6500
+github.com/miekg/dns v1.1.73
+golang.org/x/exp v0.0.0-20261109185158-a52e3aef5920
+golang.org/x/net v0.62.0
+golang.org/x/sys v0.50.0
+golang.org/x/text v0.44.0
+table fixtures/rules/urlfilter-expectations.tsv 146aa6bcd3880592d1181c123964e4e0d552ef9c7147b7417ae2b5888eea4583
+table fixtures/rules/response-expectations.tsv 1969f74a989cc65aa47cad8e95a30ea93d31c2135cf5f0e3069bc94561e37ade
+table fixtures/rules/go-regex-expectations.tsv ff839303afde40b70a79250d0c9f8b207cf5e90b549aef09270ab55c42735192

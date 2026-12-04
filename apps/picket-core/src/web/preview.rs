@@ -1,0 +1,1422 @@
+//! Offline query previews. This module has no DNS, lookup, firewall, log-writer or edge client.
+//! Retained policies use replay's compiled inputs, including pattern admission (decision 0110).
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::rc::Rc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use picket_api::edge_config::{BlockResponseType, EdgeConfig, LookupTiming, ResponseChecks};
+use picket_rules::matcher::{Outcome, host_mapping_rewrites};
+use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
+use rusqlite::{Connection, OptionalExtension};
+
+use super::error::{ApiError, ApiJson, ApiResult};
+use crate::compiler::source::{OrderKey, PreviewSpecials, Row, View};
+use crate::compiler::spec::{self, Spec};
+use crate::config::Model;
+use crate::logs::{protection, replay};
+use crate::state::SharedState;
+
+const MAX_RECORDS: usize = 64;
+const MAX_SAMPLE_BYTES: usize = 16 * 1024;
+const MAX_RULES: usize = 4096;
+
+mod types;
+use types::*;
+pub use types::{Preview, PreviewBody};
+
+fn name(text: &str) -> ApiResult<picket_wire::QName> {
+    if text.is_empty()
+        || text.strip_suffix('.').unwrap_or(text).len() > 253
+        || text.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request("name: a DNS name of at most 253 bytes"));
+    }
+    picket_wire::QName::from_text(text).map_err(|e| ApiError::bad_request(format!("name: {e}")))
+}
+
+fn qtype(text: &str) -> ApiResult<u16> {
+    picket_rules::rrtype::parse_rr_type(&text.to_ascii_uppercase())
+        .filter(|t| *t != 0)
+        .ok_or_else(|| ApiError::bad_request("qtype: a DNS record type"))
+}
+
+fn validate(b: &PreviewBody) -> ApiResult<u16> {
+    name(&b.name)?;
+    let qt = qtype(&b.qtype)?;
+    if qt == 41 || (128..=254).contains(&qt) {
+        return Err(ApiError::bad_request(
+            "qtype: meta query types are not previewed; the edge answers NOTIMP before policy evaluation",
+        ));
+    }
+    if b.device.is_empty() || b.device.len() > 256 {
+        return Err(ApiError::bad_request("device: a device key or address"));
+    }
+    if let Some(a) = &b.address {
+        a.parse::<IpAddr>()
+            .map_err(|_| ApiError::bad_request("address: a source IP address"))?;
+    }
+    if let Some(records) = &b.sample_answer {
+        if records.len() > MAX_RECORDS
+            || serde_json::to_vec(records).map_err(anyhow::Error::from)?.len() > MAX_SAMPLE_BYTES
+        {
+            return Err(ApiError::bad_request(
+                "sample_answer: at most 64 records and 16384 bytes",
+            ));
+        }
+        for r in records {
+            name(&r.name)?;
+            match qtype(&r.rtype)? {
+                1 if r.data.parse::<std::net::Ipv4Addr>().is_ok() => {}
+                28 if r.data.parse::<std::net::Ipv6Addr>().is_ok() => {}
+                5 => {
+                    name(&r.data)?;
+                }
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "sample_answer: supported records are A, AAAA and CNAME with valid data",
+                    ));
+                }
+            }
+        }
+    }
+    for p in [&b.policy, b.before.as_ref().unwrap_or(&b.policy)]
+        .into_iter()
+        .chain(b.after.iter())
+    {
+        if let PreviewPolicy::Head { head } = p
+            && (!(16..=64).contains(&head.len()) || !head.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(ApiError::bad_request("head: 16 to 64 hexadecimal characters"));
+        }
+    }
+    Ok(qt)
+}
+
+/// Build the selector's model from the exact served config, rather than today's assignments.
+fn selection_model(current: &Model, cfg: &EdgeConfig) -> Model {
+    let mut m = current.clone();
+    m.settings.default_profile = cfg.default_profile.clone();
+    m.clients = cfg
+        .clients
+        .iter()
+        .map(|c| crate::config::model::ClientDef {
+            name: c.name.clone(),
+            macs: c.macs.clone(),
+            source_ips: c.source_ips.clone(),
+            profile: c.profile.clone(),
+            tags: c.tags.clone(),
+            ..Default::default()
+        })
+        .collect();
+    m.profiles.clear();
+    for (id, p) in &cfg.profiles {
+        m.profiles.insert(
+            id.clone(),
+            crate::config::model::ProfileDef {
+                id: id.clone(),
+                edge: p.clone(),
+                ..Default::default()
+            },
+        );
+    }
+    m
+}
+
+fn unavailable(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::GONE, "version_not_retained", message)
+}
+
+/// Matchers a changed bundle keeps for its loaded row sets, most recently used first. Stages
+/// without key rows share one set for names and one for addresses, so a few cover nearly every
+/// stage while bounding the compiled rules held at once.
+const MATCHERS_PER_BUNDLE: usize = 4;
+
+/// A changed bundle's matcher and the exact rows it was built from, in order.
+struct BuiltMatcher {
+    rows: Vec<(OrderKey, i64)>,
+    matcher: Rc<picket_rules::BundleMatcher>,
+}
+
+impl BuiltMatcher {
+    fn holds(&self, rows: &[Row]) -> bool {
+        self.rows.len() == rows.len()
+            && self
+                .rows
+                .iter()
+                .zip(rows)
+                .all(|((order, id), row)| *order == row.order && *id == row.entry_id)
+    }
+}
+
+/// A bundle's decision for one value and type: its outcome and the stage that shows it.
+type BundleDecision = (Outcome, Option<MatcherStage>);
+
+/// Each request owns its replay caches: no analysis counters, query logs or metrics are changed.
+struct Evaluator<'a> {
+    c: &'a Connection,
+    entries: &'a crate::entries::Entries,
+    caches: &'a replay::ReplayCaches,
+    proposed_specs: BTreeMap<String, Option<Rc<Spec>>>,
+    specials: BTreeMap<String, PreviewSpecials>,
+    /// Changed bundles' matchers, by bundle, reused while a stage loads the same rows.
+    matchers: BTreeMap<String, Vec<BuiltMatcher>>,
+    /// Decisions by (bundle, value, type): provider scopes and repeated values reuse them.
+    decided: HashMap<(String, replay::Value, u16), BundleDecision>,
+    /// Changed-bundle matchers built in this evaluation.
+    #[cfg(test)]
+    matcher_builds: usize,
+    model: &'a Model,
+    heads: BTreeMap<String, String>,
+    proposed: bool,
+    proposed_runs: BTreeMap<String, spec::Runs>,
+    pins: Vec<crate::entries::Pin>,
+    ctx: replay::ClientCtx,
+    stages: Vec<MatcherStage>,
+    unknowns: Vec<String>,
+    notes: Vec<String>,
+    incomplete: bool,
+    proposed_work_left: usize,
+}
+
+impl<'a> Evaluator<'a> {
+    fn new(
+        c: &'a Connection,
+        entries: &'a crate::entries::Entries,
+        caches: &'a replay::ReplayCaches,
+        model: &'a Model,
+        heads: BTreeMap<String, String>,
+        proposed: bool,
+        ctx: replay::ClientCtx,
+    ) -> Self {
+        Evaluator {
+            c,
+            entries,
+            caches,
+            proposed_specs: BTreeMap::new(),
+            specials: BTreeMap::new(),
+            matchers: BTreeMap::new(),
+            decided: HashMap::new(),
+            #[cfg(test)]
+            matcher_builds: 0,
+            model,
+            heads,
+            proposed,
+            proposed_runs: BTreeMap::new(),
+            pins: vec![],
+            ctx,
+            stages: vec![],
+            unknowns: vec![],
+            notes: vec![],
+            incomplete: false,
+            proposed_work_left: MAX_RULES,
+        }
+    }
+}
+
+impl Evaluator<'_> {
+    fn unknown(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if !self.unknowns.contains(&text) {
+            self.unknowns.push(text);
+        }
+    }
+
+    fn note(&mut self, text: &str) {
+        if !self.notes.iter().any(|note| note == text) {
+            self.notes.push(text.into());
+        }
+    }
+
+    fn incomplete(&mut self, message: impl Into<String>) {
+        self.incomplete = true;
+        self.unknown(message);
+    }
+
+    fn finish(self, mut out: PreviewResult) -> PreviewResult {
+        if self.incomplete {
+            out.outcome = PreviewOutcome::Unknown;
+            out.sample_returned = None;
+        }
+        for id in self.proposed_runs.keys() {
+            out.policy.evaluated_heads.remove(id);
+        }
+        out.policy.proposed_feed_runs = self.proposed_runs;
+        out.stages = self.stages;
+        out.unknowns.extend(self.unknowns);
+        out.notes = self.notes;
+        out
+    }
+
+    /// A retained head can be replayed directly until its definition changes.
+    fn proposed_spec(&mut self, bundle: &str) -> ApiResult<Option<Rc<Spec>>> {
+        if !self.proposed {
+            return Ok(None);
+        }
+        if let Some(spec) = self.proposed_specs.get(bundle) {
+            return Ok(spec.clone());
+        }
+        let spec = if let Some(def) = self.model.bundles.get(bundle) {
+            let proposed = Spec::of(def, self.model);
+            let retained = self
+                .heads
+                .get(bundle)
+                .map(|h| self.caches.version(self.c, bundle, h, self.model))
+                .transpose()?;
+            let unchanged = retained
+                .as_deref()
+                .and_then(|v| v.as_ref().ok())
+                .is_some_and(|v| v.spec.def_hash == proposed.def_hash);
+            (!unchanged).then(|| Rc::new(proposed))
+        } else {
+            None
+        };
+        self.proposed_specs.insert(bundle.into(), spec.clone());
+        Ok(spec)
+    }
+
+    /// A changed bundle's matcher over `rows`: built once per distinct row set, then reused.
+    fn proposed_matcher(
+        &mut self,
+        bundle: &str,
+        spec: &Spec,
+        rows: &[Row],
+    ) -> Rc<picket_rules::BundleMatcher> {
+        let built = self.matchers.entry(bundle.into()).or_default();
+        if let Some(i) = built.iter().position(|b| b.holds(rows)) {
+            let hit = built.remove(i);
+            let matcher = Rc::clone(&hit.matcher);
+            built.insert(0, hit);
+            return matcher;
+        }
+        let matcher = Rc::new(
+            picket_rules::BundleMatcher::new(
+                spec.rules_action(),
+                rows.iter().map(|r| r.rule.clone()).collect(),
+            )
+            .with_public_suffix_list(crate::psl::rules_list()),
+        );
+        built.insert(
+            0,
+            BuiltMatcher {
+                rows: rows.iter().map(|r| (r.order.clone(), r.entry_id)).collect(),
+                matcher: Rc::clone(&matcher),
+            },
+        );
+        built.truncate(MATCHERS_PER_BUNDLE);
+        #[cfg(test)]
+        {
+            self.matcher_builds += 1;
+        }
+        matcher
+    }
+
+    /// Without a source address, a candidate whose `$client` range could decide the stage makes
+    /// the result unknown: the edge decides it by the address.
+    fn address_dependent(&mut self, bundle: &str, rule: Option<String>) {
+        let rule = rule.filter(|r| !r.is_empty()).unwrap_or_else(|| "a rule".into());
+        self.incomplete(format!(
+            "Source address is unknown: {rule} in bundle {bundle} has a $client address condition that could decide this query; supply address"
+        ));
+    }
+
+    /// `bundle`'s decision for `value` as `stage`, computed once per (bundle, value, type) in an
+    /// evaluation; every call still shows its stage.
+    fn bundle(
+        &mut self,
+        bundle: &str,
+        value: &replay::Value,
+        qt: u16,
+        stage: PreviewStage,
+    ) -> ApiResult<BundleDecision> {
+        let key = (bundle.to_string(), value.clone(), qt);
+        let (out, detail) = match self.decided.get(&key) {
+            Some(done) => done.clone(),
+            None => {
+                let done = self.decide(bundle, value, qt, stage)?;
+                self.decided.insert(key, done.clone());
+                done
+            }
+        };
+        let detail = detail.map(|d| MatcherStage { stage, ..d });
+        if let Some(d) = &detail {
+            if self.stages.len() < 256 {
+                self.stages.push(d.clone());
+            } else {
+                self.note(
+                    "Only the first 256 matcher stages are shown; evaluation continued through the full ladder",
+                );
+            }
+        }
+        Ok((out, detail))
+    }
+
+    fn decide(
+        &mut self,
+        bundle: &str,
+        value: &replay::Value,
+        qt: u16,
+        stage: PreviewStage,
+    ) -> ApiResult<BundleDecision> {
+        let (out, matches, truncated) = if let Some(spec) = self.proposed_spec(bundle)? {
+            self.unknown(format!("Proposed bundle {bundle} uses a changed definition; future compilation and pattern admission can change the result"));
+            let runs = if let Some(runs) = self.proposed_runs.get(bundle) {
+                runs.clone()
+            } else {
+                let snapshot = spec::snapshot(self.entries, &spec);
+                self.pins.push(snapshot.pin);
+                self.proposed_runs.insert(bundle.into(), snapshot.runs.clone());
+                snapshot.runs
+            };
+            let view = View::new(self.entries, &spec, &runs);
+            let mut bad = 0;
+            let labels: Vec<Vec<u8>> = match value {
+                replay::Value::Name(labels) => labels.clone(),
+                replay::Value::Ip(ip) => picket_rules::ip::go_ip_string(ip.to_canonical())
+                    .split('.')
+                    .map(|l| l.as_bytes().to_vec())
+                    .collect(),
+            };
+            let keys: Vec<String> = (0..labels.len())
+                .filter(|i| !labels[*i..].iter().any(|l| l.contains(&b'.')))
+                .map(|i| {
+                    labels[i..]
+                        .iter()
+                        .rev()
+                        .map(|l| String::from_utf8_lossy(l).to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                })
+                .collect();
+            let rows = view
+                .preview_rules(
+                    self.c,
+                    &keys,
+                    matches!(value, replay::Value::Ip(_)),
+                    self.specials.entry(bundle.into()).or_default(),
+                    &mut self.proposed_work_left,
+                    &mut bad,
+                )
+                .map_err(anyhow::Error::from)?;
+            let Some(rows) = rows else {
+                self.incomplete(
+                    "Proposed rule inputs are incomplete at the cumulative 4096-entry work bound",
+                );
+                return Ok((Outcome::None, None));
+            };
+            if bad > 0 {
+                self.incomplete("Proposed rule inputs include unreadable rules");
+            }
+            let matcher = self.proposed_matcher(bundle, &spec, &rows);
+            let r = self.ctx.eval_with(&matcher, value, qt);
+            if let Some(row) = self
+                .ctx
+                .address_dependent(&matcher, value, qt)
+                .first()
+                .and_then(|&i| rows.get(i))
+            {
+                let raw = view.raw_of(self.c, row).map_err(anyhow::Error::from)?;
+                self.address_dependent(bundle, raw.map(|r| r.0));
+            }
+            let mut matches = vec![];
+            for m in r.matches.iter().take(128) {
+                if let Some(row) = rows.get(m.rule) {
+                    let raw = view
+                        .raw_of(self.c, row)
+                        .map_err(anyhow::Error::from)?
+                        .unwrap_or_default();
+                    matches.push(PreviewMatch {
+                        feed: row.feed.clone(),
+                        rule: raw.0,
+                        line: raw.1,
+                        role: m.role,
+                        level: m.level,
+                        how: m.how,
+                    });
+                }
+            }
+            (r.outcome, matches, r.matches.len() > 128)
+        } else {
+            let Some(head) = self.heads.get(bundle).cloned() else {
+                self.incomplete(format!(
+                    "Bundle {bundle} has no served head; the edge may retain an earlier bundle"
+                ));
+                return Ok((Outcome::None, None));
+            };
+            let at = replay::BundleAt::resolve(
+                self.caches,
+                self.c,
+                self.model,
+                bundle,
+                &picket_api::logs::BundleVersion::Plain(head.clone()),
+            )?;
+            if let Some(u) = at.unavailable() {
+                return Err(unavailable(format!("{} {}: {}", u.bundle, u.head, u.reason)));
+            }
+            let key = replay::CandKey {
+                versions: head,
+                value: value.clone(),
+                qtype: qt,
+                profile: String::new(),
+                bundle: bundle.into(),
+                retained: false,
+            };
+            let cands = replay::candidates(self.c, self.caches, &at, key)?;
+            if cands.partial {
+                self.incomplete(format!(
+                    "Bundle {bundle}'s retained rules are incomplete at the replay bound"
+                ));
+            }
+            let r = self.ctx.eval(&cands, value, qt);
+            if let Some(row) = self
+                .ctx
+                .address_dependent(&cands.matcher, value, qt)
+                .first()
+                .and_then(|&i| cands.rows.get(i))
+            {
+                let (raw, _) = replay::raw_of(self.c, self.caches, row)?;
+                self.address_dependent(bundle, Some(raw));
+            }
+            let mut matches = vec![];
+            for m in r.matches.iter().take(128) {
+                if let Some(row) = cands.rows.get(m.rule) {
+                    let (raw, line) = replay::raw_of(self.c, self.caches, row)?;
+                    matches.push(PreviewMatch {
+                        feed: row.feed.clone(),
+                        rule: raw,
+                        line,
+                        role: m.role,
+                        level: m.level,
+                        how: m.how,
+                    });
+                }
+            }
+            (r.outcome, matches, r.matches.len() > 128)
+        };
+        if truncated {
+            self.note("Only the first 128 matching rules are shown; all candidates decided the outcome");
+        }
+        let detail = MatcherStage {
+            stage,
+            value: value.text(),
+            qtype: picket_wire::types::TypeText(qt).to_string(),
+            bundle: bundle.into(),
+            outcome: out.clone(),
+            matches,
+        };
+        Ok((out, Some(detail)))
+    }
+
+    fn ladder(
+        &mut self,
+        p: &picket_api::edge_config::Profile,
+        value: &replay::Value,
+        qt: u16,
+        stage: PreviewStage,
+    ) -> ApiResult<(Outcome, Option<MatcherStage>)> {
+        for id in &p.allow {
+            let (o, detail) = self.bundle(id, value, qt, stage)?;
+            if o == Outcome::Allow {
+                return Ok((o, detail));
+            }
+        }
+        let mut exception = None;
+        for id in &p.block {
+            let (o, detail) = self.bundle(id, value, qt, stage)?;
+            match o {
+                Outcome::Block | Outcome::HostMapping(_) | Outcome::Rewrite(_) => {
+                    return Ok((o, detail));
+                }
+                Outcome::Exception if exception.is_none() => exception = detail,
+                _ => {}
+            }
+        }
+        Ok((
+            if exception.is_some() {
+                Outcome::Exception
+            } else {
+                Outcome::None
+            },
+            exception,
+        ))
+    }
+
+    fn in_bundles(&mut self, ids: &[String], value: &replay::Value, qt: u16) -> ApiResult<bool> {
+        for id in ids {
+            if matches!(
+                self.bundle(id, value, qt, PreviewStage::ProviderScope)?.0,
+                Outcome::Block
+                    | Outcome::Rewrite(_)
+                    | Outcome::HostMapping(_)
+                    | Outcome::Allow
+                    | Outcome::InScope
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub async fn preview(
+    State(s): State<SharedState>,
+    ApiJson(b): ApiJson<PreviewBody>,
+) -> ApiResult<Json<Preview>> {
+    let qt = validate(&b)?;
+    let current = s.config.model().await?;
+    if !current.edges.contains_key(&b.edge) {
+        return Err(ApiError::not_found("no such edge"));
+    }
+    // Never current_or_render: that helper can publish a config and write pins.
+    let served = s.edges.publisher.current(&b.edge).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "policy_not_ready",
+            "No configuration has been published for this edge",
+        )
+    })?;
+    let before_policy = b.before.as_ref().unwrap_or(&b.policy).clone();
+    let proposed_needed = [&before_policy]
+        .into_iter()
+        .chain(b.after.iter())
+        .any(|p| matches!(p, PreviewPolicy::Named(PreviewPolicyName::Proposed)));
+    if b.proposed_change.is_some() && !proposed_needed {
+        return Err(ApiError::bad_request(
+            "proposed_change requires a proposed policy",
+        ));
+    }
+    let proposed = if proposed_needed {
+        let change = b
+            .proposed_change
+            .clone()
+            .ok_or_else(|| ApiError::bad_request("proposed_change is required for proposed policy"))?;
+        let result = s.config.preview(change.proposed()?).await?;
+        Some(result.result?.1)
+    } else {
+        None
+    };
+    let entries = s.entries.diagnostic();
+    let core_ips = s.core_ips();
+    let state = s.clone();
+    let store = s.logs.writer().store().clone();
+    let out =
+        s.db.read(move |c| {
+            let source = preview_source(&store, &state, &b, &selection_model(&current, &served.config))?;
+            let caches = replay::ReplayCaches::new(entries.clone());
+            let evaluate = |policy: &PreviewPolicy| {
+                // Read observed edge state after acquiring the database reader, for this result.
+                let live = state.edges.hub.live(&b.edge);
+                let online = state.edges.hub.connected(&b.edge)
+                    && crate::edges::status::online(&live, state.clock.now());
+                evaluate(
+                    c,
+                    &entries,
+                    &caches,
+                    &core_ips,
+                    &current,
+                    proposed.as_ref(),
+                    &served.config_id,
+                    &served.config,
+                    &served.manifest.bundles,
+                    &live,
+                    online,
+                    source.mac.as_deref(),
+                    source.address,
+                    &b,
+                    qt,
+                    policy,
+                )
+            };
+            let before = evaluate(&before_policy)?;
+            let after = b.after.as_ref().map(evaluate).transpose()?;
+            Ok::<_, ApiError>(Preview {
+                source,
+                name: b.name.clone(),
+                qtype: picket_wire::types::TypeText(qt).to_string(),
+                before,
+                after,
+            })
+        })
+        .await?;
+    Ok(Json(out))
+}
+
+fn preview_source(
+    store: &crate::logs::partition::LogStore,
+    state: &SharedState,
+    b: &PreviewBody,
+    serving: &Model,
+) -> ApiResult<PreviewSource> {
+    let (address, address_from, last_seen_at) = if let Some(address) = &b.address {
+        (address.parse::<IpAddr>().ok(), AddressFrom::Request, None)
+    } else if let Ok(address) = b.device.parse() {
+        (Some(address), AddressFrom::DeviceKey, None)
+    } else {
+        let now = state.clock.now();
+        let scope = crate::logs::query::Scope {
+            from: now - jiff::SignedDuration::from_hours(72),
+            to: now,
+            step_s: 3600,
+            edge: Some(b.edge.clone()),
+        };
+        match protection::last_address(store, &b.device, &scope)?
+            .and_then(|(ts, address)| address.parse().ok().map(|ip| (ts, ip)))
+        {
+            Some((ts, address)) => (Some(address), AddressFrom::LastSeen, Some(ts)),
+            None => (None, AddressFrom::Unknown, None),
+        }
+    };
+    let (mac, _, _) = protection::identity(serving, &b.device, None);
+    let mac_from = match &mac {
+        Some(_) if protection::is_mac_key(&b.device) => MacFrom::DeviceKey,
+        Some(_) => MacFrom::ClientFirstMac,
+        None => MacFrom::Unknown,
+    };
+    Ok(PreviewSource {
+        address: address.map(|ip| ip.to_canonical()),
+        address_from,
+        last_seen_at,
+        mac,
+        mac_from,
+    })
+}
+
+/// Route an IN question without resolving it, including a CNAME rewrite's target.
+fn preview_route(
+    cfg: &EdgeConfig,
+    p: &picket_api::edge_config::Profile,
+    qn: picket_wire::NameRef<'_>,
+    qt: u16,
+) -> Option<PreviewResponse> {
+    use picket_wire::special::SpecialName;
+    let special = SpecialName::of(qn);
+    let local = |ips: Option<&[IpAddr]>| PreviewResponse::Local {
+        rcode: if ips.is_some() { "NOERROR" } else { "NXDOMAIN" }.into(),
+        addresses: ips
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|a| (qt == 1 && a.is_ipv4()) || (qt == 28 && a.is_ipv6()))
+            .collect(),
+    };
+    if let Some(answer) = special.fixed() {
+        return Some(local(answer));
+    }
+    // The runtime builds only its first bounds::MAX_LISTENERS listeners.
+    for listener in cfg.listeners.iter().take(picket_api::edge_limits::LISTENERS) {
+        let Some(tls) = &listener.tls else { continue };
+        let managed = tls
+            .managed
+            .as_deref()
+            .and_then(|n| picket_wire::WireName::from_text(n).ok());
+        if managed.as_ref().is_some_and(|n| {
+            !n.as_name().is_root() && (qn == n.as_name() || qn.parent() == Some(n.as_name()))
+        }) {
+            let mut ips: Vec<_> = listener
+                .ips
+                .iter()
+                .take(picket_api::edge_limits::LISTENER_IPS)
+                .map(|ip| ip.to_canonical())
+                .collect();
+            if ips.is_empty()
+                && let Ok(bind) = listener.bind.parse::<std::net::SocketAddr>()
+                && !picket_api::is_unspecified(bind.ip())
+            {
+                ips.push(bind.ip().to_canonical());
+            }
+            let addresses: Vec<_> = ips
+                .into_iter()
+                .filter(|a| (qt == 1 && a.is_ipv4()) || (qt == 28 && a.is_ipv6()))
+                .collect();
+            return Some(PreviewResponse::ManagedListener {
+                nodata: addresses.is_empty(),
+                addresses,
+                rcode: "NOERROR".into(),
+            });
+        }
+    }
+    let private = special.private_route(
+        qn,
+        picket_wire::types::class::IN,
+        p.private_reverse == picket_api::edge_config::PrivateReverse::Nxdomain,
+    );
+    let mut best = None;
+    let mut depth = None;
+    for id in p
+        .forward_zones
+        .iter()
+        .take(picket_api::edge_limits::PROFILE_FORWARD_ZONES)
+    {
+        let Some(z) = cfg.forward_zones.get(id) else {
+            continue;
+        };
+        let Ok(zone) = picket_wire::WireName::from_text(&z.zone) else {
+            continue;
+        };
+        let n = zone.as_name();
+        if private && n.is_root() {
+            continue;
+        }
+        if qn.is_at_or_below(n) && depth.is_none_or(|old| old < n.wire_len()) {
+            best = Some(PreviewResponse::ForwardZone {
+                zone: id.clone(),
+                group: z.group.clone(),
+                fallback: if private {
+                    picket_api::edge_config::ZoneFallback::None
+                } else {
+                    z.fallback
+                },
+            });
+            depth = Some(n.wire_len());
+        }
+    }
+    best.or_else(|| private.then(|| local(None)))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one immutable request and its captured policy snapshots"
+)]
+fn evaluate(
+    c: &Connection,
+    entries: &crate::entries::Entries,
+    caches: &replay::ReplayCaches,
+    core_ips: &[IpAddr],
+    current: &Model,
+    proposed: Option<&Model>,
+    config_id: &str,
+    served: &EdgeConfig,
+    served_heads: &BTreeMap<String, String>,
+    live: &crate::edges::hub::EdgeLive,
+    online: bool,
+    mac: Option<&str>,
+    ip: Option<IpAddr>,
+    b: &PreviewBody,
+    qt: u16,
+    policy: &PreviewPolicy,
+) -> ApiResult<PreviewResult> {
+    let versions = live.versions.as_ref();
+    let is_proposed = matches!(policy, PreviewPolicy::Named(PreviewPolicyName::Proposed));
+    let mut heads = served_heads.clone();
+    let (kind, cfg) = match policy {
+        PreviewPolicy::Named(PreviewPolicyName::Serving) => (PreviewKind::Serving, served.clone()),
+        PreviewPolicy::Named(PreviewPolicyName::Proposed) => {
+            let m = proposed.ok_or_else(|| ApiError::bad_request("missing proposed change"))?;
+            for (id, head) in crate::edges::publish::current_bundle_heads(c).map_err(anyhow::Error::from)? {
+                heads.entry(id).or_insert(head);
+            }
+            let state = crate::edges::render::EdgeState {
+                bundle_heads: heads.clone(),
+                core_ips: core_ips.to_vec(),
+                lookup_modules: live
+                    .hello
+                    .as_ref()
+                    .filter(|_| {
+                        m.edges
+                            .get(&b.edge)
+                            .is_some_and(|def| live.hello_key.as_ref() == Some(&def.key))
+                    })
+                    .map(|hello| hello.lookup_modules.clone()),
+                ..Default::default()
+            };
+            let r = crate::edges::render::render(m, &b.edge, &state)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            heads = r.manifest.bundles;
+            (PreviewKind::Proposed, r.config)
+        }
+        PreviewPolicy::Head { head } => {
+            let h = head.to_ascii_lowercase();
+            let row: Option<(String,String)> = c.query_row("SELECT bundle_id,head_id FROM bundle_versions WHERE head_id >= ?1 AND head_id < ?1 || 'g' LIMIT 1",[h],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?;
+            let (bundle, full) =
+                row.ok_or_else(|| unavailable("The requested bundle version is no longer retained"))?;
+            if !served_heads.contains_key(&bundle) {
+                return Err(ApiError::bad_request(
+                    "head: this bundle is not in the edge's serving policy",
+                ));
+            }
+            heads.insert(bundle, full);
+            (PreviewKind::HistoricalBundle, served.clone())
+        }
+    };
+    let source_model = proposed.filter(|_| is_proposed).unwrap_or(current);
+    let mut cfg = cfg;
+    // Match the edge's numeric clamps (dns::runtime::sane_profile).
+    for p in cfg.profiles.values_mut() {
+        p.block_response.ttl = p.block_response.ttl.min(picket_api::edge_config::MAX_BLOCK_TTL_S);
+        p.ttl.max = p.ttl.max.min(picket_api::edge_limits::TTL_MAX_S);
+        p.ttl.min = p.ttl.min.min(p.ttl.max);
+    }
+    let mut model = selection_model(source_model, &cfg);
+    // Match Clients::build/admission (`picket_api::edge_limits`; core's validation refuses more).
+    // Identity was resolved from the full serving snapshot above.
+    {
+        use picket_api::edge_limits as lim;
+        model.clients.truncate(lim::CLIENTS);
+        for client in &mut model.clients {
+            client.macs.truncate(lim::CLIENT_SOURCES);
+            client.source_ips.truncate(lim::CLIENT_SOURCES);
+            client.tags.truncate(lim::CLIENT_TAGS);
+        }
+        for profile in model.profiles.values_mut() {
+            profile.edge.admitted_sources.truncate(lim::PROFILE_SOURCES);
+        }
+    }
+    let mut selected = protection::configured(&model, mac, ip);
+    if let Some(id) = &b.profile {
+        let mut named = model.clone();
+        named.clients.iter_mut().for_each(|c| c.profile = None);
+        named.settings.default_profile = Some(id.clone());
+        selected = protection::configured(&named, mac, ip);
+        if selected.profile.is_some() {
+            selected.reason = "listener_endpoint".into();
+        }
+    }
+    let admission_unknown = ip.is_none()
+        && protection::missing_address_can_change_profile(&model, mac, b.profile.as_deref(), &selected);
+    let naming = protection::naming_client(&model, mac, ip);
+    let tags = naming.map(|c| c.tags.clone()).unwrap_or_default();
+    let client = naming.map(|c| c.name.clone());
+    let mut ev = Evaluator::new(
+        c,
+        entries,
+        caches,
+        source_model,
+        heads.clone(),
+        is_proposed,
+        replay::ClientCtx {
+            ip,
+            names: client.into_iter().collect(),
+            tags,
+        },
+    );
+    if is_proposed {
+        ev.notes.push("Proposed policy uses saved configuration and available builds captured separately from serving policy; other saved changes or concurrent builds may also contribute to differences".into());
+    }
+    let applied_config = versions.map(|v| v.config.clone());
+    let applied_heads = versions.map(|v| v.bundles.clone()).unwrap_or_default();
+    let confirmed = online
+        && kind == PreviewKind::Serving
+        && applied_config.as_ref().is_some_and(|h| h.len() >= 16 && config_id.starts_with(h))
+        && heads.iter().all(|(id, h)| {
+            versions
+                .and_then(|v| v.bundles.get(id))
+                .is_some_and(|v| matches!(v,picket_api::logs::BundleVersion::Plain(p) if p.len() >= 16 && h.starts_with(p)))
+        });
+    let label = PolicyLabel {
+        kind,
+        configuration: (!is_proposed).then(|| config_id.to_string()),
+        proposed_feed_runs: BTreeMap::new(),
+        serving_configuration: config_id.into(),
+        applied_configuration: applied_config,
+        serving_heads: served_heads.clone(),
+        applied_heads,
+        evaluated_heads: heads,
+        confirmation: if confirmed {
+            PreviewConfirmation::Confirmed
+        } else {
+            PreviewConfirmation::Unconfirmed
+        },
+        online,
+    };
+    let mut out = PreviewResult {
+        policy: label,
+        selection: selected,
+        outcome: PreviewOutcome::Refused,
+        response: PreviewResponse::Admission {
+            rcode: "REFUSED".into(),
+        },
+        winning_rule: None,
+        stages: vec![],
+        providers: vec![],
+        sample_returned: b.sample_answer.as_ref().map(|_| false),
+        host_mapping_rewrites: false,
+        grants: vec![],
+        unknowns: vec![],
+        notes: vec![],
+    };
+    if ip.is_none() {
+        out.unknowns.push(
+            "Source address is unknown: supply address for source-dependent selection and modifiers".into(),
+        );
+    }
+    if admission_unknown {
+        out.selection.profile = None;
+        out.selection.reason = "unknown_address".into();
+        out.selection.client = None;
+        out.outcome = PreviewOutcome::Unknown;
+        out.response = PreviewResponse::UnknownAdmission;
+        out.sample_returned = None;
+        ev.unknown("The missing source address can admit an earlier profile; profile selection and its decision are unknown");
+        return Ok(ev.finish(out));
+    }
+    let Some(p) = out.selection.profile.as_ref().and_then(|id| cfg.profiles.get(id)) else {
+        let missing_named = b
+            .profile
+            .as_ref()
+            .is_some_and(|id| !cfg.profiles.contains_key(id));
+        if ip.is_none() && !missing_named {
+            out.selection.reason = "unknown_address".into();
+            out.outcome = PreviewOutcome::Unknown;
+            out.response = PreviewResponse::UnknownAdmission;
+            out.sample_returned = None;
+        }
+        return Ok(ev.finish(out));
+    };
+    if mac.is_none() {
+        ev.unknown("Edge neighbour MAC identity is unknown for this address; a MAC assignment could select another profile or rule context");
+    }
+    ev.unknown("Edge temporary allows, cache freshness, cold-part availability and in-progress activations are unknown");
+    let qn = name(&b.name)?;
+    let value = replay::Value::Name(qn.labels().map(<[u8]>::to_vec).collect());
+    let zone = match preview_route(&cfg, p, qn.as_name(), qt) {
+        Some(forward @ PreviewResponse::ForwardZone { .. }) => Some(forward),
+        Some(local) => {
+            out.outcome = PreviewOutcome::Answer;
+            out.response = local;
+            return Ok(ev.finish(out));
+        }
+        None => None,
+    };
+    let (decision, winner) = if zone.is_some() {
+        (Outcome::None, None)
+    } else {
+        ev.ladder(p, &value, qt, PreviewStage::Query)?
+    };
+    out.winning_rule = winner;
+    let allowed = decision == Outcome::Allow;
+    let exception = decision == Outcome::Exception;
+    let mut answered = false;
+    let mut addresses: Vec<(IpAddr, u32)> = vec![];
+    out.outcome = PreviewOutcome::Answer;
+    out.response = PreviewResponse::SampleOrUpstream {
+        upstream_group: p.upstream_group.clone(),
+    };
+    match &decision {
+        Outcome::Block => {
+            out.outcome = PreviewOutcome::BlockResponse;
+            out.response = PreviewResponse::Block {
+                response: p.block_response,
+            };
+            answered = true;
+        }
+        Outcome::HostMapping(ips) => {
+            answered = true;
+            out.host_mapping_rewrites =
+                host_mapping_rewrites(qt, ips, p.block_response.kind == BlockResponseType::NullIp);
+            if out.host_mapping_rewrites {
+                let ttl = p.ttl.clamp(p.block_response.ttl);
+                addresses = ips
+                    .iter()
+                    .filter(|ip| (qt == 1 && ip.is_ipv4()) || (qt == 28 && ip.is_ipv6()))
+                    .map(|ip| (*ip, ttl))
+                    .collect();
+                out.response = PreviewResponse::HostMapping {
+                    host_mapping: addresses.clone(),
+                    ttl,
+                };
+            } else {
+                out.outcome = PreviewOutcome::BlockResponse;
+                out.response = PreviewResponse::Block {
+                    response: p.block_response,
+                };
+            }
+        }
+        Outcome::Rewrite(r) => {
+            answered = true;
+            out.response = PreviewResponse::Rewrite {
+                answer: r.clone(),
+                target: None,
+            };
+            match r {
+                RewriteAnswer::Cname(_) if qt == picket_wire::types::rtype::CNAME => {}
+                RewriteAnswer::Cname(n) => {
+                    let route = picket_wire::WireName::from_text(n)
+                        .ok()
+                        .and_then(|n| preview_route(&cfg, p, n.as_name(), qt));
+                    match &route {
+                        Some(
+                            PreviewResponse::Local { addresses: ips, .. }
+                            | PreviewResponse::ManagedListener { addresses: ips, .. },
+                        ) => {
+                            addresses.extend(ips.iter().map(|&ip| (ip, p.ttl.clamp(300))));
+                        }
+                        _ => {
+                            out.outcome = PreviewOutcome::Unknown;
+                            ev.unknown(
+                                "Rewrite CNAME target answer is unknown; no DNS resolution was attempted",
+                            );
+                        }
+                    }
+                    out.response = PreviewResponse::Rewrite {
+                        answer: r.clone(),
+                        target: route.map(Box::new),
+                    };
+                }
+                RewriteAnswer::Rcode(rc) => {
+                    out.outcome = match *rc {
+                        2 => PreviewOutcome::Servfail,
+                        5 => PreviewOutcome::Refused,
+                        _ => PreviewOutcome::Answer,
+                    };
+                }
+                RewriteAnswer::Records(rs) => {
+                    let records: Vec<_> = rs
+                        .iter()
+                        .filter(|(rt, _)| *rt == qt)
+                        .filter_map(|(rt, r)| {
+                            let (value, ips) = match (rt, r) {
+                                (1, RewriteValue::Ip(IpAddr::V4(ip))) => (r.clone(), vec![IpAddr::V4(*ip)]),
+                                (28, RewriteValue::Ip(IpAddr::V6(ip))) => (r.clone(), vec![IpAddr::V6(*ip)]),
+                                (28, RewriteValue::Ip(IpAddr::V4(ip))) => {
+                                    let ip = IpAddr::V6(ip.to_ipv6_mapped());
+                                    (RewriteValue::Ip(ip), vec![ip])
+                                }
+                                (_, RewriteValue::Ip(_)) => return None,
+                                (
+                                    _,
+                                    RewriteValue::Svcb {
+                                        priority,
+                                        target,
+                                        params,
+                                    },
+                                ) => {
+                                    let data = picket_wire::svcb::rewrite_rdata(*priority, target, params)?;
+                                    let facts = picket_wire::svcb::rdata_facts(*rt, &data)?;
+                                    (r.clone(), facts.hints)
+                                }
+                                _ => (r.clone(), vec![]),
+                            };
+                            Some((*rt, value, ips))
+                        })
+                        .collect();
+                    let served = records.iter().map(|(rt, r, _)| (*rt, r.clone())).collect();
+                    out.response = PreviewResponse::Rewrite {
+                        answer: RewriteAnswer::Records(served),
+                        target: None,
+                    };
+                    let ttl = p.ttl.clamp(p.block_response.ttl);
+                    for (_, _, ips) in records {
+                        addresses.extend(ips.into_iter().map(|ip| (ip, ttl)));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if !answered {
+        let mut provider_unknown = false;
+        if let Some(forward) = &zone {
+            out.response = forward.clone();
+        }
+        for att in p
+            .lookup_providers
+            .iter()
+            .filter(|a| a.timing == LookupTiming::BeforeAnswer && zone.is_none())
+            .take(picket_api::edge_limits::PROFILE_SYNC_ATTACHMENTS)
+        {
+            let Some(lp) = cfg.lookup_providers.get(&att.provider) else {
+                ev.unknown(format!(
+                    "Lookup provider {} is absent from the configuration",
+                    att.provider
+                ));
+                continue;
+            };
+            let scope = &lp.settings.scope;
+            let excluded = !allowed
+                && (ev.in_bundles(&scope.exclude_bundles, &value, qt)?
+                    || ev.in_bundles(&att.exclude_bundles, &value, qt)?);
+            let included = !allowed
+                && !excluded
+                && (scope.include_bundles.is_empty() || ev.in_bundles(&scope.include_bundles, &value, qt)?)
+                && (att.include_bundles.is_empty() || ev.in_bundles(&att.include_bundles, &value, qt)?);
+            // The edge checks cached verdicts even for types it would not send live (ANY included).
+            let applies = !allowed && !excluded && included;
+            let calls_for_type = scope.qtypes.iter().any(|t| qtype(t).ok() == Some(qt));
+            out.providers.push(PreviewProvider {
+                provider: att.provider.clone(),
+                in_scope: applies,
+                would_consult: applies && calls_for_type && qt != 255,
+                cached_verdict_unknown: applies,
+                called: false,
+                fail_mode: lp.settings.fail_mode,
+            });
+            if applies {
+                provider_unknown = true;
+                ev.unknown(format!(
+                    "Provider {} verdict and edge cache state are unknown; it could block or fail closed",
+                    att.provider
+                ));
+            }
+        }
+        let check = zone.is_none()
+            && match p.response_checks {
+                ResponseChecks::All => true,
+                ResponseChecks::SkipAfterAllow => !allowed && !exception,
+            };
+        if qt == 255 && zone.is_none() {
+            out.outcome = PreviewOutcome::Answer;
+            out.response = PreviewResponse::MinimalAny {
+                rcode: "NOERROR".into(),
+            };
+            out.sample_returned = b.sample_answer.as_ref().map(|_| false);
+            addresses.clear();
+        } else if let Some(records) = &b.sample_answer {
+            let sample = sample_answer(&qn, qt, records, cfg.limits.max_rrset_records)?;
+            match sample {
+                Err(e) => {
+                    out.outcome = PreviewOutcome::Servfail;
+                    out.response = PreviewResponse::InvalidSample {
+                        invalid_sample: e.to_string(),
+                    };
+                }
+                Ok(facts) => {
+                    if check {
+                        for target in &facts.chain {
+                            let v =
+                                replay::Value::Name(target.as_name().labels().map(<[u8]>::to_vec).collect());
+                            let (d, w) = ev.ladder(p, &v, 5, PreviewStage::Cname)?;
+                            if matches!(d, Outcome::Block | Outcome::HostMapping(_)) {
+                                out.outcome = PreviewOutcome::BlockResponse;
+                                out.response = PreviewResponse::Block {
+                                    response: p.block_response,
+                                };
+                                out.winning_rule = w;
+                                break;
+                            }
+                        }
+                        if out.outcome == PreviewOutcome::Answer {
+                            for a in &facts.addrs {
+                                let rt = if a.ip.is_ipv4() { 1 } else { 28 };
+                                let (d, w) = ev.ladder(
+                                    p,
+                                    &replay::Value::Ip(a.match_ip()),
+                                    rt,
+                                    PreviewStage::AnswerIp,
+                                )?;
+                                if matches!(d, Outcome::Block | Outcome::HostMapping(_)) {
+                                    out.outcome = PreviewOutcome::BlockResponse;
+                                    out.response = PreviewResponse::Block {
+                                        response: p.block_response,
+                                    };
+                                    out.winning_rule = w;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if out.outcome == PreviewOutcome::Answer {
+                        let params = picket_wire::cache::ServeParams {
+                            age_s: 0,
+                            clamp: p.ttl,
+                            stale: None,
+                        };
+                        addresses.extend(facts.addrs.iter().map(|a| (a.ip, params.served_ttl(a.ttl))));
+                        if !facts.chain.is_empty() && facts.addrs.is_empty() {
+                            ev.unknown("The sample CNAME chain has no terminal address answer; the target's answer remains unknown");
+                        }
+                    }
+                }
+            }
+            out.sample_returned = Some(out.outcome == PreviewOutcome::Answer);
+        } else {
+            ev.unknown("Upstream answer and unknown CNAME targets could change the result; no DNS resolution was attempted");
+        }
+        if provider_unknown && matches!(out.outcome, PreviewOutcome::Answer | PreviewOutcome::Servfail) {
+            out.outcome = PreviewOutcome::Unknown;
+            out.sample_returned = None;
+        }
+    }
+    if p.firewall.add_entries && cfg.needs_helper() && !addresses.is_empty() {
+        for (address, ttl) in addresses {
+            let address = address.to_canonical();
+            if picket_api::is_unspecified(address) || address.is_multicast() {
+                continue;
+            }
+            let timeout_s = ttl
+                .saturating_add(p.firewall.grace_s)
+                .saturating_add(u32::from(p.firewall.confirm_before_answer))
+                .clamp(1, picket_api::helper::MAX_TIMEOUT_S);
+            if let Some(g) = out.grants.iter_mut().find(|g| g.address == address) {
+                g.client_ttl = g.client_ttl.max(ttl);
+                g.timeout_s = g.timeout_s.max(timeout_s);
+            } else {
+                out.grants.push(GrantPreview {
+                    address,
+                    client_ttl: ttl,
+                    timeout_s,
+                    granularity: p.firewall.granularity,
+                });
+            }
+        }
+        ev.unknown("Firewall requests are conditional on runtime interfaces, exemptions and existing grants; helper refusal or missing confirmation can cause SERVFAIL");
+        if out.sample_returned == Some(true) {
+            out.sample_returned = None;
+        }
+    }
+    Ok(ev.finish(out))
+}
+
+/// The edge's own answer scrub/facts path, with an in-memory response; no resolver is involved.
+fn sample_answer(
+    qn: &picket_wire::QName,
+    qt: u16,
+    records: &[SampleRecord],
+    max_rrset: u32,
+) -> ApiResult<Result<picket_wire::answer::AnswerFacts, picket_wire::answer::Invalid>> {
+    let mut bytes = vec![0, 0, 0x81, 0x80, 0, 1];
+    bytes.extend_from_slice(
+        &u16::try_from(records.len())
+            .map_err(|_| ApiError::bad_request("too many records"))?
+            .to_be_bytes(),
+    );
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    bytes.extend_from_slice(qn.as_name().wire());
+    bytes.extend_from_slice(&qt.to_be_bytes());
+    bytes.extend_from_slice(&[0, 1]);
+    for r in records {
+        bytes.extend_from_slice(name(&r.name)?.as_name().wire());
+        let rt = qtype(&r.rtype)?;
+        bytes.extend_from_slice(&rt.to_be_bytes());
+        bytes.extend_from_slice(&[0, 1]);
+        bytes.extend_from_slice(&r.ttl.to_be_bytes());
+        let data = match rt {
+            1 => r
+                .data
+                .parse::<std::net::Ipv4Addr>()
+                .map(|ip| ip.octets().to_vec())
+                .map_err(|_| ApiError::bad_request("bad A address"))?,
+            28 => r
+                .data
+                .parse::<std::net::Ipv6Addr>()
+                .map(|ip| ip.octets().to_vec())
+                .map_err(|_| ApiError::bad_request("bad AAAA address"))?,
+            _ => name(&r.data)?.as_name().wire().to_vec(),
+        };
+        bytes.extend_from_slice(
+            &u16::try_from(data.len())
+                .map_err(|_| ApiError::bad_request("record too large"))?
+                .to_be_bytes(),
+        );
+        bytes.extend_from_slice(&data);
+    }
+    let sent = picket_wire::answer::SentQuery {
+        id: 0,
+        qname: qn.as_name(),
+        qtype: qt,
+        qclass: 1,
+    };
+    let limits = picket_wire::answer::AnswerLimits {
+        max_rrset: (max_rrset != 0).then(|| u16::try_from(max_rrset).unwrap_or(u16::MAX)),
+        ..Default::default()
+    };
+    Ok(picket_wire::answer::check_answer(&bytes, &sent, &limits).map(|a| a.facts))
+}
+
+#[cfg(test)]
+mod tests {
+    use picket_rules::classify::{Item, Line, classify_adblock_line};
+
+    use super::*;
+    use crate::config::model::{BundleDef, BundleFeed, BundlePurpose};
+    use crate::feeds::testkit;
+    use crate::store::record::tests::run;
+
+    /// Seeds feed `feed` with `lines` (adblock rules) at run 1.
+    fn seed(c: &Connection, entries: &crate::entries::Entries, feed: &str, lines: &[String]) {
+        let recs = lines
+            .iter()
+            .zip(1u64..)
+            .map(|(line, id)| match classify_adblock_line(line, false) {
+                Line::Items(items) => match items.as_slice() {
+                    [Item::Rule(rule)] => testkit::rule(id, rule, line, run(1)),
+                    other => panic!("{line}: {other:?}"),
+                },
+                Line::Skipped => panic!("{line} is not a rule"),
+            })
+            .collect();
+        testkit::seed(c, entries.registry(), feed, Some(1), recs).unwrap();
+    }
+
+    fn name(text: &str) -> replay::Value {
+        replay::Value::Name(text.split('.').map(|l| l.as_bytes().to_vec()).collect())
+    }
+
+    /// R1: a 64-address sample over changed bundles builds each bundle's matcher once. The
+    /// query, CNAME, answer-address and provider-scope stages that load the same rows reuse it.
+    #[test]
+    fn a_changed_bundle_builds_its_matcher_once_per_evaluation() {
+        let c = crate::store::control::tests::db();
+        let entries = testkit::memory(&c).unwrap();
+        let patterns = |prefix: &str| -> Vec<String> {
+            (0..300)
+                .map(|i| format!("||{prefix}{i}x*.pattern.test^"))
+                .collect()
+        };
+        seed(&c, &entries, "first-feed", &patterns("p"));
+        seed(&c, &entries, "second-feed", &patterns("q"));
+        let mut model = Model::default();
+        for (id, feed) in [("first", "first-feed"), ("second", "second-feed")] {
+            model.bundles.insert(
+                id.into(),
+                BundleDef {
+                    id: id.into(),
+                    name: id.into(),
+                    purpose: BundlePurpose::Block,
+                    feeds: vec![BundleFeed {
+                        feed: feed.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let caches = replay::ReplayCaches::new(entries.clone());
+        let ctx = replay::ClientCtx {
+            ip: "192.0.2.20".parse().ok(),
+            names: vec![],
+            tags: vec![],
+        };
+        let mut ev = Evaluator::new(&c, &entries, &caches, &model, BTreeMap::new(), true, ctx);
+        let profile = picket_api::edge_config::Profile {
+            block: vec!["first".into(), "second".into()],
+            ..Default::default()
+        };
+        let query = name("clean.pattern.test");
+        let (o, _) = ev.ladder(&profile, &query, 1, PreviewStage::Query).unwrap();
+        assert_eq!(o, Outcome::None);
+        let (o, _) = ev
+            .ladder(&profile, &name("target.pattern.test"), 5, PreviewStage::Cname)
+            .unwrap();
+        assert_eq!(o, Outcome::None);
+        for i in 1..=64u8 {
+            let ip = replay::Value::Ip(IpAddr::from([192, 0, 2, i]));
+            let (o, _) = ev.ladder(&profile, &ip, 1, PreviewStage::AnswerIp).unwrap();
+            assert_eq!(o, Outcome::None, "{i}");
+        }
+        let scope: Vec<String> = vec!["second".into(), "first".into()];
+        assert!(!ev.in_bundles(&scope, &query, 1).unwrap());
+        assert_eq!(ev.matcher_builds, 2, "one matcher per changed bundle");
+        // A matching name reuses the same matchers, and the second bundle still decides.
+        let (o, winner) = ev
+            .ladder(&profile, &name("q7xyz.pattern.test"), 1, PreviewStage::Query)
+            .unwrap();
+        assert_eq!(o, Outcome::Block);
+        let winner = winner.unwrap();
+        assert_eq!(winner.bundle, "second");
+        assert_eq!(winner.matches[0].rule, "||q7x*.pattern.test^");
+        assert_eq!(ev.matcher_builds, 2);
+        // Every call still shows its stage, including the reused provider-scope decisions.
+        let scoped: Vec<_> = ev
+            .stages
+            .iter()
+            .filter(|s| s.stage == PreviewStage::ProviderScope)
+            .map(|s| s.bundle.as_str())
+            .collect();
+        assert_eq!(scoped, ["second", "first"]);
+        assert_eq!(ev.stages.len(), 2 * (1 + 1 + 64 + 1) + 2);
+        assert!(!ev.incomplete, "{:?}", ev.unknowns);
+    }
+}

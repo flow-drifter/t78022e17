@@ -1,0 +1,586 @@
+//! The object-level parity gate (#153 §3.11, step 6): random old and new objects (allow and
+//! block bundles, each profile's allow and block lists, the client table) whose every publication
+//! runs a corpus of queries through the DNS pipeline, from the clients the table names.
+//!
+//! The reference for a complete revision is what an edge started fresh on it answers: the
+//! within-bundle gates hold a full load to `picket_rules`' matcher, so this gate holds the
+//! intermediate publications, the revert and the completed state to those answers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use picket_api::logs::Proto;
+use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, build, compile_rules};
+use picket_edge::bundles::PublicationObserver;
+use picket_edge::dns::pipeline::{self, Admitted, Inbound};
+use picket_edge::edge::{ActiveState, Edge};
+use picket_rules::compile::Part;
+use picket_rules::matcher::BundlePurpose;
+use picket_rules::name::reverse_dotted;
+
+/// What a client got for a query.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Seen {
+    /// The profile's block response (NXDOMAIN with EDE 15).
+    Blocked,
+    /// An answer, its addresses sorted: the upstream's, a host mapping's or a rewrite's.
+    Answer(Vec<IpAddr>),
+    /// Anything else, by rcode.
+    Rcode(u16),
+}
+
+/// One query: a name from a client address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectQuery {
+    pub client: IpAddr,
+    pub name: String,
+}
+
+/// The names rules are written for.
+pub const NAMES: [&str; 10] = [
+    "q.demo",
+    "ads.demo",
+    "img.ads.demo",
+    "track.demo",
+    "kids.demo",
+    "game.demo",
+    "safe.demo",
+    "map.demo",
+    "shop.demo",
+    "news.demo",
+];
+
+/// The allow bundles and the block bundles a revision may hold.
+pub const ALLOW: [&str; 2] = ["w", "x"];
+pub const BLOCK: [&str; 3] = ["a", "b", "c"];
+pub const PROFILES: [&str; 3] = ["default", "home", "kids"];
+
+/// The client table's entries: (name, range). Each revision gives each a profile, or none.
+pub const CLIENTS: [(&str, &str); 4] = [
+    ("tablet", "10.0.0.1"),
+    ("laptop", "10.0.0.2"),
+    ("lab", "10.0.1.0/24"),
+    ("lab-pi", "10.0.1.7"),
+];
+
+/// The addresses queries come from: each entry's, one inside the range only, and one no entry
+/// names (the default profile).
+pub const SOURCES: [&str; 5] = ["10.0.0.1", "10.0.0.2", "10.0.1.5", "10.0.1.7", "192.168.9.9"];
+
+/// The draws [`ObjectRevision::pad`] takes `p` from: three, so a revision's differs from those
+/// of the two before it.
+pub const PAD_DRAWS: u64 = 3;
+
+/// `n` names no query asks, as block rules, a fresh draw.
+fn names(rng: &mut Rng, name: &str, n: u64) -> Vec<String> {
+    let mut x = rng.next();
+    (0..n)
+        .map(|i| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            format!("||p{i}-{:012x}.pad-{name}.demo^", x >> 16)
+        })
+        .collect()
+}
+
+/// One bundle of a revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleSpec {
+    pub purpose: BundlePurpose,
+    pub rules: Vec<String>,
+    /// Keys (reversed names) placed in the cold part.
+    pub cold: BTreeSet<String>,
+    pub cap: u64,
+}
+
+/// One revision of the object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectRevision {
+    pub bundles: BTreeMap<String, BundleSpec>,
+    /// Each profile's (allow, block) lists.
+    pub profiles: BTreeMap<String, (Vec<String>, Vec<String>)>,
+    /// Each client entry's profile.
+    pub clients: Vec<Option<String>>,
+}
+
+/// A splitmix64 generator: reproducible from the seed.
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    pub fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+        &v[usize::try_from(self.below(v.len() as u64)).unwrap()]
+    }
+}
+
+impl ObjectRevision {
+    /// A random revision. `like`: a revision to start from, each part of it changed with some
+    /// probability (an object's next revision changes some of it, rarely all).
+    pub fn random(rng: &mut Rng, like: Option<&ObjectRevision>) -> Self {
+        let mut bundles = BTreeMap::new();
+        for (i, name) in ALLOW.iter().chain(BLOCK.iter()).enumerate() {
+            let purpose = if ALLOW.contains(name) {
+                BundlePurpose::Allow
+            } else {
+                BundlePurpose::Block
+            };
+            if let Some(prev) = like.and_then(|l| l.bundles.get(*name))
+                && rng.below(3) == 0
+            {
+                bundles.insert((*name).to_owned(), prev.clone());
+                continue;
+            }
+            if rng.below(8) == 0 {
+                continue;
+            }
+            let mut rules = vec![format!("||filler-{name}.demo^")];
+            let mut cold = BTreeSet::new();
+            for (j, n) in NAMES.iter().enumerate() {
+                let form = if purpose == BundlePurpose::Allow {
+                    *rng.pick(&["", "", "", "||D^", "||D^", "@@||D^"])
+                } else if *name == "c" {
+                    // Answers only in `c`: a head holding one attaches no layer (§3.2), and the
+                    // other block bundles' layers are what the gate is for.
+                    *rng.pick(&["", "", "||D^", "@@||D^", "HOST D", "||D^$dnsrewrite=10.8.I.J"])
+                } else {
+                    *rng.pick(&[
+                        "",
+                        "",
+                        "",
+                        "||D^",
+                        "||D^",
+                        "||D^",
+                        "@@||D^",
+                        "@@||D^",
+                        "||D^$important",
+                        "@@||D^$important",
+                    ])
+                };
+                if form.is_empty() {
+                    continue;
+                }
+                rules.push(
+                    form.replace("HOST", &format!("10.9.{i}.{j}"))
+                        .replace('I', &i.to_string())
+                        .replace('J', &j.to_string())
+                        .replace('D', n),
+                );
+                if rng.below(3) == 0 {
+                    cold.insert(reverse_dotted(n));
+                }
+            }
+            bundles.insert(
+                (*name).to_owned(),
+                BundleSpec {
+                    purpose,
+                    rules,
+                    cold,
+                    cap: 1 + rng.below(4),
+                },
+            );
+        }
+        let mut profiles = BTreeMap::new();
+        for p in PROFILES {
+            if let Some(prev) = like.and_then(|l| l.profiles.get(p))
+                && rng.below(2) == 0
+            {
+                let keep = |v: &Vec<String>| v.iter().filter(|b| bundles.contains_key(*b)).cloned().collect();
+                profiles.insert(p.to_owned(), (keep(&prev.0), keep(&prev.1)));
+                continue;
+            }
+            let mut pick = |of: &[&str]| -> Vec<String> {
+                of.iter()
+                    .filter(|b| bundles.contains_key(**b) && rng.below(3) != 0)
+                    .map(|b| (*b).to_owned())
+                    .collect()
+            };
+            let allow = pick(&ALLOW);
+            let mut block = pick(&BLOCK);
+            if rng.below(2) == 0 {
+                block.reverse();
+            }
+            profiles.insert(p.to_owned(), (allow, block));
+        }
+        let clients = CLIENTS
+            .iter()
+            .enumerate()
+            .map(|(i, _)| match like {
+                Some(l) if rng.below(2) == 0 => l.clients[i].clone(),
+                _ => rng
+                    .pick(&[None, Some("home"), Some("kids"), Some("default")])
+                    .map(str::to_owned),
+            })
+            .collect();
+        ObjectRevision {
+            bundles,
+            profiles,
+            clients,
+        }
+    }
+
+    /// Pads the block bundles `a` and `b` with 20k to 45k names no query asks, a fresh draw each,
+    /// in shards of an eighth to a twelfth of them: about 30 to 110 KiB a shard, up to about
+    /// 1.7 MiB a transition, so a budget in MiB leaves random headroom for the gate's random
+    /// batches (#153 §3.11). One padded already (kept from the revision before) keeps its
+    /// padding; one the revision lacks is added, holding only padding, which no profile reads.
+    /// Each fresh draw sizes its own shards, so the padded bundles' shard maps change, and they
+    /// stage.
+    ///
+    /// Adds the block bundle `p`, which only the profile `pad` reads (no client is on it): 64,000
+    /// names no query asks, in sixteen hot shards of about 80 KiB, one of [`PAD_DRAWS`] draws
+    /// (so the gate builds each once a run), not the one any revision in `after` holds. Every
+    /// draw gets the same shard map (about 4,000 keys a shard, under the cap of 6,500, so none
+    /// splits again, and 8,000 a pair, over it), so a transition swaps each shard on its own and
+    /// the planner batches them by headroom with no staged group to split.
+    pub fn pad(&mut self, rng: &mut Rng, after: &[&ObjectRevision]) {
+        if !self.bundles.contains_key("p") {
+            let first = rng.below(PAD_DRAWS);
+            let draw = |k: u64, n: u64| names(&mut Rng(0x7061_642d_7000 + k), "p", n);
+            let k = (0..PAD_DRAWS)
+                .map(|i| (first + i) % PAD_DRAWS)
+                .find(|k| {
+                    let head = draw(*k, 1);
+                    after
+                        .iter()
+                        .all(|r| r.bundles.get("p").is_none_or(|s| s.rules.get(1) != head.first()))
+                })
+                .unwrap_or(first);
+            let mut rules = vec!["||filler-p.demo^".to_owned()];
+            rules.extend(draw(k, 64_000));
+            self.bundles.insert(
+                "p".to_owned(),
+                BundleSpec {
+                    purpose: BundlePurpose::Block,
+                    rules,
+                    cold: BTreeSet::new(),
+                    cap: 6_500,
+                },
+            );
+            self.profiles
+                .insert("pad".to_owned(), (Vec::new(), vec!["p".to_owned()]));
+        }
+        for name in ["a", "b"] {
+            let spec = self.bundles.entry(name.to_owned()).or_insert_with(|| BundleSpec {
+                purpose: BundlePurpose::Block,
+                rules: vec![format!("||filler-{name}.demo^")],
+                cold: BTreeSet::new(),
+                cap: 1,
+            });
+            if spec.rules.iter().any(|r| r.contains(".pad-")) {
+                continue;
+            }
+            let n = 20_000 + rng.below(25_001);
+            spec.rules.extend(names(rng, name, n));
+            spec.cap = n / (8 + rng.below(5));
+        }
+    }
+
+    /// The bundle built from scratch as core would, its keys placed as the spec says.
+    pub fn build(&self, name: &str) -> BuiltBundle {
+        let spec = &self.bundles[name];
+        let refs: Vec<&str> = spec.rules.iter().map(String::as_str).collect();
+        let place = |k: &str, _: picket_rules::Flags| {
+            if spec.cold.contains(k) {
+                Part::Cold
+            } else {
+                Part::Hot
+            }
+        };
+        let mut o = BuildOptions::new(name, spec.purpose);
+        o.max_shard_keys = spec.cap;
+        o.part_of = Some(&place);
+        build(
+            &compile_rules(
+                &crate::bundlekit::parse_rules(&refs),
+                &CompileOptions::new(spec.purpose, None),
+            ),
+            &o,
+        )
+        .unwrap()
+    }
+
+    /// The edge config of this revision, its bundles at `heads`.
+    pub fn config(&self, up: &crate::dnsh::FakeUpstream, heads: &BTreeMap<String, String>) -> Value {
+        let profiles: serde_json::Map<String, Value> = self
+            .profiles
+            .iter()
+            .map(|(p, (allow, block))| {
+                (
+                    p.clone(),
+                    json!({
+                        "upstream_group": "g",
+                        "allow": allow,
+                        "block": block,
+                        "block_response": {"type": "nxdomain", "ttl": 10},
+                    }),
+                )
+            })
+            .collect();
+        let clients: Vec<Value> = CLIENTS
+            .iter()
+            .zip(&self.clients)
+            .map(|((name, range), p)| json!({"name": name, "source_ips": [range], "profile": p}))
+            .collect();
+        json!({
+            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+            "default_profile": "default",
+            "clients": clients,
+            "profiles": profiles,
+            "upstreams": {"up1": crate::dnsh::plain_upstream(up, "udp")},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "bundles": heads,
+            "limits": {"client_qps": 1_000_000, "client_inflight": 10_000},
+            "logging": {"spool_after_s": 1},
+        })
+    }
+}
+
+/// Every source asking every name, a subdomain of it and a near miss.
+pub fn corpus() -> Vec<ObjectQuery> {
+    let mut out = Vec::new();
+    for s in SOURCES {
+        let client: IpAddr = s.parse().unwrap();
+        for n in NAMES {
+            for name in [n.to_owned(), format!("sub.{n}"), format!("near{n}")] {
+                out.push(ObjectQuery {
+                    client,
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// What `edge` answers each query, from the state it serves now.
+pub async fn evaluate(edge: &Edge, queries: &[ObjectQuery]) -> Vec<Seen> {
+    let mut out = Vec::with_capacity(queries.len());
+    for (i, q) in queries.iter().enumerate() {
+        let mut msg = crate::dnsh::Q::new(&q.name, 1).bytes();
+        msg[..2].copy_from_slice(&u16::try_from(i % 65_536).unwrap().to_be_bytes());
+        let inb = Inbound {
+            msg: &msg,
+            client: SocketAddr::new(q.client, 53_000),
+            listener: "lan-dns",
+            udp_payload: 1232,
+            proto: Proto::Udp,
+            named_profile: None,
+            extension: false,
+            internal: false,
+            admitted: Admitted::Here,
+        };
+        let reply = pipeline::serve(edge, inb).await.reply.expect("a reply");
+        let m = crate::dnsh::parse(&reply);
+        out.push(if m.rcode == 3 && m.ede_codes().contains(&15) {
+            Seen::Blocked
+        } else if m.rcode == 0 {
+            let mut ips = m.ips();
+            ips.sort();
+            Seen::Answer(ips)
+        } else {
+            Seen::Rcode(m.rcode)
+        });
+    }
+    out
+}
+
+/// One publication as the queries saw it.
+#[derive(Debug)]
+pub struct ObjectPublication {
+    pub object: Option<String>,
+    /// Each bundle's version: a revert's last publication equals O's (#153 §3.11).
+    pub versions: BTreeMap<String, picket_api::logs::BundleVersion>,
+    pub seen: Vec<Seen>,
+    /// Bundles holding an activation layer.
+    pub layered: usize,
+    /// Each profile's allow list as it served: the transitional runtime's while a degraded
+    /// transition is under way (#153 §3.9), the config's otherwise.
+    pub allow: BTreeMap<String, Vec<String>>,
+    /// The attempt's record as the publication went out, its own entry last (#261 items 20, 22).
+    pub executed: picket_edge::bundles::executed::Executed,
+}
+
+/// Runs the corpus at every publication, on the publisher's thread while activation holds its
+/// lock: the state just stored is the one each query loads.
+#[derive(Debug)]
+pub struct ObjectObserver {
+    pub queries: Arc<Vec<ObjectQuery>>,
+    pub send: mpsc::UnboundedSender<ObjectPublication>,
+}
+
+impl PublicationObserver for ObjectObserver {
+    fn published(&self, edge: &Edge, state: &ActiveState) {
+        let Some(rt) = state.dns.as_ref() else {
+            return;
+        };
+        let allow = rt
+            .profiles
+            .iter()
+            .map(|(p, r)| (p.clone(), r.cfg.allow.clone()))
+            .collect();
+        let seen = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(evaluate(edge, &self.queries))
+        });
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = self.send.send(ObjectPublication {
+            object: state.object_id.clone(),
+            versions: state
+                .versions
+                .as_ref()
+                .map(|v| v.bundles.clone())
+                .unwrap_or_default(),
+            seen,
+            layered: state
+                .bundles
+                .bundles
+                .values()
+                .filter(|b| !b.layer().is_empty())
+                .count(),
+            allow,
+            executed: edge.bundles.executed(),
+        });
+    }
+}
+
+/// The profile serving a query from `source` under `rev` (edge.md §5): the first profile of the
+/// client entries whose ranges hold it, most specific first (ties to the first listed), else the
+/// default profile. Every profile admits every client here.
+pub fn profile_of(rev: &ObjectRevision, source: IpAddr) -> String {
+    let IpAddr::V4(src) = source else {
+        return PROFILES[0].to_owned();
+    };
+    let mut holding: Vec<(u32, usize, &String)> = Vec::new();
+    for (i, ((_, range), p)) in CLIENTS.iter().zip(&rev.clients).enumerate() {
+        let (addr, bits) = range.split_once('/').unwrap_or((range, "32"));
+        let addr: std::net::Ipv4Addr = addr.parse().unwrap();
+        let bits: u32 = bits.parse().unwrap();
+        let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+        if u32::from(src) & mask == u32::from(addr) & mask
+            && let Some(p) = p
+        {
+            holding.push((bits, i, p));
+        }
+    }
+    holding.sort_by_key(|(bits, i, _)| (std::cmp::Reverse(*bits), *i));
+    holding
+        .first()
+        .map_or_else(|| PROFILES[0].to_owned(), |(_, _, p)| (*p).clone())
+}
+
+/// The queries a degraded transition splitting `split` leaves alone (#153 §3.9): neither profile
+/// serving the query ([`profile_of`] each revision) holds a split bundle in either revision's
+/// lists. Those keep the never-false-block guarantee; the others can briefly false-block
+/// (accepted, alerted).
+pub fn untouched(
+    old: &ObjectRevision,
+    new: &ObjectRevision,
+    split: &[String],
+    queries: &[ObjectQuery],
+) -> Vec<bool> {
+    let lists = |r: &ObjectRevision, p: &str| -> Vec<String> {
+        r.profiles
+            .get(p)
+            .map(|(a, b)| a.iter().chain(b).cloned().collect())
+            .unwrap_or_default()
+    };
+    queries
+        .iter()
+        .map(|q| {
+            let profiles = BTreeSet::from([profile_of(old, q.client), profile_of(new, q.client)]);
+            profiles.iter().all(|p| {
+                lists(old, p)
+                    .iter()
+                    .chain(&lists(new, p))
+                    .all(|b| !split.contains(b))
+            })
+        })
+        .collect()
+}
+
+/// Violations of the gate, gathered over every seed so a failing run names them all.
+#[derive(Debug, Default)]
+pub struct Violations(pub Vec<String>);
+
+impl Violations {
+    /// The violations grouped by seed and phase, each group's count and first example.
+    pub fn summary(&self) -> String {
+        let mut groups: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+        for v in &self.0 {
+            let key = v.split(':').next().unwrap_or(v);
+            groups.entry(key).or_insert((0, v)).0 += 1;
+        }
+        groups
+            .iter()
+            .map(|(k, (n, first))| format!("{k}: {n}, e.g. {first}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The intermediate assertion (#153 §3.11): a query every participating complete revision
+    /// leaves unblocked isn't blocked, and an answer is one of theirs or the upstream's. Only the
+    /// queries `held` marks are held to it.
+    pub fn intermediate(
+        &mut self,
+        phase: &str,
+        queries: &[ObjectQuery],
+        revisions: &[&[Seen]],
+        seen: &[Seen],
+        upstream: &Seen,
+        held: &[bool],
+    ) {
+        for (i, s) in seen.iter().enumerate() {
+            if !held[i] {
+                continue;
+            }
+            let all_unblocked = revisions.iter().all(|r| r[i] != Seen::Blocked);
+            if !all_unblocked {
+                continue;
+            }
+            let ok = match s {
+                Seen::Blocked => false,
+                Seen::Answer(_) => s == upstream || revisions.iter().any(|r| r[i] == *s),
+                Seen::Rcode(_) => revisions.iter().any(|r| r[i] == *s),
+            };
+            if !ok {
+                self.0.push(format!(
+                    "{phase}: {} from {} got {s:?}, the revisions {:?}",
+                    queries[i].name,
+                    queries[i].client,
+                    revisions.iter().map(|r| &r[i]).collect::<Vec<_>>()
+                ));
+            }
+        }
+    }
+
+    /// A complete revision equals its reference.
+    pub fn complete(&mut self, phase: &str, queries: &[ObjectQuery], expected: &[Seen], seen: &[Seen]) {
+        for (i, (e, s)) in expected.iter().zip(seen).enumerate() {
+            if e != s {
+                self.0.push(format!(
+                    "{phase} (complete): {} from {} got {s:?}, expected {e:?}",
+                    queries[i].name, queries[i].client
+                ));
+            }
+        }
+    }
+}

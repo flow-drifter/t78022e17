@@ -1,0 +1,80 @@
+{
+  "crash_points": [
+    {
+      "aborted": true,
+      "disk_after_crash": 164372480,
+      "disk_after_recovery": 164311040,
+      "disk_before": 164302848,
+      "point": "ingest-mid",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "bytes_removed": 55931,
+        "failed_runs": 1,
+        "files_removed": 3
+      },
+      "recover_ms": 6,
+      "state_restored": true
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 164368384,
+      "disk_after_recovery": 164311040,
+      "disk_before": 164302848,
+      "point": "ingest-before-publish",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "bytes_removed": 50236,
+        "failed_runs": 1,
+        "files_removed": 2
+      },
+      "recover_ms": 17,
+      "state_restored": true
+    },
+    {
+      "disk": 260866048,
+      "ms": 7956,
+      "point": "ingest-uninterrupted"
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 259575808,
+      "disk_after_recovery": 259444736,
+      "disk_before": 260866048,
+      "point": "build-mid",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 0,
+        "bytes_removed": 0,
+        "failed_runs": 0,
+        "files_removed": 1
+      },
+      "recover_ms": 0,
+      "state_restored": true
+    },
+    {
+      "aborted": true,
+      "disk_after_crash": 263114752,
+      "disk_after_recovery": 259448832,
+      "disk_before": 260866048,
+      "point": "build-before-publish",
+      "reads_before_recovery_same": true,
+      "recover": {
+        "blob_bytes_removed": 3197872,
+        "bytes_removed": 179723,
+        "failed_runs": 0,
+        "files_removed": 1
+      },
+      "recover_ms": 32,
+      "state_restored": true
+    },
+    {
+      "disk": 266874880,
+      "ms": 4906,
+      "point": "build-uninterrupted"
+    }
+  ],
+  "layout": "snapshots",
+  "workload": "scale-10"
+}

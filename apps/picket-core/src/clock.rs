@@ -1,0 +1,442 @@
+//! Wall-clock synchronisation (docs/clocks-and-lan-ca.md): decisions that need wall-clock time wait
+//! until it is synchronised; durations use the monotonic clock.
+//!
+//! Core's time decisions wait for [`Clock::synced`]: those that discard by age (retention
+//! cutoffs, storage.md §4; feed entry expiry; verdict-set rebuilds) and those that stamp or
+//! schedule by the wall clock (async lookups, re-checks and self-tests, core.md §7; DNSSEC
+//! validations and cross-checks, §8). Without `unsafe` there is no `adjtimex`, so core asks the
+//! system, as the edge does: systemd-timesyncd's `/run/systemd/timesync/synchronized`, then
+//! `timedatectl show -p NTPSynchronized`, which reports the kernel's sync state whatever NTP
+//! client sets it. Unknown counts as not synchronised: data is kept longer and that work waits
+//! (nothing is lost, only delayed). `PICKET_CLOCK_SYNCED=1` states
+//! that the host keeps the clock synchronised where neither can be read (the container image,
+//! pipelines.md §10: "the host must be NTP-synced").
+//!
+//! Two exceptions are created whatever the clock says, on every path that creates or recovers
+//! them (docs/clocks-and-lan-ca.md): the LAN CA's bootstrap root, whose dates are constants
+//! ([`crate::lanca::RootDates::Bootstrap`]), and the managed web certificate when no usable pair
+//! exists, re-issued once the clock is synchronised if a wrong clock dated it. Rotated roots and
+//! edge listener certificates are dated only on a synchronised clock.
+//!
+//! **Controlled time (tests).** [`Clock`] is also where code reads the time it may need to
+//! control in a test: [`Clock::now`] (wall), [`Clock::instant`] (monotonic) and
+//! [`Clock::sleep_until`]. A core started with a [`ManualTime`] (`StartOptions::time`) reads
+//! both clocks from it. Both stand still until the test moves them: [`ManualTime::advance`]
+//! moves both, and [`ManualTime::step_wall`] moves only the wall clock, as an NTP step does.
+//! Code that reads the time this way gets retries, expiries and timestamps a test can drive
+//! without waiting. Code that still reads the system time keeps running in real time beside it.
+//! So only paths that read both their deadlines and "now" through the clock can be driven.
+//! So far those are the compiler's failure retries, the times its builds and failures record,
+//! and the time a proposed tier split's dry run and release are decided at (#158). Other paths
+//! move over as their tests need it.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const TIMESYNCD_FLAG: &str = "/run/systemd/timesync/synchronized";
+/// The environment override (`1`: synchronised).
+pub const ENV_SYNCED: &str = "PICKET_CLOCK_SYNCED";
+
+/// The synchronisation flag, refreshed by [`Clock::spawn`], and the time source.
+#[derive(Debug, Default)]
+pub struct Clock {
+    synced: AtomicBool,
+    pub(crate) sync_changed: tokio::sync::Notify,
+    /// Pinned by the environment or a test: never probed.
+    pinned: AtomicBool,
+    /// Where the time comes from when not the system (tests).
+    manual: Option<ManualTime>,
+}
+
+impl Clock {
+    /// Not synchronised until probed, unless `PICKET_CLOCK_SYNCED=1`.
+    pub fn new() -> Self {
+        let c = Self::default();
+        if std::env::var(ENV_SYNCED).is_ok_and(|v| v == "1") {
+            c.pin(true);
+        }
+        c
+    }
+
+    /// [`Clock::new`], reading the time from `time` instead of the system when given (tests).
+    pub fn with_time(time: Option<ManualTime>) -> Self {
+        Self {
+            manual: time,
+            ..Self::new()
+        }
+    }
+
+    /// The wall-clock time now.
+    pub fn now(&self) -> Timestamp {
+        match &self.manual {
+            Some(m) => m.now(),
+            None => Timestamp::now(),
+        }
+    }
+
+    /// [`Clock::now`] in the storage form ([`crate::util::ts`]).
+    pub fn now_ts(&self) -> String {
+        crate::util::ts(&self.now())
+    }
+
+    /// The monotonic time now: deadlines that [`Clock::sleep_until`] waits for are built from it.
+    pub fn instant(&self) -> Instant {
+        match &self.manual {
+            Some(m) => m.instant(),
+            None => Instant::now(),
+        }
+    }
+
+    /// Waits until [`Clock::instant`] reaches `deadline`.
+    pub async fn sleep_until(&self, deadline: Instant) {
+        match &self.manual {
+            Some(m) => m.sleep_until(deadline).await,
+            None => tokio::time::sleep_until(deadline).await,
+        }
+    }
+
+    /// The manual time source this clock reads, if any.
+    pub fn manual(&self) -> Option<&ManualTime> {
+        self.manual.as_ref()
+    }
+
+    pub fn synced(&self) -> bool {
+        self.synced.load(Relaxed)
+    }
+
+    /// Fixes the answer (tests, and the environment override).
+    pub fn pin(&self, synced: bool) {
+        self.pinned.store(true, Relaxed);
+        self.set_synced(synced);
+    }
+
+    fn set_synced(&self, value: bool) {
+        if self.synced.swap(value, Relaxed) != value {
+            self.sync_changed.notify_waiters();
+        }
+    }
+
+    /// Probes now (blocking: may run `timedatectl`).
+    pub fn probe_now(&self) -> bool {
+        if self.pinned.load(Relaxed) {
+            return self.synced();
+        }
+        let s = probe();
+        if !self.pinned.load(Relaxed) {
+            self.set_synced(s);
+        }
+        s
+    }
+
+    /// Probes at once, then every minute until synchronised and every 10 minutes after.
+    pub fn spawn(self: Arc<Self>, shutdown: CancellationToken) {
+        tokio::spawn(async move {
+            loop {
+                let me = self.clone();
+                let s = tokio::task::spawn_blocking(move || me.probe_now())
+                    .await
+                    .unwrap_or(false);
+                let wait = if s {
+                    Duration::from_secs(600)
+                } else {
+                    Duration::from_secs(60)
+                };
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        });
+    }
+}
+
+fn probe() -> bool {
+    if matches!(std::path::Path::new(TIMESYNCD_FLAG).try_exists(), Ok(true)) {
+        return true;
+    }
+    timedatectl()
+}
+
+fn timedatectl() -> bool {
+    use std::process::{Command, Stdio};
+    let child = Command::new("timedatectl")
+        .args(["show", "-p", "NTPSynchronized", "--value"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return false };
+    // Bounded: give it 3 s, then kill it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
+                let _ = child.kill();
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(so) = child.stdout.take() {
+        use std::io::Read;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort bounded read; empty/partial result is handled"
+        )]
+        let _ = so.take(64).read_to_string(&mut out);
+    }
+    out.trim() == "yes"
+}
+
+/// Where [`ManualTime::instant`] stops when an advance went past what an `Instant` holds (about
+/// 30 years, as tokio's own far-future deadline).
+const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+
+/// A time source that moves only when told to (tests; the module docs say what reads it). Clones
+/// share one time. Both clocks start when it is made: the monotonic one at
+/// [`tokio::time::Instant::now`] and the wall one at the given time.
+#[derive(Clone, Debug)]
+pub struct ManualTime(Arc<Manual>);
+
+#[derive(Debug)]
+struct Manual {
+    mono_origin: Instant,
+    wall_origin: Timestamp,
+    /// Monotonic time since the origin, and the wall clock's steps on top of it.
+    now: watch::Sender<(Duration, SignedDuration)>,
+}
+
+impl Default for ManualTime {
+    fn default() -> Self {
+        Self::starting_at(Timestamp::now())
+    }
+}
+
+impl ManualTime {
+    /// Starts at the system's wall-clock time now.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts at `wall`.
+    pub fn starting_at(wall: Timestamp) -> Self {
+        Self(Arc::new(Manual {
+            mono_origin: Instant::now(),
+            wall_origin: wall,
+            now: watch::Sender::new((Duration::ZERO, SignedDuration::ZERO)),
+        }))
+    }
+
+    /// Moves both clocks forward by `by`, waking what waits for a deadline it reaches.
+    pub fn advance(&self, by: Duration) {
+        self.0
+            .now
+            .send_modify(|(mono, _)| *mono = mono.saturating_add(by));
+    }
+
+    /// Steps only the wall clock (either way), as a time service correcting it does: durations
+    /// and deadlines don't move.
+    pub fn step_wall(&self, by: SignedDuration) {
+        self.0
+            .now
+            .send_modify(|(_, wall)| *wall = wall.saturating_add(by));
+    }
+
+    /// How far [`ManualTime::advance`] has moved it in all.
+    pub fn elapsed(&self) -> Duration {
+        self.0.now.borrow().0
+    }
+
+    pub fn instant(&self) -> Instant {
+        self.at(self.elapsed())
+    }
+
+    /// The instant `mono` after the origin. Past what an `Instant` holds (an advance that
+    /// saturated), a far-future instant instead of an overflow panic.
+    fn at(&self, mono: Duration) -> Instant {
+        let origin = self.0.mono_origin;
+        origin
+            .checked_add(mono)
+            .or_else(|| origin.checked_add(FAR_FUTURE))
+            .unwrap_or(origin)
+    }
+
+    pub fn now(&self) -> Timestamp {
+        let (mono, wall) = *self.0.now.borrow();
+        let by = SignedDuration::try_from(mono)
+            .unwrap_or(SignedDuration::MAX)
+            .saturating_add(wall);
+        picket_api::time::saturating_add(self.0.wall_origin, by)
+    }
+
+    /// Waits until the time is advanced to `deadline` (at once when it is there already).
+    pub async fn sleep_until(&self, deadline: Instant) {
+        let mut rx = self.0.now.subscribe();
+        // The sender lives as long as `self`, so this never ends in an error.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "watch sender lives for self; wait exits on drop"
+        )]
+        let _ = rx.wait_for(|(mono, _)| self.at(*mono) >= deadline).await;
+    }
+}
+
+/// When conditions started holding, by key, on the monotonic clock (README §2 Clocks), for the
+/// delayed alerts core watches itself: a start is kept while its condition holds, however often it
+/// is evaluated, so the kind's delay counts from when it began, never from the latest evaluation;
+/// it is forgotten when the condition stops holding. Bounded by the keys the caller keeps
+/// ([`Starts::retain`]).
+#[derive(Debug)]
+pub struct Starts<K: Ord> {
+    starts: std::collections::BTreeMap<K, tokio::time::Instant>,
+}
+
+impl<K: Ord> Default for Starts<K> {
+    fn default() -> Self {
+        Self {
+            starts: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Ord + Clone> Starts<K> {
+    /// The start of `key`'s condition as of `mono`: an earlier evaluation's while it holds,
+    /// `mono` when it starts holding now, `None` (and forgotten) when it doesn't hold.
+    pub fn note(&mut self, key: &K, holds: bool, mono: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        if !holds {
+            self.starts.remove(key);
+            return None;
+        }
+        Some(*self.starts.entry(key.clone()).or_insert(mono))
+    }
+
+    /// Keeps only the keys `keep` accepts (a deleted subject's start goes).
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.starts.retain(|k, _| keep(k));
+    }
+}
+
+/// When a condition started holding, as a wall-clock time for the alert engine, measured with
+/// the monotonic clock: `now_wall` minus the monotonic time since `start` (README §2 Clocks: a
+/// wall-clock step doesn't change how long the condition has held).
+pub fn held_since(
+    start: Option<tokio::time::Instant>,
+    now_mono: tokio::time::Instant,
+    now_wall: jiff::Timestamp,
+) -> Option<jiff::Timestamp> {
+    let held = now_mono.saturating_duration_since(start?);
+    Some(now_wall - jiff::SignedDuration::try_from(held).unwrap_or(jiff::SignedDuration::ZERO))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Re-evaluating a condition that still holds keeps its start, so the delay elapses: a start
+    /// reset on every evaluation would never reach it. It restarts after it stopped holding.
+    #[test]
+    fn a_held_condition_keeps_its_start_across_evaluations() {
+        let mut s: Starts<String> = Starts::default();
+        let t0 = tokio::time::Instant::now();
+        let wall = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+        let key = "e1".to_string();
+        assert_eq!(s.note(&key, true, t0), Some(t0));
+        for i in 1..=10 {
+            let mono = t0 + Duration::from_secs(60 * i);
+            assert_eq!(
+                s.note(&key, true, mono),
+                Some(t0),
+                "evaluation {i} keeps the start"
+            );
+        }
+        let at = t0 + Duration::from_secs(600);
+        let since = held_since(s.note(&key, true, at), at, wall).unwrap();
+        assert_eq!(
+            wall - since,
+            jiff::SignedDuration::from_secs(600),
+            "held for 10 min"
+        );
+        assert_eq!(s.note(&key, false, at), None);
+        let later = at + Duration::from_secs(1);
+        assert_eq!(s.note(&key, true, later), Some(later), "a new start");
+        s.retain(|k| k != "e1");
+        assert_eq!(
+            s.note(&key, true, later + Duration::from_secs(1)),
+            Some(later + Duration::from_secs(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saturating_advance_does_not_panic() {
+        let m = ManualTime::new();
+        let before = m.instant();
+        m.advance(Duration::MAX);
+        assert!(m.instant() > before);
+        // A deadline it passed is reached at once.
+        m.sleep_until(before + Duration::from_secs(1)).await;
+    }
+
+    #[test]
+    fn pinned_never_probes() {
+        let c = Clock::default();
+        assert!(!c.synced());
+        c.pin(true);
+        assert!(c.probe_now());
+        c.pin(false);
+        assert!(!c.probe_now());
+    }
+
+    #[test]
+    fn held_time_follows_the_monotonic_clock() {
+        let start = tokio::time::Instant::now();
+        let later = start + Duration::from_secs(90);
+        let wall = jiff::Timestamp::now();
+        // However the wall clock stepped, the condition has held for 90 s.
+        for jump in [-3600i64, 0, 7200] {
+            let now_wall = wall + jiff::SignedDuration::from_secs(jump);
+            let since = held_since(Some(start), later, now_wall).unwrap();
+            assert_eq!((now_wall - since).as_secs(), 90);
+        }
+        assert!(held_since(None, later, wall).is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_time_moves_only_when_advanced() {
+        let wall = Timestamp::from_second(1_800_000_000).unwrap();
+        let m = ManualTime::starting_at(wall);
+        let c = Clock::with_time(Some(m.clone()));
+        let t0 = c.instant();
+        assert_eq!(c.now(), wall);
+        tokio::task::yield_now().await;
+        assert_eq!(c.instant(), t0, "still until advanced");
+        let deadline = t0 + Duration::from_secs(300);
+        let sleeper = {
+            let m = m.clone();
+            tokio::spawn(async move { m.sleep_until(deadline).await })
+        };
+        m.advance(Duration::from_secs(299));
+        tokio::task::yield_now().await;
+        assert!(!sleeper.is_finished(), "a second short of its deadline");
+        m.advance(Duration::from_secs(1));
+        sleeper.await.unwrap();
+        assert_eq!(c.instant(), deadline);
+        assert_eq!(c.now(), wall + SignedDuration::from_secs(300));
+        // A wall step moves the wall clock only.
+        m.step_wall(SignedDuration::from_secs(-3600));
+        assert_eq!(c.instant(), deadline);
+        assert_eq!(c.now(), wall + SignedDuration::from_secs(300 - 3600));
+        // A deadline already passed doesn't wait.
+        c.sleep_until(t0).await;
+    }
+}

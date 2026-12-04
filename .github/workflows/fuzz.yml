@@ -1,0 +1,179 @@
+name: fuzz
+# The nightly fuzzing campaign (#159, docs/decisions/0011-fuzz-execution.md): one shard per fuzz
+# workspace fuzzes each of its targets for its share of the shard's time, on the pinned stable
+# toolchain (scripts/fuzz.sh). Corpora carry over from night to night, minimised, in one cache;
+# a failing input is kept with what reproduces it; the report job fails if any target failed or
+# never ran, and a scheduled failure opens an issue (or comments on the open one).
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds of fuzzing per workspace (split across its targets, at least 30 each)
+        type: number
+        default: 900
+permissions:
+  contents: read
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+# bash with pipefail: a failing report piped into tee fails its step.
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUST_BACKTRACE: '1'
+jobs:
+  shard:
+    name: Fuzz ${{ matrix.workspace }}
+    runs-on: ubuntu-latest
+    # Build (up to ~20 min for core or edge), the campaign (900 s by default), merges, canary.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every fuzz/* workspace but the canary; the report job fails if one is missing here.
+        workspace: [bundle, core, edge, helper, lookup, rules, update, wire]
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/fuzz
+      WORKSPACE: ${{ matrix.workspace }}
+      SECONDS_PER_WORKSPACE: ${{ inputs.seconds || 900 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo downloads cache (no build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            fuzz/${{ matrix.workspace }}
+            fuzz/canary
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Last night's corpora
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz-out/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-
+
+      - name: Canary (the planted crash must be found)
+        run: scripts/fuzz.sh canary
+
+      - name: Build instrumented
+        run: scripts/fuzz.sh build "$WORKSPACE"
+
+      - name: Fuzz each target
+        run: scripts/fuzz.sh campaign "$WORKSPACE" "$SECONDS_PER_WORKSPACE"
+
+      - name: Results
+        if: ${{ !cancelled() }}
+        run: |
+          [ -f target/fuzz-out/results.tsv ] || { echo "No target ran." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          scripts/fuzz.sh report target/fuzz-out/results.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The results and the minimised corpus: the report job merges them into the next cache.
+      - name: Keep the results and the corpus
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-results-${{ matrix.workspace }}
+          path: |
+            target/fuzz-out/results.tsv
+            target/fuzz-out/corpus/${{ matrix.workspace }}/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Keep the failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-failures-${{ matrix.workspace }}
+          path: target/fuzz-out/artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: Fuzz report
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read  # downloads this run's artifacts
+      issues: write  # reports a scheduled failure as an issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # A shard that kept no corpus tonight keeps last night's.
+      - name: Last night's corpora
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz-out/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-
+
+      - name: Download the shards' results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: gh run download "$RUN_ID" --pattern 'fuzz-results-*' --dir shards || mkdir -p shards
+
+      - name: Every target of every workspace
+        run: |
+          : > all.tsv
+          for dir in shards/fuzz-results-*/; do
+            [ -f "$dir/results.tsv" ] && cat "$dir/results.tsv" >> all.tsv
+            if [ -d "$dir/corpus" ]; then
+              for ws in "$dir"/corpus/*/; do
+                name=$(basename "$ws")
+                rm -rf "target/fuzz-out/corpus/$name"
+                mkdir -p target/fuzz-out/corpus
+                cp -r "$ws" "target/fuzz-out/corpus/$name"
+              done
+            fi
+          done
+          FUZZ_REQUIRE_ALL=1 scripts/fuzz.sh report all.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the corpora for tomorrow and for change-triggered runs
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz-out/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Open or update the fuzzing issue
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Nightly fuzzing failed"
+          body="A fuzz target failed or never ran: $RUN_URL (failing inputs and REPRODUCE.txt in the fuzz-failures-* artifacts)"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

@@ -1,0 +1,1859 @@
+#!/bin/sh
+# Checks Picket's assembled packages (#166): artifacts built together from one commit, their
+# contents, and their install and update lifecycle on a real systemd host. The component tests stay
+# as they are; this covers what only the assembled artifacts and installed services can show.
+#
+#   scripts/check-packages.sh assemble        A: build every artifact from HEAD, with a manifest
+#   scripts/check-packages.sh assemble-edge   A (edge): build and sign the host-arch edge release
+#                                             (with ELF/glibc/NEEDED checks) plus UI and core .deb
+#   scripts/check-packages.sh contents        B: the .deb's contents; the built core serves the real UI
+#   scripts/check-packages.sh core-lifecycle  C: install, init, restart, reinstall, remove, purge (root)
+#   scripts/check-packages.sh core-reboot     C reboot: real reboot in a booted Debian 13 (trixie)
+#                                             systemd-nspawn container on the host's kernel:
+#                                             RequiresMountsFor, picket-accounts, boot ordering, serving,
+#                                             edge DNS filtering, and host diagnostic checks (root)
+#   scripts/check-packages.sh edge-install    D: the edge release on the debian platform (root)
+#   scripts/check-packages.sh edge-update     E1: signed updates, refusal, rollback, interruption (root)
+#   scripts/check-packages.sh core-offline    E2: an enrolled edge filtering; core updated while the
+#                                             edge is offline; the operator's edge update (root)
+#   scripts/check-packages.sh core-rollback   E2: core rolled back while the edge runs the newer
+#                                             release (root, after core-offline)
+#   scripts/check-packages.sh pending         the stages left to later work, listed as not run
+#
+# Environment:
+#   PICKET_CONSUMER_MANIFEST    optional pinned consumer producing picket-core and picket-edge
+#   PICKET_DOWNLOAD_IDS, PICKET_LOOKUP_IDS  expected module IDs, space separated
+#   PICKET_PACKAGES_OUT          artifacts, results and evidence (default: target/packages)
+#   PICKET_PACKAGES_ARCH         target edge arch (default: host arch, x86_64 or aarch64; must match host)
+#   PICKET_PACKAGES_ALLOW_DIRTY  1: assemble from a tree with uncommitted changes (the manifest says so)
+#   PICKET_PACKAGES_PAIR         1: assemble also signs the edge releases with a release key made for
+#                                the run, compiled into every binary, and stamps a copy as the
+#                                next patch version (next/): the adjacent pair E2 needs. Needs
+#                                minisign; not with PICKET_CONSUMER_MANIFEST, nor with a release
+#                                key or PICKET_REQUIRE_RELEASE_KEYS set. Its builds are test builds
+#                                (BUILD-INFO.tsv: release_key_kind test-run-only), never releases
+#   PICKET_PACKAGES_FAST_E1      1: use the short readiness wait in package-CI binaries for E1
+#   PICKET_PACKAGES_EDGE_DNS     1: in edge-install, also enroll to a local core and check readiness
+#                                plus known allowed and blocked DNS answers
+#   PICKET_PACKAGES_REQUIRE_SIGNATURE  1: in edge-install, require a signed edge tarball and release_key
+#   PICKET_PACKAGES_DISPOSABLE   1: allow the root stages outside GitHub Actions. They install
+#                                packages, create system accounts and units, and leave them behind:
+#                                run them only on a machine you will throw away.
+#
+# Each stage writes $OUT/results/<stage>.tsv (check, pass/fail/pending) and, with
+# GITHUB_STEP_SUMMARY set, a table. A failed root stage keeps its evidence (journal, unit status,
+# file modes, the updater's result) in $OUT/evidence/<stage>/.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=${PICKET_PACKAGES_OUT:-$root/target/packages}
+summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+stage=${1:-}
+
+say() { printf '%s\n' "$*" >&2; }
+die() {
+	say "check-packages ($stage): $*"
+	[ -z "${GITHUB_ACTIONS:-}" ] || printf '::error title=check-packages %s::%s\n' "$stage" "$*"
+	record "${current_check:-$stage}" fail
+	exit 1
+}
+
+as_root() {
+	if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+# The same, inside the `sh -c` strings of checks.
+if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO=sudo; fi
+
+# Results: one line per check.
+record() {
+	[ -n "$stage" ] || return 0
+	mkdir -p "$out/results"
+	printf '%s\t%s\n' "$1" "$2" >> "$out/results/$stage.tsv"
+}
+check() { # name, then the command
+	current_check=$1
+	shift
+	say "== $current_check"
+	"$@" || die "$current_check"
+	record "$current_check" pass
+	current_check=""
+}
+summary_note=""
+write_summary() {
+	[ -n "$stage" ] && [ -f "$out/results/$stage.tsv" ] || return 0
+	{
+		printf '\n### Packages: %s\n\n' "$stage"
+		[ -z "$summary_note" ] || printf '%s\n\n' "$summary_note"
+		printf '| Check | Result |\n|---|---|\n'
+		awk -F'\t' '{ printf "| %s | %s |\n", $1, $2 }' "$out/results/$stage.tsv"
+	} >> "$summary"
+}
+
+case "$(uname -m)" in
+x86_64 | amd64) host_arch=x86_64 ;;
+aarch64 | arm64) host_arch=aarch64 ;;
+*) die "unsupported host architecture: $(uname -m)" ;;
+esac
+
+case "${PICKET_PACKAGES_ARCH:-$host_arch}" in
+x86_64 | amd64) arch=x86_64 ;;
+aarch64 | arm64) arch=aarch64 ;;
+*) die "unsupported architecture: ${PICKET_PACKAGES_ARCH:-$host_arch}" ;;
+esac
+[ "$arch" = "$host_arch" ] || die "PICKET_PACKAGES_ARCH=$arch does not match native host architecture $host_arch"
+
+version() {
+	sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml"
+}
+
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+# The artifacts a stage reads must be the ones assemble recorded.
+verify_manifest() {
+	[ -f "$out/MANIFEST.sha256" ] || die "no $out/MANIFEST.sha256: run the assemble stage first"
+	(cd "$out" && sha256sum --check --strict --quiet MANIFEST.sha256)
+}
+
+require_disposable() {
+	if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${PICKET_PACKAGES_DISPOSABLE:-}" = 1 ]; then
+		:
+	else
+		die "this stage installs packages, accounts and units as root; run it in CI or set PICKET_PACKAGES_DISPOSABLE=1 on a disposable machine"
+	fi
+	[ "$(ps -p 1 -o comm= 2>/dev/null)" = systemd ] || die "needs a host booted with systemd (PID 1 is $(ps -p 1 -o comm=))"
+}
+
+# Evidence for a failed root stage. Call it first in the stage's EXIT trap: it takes the stage's
+# exit status from $?, which any command run before it in the trap would replace.
+evidence_units=""
+evidence_paths=""
+# shellcheck disable=SC2329 # run by the EXIT trap
+collect_evidence() {
+	status=$?
+	write_summary
+	[ "$status" -ne 0 ] || return 0
+	[ -n "$evidence_units$evidence_paths" ] || return 0
+	ev="$out/evidence/$stage"
+	mkdir -p "$ev"
+	for u in $evidence_units; do
+		as_root systemctl status --no-pager --full "$u" > "$ev/status-$u.txt" 2>&1 || true
+		as_root journalctl --no-pager -b -u "$u" > "$ev/journal-$u.txt" 2>&1 || true
+	done
+	for p in $evidence_paths; do
+		as_root ls -laR "$p" > "$ev/ls-$(echo "$p" | tr / _).txt" 2>&1 || true
+	done
+	as_root cat /opt/picket/bin/update-result.json > "$ev/update-result.json" 2>/dev/null || true
+	as_root chown -R "$(id -u):$(id -g)" "$ev" 2>/dev/null || true
+	say "evidence in $ev"
+}
+
+# --- A: assemble ---------------------------------------------------------------------------------
+
+reject_out_dir() {
+	say "check-packages ($stage): $*"
+	[ -z "${GITHUB_ACTIONS:-}" ] || printf '::error title=check-packages %s::%s\n' "$stage" "$*"
+	exit 1
+}
+
+check_safe_out_dir() {
+	case "$out" in
+	*'
+'*) reject_out_dir "PICKET_PACKAGES_OUT must not contain a newline" ;;
+	/*) ;;
+	*) reject_out_dir "PICKET_PACKAGES_OUT must be an absolute path" ;;
+	esac
+	norm_out=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$out")
+	norm_root=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$root")
+	norm_home=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME:-/}")
+	[ "$norm_out" != / ] && [ "$norm_out" != "$norm_home" ] && [ "$norm_out" != "$norm_root" ] ||
+		reject_out_dir "refusing to empty $out ($norm_out)"
+	case "$norm_root/" in
+	"$norm_out"/*) reject_out_dir "refusing to empty $out ($norm_out), which contains $root" ;;
+	esac
+	case "$norm_home/" in
+	"$norm_out"/*) reject_out_dir "refusing to empty $out ($norm_out), which contains $norm_home" ;;
+	esac
+	# Inside the checkout, allow only subdirectories under target/ so .git or source trees cannot be deleted.
+	case "$norm_out" in
+	"$norm_root"/target/*) ;;
+	"$norm_root"/*) reject_out_dir "refusing to empty $out ($norm_out) inside checkout outside $norm_root/target/" ;;
+	esac
+	out=$norm_out
+}
+
+assemble() {
+	cd "$root"
+	dirty=no
+	if [ -n "$(git status --porcelain)" ]; then
+		[ "${PICKET_PACKAGES_ALLOW_DIRTY:-}" = 1 ] || die "uncommitted changes: commit them, or set PICKET_PACKAGES_ALLOW_DIRTY=1"
+		dirty=yes
+	fi
+	v=$(version)
+	check_safe_out_dir
+	pair=${PICKET_PACKAGES_PAIR:-}
+	if [ "$pair" = 1 ]; then
+		[ -z "${PICKET_CONSUMER_MANIFEST:-}" ] || die "PICKET_PACKAGES_PAIR builds this workspace's core and edge: unset PICKET_CONSUMER_MANIFEST"
+		# Its binaries trust only a key made for the run, whose secret half is then destroyed:
+		# never a release build. Refuse rather than replace a release key or a release job's
+		# requirement for one.
+		[ "$(release_key_kind)" = none ] || die "PICKET_PACKAGES_PAIR builds test binaries that trust only a key made for the run: unset PICKET_RELEASE_PUB and PICKET_RELEASE_PUB_FILE"
+		case "$(printf '%s' "${PICKET_REQUIRE_RELEASE_KEYS:-}" | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')" in
+		'' | 0 | false) ;;
+		*) die "PICKET_PACKAGES_PAIR builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS" ;;
+		esac
+		command -v minisign >/dev/null || die "PICKET_PACKAGES_PAIR needs minisign (apt-get install minisign)"
+	fi
+	rm -rf "$out"
+	mkdir -p "$out/deb" "$out/edge" "$out/extension" "$out/ui"
+	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+	tdir=$CARGO_TARGET_DIR/release
+	epoch=$(git log -1 --format=%ct)
+	if [ "$pair" = 1 ]; then
+		# A release key for this run only: core offers an edge only a release it verifies with a
+		# key compiled into it (core.md §5), and the edge's updater takes the same compiled-in key.
+		# The secret half never leaves this stage.
+		keydir=$(mktemp -d)
+		trap 'rm -rf "$keydir"; write_summary' EXIT
+		minisign -G -W -p "$keydir/release.pub" -s "$keydir/release.key" > /dev/null
+		PICKET_RELEASE_PUB=$(sed -n 2p "$keydir/release.pub")
+		export PICKET_RELEASE_PUB
+		unset PICKET_RELEASE_PUB_FILE
+		mkdir -p "$out/next/deb" "$out/next/edge"
+	fi
+	check "UI built (ui/dist)" sh -c 'cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build'
+	check "browser extension packaged" sh -c 'cd browser-extension && npm ci --ignore-scripts --no-audit --no-fund && npm run package'
+	# Core after the UI, so the release binary embeds this ui/dist.
+	if [ -n "${PICKET_CONSUMER_MANIFEST:-}" ]; then
+		check "composed core and edge built with embedded UI" cargo build --release --locked \
+			--manifest-path "$PICKET_CONSUMER_MANIFEST" --bin picket-core --bin picket-edge
+		check "edge helper and updater built" cargo build --release --locked -p picket-edge-helper -p picket-edge-update
+	else
+		# Separate invocations keep Cargo feature unification from compiling core's features into
+		# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper.
+		if [ "$pair" = 1 ]; then
+			check "core built (release, UI embedded)" cargo build --release --locked -p picket-core --features picket-api/package-ci
+			check "edge built (release)" cargo build --release --locked -p picket-edge --features picket-api/package-ci
+			check "edge helper built (release)" cargo build --release --locked -p picket-edge-helper --features picket-api/package-ci
+			check "edge updater built (release)" cargo build --release --locked -p picket-edge-update --features picket-edge-update/package-ci
+		else
+			check "core built (release, UI embedded)" cargo build --release --locked -p picket-core
+			check "edge built (release)" cargo build --release --locked -p picket-edge
+			check "edge helper built (release)" cargo build --release --locked -p picket-edge-helper
+			check "edge updater built (release)" cargo build --release --locked -p picket-edge-update
+		fi
+	fi
+	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
+	edge_release "$v" "$out/edge"
+	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
+	if [ "$pair" = 1 ]; then
+		vn=$(next_version "$v")
+		check "test copies stamped and packaged as $vn" stamp_next "$vn"
+		check "edge release $v signed with the run's key" sign_release "$v" "$out/edge"
+		check "edge release $vn signed with the run's key" sign_release "$vn" "$out/next/edge"
+		rm -rf "$keydir"
+	fi
+	cp browser-extension/dist/*.zip browser-extension/dist/*.xpi browser-extension/dist/*.sha256 "$out/extension/"
+	cp -R ui/dist "$out/ui/dist"
+	{
+		printf 'commit\t%s\n' "$(git rev-parse HEAD)"
+		printf 'uncommitted_changes\t%s\n' "$dirty"
+		printf 'version\t%s\n' "$v"
+		if [ "$pair" = 1 ]; then
+			printf 'next_version\t%s\n' "$vn"
+			# Test builds: the binaries trust only this key, whose secret half is gone.
+			printf 'release_key_kind\ttest-run-only\n'
+			printf 'release_key\t%s\n' "$PICKET_RELEASE_PUB"
+		else
+			printf 'release_key_kind\t%s\n' "$(release_key_kind)"
+		fi
+		printf 'rustc\t%s\n' "$(rustc -V)"
+		printf 'cargo_deb\t%s\n' "$(cargo deb --version 2>/dev/null | head -n 1)"
+		printf 'node\t%s\n' "$(node -v)"
+		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	} > "$out/BUILD-INFO.tsv"
+	dirs="deb edge extension ui"
+	[ "$pair" != 1 ] || dirs="$dirs next"
+	# shellcheck disable=SC2086 # the directory list
+	(cd "$out" && find $dirs -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
+	record "manifest of SHA-256s (MANIFEST.sha256)" pass
+	say "artifacts of $(git rev-parse --short HEAD) in $out"
+}
+
+# The release keys the binaries are built to trust, read as the build reads them
+# (build-support/release_keys.rs, where a blank value counts as unset): `none`, or
+# `from-build-environment` (PICKET_RELEASE_PUB or PICKET_RELEASE_PUB_FILE). Pair mode's are
+# `test-run-only`.
+release_key_kind() {
+	if [ -n "$(printf '%s%s' "${PICKET_RELEASE_PUB:-}" "${PICKET_RELEASE_PUB_FILE:-}" | tr -d ' \t\n')" ]; then
+		echo from-build-environment
+	else
+		echo none
+	fi
+}
+
+# The edge release tarball of <version> from target/release, into <dir>.
+edge_release() { # version, dir
+	name="picket-edge-$1-$arch"
+	stagedir=$(mktemp -d)
+	mkdir -m 0755 "$stagedir/$name"
+	for b in picket-edge picket-edge-helper picket-edge-update; do
+		install -m 0755 "$tdir/$b" "$stagedir/$name/$b"
+	done
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$stagedir" -cf - "$name" |
+		gzip -n -9 > "$2/$name.tar.gz"
+	rm -rf "$stagedir"
+}
+
+# A release's signature as the release pipeline makes it: the trusted comment names its version
+# and architecture (core and the updater check both).
+sign_release() { # version, dir
+	t="$2/picket-edge-$1-$arch.tar.gz"
+	minisign -S -s "$keydir/release.key" -m "$t" -x "$t.minisig" -t "picket-edge $1 $arch" > /dev/null
+}
+
+# Reuse the four executables. The synthetic core package uses independent Cargo-deb staging.
+stamp_next() (
+	set -eu
+	staging=$(mktemp -d)
+	trap 'rm -rf "$staging"' EXIT
+	mkdir "$staging/release"
+	started=$(date +%s%N)
+	python3 "$root/scripts/stamp-package-version.py" "$1" "$tdir" "$staging/release" || return 1
+	stamped=$(date +%s%N)
+	for b in picket-core picket-edge picket-edge-helper picket-edge-update; do
+		got=$("$staging/release/$b" --version) || return 1
+		[ "$got" = "$b $1" ] || {
+			say "$b --version printed '$got', expected '$b $1'"
+			return 1
+		}
+	done
+	deb_start=$(date +%s%N)
+	CARGO_TARGET_DIR="$staging" cargo deb -p picket-core --no-build --locked \
+		--deb-version "$1-1" --strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols -o "$out/next/deb/" || return 1
+	deb_done=$(date +%s%N)
+	tdir="$staging/release"
+	edge_release "$1" "$out/next/edge" || return 1
+	printf 'Stamp only: %s ms; next .deb: %s ms; next edge tarball: %s ms; total: %s ms\n' \
+		"$(( (stamped - started) / 1000000 ))" "$(( (deb_done - deb_start) / 1000000 ))" \
+		"$(( ($(date +%s%N) - deb_done) / 1000000 ))" "$(( ($(date +%s%N) - started) / 1000000 ))"
+)
+
+# --- B: contents ---------------------------------------------------------------------------------
+
+# The same code: equal .text and .rodata (strip only removes symbols and debug sections).
+same_code() { # packaged, built
+	for sec in .text .rodata; do
+		objcopy -O binary --only-section="$sec" "$1" "$work/a$sec" &&
+			objcopy -O binary --only-section="$sec" "$2" "$work/b$sec" &&
+			[ -s "$work/a$sec" ] && cmp -s "$work/a$sec" "$work/b$sec" || return 1
+	done
+}
+
+dbgsym_matches() { # packaged binary
+	id=$(readelf -n "$1" | sed -n 's/.*Build ID: *\([0-9a-f]*\).*/\1/p' | head -n 1)
+	[ -n "$id" ] || return 1
+	set -- "$out"/deb/picket-core-dbgsym_*.ddeb
+	[ -f "$1" ] || return 1
+	rest=${id#??}
+	dpkg-deb -c "$1" | grep -q "\./usr/lib/debug/\.build-id/$(printf '%s' "$id" | cut -c1-2)/$rest\.debug\$"
+}
+
+deb_file() {
+	set -- "$out"/deb/picket-core_*.deb
+	[ -f "$1" ] || die "no picket-core .deb in $out/deb"
+	[ $# -eq 1 ] || die "more than one .deb in $out/deb"
+	printf '%s' "$1"
+}
+
+# A mode and owner in `dpkg-deb -c` output: "<mode> root/root (or 0/0) ... ./<path>".
+has_entry() { # listing, mode, path
+	grep -Eq "^$2 (root/root|0/0) .* \./$3\$" "$1"
+}
+
+contents() {
+	check "artifacts match the manifest" verify_manifest
+	deb=$(deb_file)
+	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	work=$(mktemp -d)
+	trap 'rm -rf "$work"; [ -z "${core_pid:-}" ] || kill "$core_pid" 2>/dev/null || true; write_summary' EXIT
+	dpkg-deb -I "$deb" > "$work/info"
+	dpkg-deb -c "$deb" > "$work/list"
+	check "control: picket-core $v, amd64, depends on adduser" sh -c "
+		grep -q '^ Package: picket-core\$' '$work/info' &&
+		grep -q '^ Version: $v' '$work/info' &&
+		grep -q '^ Architecture: amd64\$' '$work/info' &&
+		grep -q '^ Depends:.*adduser' '$work/info'"
+	# The glibc floor of the supported Debian (13, glibc 2.41): a .deb built on a newer distro
+	# would ask for a libc6 Debian 13 doesn't have.
+	check "libc6 dependency within Debian 13's glibc 2.41" sh -c "
+		need=\$(sed -n 's/.*libc6 (>= \([0-9.]*\)).*/\1/p' '$work/info')
+		[ -n \"\$need\" ] && dpkg --compare-versions \"\$need\" le 2.41"
+	check "binary: /usr/bin/picket-core, root 0755" has_entry "$work/list" '-rwxr-xr-x' 'usr/bin/picket-core'
+	check "data: README and firmware.json, root 0644" sh -c "
+		grep -Eq '^-rw-r--r-- (root/root|0/0) .* \./usr/share/picket-core/README.md\$' '$work/list' &&
+		grep -Eq '^-rw-r--r-- (root/root|0/0) .* \./usr/share/picket-core/firmware.json\$' '$work/list'"
+	check "units: picket-core.service and picket-core-init.service" sh -c "
+		grep -Eq '^-rw-r--r-- (root/root|0/0) .* \./(usr/)?lib/systemd/system/picket-core.service\$' '$work/list' &&
+		grep -Eq '^-rw-r--r-- (root/root|0/0) .* \./(usr/)?lib/systemd/system/picket-core-init.service\$' '$work/list'"
+	check "nothing outside /usr and /lib/systemd" sh -c "awk '{ print \$NF }' '$work/list' | grep -Ev '^\./(\$|usr/|lib/\$|lib/systemd/)' | { ! grep .; }"
+	mkdir "$work/root" "$work/control"
+	dpkg-deb -x "$deb" "$work/root"
+	dpkg-deb -e "$deb" "$work/control"
+	tdir=${CARGO_TARGET_DIR:-$root/target}/release
+	# The .deb ships the binary stripped and its debug symbols in the -dbgsym .ddeb (cargo-deb's
+	# dbgsym): stripping leaves the code alone, so the code sections must be the build's.
+	check "the packaged binary is the assembled one (same code)" same_code "$work/root/usr/bin/picket-core" "$tdir/picket-core"
+	check "the packaged binary is stripped" sh -c "! readelf -S --wide '$work/root/usr/bin/picket-core' | grep -Eq '\.debug_(info|line) '"
+	check "its debug symbols are in the -dbgsym .ddeb, by build ID" dbgsym_matches "$work/root/usr/bin/picket-core"
+	check "postinst creates the account and the data directory; enables the units" sh -c "
+		grep -q 'adduser --system' '$work/control/postinst' &&
+		grep -q 'install -d -o picket-core -g picket-core -m 0750 /var/lib/picket-core' '$work/control/postinst' &&
+		grep -q 'picket-core-init.service' '$work/control/postinst' &&
+		grep -q 'picket-core.service' '$work/control/postinst'"
+	check "postrm never deletes the data directory" sh -c "! grep -q 'rm .*/var/lib/picket-core' '$work/control/postrm'"
+	# Verified against this host's systemd, with ExecStart pointing at the extracted binary.
+	mkdir "$work/units"
+	for n in picket-core.service picket-core-init.service; do
+		u=$(find "$work/root" -name "$n" | head -n 1)
+		[ -n "$u" ] || die "$n isn't in the .deb"
+		sed "s#/usr/bin/picket-core#$work/root/usr/bin/picket-core#g" "$u" > "$work/units/$n"
+	done
+	check "units pass systemd-analyze verify" verify_units "$work/units/picket-core.service" "$work/units/picket-core-init.service"
+	check "extension archives match their .sha256" sh -c "cd '$out/extension' && sha256sum --check --strict --quiet ./*.sha256"
+
+	# The release binary must serve this UI, not the placeholder (which also answers 200).
+	data="$work/data"
+	web_port=$(free_port)
+	edge_port=$(free_port)
+	check "core init on an empty data directory" "$work/root/usr/bin/picket-core" init --data-dir "$data" \
+		--web-port "$web_port" --edge-port "$edge_port"
+	"$work/root/usr/bin/picket-core" run --data-dir "$data" > "$work/core.log" 2>&1 &
+	core_pid=$!
+	base="https://127.0.0.1:$web_port"
+	check "core answers on its web port" wait_http "$base/" 60
+	# The UI's files are public; the API needs a session (decision 0009).
+	check "the API refuses a request without a session" test "$(curl -ks -o /dev/null -w '%{http_code}' "$base/api/ui/v1/session")" = 401
+	check "sign in as admin (POST /api/ui/v1/session)" sign_in "$base" "$data/initial-password"
+	check "packaged download modules" check_modules download-modules "${PICKET_DOWNLOAD_IDS:-alphamountain_threat_1000 github http}"
+	check "packaged lookup modules" check_modules lookup-modules "${PICKET_LOOKUP_IDS:-dns http_json}"
+	ui="$out/ui/dist"
+	check "GET / is ui/dist/index.html" same_body "$base/" "$ui/index.html"
+	asset=$(cd "$ui" && find assets -type f -name '*.js' | LC_ALL=C sort | head -n 1)
+	[ -n "$asset" ] || die "no hashed script in ui/dist/assets"
+	check "GET /$asset is the built asset" same_body "$base/$asset" "$ui/$asset"
+	check "a missing asset is 404, not HTML" test "$(curl -ks -o /dev/null -w '%{http_code}' "$base/assets/missing-0000.js")" = 404
+	check "the UI API document is served to the session" sh -c "curl -ksf -b '$work/cookies' '$base/api/ui/v1/openapi.json' | grep -q '\"openapi\"'"
+	kill "$core_pid"
+	wait "$core_pid" 2>/dev/null || true
+	core_pid=""
+}
+
+check_modules() {
+	curl -ksf -b "$work/cookies" "$base/api/ui/v1/$1" -o "$work/modules.json" || return 1
+	python3 -c 'import json, sys; ids=sorted(m["id"] for m in json.load(open(sys.argv[1]))); print(ids); sys.exit(ids != sorted(sys.argv[2].split()))' "$work/modules.json" "$2"
+}
+
+# Clean means no complaint at all, not just exit 0 (verify exits 0 on some warnings).
+verify_units() {
+	SYSTEMD_LOG_LEVEL=warning systemd-analyze verify --man=no "$@" > "$work/verify" 2>&1
+	s=$?
+	cat "$work/verify" >&2
+	[ "$s" -eq 0 ] && [ ! -s "$work/verify" ]
+}
+
+free_port() {
+	python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+wait_http() { # url, seconds
+	i=0
+	while [ "$i" -lt "$2" ]; do
+		if curl -ks -o /dev/null --max-time 5 "$1"; then return 0; fi
+		i=$((i + 1))
+		sleep 1
+	done
+	return 1
+}
+
+same_body() { # url, file
+	curl -ksf --max-time 20 "$1" -o "$work/body" && cmp -s "$work/body" "$2"
+}
+
+# Signs in as admin with the first password (decision 0009: POST /api/ui/v1/session with
+# X-Picket-UI: 1), keeping the session cookie in $work/cookies, and checks the session answers.
+sign_in() { # base URL, password file
+	umask 077
+	as_root head -n 1 "$2" | python3 -c 'import json, sys; print(json.dumps({"user": "admin", "password": sys.stdin.read().strip()}))' > "$work/sign-in.json"
+	umask 022
+	curl -ksf --max-time 20 -c "$work/cookies" -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' \
+		--data-binary @"$work/sign-in.json" -o /dev/null "$1/api/ui/v1/session" || return 1
+	rm -f "$work/sign-in.json"
+	grep -q 'picket-session' "$work/cookies" &&
+		[ "$(curl -ks -b "$work/cookies" -o /dev/null -w '%{http_code}' "$1/api/ui/v1/session")" = 200 ]
+}
+
+# --- C: core lifecycle ---------------------------------------------------------------------------
+
+core_active() { as_root systemctl is-active --quiet picket-core.service; }
+
+wait_core() { # seconds
+	i=0
+	while [ "$i" -lt "$1" ]; do
+		if core_active && curl -ks -o /dev/null --max-time 5 "https://127.0.0.1:8443/"; then return 0; fi
+		i=$((i + 1))
+		sleep 1
+	done
+	return 1
+}
+
+mode_owner() { # path -> "<octal mode> <user>:<group>"
+	as_root stat -c '%a %U:%G' "$1"
+}
+
+apt_deb() { # apt-get arguments
+	as_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -y "$@"
+}
+
+core_lifecycle() {
+	require_disposable
+	check "artifacts match the manifest" verify_manifest
+	deb=$(deb_file)
+	work=$(mktemp -d)
+	evidence_units="picket-core.service picket-core-init.service"
+	evidence_paths="/var/lib/picket-core"
+	trap 'collect_evidence; rm -rf "$work"' EXIT
+	check "picket-core isn't installed yet" sh -c "! dpkg -s picket-core >/dev/null 2>&1 && ! getent passwd picket-core >/dev/null"
+	check "install the .deb" apt_deb install "$deb"
+	check "account picket-core: system, nologin, home /var/lib/picket-core" sh -c "
+		getent passwd picket-core | awk -F: '\$3 < 1000 && \$6 == \"/var/lib/picket-core\" && \$7 == \"/usr/sbin/nologin\" { ok = 1 } END { exit !ok }'"
+	check "data directory 0750 picket-core:picket-core" test "$(mode_owner /var/lib/picket-core)" = "750 picket-core:picket-core"
+	check "init ran once and core is active" wait_core 90
+	check "instance marker present" as_root test -f /var/lib/picket-core/.picket-core-instance
+	check "initial password 0600 picket-core" test "$(mode_owner /var/lib/picket-core/initial-password)" = "600 picket-core:picket-core"
+	check "the password never reached the journal" sh -c "
+		pw=\$($SUDO cat /var/lib/picket-core/initial-password | head -n 1)
+		[ -n \"\$pw\" ] && ! $SUDO journalctl --no-pager -b -u picket-core-init.service -u picket-core.service | grep -qF \"\$pw\""
+	check "both units enabled for boot" sh -c "systemctl is-enabled --quiet picket-core.service && systemctl is-enabled --quiet picket-core-init.service"
+	check "sign in with the first password" sign_in https://127.0.0.1:8443 /var/lib/picket-core/initial-password
+	check "the installed core serves the assembled UI" same_body https://127.0.0.1:8443/ "$out/ui/dist/index.html"
+	# The extension builds core serves (the release pipeline will put them in the .deb; until then
+	# they are placed where the package will put them).
+	as_root install -d -m 0755 /usr/share/picket-core/browser-extension
+	as_root install -m 0644 "$out"/extension/*.zip "$out"/extension/*.xpi /usr/share/picket-core/browser-extension/
+	as_root systemctl restart picket-core.service
+	check "core back after placing the extension builds" wait_core 60
+	xpi=$(basename "$(ls "$out"/extension/*.xpi)")
+	check "GET /browser-extension/$xpi is the packaged build" sh -c "curl -ksf 'https://127.0.0.1:8443/browser-extension/$xpi' | cmp -s - '$out/extension/$xpi'"
+
+	identity=$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core)
+	check "core identity readable" test -n "$identity"
+	pw_sum=$(as_root sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)
+	# Not a reboot: a CI runner can't reboot and keep the job. Both units are restarted in boot
+	# order here; a real reboot is checked separately by core-reboot.
+	as_root systemctl restart picket-core-init.service picket-core.service
+	check "restart (not a reboot): init's condition skipped it" test "$(systemctl show -P ConditionResult picket-core-init.service)" = no
+	check "restart: core answers" wait_core 60
+	check "restart: initial password unchanged" test "$(as_root sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)" = "$pw_sum"
+
+	check "reinstall the same .deb over itself" apt_deb install --reinstall "$deb"
+	check "reinstall: core answers" wait_core 60
+	check "reinstall: same identity" test "$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core 2>/dev/null || true)" = "$identity"
+
+	check "remove" apt_deb remove picket-core
+	check "remove: binary gone, data kept" sh -c "[ ! -e /usr/bin/picket-core ] && $SUDO test -f /var/lib/picket-core/.picket-core-instance"
+	check "purge" apt_deb purge picket-core
+	check "purge: data directory kept (postrm)" as_root test -f /var/lib/picket-core/.picket-core-instance
+	check "install again over the kept data" apt_deb install "$deb"
+	check "reinstall over kept data: core answers without a new init" wait_core 90
+	check "reinstall over kept data: same identity and password" sh -c "
+		[ \"\$($SUDO /usr/bin/picket-core identity --data-dir /var/lib/picket-core)\" = '$identity' ] &&
+		[ \"\$($SUDO sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)\" = '$pw_sum' ]"
+}
+
+# --- D: edge install -----------------------------------------------------------------------------
+
+edge_tarball() {
+	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	printf '%s' "$out/edge/picket-edge-$v-$arch.tar.gz"
+}
+
+# The units install writes on the debian platform.
+EDGE_UNITS="picket-accounts.service picket-edge-helper.service picket-edge.service picket-edge-update.service picket-edge-update.path"
+
+edge_preflight() {
+	for id in 880 881; do
+		if getent passwd "$id" >/dev/null || getent group "$id" >/dev/null; then
+			say "UID/GID $id is taken: $(getent passwd "$id") $(getent group "$id")"
+			return 1
+		fi
+	done
+	for name in picket picket-helper; do
+		if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null; then
+			say "the account or group $name exists already"
+			return 1
+		fi
+	done
+	[ ! -e /opt/picket/bin/current ]
+}
+
+# The helper's sets and matches (as scripts/helper-kernel-tests.sh loads them), best effort: a
+# module built into the kernel, or one already loaded, needs nothing.
+helper_modules() {
+	as_root modprobe -a ip_set ip_set_hash_ip ip_set_hash_net ip_set_hash_netnet xt_set nf_conntrack 2>/dev/null || true
+}
+
+# The release unpacked as root into a new directory under /tmp, as install requires: it copies
+# the binaries only from a directory that root owns and nobody else can change, up to `/`
+# (sticky /tmp passes). The directory is recorded in $rel_root for the stage's cleanup.
+unpack_release() {
+	rel_root=$(as_root mktemp -d)
+	as_root chmod 755 "$rel_root"
+	as_root tar --no-same-owner -xzf "$(edge_tarball)" -C "$rel_root"
+	printf '%s' "$rel_root/picket-edge-$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")-$arch"
+}
+
+edge_install() {
+	require_disposable
+	check "artifacts match the manifest" verify_manifest
+	work=$(mktemp -d)
+	evidence_units="$EDGE_UNITS"
+	[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || evidence_units="$evidence_units picket-e2-upstream.service"
+	evidence_paths="/opt/picket /etc/picket /var/lib/picket /var/lib/picket-helper /etc/systemd/system"
+	edge_core_pid=""
+	trap 'collect_evidence; [ -z "$edge_core_pid" ] || { kill "$edge_core_pid" 2>/dev/null || true; wait "$edge_core_pid" 2>/dev/null || true; };
+		[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || as_root systemctl stop picket-e2-upstream.service 2>/dev/null || true;
+		[ ! -f "$work/core.log" ] || [ ! -d "$out/evidence/$stage" ] || cp "$work/core.log" "$out/evidence/$stage/local-core.log" 2>/dev/null || true;
+		rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root"' EXIT
+	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
+	helper_modules
+	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	rel_key_kind=$(sed -n 's/^release_key_kind\t//p' "$out/BUILD-INFO.tsv")
+	rel_key=$(sed -n 's/^release_key\t//p' "$out/BUILD-INFO.tsv")
+	if [ "${PICKET_PACKAGES_REQUIRE_SIGNATURE:-}" = 1 ] || [ "$rel_key_kind" = test-run-only ] || [ -z "$rel_key_kind" ] || [ -f "$(edge_tarball).minisig" ] || [ -n "$rel_key" ]; then
+		[ -n "$rel_key" ] || die "missing release_key in $out/BUILD-INFO.tsv (signed release verification required)"
+		check "edge release signature verifies ($v, $arch)" verify_edge_signature "$(edge_tarball)" "$v" "$arch" "$rel_key"
+	fi
+	unpack_release >"$work/rel"
+	rel=$(cat "$work/rel")
+	check "install --platform debian" as_root "$rel/picket-edge-update" install --platform debian
+	check "binaries in /opt/picket/bin/$v, root 0755; current -> $v" sh -c "
+		for b in picket-edge picket-edge-helper picket-edge-update; do
+			[ \"\$(stat -c '%a %U:%G' /opt/picket/bin/$v/\$b)\" = '755 root:root' ] || exit 1
+			cmp -s /opt/picket/bin/$v/\$b '$rel'/\$b || exit 1
+		done
+		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ]"
+	check "accounts picket 880 and picket-helper 881" sh -c "
+		getent passwd picket | grep -q '^picket:x:880:880:' && getent passwd picket-helper | grep -q '^picket-helper:x:881:881:'"
+	check "directories: /var/lib/picket 0750 picket, /var/lib/picket-helper 0700 picket-helper, /etc/picket 0750 root:picket" sh -c "
+		[ \"\$(stat -c '%a %U:%G' /var/lib/picket)\" = '750 picket:picket' ] &&
+		[ \"\$($SUDO stat -c '%a %U:%G' /var/lib/picket-helper)\" = '700 picket-helper:picket-helper' ] &&
+		[ \"\$(stat -c '%a %U:%G' /etc/picket)\" = '750 root:picket' ]"
+	check "units on disk are what \`units\` prints" units_match
+	# shellcheck disable=SC2086 # the unit list
+	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $(command -v systemd-analyze) verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
+	check "helper, edge and update path active" wait_active 60 picket-edge-helper.service picket-edge.service picket-edge-update.path
+	edge_pid=$(systemctl show -P MainPID picket-edge.service)
+	stamp_before=$(edge_stamp)
+	check "a second install succeeds" as_root "$rel/picket-edge-update" install --platform debian
+	check "second install: no restart" test "$(systemctl show -P MainPID picket-edge.service)" = "$edge_pid"
+	check "second install: binaries and units untouched" test "$(edge_stamp)" = "$stamp_before"
+	if [ "${PICKET_PACKAGES_EDGE_DNS:-}" = 1 ]; then
+		edge_install_dns
+	fi
+}
+
+# Identity of what install manages: inode and mtime of the binaries and units.
+edge_stamp() {
+	# shellcheck disable=SC2086 # the unit list
+	(cd /etc/systemd/system && stat -c '%n %i %Y' $EDGE_UNITS) 2>/dev/null
+	stat -L -c '%n %i %Y' /opt/picket/bin/current/* 2>/dev/null
+}
+
+units_match() {
+	as_root /opt/picket/bin/current/picket-edge-update units --platform debian > "$work/units.json"
+	python3 - "$work/units.json" <<-'EOF'
+		import json, sys
+		units = json.load(open(sys.argv[1]))["units"]
+		bad = [n for n, text in units.items() if open("/etc/systemd/system/" + n).read() != text]
+		print("differ:", bad) if bad else None
+		sys.exit(1 if bad or not units else 0)
+	EOF
+}
+
+wait_active() { # seconds, units...
+	t=$1
+	shift
+	i=0
+	while [ "$i" -lt "$t" ]; do
+		if systemctl is-active --quiet "$@"; then return 0; fi
+		i=$((i + 1))
+		sleep 1
+	done
+	systemctl is-active "$@" >&2 || true
+	return 1
+}
+
+# --- E1: edge update -----------------------------------------------------------------------------
+
+next_version() { # X.Y.Z -> X.Y.(Z+1)
+	echo "$1" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }'
+}
+
+# Puts a release for <version> where the edge would, signed with the test key unless told
+# otherwise, and requests it as the edge does (pending.json, tmp -> rename, as picket).
+offer() { # version, request id, good|bad
+	ver=$1
+	dir=/var/lib/picket/releases/$ver
+	tar_name="picket-edge-$ver-$arch.tar.gz"
+	# The assembled binaries under another version: the updater's flow is the same, and the edge
+	# reports its own version, so readiness for <version> can never come.
+	stagedir=$(mktemp -d)
+	mkdir "$stagedir/picket-edge-$ver-$arch"
+	cp "$rel"/picket-edge* "$stagedir/picket-edge-$ver-$arch/"
+	tar -C "$stagedir" -czf "$work/$tar_name" "picket-edge-$ver-$arch"
+	rm -rf "$stagedir"
+	minisign -S -s "$work/test.key" -m "$work/$tar_name" -x "$work/$tar_name.minisig" \
+		-t "picket-edge $ver $arch" > /dev/null
+	if [ "$3" = bad ]; then
+		printf 'tampered' >> "$work/$tar_name"
+	fi
+	as_root install -d -o picket -g picket -m 0750 /var/lib/picket/releases "$dir"
+	as_root install -o picket -g picket -m 0640 "$work/$tar_name" "$work/$tar_name.minisig" "$dir/"
+	printf '{"version": "%s", "request_id": "%s"}\n' "$ver" "$2" > "$work/pending.json"
+	as_root install -o picket -g picket -m 0640 "$work/pending.json" /var/lib/picket/releases/.pending.json.tmp
+	as_root mv /var/lib/picket/releases/.pending.json.tmp /var/lib/picket/releases/pending.json
+}
+
+wait_result() { # request id, seconds -> the result JSON on stdout
+	i=0
+	while [ "$i" -lt "$2" ]; do
+		r=$(as_root cat /opt/picket/bin/update-result.json 2>/dev/null || true)
+		if printf '%s' "$r" | grep -q "\"request_id\": *\"$1\""; then
+			printf '%s' "$r"
+			return 0
+		fi
+		i=$((i + 2))
+		sleep 2
+	done
+	say "no result for $1 within $2 s"
+	return 1
+}
+
+field() { # json, key
+	printf '%s' "$1" | python3 -c "import json, sys; print(json.load(sys.stdin).get('$2', ''))"
+}
+
+expect_result() { # request id, seconds, outcome, stage
+	res=$(wait_result "$1" "$2") || return 1
+	say "result: $res"
+	[ "$(field "$res" outcome)" = "$3" ] && [ "$(field "$res" stage)" = "$4" ]
+}
+
+interrupted_result() {
+	res=$(wait_result e1-interrupted 400) || return 1
+	say "result after the interruption: $res"
+	[ "$(field "$res" outcome)" = failed ]
+}
+
+back_on_previous() {
+	[ "$(readlink /opt/picket/bin/current)" = "$v" ] &&
+		wait_active 60 picket-edge-helper.service picket-edge.service &&
+		! as_root test -e /var/lib/picket/releases/pending.json &&
+		! as_root test -e /opt/picket/bin/.units-prev
+}
+
+fast_e1_readiness() {
+	e1_dropin=/run/systemd/system/picket-edge-update.service.d/60-package-ci.conf
+	as_root install -d -m 0755 "$(dirname "$e1_dropin")" || return 1
+	printf '[Service]\nEnvironment=PICKET_PACKAGE_CI_FAST_READINESS=1\n' | as_root tee "$e1_dropin" >/dev/null || return 1
+	as_root systemctl daemon-reload
+}
+
+kill_interrupted_updater() {
+	pid=$(systemctl show -P MainPID picket-edge-update.service)
+	[ -n "$pid" ] && [ "$pid" != 0 ] || {
+		say "picket-edge-update.service was not running at kill (MainPID=${pid:-empty})"
+		return 1
+	}
+	as_root test -d /opt/picket/bin/.units-prev || {
+		say "snapshot /opt/picket/bin/.units-prev missing before kill"
+		return 1
+	}
+	as_root systemctl kill --signal=SIGKILL picket-edge-update.service
+}
+
+check_interrupted_recovery() { # cursor, version
+	as_root journalctl --sync || return 1
+	as_root journalctl -u picket-edge-update.service --after-cursor="$1" --no-pager -o cat |
+		grep -Fq "recovering from an interrupted update to $2"
+}
+
+edge_update() {
+	require_disposable
+	check "artifacts match the manifest" verify_manifest
+	[ -e /opt/picket/bin/current ] || die "no installed edge: run the edge-install stage first"
+	command -v minisign >/dev/null || die "needs minisign (apt-get install minisign)"
+	work=$(mktemp -d)
+	evidence_units="$EDGE_UNITS"
+	evidence_paths="/opt/picket /etc/picket /var/lib/picket"
+	trap 'collect_evidence; rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root";
+		if [ -n "${e1_dropin:-}" ]; then
+			as_root rm -f "$e1_dropin"
+			as_root systemctl daemon-reload
+		fi' EXIT
+	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	unpack_release >"$work/rel"
+	rel=$(cat "$work/rel")
+	vn=$(next_version "$v")
+
+	# A test key made for this run only, trusted through edge.json (root:picket 0640, which the
+	# edge can't write, so the updater takes its release_keys).
+	minisign -G -W -p "$work/test.pub" -s "$work/test.key" > /dev/null
+	key=$(sed -n 2p "$work/test.pub")
+	printf '{"release_keys": ["%s"]}\n' "$key" > "$work/edge.json"
+	as_root install -o root -g picket -m 0640 "$work/edge.json" /etc/picket/edge.json
+	check "install again with edge.json" as_root "$rel/picket-edge-update" install --platform debian
+	edge_pid=$(systemctl show -P MainPID picket-edge.service)
+
+	offer "$vn" e1-bad-signature bad
+	check "bad signature: refused at verify" expect_result e1-bad-signature 120 failed verify
+	check "bad signature: nothing changed" sh -c "
+		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ] && [ \"\$(systemctl show -P MainPID picket-edge.service)\" = '$edge_pid' ]"
+
+	if [ "${PICKET_PACKAGES_FAST_E1:-}" = 1 ]; then
+		check "use the package-CI readiness deadline for the deliberate failures" fast_e1_readiness
+	fi
+	offer "$vn" e1-readiness good
+	check "readiness never comes: failed at readiness" expect_result e1-readiness 300 failed readiness
+	if [ "${PICKET_PACKAGES_FAST_E1:-}" = 1 ]; then
+		check "the updater used the 20-second deadline" sh -c "
+			$SUDO journalctl -u picket-edge-update.service -b --no-pager -o cat |
+			grep -F \"didn't report ready within 20 s\" >/dev/null"
+	fi
+	check "readiness failure: rolled back to $v, services active" back_on_previous
+
+	interrupted_cursor=$(as_root journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
+	[ -n "$interrupted_cursor" ] || die "could not read journal cursor before interrupted update"
+	offer "$vn" e1-interrupted good
+	# Kill the run once it has switched bin/current, i.e. while it waits for readiness.
+	check "interrupted: the run reaches the switch" sh -c "
+		i=0; while [ \$i -lt 120 ]; do [ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] && exit 0; i=\$((i + 1)); sleep 1; done; exit 1"
+	check "interrupted: killed active updater holding the snapshot" kill_interrupted_updater
+	# pending.json is still there, so the path unit starts the next run, which recovers first.
+	check "interrupted: a later run recorded a failed outcome" interrupted_result
+	check "interrupted: a later run recovered from the snapshot" check_interrupted_recovery "$interrupted_cursor" "$vn"
+	check "interrupted: recovered to $v, services active" back_on_previous
+
+	# SSD absent: ssd_dir set, its parent not a mount point. Install warns and leaves it alone;
+	# the edge keeps running on the data disk.
+	printf '{"release_keys": ["%s"], "ssd_dir": "/mnt/picket-ssd/picket"}\n' "$key" > "$work/edge.json"
+	as_root install -o root -g picket -m 0640 "$work/edge.json" /etc/picket/edge.json
+	check "SSD absent: install succeeds and says so" sh -c "
+		$SUDO '$rel/picket-edge-update' install --platform debian > '$work/install-ssd.log' 2>&1 || exit 1
+		cat '$work/install-ssd.log' >&2; grep -q 'SSD:' '$work/install-ssd.log'"
+	check "SSD absent: no marker written, edge active" sh -c "
+		[ ! -e /mnt/picket-ssd/picket/.picket-ssd ] && systemctl is-active --quiet picket-edge.service"
+}
+
+# --- E2: core offline, core rollback --------------------------------------------------------------
+#
+# An enrolled edge with a policy (#166 comment, #184): an upstream group with a local resolver
+# that answers every name under e2.picket.example.org, so a known allowed name has a fixed answer, and a
+# known blocked name in the manual block feed. The answers to both are checked before and after
+# each transition. core-offline: core $v and edge $v; the edge loses core, core is stopped and
+# updated to $vn; core shows what it last knew; the edge reconnects and keeps its release until
+# the operator's update, whose success is the moment readiness must mean filtering. core-rollback:
+# core goes back to $v while the edge runs $vn; core offers $v and leaves the newer edge alone.
+
+E2_EDGE=e2-edge
+# High ports: 5353 (mDNS) and 5355 (LLMNR) may be taken on the runner.
+E2_LISTEN=127.0.0.1:15353
+E2_UPSTREAM_PORT=15399
+E2_UPSTREAM_LOG=/run/picket-e2-upstream.log
+CORE_BASE=https://127.0.0.1:8443
+
+e2() { PICKET_E2_BASE=$CORE_BASE PICKET_E2_COOKIES=$work/cookies python3 -I "$root/scripts/package-transitions.py" "$@"; }
+
+require_pair() {
+	vn=$(sed -n 's/^next_version\t//p' "$out/BUILD-INFO.tsv")
+	[ -n "$vn" ] || die "no adjacent release in $out: assemble with PICKET_PACKAGES_PAIR=1"
+	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+}
+
+next_deb() {
+	set -- "$out"/next/deb/picket-core_*.deb
+	[ -f "$1" ] || die "no next picket-core .deb in $out/next/deb"
+	printf '%s' "$1"
+}
+
+# Puts the signed edge release of <version> where core's package will put it (core.md §5; the
+# release pipeline will ship it in the .deb): core registers it at start.
+place_release() { # version, dir
+	as_root install -d -m 0755 /usr/share/picket-core/edge "/usr/share/picket-core/edge/$1"
+	as_root install -m 0644 "$2/picket-edge-$1-$arch.tar.gz" "$2/picket-edge-$1-$arch.tar.gz.minisig" \
+		"/usr/share/picket-core/edge/$1/"
+}
+
+# The local resolver, as a transient unit, so both stages and the edge reach the same one.
+e2_upstream() {
+	systemctl is-active --quiet picket-e2-upstream.service && return 0
+	as_root systemd-run --unit=picket-e2-upstream --collect "$(command -v python3)" -I "$root/scripts/package-transitions.py" \
+		upstream "$E2_UPSTREAM_PORT" "$E2_UPSTREAM_LOG" > /dev/null &&
+		wait_active 30 picket-e2-upstream.service
+}
+
+# The known allowed and blocked names, asked at the edge's listener (<when> names the moment).
+e2_answers() { # when
+	check "$1: a known allowed name is answered" e2 expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
+	check "$1: a known blocked name is blocked" e2 expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
+}
+
+never_forwarded_blocked() {
+	as_root test -r "$E2_UPSTREAM_LOG" || { say "upstream log $E2_UPSTREAM_LOG is missing or unreadable"; return 1; }
+	as_root grep -Fqx 'allowed.e2.picket.example.org' "$E2_UPSTREAM_LOG" || { say "upstream log $E2_UPSTREAM_LOG did not record allowed.e2.picket.example.org"; return 1; }
+	rc=0
+	as_root grep -Fqx 'blocked.e2.picket.example.org' "$E2_UPSTREAM_LOG" || rc=$?
+	[ "$rc" -eq 1 ]
+}
+
+# The edge can't reach core's edge port: new connections and the open session are reset.
+cut_rule() { # -I|-D, port
+	as_root iptables "$1" OUTPUT -p tcp -d 127.0.0.1 --dport "$2" -j REJECT --reject-with tcp-reset
+}
+cut_core() { cut_rule -I "$1"; }
+restore_core() { while cut_rule -D "$1" 2>/dev/null; do :; done; }
+
+core_offline() {
+	require_disposable
+	check "artifacts match the manifest" verify_manifest
+	require_pair
+	work=$(mktemp -d)
+	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service"
+	evidence_paths="/var/lib/picket-core /usr/share/picket-core /opt/picket /etc/picket /var/lib/picket"
+	edge_port=""
+	# collect_evidence first: it reads the stage's exit status from $?, which any command before
+	# it would replace.
+	trap 'collect_evidence; [ -z "$edge_port" ] || restore_core "$edge_port"; rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root"' EXIT
+	check "no core installed yet" sh -c "! dpkg -s picket-core >/dev/null 2>&1"
+	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
+	check "a local resolver for e2.picket.example.org on 127.0.0.1:$E2_UPSTREAM_PORT" e2_upstream
+
+	place_release "$v" "$out/edge"
+	check "install core $v" apt_deb install "$(deb_file)"
+	check "core $v answers" wait_core 90
+	check "sign in" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
+	edge_port=$(e2 edge-port) || die "core's edge port"
+	core_key=$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core) || die "core's identity"
+
+	# The edge release of this version, installed as D does, pointed at this core (edge.md §2).
+	helper_modules
+	unpack_release > "$work/rel"
+	rel=$(cat "$work/rel")
+	check "install edge $v" as_root "$rel/picket-edge-update" install --platform debian
+	printf '{"core_url": "https://127.0.0.1:%s", "core_key": "%s"}\n' "$edge_port" "$core_key" > "$work/edge.json"
+	as_root install -o root -g picket -m 0640 "$work/edge.json" /etc/picket/edge.json
+	as_root systemctl restart picket-edge.service
+	e2 enroll "$E2_EDGE" > "$work/edge-id" || die "the edge's key never showed up as pending"
+	record "the edge's key is pending at core; approved as $E2_EDGE" pass
+	edge=$(cat "$work/edge-id")
+	check "policy: local resolver group, listener $E2_LISTEN, blocked.e2.picket.example.org in manual block, automatic updates off" \
+		e2 policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN"
+	check "the edge runs core's config and bundles" e2 wait-applied "$edge" 300
+	e2_answers "core $v, edge $v"
+	check "core $v, edge $v: the same release" e2 versions "$edge" "$v" "$v" same none
+
+	# The edge loses core, which is then stopped and updated.
+	cut_core "$edge_port"
+	check "the edge cut off: core shows it offline" e2 wait-online "$edge" no 180
+	e2_answers "edge offline"
+	as_root systemctl stop picket-core.service
+	e2_answers "edge offline, core stopped"
+	place_release "$vn" "$out/next/edge"
+	check "core updated to $vn while the edge is offline" apt_deb install "$(next_deb)"
+	check "core $vn answers" wait_core 90
+	check "sign in to core $vn" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
+	check "edge offline: core $vn shows the edge's last reported release $v, update to $vn" \
+		e2 versions "$edge" "$vn" "$v" edge_older update
+	e2_answers "edge offline, core $vn"
+
+	# Back: the edge keeps its release and policy until the operator's update.
+	restore_core "$edge_port"
+	check "reconnected: the edge is online on $v" e2 wait-running "$edge" "$v" 180
+	check "reconnected: the edge runs core $vn's config" e2 wait-applied "$edge" 300
+	check "reconnected: the edge still runs $v; core offers $vn for the operator to update" sh -c "
+		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ] && ! $SUDO test -e /var/lib/picket/releases/pending.json"
+	check "reconnected: release state edge_older, next update" e2 versions "$edge" "$vn" "$v" edge_older update
+	e2_answers "reconnected, before the update"
+
+	req=$(e2 update "$edge") || die "the operator's update request"
+	check "the operator's update to $vn: success" expect_result "$req" 400 ok ""
+	# At the moment the updater reports success, not after the edge settles.
+	e2_answers "at the update's success"
+	check "updated: bin/current -> $vn, services active" sh -c "
+		[ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] && systemctl is-active --quiet picket-edge-helper.service picket-edge.service"
+	check "updated: the edge reports $vn" e2 wait-running "$edge" "$vn" 180
+	check "updated: release state same" e2 versions "$edge" "$vn" "$vn" same none
+	e2_answers "core $vn, edge $vn"
+	check "the local resolver was never asked the blocked name" never_forwarded_blocked
+}
+
+core_rollback() {
+	require_disposable
+	check "artifacts match the manifest" verify_manifest
+	require_pair
+	work=$(mktemp -d)
+	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service"
+	evidence_paths="/var/lib/picket-core /usr/share/picket-core /opt/picket /etc/picket /var/lib/picket"
+	trap 'collect_evidence; rm -rf "$work"' EXIT
+	check "after core-offline: core $vn installed, edge on $vn" sh -c "
+		[ \"\$(dpkg-query -W -f '\${source:Upstream-Version}' picket-core 2>/dev/null)\" = '$vn' ] && [ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ]"
+	check "the local resolver is running" e2_upstream
+	check "core $vn answers" wait_core 90
+	check "sign in" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
+	edge=$(e2 edge-id "$E2_EDGE") || die "no edge $E2_EDGE: run core-offline first"
+	check "before: the edge online on $vn" e2 wait-running "$edge" "$vn" 120
+	check "before: release state same" e2 versions "$edge" "$vn" "$vn" same none
+	e2_answers "core $vn, edge $vn"
+	edge_pid=$(systemctl show -P MainPID picket-edge.service)
+	result_before=$(as_root sha256sum /opt/picket/bin/update-result.json | cut -d' ' -f1)
+
+	# The release of $v is still where core's package puts it (core-offline placed it).
+	check "core rolled back to $v (the edge runs $vn)" apt_deb install --allow-downgrades "$(deb_file)"
+	check "core $v answers" wait_core 90
+	check "sign in to core $v" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
+	check "rolled back: the edge reconnects on $vn" e2 wait-running "$edge" "$vn" 180
+	check "rolled back: the edge runs core $v's config" e2 wait-applied "$edge" 300
+	check "rolled back: core $v offers $v; the edge's $vn is newer, a downgrade only on request" \
+		e2 versions "$edge" "$v" "$vn" edge_newer downgrade
+	check "rolled back: an ordinary update is refused as a downgrade" e2 update-refused "$edge"
+	check "rolled back: the edge was neither reinstalled nor restarted" sh -c "
+		[ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] &&
+		[ \"\$(systemctl show -P MainPID picket-edge.service)\" = '$edge_pid' ] &&
+		[ \"\$($SUDO sha256sum /opt/picket/bin/update-result.json | cut -d' ' -f1)\" = '$result_before' ] &&
+		! $SUDO test -e /var/lib/picket/releases/pending.json"
+	e2_answers "core $v, edge $vn"
+	check "the local resolver was never asked the blocked name" never_forwarded_blocked
+}
+
+# --- Shared release & readiness helpers -----------------------------------------------------------
+
+# Verifies <tarball>.minisig against <pubkey> and checks the trusted comment names <version> <arch>.
+verify_edge_signature() { # tarball, version, arch, pubkey
+	command -v minisign >/dev/null || { say "minisign not installed"; return 1; }
+	sig_pub=$(mktemp)
+	sig_out=$(mktemp)
+	printf 'untrusted comment: picket release key\n%s\n' "$4" > "$sig_pub"
+	if minisign -V -p "$sig_pub" -m "$1" -x "$1.minisig" > "$sig_out" 2>&1 &&
+		grep -Fqx "Trusted comment: picket-edge $2 $3" "$sig_out"; then
+		rm -f "$sig_pub" "$sig_out"
+		return 0
+	fi
+	cat "$sig_out" >&2
+	rm -f "$sig_pub" "$sig_out"
+	return 1
+}
+
+# Checks the built edge binaries match the expected ELF arch, glibc floor (<= 2.41) and NEEDED
+# allowlist (same checks as scripts/check-edge-aarch64.sh).
+check_edge_elf() { # dir, expected_arch
+	elf_dir=$1
+	elf_arch=$2
+	glibc_max=2.41
+	case "$elf_arch" in
+	aarch64)
+		elf_machine="b7 00"
+		needed_allowed="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-aarch64.so.1"
+		;;
+	x86_64)
+		elf_machine="3e 00"
+		needed_allowed="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-x86-64.so.2"
+		;;
+	*) die "check_edge_elf: unsupported arch $elf_arch" ;;
+	esac
+	objdump_bin=""
+	for cand in objdump llvm-objdump; do
+		if command -v "$cand" >/dev/null 2>&1; then
+			objdump_bin=$cand
+			break
+		fi
+	done
+	[ -n "$objdump_bin" ] || { say "no objdump on PATH"; return 1; }
+	for b in picket-edge picket-edge-helper picket-edge-update; do
+		p="$elf_dir/$b"
+		[ -f "$p" ] || { say "$b missing at $p"; return 1; }
+		hdr=$(od -An -tx1 -N20 "$p" | tr -s ' \n' ' ' | sed 's/^ //; s/ $//')
+		case "$hdr" in
+		"7f 45 4c 46 02 01 "*" $elf_machine") ;;
+		*) say "$b: not a 64-bit little-endian $elf_arch ELF (header: $hdr)"; return 1 ;;
+		esac
+		if ! t_out=$("$objdump_bin" -T "$p"); then
+			say "$b: $objdump_bin -T failed"
+			return 1
+		fi
+		glibc=$(printf '%s\n' "$t_out" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -u -V | tail -n 1)
+		if [ -z "$glibc" ]; then
+			say "$b: no GLIBC symbol versions found"
+			return 1
+		fi
+		if [ "$(printf '%s\n%s\n' "$glibc" "$glibc_max" | sort -V | tail -n 1)" != "$glibc_max" ]; then
+			say "$b: needs GLIBC_$glibc, above $glibc_max"
+			return 1
+		fi
+		if ! p_out=$("$objdump_bin" -p "$p"); then
+			say "$b: $objdump_bin -p failed"
+			return 1
+		fi
+		needed=$(printf '%s\n' "$p_out" | sed -n 's/^ *NEEDED *//p')
+		if [ -z "$needed" ]; then
+			say "$b: no NEEDED entries found by $objdump_bin -p"
+			return 1
+		fi
+		for lib in $needed; do
+			case " $needed_allowed " in
+			*" $lib "*) ;;
+			*) say "$b: unexpected NEEDED library $lib (allowed: $needed_allowed)"; return 1 ;;
+			esac
+		done
+	done
+}
+
+# Waits until <state.json> reports ready_version == <version>.
+wait_edge_ready() { # state_json_path, version, seconds
+	i=0
+	while [ "$i" -lt "$3" ]; do
+		got=$(as_root python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("ready_version") or "")
+except Exception:
+    pass
+' "$1" 2>/dev/null || true)
+		if [ "$got" = "$2" ]; then
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	say "ready_version in $1 did not become $2 within $3 s (last: ${got:-none})"
+	return 1
+}
+
+# Called from edge_install when PICKET_PACKAGES_EDGE_DNS=1: starts an ephemeral local core and stub
+# upstream resolver, enrolls the installed edge, pushes the test policy, checks state.json readiness
+# plus known allowed and blocked answers, then cleans up so edge-update can run afterwards.
+edge_install_dns() {
+	if [ -x "$out/core/picket-core" ]; then
+		core_bin="$out/core/picket-core"
+	else
+		deb=$(deb_file)
+		mkdir -p "$work/core-root"
+		dpkg-deb -x "$deb" "$work/core-root"
+		core_bin="$work/core-root/usr/bin/picket-core"
+	fi
+	as_root rm -f "$E2_UPSTREAM_LOG"
+	check "a local resolver for e2.picket.example.org on 127.0.0.1:$E2_UPSTREAM_PORT" e2_upstream
+	core_web_port=$(free_port)
+	core_edge_port=$(free_port)
+	check "local core init for edge DNS check" "$core_bin" init --data-dir "$work/core-data" \
+		--web-port "$core_web_port" --edge-port "$core_edge_port"
+	"$core_bin" run --data-dir "$work/core-data" > "$work/core.log" 2>&1 &
+	edge_core_pid=$!
+	local_core_base="https://127.0.0.1:$core_web_port"
+	check "local core answers on its web port" wait_http "$local_core_base/" 60
+	check "sign in to local core" sign_in "$local_core_base" "$work/core-data/initial-password"
+	core_key=$("$core_bin" identity --data-dir "$work/core-data") || die "local core identity"
+
+	printf '{"core_url": "https://127.0.0.1:%s", "core_key": "%s"}\n' "$core_edge_port" "$core_key" > "$work/edge-dns.json"
+	as_root install -o root -g picket -m 0640 "$work/edge-dns.json" /etc/picket/edge.json
+	as_root systemctl restart picket-edge.service
+	edge=$(PICKET_E2_BASE=$local_core_base PICKET_E2_COOKIES=$work/cookies python3 -I "$root/scripts/package-transitions.py" enroll "$E2_EDGE") ||
+		die "the edge's key never showed up as pending"
+	record "edge enrolled at local core" pass
+	check "policy: local resolver, listener $E2_LISTEN, blocked.e2.picket.example.org blocked" \
+		env PICKET_E2_BASE="$local_core_base" PICKET_E2_COOKIES="$work/cookies" \
+		python3 -I "$root/scripts/package-transitions.py" policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN"
+	check "edge runs core's config and bundles" \
+		env PICKET_E2_BASE="$local_core_base" PICKET_E2_COOKIES="$work/cookies" \
+		python3 -I "$root/scripts/package-transitions.py" wait-applied "$edge" 300
+	check "readiness: state.json reports ready_version $v" wait_edge_ready /var/lib/picket/state.json "$v" 60
+	check "known allowed name is answered" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
+	check "known blocked name is blocked" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
+	check "blocked name was never forwarded upstream" never_forwarded_blocked
+
+	kill "$edge_core_pid" 2>/dev/null || true
+	wait "$edge_core_pid" 2>/dev/null || true
+	edge_core_pid=""
+	as_root systemctl stop picket-e2-upstream.service 2>/dev/null || true
+	as_root rm -f "$E2_UPSTREAM_LOG" /etc/picket/edge.json
+}
+
+# --- A (edge / arm64): assemble-edge --------------------------------------------------------------
+#
+# Builds and signs the host-architecture edge release tarball with a throwaway run-only key (never
+# a release build), verifies the ELF arch, glibc floor and NEEDED allowlist, and builds the UI and
+# picket-core .deb in a separate cargo invocation (without unifying core's features into the edge
+# binaries) so edge-install DNS checks and core-reboot run against the workflow-built packages.
+
+assemble_edge() {
+	cd "$root"
+	dirty=no
+	if [ -n "$(git status --porcelain)" ]; then
+		[ "${PICKET_PACKAGES_ALLOW_DIRTY:-}" = 1 ] || die "uncommitted changes: commit them, or set PICKET_PACKAGES_ALLOW_DIRTY=1"
+		dirty=yes
+	fi
+	v=$(version)
+	check_safe_out_dir
+	[ "$(release_key_kind)" = none ] || die "assemble-edge builds test binaries that trust only a key made for the run: unset PICKET_RELEASE_PUB and PICKET_RELEASE_PUB_FILE"
+	case "$(printf '%s' "${PICKET_REQUIRE_RELEASE_KEYS:-}" | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')" in
+	'' | 0 | false) ;;
+	*) die "assemble-edge builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS" ;;
+	esac
+	command -v minisign >/dev/null || die "assemble-edge needs minisign (apt-get install minisign)"
+	rm -rf "$out"
+	mkdir -p "$out/deb" "$out/edge" "$out/ui"
+	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+	tdir=$CARGO_TARGET_DIR/release
+	epoch=$(git log -1 --format=%ct)
+	keydir=$(mktemp -d)
+	trap 'rm -rf "$keydir"; write_summary' EXIT
+	minisign -G -W -p "$keydir/release.pub" -s "$keydir/release.key" > /dev/null
+	PICKET_RELEASE_PUB=$(sed -n 2p "$keydir/release.pub")
+	export PICKET_RELEASE_PUB
+	unset PICKET_RELEASE_PUB_FILE
+	check "UI built (ui/dist)" sh -c 'cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build'
+	# One cargo invocation per binary so feature unification never compiles core's features into
+	# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper.
+	check "edge built ($arch, release)" cargo build --release --locked -p picket-edge
+	check "edge helper built ($arch, release)" cargo build --release --locked -p picket-edge-helper
+	check "edge updater built ($arch, release)" cargo build --release --locked -p picket-edge-update --features picket-edge-update/package-ci
+	check "edge binaries ($arch): ELF, glibc <= 2.41, NEEDED allowlist" check_edge_elf "$tdir" "$arch"
+	edge_release "$v" "$out/edge"
+	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
+	check "edge release $v ($arch) signed with the run's key" sign_release "$v" "$out/edge"
+	check "edge release $v ($arch) signature verifies" verify_edge_signature "$out/edge/picket-edge-$v-$arch.tar.gz" "$v" "$arch" "$PICKET_RELEASE_PUB"
+	rm -rf "$keydir"
+	# Separate cargo invocation for picket-core (with embedded UI) and its .deb for DNS and reboot checks.
+	check "picket-core built ($arch, release, UI embedded)" cargo build --release --locked -p picket-core
+	check "core .deb built ($arch)" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
+	cp -R ui/dist "$out/ui/dist"
+	{
+		printf 'commit\t%s\n' "$(git rev-parse HEAD)"
+		printf 'uncommitted_changes\t%s\n' "$dirty"
+		printf 'version\t%s\n' "$v"
+		printf 'arch\t%s\n' "$arch"
+		printf 'release_key_kind\ttest-run-only\n'
+		printf 'release_key\t%s\n' "$PICKET_RELEASE_PUB"
+		printf 'rustc\t%s\n' "$(rustc -V)"
+		printf 'cargo_deb\t%s\n' "$(cargo deb --version 2>/dev/null | head -n 1)"
+		printf 'node\t%s\n' "$(node -v)"
+		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	} > "$out/BUILD-INFO.tsv"
+	(cd "$out" && find deb edge ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
+	record "manifest of SHA-256s (MANIFEST.sha256)" pass
+	say "edge and core artifacts ($arch) of $(git rev-parse --short HEAD) in $out"
+}
+
+# --- C reboot: real reboot in a booted Debian 13 (trixie) systemd-nspawn container ----------------
+#
+# Boots a minimal Debian 13 (trixie) userspace from https://deb.debian.org/debian via
+# systemd-nspawn --boot on the host's kernel (on CI, Ubuntu's kernel — keep the shared host kernel
+# in mind when interpreting DNS and netfilter results). Stage B's static glibc floor check
+# (`libc6 <= 2.41`) and this runtime check answer different questions: B verifies binary symbol
+# ceilings at package time, while core-reboot exercises real Debian 13 userspace (`adduser`,
+# systemd 257, `systemd-sysusers`, `RequiresMountsFor`) across a reboot.
+#
+# Installs and initializes picket-core and an enrolled picket-edge on Boot 1, powers off cleanly,
+# moves /var/lib/picket-core and /var/lib/picket onto a separate ext4 filesystem mounted only by
+# static .mount units (triggered solely by RequiresMountsFor= after a deliberate 2-second delay),
+# removes picket and picket-helper from /etc/{passwd,shadow,group,gshadow}, and performs Boot 2.
+# Verifies host-to-guest diagnostic paths (`systemctl -M`, `systemd-run -M`, `journalctl --directory`),
+# boot ordering, RequiresMountsFor, picket-accounts recreation, permissions, core API/UI serving,
+# and edge DNS filtering after the real reboot.
+
+guest_run() {
+	as_root systemd-run -M "$machine" --wait --pipe --collect --quiet "$@"
+}
+
+guest_wait_core() { # seconds
+	i=0
+	while [ "$i" -lt "$1" ]; do
+		if as_root systemctl -M "$machine" is-active --quiet picket-core.service &&
+			guest_run curl -ks -o /dev/null --max-time 5 https://127.0.0.1:8443/; then
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	return 1
+}
+
+guest_sign_in() {
+	# shellcheck disable=SC2016 # expanded inside the guest shell
+	guest_run /bin/sh -c '
+		set -eu
+		umask 077
+		head -n 1 /var/lib/picket-core/initial-password |
+			python3 -c "import json, sys; print(json.dumps({\"user\": \"admin\", \"password\": sys.stdin.read().strip()}))" > /run/picket-sign-in.json
+		curl -ksf --max-time 20 -c /run/picket-cookies -H "X-Picket-UI: 1" -H "Content-Type: application/json" \
+			--data-binary @/run/picket-sign-in.json -o /dev/null https://127.0.0.1:8443/api/ui/v1/session
+		rm -f /run/picket-sign-in.json
+		umask 022
+		grep -q "picket-session" /run/picket-cookies &&
+			[ "$(curl -ks -b /run/picket-cookies -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 200 ]
+	'
+}
+
+guest_wait_edge_ready() { # version, seconds
+	i=0
+	while [ "$i" -lt "$2" ]; do
+		got=$(guest_run python3 -c '
+import json
+try:
+    print(json.load(open("/var/lib/picket/state.json")).get("ready_version") or "")
+except Exception:
+    pass
+' 2>/dev/null || true)
+		if [ "$got" = "$1" ]; then
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	say "guest ready_version did not become $1 within $2 s (last: ${got:-none})"
+	return 1
+}
+
+boot_reboot_guest() { # boot_number
+	console_log="$work/console-boot$1.log"
+	as_root systemctl reset-failed "$guest_unit.service" 2>/dev/null || true
+	as_root systemd-run --unit="$guest_unit" \
+		--property=Delegate=yes --property=TasksMax=infinity --property=KillMode=mixed \
+		--property=StandardInput=null \
+		--property="StandardOutput=file:$console_log" --property="StandardError=file:$console_log" \
+		systemd-nspawn --boot --directory="$rootfs" --machine="$machine" \
+		--private-network --capability=CAP_NET_ADMIN,CAP_NET_RAW \
+		--bind="$state_mnt:/srv/picket-state" --console=pipe --keep-unit > /dev/null
+	i=0
+	while [ "$i" -lt 90 ]; do
+		st=$(as_root systemctl -M "$machine" is-system-running 2>/dev/null || true)
+		case "$st" in
+		running | degraded)
+			say "guest boot $1 reached state: $st (${i}s)"
+			return 0
+			;;
+		esac
+		if ! as_root systemctl is-active --quiet "$guest_unit.service"; then
+			say "guest boot $1 unit exited early; console log:"
+			cat "$console_log" >&2 || true
+			return 1
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	say "guest boot $1 timed out waiting for systemd"
+	return 1
+}
+
+poweroff_reboot_guest() {
+	as_root systemctl -M "$machine" poweroff || return 1
+	i=0
+	while [ "$i" -lt 60 ]; do
+		if ! as_root systemctl is-active --quiet "$guest_unit.service"; then
+			break
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	if as_root systemctl is-active --quiet "$guest_unit.service"; then
+		say "guest did not power off within 60 s"
+		return 1
+	fi
+	unit_result=$(as_root systemctl show -P Result "$guest_unit.service" 2>/dev/null || true)
+	if [ "$unit_result" != success ]; then
+		say "guest exited with Result=${unit_result:-unknown} instead of success"
+		return 1
+	fi
+	i=0
+	while [ "$i" -lt 30 ]; do
+		if ! as_root machinectl show "$machine" >/dev/null 2>&1; then
+			break
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	if as_root machinectl show "$machine" >/dev/null 2>&1; then
+		say "guest machine $machine remained registered after poweroff"
+		return 1
+	fi
+	as_root systemctl reset-failed "$guest_unit.service" 2>/dev/null || true
+}
+
+# shellcheck disable=SC2329 # run by the EXIT trap
+collect_reboot_evidence() {
+	status=${1:-$?}
+	write_summary || true
+	[ "$status" -ne 0 ] || return 0
+	ev="$out/evidence/$stage"
+	mkdir -p "$ev" || {
+		say "warning: could not create evidence directory $ev"
+		return 1
+	}
+	for f in "$work/mmdebstrap.log" "$work/console-boot1.log" "$work/console-boot2.log"; do
+		[ ! -f "$f" ] || cp "$f" "$ev/$(basename "$f")" 2>/dev/null || true
+	done
+	as_root systemctl status --no-pager --full "$guest_unit.service" > "$ev/host-guest-unit.txt" 2>&1 || true
+	if [ -d "$rootfs/var/log/journal" ]; then
+		as_root journalctl --directory="$rootfs/var/log/journal" --list-boots --no-pager > "$ev/journal-boots.txt" 2>&1 || true
+		as_root journalctl --directory="$rootfs/var/log/journal" --no-pager -b 0 > "$ev/journal-boot-current.txt" 2>&1 || true
+		as_root journalctl --directory="$rootfs/var/log/journal" --no-pager -b -1 > "$ev/journal-boot-prev.txt" 2>&1 || true
+	fi
+	if as_root machinectl show "$machine" >/dev/null 2>&1; then
+		as_root systemctl -M "$machine" --failed --no-pager > "$ev/guest-failed.txt" 2>&1 || true
+		for u in "$core_mount_unit" "$edge_mount_unit" picket-core-init.service picket-core.service \
+			picket-accounts.service picket-edge-helper.service picket-edge.service \
+			picket-edge-update.path picket-edge-update.service test-mount-delay.service test-e2-upstream.service; do
+			safe=$(printf '%s' "$u" | tr '\\/' '__')
+			as_root systemctl -M "$machine" status --no-pager --full "$u" > "$ev/status-$safe.txt" 2>&1 || true
+			as_root systemctl -M "$machine" show "$u" > "$ev/show-$safe.txt" 2>&1 || true
+		done
+		guest_run findmnt > "$ev/guest-findmnt.txt" 2>&1 || true
+		# shellcheck disable=SC2016 # expanded inside the guest shell
+		guest_run /bin/sh -c 'for p in /var/lib/picket-core /var/lib/picket /var/lib/picket-helper /etc/picket /opt/picket /etc/systemd/system; do echo "=== $p ==="; ls -laR "$p" 2>&1 || true; done' > "$ev/guest-files.txt" 2>&1 || true
+		guest_run /bin/sh -c 'grep -E "^picket" /etc/passwd /etc/group 2>&1 || true' > "$ev/guest-accounts.txt" 2>&1 || true
+	else
+		as_root ls -laR "$state_mnt" "$rootfs/var/lib/picket-core" "$rootfs/var/lib/picket" \
+			"$rootfs/etc/picket" "$rootfs/opt/picket" > "$ev/rootfs-files.txt" 2>&1 || true
+	fi
+	as_root chown -R "$(id -u):$(id -g)" "$ev" 2>/dev/null || true
+	say "evidence in $ev"
+}
+
+# shellcheck disable=SC2329 # run by the EXIT trap
+cleanup_reboot_guest() {
+	as_root systemctl stop "$guest_unit.service" 2>/dev/null || true
+	as_root machinectl terminate "$machine" 2>/dev/null || true
+	as_root systemctl reset-failed "$guest_unit.service" 2>/dev/null || true
+	if [ -n "${state_mnt:-}" ] && mountpoint -q "$state_mnt" 2>/dev/null && ! as_root umount "$state_mnt" 2>/dev/null; then
+		say "warning: $state_mnt is still mounted; keeping $work for inspection"
+	else
+		as_root rm -rf --one-file-system "$work" 2>/dev/null || true
+	fi
+}
+
+prepare_reboot_rootfs() {
+	bs_start=$(date +%s)
+	reboot_bootstrap_attempts=0
+	bs_ok=0
+	for delay in 0 5 15; do
+		if [ "$delay" -gt 0 ]; then
+			say "Debian 13 (trixie) bootstrap attempt $reboot_bootstrap_attempts failed; retrying in ${delay}s"
+			sleep "$delay"
+		fi
+		reboot_bootstrap_attempts=$((reboot_bootstrap_attempts + 1))
+		as_root rm -rf --one-file-system "$rootfs" || return 1
+		# Noble's debian-archive-keyring (2023.4ubuntu1) predates trixie's own keys; verification
+		# passes because Debian also signs trixie with the bookworm key. When that stops, mmdebstrap
+		# fails to verify the Release file and the bootstrap fails closed: install a newer keyring.
+		if as_root env DEBIAN_FRONTEND=noninteractive setsid -w mmdebstrap --variant=minbase --components=main \
+			--keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+			--include=apt,systemd,systemd-sysv,dbus,adduser,ca-certificates,curl,python3,iproute2,iptables,ipset,util-linux,mount \
+			trixie "$rootfs" https://deb.debian.org/debian < /dev/null > "$work/mmdebstrap.log" 2>&1; then
+			bs_ok=1
+			break
+		fi
+		tail -n 30 "$work/mmdebstrap.log" >&2 || true
+	done
+	reboot_bootstrap_secs=$(( $(date +%s) - bs_start ))
+	[ "$bs_ok" -eq 1 ] || return 1
+	as_root install -d -m 0755 "$rootfs/var/log/journal" "$rootfs/etc/systemd/journald.conf.d" \
+		"$rootfs/etc/systemd/system/multi-user.target.wants" "$rootfs/srv/picket-state" || return 1
+	as_root install -d -m 0700 "$rootfs/root" || return 1
+	as_root install -d -m 0755 "$rootfs/root/picket-check" "$rootfs/root/picket-check/edge-rel" || return 1
+	printf '[Journal]\nStorage=persistent\n' | as_root tee "$rootfs/etc/systemd/journald.conf.d/10-persistent.conf" >/dev/null || return 1
+	as_root install -m 0644 "$deb" "$rootfs/root/picket-check/picket-core.deb" || return 1
+	as_root tar --no-same-owner -xzf "$(edge_tarball)" -C "$rootfs/root/picket-check/edge-rel" || return 1
+	as_root chmod -R go-w "$rootfs/root/picket-check/edge-rel" || return 1
+	as_root cp -R "$out/ui/dist" "$rootfs/root/picket-check/ui-dist" || return 1
+	as_root install -m 0755 "$root/scripts/package-transitions.py" "$rootfs/root/picket-check/package-transitions.py" || return 1
+	# Persistent stub upstream resolver unit (named without the picket- prefix so the updater never retires it).
+	cat <<EOF | as_root tee "$rootfs/etc/systemd/system/test-e2-upstream.service" >/dev/null || return 1
+[Unit]
+Description=Test stub DNS upstream for package reboot check
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /root/picket-check/package-transitions.py upstream $E2_UPSTREAM_PORT $E2_UPSTREAM_LOG
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	as_root ln -sf /etc/systemd/system/test-e2-upstream.service \
+		"$rootfs/etc/systemd/system/multi-user.target.wants/test-e2-upstream.service" || return 1
+}
+
+prepare_reboot_second_boot() {
+	# Move initialized core and edge state onto the separate ext4 filesystem, preserving numeric
+	# ownership and modes, and leave empty root-owned mountpoints in the container rootfs.
+	# Explicit error checks: `check` invokes this inside an OR-list where `set -e` is inactive.
+	as_root cp -a "$rootfs/var/lib/picket-core" "$state_mnt/core" || return 1
+	as_root cp -a "$rootfs/var/lib/picket" "$state_mnt/edge" || return 1
+	as_root rm -rf "$rootfs/var/lib/picket-core" "$rootfs/var/lib/picket" || return 1
+	as_root install -d -m 0755 "$rootfs/var/lib/picket-core" "$rootfs/var/lib/picket" || return 1
+
+	# Deliberate 2-second mount delay (DefaultDependencies=no avoids any ordering cycle with
+	# local-fs.target / sysinit.target).
+	cat <<'EOF' | as_root tee "$rootfs/etc/systemd/system/test-mount-delay.service" >/dev/null || return 1
+[Unit]
+Description=Delay separate state mounts to prove RequiresMountsFor ordering
+DefaultDependencies=no
+After=local-fs-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sleep 2
+EOF
+
+	# Static .mount units (no [Install], not wanted by local-fs.target): only RequiresMountsFor=
+	# in the picket units can pull them in during boot.
+	cat <<'EOF' | as_root tee "$rootfs/etc/systemd/system/$core_mount_unit" >/dev/null || return 1
+[Unit]
+Description=Separate ext4 state mount for picket-core
+After=test-mount-delay.service
+Wants=test-mount-delay.service
+
+[Mount]
+What=/srv/picket-state/core
+Where=/var/lib/picket-core
+Type=none
+Options=bind
+EOF
+
+	cat <<'EOF' | as_root tee "$rootfs/etc/systemd/system/$edge_mount_unit" >/dev/null || return 1
+[Unit]
+Description=Separate ext4 state mount for picket-edge
+After=test-mount-delay.service
+Wants=test-mount-delay.service
+
+[Mount]
+What=/srv/picket-state/edge
+Where=/var/lib/picket
+Type=none
+Options=bind
+EOF
+
+	# Remove picket and picket-helper from /etc/{passwd,shadow,group,gshadow} so Boot 2 proves
+	# picket-accounts.service recreates them from /etc/picket/sysusers.conf before the edge units start.
+	as_root python3 -I - "$rootfs" <<-'EOF'
+		import os, sys
+		rootfs = sys.argv[1]
+		drop = {"picket", "picket-helper"}
+		for fname in ("passwd", "shadow", "group", "gshadow"):
+		    p = os.path.join(rootfs, "etc", fname)
+		    if not os.path.exists(p):
+		        continue
+		    st = os.stat(p)
+		    with open(p, "r", encoding="utf-8") as f:
+		        lines = [ln for ln in f if ln.split(":", 1)[0] not in drop]
+		    tmp = p + ".tmp"
+		    with open(tmp, "w", encoding="utf-8") as f:
+		        f.writelines(lines)
+		    os.chown(tmp, st.st_uid, st.st_gid)
+		    os.chmod(tmp, st.st_mode & 0o7777)
+		    os.replace(tmp, p)
+	EOF
+}
+
+verify_reboot_mounts_and_order() { # mode: mounts | order
+	as_root python3 -I - "$1" "$machine" "$core_mount_unit" "$edge_mount_unit" <<-'EOF'
+		import shlex, subprocess, sys
+
+		mode, machine, core_mount, edge_mount = sys.argv[1:5]
+
+		def show(unit):
+		    out = subprocess.check_output(
+		        ["systemctl", "-M", machine, "show", unit], text=True
+		    )
+		    props = {}
+		    for line in out.splitlines():
+		        if "=" in line:
+		            k, v = line.split("=", 1)
+		            props[k] = v
+		    return props
+
+		def words(val):
+		    try:
+		        return shlex.split(val)
+		    except ValueError:
+		        return val.split()
+
+		def ts(props, key):
+		    val = int(props.get(key, "0") or "0")
+		    assert val > 0, f"{props.get('Id')}: {key} was {val}, expected > 0"
+		    return val
+
+		cm = show(core_mount)
+		em = show(edge_mount)
+		c_init = show("picket-core-init.service")
+		core = show("picket-core.service")
+		acct = show("picket-accounts.service")
+		helper = show("picket-edge-helper.service")
+		edge = show("picket-edge.service")
+		upath = show("picket-edge-update.path")
+
+		if mode == "mounts":
+		    for m, name in ((cm, core_mount), (em, edge_mount)):
+		        assert m.get("ActiveState") == "active", f"{name} ActiveState={m.get('ActiveState')}"
+		        assert m.get("SubState") == "mounted", f"{name} SubState={m.get('SubState')}"
+		        assert m.get("UnitFileState") == "static", f"{name} UnitFileState={m.get('UnitFileState')}"
+		        assert "local-fs.target" not in words(m.get("WantedBy", "")), f"{name} WantedBy={m.get('WantedBy')}"
+		    for u, mname, path in (
+		        (c_init, core_mount, "/var/lib/picket-core"),
+		        (core, core_mount, "/var/lib/picket-core"),
+		        (acct, edge_mount, "/var/lib/picket"),
+		        (helper, edge_mount, "/var/lib/picket"),
+		        (edge, edge_mount, "/var/lib/picket"),
+		        (upath, edge_mount, "/var/lib/picket"),
+		    ):
+		        uid = u.get("Id")
+		        assert path in words(u.get("RequiresMountsFor", "")), f"{uid}: RequiresMountsFor={u.get('RequiresMountsFor')}"
+		        assert mname in words(u.get("Requires", "")), f"{uid}: {mname} not in Requires={u.get('Requires')}"
+		        assert mname in words(u.get("After", "")), f"{uid}: {mname} not in After={u.get('After')}"
+		    # Confirm separate ext4 filesystem inside guest (distinct st_dev from /).
+		    guest_mount_check = "\n".join([
+		        "import os, subprocess",
+		        "root_dev = os.stat('/').st_dev",
+		        "for p in ('/var/lib/picket-core', '/var/lib/picket'):",
+		        "    assert os.stat(p).st_dev != root_dev, f'{p} shares device with /'",
+		        "    fs = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', p], text=True).strip()",
+		        "    assert fs == 'ext4', f'{p} fstype={fs}'",
+		    ])
+		    subprocess.check_call([
+		        "systemd-run", "-M", machine, "--wait", "--pipe", "--collect", "--quiet",
+		        "python3", "-c", guest_mount_check,
+		    ])
+		    # Timestamps: mounts finished before the units that depend on them.
+		    cm_done = ts(cm, "ActiveEnterTimestampMonotonic")
+		    em_done = ts(em, "ActiveEnterTimestampMonotonic")
+		    c_init_cond = ts(c_init, "ConditionTimestampMonotonic")
+		    core_start = ts(core, "ExecMainStartTimestampMonotonic")
+		    acct_start = ts(acct, "ExecMainStartTimestampMonotonic")
+		    helper_start = ts(helper, "ExecMainStartTimestampMonotonic")
+		    edge_start = ts(edge, "ExecMainStartTimestampMonotonic")
+		    assert cm_done <= c_init_cond, f"core mount ({cm_done}) after core-init condition ({c_init_cond})"
+		    assert cm_done <= core_start, f"core mount ({cm_done}) after core start ({core_start})"
+		    assert em_done <= acct_start, f"edge mount ({em_done}) after picket-accounts ({acct_start})"
+		    assert em_done <= helper_start, f"edge mount ({em_done}) after helper ({helper_start})"
+		    assert em_done <= edge_start, f"edge mount ({em_done}) after edge ({edge_start})"
+		elif mode == "order":
+		    # picket-core-init skipped on second boot; picket-core active after it.
+		    assert c_init.get("ConditionResult") == "no", f"core-init ConditionResult={c_init.get('ConditionResult')}"
+		    assert c_init.get("ExecMainPID") == "0", f"core-init ExecMainPID={c_init.get('ExecMainPID')}"
+		    assert c_init.get("Result") == "success", f"core-init Result={c_init.get('Result')}"
+		    assert core.get("ActiveState") == "active" and core.get("SubState") == "running", \
+		        f"core state={core.get('ActiveState')}/{core.get('SubState')}"
+		    c_init_cond = ts(c_init, "ConditionTimestampMonotonic")
+		    core_start = ts(core, "ExecMainStartTimestampMonotonic")
+		    assert c_init_cond <= core_start, f"core-init ({c_init_cond}) after core ({core_start})"
+		    # picket-accounts ran and finished before helper and edge; helper ready before edge.
+		    assert acct.get("ActiveState") == "active" and acct.get("SubState") == "exited", \
+		        f"picket-accounts state={acct.get('ActiveState')}/{acct.get('SubState')}"
+		    assert acct.get("Result") == "success", f"picket-accounts Result={acct.get('Result')}"
+		    assert helper.get("ActiveState") == "active" and helper.get("SubState") == "running", \
+		        f"helper state={helper.get('ActiveState')}/{helper.get('SubState')}"
+		    assert edge.get("ActiveState") == "active" and edge.get("SubState") == "running", \
+		        f"edge state={edge.get('ActiveState')}/{edge.get('SubState')}"
+		    assert upath.get("ActiveState") == "active", f"update.path state={upath.get('ActiveState')}"
+		    acct_done = ts(acct, "ActiveEnterTimestampMonotonic")
+		    helper_start = ts(helper, "ExecMainStartTimestampMonotonic")
+		    helper_done = ts(helper, "ActiveEnterTimestampMonotonic")
+		    edge_start = ts(edge, "ExecMainStartTimestampMonotonic")
+		    assert acct_done <= helper_start, f"picket-accounts ({acct_done}) after helper start ({helper_start})"
+		    assert acct_done <= edge_start, f"picket-accounts ({acct_done}) after edge start ({edge_start})"
+		    assert helper_done <= edge_start, f"helper ready ({helper_done}) after edge start ({edge_start})"
+		else:
+		    raise SystemExit(f"unknown mode: {mode}")
+	EOF
+}
+
+verify_reboot_host_control() {
+	unit_id=$(as_root systemctl -M "$machine" show -P Id picket-core.service) || return 1
+	[ "$unit_id" = picket-core.service ] || { say "systemctl -M returned Id=${unit_id:-empty}"; return 1; }
+	# shellcheck disable=SC2016 # expanded inside the guest shell
+	guest_os=$(guest_run /bin/sh -c 'id=$(sed -n "s/^ID=//p" /etc/os-release | tr -d "\""); cn=$(sed -n "s/^VERSION_CODENAME=//p" /etc/os-release | tr -d "\""); printf "%s:%s\n" "$id" "$cn"') || return 1
+	[ "$guest_os" = "debian:trixie" ] || { say "expected guest OS debian:trixie, got ${guest_os:-empty}"; return 1; }
+}
+
+verify_reboot_journal_read() {
+	marker="picket-reboot-journal-marker-$boot2_id"
+	guest_run /bin/sh -c "printf '%s\n' '$marker' | systemd-cat -t picket-reboot-probe && journalctl --flush && journalctl --sync" || return 1
+	as_root journalctl --directory="$rootfs/var/log/journal" --no-pager -b 0 -t picket-reboot-probe | grep -Fq "$marker" || {
+		say "host journalctl --directory did not return guest marker $marker"
+		return 1
+	}
+	boots=$(as_root journalctl --directory="$rootfs/var/log/journal" --list-boots --no-pager | grep -Ec '^[[:space:]]*-?[0-9]+[[:space:]]+[0-9a-f]{32}')
+	[ "$boots" -ge 2 ] || { say "expected >= 2 boots in persistent journal, found $boots"; return 1; }
+}
+
+core_reboot() {
+	require_disposable
+	check "artifacts match the manifest" verify_manifest
+	command -v systemd-nspawn >/dev/null || die "core-reboot needs systemd-nspawn (apt-get install systemd-container)"
+	command -v mmdebstrap >/dev/null || die "core-reboot needs mmdebstrap (apt-get install mmdebstrap)"
+	command -v mkfs.ext4 >/dev/null || die "core-reboot needs mkfs.ext4 (apt-get install e2fsprogs)"
+	[ -r /usr/share/keyrings/debian-archive-keyring.gpg ] || die "core-reboot needs debian-archive-keyring (apt-get install debian-archive-keyring)"
+	deb=$(deb_file)
+	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	work=$(mktemp -d /tmp/picket-reboot.XXXXXX)
+	chmod 0700 "$work"
+	rootfs="$work/rootfs"
+	state_img="$work/state.img"
+	state_mnt="$work/state-mnt"
+	machine="picket-reboot-$$"
+	guest_unit="picket-reboot-$$"
+	core_mount_unit=$(systemd-escape --path --suffix=mount /var/lib/picket-core)
+	edge_mount_unit=$(systemd-escape --path --suffix=mount /var/lib/picket)
+	summary_note="Guest: Debian 13 (\`trixie\`, \`$arch\`) userspace booted via \`systemd-nspawn --boot\` on the host's Ubuntu kernel (\`$(uname -r)\`); keep the shared host kernel in mind when reading DNS and netfilter results. Stage B's static glibc floor check (\`libc6 <= 2.41\`) and this runtime check answer different questions: Stage B checks the .deb's declared dependency floor (\`Depends: libc6 (>= X)\` against 2.41) at package time, while \`core-reboot\` exercises real Debian 13 userspace (\`adduser\`, systemd 257, \`systemd-sysusers\`, \`RequiresMountsFor\`) across a reboot."
+	# collect_reboot_evidence first: capture the stage's exit status before cleanup, and run cleanup even if evidence collection fails.
+	trap 'rc=$?; collect_reboot_evidence "$rc" || true; cleanup_reboot_guest' EXIT
+
+	helper_modules
+	as_root systemctl start systemd-machined.service
+	current_check="bootstrap Debian 13 (trixie) rootfs"
+	say "== $current_check"
+	prepare_reboot_rootfs || die "$current_check"
+	record "bootstrap Debian 13 (trixie) rootfs (${reboot_bootstrap_secs}s, attempt ${reboot_bootstrap_attempts}/3)" pass
+	current_check=""
+	summary_note="$summary_note Bootstrap: ${reboot_bootstrap_secs}s (attempt ${reboot_bootstrap_attempts}/3)."
+	(
+		umask 077
+		truncate -s 256M "$state_img"
+	)
+	chmod 0600 "$state_img"
+	mkfs.ext4 -q "$state_img"
+	mkdir -p "$state_mnt"
+	check "mount separate ext4 filesystem for persistent state" as_root mount -o loop "$state_img" "$state_mnt"
+
+	# --- Boot 1: fresh install, initialization, edge enrollment & policy ---
+	check "boot 1: container booted with systemd" boot_reboot_guest 1
+	boot1_id=$(guest_run cat /proc/sys/kernel/random/boot_id)
+	check "boot 1: install picket-core .deb" guest_run env DEBIAN_FRONTEND=noninteractive apt-get install -y /root/picket-check/picket-core.deb
+	check "boot 1: core initialized and active" guest_wait_core 90
+	# shellcheck disable=SC2016 # expanded inside the guest shell
+	check "boot 1: init ran and created instance marker and password" guest_run /bin/sh -c '
+		[ "$(systemctl show -P ConditionResult picket-core-init.service)" = yes ] &&
+		test -f /var/lib/picket-core/.picket-core-instance &&
+		[ "$(stat -c "%a %U:%G" /var/lib/picket-core/initial-password)" = "600 picket-core:picket-core" ]'
+	identity=$(guest_run /usr/bin/picket-core identity --data-dir /var/lib/picket-core)
+	pw_sum=$(guest_run /bin/sh -c 'sha256sum /var/lib/picket-core/initial-password | cut -d" " -f1')
+	check "boot 1: sign in to core" guest_sign_in
+	edge_port=$(guest_run env PICKET_E2_BASE="$CORE_BASE" PICKET_E2_COOKIES=/run/picket-cookies \
+		python3 -I /root/picket-check/package-transitions.py edge-port) || die "guest core edge port"
+	check "boot 1: install edge release on debian platform" \
+		guest_run "/root/picket-check/edge-rel/picket-edge-$v-$arch/picket-edge-update" install --platform debian
+	guest_run /bin/sh -c "
+		printf '{\"core_url\": \"https://127.0.0.1:%s\", \"core_key\": \"%s\"}\n' '$edge_port' '$identity' > /run/edge.json
+		install -o root -g picket -m 0640 /run/edge.json /etc/picket/edge.json
+		rm -f /run/edge.json
+		systemctl restart picket-edge.service"
+	edge_id=$(guest_run env PICKET_E2_BASE="$CORE_BASE" PICKET_E2_COOKIES=/run/picket-cookies \
+		python3 -I /root/picket-check/package-transitions.py enroll "$E2_EDGE") || die "guest edge enrollment"
+	record "boot 1: edge enrolled at core" pass
+	check "boot 1: policy applied and edge ready" guest_run /bin/sh -c "
+		set -eu
+		export PICKET_E2_BASE='$CORE_BASE' PICKET_E2_COOKIES=/run/picket-cookies
+		python3 -I /root/picket-check/package-transitions.py policy '$edge_id' '$E2_UPSTREAM_PORT' '$E2_LISTEN'
+		python3 -I /root/picket-check/package-transitions.py wait-applied '$edge_id' 300"
+	check "boot 1: edge reports ready_version $v" guest_wait_edge_ready "$v" 60
+	check "boot 1: allowed and blocked DNS queries answered before reboot" guest_run /bin/sh -c "
+		set -eu
+		python3 -I /root/picket-check/package-transitions.py expect '$E2_LISTEN' allowed.e2.picket.example.org allowed
+		python3 -I /root/picket-check/package-transitions.py expect '$E2_LISTEN' blocked.e2.picket.example.org blocked"
+	check "boot 1: clean poweroff" poweroff_reboot_guest
+
+	# --- Between boots: move state to separate ext4 mounts and wipe edge accounts from /etc ---
+	check "prepare separate state mounts and remove edge accounts from /etc" prepare_reboot_second_boot
+
+	# --- Boot 2: real reboot ---
+	check "boot 2: container rebooted with systemd" boot_reboot_guest 2
+	boot2_id=$(guest_run cat /proc/sys/kernel/random/boot_id)
+	check "boot 2: distinct boot ID from boot 1" test -n "$boot1_id" -a -n "$boot2_id" -a "$boot1_id" != "$boot2_id"
+	check "boot 2: host drives Debian 13 (trixie) guest via systemctl -M and systemd-run -M" verify_reboot_host_control
+	check "boot 2: core active and answering" guest_wait_core 90
+	check "boot 2: RequiresMountsFor mounted separate ext4 state directories before services" verify_reboot_mounts_and_order mounts
+	check "boot 2: boot ordering (picket-accounts before helper and edge; core-init skipped; core active)" verify_reboot_mounts_and_order order
+	check "boot 2: accounts and permissions intact (picket-core, recreated picket 880 and picket-helper 881)" guest_run /bin/sh -c "
+		set -eu
+		getent passwd picket-core | awk -F: '\$3 < 1000 && \$6 == \"/var/lib/picket-core\" && \$7 == \"/usr/sbin/nologin\" { ok = 1 } END { exit !ok }'
+		getent passwd picket | grep -q '^picket:x:880:880:'
+		getent passwd picket-helper | grep -q '^picket-helper:x:881:881:'
+		[ \"\$(stat -c '%a %U:%G' /var/lib/picket-core)\" = '750 picket-core:picket-core' ]
+		[ \"\$(stat -c '%a %U:%G' /var/lib/picket-core/initial-password)\" = '600 picket-core:picket-core' ]
+		[ \"\$(stat -c '%a %U:%G' /var/lib/picket)\" = '750 picket:picket' ]
+		[ \"\$(stat -c '%a %U:%G' /var/lib/picket-helper)\" = '700 picket-helper:picket-helper' ]
+		[ \"\$(stat -c '%a %U:%G' /etc/picket)\" = '750 root:picket' ]
+		[ \"\$(stat -c '%a %U:%G' /etc/picket/edge.json)\" = '640 root:picket' ]
+		for b in picket-edge picket-edge-helper picket-edge-update; do
+			[ \"\$(stat -c '%a %U:%G' /opt/picket/bin/$v/\$b)\" = '755 root:root' ]
+		done
+		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ]"
+	check "boot 2: core identity and initial password unchanged across reboot" guest_run /bin/sh -c "
+		[ \"\$(/usr/bin/picket-core identity --data-dir /var/lib/picket-core)\" = '$identity' ] &&
+		[ \"\$(sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)\" = '$pw_sum' ]"
+	# shellcheck disable=SC2016 # expanded inside the guest shell
+	check "boot 2: API refuses unauthenticated request" guest_run /bin/sh -c '
+		[ "$(curl -ks -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 401 ]'
+	check "boot 2: sign in with initial password" guest_sign_in
+	asset=$(cd "$out/ui/dist" && find assets -type f -name '*.js' | LC_ALL=C sort | head -n 1)
+	[ -n "$asset" ] || die "no hashed script in $out/ui/dist/assets"
+	check "boot 2: core serves assembled UI and API after reboot" guest_run /bin/sh -c "
+		set -eu
+		curl -ksf --max-time 20 https://127.0.0.1:8443/ | cmp -s - /root/picket-check/ui-dist/index.html
+		curl -ksf --max-time 20 'https://127.0.0.1:8443/$asset' | cmp -s - '/root/picket-check/ui-dist/$asset'
+		[ \"\$(curl -ks -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/assets/missing-0000.js)\" = 404 ]
+		curl -ksf -b /run/picket-cookies https://127.0.0.1:8443/api/ui/v1/openapi.json | grep -q '\"openapi\"'"
+	check "boot 2: edge reports ready_version $v after reboot" guest_wait_edge_ready "$v" 60
+	check "boot 2: edge answers known allowed and blocked queries after reboot" guest_run /bin/sh -c "
+		set -eu
+		python3 -I /root/picket-check/package-transitions.py expect '$E2_LISTEN' allowed.e2.picket.example.org allowed
+		python3 -I /root/picket-check/package-transitions.py expect '$E2_LISTEN' blocked.e2.picket.example.org blocked"
+	check "boot 2: blocked name was never forwarded upstream" guest_run /bin/sh -c "
+		test -r '$E2_UPSTREAM_LOG' &&
+		grep -Fqx 'allowed.e2.picket.example.org' '$E2_UPSTREAM_LOG' &&
+		{ rc=0; grep -Fqx 'blocked.e2.picket.example.org' '$E2_UPSTREAM_LOG' || rc=\$?; [ \"\$rc\" -eq 1 ]; }"
+	check "boot 2: host journalctl --directory reads a known guest log entry and both boots" verify_reboot_journal_read
+	check "boot 2: clean poweroff" poweroff_reboot_guest
+}
+
+# --- Pending stages -------------------------------------------------------------------------------
+
+PENDING_STAGES=''
+
+pending() {
+	[ -n "$PENDING_STAGES" ] || return 0
+	printf '%s\n' "$PENDING_STAGES" | while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		record "$line" "pending (not run)"
+		say "PENDING: $line"
+	done
+}
+
+# Every stage writes its summary on exit, a failed first check (the manifest, a missing
+# prerequisite) included; a stage's own trap later adds its cleanup and evidence to it.
+trap write_summary EXIT
+case "$stage" in
+assemble) assemble ;;
+assemble-edge) assemble_edge ;;
+contents) contents ;;
+core-lifecycle) core_lifecycle ;;
+core-reboot) core_reboot ;;
+edge-install) edge_install ;;
+edge-update) edge_update ;;
+core-offline) core_offline ;;
+core-rollback) core_rollback ;;
+pending) pending ;;
+*)
+	sed -n '2,/^set -eu$/{/^set -eu$/!p}' "$0" >&2
+	exit 2
+	;;
+esac

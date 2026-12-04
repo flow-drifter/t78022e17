@@ -1,0 +1,631 @@
+// Queries (DESIGN §9 journey 1: "why was this query blocked?") against core's captured answers
+// (test/core-w5.ts): the list and its filters, the record view with the decision first, what was
+// true at the time against what today's lists say, and the evidence sections.
+import { describe, expect, it, vi } from "vitest";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { mockApi, type Call } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
+import { inWindow } from "./query-log";
+import { W5, recordDetail, recordId } from "@/test/core-w5";
+import { b64bytes, captureDownloads } from "@/test/downloads";
+
+const T = { timeout: 8000 };
+// Just after the captured records (2026-11-25 01:18 UTC).
+const CAPTURED = new Date("2026-11-25T01:30:00Z");
+type Rec = Record<string, unknown>;
+const detailOf = (seq: number) => structuredClone(recordDetail(seq)) as Rec;
+const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
+
+async function openRecord(user: ReturnType<typeof userEvent.setup>, name: string, nth = 0) {
+  const table = await screen.findByRole("table", { name: "Queries" }, T);
+  const links = await within(table).findAllByRole("link", { name }, T);
+  await user.click(links[nth]!);
+  return screen.findByRole("dialog", undefined, T);
+}
+
+describe("the list (GET logs)", () => {
+  it("lists core's records newest first with the decision in words, why, and the checks' findings", async () => {
+    mockApi();
+    renderApp("/queries");
+    const table = await screen.findByRole("table", { name: "Queries" }, T);
+    const rows = within(table).getAllByRole("row").slice(1);
+    // Captured: seq 9 (lookup.example) is newest, seq 2 (ads.example) oldest.
+    expect(within(rows[0]!).getByText("lookup.example")).toBeInTheDocument();
+    const oldest = rows.at(-1)!;
+    expect(within(oldest).getByText("ads.example")).toBeInTheDocument();
+    expect(within(oldest).getByText("Blocked")).toBeInTheDocument();
+    // Why, as a paired badge: the kind of reason and the object that decided.
+    expect(within(oldest).getByText("Block bundle")).toBeInTheDocument();
+    expect(within(oldest).getByText("b1")).toBeInTheDocument();
+    expect(within(rows[0]!).getByText("Allowed")).toBeInTheDocument();
+    // Seq 4's logged fields disagree with its answer's wire: core's wire check says so; seq 3 checked ok.
+    const named = rows.filter((r) => within(r).queryByText("www.example.com"));
+    expect(named).toHaveLength(2);
+    expect(within(named[0]!).getByText("wire mismatch")).toBeInTheDocument();
+    expect(within(named[1]!).queryByText("wire mismatch")).toBeNull();
+  });
+
+  it("reads the last 24 hours by default, with no upper bound, and says which interval that is", async () => {
+    const { calls } = mockApi();
+    renderApp("/queries");
+    await screen.findByRole("table", { name: "Queries" }, T);
+    const q = gets(calls, "/logs")[0]!.query;
+    expect(q.get("to")).toBeNull();
+    const from = Date.parse(q.get("from")!);
+    expect(Math.abs(Date.now() - 86_400_000 - from)).toBeLessThan(60_000);
+    expect(screen.getByRole("button", { name: "Time range: Last 24 hours" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Live" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("sends an exact interval from the URL as core reads it, and shows it as pinned", async () => {
+    const { calls } = mockApi();
+    renderApp("/queries?from=2026-11-25T01:00:00Z&to=2026-11-25T02:00:00Z");
+    await screen.findByRole("table", { name: "Queries" }, T);
+    const q = gets(calls, "/logs")[0]!.query;
+    expect(q.get("from")).toBe("2026-11-25T01:00:00Z");
+    expect(q.get("to")).toBe("2026-11-25T02:00:00Z");
+    expect(screen.getByText("Pinned")).toBeInTheDocument();
+  });
+
+  it("sends the filters as core reads them, and pages with core's cursor", async () => {
+    const user = userEvent.setup();
+    const first = W5["/logs?limit=3"] as { items: Rec[]; next_cursor: string };
+    const older = { items: [(W5["/logs"] as { items: Rec[] }).items.at(-1)], next_cursor: null };
+    const { calls } = mockApi([{ method: "GET", path: "/logs", body: (c: Call) => (c.query.get("cursor") === first.next_cursor ? older : first) }]);
+    const { router } = renderApp("/queries");
+    await screen.findByText("lookup.example", undefined, T);
+    await user.click(screen.getByRole("button", { name: "Load older records" }));
+    expect(await screen.findByText("ads.example", undefined, T)).toBeInTheDocument();
+    expect(gets(calls, "/logs").at(-1)!.query.get("cursor")).toBe(first.next_cursor);
+    expect(screen.queryByRole("button", { name: "Load older records" })).toBeNull();
+    // A name, how it matches, and the decision: the options are in words, the request in core's values.
+    await user.type(screen.getByLabelText("Name"), "ads.example");
+    await user.click(screen.getByLabelText("Name match"));
+    await user.click(await screen.findByRole("option", { name: "Exactly this name" }));
+    await user.click(screen.getByLabelText("Decision"));
+    await user.click(await screen.findByRole("option", { name: "Blocked" }));
+    await user.click(screen.getByRole("button", { name: /Search/ }));
+    await waitFor(() => expect(gets(calls, "/logs").some((c) => c.query.get("qname") === "ads.example")).toBe(true), T);
+    const q = Object.fromEntries(gets(calls, "/logs").find((c) => c.query.get("qname") === "ads.example")!.query);
+    expect(q).toMatchObject({ qname: "ads.example", match: "exact", decision: "block", limit: "100" });
+    // The filters are the page's address: reload and Back restore them.
+    expect(router.state.location.search).toMatchObject({ name: "ads.example", match: "exact", decision: "block" });
+  });
+
+  it("searches the range the bar shows now, not the one the form opened with", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi();
+    const { router } = renderApp("/queries?range=24h");
+    await screen.findByRole("table", { name: "Queries" }, T);
+    await user.type(screen.getByLabelText("Name"), "ads.example");
+    // The bar moves the range by navigating; the form is keyed by the filters, so it stays mounted with its draft.
+    await act(() => router.navigate({ to: "/queries", search: (s: Rec) => ({ ...s, range: "6h" }) }));
+    expect(screen.getByLabelText("Name")).toHaveValue("ads.example");
+    await user.click(screen.getByRole("button", { name: /Search/ }));
+    await waitFor(() => expect(gets(calls, "/logs").some((c) => c.query.get("qname") === "ads.example")).toBe(true), T);
+    expect(router.state.location.search).toMatchObject({ range: "6h", name: "ads.example" });
+  });
+
+  it("searches a device keyed by its address by its key, says what the list then holds, and offers every query from the address", async () => {
+    const { calls } = mockApi();
+    renderApp("/queries?device=192.0.2.10");
+    await screen.findByRole("table", { name: "Queries" }, T);
+    // Core's device filter matches the key `/devices` lists, an address key included (A-60).
+    const q = gets(calls, "/logs")[0]!.query;
+    expect(q.get("device")).toBe("192.0.2.10");
+    expect(q.get("client")).toBeNull();
+    const note = screen.getByText(/Queries of the device known by its address/);
+    expect(note).toHaveTextContent("Queries of the device known by its address 192.0.2.10: the ones the edges attributed to no named device. All queries from this address also shows those of a named device that used it.");
+    const all = new URL(within(note).getByRole("link", { name: "All queries from this address" }).getAttribute("href")!, "http://x");
+    expect(all.searchParams.get("source")).toBe("192.0.2.10");
+    expect(all.searchParams.has("device")).toBe(false);
+  });
+
+  it("a source address is sent as the source: every query from it, a named device's included", async () => {
+    const { calls } = mockApi();
+    renderApp("/queries?source=192.0.2.10");
+    await screen.findByRole("table", { name: "Queries" }, T);
+    expect(gets(calls, "/logs")[0]!.query.get("source_addr")).toBe("192.0.2.10");
+    expect(gets(calls, "/logs")[0]!.query.get("device")).toBeNull();
+    expect(screen.getByText(/All queries from the address/)).toHaveTextContent("All queries from the address 192.0.2.10, including any attributed to a named device.");
+  });
+
+  it("a source address and a device keyed by another address match no record: core is asked with both, and the page says why its list is empty", async () => {
+    // Core's answer to the two filters together: no record has both.
+    const { calls, fetchMock } = mockApi([{ method: "GET", path: "/logs", body: { items: [], next_cursor: null } }]);
+    const first = renderApp("/queries?device=192.0.2.10&source=192.0.2.99");
+    expect(await screen.findByText("No records match.", undefined, T)).toBeInTheDocument();
+    expect(screen.getByText(/The filters name two source addresses/)).toHaveTextContent("The filters name two source addresses: 192.0.2.99 as the source address, and the device 192.0.2.10, which is known by its address.");
+    expect(screen.queryByText(/All queries from the address/)).toBeNull();
+    expect(Object.fromEntries(gets(calls, "/logs")[0]!.query)).toMatchObject({ device: "192.0.2.10", source_addr: "192.0.2.99" });
+    first.unmount();
+    fetchMock.mockClear();
+    // The same address twice names one address: no such note.
+    const again = mockApi();
+    renderApp("/queries?device=192.0.2.10&source=192.0.2.10");
+    await screen.findByRole("table", { name: "Queries" }, T);
+    await waitFor(() => expect(gets(again.calls, "/logs").length).toBeGreaterThan(0), T);
+    expect(Object.fromEntries(gets(again.calls, "/logs")[0]!.query)).toMatchObject({ device: "192.0.2.10", source_addr: "192.0.2.10" });
+    expect(screen.queryByText(/The filters name two source addresses/)).toBeNull();
+  });
+
+  it("a named device or a MAC is searched as the device, with no note about addresses", async () => {
+    const { calls } = mockApi();
+    renderApp("/queries?device=tablet");
+    await screen.findByRole("table", { name: "Queries" }, T);
+    expect(gets(calls, "/logs")[0]!.query.get("device")).toBe("tablet");
+    expect(gets(calls, "/logs")[0]!.query.get("source_addr")).toBeNull();
+    expect(screen.queryByText(/All queries from the address/)).toBeNull();
+  });
+
+  it("says why nothing is listed: no match with filters, nothing logged without", async () => {
+    mockApi([{ method: "GET", path: "/logs", body: { items: [], next_cursor: null } }]);
+    const app = renderApp("/queries?decision=block");
+    expect(await screen.findByText("No records match.", undefined, T)).toBeInTheDocument();
+    expect(screen.getByText(/No query in this time range matches the filters/)).toBeInTheDocument();
+    app.unmount();
+    renderApp("/queries");
+    expect(await screen.findByText(/No query was logged in this time range/, undefined, T)).toBeInTheDocument();
+  });
+
+  it("reads an old query-log link's window and name with the current source filter", async () => {
+    const { calls } = mockApi();
+    const { router } = renderApp("/query-log?window=6h&qname=ads.example&match=exact&source=192.0.2.10&edge=e-5fe9fbe4");
+    await screen.findByRole("heading", { level: 1, name: "Queries" }, T);
+    expect(router.state.location.pathname).toBe("/queries");
+    expect(router.state.location.search).toMatchObject({ range: "6h", name: "ads.example", match: "exact", source: "192.0.2.10", edge: "e-5fe9fbe4" });
+    await waitFor(() => expect(gets(calls, "/logs").length).toBeGreaterThan(0), T);
+    expect(Object.fromEntries(gets(calls, "/logs")[0]!.query)).toMatchObject({ qname: "ads.example", match: "exact", source_addr: "192.0.2.10", edge: "e-5fe9fbe4" });
+    // The less common filters are folded away unless one is in use.
+    expect(screen.getByText(/More filters \(2 in use\)/)).toBeInTheDocument();
+  });
+});
+
+describe("live and paused", () => {
+  it("reads the list again as time passes while live, and holds the interval with an upper bound once paused", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const { calls } = mockApi();
+      renderApp("/queries");
+      await screen.findByRole("table", { name: "Queries" }, T);
+      const reads = () => gets(calls, "/logs");
+      const first = reads().length;
+      // Live: the window ends now, so the list is read again without anyone asking.
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await waitFor(() => expect(reads().length).toBeGreaterThan(first), T);
+      expect(reads().at(-1)!.query.get("to")).toBeNull();
+
+      await user.click(screen.getByRole("button", { name: "Live" }));
+      const paused = await screen.findByRole("button", { name: "Paused" }, T);
+      expect(paused).toHaveAttribute("aria-pressed", "false");
+      // Paused: the interval is read once with both bounds, so nothing newer arrives…
+      await waitFor(() => expect(reads().at(-1)!.query.get("to")).not.toBeNull(), T);
+      const held = reads().at(-1)!.query;
+      expect(Date.parse(held.get("to")!) - Date.parse(held.get("from")!)).toBe(86_400_000);
+      const after = reads().length;
+      // …and it is not read again while time passes.
+      await act(() => vi.advanceTimersByTimeAsync(65_000));
+      expect(reads().length).toBe(after);
+
+      // Live again: the upper bound is gone.
+      await user.click(paused);
+      await waitFor(() => expect(reads().at(-1)!.query.get("to")).toBeNull(), T);
+      expect(reads().length).toBeGreaterThan(after);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves out loaded records the followed window has moved past", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: CAPTURED });
+    try {
+      mockApi();
+      renderApp("/queries?range=24h");
+      const table = await screen.findByRole("table", { name: "Queries" }, T);
+      expect(within(table).getByText("ads.example")).toBeInTheDocument();
+      // A day later the window starts at 01:18:12: ads.example (01:18:08) has aged out, lookup.example (01:18:15) has not.
+      // The mock sends every captured record whatever `from` is, as loaded older pages would still hold them.
+      // The live tick (30 s) moves the window: set the clock 30 s before that.
+      vi.setSystemTime(new Date("2026-11-26T01:17:42Z"));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      const rows = () => within(screen.getByRole("table", { name: "Queries" }));
+      await waitFor(() => expect(rows().queryByText("ads.example")).toBeNull(), T);
+      expect(rows().getByText("lookup.example")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an exact interval has nothing to follow: it is read once, with both bounds", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { calls } = mockApi();
+      renderApp("/queries?from=2026-11-25T01:00:00Z&to=2026-11-25T02:00:00Z");
+      await screen.findByRole("table", { name: "Queries" }, T);
+      const n = gets(calls, "/logs").length;
+      await act(() => vi.advanceTimersByTimeAsync(65_000));
+      expect(gets(calls, "/logs").length).toBe(n);
+      expect(gets(calls, "/logs").at(-1)!.query.get("to")).toBe("2026-11-25T02:00:00Z");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a record (GET logs/{id})", () => {
+  it("opens over the list with the record in the URL, and says first what was decided and why", async () => {
+    const user = userEvent.setup();
+    mockApi();
+    const { router } = renderApp("/queries");
+    const sheet = await openRecord(user, "ads.example");
+    expect(router.state.location.search.record).toBe(recordId(2));
+    const verdict = (await within(sheet).findByText(/The block bundle b1 matched on the entry ads\.example/, undefined, T)).closest("[data-slot=verdict]") as HTMLElement;
+    expect(verdict).toHaveAttribute("data-decision", "block");
+    expect(verdict).toHaveTextContent("Blocked");
+    expect(verdict).toHaveTextContent("and the profile p1 uses that bundle, so the query was blocked.");
+    // What decided, as links to the objects.
+    const at = within(sheet).getByRole("heading", { name: "At the time" }).closest("section") as HTMLElement;
+    expect(within(at).getByRole("link", { name: "Bundle: b1" })).toHaveAttribute("href", "/bundles/b1");
+    expect(within(at).getByRole("link", { name: "Profile: p1" })).toHaveAttribute("href", "/profiles/p1");
+    expect(within(at).getByRole("link", { name: "Device: tablet" })).toHaveAttribute("href", "/devices/tablet");
+    expect(within(at).getByText("step 3 · b1 · subs")).toBeInTheDocument();
+    // The actions on the name, and how a temporary allow is made.
+    expect(within(sheet).getByRole("button", { name: /Allow permanently/ })).toBeEnabled();
+    expect(within(sheet).getByRole("link", { name: "Temporary allows" })).toHaveAttribute("href", "/temporary-allows");
+    expect(within(sheet).getByRole("link", { name: /Open as a page/ })).toHaveAttribute("href", `/queries/${recordId(2)}`);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(router.state.location.search.record).toBeUndefined(), T);
+  });
+
+  it("is a page of its own at its address", async () => {
+    mockApi();
+    renderApp(`/queries/${recordId(2)}`);
+    expect(await screen.findByRole("heading", { level: 1, name: "Query record" }, T)).toBeInTheDocument();
+    expect(await screen.findByText(/The block bundle b1 matched/, undefined, T)).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("link", { name: "Queries" })).toHaveAttribute("href", "/queries");
+  });
+
+  it("asks the deciding bundle about the name with today's lists, apart from the record", async () => {
+    const user = userEvent.setup();
+    let outcome: unknown = "none";
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/bundles/b1/explain",
+        body: () => ({ bundle: "b1", name: "ads.example", outcome, step: null, feed_runs: {}, matches: outcome === "block" ? [{ feed: "f-sec", rule: "||ads.example^", line: 3, role: "decisive" }] : [] }),
+      },
+    ]);
+    renderApp(`/queries/${recordId(2)}`);
+    const today = (await screen.findByRole("heading", { name: /With today's lists/ }, T)).closest("section") as HTMLElement;
+    // Nothing is asked until the reader does: the record alone is what happened.
+    expect(gets(calls, "/bundles/b1/explain")).toHaveLength(0);
+    await user.click(within(today).getByRole("button", { name: "Check b1 now" }));
+    expect(await within(today).findByText("With today's lists, no rule of the bundle b1 matches this name.", undefined, T)).toBeInTheDocument();
+    expect(Object.fromEntries(gets(calls, "/bundles/b1/explain")[0]!.query)).toEqual({ name: "ads.example", qtype: "A", source_addr: "192.0.2.10" });
+    // The record above still says it was blocked.
+    expect(screen.getByText(/so the query was blocked/)).toBeInTheDocument();
+    outcome = "block";
+    await user.click(within(today).getByRole("button", { name: "Check again" }));
+    expect(await within(today).findByText("With today's lists, the bundle b1 blocks this name.", undefined, T)).toBeInTheDocument();
+    expect(within(today).getByRole("link", { name: "f-sec" })).toHaveAttribute("href", "/feeds/f-sec");
+    expect(within(today).getByRole("link", { name: "the bundle's delivery" })).toHaveAttribute("href", "/bundles/b1");
+  });
+
+  it("for a block of the answer, asks the bundle about what it matched, not about the name asked for", async () => {
+    const user = userEvent.setup();
+    const blockedAt = (stage: string, value: string | undefined) => {
+      const d = detailOf(2);
+      d.reason = { ...(d.reason as Rec), stage, value };
+      return d;
+    };
+    let detail = blockedAt("cname", "tracker.cdn.example.");
+    const { calls } = mockApi([
+      { method: "GET", path: `/logs/${recordId(2)}`, body: () => detail },
+      { method: "GET", path: "/bundles/b1/explain", body: (c: Call) => ({ bundle: "b1", name: c.query.get("name"), outcome: "block", step: null, feed_runs: {}, matches: [] }) },
+    ]);
+    const first = renderApp(`/queries/${recordId(2)}`);
+    let today = (await screen.findByRole("heading", { name: /With today's lists/ }, T)).closest("section") as HTMLElement;
+    expect(await within(today).findByText(/that is what the bundle matched, not the name asked for/, undefined, T)).toHaveTextContent("Asked about tracker.cdn.example, a name the answer pointed to (CNAME): that is what the bundle matched, not the name asked for.");
+    await user.click(within(today).getByRole("button", { name: "Check b1 now" }));
+    expect(await within(today).findByText("With today's lists, the bundle b1 blocks this name.", undefined, T)).toBeInTheDocument();
+    expect(gets(calls, "/bundles/b1/explain")[0]!.query.get("name")).toBe("tracker.cdn.example");
+    first.unmount();
+    // An address in the answer is asked about as an address.
+    detail = blockedAt("answer_ip", "203.0.113.9");
+    const second = renderApp(`/queries/${recordId(2)}`);
+    today = (await screen.findByRole("heading", { name: /With today's lists/ }, T)).closest("section") as HTMLElement;
+    await user.click(await within(today).findByRole("button", { name: "Check b1 now" }, T));
+    expect(await within(today).findByText("With today's lists, the bundle b1 blocks this address.", undefined, T)).toBeInTheDocument();
+    expect(gets(calls, "/bundles/b1/explain")[1]!.query.get("name")).toBe("203.0.113.9");
+    second.unmount();
+    // A record that does not hold what matched: nothing is asked, least of all about another name.
+    detail = blockedAt("cname", undefined);
+    renderApp(`/queries/${recordId(2)}`);
+    today = (await screen.findByRole("heading", { name: /With today's lists/ }, T)).closest("section") as HTMLElement;
+    expect(await within(today).findByText(/the record does not hold what that was, so there is nothing to ask the bundle about again/, undefined, T)).toBeInTheDocument();
+    expect(within(today).queryByRole("button")).toBeNull();
+    expect(gets(calls, "/bundles/b1/explain")).toHaveLength(2);
+  });
+
+  it("says a failed check failed, and that an allowed query has no bundle to ask", async () => {
+    const user = userEvent.setup();
+    mockApi([{ method: "GET", path: "/bundles/b1/explain", status: 500, body: { error: { code: "internal", message: "matcher failed" } } }]);
+    const app = renderApp(`/queries/${recordId(2)}`);
+    await user.click(await screen.findByRole("button", { name: "Check b1 now" }, T));
+    expect(await screen.findByText(/Could not check: matcher failed/, undefined, T)).toBeInTheDocument();
+    app.unmount();
+    renderApp(`/queries/${recordId(3)}`);
+    expect(await screen.findByText(/No bundle decided this query, so there is no bundle to ask again/, undefined, T)).toBeInTheDocument();
+    expect(screen.getByText(/No rule of the bundles the profile p1 uses matched, so the query was answered normally/)).toBeInTheDocument();
+  });
+
+  it("shows the rules that matched with their roles, the replay's decisive step and the self-check", async () => {
+    const user = userEvent.setup();
+    mockApi();
+    renderApp("/queries");
+    const sheet = await openRecord(user, "ads.example");
+    expect(await within(sheet).findByText("replay: step 3, bundle b1", undefined, T)).toBeInTheDocument();
+    const rules = within(sheet).getByRole("heading", { name: "Rules that matched" }).closest("section") as HTMLElement;
+    expect(within(rules).getByText("complete")).toBeInTheDocument();
+    expect(within(rules).getByText("ok")).toBeInTheDocument();
+    expect(within(rules).getByText("Decided")).toBeInTheDocument();
+    expect(within(rules).getByText("Also matched")).toBeInTheDocument();
+    expect(within(rules).getAllByText("||ads.example^")).toHaveLength(2);
+    expect(within(rules).getByRole("link", { name: "f-sec" })).toHaveAttribute("href", "/feeds/f-sec");
+    // The reply: the edge's block answer is known from the preview only.
+    const reply = within(sheet).getByRole("heading", { name: "Reply the device got" }).closest("section") as HTMLElement;
+    expect(within(reply).getByText("preview")).toBeInTheDocument();
+    expect(within(reply).getByText("ADDRESS 0.0.0.0")).toBeInTheDocument();
+  });
+
+  it("says what cancelled an overridden rule and which versions are gone", async () => {
+    const user = userEvent.setup();
+    const d = detailOf(2);
+    const a = d.attribution as { matches: Rec[] };
+    a.matches[1] = { ...a.matches[1], role: "overridden", by: "badfilter" };
+    const gone = detailOf(6);
+    // Captured from core 826b4d6 when a record named a published config core no longer kept.
+    gone.attribution = { state: "unavailable", matches: [], decisive: null, self_check: "skipped", unavailable: [{ bundle: "", head: "55e08a9ba234c287", reason: "the published config is gone" }] };
+    mockApi([
+      { method: "GET", path: `/logs/${recordId(2)}`, body: d },
+      { method: "GET", path: `/logs/${recordId(6)}`, body: gone },
+    ]);
+    renderApp("/queries");
+    let sheet = await openRecord(user, "ads.example");
+    expect(await within(sheet).findByText("Overridden", undefined, T)).toBeInTheDocument();
+    expect(within(sheet).getByText("by a $badfilter rule")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+    sheet = await openRecord(user, "malware.example");
+    expect(await within(sheet).findByText("unavailable", undefined, T)).toBeInTheDocument();
+    expect(within(sheet).getByText("the published config is gone")).toBeInTheDocument();
+    expect(within(sheet).getByText("skipped")).toBeInTheDocument();
+  });
+
+  it("separates the local rewrite from a stale target with missing upstream provenance", async () => {
+    const user = userEvent.setup();
+    const d = detailOf(3);
+    d.decision = "rewrite";
+    d.upstream = { cached: true, stale: true, group: "g", upstream: null, cause: "timeout" };
+    mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp("/queries");
+    const sheet = await openRecord(user, "www.example.com", 1);
+    const source = (await within(sheet).findByText("Answer source", undefined, T)).nextElementSibling;
+    expect(source).toHaveTextContent(/Local rewrite.*Target answer.*stale cache.*timeout.*Original upstream unavailable.*group g/);
+  });
+
+  it("shows a local resolution failure even when the stored trace has a broken parent", async () => {
+    const d = detailOf(3);
+    d.decision = "servfail";
+    d.upstream = { cached: false, group: "g", upstream: null };
+    d.trace = { truncated: false, spans: [
+      { id: 0, parent: 0, operation: "resolution", start_us: 0, duration_us: 20, outcome: "timeout" },
+    ] };
+    mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp(`/queries/${recordId(3)}`);
+    expect(await screen.findByText("Timing trace unavailable for this query.", undefined, T)).toBeInTheDocument();
+    expect(screen.getByText("Answer source").nextElementSibling).toHaveTextContent("Local SERVFAIL · Resolution failed in group g");
+  });
+
+  it("opens and copies the selected overlapping operation with the keyboard", async () => {
+    const user = userEvent.setup();
+    const d = detailOf(3);
+    const provider = { id: 3, parent: 0, operation: "provider", start_us: 5, duration_us: 25, source: "am", outcome: "timeout", role: "nonblocking", fail_mode: "open" };
+    d.trace = { truncated: true, spans: [
+      { id: 0, operation: "query_filter", start_us: 1, duration_us: 29, outcome: "pass" },
+      { id: 1, operation: "resolution", start_us: 4, duration_us: 26, source: "g", outcome: "answer" },
+      { id: 2, parent: 1, operation: "upstream_attempt", start_us: 6, duration_us: 20, source: "ns", outcome: "answer" },
+      provider,
+      { id: 4, operation: "firewall", start_us: 31, duration_us: 8, outcome: "ack_timeout" },
+    ] };
+    mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp("/queries");
+    const sheet = await openRecord(user, "www.example.com", 1);
+    const heading = await within(sheet).findByRole("heading", { name: "Request waterfall" }, T);
+    const waterfall = within(heading.closest("section")!);
+    expect(waterfall.getByText(/Partial trace/)).toBeInTheDocument();
+    expect(waterfall.getByRole("button", { name: /^Query filter/ })).toBeInTheDocument();
+    expect(waterfall.getByRole("button", { name: /Firewall.*ack timeout/ })).toBeInTheDocument();
+    await user.click(waterfall.getByRole("button", { name: /Collapse Query filter/ }));
+    expect(waterfall.queryByRole("button", { name: /Lookup provider/ })).toBeNull();
+    await user.click(waterfall.getByRole("button", { name: /Collapse DNS resolution/ }));
+    await user.click(waterfall.getByRole("button", { name: /Show compact timeline/ }));
+    expect(waterfall.queryByRole("button", { name: /Upstream attempt/ })).toBeNull();
+    const row = waterfall.getByRole("button", { name: /Lookup provider/ });
+    row.focus();
+    await user.keyboard("{Enter}");
+    expect(waterfall.getByText("Start 5 µs · Finish 30 µs · Elapsed 25 µs")).toBeInTheDocument();
+    const trigger = waterfall.getByRole("button", { name: "View details" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    const viewer = await screen.findByRole("dialog", { name: "Lookup provider details" });
+    const copy = within(viewer).getByRole("button", { name: "Copy JSON" });
+    copy.focus();
+    await user.keyboard("{Enter}");
+    expect(JSON.parse(await navigator.clipboard.readText())).toEqual(provider);
+    await waitFor(() => expect(within(viewer).getByRole("status")).toHaveTextContent("Copied"));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(row).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("refreshes late Edge and Core timings after opening a query uploaded from an offline Edge", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: CAPTURED });
+    try {
+      const d = detailOf(3);
+      d.trace = { truncated: false, spans: [] };
+      const path = `/logs/${recordId(3)}`;
+      const { calls } = mockApi([{ path, body: () => d }]);
+      renderApp(`/queries/${recordId(3)}`);
+      await screen.findByText("Edge processing complete", undefined, T);
+      const reads = gets(calls, path).length;
+      d.trace = { truncated: false, spans: [], delivery: { start_us: 42, end_us: 84, outcome: "sent" } };
+      await act(() => vi.advanceTimersByTimeAsync(5100));
+      expect(await screen.findByRole("button", { name: "Answer sent by Edge · 84 µs" }, T)).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Async lookup waterfall" })).not.toBeInTheDocument();
+      const provider = { provider: "reputation", queued_us: 0, shared: false, prior_failures: 0 };
+      d.async_waterfall = { truncated: false, spans: [{ ...provider, outcome: "unavailable", start_us: null, end_us: null }] };
+      await act(() => vi.advanceTimersByTimeAsync(5100));
+      expect(screen.getByRole("button", { name: /reputation.*Timing unavailable/ })).toBeInTheDocument();
+      d.async_waterfall = { truncated: false, spans: [{ ...provider, outcome: "clean", start_us: 0, end_us: 85 }] };
+      await act(() => vi.advanceTimersByTimeAsync(5100));
+      expect(await screen.findByRole("button", { name: /reputation.*clean.*85 µs provider lookup/ }, T)).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(gets(calls, path)).toHaveLength(reads + 3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops refreshing when a finished lookup has no timing", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: CAPTURED });
+    try {
+      const d = detailOf(3);
+      d.trace = { truncated: false, spans: [], delivery: { start_us: 42, end_us: 84, outcome: "sent" } };
+      d.async_waterfall = { truncated: false, spans: [{
+        provider: "reputation", outcome: "unavailable", shared: false, prior_failures: 0,
+        queued_us: 0, start_us: null, end_us: null,
+      }] };
+      const path = `/logs/${recordId(3)}`;
+      const { calls } = mockApi([{ path, body: d }]);
+      renderApp(`/queries/${recordId(3)}`);
+      await screen.findByRole("button", { name: /reputation.*Timing unavailable/ }, T);
+      const reads = gets(calls, path).length;
+      for (let i = 0; i < 7; i++) await act(() => vi.advanceTimersByTimeAsync(5100));
+      expect(gets(calls, path)).toHaveLength(reads + 5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps delivery and shared background work on independent clocks", async () => {
+    const d = detailOf(3);
+    d.trace = { truncated: false, spans: [], delivery: { start_us: 42, end_us: 84, outcome: "sent" } };
+    d.async_waterfall = { truncated: false, spans: [
+      { provider: "reputation", prior_failures: 1, outcome: "clean", shared: true, queued_us: 0, start_us: 24000, end_us: 89000 },
+      { provider: "category", prior_failures: 0, outcome: "pending", shared: false, queued_us: 0, start_us: null, end_us: null },
+    ] };
+    mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp(`/queries/${recordId(3)}`);
+    expect(await screen.findByRole("button", {name: "Answer sent by Edge · 84 µs"}, T)).toBeInTheDocument();
+    expect(screen.getByText("Since Edge request start")).toBeInTheDocument();
+    expect(screen.getByRole("button", {name: "Answer sent by Edge · 84 µs"})).toHaveAttribute("aria-pressed", "true");
+    const core = within(screen.getByRole("heading", {name: "Async lookup waterfall"}).closest("section")!);
+    expect(core.getByRole("button", {name: /reputation.*shared lookup.*24 ms before lookup.*65 ms provider lookup.*89 ms/})).toBeInTheDocument();
+    expect(core.getByRole("button", {name: /category.*Awaiting completion/})).toBeInTheDocument();
+  });
+
+  it("shows the reply from the upstream answer and saves the answer's wire", async () => {
+    const user = userEvent.setup();
+    const saved = captureDownloads();
+    mockApi();
+    renderApp("/queries");
+    // Newest first: the second www.example.com row is seq 3 (its logged fields match the answer).
+    const sheet = await openRecord(user, "www.example.com", 1);
+    expect(await within(sheet).findByText("answer", undefined, T)).toBeInTheDocument();
+    // The reply's TTLs are clamped to p1's ttl.max (120); the upstream answer keeps its own.
+    expect(within(sheet).getByText(/cdn\.example\.net 120 IN A 192\.0\.2\.1/)).toBeInTheDocument();
+    expect(within(sheet).getByText(/cdn\.example\.net 256 IN A 192\.0\.2\.1/)).toBeInTheDocument();
+    const answer = recordDetail(3).answer as { id: string; wire: string };
+    const reply = recordDetail(3).response as { wire: string };
+    const buttons = within(sheet).getAllByRole("button", { name: "Download wire" });
+    expect(buttons).toHaveLength(2);
+    await user.click(buttons[1]!);
+    expect(saved.at(-1)!.name).toBe(`answer-${answer.id}.bin`);
+    expect(new Uint8Array(await saved.at(-1)!.blob.arrayBuffer())).toEqual(b64bytes(answer.wire));
+    await user.click(buttons[0]!);
+    expect(new Uint8Array(await saved.at(-1)!.blob.arrayBuffer())).toEqual(b64bytes(reply.wire));
+    const at = within(sheet).getByRole("heading", { name: "At the time" }).closest("section") as HTMLElement;
+    expect(within(at).getByText("cloudflare-dot, group cloudflare")).toBeInTheDocument();
+    expect(within(at).getByText(/answered in 0 ms/)).toBeInTheDocument();
+    expect(within(sheet).getByText("Timing trace unavailable for this query.")).toBeInTheDocument();
+    // How long the edge took, from the record's microseconds.
+    expect(within(at).getByText("41 µs in the edge, 6 µs of it filtering")).toBeInTheDocument();
+    expect(within(within(sheet).getByRole("heading", { name: "Checks" }).closest("section") as HTMLElement).getByText("ok")).toBeInTheDocument();
+  });
+
+  it("shows a trial bundle's would-block as observing, and each lookup's verdict", async () => {
+    const user = userEvent.setup();
+    mockApi();
+    renderApp("/queries");
+    let sheet = await openRecord(user, "trial.example");
+    const trial = (await within(sheet).findByRole("heading", { name: /Trial results/ }, T)).closest("section") as HTMLElement;
+    // A trial never changes a reply: the section says so in words.
+    expect(within(trial).getByText("Observing")).toBeInTheDocument();
+    expect(trial).toHaveTextContent("They did not change the reply.");
+    expect(within(trial).getAllByText("trial-b").length).toBeGreaterThan(0);
+    expect(within(trial).getByText("Would have blocked")).toBeInTheDocument();
+    expect(within(trial).getByText("||trial.example^")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+    sheet = await openRecord(user, "lookup.example");
+    expect(await within(sheet).findByText("q9", undefined, T)).toBeInTheDocument();
+    expect(within(sheet).getByText("clean")).toBeInTheDocument();
+    expect(within(sheet).getByText("not listed")).toBeInTheDocument();
+    // The lookup's detail is the module's JSON object (core a3eb6d5), shown as JSON text.
+    expect(within(sheet).getByText((_, el) => el?.tagName === "PRE" && el.textContent === JSON.stringify({ server: "9.9.9.9" }, null, 2))).toBeInTheDocument();
+    expect(within(sheet).getByText("23 ms")).toBeInTheDocument();
+    expect(within(sheet).getByText("from the provider")).toBeInTheDocument();
+  });
+
+  it("says the edge's firewall failed the query, why, and that there was an answer (#133)", async () => {
+    // api.md §5 `fw`: the edge replaced the answer by SERVFAIL because an address in it was not confirmed open.
+    const refused = { ...detailOf(18), decision: "servfail", rcode: "SERVFAIL", reason: null, fw: { added: 1, servfail: "helper_error", helper: "no_set" } };
+    mockApi([{ method: "GET", path: /^\/logs\/[^/]+$/, body: refused }]);
+    renderApp("/queries/some-record");
+    const verdict = (await screen.findByText(/There was an answer, but the edge's firewall was not confirmed open for it, so the device got SERVFAIL/, undefined, T)).closest("[data-slot=verdict]") as HTMLElement;
+    expect(verdict).toHaveAttribute("data-decision", "servfail");
+    expect(verdict).toHaveTextContent("The edge's firewall helper refused to open an address of the answer.");
+    const at = screen.getByRole("heading", { name: "At the time" }).closest("section") as HTMLElement;
+    expect(within(at).getByText(/Failed the query: firewall helper refused/)).toHaveTextContent("the helper said no_set");
+  });
+
+  it("says how many addresses the edge's firewall was opened for", async () => {
+    mockApi([{ method: "GET", path: /^\/logs\/[^/]+$/, body: { ...detailOf(18), fw: { added: 2 } } }]);
+    renderApp("/queries/some-record");
+    expect(await screen.findByText("Opened for 2 addresses", undefined, T)).toBeInTheDocument();
+  });
+
+  it("says a lookup provider decided, with a link to it", async () => {
+    mockApi([{ method: "GET", path: /^\/logs\/[^/]+$/, body: recordDetail(18) }]);
+    renderApp("/queries/some-record");
+    expect(await screen.findByText(/The lookup provider q9 gave a block verdict before the answer was sent, so the query was blocked/, undefined, T)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Lookup provider: q9" })).toHaveAttribute("href", "/lookup-providers/q9");
+  });
+});
+
+describe("a followed window's rows (inWindow)", () => {
+  const rows = [{ ts: "2026-01-01T00:20:00Z" }, { ts: "2026-01-01T00:10:00Z" }, { ts: "2026-01-01T00:04:59Z" }, { ts: "2025-12-31T00:00:00Z" }, { ts: "not a time" }];
+  const since = new Date("2026-01-01T00:00:00Z");
+  it("drops the rows the window's start has moved past since the list was first read", () => {
+    expect(inWindow(rows, new Date("2026-01-01T00:05:00Z"), since).map((r) => r.ts)).toEqual(["2026-01-01T00:20:00Z", "2026-01-01T00:10:00Z", "2025-12-31T00:00:00Z", "not a time"]);
+  });
+  it("keeps every row without a start (a held or exact range)", () => {
+    expect(inWindow(rows, undefined, since)).toEqual(rows);
+  });
+  it("keeps a row exactly at the start", () => {
+    expect(inWindow(rows, new Date("2026-01-01T00:10:00Z"), since).map((r) => r.ts)).toContain("2026-01-01T00:10:00Z");
+  });
+});

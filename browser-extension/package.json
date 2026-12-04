@@ -1,0 +1,41 @@
+{
+  "name": "picket-browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Picket block page and temporary allows for Brave and Firefox (browser-extension.md).",
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": {
+    "node": ">=26.13.1"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node node_modules/typescript-native/bin/tsc -p tsconfig.json --noEmit && node node_modules/typescript-native/bin/tsc -p test/tsconfig.json --noEmit && node node_modules/typescript-native/bin/tsc -p tsconfig.node.json --noEmit",
+    "lint": "npm run typecheck && eslint --max-warnings 0 . && npm run lint:firefox",
+    "lint:firefox": "node scripts/lint-firefox.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:fuzz": "PICKET_FUZZ_RUNS=${PICKET_FUZZ_RUNS:-100000} PICKET_FUZZ_SEED=${PICKET_FUZZ_SEED:-random} vitest run test/dns-fuzz.test.ts",
+    "test:browser": "node scripts/build.mjs && playwright test",
+    "test:browser:slow": "node scripts/build.mjs && PICKET_BROWSER_SLOW=1 PICKET_BROWSER_LOADS=300 playwright test --grep \"@slow|silently dropped|appears for every blocked page load\"",
+    "package": "node scripts/build.mjs && node scripts/package.mjs"
+  },
+  "dependencies": {
+    "webextension-polyfill": "0.12.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.65.1",
+    "@types/node": "26.6.11",
+    "@types/webextension-polyfill": "0.12.6",
+    "eslint": "10.16.0",
+    "globals": "17.14.0",
+    "jsdom": "31.0.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "typescript-native": "npm:typescript@7.0.2",
+    "vite": "8.4.0",
+    "vitest": "5.1.2",
+    "web-ext": "10.8.0"
+  }
+}

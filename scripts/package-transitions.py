@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Helpers for check-packages.sh stage E2 (#166): core's UI API and DNS over UDP.
+
+Standard library only, so it runs on a fresh runner. The shell script does what needs root,
+systemd and the packages; this file talks to core and to the edge's DNS listener:
+
+  upstream PORT LOG          a DNS server on 127.0.0.1:PORT that answers every name under
+                             e2.picket.example.org with ALLOWED_ADDRESS and logs each name it is asked
+  expect HOST:PORT NAME allowed|blocked
+                             asks the edge for NAME (A) and checks the answer
+  enroll NAME                approves the one pending edge as NAME; prints its id
+  policy EDGE UPSTREAM_PORT LISTENER_BIND
+                             the policy E2 checks: an upstream group with the local server above,
+                             a dns listener on LISTENER_BIND for EDGE, BLOCKED_NAME in the manual
+                             block feed, and automatic updates off for EDGE (the update E2 makes
+                             is the operator's)
+  edge-id NAME               the id of the edge named NAME
+  edge-port                  core's edge API port (settings)
+  wait-online EDGE yes|no SECONDS
+  wait-running EDGE VERSION SECONDS
+                             until the edge is online and its hello reports release VERSION
+  wait-applied EDGE SECONDS  until the edge runs everything core names for it (rollout applied)
+  versions EDGE CORE RUNNING RELATION NEXT
+                             what the edge's page shows of releases (`-` for "not reported")
+  update EDGE                asks for the offered release (POST edges/{id}/update); prints its id
+  update-refused EDGE        the same must be refused as a downgrade (409 would_downgrade)
+
+API calls read core's address from PICKET_E2_BASE (https://127.0.0.1:8443) and the session
+cookie from the curl cookie file PICKET_E2_COOKIES (check-packages.sh signs in).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import socket
+import ssl
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ZONE = "e2.picket.example.org"
+ALLOWED_NAME = f"allowed.{ZONE}"
+BLOCKED_NAME = f"blocked.{ZONE}"
+ALLOWED_ADDRESS = "192.0.2.80"
+HTTP_TIMEOUT = 20
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
+
+
+def fail(msg: str) -> None:
+    print(f"package-transitions: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+# --- DNS ---------------------------------------------------------------------------------------
+
+
+def encode_name(name: str) -> bytes:
+    out = b""
+    for label in name.rstrip(".").split("."):
+        raw = label.encode("ascii")
+        if not 0 < len(raw) < 64:
+            raise ValueError(f"bad label in {name!r}")
+        out += bytes([len(raw)]) + raw
+    return out + b"\0"
+
+
+def read_name(msg: bytes, off: int) -> tuple[str, int]:
+    """The name at `off` and the offset after it (compression pointers followed, bounded)."""
+    labels: list[str] = []
+    end = None
+    for _ in range(128):
+        n = msg[off]
+        if n & 0xC0 == 0xC0:
+            if end is None:
+                end = off + 2
+            off = ((n & 0x3F) << 8) | msg[off + 1]
+            continue
+        if n == 0:
+            return ".".join(labels).lower(), (end if end is not None else off + 1)
+        labels.append(msg[off + 1 : off + 1 + n].decode("ascii", "replace"))
+        off += 1 + n
+    raise ValueError("name loop")
+
+
+def query(server: tuple[str, int], name: str, qtype: int = 1) -> tuple[str, list[str]]:
+    """Asks `server` for `name` over UDP: the rcode and the A addresses of the answer section."""
+    qid = random.randrange(1 << 16)
+    packet = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + encode_name(name) + struct.pack(">HH", qtype, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(5)
+        s.sendto(packet, server)
+        while True:
+            msg, _ = s.recvfrom(65535)
+            if len(msg) >= 12 and struct.unpack(">H", msg[:2])[0] == qid:
+                break
+    _, flags, qd, an, _, _ = struct.unpack(">HHHHHH", msg[:12])
+    off = 12
+    for _ in range(qd):
+        _, off = read_name(msg, off)
+        off += 4
+    addresses = []
+    for _ in range(an):
+        _, off = read_name(msg, off)
+        rtype, _, _, rdlen = struct.unpack(">HHIH", msg[off : off + 10])
+        off += 10
+        if rtype == 1 and rdlen == 4:
+            addresses.append(socket.inet_ntoa(msg[off : off + 4]))
+        off += rdlen
+    return RCODES.get(flags & 0xF, str(flags & 0xF)), addresses
+
+
+def answer(msg: bytes) -> tuple[bytes, str] | None:
+    """The stub upstream's reply to `msg`, and the name asked."""
+    if len(msg) < 12:
+        return None
+    qid, flags, qd, _, _, _ = struct.unpack(">HHHHHH", msg[:12])
+    if flags & 0x8000 or qd != 1:
+        return None
+    name, off = read_name(msg, 12)
+    qtype, qclass = struct.unpack(">HH", msg[off : off + 4])
+    question = msg[12 : off + 4]
+    ours = name == ZONE or name.endswith("." + ZONE)
+    records = b""
+    if ours and qtype == 1 and qclass == 1:
+        records = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 30, 4) + socket.inet_aton(ALLOWED_ADDRESS)
+    rcode = 0 if ours else 3
+    head = struct.pack(">HHHHHH", qid, 0x8180 | rcode, 1, 1 if records else 0, 0, 0)
+    return head + question + records, name
+
+
+def upstream(port: int, log: str) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", port))
+        print(f"answering {ZONE} on 127.0.0.1:{port}", flush=True)
+        while True:
+            msg, peer = s.recvfrom(65535)
+            try:
+                reply = answer(msg)
+            except (ValueError, IndexError, struct.error):
+                continue
+            if reply is None:
+                continue
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(reply[1] + "\n")
+            s.sendto(reply[0], peer)
+
+
+def expect(server: str, name: str, want: str) -> None:
+    host, port = server.rsplit(":", 1)
+    try:
+        rcode, addresses = query((host, int(port)), name)
+    except OSError as e:
+        fail(f"{name}: no answer from {server}: {e}")
+    got = f"{rcode} {','.join(addresses) or '-'}"
+    print(f"{name}: {got}")
+    if want == "allowed":
+        ok = rcode == "NOERROR" and addresses == [ALLOWED_ADDRESS]
+    else:
+        # The profile's block_response is null_ip (the default): 0.0.0.0; NXDOMAIN also blocks.
+        ok = rcode == "NXDOMAIN" or (rcode == "NOERROR" and addresses == ["0.0.0.0"])
+    if not ok:
+        fail(f"{name}: expected {want}, got {got}")
+
+
+# --- Core's UI API -----------------------------------------------------------------------------
+
+
+def session_cookie() -> str:
+    path = os.environ["PICKET_E2_COOKIES"]
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) == 7 and fields[5].endswith("picket-session"):
+                return f"{fields[5]}={fields[6]}"
+    fail(f"no picket-session cookie in {path}")
+    return ""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects so session cookies never leave the loopback Core."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"unexpected redirect ({code}) to {newurl}",
+            headers,
+            fp,
+        )
+
+
+def _validate_base_url(base: str) -> str:
+    parsed = urllib.parse.urlparse(base)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in LOOPBACK_HOSTS:
+        fail(f"PICKET_E2_BASE must be an https loopback origin, got {base!r}")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        fail(f"PICKET_E2_BASE must not carry credentials, query or fragment: {base!r}")
+    return base.rstrip("/")
+
+
+def _build_loopback_opener(ctx: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    """Build an HTTPS-only, no-proxy, non-redirecting opener for the local test Core."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({}),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPSHandler(context=ctx),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _NoRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def api(method: str, path: str, body: object | None = None, ok: tuple[int, ...] = (200, 201, 204)) -> tuple[int, object]:
+    base = _validate_base_url(os.environ.get("PICKET_E2_BASE", "https://127.0.0.1:8443"))
+    if not path.startswith("/") or path.startswith("//"):
+        fail(f"invalid API path: {path!r}")
+    url = base + "/api/ui/v1" + path
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Cookie", session_cookie())
+    req.add_header("X-Picket-UI", "1")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    # Core's own certificate (decision 0009 setup): the check is on the same host.
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    opener = _build_loopback_opener(ctx)
+    try:
+        with opener.open(req, timeout=HTTP_TIMEOUT) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    value = json.loads(raw) if raw else None
+    if status not in ok:
+        fail(f"{method} {path}: {status} {raw[:500]!r}")
+    return status, value
+
+
+def get(path: str) -> dict:
+    return api("GET", path)[1]  # type: ignore[return-value]
+
+
+def until(seconds: int, what: str, probe) -> object:
+    deadline = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < deadline:
+        last = probe()
+        if last:
+            return last
+        time.sleep(2)
+    fail(f"{what}: not within {seconds} s")
+    return None
+
+
+def enroll(name: str) -> None:
+    def pending():
+        items = get("/edges/pending").get("items", [])
+        return items if len(items) == 1 else None
+
+    items = until(180, "exactly one pending edge key", pending)
+    key_path = items[0]["key_path"]  # type: ignore[index]
+    api("POST", f"/edges/pending/{key_path}/approve", {"name": name, "platform": "debian"})
+    edges = [e for e in get("/edges").get("items", []) if e.get("name") == name]
+    if len(edges) != 1:
+        fail(f"no edge named {name} after the approval")
+    print(edges[0]["id"])
+
+
+def policy(edge: str, upstream_port: int, bind: str) -> None:
+    api(
+        "POST",
+        "/upstreams",
+        {"id": "e2-local", "name": "E2 local resolver", "protocol": "udp", "ip": "127.0.0.1",
+         "port": upstream_port, "operator": "lan"},
+    )
+    api("POST", "/upstream-groups", {"id": "e2-local", "name": "E2 local resolver", "upstreams": ["e2-local"]})
+    profile = get("/profiles/default")
+    profile["upstream_group"] = "e2-local"
+    api("PUT", "/profiles/default", profile)
+    api("POST", "/listeners", {"id": "e2-dns", "name": "E2 DNS", "proto": "dns", "bind": bind, "edges": [edge]})
+    api("POST", "/feeds/manual-block/file/lines", {"lines": [f"||{BLOCKED_NAME}^"]})
+    e = get(f"/edges/{edge}")
+    e.pop("status", None)
+    e.pop("listeners", None)
+    # Edge settings are flattened into the edge object (EdgeDef `#[serde(flatten)] settings`).
+    e["auto_update"] = False
+    api("PUT", f"/edges/{edge}", e)
+    if get(f"/edges/{edge}").get("auto_update") is not False:
+        fail("automatic updates are still on for the edge after the PUT")
+
+
+def edge_id(name: str) -> None:
+    edges = [e for e in get("/edges").get("items", []) if e.get("name") == name]
+    if len(edges) != 1:
+        fail(f"no edge named {name}")
+    print(edges[0]["id"])
+
+
+def edge_port() -> None:
+    print(get("/settings")["settings"]["edge_api"]["port"])
+
+
+def status(edge: str) -> dict:
+    return get(f"/edges/{edge}/status")
+
+
+def wait_running(edge: str, version: str, seconds: int) -> None:
+    def probe():
+        s = status(edge)
+        return s.get("online") and (s.get("hello") or {}).get("edge_version") == version
+
+    until(seconds, f"the edge online, reporting release {version}", probe)
+
+
+def wait_online(edge: str, want: str, seconds: int) -> None:
+    target = want == "yes"
+    until(seconds, f"edge online={want}", lambda: status(edge).get("online") is target)
+
+
+def blocks(head: str) -> bool:
+    """True when `head` of block-common blocks BLOCKED_NAME (bundle explain, the reference
+    matcher): a head built before the manual block line reached it doesn't."""
+    _, out = api("GET", f"/bundles/block-common/explain?name={BLOCKED_NAME}&head={head}", ok=(200, 410))
+    return isinstance(out, dict) and out.get("outcome") == "block"
+
+
+def wait_applied(edge: str, seconds: int) -> None:
+    """Until the edge runs everything core names for it, and the block-common head core names
+    holds BLOCKED_NAME (else "applied" could be an older head, before the line was compiled)."""
+
+    def probe():
+        s = status(edge)
+        r = s.get("rollout", {})
+        bundles = {b.get("target"): b for b in r.get("bundles", [])}
+        block = bundles.get("block-common") or {}
+        ok = (s.get("online") and r.get("state") == "applied" and block.get("state") == "applied"
+              and blocks(block.get("published", "")))
+        if not ok:
+            summary = {"online": s.get("online"), "state": r.get("state"),
+                       "config": (r.get("config") or {}).get("state"),
+                       "bundles": {k: b.get("state") for k, b in bundles.items()}}
+            print(f"waiting: {json.dumps(summary)}", file=sys.stderr)
+        return ok
+
+    until(seconds, "the edge runs what core names (rollout applied, block-common blocking the name)", probe)
+
+
+def versions(edge: str, core: str, running: str, relation: str, nxt: str) -> None:
+    rs = status(edge).get("release_state", {})
+    seen = {"core_version": rs.get("core_version"), "running": rs.get("running"),
+            "relation": rs.get("relation"), "next": rs.get("next"), "offered": rs.get("offered")}
+    print(json.dumps(seen))
+    want = {"core_version": core, "running": None if running == "-" else running,
+            "relation": relation, "next": nxt}
+    bad = {k: (seen[k], v) for k, v in want.items() if seen[k] != v}
+    if bad:
+        fail(f"release state differs (seen, expected): {bad}")
+
+
+def update(edge: str) -> None:
+    _, out = api("POST", f"/edges/{edge}/update", {})
+    print(out["request_id"])  # type: ignore[index]
+
+
+def update_refused(edge: str) -> None:
+    status_code, out = api("POST", f"/edges/{edge}/update", {}, ok=(409,))
+    code = (out.get("error") or {}).get("code") if isinstance(out, dict) else None
+    print(f"{status_code} {code}")
+    if code != "would_downgrade":
+        fail(f"expected 409 would_downgrade, got {status_code} {out}")
+
+
+def main(argv: list[str]) -> None:
+    if not argv:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    cmd, args = argv[0], argv[1:]
+    commands = {
+        "upstream": lambda: upstream(int(args[0]), args[1]),
+        "expect": lambda: expect(args[0], args[1], args[2]),
+        "enroll": lambda: enroll(args[0]),
+        "policy": lambda: policy(args[0], int(args[1]), args[2]),
+        "edge-id": lambda: edge_id(args[0]),
+        "edge-port": edge_port,
+        "wait-online": lambda: wait_online(args[0], args[1], int(args[2])),
+        "wait-running": lambda: wait_running(args[0], args[1], int(args[2])),
+        "wait-applied": lambda: wait_applied(args[0], int(args[1])),
+        "versions": lambda: versions(*args[:5]),
+        "update": lambda: update(args[0]),
+        "update-refused": lambda: update_refused(args[0]),
+    }
+    if cmd not in commands:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    commands[cmd]()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

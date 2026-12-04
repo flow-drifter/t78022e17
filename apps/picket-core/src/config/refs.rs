@@ -1,0 +1,327 @@
+//! What names what in the configuration (UI need A-6): every reference one object makes to
+//! another, with the field that makes it and how it is used (`role`), worked out from the whole
+//! model. It covers each reference the validator checks (`unknown_*`), a profile's
+//! `admitted_sources` naming a client, the warn bundles a provider's file template gives new
+//! feeds, and the secrets a provider's module config and trigger reference (#136); a test checks
+//! that deleting any object makes `unknown_*` errors only where `used_by` says it is named.
+//!
+//! Roles: `default_profile`, `dnssec_listener` (settings); `runs_on` (a listener's edges);
+//! `profile` (a client's); `allow`, `block`, `trial`, `forward_zone`, `lookup`, `lookup_scope`,
+//! `upstream_group`, `alert_lookup`, `admits` (a profile's); `member` (a group's upstreams, a
+//! bundle's feeds); `provider` (a feed's); `safety_check` (a feed's or a provider template's
+//! warn bundles); `credential` (a provider's secrets).
+
+use std::collections::{BTreeSet, VecDeque};
+
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use super::model::{EntityKind, Model};
+
+/// One reference: `from` names `to` in `field`, used as `role`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Edge {
+    pub from: (EntityKind, String),
+    pub field: String,
+    pub role: &'static str,
+    pub to: (EntityKind, String),
+}
+
+/// The other end of a reference, as `GET references` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RefItem {
+    /// The entity kind (`profile`, `bundle`, `settings`, …).
+    pub kind: EntityKind,
+    pub id: String,
+    /// The object's display name where it has one.
+    pub name: Option<String>,
+    /// The field of the referring object.
+    pub field: String,
+    pub role: String,
+    /// The referenced object exists (a `uses` entry can name a missing one: a configuration
+    /// error).
+    pub exists: bool,
+}
+
+/// `GET references?kind&id`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct References {
+    pub kind: EntityKind,
+    pub id: String,
+    /// What names this object.
+    pub used_by: Vec<RefItem>,
+    /// What this object names.
+    pub uses: Vec<RefItem>,
+    /// Always true: worked out from the whole configuration (module docs).
+    pub complete: bool,
+}
+
+/// Every reference in `m` (module docs), sorted.
+pub fn edges(m: &Model) -> Vec<Edge> {
+    use EntityKind as K;
+    let mut out = Vec::new();
+    let mut push = |fk: K, fid: &str, field: &str, role: &'static str, tk: K, tid: &str| {
+        out.push(Edge {
+            from: (fk, fid.to_string()),
+            field: field.to_string(),
+            role,
+            to: (tk, tid.to_string()),
+        });
+    };
+    let s = &m.settings;
+    if let Some(p) = &s.default_profile {
+        push(
+            K::Settings,
+            "settings",
+            "default_profile",
+            "default_profile",
+            K::Profile,
+            p,
+        );
+    }
+    if let Some(l) = &s.dnssec.listener {
+        push(
+            K::Settings,
+            "settings",
+            "dnssec.listener",
+            "dnssec_listener",
+            K::Listener,
+            l,
+        );
+    }
+    for (id, l) in &m.listeners {
+        for e in &l.edges {
+            push(K::Listener, id, "edges", "runs_on", K::Edge, e);
+        }
+    }
+    let client_names: BTreeSet<&str> = m.clients.iter().map(|c| c.name.as_str()).collect();
+    for c in &m.clients {
+        if let Some(p) = &c.profile {
+            push(K::Client, &c.name, "profile", "profile", K::Profile, p);
+        }
+    }
+    for (id, p) in &m.profiles {
+        let ep = &p.edge;
+        for b in &ep.allow {
+            push(K::Profile, id, "allow", "allow", K::Bundle, b);
+        }
+        for b in &ep.block {
+            push(K::Profile, id, "block", "block", K::Bundle, b);
+        }
+        for b in &p.trial_bundles {
+            push(K::Profile, id, "trial_bundles", "trial", K::Bundle, b);
+        }
+        for z in &ep.forward_zones {
+            push(K::Profile, id, "forward_zones", "forward_zone", K::ForwardZone, z);
+        }
+        for a in &ep.lookup_providers {
+            push(
+                K::Profile,
+                id,
+                "lookup_providers",
+                "lookup",
+                K::LookupProvider,
+                &a.provider,
+            );
+            for b in &a.include_bundles {
+                push(
+                    K::Profile,
+                    id,
+                    "lookup_providers.include_bundles",
+                    "lookup_scope",
+                    K::Bundle,
+                    b,
+                );
+            }
+            for b in &a.exclude_bundles {
+                push(
+                    K::Profile,
+                    id,
+                    "lookup_providers.exclude_bundles",
+                    "lookup_scope",
+                    K::Bundle,
+                    b,
+                );
+            }
+        }
+        push(
+            K::Profile,
+            id,
+            "upstream_group",
+            "upstream_group",
+            K::UpstreamGroup,
+            &ep.upstream_group,
+        );
+        for lp in p.traffic_alerts.lookup_providers.iter().flatten() {
+            push(
+                K::Profile,
+                id,
+                "traffic_alerts.lookup_providers",
+                "alert_lookup",
+                K::LookupProvider,
+                lp,
+            );
+        }
+        for src in &ep.admitted_sources {
+            if client_names.contains(src.as_str()) {
+                push(K::Profile, id, "admitted_sources", "admits", K::Client, src);
+            }
+        }
+    }
+    for (id, g) in &m.upstream_groups {
+        for u in &g.upstreams {
+            push(K::UpstreamGroup, id, "upstreams", "member", K::Upstream, u);
+        }
+    }
+    for (id, z) in &m.forward_zones {
+        push(
+            K::ForwardZone,
+            id,
+            "group",
+            "upstream_group",
+            K::UpstreamGroup,
+            &z.group,
+        );
+    }
+    for (id, p) in &m.feed_providers {
+        for (i, f) in p.files.iter().enumerate() {
+            let safety_check_against = f
+                .feed
+                .as_ref()
+                .and_then(|t| t.get("safety_check_against"))
+                .and_then(|w| w.as_array());
+            for w in safety_check_against
+                .into_iter()
+                .flatten()
+                .filter_map(|w| w.as_str())
+            {
+                push(
+                    K::FeedProvider,
+                    id,
+                    &format!("files[{i}].feed.safety_check_against"),
+                    "safety_check",
+                    K::Bundle,
+                    w,
+                );
+            }
+        }
+        for name in p.secret_refs() {
+            push(K::FeedProvider, id, "config", "credential", K::Secret, &name);
+        }
+    }
+    for (id, f) in &m.feeds {
+        if let Some(p) = &f.provider {
+            push(K::Feed, id, "provider", "provider", K::FeedProvider, p);
+        }
+        for w in f.effective_safety_check_against() {
+            push(K::Feed, id, "safety_check_against", "safety_check", K::Bundle, &w);
+        }
+    }
+    for (id, b) in &m.bundles {
+        for bf in &b.feeds {
+            push(K::Bundle, id, "feeds", "member", K::Feed, &bf.feed);
+        }
+    }
+    for (id, p) in &m.lookup_providers {
+        for b in &p.settings.scope.include_bundles {
+            push(
+                K::LookupProvider,
+                id,
+                "scope.include_bundles",
+                "lookup_scope",
+                K::Bundle,
+                b,
+            );
+        }
+        for b in &p.settings.scope.exclude_bundles {
+            push(
+                K::LookupProvider,
+                id,
+                "scope.exclude_bundles",
+                "lookup_scope",
+                K::Bundle,
+                b,
+            );
+        }
+        for name in p.secret_refs() {
+            push(K::LookupProvider, id, "config", "credential", K::Secret, &name);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// An object's display name, if it has one and exists.
+pub fn name_of(m: &Model, kind: EntityKind, id: &str) -> Option<String> {
+    use EntityKind as K;
+    match kind {
+        K::Edge => m.edges.get(id).map(|e| e.name.clone()),
+        K::Listener => m.listeners.get(id).map(|e| e.name.clone()),
+        K::Client => m.clients.iter().find(|c| c.name == id).map(|c| c.name.clone()),
+        K::Profile => m.profiles.get(id).map(|e| e.name.clone()),
+        K::Upstream => m.upstreams.get(id).map(|e| e.name.clone()),
+        K::UpstreamGroup => m.upstream_groups.get(id).map(|e| e.name.clone()),
+        K::ForwardZone => m.forward_zones.get(id).map(|e| e.zone.clone()),
+        K::FeedProvider => m.feed_providers.get(id).map(|e| e.name.clone()),
+        K::Feed => m.feeds.get(id).map(|e| e.name.clone()),
+        K::Bundle => m.bundles.get(id).map(|e| e.name.clone()),
+        K::LookupProvider => m.lookup_providers.get(id).map(|e| e.name.clone()),
+        K::Secret | K::Settings => None,
+    }
+}
+
+/// True when the object exists.
+pub fn exists(m: &Model, kind: EntityKind, id: &str) -> bool {
+    kind == EntityKind::Settings || m.entity_value(kind, id).is_some()
+}
+
+/// What names `kind`/`id` and what it names.
+pub fn of(m: &Model, kind: EntityKind, id: &str) -> References {
+    let all = edges(m);
+    let item = |(k, i): &(EntityKind, String), e: &Edge| RefItem {
+        kind: *k,
+        id: i.clone(),
+        name: name_of(m, *k, i),
+        field: e.field.clone(),
+        role: e.role.to_string(),
+        exists: exists(m, *k, i),
+    };
+    let used_by = all
+        .iter()
+        .filter(|e| e.to.0 == kind && e.to.1 == id)
+        .map(|e| item(&e.from, e))
+        .collect();
+    let uses = all
+        .iter()
+        .filter(|e| e.from.0 == kind && e.from.1 == id)
+        .map(|e| item(&e.to, e))
+        .collect();
+    References {
+        kind,
+        id: id.to_string(),
+        used_by,
+        uses,
+        complete: true,
+    }
+}
+
+/// The objects of `kind` that reach any of `targets` through what they name, directly or
+/// through what those name (a profile → its bundles → their feeds → their provider → its
+/// secrets), and the targets of that kind themselves.
+pub fn reaching(m: &Model, kind: EntityKind, targets: &BTreeSet<(EntityKind, String)>) -> BTreeSet<String> {
+    let all = edges(m);
+    let mut seen: BTreeSet<(EntityKind, String)> = targets.clone();
+    let mut queue: VecDeque<(EntityKind, String)> = targets.iter().cloned().collect();
+    while let Some(t) = queue.pop_front() {
+        for e in all.iter().filter(|e| e.to == t) {
+            if seen.insert(e.from.clone()) {
+                queue.push_back(e.from.clone());
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|(k, _)| *k == kind)
+        .map(|(_, id)| id)
+        .collect()
+}

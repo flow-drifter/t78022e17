@@ -1,0 +1,71 @@
+// The formats a feed can be read as, tied to core's `FeedFormat`; which of them a download
+// module's feeds may take and what a file's feed starts with (`download-modules`: core refuses a
+// format the module does not write, config/validate.rs); and when two settings read a file alike
+// (config/model.rs `FormatOptions::effective`).
+import type { FeedDef, ModuleInfo } from "@/api/types";
+
+export type FeedFormat = NonNullable<FeedDef["format"]>;
+
+/** Every format, in the order they are offered. */
+export const FEED_FORMATS = ["adblock", "hosts", "plain", "misp-warninglist"] as const satisfies readonly FeedFormat[];
+/** A format core adds is missing above: this stops compiling until it is listed. */
+export const EVERY_FEED_FORMAT_LISTED: FeedFormat extends (typeof FEED_FORMATS)[number] ? true : never = true;
+
+/** The formats of a list written or pasted here, line by line. A MISP warninglist is a JSON file: it comes by import. */
+export const LINE_FORMATS = ["adblock", "hosts", "plain"] as const satisfies readonly FeedFormat[];
+
+type Module = Pick<ModuleInfo, "id" | "formats" | "default_feed">;
+
+/**
+ * The formats a module's feeds may be read as, in the order they are offered. Every format while
+ * the module is not known (the modules are not read, or core is older): core checks the save.
+ */
+export function moduleFormats(module: Partial<Module> | undefined): readonly string[] {
+  const own: readonly string[] | undefined = module?.formats;
+  if (!own || own.length === 0) return FEED_FORMATS;
+  const known: readonly string[] = FEED_FORMATS;
+  return [...known.filter((f) => own.includes(f)), ...own.filter((f) => !known.includes(f))];
+}
+
+/** The settings a file's feed starts with: the module's `default_feed`, else adblock. */
+export function defaultFeed(module: Partial<Module> | undefined): Record<string, unknown> {
+  const d = module?.default_feed;
+  return d && typeof d === "object" && !Array.isArray(d) ? { ...(d as Record<string, unknown>) } : { format: "adblock" };
+}
+
+/** The format a picker starts on: the default feed's when the module writes it, else the first it writes. */
+export function defaultFormat(module: Partial<Module> | undefined): string {
+  const formats = moduleFormats(module);
+  const f = defaultFeed(module).format;
+  return typeof f === "string" && formats.includes(f) ? f : (formats[0] ?? "adblock");
+}
+
+/** Why fewer formats are offered than there are; null for a module that writes every format. */
+export function formatsNote(module: Partial<Module> | undefined): string | null {
+  if (!module?.id || !module.formats || module.formats.length === 0) return null;
+  const formats = moduleFormats(module);
+  if (FEED_FORMATS.every((f) => formats.includes(f))) return null;
+  return `${module.id} writes ${formats.join(" or ")} files, so its feeds read them as ${formats.length === 1 ? "that" : "one of those"}.`;
+}
+
+/** Core's refusal of a format the module does not write, in core's words (config/validate.rs). */
+export function formatRefusal(module: Partial<Module> | undefined, format: unknown): string | null {
+  if (!module?.id || typeof format !== "string" || moduleFormats(module).includes(format)) return null;
+  return `a ${module.id} feed's format must be ${moduleFormats(module).join(" or ")}`;
+}
+
+type Reads = Pick<FeedDef, "format" | "format_options">;
+
+/**
+ * The options a format reads with: a plain list's names match `exact` unless it says otherwise,
+ * and no other format takes an option. An option left out and its default spelled out are one
+ * setting: neither re-reads the feed nor refuses an import.
+ */
+export function effectiveOptions(feed: Reads): { domains_as?: string } {
+  return (feed.format ?? "adblock") === "plain" ? { domains_as: feed.format_options?.domains_as ?? "exact" } : {};
+}
+
+/** Two settings read a file as the same entries: the same format with the same effective options. */
+export function readsAlike(a: Reads, b: Reads): boolean {
+  return (a.format ?? "adblock") === (b.format ?? "adblock") && !!a.format_options?.strict_hostnames === !!b.format_options?.strict_hostnames && effectiveOptions(a).domains_as === effectiveOptions(b).domains_as;
+}

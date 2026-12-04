@@ -1,0 +1,59 @@
+# Reconstructed from issue #254 excerpts — UCG-Fiber 6.0.19 IPv6 *filter: default Allow All,
+# no user Block All. Expect: PICKET-FWD placed directly above the commentless PREDEF_FW_RULE
+# NFLOG rule (and below predefined INVALID DROP); fw_catch_all reports `allow`.
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+-N UBIOS_INPUT_JUMP
+-N UBIOS_INPUT_USER_HOOK
+-N UBIOS_INPUT_IN_USER
+-N UBIOS_FORWARD_JUMP
+-N UBIOS_FORWARD_USER_HOOK
+-N UBIOS_FORWARD_IN_USER
+-N UBIOS_LAN_IN_USER
+-N UBIOS_LAN_DMZ_USER
+-N UBIOS_LAN_GUEST_USER
+-N UBIOS_LAN_LAN_USER
+-N UBIOS_LAN_VPN_USER
+-N UBIOS_LAN_WAN_USER
+-N UBIOS_DMZ_IN_USER
+-N UBIOS_DMZ_DMZ_USER
+-N UBIOS_DMZ_GUEST_USER
+-N UBIOS_DMZ_LAN_USER
+-N UBIOS_DMZ_VPN_USER
+-N UBIOS_DMZ_WAN_USER
+-A INPUT -j UBIOS_INPUT_JUMP
+-A UBIOS_INPUT_JUMP -j UBIOS_INPUT_USER_HOOK
+-A UBIOS_INPUT_USER_HOOK -j UBIOS_INPUT_IN_USER
+-A FORWARD -j UBIOS_FORWARD_JUMP
+-A UBIOS_FORWARD_JUMP -j UBIOS_FORWARD_USER_HOOK
+-A UBIOS_FORWARD_USER_HOOK -j UBIOS_FORWARD_IN_USER
+-A UBIOS_FORWARD_IN_USER -i br0 -m comment --comment 00000001095216690470 -j UBIOS_LAN_IN_USER
+-A UBIOS_FORWARD_IN_USER -i br99 -m comment --comment 00000001095216690471 -j UBIOS_DMZ_IN_USER
+# Verbatim scrubbed excerpt from issue #254 (UBIOS_LAN_IN_USER zone dispatch):
+-A UBIOS_LAN_IN_USER -m set --match-set UBIOS_DMZ_subnets dst -m comment --comment 00000001095216690480 -j UBIOS_LAN_DMZ_USER
+-A UBIOS_LAN_IN_USER -m set --match-set UBIOS_GUEST_subnets dst -m comment --comment 00000001095216690481 -j UBIOS_LAN_GUEST_USER
+-A UBIOS_LAN_IN_USER -m set --match-set UBIOS_LAN_subnets dst -m comment --comment 00000001095216690482 -j UBIOS_LAN_LAN_USER
+-A UBIOS_LAN_IN_USER -m set --match-set UBIOS_VPN_subnets dst -m comment --comment 00000001095216690483 -j UBIOS_LAN_VPN_USER
+-A UBIOS_LAN_IN_USER -m set ! --match-set UBIOS_local_zoned_subnets dst -m comment --comment 00000001095216690484 -j UBIOS_LAN_WAN_USER
+-A UBIOS_DMZ_IN_USER -m set --match-set UBIOS_DMZ_subnets dst -m comment --comment 00000001095216690490 -j UBIOS_DMZ_DMZ_USER
+-A UBIOS_DMZ_IN_USER -m set --match-set UBIOS_GUEST_subnets dst -m comment --comment 00000001095216690491 -j UBIOS_DMZ_GUEST_USER
+-A UBIOS_DMZ_IN_USER -m set --match-set UBIOS_LAN_subnets dst -m comment --comment 00000001095216690492 -j UBIOS_DMZ_LAN_USER
+-A UBIOS_DMZ_IN_USER -m set --match-set UBIOS_VPN_subnets dst -m comment --comment 00000001095216690493 -j UBIOS_DMZ_VPN_USER
+-A UBIOS_DMZ_IN_USER -m set ! --match-set UBIOS_local_zoned_subnets dst -m comment --comment 00000001095216690494 -j UBIOS_DMZ_WAN_USER
+-A UBIOS_LAN_DMZ_USER -m comment --comment 00000001097364144127 -j ACCEPT
+-A UBIOS_LAN_GUEST_USER -m comment --comment 00000001097364144127 -j ACCEPT
+-A UBIOS_LAN_LAN_USER -m comment --comment 00000001097364144127 -j ACCEPT
+-A UBIOS_LAN_VPN_USER -m comment --comment 00000001097364144127 -j ACCEPT
+-A UBIOS_DMZ_DMZ_USER -m comment --comment 00000001097364144127 -j ACCEPT
+-A UBIOS_DMZ_GUEST_USER -m comment --comment 00000001097364144127 -j DROP
+-A UBIOS_DMZ_LAN_USER -m comment --comment 00000001097364144127 -j DROP
+-A UBIOS_DMZ_VPN_USER -m comment --comment 00000001097364144127 -j DROP
+-A UBIOS_LAN_WAN_USER -p udp -m set --match-set UBIOS_policy_dst_port_1 dst -m comment --comment 00000000008589944592 -j ACCEPT
+-A UBIOS_LAN_WAN_USER -m conntrack --ctstate INVALID -m comment --comment 00000001095216690481 -j DROP
+-A UBIOS_LAN_WAN_USER -m state --state NEW -m limit --limit 50/sec --limit-burst 100 -j NFLOG --nflog-prefix  "00000000-0000-4000-8000-00000000fffe;PREDEF_FW_RULE;ACCEPT" --nflog-group 1 --nflog-threshold 16
+-A UBIOS_LAN_WAN_USER -m comment --comment 00000001097364144127 -j ACCEPT
+# Verbatim scrubbed excerpt from issue #254 (predefined INVALID + PREDEF_FW_RULE default):
+-A UBIOS_DMZ_WAN_USER -m conntrack --ctstate INVALID -m comment --comment 00000001095216690481 -j DROP
+-A UBIOS_DMZ_WAN_USER -m state --state NEW -m limit --limit 50/sec --limit-burst 100 -j NFLOG --nflog-prefix  "00000000-0000-4000-8000-00000000ffff;PREDEF_FW_RULE;ACCEPT" --nflog-group 1 --nflog-threshold 16
+-A UBIOS_DMZ_WAN_USER -m comment --comment 00000001097364144127 -j ACCEPT

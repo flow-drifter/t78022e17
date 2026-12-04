@@ -1,0 +1,264 @@
+// A query record against today's configuration (DESIGN §6.11): which profile the client list
+// gives the source now, and what is known to have changed since the request. Core does not serve
+// this yet (API-NEEDS A-17), so both panels say what they compare with and how far they can see;
+// neither says the outcome would differ. "With today's lists" answers that for the deciding bundle.
+import type * as React from "react";
+import { Link } from "@tanstack/react-router";
+import { Explain, Facts, Panel } from "@/components/patterns/page";
+import { SafeText } from "@/components/patterns/text";
+import { useBundleStatuses, useEntities, useSettings } from "@/api/queries";
+import type { BundleStatus, ClientDef, ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
+import { useNewestChanges } from "@/features/profiles/data";
+import { effectiveScope } from "@/features/profiles/model";
+import { formatTime } from "@/lib/format";
+import { chooseProfile, type PassedOver } from "./chooser";
+import type { LogDetail } from "./evidence";
+
+const link = "underline underline-offset-2";
+
+/**
+ * How a record's bundle version relates to core's built head. The record carries the first 16
+ * hex digits of the head the edge had (picket-api `ids.rs`), or an object of parts while an
+ * activation was under way; the status carries the whole head and when it was built.
+ *
+ * A different head is "built again since" only when core built it after the request (`at`). Built
+ * before the request, the edge was behind: a rollout under way, or an edge that was offline.
+ */
+export function versionAgainstHead(
+  recorded: unknown,
+  status: Pick<BundleStatus, "head" | "built_at"> | undefined,
+  at?: string,
+): "same" | "built_again" | "edge_behind" | "differs" | "mid_activation" | "unknown" {
+  if (recorded && typeof recorded === "object") return "mid_activation";
+  if (typeof recorded !== "string" || !recorded || !status?.head) return "unknown";
+  if (status.head.toLowerCase().startsWith(recorded.toLowerCase())) return "same";
+  const built = status.built_at ? Date.parse(status.built_at) : NaN;
+  const asked = at ? Date.parse(at) : NaN;
+  if (Number.isNaN(built) || Number.isNaN(asked)) return "differs";
+  return built > asked ? "built_again" : "edge_behind";
+}
+
+/**
+ * The bundles a profile uses: its allow, block and trial bundles, and the bundles its lookups'
+ * scopes name. An edge holds every bundle of its configuration, and a record lists them all.
+ */
+export function bundlesOfProfile(profile: ProfileDef, providers: LookupProviderDef[]): Set<string> {
+  const scopes = (profile.lookup_providers ?? []).flatMap((a) => {
+    const s = effectiveScope({ provider: a.provider ?? "", timing: a.timing ?? "before_answer", include_bundles: a.include_bundles ?? [], exclude_bundles: a.exclude_bundles ?? [] }, providers.find((x) => x.id === a.provider));
+    return s ? [...s.skips, ...s.onlyIn.flat()] : [...(a.include_bundles ?? []), ...(a.exclude_bundles ?? [])];
+  });
+  return new Set([...(profile.allow ?? []), ...(profile.block ?? []), ...(profile.trial_bundles ?? []), ...scopes]);
+}
+
+/** The profile's journal rows newer than the record, and how far back the rows read reach. */
+export function profileChangesSince(changes: ConfigChange[], profile: string, ts: string): { rows: ConfigChange[]; reachesBack: string | null; covers: boolean } {
+  const oldest = changes.at(-1)?.at ?? null;
+  return {
+    rows: changes.filter((c) => c.entity === "profile" && c.entity_id === profile && c.at > ts),
+    reachesBack: oldest,
+    // Only when the rows read go back past the record is "no change among them" the whole answer.
+    covers: oldest !== null && oldest <= ts,
+  };
+}
+
+/** Why an entry that names the source gave it no profile, after "names this source and". */
+function passedWords(x: PassedOver): React.ReactNode {
+  if (x.why === "no_profile") return "sets no profile.";
+  return (
+    <>
+      sets the profile <SafeText mono>{x.profile ?? ""}</SafeText>, which {x.why === "profile_missing" ? "does not exist." : "does not admit it."}
+    </>
+  );
+}
+
+/** Which profile the client list as it is now gives the record's source, beside the profile the edge applied then. */
+export function WhyProfile({ r }: { r: LogDetail }) {
+  const clients = useEntities("clients");
+  const profiles = useEntities("profiles");
+  const settings = useSettings();
+  if (!r.profile) return null;
+  const ready = clients.data && profiles.data && settings.data;
+  const entryByName: ClientDef | undefined = r.device ? clients.data?.find((c) => c.name === r.device) : undefined;
+  // From the record's own source address and the name the edge logged, in the edge's order.
+  const now = ready ? chooseProfile({ device: r.device, address: r.source_addr }, clients.data, profiles.data, settings.data.settings.default_profile ?? null) : null;
+  const same = now?.profileId === r.profile;
+  const encrypted = r.proto === "doh" || r.proto === "dot";
+  return (
+    <Panel title="Why this profile" description="The edge chose the profile when it answered, from the device and the client list it had then. It does not report which entry it used; this compares with the client list as it is now, in the order the edge uses: the entry that lists the device's MAC, then the entries whose source ranges hold the address (the most specific first), then the default profile.">
+      <Facts
+        items={[
+          [
+            "Applied then",
+            <Link to="/profiles/$profileId" params={{ profileId: r.profile }} className={link}>
+              <SafeText>{r.profile}</SafeText>
+            </Link>,
+          ],
+          [
+            "Device as the edge named it",
+            r.device ? (
+              <span>
+                <SafeText>{r.device}</SafeText>
+                {entryByName ? " (a client entry of that name exists now)" : ready ? " (no client entry has that name now: it is a MAC, or the entry was renamed or removed)" : ""}
+              </span>
+            ) : (
+              "Not identified: only the source address is known"
+            ),
+          ],
+          [
+            "By the client list now",
+            !ready ? (
+              clients.error || profiles.error || settings.error ? (
+                "could not be read"
+              ) : (
+                "reading…"
+              )
+            ) : now?.dependsOnMac ? (
+              <span>
+                Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}
+                <SafeText mono>{now.dependsOnMac.entry}</SafeText>, not all.
+              </span>
+            ) : now?.profileId ? (
+              <span>
+                <SafeText>{now.profileId}</SafeText>
+                {now.through.kind === "mac_entry" ? (
+                  <>
+                    , through the client entry <SafeText mono>{now.through.entry}</SafeText> (it lists the device&apos;s MAC)
+                  </>
+                ) : now.through.kind === "range_entry" ? (
+                  <>
+                    , through the client entry <SafeText mono>{now.through.entry}</SafeText> (its source range <SafeText mono>{now.through.range}</SafeText> holds the address)
+                  </>
+                ) : now.passedOver.length > 0 ? (
+                  ", the default profile: no client entry that names this source gives it a profile"
+                ) : (
+                  ", the default profile: no client entry names this source"
+                )}
+              </span>
+            ) : (
+              <span>
+                No profile: the edge refuses queries from this source.{" "}
+                {now?.defaultPassedOver === "not_admitted"
+                  ? "The default profile does not admit it."
+                  : now?.defaultPassedOver === "profile_missing"
+                    ? "The default profile does not exist."
+                    : now && now.passedOver.length > 0
+                      ? "No client entry that names it gives it a profile, and no default profile is set."
+                      : "No client entry names it, and no default profile is set."}
+              </span>
+            ),
+          ],
+        ]}
+      />
+      {ready && now && now.passedOver.length > 0 && (
+        <ul className="mt-2 space-y-0.5 text-small text-muted-foreground" aria-label="Client entries passed over">
+          {now.passedOver.map((x) => (
+            <li key={x.entry}>
+              <SafeText mono>{x.entry}</SafeText> names this source and {passedWords(x)}
+            </li>
+          ))}
+        </ul>
+      )}
+      {ready && !same && !now?.dependsOnMac && (
+        <Explain className="mt-3">
+          This differs from the profile applied then. That does not have to be a change: the client list, a profile&apos;s admitted sources or the default profile may have been edited since, and the record does not hold the device&apos;s MAC, so an
+          entry that lists MACs is found by the name the edge logged{encrypted ? "; and a device that asks over DoH or DoT can reach a profile's own address, whatever the client list says" : ""}. The device&apos;s page under{" "}
+          <Link to="/devices/$deviceKey" params={{ deviceKey: r.device ?? r.source_addr }} className={link}>
+            Devices
+          </Link>{" "}
+          shows what applies to it now.
+        </Explain>
+      )}
+    </Panel>
+  );
+}
+
+/** What is known to have changed since the request: core's built bundle versions, and the profile's journal rows. */
+export function SinceThen({ r }: { r: LogDetail }) {
+  const statuses = useBundleStatuses();
+  const changes = useNewestChanges(r.profile ?? "", !!r.profile);
+  const profiles = useEntities("profiles");
+  const providers = useEntities("lookup-providers");
+  const recorded = (r.versions as { bundles?: Record<string, unknown> } | null | undefined)?.bundles ?? {};
+  const held = Object.keys(recorded);
+  // The record lists every bundle the edge held; only the profile's can have decided this request.
+  const profile = r.profile ? profiles.data?.find((x) => x.id === r.profile) : undefined;
+  const used = profile && providers.data ? bundlesOfProfile(profile, providers.data) : null;
+  const ids = used ? held.filter((b) => used.has(b)) : held;
+  if (held.length === 0 && !r.profile) return null;
+  const since = r.profile && changes.data ? profileChangesSince(changes.data.items, r.profile, r.ts) : null;
+  const WORDS = {
+    same: "Core's built version is still the one this edge used.",
+    built_again: "Core has built it again since.",
+    edge_behind: "The edge was using an older version than core had built then.",
+    differs: "Core's built version is not the one the edge used; when core built it is not known.",
+    mid_activation: "The edge was switching versions when it answered.",
+    unknown: "Not known: core has no built version to compare with.",
+  } as const;
+  return (
+    <Panel
+      title="Since then"
+      description="What is known to have changed after this request. It compares with what core has built, which is not necessarily what the edge runs now, and it does not say whether the decision would differ: “With today's lists” asks that."
+    >
+      <div className="space-y-3">
+        {ids.length > 0 && (
+          <ul className="space-y-1 text-body" aria-label="Bundle versions since">
+            {ids.map((b) => (
+              <li key={b} className="flex flex-wrap items-baseline gap-x-2">
+                <Link to="/bundles/$bundleId" params={{ bundleId: b }} className={link}>
+                  <SafeText>{b}</SafeText>
+                </Link>
+                <span className="text-muted-foreground">
+                  {statuses.data ? WORDS[versionAgainstHead(recorded[b], statuses.data.find((s) => s.bundle === b), r.ts)] : statuses.error ? "Core's built versions could not be read." : "Reading core's built versions…"}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {held.length > 0 && (
+          <p className="text-small text-muted-foreground">
+            {used
+              ? ids.length === 0
+                ? `None of the ${held.length === 1 ? "one bundle" : `${held.length} bundles`} the edge held is used by this profile as it is now.`
+                : held.length > ids.length
+                  ? `The bundles this profile uses now, of the ${held.length} the edge held.`
+                  : "Every bundle the edge held is used by this profile."
+              : r.profile && profiles.data && !profile
+                ? "The profile is not among today's profiles: every bundle the edge held is listed."
+                : "Which of them this profile uses is not known yet: every bundle the edge held is listed."}
+          </p>
+        )}
+        {r.profile && (
+          <p className="text-body">
+            {changes.data === undefined ? (
+              changes.error ? (
+                "The configuration's history could not be read."
+              ) : (
+                "Reading the configuration's history…"
+              )
+            ) : since?.rows[0] ? (
+              <>
+                The profile <SafeText mono>{r.profile}</SafeText> was changed {since.rows.length === 1 ? "once" : `${since.rows.length} times`} since, last {formatTime(since.rows[0].at)}.{" "}
+                <Link to="/profiles/$profileId" params={{ profileId: r.profile }} search={{ tab: "history" } as never} className={link}>
+                  Its history
+                </Link>
+              </>
+            ) : since?.covers ? (
+              <>
+                The profile <SafeText mono>{r.profile}</SafeText> itself has not been changed since.
+              </>
+            ) : (
+              <>
+                No change to the profile <SafeText mono>{r.profile}</SafeText> is among the changes read{since?.reachesBack ? ` (they reach back to ${formatTime(since.reachesBack)}, after this request)` : ""}: older ones are in{" "}
+                <Link to="/history" className={link}>
+                  History
+                </Link>
+                .
+              </>
+            )}
+          </p>
+        )}
+        <p className="text-small text-muted-foreground">Not covered: the client list, the default profile, which feeds a bundle holds, forward zones and lookup providers. A change to any of them can also change what a device gets.</p>
+      </div>
+    </Panel>
+  );
+}

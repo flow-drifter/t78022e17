@@ -1,0 +1,1861 @@
+//! Convergence on the manifest (edge.md §13, api.md §2, §4; decision record 0131).
+//!
+//! - The edge fetches its manifest `configs/<fp>.json` with `If-None-Match` on each `changed`,
+//!   after every (re)connect and every 60 s. It names the config by id, the secrets envelope by
+//!   id, the targets (bundle and verdict-set heads, the release offer) and the requests. Every
+//!   object is verified before use: its id is the BLAKE3 of its bytes, which must equal the
+//!   `ETag` when core sends one (and the id the manifest names). Core is untrusted (README §2):
+//!   an object is bounded in bytes, values and depth before it is parsed, its logging settings
+//!   are range-checked, and parse errors never quote its values.
+//! - **Requests** (`flush_dns`, `flush_lookups`, `revoked_allows`, `granted_allows`,
+//!   `install_now`) are read one by one, so one malformed entry costs only itself, and applied
+//!   as soon as a manifest carrying them is fetched, whatever becomes of the config: one that
+//!   can't be fetched, parsed or activated holds none back (#154). Ids are compared only for
+//!   equality with the last applied one, recorded in `state.json`, reported as `applied`. A
+//!   request that failed is retried on every later round, a 304 included; after a restart nothing
+//!   is cached, so the first fetch carries no `If-None-Match`.
+//! - **Secrets** go on their own ([`Convergence::apply_secrets`]): a new envelope is fetched
+//!   (or read from `secrets/`), opened with the edge's key and its values handed to the lookup
+//!   clients, before and apart from any activation, so a rotation never waits on a bundle.
+//! - **The config** is fetched by id only when it changed (`config/<id>.json` keeps the last 3,
+//!   as served) and goes with the targets through the [`Activator`] until the edge runs what the
+//!   manifest names, retried with backoff. `config/<id>.json` and `state.json` are written only
+//!   when the config changes, never for new targets or requests.
+//! - Grants (`granted_allows`, UI need A-26) carry no request id: each is acted on once, and
+//!   `applied.grants` says what became of it (`made` or a refusal code) for as long as the
+//!   manifest carries it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use async_trait::async_trait;
+
+use picket_api::edge_api::keys;
+use picket_api::edge_config::{
+    EdgeConfig, Flush, GrantedAllow, InstallNow, ReleaseOffer, RevokedAllows, SecretsRef,
+};
+use picket_api::logs::{Versions, event_kind};
+use picket_api::session::{ActivationFailure, ActivationState, ActivationStatus, Applied};
+use picket_api::time::Timestamp;
+
+use crate::core_client::{ClientError, CoreClient, ObjectReply};
+use crate::desired::Desired;
+use crate::edge::{ActiveState, ConvergenceStatus, Edge};
+use crate::fsutil::{self, WriteOpts};
+use crate::hooks::{Activation, ActivationTarget, Activator, Component, RequestHandler};
+use crate::logs::fields;
+use crate::paths::DataLayout;
+use crate::state::{KEEP_CONFIGS, State, StoredConfig};
+use crate::update::{InstallDecision, decide_install};
+
+/// The bounds of a config, and of the manifest that names it (README §2 Bounded), shared with
+/// core, which doesn't publish one past them (`picket_api::edge_limits`, decision record 0130):
+/// bytes, JSON values and nesting, checked before anything is parsed.
+pub use picket_api::edge_limits::{
+    CONFIG_BYTES as MAX_CONFIG, CONFIG_DEPTH as MAX_CONFIG_DEPTH, CONFIG_VALUES as MAX_CONFIG_VALUES,
+    check_shape,
+};
+/// Most `flush_lookups` requests acted on per manifest, and most ids kept in
+/// `applied.flush_lookups` (README §2 Bounded).
+pub const MAX_FLUSH_LOOKUPS: usize = 256;
+/// Longest lookup provider id a flush request may name.
+const MAX_PROVIDER_ID: usize = 128;
+
+/// A serde_json error as text that never quotes the input (README §2 Secrets: a malformed
+/// secret, or any config value, must not reach the journal or an `activation_failed` reason).
+/// serde's messages embed the offending value (`invalid type: string "…", expected a map`), and
+/// custom ones may too; this keeps the kind, the position and only what comes from the schema.
+pub fn json_error(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let kind = match e.classify() {
+        Category::Io => "unreadable",
+        Category::Syntax => "malformed JSON",
+        Category::Eof => "truncated JSON",
+        Category::Data => "a value of the wrong type or out of range",
+    };
+    let mut out = format!("{kind} at line {} column {}", e.line(), e.column());
+    if e.classify() == Category::Data {
+        // Rendered bounded; a message cut short is trusted for nothing.
+        let text = crate::diag::cap_to(e, 1024);
+        let suffix = format!(" at line {} column {}", e.line(), e.column());
+        if let Some(msg) = text.strip_suffix(suffix.as_str()) {
+            if msg.starts_with("missing field `") || msg.starts_with("duplicate field `") {
+                // Field names come from the schema.
+                out.push_str(&format!(" ({msg})"));
+            } else if [
+                "invalid type: ",
+                "invalid value: ",
+                "invalid length ",
+                "unknown variant ",
+            ]
+            .iter()
+            .any(|p| msg.starts_with(p))
+                && let Some((_, expected)) = msg.rsplit_once(", expected ")
+            {
+                // The schema's part follows the value, so the last ", expected " is the
+                // schema's.
+                out.push_str(&format!(" (expected {expected})"));
+            }
+        }
+    }
+    out
+}
+
+/// The targets a manifest names beside its config: bundle and verdict-set heads, the release
+/// offer (with the `install_now` request joined to it when the request names that release).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Targets {
+    pub bundles: BTreeMap<String, String>,
+    pub verdict_sets: BTreeMap<String, String>,
+    pub release: Option<ReleaseOffer>,
+}
+
+/// A verified manifest, and the config it names once at hand.
+#[derive(Clone, Debug)]
+pub struct Fetched {
+    /// The manifest's id (its BLAKE3 = ETag).
+    pub id: String,
+    /// The requests it carries, read field by field (edge.md §13: applied even when the rest
+    /// doesn't parse or can't run).
+    pub requests: Arc<Requests>,
+    /// The id of the config it names (`config/<id>.json`).
+    pub hash: String,
+    /// The secrets envelope it names (`Err`: a reference that doesn't parse).
+    pub secrets: Result<Option<SecretsRef>, String>,
+    /// Its targets, checked (`Err`: one names a path trick or isn't an id).
+    pub targets: Result<Targets, String>,
+    /// The config with the targets: `None` until the config is at hand ([`Fetched::with_config`]),
+    /// `Err` when it can't run (doesn't parse or validate).
+    pub config: Option<Result<Arc<Desired>, String>>,
+    /// The config's bytes as core served them (what `config/<id>.json` stores).
+    pub canonical: Arc<Vec<u8>>,
+}
+
+/// Verifies `bytes` as the object `id` (when known) with `etag`, bounded and shape-checked.
+fn verify(bytes: &[u8], id: Option<&str>, etag: Option<&str>, what: &str) -> Result<String> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CONFIG {
+        return Err(anyhow!("{what} is over {MAX_CONFIG} bytes"));
+    }
+    let got = picket_api::ids::object_id(bytes);
+    if let Some(e) = etag
+        && e != got
+    {
+        return Err(anyhow!(
+            "{what}'s ETag {:?} isn't its BLAKE3 {got}",
+            crate::diag::truncate(e, 80)
+        ));
+    }
+    if let Some(want) = id
+        && want != got
+    {
+        return Err(anyhow!("{what} isn't the one the manifest names"));
+    }
+    check_shape(bytes).map_err(|e| anyhow!("{what} refused: {e}"))?;
+    Ok(got)
+}
+
+impl Fetched {
+    /// Verifies and reads a manifest's bytes. `etag` is core's `ETag`, if any. The config it
+    /// names is fetched apart ([`Fetched::with_config`]).
+    pub fn from_bytes(bytes: &[u8], etag: Option<&str>) -> Result<Self> {
+        use serde::Deserialize;
+        let id = verify(bytes, None, etag, "manifest")?;
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| anyhow!("manifest isn't JSON: {}", json_error(&e)))?;
+        if !value.is_object() {
+            return Err(anyhow!("manifest isn't a JSON object"));
+        }
+        let hash = value
+            .get("config")
+            .and_then(serde_json::Value::as_str)
+            .filter(|c| picket_api::ids::is_object_id(c))
+            .ok_or_else(|| anyhow!("manifest names no config"))?
+            .to_owned();
+        let secrets = match value.get("secrets") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => SecretsRef::deserialize(v)
+                .map_err(|e| json_error_of(&e))
+                .and_then(|r| {
+                    if picket_api::ids::is_object_id(&r.id) {
+                        Ok(Some(r))
+                    } else {
+                        Err("the secrets envelope's id isn't an id".to_owned())
+                    }
+                }),
+        };
+        let requests = requests_of(&value);
+        let targets = targets_of(&value, &requests);
+        Ok(Self {
+            id,
+            requests: Arc::new(requests),
+            hash,
+            secrets,
+            targets,
+            config: None,
+            canonical: Arc::new(Vec::new()),
+        })
+    }
+
+    /// Takes the config's bytes (fetched, or read from `config/<id>.json`): verified against the
+    /// id the manifest names, parsed, checked and joined with the targets. `Err` only for bytes
+    /// that aren't that config; one that doesn't parse or run is recorded in `config`.
+    pub fn with_config(&mut self, bytes: Vec<u8>, etag: Option<&str>) -> Result<()> {
+        verify(&bytes, Some(&self.hash), etag, "config")?;
+        let policy = serde_json::from_slice::<EdgeConfig>(&bytes)
+            .map(Arc::new)
+            .map_err(|e| json_error(&e));
+        self.config = Some(self.assemble(policy));
+        self.canonical = Arc::new(bytes);
+        Ok(())
+    }
+
+    /// Takes the config of another manifest naming the same one (core sent new targets or
+    /// requests): no fetch.
+    pub fn same_config_as(&mut self, other: &Fetched) -> bool {
+        let Some(Ok(c)) = other.config.as_ref().filter(|_| other.hash == self.hash) else {
+            return false;
+        };
+        self.config = Some(self.assemble(Ok(Arc::clone(&c.policy))));
+        self.canonical = Arc::clone(&other.canonical);
+        true
+    }
+
+    fn assemble(
+        &self,
+        policy: std::result::Result<Arc<EdgeConfig>, String>,
+    ) -> std::result::Result<Arc<Desired>, String> {
+        let t = self.targets.clone()?;
+        let d = Desired {
+            policy: policy?,
+            bundles: t.bundles,
+            verdict_sets: t.verdict_sets,
+            release: t.release,
+        };
+        validate(&d)?;
+        Ok(effective(d))
+    }
+}
+
+/// A serde error for a value inside a JSON tree, as text that never quotes it.
+fn json_error_of(e: &serde_json::Error) -> String {
+    let text = crate::diag::cap_to(e, 1024);
+    match text.split_once(", expected ") {
+        Some((_, expected)) => format!("a value of the wrong type (expected {expected})"),
+        None => "a value of the wrong type".to_owned(),
+    }
+}
+
+/// The targets a manifest names; `install_now` is joined to the offer it names.
+fn targets_of(v: &serde_json::Value, req: &Requests) -> std::result::Result<Targets, String> {
+    use serde::Deserialize;
+    let map = |k: &str| -> std::result::Result<BTreeMap<String, String>, String> {
+        match v.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(BTreeMap::new()),
+            Some(m) => {
+                BTreeMap::<String, String>::deserialize(m).map_err(|e| format!("{k}: {}", json_error_of(&e)))
+            }
+        }
+    };
+    let mut release = match v.get("release") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(r) => Some(ReleaseOffer::deserialize(r).map_err(|e| format!("release: {}", json_error_of(&e)))?),
+    };
+    if let Some(offer) = release.as_mut() {
+        offer.install_now = req.release.as_ref().and_then(|r| r.install_now.clone());
+    }
+    Ok(Targets {
+        bundles: map("bundles")?,
+        verdict_sets: map("verdict_sets")?,
+        release,
+    })
+}
+
+/// The config the edge runs: without lookup providers and verdict sets no profile attaches
+/// `before_answer` ([`crate::dns::runtime::keep_required_providers`], #44).
+fn effective(mut c: Desired) -> Arc<Desired> {
+    let dropped = crate::dns::runtime::keep_required_providers(&mut c);
+    if !dropped.is_empty() {
+        tracing::debug!(
+            "lookup providers no profile attaches sync, not run: {}",
+            crate::diag::truncate(&dropped.join(", "), 256)
+        );
+    }
+    Arc::new(c)
+}
+
+/// Checks what the edge will use in paths and comparisons (README §2 Untrusted input: core is
+/// untrusted as seen by the edge). Deeper checks of listeners, profiles and upstreams belong to
+/// the modules that build them ([`crate::dns::runtime`], [`crate::dns::upstream`]).
+pub fn validate(c: &Desired) -> std::result::Result<(), String> {
+    let name_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    for (b, head) in &c.bundles {
+        if !name_ok(b) || !picket_api::ids::is_object_id(head) {
+            return Err(format!(
+                "bad bundle head {:?} → {:?}",
+                crate::diag::truncate(b, 64),
+                crate::diag::truncate(head, 80)
+            ));
+        }
+    }
+    for (p, head) in &c.verdict_sets {
+        if !name_ok(p) || !picket_api::ids::is_object_id(head) {
+            return Err(format!("bad verdict-set head {:?}", crate::diag::truncate(p, 64)));
+        }
+    }
+    for p in c.lookup_providers.keys() {
+        if !name_ok(p) {
+            return Err(format!(
+                "bad lookup provider id {:?}",
+                crate::diag::truncate(p, 64)
+            ));
+        }
+    }
+    for l in &c.listeners {
+        if !name_ok(&l.id) {
+            return Err(format!("bad listener id {:?}", crate::diag::truncate(&l.id, 64)));
+        }
+    }
+    if let Some(problem) = crate::logs::logging_problem(&c.logging) {
+        return Err(problem);
+    }
+    Ok(())
+}
+
+/// The requests a manifest carries (`requests`), read field by field from the JSON, so a
+/// malformed entry costs only itself (edge.md §13).
+#[derive(Clone, Debug, Default)]
+pub struct Requests {
+    pub flush: Flush,
+    pub revoked_allows: Option<RevokedAllows>,
+    /// Each grant that parses, at most [`picket_api::edge_config::MAX_GRANTED_ALLOWS`].
+    pub granted_allows: Vec<GrantedAllow>,
+    /// The release offer with `install_now` joined to it, when both parse whole.
+    pub release: Option<ReleaseOffer>,
+    /// The lookup providers the config runs, once it is at hand (`applied.flush_lookups` keeps
+    /// their ids).
+    pub lookup_providers: Vec<String>,
+}
+
+pub fn requests_of(v: &serde_json::Value) -> Requests {
+    use serde::Deserialize;
+    let r = v.get("requests");
+    // Each request on its own (api.md §4): one malformed entry costs only itself.
+    let dns = r
+        .and_then(|f| f.get("flush_dns"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let lookups = r
+        .and_then(|f| f.get("flush_lookups"))
+        .and_then(serde_json::Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(p, id)| Some((p.clone(), id.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let revoked_allows = r
+        .and_then(|f| f.get("revoked_allows"))
+        .and_then(serde_json::Value::as_object)
+        .map(|r| RevokedAllows {
+            id: r
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            allows: r
+                .get("allows")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default(),
+        });
+    let granted_allows = r
+        .and_then(|f| f.get("granted_allows"))
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .take(picket_api::edge_config::MAX_GRANTED_ALLOWS)
+                .filter_map(|g| GrantedAllow::deserialize(g).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    // An install is acted on only when its offer and the request parse whole; the offer is a
+    // target, the request a command that names it (decision record 0131).
+    let install_now = r
+        .and_then(|f| f.get("install_now"))
+        .and_then(|i| Option::<InstallNow>::deserialize(i).ok().flatten());
+    let release = v
+        .get("release")
+        .and_then(|r| Option::<ReleaseOffer>::deserialize(r).ok().flatten())
+        .map(|mut o| {
+            o.install_now = install_now.filter(|i| i.version == o.version && i.blake3 == o.blake3);
+            o
+        });
+    Requests {
+        flush: Flush { dns, lookups },
+        revoked_allows,
+        granted_allows,
+        release,
+        lookup_providers: Vec::new(),
+    }
+}
+
+/// Keeps `applied.flush_lookups` bounded: providers the manifest no longer names (requested, or
+/// run by its config) lose their entry, and at most [`MAX_FLUSH_LOOKUPS`] stay.
+pub fn prune_flush_lookups(applied: &mut std::collections::BTreeMap<String, String>, req: &Requests) {
+    applied.retain(|p, _| req.flush.lookups.contains_key(p) || req.lookup_providers.contains(p));
+    while applied.len() > MAX_FLUSH_LOOKUPS {
+        let Some(k) = applied.keys().next_back().cloned() else {
+            break;
+        };
+        applied.remove(&k);
+    }
+}
+
+/// Writes `config/<id>.json`, the config's bytes as core served them, if it isn't there. 0600:
+/// it holds no secret value (those travel sealed, apart), but it is the edge's own.
+pub fn store_config_file(layout: &DataLayout, hash: &str, canonical: &[u8]) -> Result<()> {
+    let dir = layout.config_dir();
+    fsutil::create_dir_all_mode(&dir, 0o700)?;
+    let path = dir.join(format!("{hash}.json"));
+    if let Ok(b) = fsutil::read_nofollow_bounded(&path, MAX_CONFIG)
+        && picket_api::ids::object_id(&b) == hash
+    {
+        return Ok(());
+    }
+    fsutil::atomic_write(&path, canonical, WriteOpts::mode(0o600))?;
+    Ok(())
+}
+
+/// Deletes `config/*.json` files `state.json` no longer lists (edge.md §2).
+pub fn delete_unreferenced_configs(layout: &DataLayout, state: &State) {
+    let Ok(rd) = std::fs::read_dir(layout.config_dir()) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(hash) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        if !state.configs.iter().any(|c| c.hash == hash) {
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The stored configs that can never run: missing, failing their BLAKE3 hash, or not parsing.
+/// A file that can't be read for another reason (permissions, an I/O error) isn't counted: that
+/// may pass. Startup drops these from `state.json` and deletes their files, so `have` lists only
+/// configs the edge holds (api.md §3).
+pub fn unusable_stored(layout: &DataLayout, state: &State) -> Vec<String> {
+    let mut out = vec![];
+    for sc in &state.configs {
+        let path = layout.config_dir().join(format!("{}.json", sc.hash));
+        let bad = match fsutil::read_nofollow_bounded(&path, MAX_CONFIG) {
+            Ok(b) => {
+                picket_api::ids::object_id(&b) != sc.hash
+                    || check_shape(&b).is_err()
+                    || serde_json::from_slice::<EdgeConfig>(&b).is_err()
+            }
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ),
+        };
+        if bad {
+            out.push(sc.hash.clone());
+        }
+    }
+    out
+}
+
+/// The stored configs that verify (BLAKE3 of the file = its id) and parse, newest first
+/// (edge.md §3 step 1), without targets (`active.json` keeps the heads each ran with). A failing
+/// one is reported and skipped.
+pub fn load_stored(layout: &DataLayout, state: &State) -> Vec<(StoredConfig, Arc<Desired>, Arc<Vec<u8>>)> {
+    let mut out = vec![];
+    for sc in &state.configs {
+        let path = layout.config_dir().join(format!("{}.json", sc.hash));
+        let bytes = match fsutil::read_nofollow_bounded(&path, MAX_CONFIG) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("stored config {}: {}", path.display(), crate::diag::cap(e));
+                continue;
+            }
+        };
+        if picket_api::ids::object_id(&bytes) != sc.hash {
+            tracing::warn!(
+                "stored config {} fails its BLAKE3 check; skipping it",
+                path.display()
+            );
+            continue;
+        }
+        if let Err(e) = check_shape(&bytes) {
+            tracing::warn!("stored config {} refused: {e}", path.display());
+            continue;
+        }
+        match serde_json::from_slice::<EdgeConfig>(&bytes) {
+            Ok(c) => out.push((sc.clone(), effective(Desired::from_policy(c)), Arc::new(bytes))),
+            Err(e) => tracing::warn!(
+                "stored config {} doesn't parse: {}",
+                path.display(),
+                json_error(&e)
+            ),
+        }
+    }
+    out
+}
+
+/// Records `hash` (stored from `object`) as the newest config, keeping the last 3.
+fn push_config(s: &mut State, hash: &str, object: &str) {
+    s.configs.retain(|c| c.hash != hash);
+    s.configs.insert(
+        0,
+        StoredConfig {
+            hash: hash.to_owned(),
+            object: object.to_owned(),
+        },
+    );
+    s.configs.truncate(KEEP_CONFIGS);
+}
+
+/// The foundation's minimal activator (`service::start` installs `bundles::EdgeActivator`
+/// instead): config-only objects go live at once with a new `versions` block; the logging
+/// settings reach the shipper.
+pub struct ConfigActivator;
+
+#[async_trait]
+impl Activator for ConfigActivator {
+    async fn activate(&self, edge: &Edge, t: &ActivationTarget) -> Activation {
+        if !t.config.bundles.is_empty() || !t.config.verdict_sets.is_empty() {
+            // A config goes live only once every bundle and verdict set it names is active.
+            return Activation::Retry {
+                at: Box::new(Component::config()),
+                stage: "load".into(),
+                reason: "this activator doesn't activate bundles or verdict sets".into(),
+            };
+        }
+        let versions = Versions {
+            config: picket_api::ids::short_id(&t.config_version).to_owned(),
+            ..Default::default()
+        };
+        let prev = edge.active();
+        edge.active.store(Arc::new(ActiveState {
+            object_id: Some(t.object_id.clone()),
+            config_version: Some(t.config_version.clone()),
+            config_hash: Some(t.config_hash.clone()),
+            config: Some(Arc::clone(&t.config)),
+            versions: Some(Arc::new(versions)),
+            bundles: Arc::clone(&prev.bundles),
+            dns: prev.dns.clone(),
+            services: Arc::clone(&prev.services),
+            attempt_id: None,
+            publication_id: Some(edge.next_publication_id()),
+        }));
+        edge.log_control.set_config(t.config.logging);
+        Activation::Active
+    }
+}
+
+/// The foundation's request handler, for edges started without the DNS data path's hooks:
+/// flushes succeed at once (nothing is cached); revocations end the allows `allows.json` holds
+/// (and their firewall entries).
+pub struct DefaultRequests;
+
+#[async_trait]
+impl RequestHandler for DefaultRequests {
+    async fn flush_dns(&self, _edge: &Edge) -> Result<()> {
+        // Nothing to flush without the DNS data path: `dns::activation::DnsRequests` (installed
+        // by `service::start`) flushes the cache.
+        Ok(())
+    }
+    async fn flush_lookups(&self, _edge: &Edge, _provider: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn flush_all_lookups(&self, _edge: &Edge) -> Result<()> {
+        Ok(())
+    }
+    async fn revoke_allows(&self, edge: &Edge, list: &RevokedAllows) -> Result<()> {
+        // IP allows' set entries follow at once (edge.md §12).
+        let b = Arc::clone(&edge.bypass);
+        b.revoke(edge, &list.allows, "core").await.map(|_| ())
+    }
+}
+
+/// Timing of the convergence loop; tests shorten it.
+#[derive(Clone, Copy, Debug)]
+pub struct Timings {
+    pub every: Duration,
+    pub retry_min: Duration,
+    pub retry_max: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self {
+            every: Duration::from_secs(60),
+            retry_min: Duration::from_secs(1),
+            retry_max: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Opens the stored envelope `state.json` names first, at start, so a start without core runs
+/// its lookup providers with the values they had (decision record 0131). One that can't open
+/// (a lost key) leaves `secrets_unavailable` held.
+pub async fn secrets_from_disk(edge: &Edge) {
+    let Some(id) = edge.state.get().secrets.first().cloned() else {
+        return;
+    };
+    let layout = edge.layout.clone();
+    let id2 = id.clone();
+    let bytes = tokio::task::spawn_blocking(move || crate::secrets::load(&layout, &id2))
+        .await
+        .ok()
+        .flatten();
+    let Some(bytes) = bytes else {
+        tracing::warn!(
+            "the stored secrets envelope {} is gone",
+            picket_api::ids::short_id(&id)
+        );
+        return;
+    };
+    match edge.secrets.open(&id, &bytes, None) {
+        Ok(held) => {
+            edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+            edge.secrets.install(held);
+        }
+        Err(e) => {
+            tracing::warn!(
+                "the stored secrets envelope {} can't be opened: {}",
+                picket_api::ids::short_id(&id),
+                crate::diag::cap_chain(&e)
+            );
+            if edge.secrets.reason().is_none() {
+                edge.secrets.unavailable(crate::secrets::reason::UNOPENED);
+            }
+        }
+    }
+}
+
+/// Runs the newest stored config the activator accepts, at start (edge.md §3 step 5). Returns
+/// the id it runs.
+pub async fn start_from_disk(edge: &Edge) -> Option<String> {
+    secrets_from_disk(edge).await;
+    let layout = edge.layout.clone();
+    let state = edge.state.get();
+    let stored = tokio::task::spawn_blocking(move || load_stored(&layout, &state))
+        .await
+        .ok()?;
+    let newest = stored.first().map(|(sc, _, _)| sc.hash.clone());
+    for (sc, cfg, _) in stored {
+        let target = ActivationTarget {
+            object_id: sc.object.clone(),
+            config_version: sc.object.clone(),
+            config_hash: sc.hash.clone(),
+            config: cfg,
+            config_changed: true,
+            from_disk: true,
+            attempt_id: None,
+        };
+        match edge.hooks.activator().activate(edge, &target).await {
+            Activation::Active => {
+                if newest.as_deref() != Some(sc.hash.as_str()) {
+                    tracing::warn!(
+                        "running an older stored config ({}): the newest can't run",
+                        picket_api::ids::short_id(&sc.object)
+                    );
+                }
+                return Some(sc.hash);
+            }
+            Activation::Retry { reason, .. } | Activation::Failed { reason, .. } => {
+                tracing::warn!(
+                    "stored config {} can't run: {reason}",
+                    picket_api::ids::short_id(&sc.object)
+                );
+            }
+        }
+    }
+    None
+}
+
+/// The convergence loop.
+pub struct Convergence {
+    edge: Arc<Edge>,
+    client: Arc<CoreClient>,
+    timings: Timings,
+    latest: Option<Fetched>,
+    /// The object whose contents fully run.
+    converged: Option<String>,
+    /// An object that can't be built: not retried until core sends another.
+    failed: Option<String>,
+    last_failure: Option<(Option<String>, String, String, String)>,
+    retry_at: Option<Instant>,
+    backoff: Duration,
+    fetch_backoff: Duration,
+    next_fetch: Instant,
+    forbidden_logged: bool,
+    /// `have.activation` (#119): changed only here, never by a fetch that brings nothing new.
+    status: ActivationStatus,
+    /// Core's newest object was refused at fetch: `latest` is an older one, and its being
+    /// converged says nothing about the target.
+    rejected: bool,
+}
+
+impl Convergence {
+    pub fn new(edge: Arc<Edge>, client: Arc<CoreClient>, timings: Timings) -> Self {
+        // Nothing is known of core's object before the first fetch.
+        let status = ActivationStatus {
+            state: ActivationState::Activating,
+            since: Timestamp::now(),
+            ..Default::default()
+        };
+        let mut st = ConvergenceStatus::clone(&edge.convergence.load());
+        st.activation = Some(status.clone());
+        edge.convergence.store(Arc::new(st));
+        Self {
+            edge,
+            client,
+            timings,
+            latest: None,
+            converged: None,
+            failed: None,
+            last_failure: None,
+            retry_at: None,
+            backoff: timings.retry_min,
+            fetch_backoff: timings.retry_min,
+            next_fetch: Instant::now(),
+            forbidden_logged: false,
+            status,
+            rejected: false,
+        }
+    }
+
+    fn publish_status(&self) {
+        let mut st = ConvergenceStatus::clone(&self.edge.convergence.load());
+        st.activation = Some(self.status.clone());
+        self.edge.convergence.store(Arc::new(st));
+    }
+
+    /// `target` is in `state` now. `since` moves only when one of them changed.
+    fn set_state(&mut self, target: Option<&str>, state: ActivationState) {
+        if self.status.target.as_deref() != target || self.status.state != state {
+            self.status.since = Timestamp::now();
+        }
+        self.status.target = target.map(str::to_owned);
+        self.status.state = state;
+    }
+
+    /// Records a failed attempt on `at`. The failure's age and count carry over from the last
+    /// one while the same component at the same head keeps failing, whatever the object: its id
+    /// changes with every flush request or release offer, and a bundle stuck across them is
+    /// still the same stuck bundle.
+    fn note_failure(
+        &mut self,
+        target: Option<&str>,
+        at: Component,
+        stage: &str,
+        reason: &str,
+        retry_in: Option<Duration>,
+    ) {
+        let now = Timestamp::now();
+        let (since, attempts) = match &self.status.failure {
+            Some(f) if f.component == at.kind && f.id == at.id && f.head == at.head => {
+                (f.since, f.attempts.saturating_add(1))
+            }
+            _ => (now, 1),
+        };
+        self.status.failure = Some(ActivationFailure {
+            component: at.kind.to_owned(),
+            id: at.id,
+            head: at.head,
+            part: at.part,
+            stage: stage.to_owned(),
+            reason: crate::diag::cap(reason),
+            attempts,
+            since,
+            at: now,
+            retry_at: retry_in.and_then(|d| {
+                jiff::SignedDuration::try_from(d)
+                    .ok()
+                    .and_then(|d| now.checked_add(d).ok())
+            }),
+        });
+        let state = if retry_in.is_some() {
+            ActivationState::Retrying
+        } else {
+            ActivationState::Blocked
+        };
+        self.set_state(target, state);
+        self.status.steps = None;
+        self.publish_status();
+    }
+
+    pub async fn run(mut self) -> Result<()> {
+        loop {
+            let wake = self.retry_at.map_or(self.next_fetch, |r| r.min(self.next_fetch));
+            tokio::select! {
+                _ = self.edge.fetch_now.notified() => { self.next_fetch = Instant::now(); }
+                _ = tokio::time::sleep_until(wake.into()) => {}
+            }
+            self.round().await;
+        }
+    }
+
+    /// One round: fetch if due, then apply requests and converge on the latest object.
+    pub async fn round(&mut self) {
+        if Instant::now() >= self.next_fetch {
+            match self.fetch().await {
+                Ok(()) => {
+                    self.fetch_backoff = self.timings.retry_min;
+                    self.next_fetch = Instant::now() + self.timings.every;
+                }
+                Err(e) => {
+                    self.set_error(Some(e.to_string()));
+                    self.next_fetch = Instant::now() + self.fetch_backoff;
+                    self.fetch_backoff = (self.fetch_backoff * 2).min(self.timings.every);
+                }
+            }
+        }
+        let Some(f) = self.latest.clone() else { return };
+        // Requests and secrets first, each on its own: neither waits on the config (#154).
+        if let Err(e) = self.apply_requests(&f).await {
+            tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
+        }
+        self.apply_secrets(&f).await;
+        if self.retry_at.is_none_or(|t| Instant::now() >= t) {
+            if f.config.is_none()
+                && let Err(e) = self.fetch_config().await
+            {
+                let reason = crate::diag::cap_chain(&e);
+                self.fail(&f, None, Component::config(), "fetch", &reason, false);
+                return;
+            }
+            let Some(f) = self.latest.clone() else { return };
+            self.converge(&f).await;
+        }
+    }
+
+    /// Gets the config the latest manifest names: from `config/<id>.json` when the edge holds it
+    /// (core went back to it), else from core by id.
+    async fn fetch_config(&mut self) -> Result<()> {
+        let Some(id) = self.latest.as_ref().map(|f| f.hash.clone()) else {
+            return Ok(());
+        };
+        let layout = self.edge.layout.clone();
+        let id2 = id.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            fsutil::read_nofollow_bounded(&layout.config_dir().join(format!("{id2}.json")), MAX_CONFIG).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(b) = stored
+            && let Some(f) = self.latest.as_mut()
+            && f.with_config(b, None).is_ok()
+        {
+            return Ok(());
+        }
+        let key = keys::config_version(&self.edge.identity.fp_path(), &id);
+        let reply = self
+            .client
+            .get_object(&key, None, MAX_CONFIG)
+            .await
+            .map_err(|e| anyhow!("fetching config {}: {e}", picket_api::ids::short_id(&id)))?;
+        let ObjectReply::Body { bytes, etag } = reply else {
+            return Err(anyhow!("core answered 304 to a fetch without If-None-Match"));
+        };
+        match self.latest.as_mut() {
+            Some(f) if f.hash == id => f.with_config(bytes.to_vec(), etag.as_deref()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The secrets channel (decision record 0131): puts the values of the envelope the manifest
+    /// names in use, apart from the config's activation. Fetched (or read from `secrets/`),
+    /// verified and opened in memory; one that can't be fetched or opened leaves the values in
+    /// use as they are and holds `secrets_unavailable`, retried every round.
+    pub async fn apply_secrets(&mut self, f: &Fetched) {
+        use crate::secrets::reason;
+        let edge = Arc::clone(&self.edge);
+        let s = &edge.secrets;
+        let wanted = match &f.secrets {
+            Ok(w) => w.clone(),
+            Err(why) => {
+                tracing::warn!("the manifest's secrets reference doesn't parse: {why}");
+                s.unavailable(reason::UNOPENED);
+                return;
+            }
+        };
+        let Some(wanted) = wanted else {
+            // The config needs no secret (or core can't seal for this edge yet): none in use,
+            // and none unavailable, whatever is held now. An envelope that failed to open, or one
+            // a restart would open again from `state.json`, no longer matters, so the condition
+            // ends and the next start doesn't reopen it.
+            if s.held().envelope.is_some() {
+                edge.dns.lookups.set_secrets(Arc::new(BTreeMap::new()));
+            }
+            s.clear();
+            if !edge.state.get().secrets.is_empty() {
+                if let Err(e) = edge.state.update_async(|st| st.secrets.clear()).await {
+                    tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                }
+                let layout = edge.layout.clone();
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
+                let _ = tokio::task::spawn_blocking(move || crate::secrets::prune(&layout, &[])).await;
+            }
+            s.set_in_progress(None);
+            return;
+        };
+        if s.held().envelope.as_deref() == Some(wanted.id.as_str()) {
+            s.set_in_progress(None);
+            return;
+        }
+        s.set_in_progress(Some(&wanted.id));
+        // A key problem says more than "can't open": it stays the reason until one opens.
+        let fail = |why: &str| {
+            if !matches!(
+                s.reason().as_deref(),
+                Some(reason::KEY_LOST | reason::KEY_UNREADABLE)
+            ) {
+                s.unavailable(why);
+            }
+        };
+        let layout = edge.layout.clone();
+        let id2 = wanted.id.clone();
+        let stored = tokio::task::spawn_blocking(move || crate::secrets::load(&layout, &id2))
+            .await
+            .ok()
+            .flatten();
+        let bytes = match stored {
+            Some(b) => b,
+            None => {
+                let key = keys::secrets(&edge.identity.fp_path(), &wanted.id);
+                match self
+                    .client
+                    .get_object(&key, None, picket_api::envelope::MAX_ENVELOPE)
+                    .await
+                {
+                    Ok(ObjectReply::Body { bytes, etag })
+                        if etag.as_deref().is_none_or(|e| e == wanted.id) =>
+                    {
+                        bytes.to_vec()
+                    }
+                    Ok(_) => {
+                        fail(reason::UNOPENED);
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::debug!("fetching secrets {}: {e}", picket_api::ids::short_id(&wanted.id));
+                        fail(reason::FETCH);
+                        return;
+                    }
+                }
+            }
+        };
+        let edge_id = edge.session.load().edge_id.clone();
+        match s.open(&wanted.id, &bytes, edge_id.as_deref()) {
+            Ok(held) => {
+                let layout = edge.layout.clone();
+                let (id2, b2) = (wanted.id.clone(), bytes);
+                if let Ok(Err(e)) =
+                    tokio::task::spawn_blocking(move || crate::secrets::store(&layout, &id2, &b2)).await
+                {
+                    tracing::warn!("storing the secrets envelope: {}", crate::diag::cap_chain(&e));
+                }
+                edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+                s.install(held);
+                s.set_in_progress(None);
+                tracing::info!("secrets {} in use", picket_api::ids::short_id(&wanted.id));
+                let id = wanted.id.clone();
+                let kept = edge
+                    .state
+                    .update_async(move |st| {
+                        st.secrets.retain(|x| *x != id);
+                        st.secrets.insert(0, id);
+                        st.secrets.truncate(crate::secrets::KEEP_ENVELOPES);
+                    })
+                    .await;
+                match kept {
+                    Ok(()) => {
+                        let keep = edge.state.get().secrets.clone();
+                        let layout = edge.layout.clone();
+                        #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
+                        let _ =
+                            tokio::task::spawn_blocking(move || crate::secrets::prune(&layout, &keep)).await;
+                    }
+                    Err(e) => tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e)),
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "the secrets envelope {} can't be used: {}",
+                    picket_api::ids::short_id(&wanted.id),
+                    crate::diag::cap_chain(&e)
+                );
+                fail(reason::UNOPENED);
+            }
+        }
+    }
+
+    fn set_error(&self, e: Option<String>) {
+        let mut st = ConvergenceStatus::clone(&self.edge.convergence.load());
+        st.last_error = e.map(crate::diag::cap);
+        self.edge.convergence.store(Arc::new(st));
+    }
+
+    async fn fetch(&mut self) -> std::result::Result<(), ClientError> {
+        let key = keys::config(&self.edge.identity.fp_path());
+        let inm = self.latest.as_ref().map(|f| f.id.clone());
+        let reply = match self.client.get_object(&key, inm.as_deref(), MAX_CONFIG).await {
+            Ok(r) => r,
+            Err(ClientError::Forbidden) => {
+                if !self.forbidden_logged {
+                    tracing::warn!(
+                        "core refuses this edge's config (403): approve key {} on core (Edges → Pending)",
+                        self.edge.identity.fingerprint
+                    );
+                    self.forbidden_logged = true;
+                }
+                return Err(ClientError::Forbidden);
+            }
+            // A reply over the size limit or one that isn't the object it claims to be: core
+            // has an object this edge can't take. It never becomes `latest`, so say so here, or
+            // the edge would report the old object as applied for good.
+            Err(ClientError::Invalid(m)) => {
+                self.rejected = true;
+                self.note_failure(None, Component::config(), "fetch", &m, None);
+                return Err(ClientError::Invalid(m));
+            }
+            Err(e) => return Err(e),
+        };
+        self.forbidden_logged = false;
+        let mut st = ConvergenceStatus::clone(&self.edge.convergence.load());
+        st.last_fetch = Some(Timestamp::now());
+        st.last_error = None;
+        match reply {
+            // Core is back at the object the edge holds, after one it had to refuse.
+            ObjectReply::NotModified if self.rejected => {
+                self.rejected = false;
+                self.retry_at = None;
+                if let Some(id) = self.latest.as_ref().map(|l| l.id.clone()) {
+                    self.set_state(Some(&id), ActivationState::Activating);
+                    st.activation = Some(self.status.clone());
+                }
+            }
+            ObjectReply::NotModified => {}
+            ObjectReply::Body { bytes, etag } => match Fetched::from_bytes(&bytes, etag.as_deref()) {
+                Ok(mut f) => {
+                    // The same config as the last manifest: only targets, requests or secrets
+                    // changed, and nothing more is fetched for it.
+                    if let Some(l) = self.latest.as_ref() {
+                        f.same_config_as(l);
+                    }
+                    st.fetched = Some(f.id.clone());
+                    let new = self.latest.as_ref().is_none_or(|l| l.id != f.id);
+                    if new || self.rejected {
+                        // A new object: converge on it now, not after an older retry's backoff.
+                        self.retry_at = None;
+                        self.backoff = self.timings.retry_min;
+                        self.rejected = false;
+                        // The target moves; a failure stays until this object's first attempt
+                        // shows whether the same part still fails.
+                        self.set_state(Some(&f.id), ActivationState::Activating);
+                        self.status.steps = None;
+                        st.activation = Some(self.status.clone());
+                    }
+                    self.latest = Some(f);
+                }
+                Err(e) => {
+                    self.edge.convergence.store(Arc::new(st));
+                    let reason = crate::diag::cap_chain(&e);
+                    self.rejected = true;
+                    self.note_failure(etag.as_deref(), Component::config(), "fetch", &reason, None);
+                    return Err(ClientError::Invalid(reason));
+                }
+            },
+        }
+        self.edge.convergence.store(Arc::new(st));
+        Ok(())
+    }
+
+    /// Applies every request whose id differs from the last applied one (edge.md §13).
+    pub async fn apply_requests(&mut self, f: &Fetched) -> Result<()> {
+        let edge = &self.edge;
+        let mut req = Arc::clone(&f.requests);
+        if let Some(Ok(c)) = &f.config {
+            Arc::make_mut(&mut req).lookup_providers = c.lookup_providers.keys().cloned().collect();
+        }
+        let state = edge.state.get();
+        let mut applied: Applied = state.applied.clone();
+        let handler = edge.hooks.requests();
+        let id_ok = |id: &str| picket_api::ids::is_id64(id);
+
+        if let Some(id) = req.flush.dns.as_deref().filter(|i| id_ok(i))
+            && applied.flush_dns.as_deref() != Some(id)
+        {
+            match handler.flush_dns(edge).await {
+                Ok(()) => applied.flush_dns = Some(id.to_owned()),
+                Err(e) => tracing::warn!("flush.dns {id}: {}", crate::diag::cap_chain(&e)),
+            }
+        }
+        for (provider, id) in req.flush.lookups.iter().take(MAX_FLUSH_LOOKUPS) {
+            if !id_ok(id) || provider.is_empty() || provider.len() > MAX_PROVIDER_ID {
+                continue;
+            }
+            if applied.flush_lookups.get(provider) == Some(id) {
+                continue;
+            }
+            match handler.flush_lookups(edge, provider).await {
+                Ok(()) => {
+                    applied.flush_lookups.insert(provider.clone(), id.clone());
+                }
+                Err(e) => tracing::warn!("flush.lookups.{provider} {id}: {}", crate::diag::cap_chain(&e)),
+            }
+        }
+        prune_flush_lookups(&mut applied.flush_lookups, &req);
+        if let Some(list) = req.revoked_allows.as_ref().filter(|l| id_ok(&l.id))
+            && applied.revoked_allows.as_deref() != Some(list.id.as_str())
+        {
+            match handler.revoke_allows(edge, list).await {
+                Ok(()) => applied.revoked_allows = Some(list.id.clone()),
+                Err(e) => tracing::warn!("revoked_allows {}: {}", list.id, crate::diag::cap_chain(&e)),
+            }
+        }
+        // Grants: each acted on once; what became of it stays while the object carries it.
+        let open: Vec<GrantedAllow> = req
+            .granted_allows
+            .iter()
+            .filter(|g| !applied.grants.contains_key(&g.id))
+            .cloned()
+            .collect();
+        if !open.is_empty() {
+            match handler.grant_allows(edge, &open).await {
+                Ok(done) => applied.grants.extend(done),
+                Err(e) => tracing::warn!("granted_allows: {}", crate::diag::cap_chain(&e)),
+            }
+        }
+        applied
+            .grants
+            .retain(|id, _| req.granted_allows.iter().any(|g| g.id == *id));
+        let decision = match crate::update::replayed(req.release.as_ref(), &state.installs_seen) {
+            // An old request offered again (a restored core): answered, never installed twice.
+            Some(id) => InstallDecision::AppliedNothing(id),
+            None => decide_install(
+                req.release.as_ref(),
+                applied.install_now.as_deref(),
+                edge.local.updates_enabled,
+                state.rollback_from.as_deref(),
+                picket_api::release_version(),
+            ),
+        };
+        match decision {
+            InstallDecision::Ignore => {}
+            InstallDecision::AppliedNothing(id) => applied.install_now = Some(id),
+            InstallDecision::HandOff(r) => {
+                if let Some(offer) = req.release.as_ref() {
+                    match edge.hooks.handoff().hand_off(edge, &r, offer).await {
+                        Ok(true) => applied.install_now = Some(r.id.clone()),
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("install_now {}: {}", r.id, crate::diag::cap_chain(&e)),
+                    }
+                }
+            }
+        }
+        // `auto_update` (edge.md §14 When): the offered release, with no request id, when the
+        // rules allow it and no handoff is pending.
+        if let Some(offer) = req.release.as_ref()
+            && crate::release::auto_due(edge, offer, state.rollback_from.as_deref())
+        {
+            match tokio::fs::try_exists(edge.layout.releases_dir().join("pending.json")).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Err(e) = edge.hooks.handoff().auto_update(edge, offer).await {
+                        tracing::warn!("auto-update to {}: {}", offer.version, crate::diag::cap_chain(&e));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "auto-update to {}: could not check pending.json: {e}",
+                        offer.version
+                    );
+                }
+            }
+        }
+        // "Until core offers a different one" (edge.md §14): a new offer lifts the block.
+        let clear_rollback = state
+            .rollback_from
+            .as_ref()
+            .is_some_and(|v| req.release.as_ref().is_some_and(|o| &o.version != v));
+        if applied != state.applied || clear_rollback {
+            edge.state
+                .update_async(move |s| {
+                    s.set_applied(applied);
+                    if clear_rollback {
+                        s.rollback_from = None;
+                    }
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn converge(&mut self, f: &Fetched) {
+        // An object refused for good that core went back to after another: the status moved on
+        // with the other object, so this one is tried once more and reports its own failure.
+        if !self.rejected
+            && self.failed.as_deref() == Some(f.id.as_str())
+            && (self.status.target.as_deref() != Some(f.id.as_str())
+                || self.status.state != ActivationState::Blocked)
+        {
+            self.failed = None;
+        }
+        // An object fetched again after another (core went back to it) already runs, unless a
+        // revert of the other is pending: the edge serves a leftover of it then, and core going
+        // back is that revert (#153 §3.7), so the activation runs and the revert goes on.
+        let converged =
+            self.converged.as_deref() == Some(f.id.as_str()) && !self.edge.bundles.has_pending_revert();
+        if converged || self.failed.as_deref() == Some(f.id.as_str()) {
+            if !self.rejected
+                && converged
+                && (self.status.target.as_deref() != Some(f.id.as_str())
+                    || self.status.state != ActivationState::Applied)
+            {
+                self.set_state(Some(&f.id), ActivationState::Applied);
+                self.status.failure = None;
+                self.status.steps = None;
+                self.publish_status();
+            }
+            self.ensure_persisted().await;
+            return;
+        }
+        let edge = Arc::clone(&self.edge);
+        let config = match &f.config {
+            Some(Ok(c)) => Arc::clone(c),
+            Some(Err(reason)) => {
+                self.fail(f, None, Component::config(), "parse", reason, true);
+                return;
+            }
+            // Not at hand yet: the round fetches it first.
+            None => return,
+        };
+        // Read and let go: a snapshot held across the activation would keep every part it
+        // replaces alive (bundles.md §6: the next swap waits until the replaced part is freed).
+        // A config is reported by its own id (decision record 0131).
+        let config_changed = edge.active().config_hash.as_deref() != Some(f.hash.as_str());
+        let config_version = f.hash.clone();
+        // In progress from here until it runs or is refused, whether the config changed or only
+        // the bundle heads it names (#119).
+        {
+            let mut st = ConvergenceStatus::clone(&edge.convergence.load());
+            st.in_progress = Some(f.id.clone());
+            edge.convergence.store(Arc::new(st));
+        }
+        let attempt_id = picket_api::ids::new_id64();
+        let target = ActivationTarget {
+            object_id: f.id.clone(),
+            config_version: config_version.clone(),
+            config_hash: f.hash.clone(),
+            config,
+            config_changed,
+            from_disk: false,
+            attempt_id: Some(attempt_id.clone()),
+        };
+        match edge.hooks.activator().activate(&edge, &target).await {
+            Activation::Active => {
+                if config_changed {
+                    if let Err(e) = self.persist(f, &config_version).await {
+                        tracing::warn!(
+                            "persisting config {}: {}",
+                            picket_api::ids::short_id(&f.id),
+                            crate::diag::cap_chain(&e)
+                        );
+                    }
+                    edge.logs.event(
+                        event_kind::ACTIVATED,
+                        fields(&[("config", picket_api::ids::short_id(&config_version).into())]),
+                    );
+                }
+                self.converged = Some(f.id.clone());
+                self.failed = None;
+                self.last_failure = None;
+                self.retry_at = None;
+                self.backoff = self.timings.retry_min;
+                // While core's newest object is one the edge refused at fetch, the status keeps
+                // saying so: an older object going live says nothing about the newest.
+                // The attempt is over either way: no step of it is left to report.
+                self.status.steps = None;
+                if !self.rejected {
+                    self.set_state(Some(&f.id), ActivationState::Applied);
+                    self.status.failure = None;
+                }
+                let mut st = ConvergenceStatus::clone(&edge.convergence.load());
+                st.in_progress = None;
+                st.activation = Some(self.status.clone());
+                edge.convergence.store(Arc::new(st));
+            }
+            Activation::Retry { at, stage, reason } => {
+                self.fail(f, Some(&attempt_id), *at, &stage, &reason, false)
+            }
+            Activation::Failed { at, stage, reason } => {
+                self.fail(f, Some(&attempt_id), *at, &stage, &reason, true)
+            }
+        }
+    }
+
+    /// Logs `activation_failed` once per (attempt, object, stage, reason) and schedules the retry
+    /// (or none, for an object that can't be built).
+    fn fail(
+        &mut self,
+        f: &Fetched,
+        attempt_id: Option<&str>,
+        mut at: Component,
+        stage: &str,
+        reason: &str,
+        permanent: bool,
+    ) {
+        // While a revert is pending the edge serves a leftover, and only an attempt tries the
+        // revert again (#153 §3.7): a failure for good is retried on the backoff all the same, so
+        // the revert goes on (and raises `recovery_unavailable` when it can't).
+        let permanent = permanent && !self.edge.bundles.has_pending_revert();
+        // A failure of the config itself is one of this config, whatever object carries it.
+        if at.head.is_none() && at.id.is_none() {
+            at.head = Some(f.hash.clone());
+        }
+        let window = attempt_id.and_then(|id| self.edge.bundles.attempt_window(id));
+        // Before its attempt began, the activator's own event has no window to say so. A failure
+        // before the activator ran (fetch, parse) is convergence's own to report.
+        let already_emitted = match (&window, attempt_id) {
+            (Some(w), _) => w.failed_event_emitted,
+            (None, Some(_)) => self.edge.bundles.failed_early(),
+            (None, None) => false,
+        };
+        let key = (
+            window.as_ref().map(|w| w.id.clone()),
+            f.id.clone(),
+            stage.to_owned(),
+            reason.to_owned(),
+        );
+        if self.last_failure.as_ref() != Some(&key) {
+            tracing::warn!(
+                "config {} can't go live ({stage}): {reason}",
+                picket_api::ids::short_id(&f.hash)
+            );
+            // Emit one `activation_failed` per attempt (#153 §4): skip when the activator already
+            // emitted this attempt's boundary failure event (bundle/verdict-set step or pre-revert).
+            if !already_emitted {
+                // Named by the config's id, as `activated` and `versions.config` name it, plus the
+                // attempt window's fields when an attempt ran (#153 §4).
+                self.edge
+                    .logs
+                    .event_with_seq(event_kind::ACTIVATION_FAILED, |seq| {
+                        let mut map = fields(&[
+                            ("config", picket_api::ids::short_id(&f.hash).into()),
+                            ("stage", stage.into()),
+                            ("reason", crate::diag::cap(reason).into()),
+                        ]);
+                        if let Some(w) = &window {
+                            map.insert("attempt_id".into(), w.id.clone().into());
+                            if let Some(prev) = &w.previous_object {
+                                map.insert("previous_object".into(), prev.clone().into());
+                            }
+                            map.insert("target_object".into(), w.target_object.clone().into());
+                            map.insert("seq_start".into(), w.seq_start.into());
+                            map.insert("seq_end".into(), seq.into());
+                            map.insert("published".into(), w.published.into());
+                        }
+                        map
+                    });
+            }
+            self.last_failure = Some(key);
+        }
+        if permanent {
+            self.failed = Some(f.id.clone());
+            self.retry_at = None;
+            let mut st = ConvergenceStatus::clone(&self.edge.convergence.load());
+            st.in_progress = None;
+            self.edge.convergence.store(Arc::new(st));
+            // As above: the refusal of core's newest object stays the status.
+            if !self.rejected {
+                self.note_failure(Some(&f.id), at, stage, reason, None);
+            }
+        } else {
+            self.retry_at = Some(Instant::now() + self.backoff);
+            if !self.rejected {
+                self.note_failure(Some(&f.id), at, stage, reason, Some(self.backoff));
+            }
+            self.backoff = (self.backoff * 2).min(self.timings.retry_max);
+        }
+    }
+
+    async fn persist(&self, f: &Fetched, config_version: &str) -> Result<()> {
+        let layout = self.edge.layout.clone();
+        let hash = f.hash.clone();
+        let canonical = Arc::clone(&f.canonical);
+        tokio::task::spawn_blocking(move || store_config_file(&layout, &hash, &canonical)).await??;
+        let hash = f.hash.clone();
+        let object = config_version.to_owned();
+        self.edge
+            .state
+            .update_async(move |s| push_config(s, &hash, &object))
+            .await?;
+        let layout = self.edge.layout.clone();
+        let state = self.edge.state.get();
+        tokio::task::spawn_blocking(move || delete_unreferenced_configs(&layout, &state)).await?;
+        Ok(())
+    }
+
+    /// Retries persisting the active config if an earlier write failed.
+    async fn ensure_persisted(&self) {
+        let active = self.edge.active();
+        let (Some(hash), Some(version)) = (active.config_hash.clone(), active.config_version.clone()) else {
+            return;
+        };
+        if self.edge.state.get().configs.first().map(|c| c.hash.as_str()) == Some(hash.as_str()) {
+            return;
+        }
+        if let Some(f) = self.latest.as_ref().filter(|f| f.hash == hash)
+            && let Err(e) = self.persist(f, &version).await
+        {
+            tracing::warn!("persisting config: {}", crate::diag::cap_chain(&e));
+        }
+    }
+}
+
+/// `have.config`: the active config's id first, then the other stored ones, newest first.
+pub fn have_configs(active: &ActiveState, state: &State) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    if let Some(v) = &active.config_version {
+        out.push(v.clone());
+    }
+    for c in &state.configs {
+        if !out.contains(&c.object) {
+            out.push(c.object.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The manifest naming config `body`, with `extra`'s fields, read with the config at hand.
+    fn manifest_with(body: &[u8], extra: serde_json::Value) -> Fetched {
+        let mut m = serde_json::json!({"config": picket_api::ids::object_id(body)});
+        if let serde_json::Value::Object(e) = extra {
+            m.as_object_mut().unwrap().extend(e);
+        }
+        let mut f = Fetched::from_bytes(&serde_json::to_vec(&m).unwrap(), None).unwrap();
+        f.with_config(body.to_vec(), None).unwrap();
+        f
+    }
+
+    fn config_err(body: &[u8]) -> String {
+        manifest_with(body, serde_json::json!({}))
+            .config
+            .unwrap()
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_manifest_names_the_config_by_id_and_keeps_targets_apart() {
+        let config = br#"{"cache": {"size_mib": 8}, "future": 1}"#;
+        let head = "a".repeat(64);
+        let f = manifest_with(
+            config,
+            serde_json::json!({
+                "bundles": {"block-common": head},
+                "verdict_sets": {},
+                "secrets": {"id": "b".repeat(64)},
+            }),
+        );
+        assert_eq!(f.hash, picket_api::ids::object_id(config));
+        assert_eq!(&**f.canonical, &config[..], "stored as served");
+        let d = f.config.clone().unwrap().unwrap();
+        assert_eq!(d.bundles["block-common"], head);
+        assert_eq!(d.cache.size_mib, 8);
+        assert_eq!(f.secrets.clone().unwrap().unwrap().id, "b".repeat(64));
+        // Bytes that aren't the config the manifest names are refused outright.
+        let mut g = Fetched::from_bytes(
+            &serde_json::to_vec(&serde_json::json!({"config": f.hash})).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            g.with_config(br#"{"cache": {"size_mib": 9}}"#.to_vec(), None)
+                .is_err()
+        );
+        assert!(g.config.is_none());
+        // Another manifest naming the same config takes it without a fetch; new targets apply.
+        let mut h = Fetched::from_bytes(
+            &serde_json::to_vec(
+                &serde_json::json!({"config": f.hash, "requests": {"flush_dns": "0123456789abcdef"}}),
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        assert!(h.same_config_as(&f));
+        assert!(h.config.clone().unwrap().unwrap().bundles.is_empty());
+        // A manifest without a config, or with one that isn't an id, isn't one.
+        assert!(Fetched::from_bytes(br#"{"bundles": {}}"#, None).is_err());
+        assert!(Fetched::from_bytes(br#"{"config": "../x"}"#, None).is_err());
+    }
+
+    #[test]
+    fn fetched_verifies_etag_and_keeps_requests_of_unparseable_configs() {
+        let config = br#"{"listeners": "not a list"}"#;
+        let m = serde_json::to_vec(&serde_json::json!({
+            "config": picket_api::ids::object_id(config),
+            "requests": {"flush_dns": "0123456789abcdef"},
+        }))
+        .unwrap();
+        let id = picket_api::ids::object_id(&m);
+        assert!(Fetched::from_bytes(&m, Some("deadbeef")).is_err());
+        let mut f = Fetched::from_bytes(&m, Some(&id)).unwrap();
+        assert_eq!(f.requests.flush.dns.as_deref(), Some("0123456789abcdef"));
+        f.with_config(config.to_vec(), None).unwrap();
+        assert!(matches!(f.config, Some(Err(_))));
+        assert!(f.with_config(config.to_vec(), Some("deadbeef")).is_err());
+        assert!(Fetched::from_bytes(b"[1]", None).is_err());
+    }
+
+    #[test]
+    fn a_malformed_request_keeps_the_others() {
+        // api.md §4: each request stands on its own; one bad entry doesn't discard the others.
+        let v = serde_json::json!({
+            "requests": {
+                "flush_dns": "0123456789abcdef",
+                "flush_lookups": {"bad": 5, "q9": "fedcba9876543210"},
+                "revoked_allows": {"id": "00112233445566ff", "allows": ["a-1", 7, "a-2"]},
+                "install_now": {"id": "x"},
+            }
+        });
+        let r = requests_of(&v);
+        assert_eq!(r.flush.dns.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            r.flush.lookups.get("q9").map(String::as_str),
+            Some("fedcba9876543210")
+        );
+        assert!(!r.flush.lookups.contains_key("bad"));
+        let ra = r.revoked_allows.unwrap();
+        assert_eq!(ra.id, "00112233445566ff");
+        assert_eq!(ra.allows, vec!["a-1".to_owned(), "a-2".to_owned()]);
+        assert!(r.release.is_none());
+    }
+
+    #[test]
+    fn install_now_is_joined_only_to_the_offer_it_names() {
+        let offer = serde_json::json!({"version": "1.2.0", "blake3": "c".repeat(64), "size": 10,
+            "artifact": "x", "signature": "s"});
+        let mut v = serde_json::json!({"release": offer, "requests": {"install_now":
+            {"id": "0123456789abcdef", "version": "1.2.0", "blake3": "c".repeat(64)}}});
+        let r = requests_of(&v);
+        assert!(
+            r.release.as_ref().and_then(|o| o.install_now.as_ref()).is_some(),
+            "{r:?}"
+        );
+        v["requests"]["install_now"]["version"] = "1.1.0".into();
+        let r = requests_of(&v);
+        assert!(r.release.is_some_and(|o| o.install_now.is_none()));
+    }
+
+    #[test]
+    fn parse_errors_never_quote_config_values() {
+        // README §2 Secrets: a malformed value never reaches the journal or the
+        // `activation_failed` reason.
+        for body in [
+            &br#"{"listeners": [{"id": "x", "proto": "MY_PRIVATE_API_TOKEN"}]}"#[..],
+            br#"{"logging": {"retention_h": "MY_PRIVATE_API_TOKEN"}}"#,
+            br#"{"cache": "MY_PRIVATE_API_TOKEN"}"#,
+        ] {
+            let reason = config_err(body);
+            assert!(!reason.contains("MY_PRIVATE"), "{reason}");
+            assert!(reason.contains("line 1"), "{reason}");
+        }
+        let e = Fetched::from_bytes(br#"{"a": "MY_PRIVATE_API_TOKEN"#, None).unwrap_err();
+        assert!(!format!("{e:#}").contains("MY_PRIVATE"), "{e:#}");
+        let m = serde_json::json!({"config": "a".repeat(64), "secrets": {"id": ["MY_PRIVATE_API_TOKEN"]}});
+        let f = Fetched::from_bytes(&serde_json::to_vec(&m).unwrap(), None).unwrap();
+        assert!(!f.secrets.unwrap_err().contains("MY_PRIVATE"));
+    }
+
+    #[test]
+    fn logging_values_out_of_range_are_rejected() {
+        // README §2 range checks: core's logging settings drive arithmetic and disk use.
+        use picket_api::edge_config::LoggingConfig;
+        let with = |l: LoggingConfig| {
+            Desired::from_policy(EdgeConfig {
+                logging: l,
+                ..Default::default()
+            })
+        };
+        assert!(validate(&with(LoggingConfig::default())).is_ok());
+        // spool_after_s: core's 1–3600 (edge.md §11).
+        for ok in [1, 3600] {
+            let l = LoggingConfig {
+                spool_after_s: ok,
+                ..Default::default()
+            };
+            assert!(validate(&with(l)).is_ok(), "{ok}");
+        }
+        for bad in [
+            LoggingConfig {
+                spool_after_s: 0,
+                ..Default::default()
+            },
+            LoggingConfig {
+                spool_after_s: 3601,
+                ..Default::default()
+            },
+            LoggingConfig {
+                retention_h: 0,
+                ..Default::default()
+            },
+            LoggingConfig {
+                retention_h: u32::MAX,
+                ..Default::default()
+            },
+            LoggingConfig {
+                spool_max_mib: 0,
+                ..Default::default()
+            },
+            LoggingConfig {
+                spool_max_mib: 1_000_000_000_000,
+                ..Default::default()
+            },
+            LoggingConfig {
+                ssd_spool_max_mib: Some(u64::MAX),
+                ..Default::default()
+            },
+            LoggingConfig {
+                spool_after_s: u32::MAX,
+                ..Default::default()
+            },
+            LoggingConfig {
+                batch_max: 0,
+                ..Default::default()
+            },
+        ] {
+            assert!(validate(&with(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn config_objects_too_big_to_hold_are_refused_before_parsing() {
+        // README §2 Bounded, edge-unifi.md §6: an object within the byte cap can still expand
+        // to hundreds of MiB as a JSON tree and typed config (empty profiles: ~500 B each).
+        let mut body = String::from("{\"profiles\":{");
+        let mut i = 0u64;
+        while body.len() < (1 << 20) {
+            body.push_str(&format!("\"{i:x}\":{{}},"));
+            i += 1;
+        }
+        body.push_str("\"z\":{}}}");
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let huge = format!(
+            "{{\"edge\":{{\"name\":\"{}\"}}}}",
+            "x".repeat(MAX_CONFIG as usize)
+        );
+        for b in [&body, &deep, &huge] {
+            // As a manifest, and as the config one names.
+            assert!(Fetched::from_bytes(b.as_bytes(), None).is_err());
+            let m = serde_json::json!({"config": picket_api::ids::object_id(b.as_bytes())});
+            let mut f = Fetched::from_bytes(&serde_json::to_vec(&m).unwrap(), None).unwrap();
+            assert!(f.with_config(b.as_bytes().to_vec(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn shape_check_counts_values_not_bytes_in_strings() {
+        let at = |n: usize| {
+            let items = vec!["0"; n].join(",");
+            format!("[{items}]")
+        };
+        // The root array plus n elements.
+        assert!(check_shape(at(MAX_CONFIG_VALUES - 1).as_bytes()).is_ok());
+        assert!(check_shape(at(MAX_CONFIG_VALUES).as_bytes()).is_err());
+        // Brackets, commas, colons and escaped quotes inside strings aren't structure.
+        let s = format!("{{\"k\":\"{}\\\"[,:{{\"}}", "[,:{".repeat(MAX_CONFIG_VALUES));
+        assert!(check_shape(s.as_bytes()).is_ok(), "one member");
+        let members: Vec<String> = (0..MAX_CONFIG_VALUES).map(|i| format!("\"{i}\":{{}}")).collect();
+        assert!(check_shape(format!("{{{}}}", members.join(",")).as_bytes()).is_err());
+        assert!(check_shape(b"[[],[],{}]").is_ok());
+        assert!(
+            check_shape(
+                format!("{}{}", "[".repeat(MAX_CONFIG_DEPTH), "]".repeat(MAX_CONFIG_DEPTH)).as_bytes()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn parse_errors_keep_what_the_schema_says() {
+        let r = config_err(br#"{"profiles": "tok"}"#);
+        assert!(r.contains("expected a map"), "{r}");
+        let r = config_err(br#"{"listeners": [{"proto": "tok"}]}"#);
+        assert!(r.contains("expected one of") && !r.contains("tok"), "{r}");
+        let r = config_err(br#"{"logging": {"retention_h": -1}}"#);
+        assert!(r.contains("line 1") && !r.contains("-1"), "{r}");
+    }
+
+    /// The peak RSS a worst-case object within the limits adds while it is verified and parsed
+    /// (edge-unifi.md §6: `MemoryMax=768M`, ≈ 130 MB in use). Measured in a child process
+    /// running only [`memory_probe`], so other tests' allocations don't count.
+    #[test]
+    fn worst_case_config_objects_parse_in_bounded_memory() {
+        let exe = std::env::current_exe().unwrap();
+        for shape in ["profiles", "listeners", "zeros", "string"] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "convergence::tests::memory_probe",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("PICKET_MEM_PROBE", shape)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mib: u64 = text
+                .split("peak_mib=")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .unwrap_or_else(|| panic!("no probe output for {shape}: {text}"))
+                .parse()
+                .unwrap();
+            println!("{shape}: {mib} MiB");
+            assert!(mib < 96, "{shape}: a parse added {mib} MiB");
+        }
+    }
+
+    #[test]
+    #[ignore = "run by worst_case_config_objects_parse_in_bounded_memory in a child process"]
+    fn memory_probe() {
+        let Ok(shape) = std::env::var("PICKET_MEM_PROBE") else {
+            return;
+        };
+        let hwm = || {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kib: u64 = s
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .unwrap()
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap();
+            kib >> 10
+        };
+        // As many values as the shape check lets through, then padded with a string to the byte
+        // cap: the most an object within the limits can cost.
+        let n = MAX_CONFIG_VALUES - 16;
+        let (open, item, close): (&str, &dyn Fn(usize) -> String, &str) = match shape.as_str() {
+            "profiles" => ("{\"profiles\":{", &|i| format!("\"{i:x}\":{{}}"), "}"),
+            "listeners" => ("{\"listeners\":[", &|_| "{}".to_owned(), "]"),
+            "zeros" => ("{\"x\":[", &|_| "0".to_owned(), "]"),
+            _ => ("{\"x\":[", &|_| String::new(), "]"),
+        };
+        let items: Vec<String> = if shape == "string" {
+            vec![]
+        } else {
+            (0..n).map(item).collect()
+        };
+        let mut body = format!("{open}{}{close},\"pad\":\"", items.join(","));
+        drop(items);
+        let room = (MAX_CONFIG as usize).saturating_sub(body.len() + 2);
+        body.push_str(&"p".repeat(room));
+        body.push_str("\"}");
+        assert!(body.len() as u64 <= MAX_CONFIG);
+        let m = serde_json::json!({"config": picket_api::ids::object_id(body.as_bytes())});
+        let m = serde_json::to_vec(&m).unwrap();
+        let before = hwm();
+        let mut f = Fetched::from_bytes(&m, None).unwrap();
+        let r = f.with_config(body.into_bytes(), None);
+        assert!(r.is_ok(), "{shape}: {:?}", r.err());
+        println!("peak_mib={}", hwm().saturating_sub(before));
+    }
+
+    #[test]
+    fn applied_lookup_flushes_stay_bounded_to_named_providers() {
+        let mut applied: std::collections::BTreeMap<String, String> = (0..MAX_FLUSH_LOOKUPS + 50)
+            .map(|i| (format!("p{i:04}"), "0123456789abcdef".to_owned()))
+            .collect();
+        applied.insert("gone".into(), "0123456789abcdef".into());
+        let req = Requests {
+            lookup_providers: applied.keys().filter(|k| *k != "gone").cloned().collect(),
+            ..Default::default()
+        };
+        prune_flush_lookups(&mut applied, &req);
+        assert_eq!(applied.len(), MAX_FLUSH_LOOKUPS);
+        assert!(!applied.contains_key("gone"));
+    }
+
+    #[test]
+    fn validation_rejects_path_tricks() {
+        let with = |b: &str, h: String| {
+            let mut c = Desired::default();
+            c.bundles.insert(b.into(), h);
+            validate(&c)
+        };
+        assert!(with("../x", "a".repeat(64)).is_err());
+        assert!(with("block-common", "short".into()).is_err());
+        assert!(with("block-common", "a".repeat(64)).is_ok());
+        // Targets that don't check leave the config unable to run, the requests still read.
+        let f = manifest_with(
+            b"{}",
+            serde_json::json!({"bundles": {"../x": "a".repeat(64)}, "requests": {"flush_dns": "0123456789abcdef"}}),
+        );
+        assert!(matches!(f.config, Some(Err(_))));
+        assert!(f.requests.flush.dns.is_some());
+    }
+
+    #[test]
+    fn stored_configs_keep_three_and_verify() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(d.path());
+        let mut state = State::default();
+        let mut hashes = vec![];
+        for i in 0..4 {
+            let bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": i + 1}})).unwrap();
+            let h = picket_api::ids::object_id(&bytes);
+            store_config_file(&layout, &h, &bytes).unwrap();
+            push_config(&mut state, &h, &h);
+            hashes.push(h);
+        }
+        assert_eq!(state.configs.len(), 3);
+        assert_eq!(state.configs[0].hash, hashes[3]);
+        delete_unreferenced_configs(&layout, &state);
+        assert!(!layout.config_dir().join(format!("{}.json", hashes[0])).exists());
+        let m = std::fs::metadata(layout.config_dir().join(format!("{}.json", hashes[3]))).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        // Corrupt the newest: it is skipped.
+        std::fs::write(
+            layout.config_dir().join(format!("{}.json", hashes[3])),
+            b"{\"tampered\":1}",
+        )
+        .unwrap();
+        let loaded = load_stored(&layout, &state);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].0.hash, hashes[2]);
+        // The tampered one and a missing one can never run; an unreadable one might.
+        std::fs::remove_file(layout.config_dir().join(format!("{}.json", hashes[1]))).unwrap();
+        assert_eq!(
+            unusable_stored(&layout, &state),
+            vec![hashes[3].clone(), hashes[1].clone()]
+        );
+    }
+}

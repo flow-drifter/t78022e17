@@ -1,0 +1,15 @@
+[package]
+name = "reference-lookup"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+picket-lookup.workspace = true
+schemars.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+picket-lookup = { workspace = true, features = ["testkit"] }
+tokio.workspace = true

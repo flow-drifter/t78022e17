@@ -1,0 +1,64 @@
+--- a/crates/picket-bundle/src/delta.rs
++++ b/crates/picket-bundle/src/delta.rs
+@@ -251,55 +251,16 @@
+ 
+ /// Writes a domain or cold delta: upserts then deletes, each sorted by key.
+ pub fn write_key_delta(header: &DeltaHeader, ops: &[KeyOp]) -> Vec<u8> {
+-    let mut ups: Vec<&KeyOp> = ops.iter().filter(|o| matches!(o, KeyOp::Upsert { .. })).collect();
+-    let mut dels: Vec<&KeyOp> = ops.iter().filter(|o| matches!(o, KeyOp::Delete { .. })).collect();
+-    ups.sort_by(|a, b| a.key().cmp(b.key()));
+-    dels.sort_by(|a, b| a.key().cmp(b.key()));
+-    let mut lines = vec![serde_json::to_vec(header).unwrap_or_default()];
+-    for op in ups.into_iter().chain(dels) {
+-        let line = match op {
+-            KeyOp::Upsert { key, value } => KeyOpLine::Upsert {
+-                key: String::from_utf8_lossy(key).into_owned(),
+-                value: value.0,
+-            },
+-            KeyOp::Delete { key } => KeyOpLine::Delete {
+-                key: String::from_utf8_lossy(key).into_owned(),
+-            },
+-        };
+-        lines.push(serde_json::to_vec(&line).unwrap_or_default());
+-    }
+-    gzip(&lines)
++    candidate::write(header, ops, candidate::Encoding::Front)
++        .map(|(gzip, _)| gzip)
++        .unwrap_or_default()
+ }
+ 
+ /// Parses a domain or cold delta.
+ pub fn read_key_delta(data: &[u8]) -> Result<KeyDelta, DeltaError> {
+-    let mut header: Option<DeltaHeader> = None;
+-    let mut ops = KeyOps::default();
+-    read_lines(data, |n, line| {
+-        if header.is_none() {
+-            header = Some(json(n, line)?);
+-            return Ok(());
+-        }
+-        if ops.len() >= MAX_OPS {
+-            return Err(DeltaError::TooManyOps);
+-        }
+-        let op = match json::<KeyOpLine>(n, line)? {
+-            KeyOpLine::Upsert { key, value } => KeyOp::Upsert {
+-                key: key.into_bytes(),
+-                value: Value::from_stored(value),
+-            },
+-            KeyOpLine::Delete { key } => KeyOp::Delete {
+-                key: key.into_bytes(),
+-            },
+-        };
+-        if !valid_key(op.key()) {
+-            return Err(DeltaError::Op(n, "key"));
+-        }
+-        ops.push(&op).ok_or(DeltaError::TooLarge)?;
+-        Ok(())
+-    })?;
+-    let header = header.ok_or(DeltaError::NoHeader)?;
+-    Ok(KeyDelta { header, ops })
++    let trailer = data.len().checked_sub(4).and_then(|i| data.get(i..)).and_then(|b| b.try_into().ok())
++        .ok_or(DeltaError::Header("missing gzip length"))?;
++    Ok(candidate::read(data, u64::from(u32::from_le_bytes(trailer)), candidate::Encoding::Front)?)
+ }
+ 
+ fn addr_text(v4: bool, a: u128) -> String {

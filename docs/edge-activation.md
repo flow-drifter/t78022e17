@@ -1,0 +1,60 @@
+# Reading an edge activation
+
+The edge checks the published object's bundle and overlay budgets before loading part payloads.
+Ship a budget cut on its own. If the same change also grows a bundle, the edge may lack room
+to build the replacement or undo a batch while it is still serving the previous parts.
+
+When the object fits at once, the bundles and config go live in one publication. Otherwise
+the edge runs the batches from `plan_object` in order:
+
+1. Phase 1 protects the running policy. Changed allow bundles can answer from their previous
+   version as well as their replacement. A block bundle's layer can supply exceptions from
+   participating heads while its parts change.
+2. The edge builds the planned steps beside the serving versions, processes allow bundles
+   before block and include-role bundles, and publishes each batch together. It waits for
+   readers to release the replaced parts. If readers hold them past the deadline, it plans
+   the remaining steps again with those bytes still resident.
+3. Changes that must take effect together form the staged group. The final publication installs
+   that batch with the target config, drops temporary layers and retained versions, and ends
+   the transition. Queries already running finish on their own snapshot.
+
+## When staging or undo lacks room
+
+A degraded transition may split the staged group, detach verdict directories, or serve a
+transitional allow list. An intermediate answer can differ from both complete policies.
+Read the reason on the edge's `activation_unstaged` event:
+
+| Reason | What happened |
+|---|---|
+| `headroom` | The complete staged step would not fit. The event identifies the affected changes. |
+| `revert_headroom` | A single step fits going forward but its estimated undo does not. |
+| `after_degraded` | The attempt starts from parts left by an earlier transition. |
+| `start_from_disk` | The edge started with an older stored config or fallback bundle heads. |
+
+On failure before the config swap, the edge walks its publication journal backwards. It takes
+back as many changes together as headroom permits under **the failed attempt's budget**,
+reuses parts still held, and reloads missing parts from the store or core. A stopped undo stays
+pending. The edge keeps filtering and reports `reverting` while it works back or waits to retry.
+Each later attempt tries the pending revert first. A successful undo emits `activation_reverted`.
+
+A permanent undo failure or the third failed try raises the warning `recovery_unavailable:<edge>`.
+Check the reported reason for missing files or a memory shortfall. The failed target may resume,
+or a newer target may run from the remaining parts. Core clears the warning on that boot's
+`activation_completed` or `activation_reverted`, or on a hello from a new boot.
+
+## Reading status and alerts
+
+The edge's `status.activations` counters live for one boot. `by_mode` counts planned attempts as
+`one_batch`, `several`, `staged`, `degraded` or `refused`. A plan waiting for readers does not
+increment it. `batches` groups completed activations by publication count. `taints` counts
+affected profiles by reason. `reverts` counts completed undos, failed tries, and milliseconds
+spent reverting for ended reverts. `resumes`, `recovery_unavailable` and `unstaged` (by reason)
+distinguish a resumed target from a successful undo. Field definitions live in
+`apps/picket-edge/src/bundles/counts.rs`.
+
+Core checks logged queries from the activation against the previous and target manifests.
+A `transition_false_block` means the edge blocked a query both leave unblocked.
+A `transition_false_allow` means both block but the edge allowed or answered, or the edge
+returned a rewrite neither gives. Replay counts indeterminate queries separately. Missing
+revision data can make a window unavailable. Unlogged queries have no coverage, and a
+`blocked_and_problems` query log gives no allow-side coverage.

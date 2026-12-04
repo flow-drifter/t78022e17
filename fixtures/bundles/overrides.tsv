@@ -1,0 +1,15 @@
+# overrides.bin of block-head.json (tests/golden.rs; #153 §6.6)
+answers_digest	5c977f420f2eb4cd74018281d7b2b3f19a98ec618f5965f404203d371449a570
+has_answers	true
+key	5.3.2.1	0xc
+key	7.100.51.198	0xc
+key	example.ads.ok	0xc
+key	example.imp	0xc
+key	example.kid.ok	0x100
+runs	2	0
+ip	1.2.3.5	0x4
+ip	198.51.100.7	0x4
+ip	198.51.100.8	-
+ip	1.2.3.4	-
+pattern	/^banner7\./
+rich_rules	1

@@ -1,0 +1,725 @@
+//! Reading a bundle's rules from the entry source ([`crate::entries`]) at a build's snapshot
+//! (bundles.md §2; storage.md §3), for the parts a build reads: one key's rules (the key pass),
+//! every pattern, every IP rule, the `$dnsrewrite` and `$denyallow` entity rules, the exceptions
+//! and `$badfilter` rules, the changed entries, every key, and the whole bundle in bundle order
+//! (urlfilter's rewrite order).
+//!
+//! Entries are rebuilt with [`Rule::from_stored`] (no re-parsing); one that doesn't make a rule is
+//! skipped and counted. Every read is at the member feed's snapshot run, and keeps the rule types
+//! the bundle takes from that feed.
+//! **Bundle order** is (feed position, line number, then the entry's identity), the same in every
+//! build, so outputs are deterministic (bundles.md §2 "Determinism").
+
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+
+use picket_rules::name::reverse_dotted;
+use picket_rules::{Kind, Rule, RuleType};
+use rusqlite::Connection;
+
+use super::spec::{Runs, Spec};
+use crate::entries::{self, Entries, Entry, EntrySource, FeedRun, KeyFilter, RawLine, Special};
+
+pub use crate::entries::{KeyCursor, OrderCursor};
+
+/// A rule's place in bundle order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OrderKey {
+    pub position: u32,
+    pub line_no: i64,
+    pub rule_type: &'static str,
+    pub kind: &'static str,
+    pub key: String,
+    pub flags: u16,
+    pub value_json: String,
+}
+
+/// One rule of the bundle as a build reads it.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub order: OrderKey,
+    pub feed: String,
+    pub rule: Rule,
+    /// When the feed first listed the entry (auto rank).
+    pub first_seen_at: String,
+    /// The entry's id (to fetch its line for alerts).
+    pub entry_id: i64,
+}
+
+/// The member feeds a build reads, with their snapshot runs and the types it takes.
+pub struct View<'a> {
+    pub spec: &'a Spec,
+    pub runs: &'a Runs,
+    entries: Entries,
+    members: HashMap<&'a str, (u32, Vec<RuleType>)>,
+    /// The feeds read and their runs, in definition order.
+    pairs: Vec<FeedRun<'a>>,
+}
+
+/// Rows one page of [`View::for_each_in_order`] reads.
+const ORDER_PAGE: usize = 4096;
+
+/// Bundle-wide rows reused across every stage of a proposed query preview.
+#[derive(Default)]
+pub struct PreviewSpecials {
+    patterns: Option<Vec<Row>>,
+    ips: Option<Vec<Row>>,
+}
+
+impl<'a> View<'a> {
+    pub fn new(entries: &Entries, spec: &'a Spec, runs: &'a Runs) -> View<'a> {
+        View::of(entries, spec, runs, false)
+    }
+
+    /// A view that also takes `browser` rules (the whole bundle in bundle order, for urlfilter's
+    /// order, which counts host-level browser network rules).
+    pub fn with_browser(entries: &Entries, spec: &'a Spec, runs: &'a Runs) -> View<'a> {
+        View::of(entries, spec, runs, true)
+    }
+
+    fn of(entries: &Entries, spec: &'a Spec, runs: &'a Runs, browser: bool) -> View<'a> {
+        let members: HashMap<&'a str, (u32, Vec<RuleType>)> = spec
+            .members
+            .iter()
+            .map(|m| {
+                let mut t = spec.compiled_types(m);
+                if browser && m.takes(RuleType::Browser) {
+                    t.push(RuleType::Browser);
+                }
+                (m.feed.as_str(), (m.position, t))
+            })
+            .collect();
+        let pairs = spec
+            .members
+            .iter()
+            .filter(|m| members.get(m.feed.as_str()).is_some_and(|(_, t)| !t.is_empty()))
+            .map(|m| (m.feed.as_str(), runs.get(&m.feed).copied().unwrap_or(0)))
+            .collect();
+        View {
+            spec,
+            runs,
+            entries: entries.clone(),
+            members,
+            pairs,
+        }
+    }
+
+    /// The feeds read and their runs, in definition order.
+    pub fn feeds(&self) -> impl Iterator<Item = (&'a str, i64)> + '_ {
+        self.pairs.iter().copied()
+    }
+
+    /// The entry store the view reads.
+    pub fn entries(&self) -> &Entries {
+        &self.entries
+    }
+
+    fn run_of(&self, feed: &str) -> i64 {
+        self.runs.get(feed).copied().unwrap_or(0)
+    }
+
+    /// An entry (live at its feed's run) as a row, when the view takes its feed and type and it
+    /// makes a rule.
+    fn row(&self, e: Entry, bad: &mut u64) -> Option<Row> {
+        let (position, types) = self.members.get(e.feed.as_str())?;
+        if !types.contains(&e.rule_type) {
+            return None;
+        }
+        let Some(rule) = e.rule() else {
+            *bad += 1;
+            return None;
+        };
+        Some(Row {
+            order: OrderKey {
+                position: *position,
+                line_no: e.line_no.unwrap_or(0),
+                rule_type: rule.rule_type.as_str(),
+                kind: rule.kind.as_str(),
+                key: e.key,
+                flags: e.flags,
+                value_json: e.value_json,
+            },
+            feed: e.feed,
+            rule,
+            first_seen_at: e.first_seen_at,
+            entry_id: e.id,
+        })
+    }
+
+    /// One domain key's rules (bundles.md §2 step 1): name and host-mapping rules at the key, IP
+    /// literal rules whose address is the key, and the `$badfilter` rules targeting either, in
+    /// bundle order.
+    pub fn key_rules(&self, c: &Connection, key: &str, bad: &mut u64) -> entries::Result<Vec<Row>> {
+        self.key_rules_from(&self.entries.open(c), key, bad)
+    }
+
+    /// Preview candidates with a cumulative budget of live entries read, enforced before parsing,
+    /// accumulating or sorting. `None` means the decision inputs are incomplete.
+    pub fn preview_rules(
+        &self,
+        c: &Connection,
+        keys: &[String],
+        include_ips: bool,
+        specials: &mut PreviewSpecials,
+        work_left: &mut usize,
+        bad: &mut u64,
+    ) -> entries::Result<Option<Vec<Row>>> {
+        let src = self.entries.open(c);
+        let mut out = Vec::new();
+        for key in keys {
+            let alt = ip_literal_text(key);
+            for k in std::iter::once(key.as_str()).chain(alt.as_deref()) {
+                let mut exhausted = false;
+                src.at_key_stream(&self.pairs, k, false, &mut |_, e| {
+                    if *work_left == 0 {
+                        exhausted = true;
+                        return ControlFlow::Break(());
+                    }
+                    *work_left -= 1;
+                    if let Some(row) = self.row(e, bad)
+                        && domain_key(&row.rule).as_deref() == Some(key)
+                    {
+                        out.push(row);
+                    }
+                    ControlFlow::Continue(())
+                })?;
+                if exhausted {
+                    return Ok(None);
+                }
+            }
+        }
+        for sel in std::iter::once(Special::Patterns).chain(include_ips.then_some(Special::IpRules)) {
+            let cached = match sel {
+                Special::IpRules => &mut specials.ips,
+                _ => &mut specials.patterns,
+            };
+            if let Some(rows) = cached {
+                out.extend_from_slice(rows);
+                continue;
+            }
+            let mut rows = Vec::new();
+            for &feed in &self.pairs {
+                let mut exhausted = false;
+                src.special(feed, sel, &mut |e| {
+                    if *work_left == 0 {
+                        exhausted = true;
+                        return ControlFlow::Break(());
+                    }
+                    *work_left -= 1;
+                    if let Some(row) = self.row(e, bad)
+                        && match sel {
+                            Special::Patterns => matches!(row.rule.key_kind(), Kind::Pattern | Kind::Regex),
+                            Special::IpRules => {
+                                matches!(row.rule.key_kind(), Kind::IpLiteral | Kind::IpRange)
+                            }
+                            _ => false,
+                        }
+                    {
+                        rows.push(row);
+                    }
+                    ControlFlow::Continue(())
+                })?;
+                if exhausted {
+                    return Ok(None);
+                }
+            }
+            out.extend_from_slice(&rows);
+            *cached = Some(rows);
+        }
+        out.sort_by(|a, b| a.order.cmp(&b.order));
+        out.dedup_by(|a, b| a.order == b.order);
+        Ok(Some(out))
+    }
+
+    pub(super) fn key_rules_from(
+        &self,
+        src: &impl EntrySource,
+        key: &str,
+        bad: &mut u64,
+    ) -> entries::Result<Vec<Row>> {
+        let mut out = Vec::new();
+        let alt = ip_literal_text(key);
+        for k in std::iter::once(key).chain(alt.as_deref()) {
+            src.at_key(&self.pairs, k, false, &mut |_, e| {
+                if let Some(row) = self.row(e, bad)
+                    && domain_key(&row.rule).as_deref() == Some(key)
+                {
+                    out.push(row);
+                }
+                ControlFlow::Continue(())
+            })?;
+        }
+        out.sort_by(|a, b| a.order.cmp(&b.order));
+        Ok(out)
+    }
+
+    /// The entries `sel` takes, of every feed, as the rows `keep` accepts, in bundle order;
+    /// `Err(cap)` when there are more than `cap`.
+    fn select(
+        &self,
+        c: &Connection,
+        sel: Special,
+        cap: usize,
+        bad: &mut u64,
+        keep: impl Fn(&Rule) -> bool,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        let src = self.entries.open(c);
+        let mut out = Vec::new();
+        for &feed in &self.pairs {
+            let mut over = false;
+            src.special(feed, sel, &mut |e| {
+                if let Some(row) = self.row(e, bad)
+                    && keep(&row.rule)
+                {
+                    if out.len() >= cap {
+                        over = true;
+                        return ControlFlow::Break(());
+                    }
+                    out.push(row);
+                }
+                ControlFlow::Continue(())
+            })?;
+            if over {
+                return Ok(Err(cap));
+            }
+        }
+        out.sort_by(|a, b| a.order.cmp(&b.order));
+        Ok(Ok(out))
+    }
+
+    /// Every pattern and regex rule, and the `$badfilter` rules targeting one (bundles.md §4
+    /// `patterns.bin`). `Err(cap)` when there are more than `cap`.
+    pub fn patterns(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        self.select(c, Special::Patterns, cap, bad, |r| {
+            matches!(r.key_kind(), Kind::Pattern | Kind::Regex)
+        })
+    }
+
+    /// Every IP rule (IP literals and ranges) and the `$badfilter` rules targeting one.
+    pub fn ip_rules(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        self.select(c, Special::IpRules, cap, bad, |r| {
+            matches!(r.key_kind(), Kind::IpLiteral | Kind::IpRange)
+        })
+    }
+
+    /// One page of feed `feed`'s IP rules (IP literals, ranges, and the `$badfilter` rules
+    /// targeting one) after `cursor` (`None`: from the start), in the source's own order (core.md
+    /// §3: a bounded step). Every entry read moves the cursor; only the view's rows are returned.
+    /// The next cursor is `None` at the end.
+    pub fn ip_page(
+        &self,
+        c: &Connection,
+        feed: &str,
+        cursor: Option<&entries::Cursor>,
+        limit: usize,
+        bad: &mut u64,
+    ) -> entries::Result<(Vec<Row>, Option<entries::Cursor>)> {
+        let page = self
+            .entries
+            .open(c)
+            .ip_scan((feed, self.run_of(feed)), cursor, limit)?;
+        let rows = page
+            .entries
+            .into_iter()
+            .filter_map(|e| self.row(e, bad))
+            .filter(|r| matches!(r.rule.key_kind(), Kind::IpLiteral | Kind::IpRange))
+            .collect();
+        Ok((rows, page.next))
+    }
+
+    /// Every `$dnsrewrite` rule (rewrites, `@@…$dnsrewrite` and `$badfilter` rules carrying one).
+    pub fn rewrites(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        self.select(c, Special::Rewrites, cap, bad, Rule::is_rewrite)
+    }
+
+    /// Every rule naming a `$denyallow` entity (`$badfilter` rules too, whose suppressors carry it
+    /// to their targets).
+    pub fn entity_rules(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        self.select(c, Special::Entities, cap, bad, |r| {
+            !r.spec.denyallow_entities.is_empty()
+        })
+    }
+
+    /// Every exception (any `@@` level) and `$badfilter` rule: the cancellers of the cross-feed
+    /// guardrail (bundles.md §2).
+    pub fn cancellers(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        let mut a = match self.select(c, Special::Exceptions, cap, bad, |r| !r.kind.is_browser())? {
+            Ok(v) => v,
+            Err(n) => return Ok(Err(n)),
+        };
+        let b = match self.select(c, Special::Badfilters, cap, bad, Rule::is_badfilter)? {
+            Ok(v) => v,
+            Err(n) => return Ok(Err(n)),
+        };
+        a.extend(b);
+        a.sort_by(|x, y| x.order.cmp(&y.order));
+        a.dedup_by(|x, y| x.order == y.order);
+        if a.len() > cap {
+            return Ok(Err(cap));
+        }
+        Ok(Ok(a))
+    }
+
+    /// Keyed rules whose key starts with a digit: the ones that may match an address's text
+    /// (`ip_pattern_classes`, rules.md §6).
+    pub fn numeric_keys(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        self.select(c, Special::NumericKeys, cap, bad, |r| {
+            matches!(r.key_kind(), Kind::Name | Kind::HostMapping)
+        })
+    }
+
+    /// How many host-mapping entries the view's feeds hold.
+    pub fn host_mappings(&self, c: &Connection) -> entries::Result<u64> {
+        let src = self.entries.open(c);
+        let mut n = 0u64;
+        for &feed in &self.pairs {
+            src.special(feed, Special::HostMappings, &mut |_| {
+                n += 1;
+                ControlFlow::Continue(())
+            })?;
+        }
+        Ok(n)
+    }
+
+    /// The rules at the keys strictly below `key` (with `limit`), for the cross-feed scan of a
+    /// keyed exception with a subdomain flag.
+    pub fn below(&self, c: &Connection, key: &str, limit: usize, bad: &mut u64) -> entries::Result<Vec<Row>> {
+        let lo = format!("{key}.");
+        let hi = format!("{key}/");
+        let src = self.entries.open(c);
+        let mut out = Vec::new();
+        for &feed in &self.pairs {
+            let page = src.feed_keys(feed, RuleType::Dns, Some((&lo, &hi)), KeyFilter::All, None, limit)?;
+            for e in page.entries {
+                if e.key == lo {
+                    continue;
+                }
+                if let Some(row) = self.row(e, bad) {
+                    out.push(row);
+                }
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out.sort_by(|a, b| a.order.cmp(&b.order));
+        Ok(out)
+    }
+
+    /// One page of feed `feed`'s keyed blocks of type `rule_type` (name, host-mapping and IP
+    /// literal rules that aren't exceptions), after `cursor` (`None`: from the start) in the
+    /// order of [`EntrySource::feed_keys`]: the cross-feed scan's sweep of every key (core.md §3:
+    /// a bounded step). Every entry read moves the cursor; only the view's rows are returned. The
+    /// next cursor is `None` at the end.
+    pub fn keyed_blocks_page(
+        &self,
+        c: &Connection,
+        feed: &str,
+        rule_type: RuleType,
+        cursor: Option<&KeyCursor>,
+        limit: usize,
+        bad: &mut u64,
+    ) -> entries::Result<(Vec<Row>, Option<KeyCursor>)> {
+        let page = self.entries.open(c).feed_keys(
+            (feed, self.run_of(feed)),
+            rule_type,
+            None,
+            KeyFilter::KeyedBlocks,
+            cursor,
+            limit,
+        )?;
+        let rows = page
+            .entries
+            .into_iter()
+            .filter_map(|e| self.row(e, bad))
+            .collect();
+        Ok((rows, page.next))
+    }
+
+    /// One page of feed `feed`'s rules in bundle order (its line order, then identity, then entry
+    /// id), after `cursor` (`None`: from the start): every entry read, whether the view takes it
+    /// or not, moves the cursor, and only taken rows are returned. Returns the rows and the next
+    /// cursor (`None` at the feed's end). [`Self::for_each_in_order`] in bounded pages: each
+    /// page reads the feed's live entries again (nothing orders them by line), sorting only those
+    /// after the cursor (core.md §3: a heavy step is bounded).
+    pub fn order_page(
+        &self,
+        c: &Connection,
+        feed: &str,
+        cursor: Option<&OrderCursor>,
+        limit: usize,
+        bad: &mut u64,
+    ) -> entries::Result<(Vec<Row>, Option<OrderCursor>)> {
+        let page = self
+            .entries
+            .open(c)
+            .order_page((feed, self.run_of(feed)), cursor, limit)?;
+        let rows = page
+            .entries
+            .into_iter()
+            .filter_map(|e| self.row(e, bad))
+            .collect();
+        Ok((rows, page.next))
+    }
+
+    /// Calls `f` for every rule of the bundle in bundle order (every type the bundle takes,
+    /// browser rules included when the view takes them), a page of a feed at a time.
+    pub fn for_each_in_order(
+        &self,
+        c: &Connection,
+        bad: &mut u64,
+        mut f: impl FnMut(&Row),
+    ) -> entries::Result<()> {
+        for (feed, _) in self.feeds() {
+            let mut cursor: Option<OrderCursor> = None;
+            loop {
+                let (rows, next) = self.order_page(c, feed, cursor.as_ref(), ORDER_PAGE, bad)?;
+                for row in &rows {
+                    f(row);
+                }
+                match next {
+                    Some(n) => cursor = Some(n),
+                    None => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The line as written and the line number of `row`'s entry (alert details); `None` when the
+    /// feed no longer keeps the entry.
+    pub fn raw_of(&self, c: &Connection, row: &Row) -> entries::Result<Option<RawLine>> {
+        self.entries
+            .open(c)
+            .raw_of((&row.feed, self.run_of(&row.feed)), row.entry_id)
+    }
+}
+
+/// The domain key a keyed rule folds into (its reversed name; an IPv4 literal's address
+/// reversed), or `None` for patterns, ranges and browser rules.
+pub fn domain_key(r: &Rule) -> Option<String> {
+    if r.kind.is_browser() {
+        return None;
+    }
+    match r.key_kind() {
+        Kind::Name | Kind::HostMapping => Some(r.key.clone()),
+        Kind::IpLiteral => Some(reverse_dotted(&r.key)),
+        _ => None,
+    }
+}
+
+/// The stored key of the IPv4 literal rules whose domain key is `key` (`4.3.2.1` → `1.2.3.4`).
+fn ip_literal_text(key: &str) -> Option<String> {
+    let text = reverse_dotted(key);
+    let ok = text.parse::<std::net::Ipv4Addr>().is_ok() && text != key;
+    ok.then_some(text)
+}
+
+/// What one changed entry touches.
+#[derive(Clone, Debug, Default)]
+pub struct Touch {
+    /// The domain key, for keyed rules.
+    pub key: Option<String>,
+    pub pattern: bool,
+    pub ip: bool,
+    pub browser: bool,
+}
+
+/// Classifies a stored entry by what it touches, without building the whole rule unless its
+/// kind needs it (`$badfilter` rows name their target's kind in `value_json`).
+pub fn touch(kind: &str, key: &str, rule_type: &str, flags: u16, value_json: &str) -> Touch {
+    let k = match Kind::parse(kind) {
+        Some(Kind::Badfilter) => match Rule::from_stored(rule_type, kind, key, flags, value_json) {
+            Ok(r) => r.key_kind(),
+            Err(_) => return Touch::default(),
+        },
+        Some(k) => k,
+        None => return Touch::default(),
+    };
+    match k {
+        Kind::Name | Kind::HostMapping => Touch {
+            key: Some(key.to_string()),
+            ..Touch::default()
+        },
+        Kind::IpLiteral => Touch {
+            key: Some(reverse_dotted(key)),
+            ip: true,
+            ..Touch::default()
+        },
+        Kind::IpRange => Touch {
+            ip: true,
+            ..Touch::default()
+        },
+        Kind::Pattern | Kind::Regex => Touch {
+            pattern: true,
+            ..Touch::default()
+        },
+        k if k.is_browser() => Touch {
+            browser: true,
+            ..Touch::default()
+        },
+        _ => Touch::default(),
+    }
+}
+
+/// One changed entry (bundles.md §2 "Changed entries").
+#[derive(Clone, Debug)]
+pub struct Changed {
+    pub entry_id: i64,
+    pub feed: String,
+    pub rule_type: String,
+    pub kind: String,
+    pub key: String,
+    pub flags: u16,
+    pub value_json: String,
+    /// Open at the snapshot (added in the range), else closed in it (removed).
+    pub added: bool,
+}
+
+/// A page of changed entries and the cursor after it.
+pub type ChangedPage = (Vec<Changed>, Option<entries::Cursor>);
+
+/// A page of the entries a feed's runs in `(from, to]` added or closed: by `first_run` (`by_removed`
+/// false) or `removed_run` (true), after `cursor` (`None`: from the start). Returns the page and
+/// the next cursor (`None` at the end).
+pub fn changed_page(
+    src: &impl EntrySource,
+    feed: &str,
+    from: i64,
+    to: i64,
+    by_removed: bool,
+    cursor: Option<&entries::Cursor>,
+    limit: usize,
+) -> entries::Result<ChangedPage> {
+    let page = src.changed_page(feed, from, to, by_removed, cursor, limit)?;
+    let out = page
+        .entries
+        .into_iter()
+        .map(|e| Changed {
+            added: e.live_at(to),
+            entry_id: e.id,
+            feed: e.feed,
+            rule_type: e.rule_type.as_str().to_string(),
+            kind: e.kind.as_str().to_string(),
+            key: e.key,
+            flags: e.flags,
+            value_json: e.value_json,
+        })
+        .collect();
+    Ok((out, page.next))
+}
+
+/// A stored row read back as a rule, with its flags; `None` when it doesn't parse (flags out of
+/// range included: they were written from a u16).
+pub(crate) fn stored_rule(
+    rule_type: &str,
+    kind: &str,
+    key: &str,
+    flags: i64,
+    value_json: &str,
+) -> Option<(u16, Rule)> {
+    let flags = u16::try_from(flags).ok()?;
+    Rule::from_stored(rule_type, kind, key, flags, value_json)
+        .ok()
+        .map(|r| (flags, r))
+}
+
+/// A page of every entry a feed holds at `run` in one rule type, after `cursor` (`None`: from the
+/// start) in the order of [`EntrySource::feed_keys`]: the entries of a full recompute, each one
+/// once. Returns `(stored key, kind, flags, value_json)` rows and the next cursor.
+#[expect(
+    clippy::type_complexity,
+    reason = "the row tuple is described above; a named type would be used once"
+)]
+pub fn keys_page(
+    src: &impl EntrySource,
+    feed: &str,
+    run: i64,
+    rule_type: RuleType,
+    cursor: Option<&KeyCursor>,
+    limit: usize,
+) -> entries::Result<(Vec<(String, String, u16, String)>, Option<KeyCursor>)> {
+    let page = src.feed_keys((feed, run), rule_type, None, KeyFilter::All, cursor, limit)?;
+    let out = page
+        .entries
+        .into_iter()
+        .map(|e| (e.key, e.kind.as_str().to_string(), e.flags, e.value_json))
+        .collect();
+    Ok((out, page.next))
+}
+
+/// The keys strictly below `key` that some member feed lists at the snapshot (bundles.md §2
+/// "listed descendants": a prefix scan on the reversed name), at most `limit` after `cursor`.
+pub fn descendants_page(
+    c: &Connection,
+    view: &View<'_>,
+    key: &str,
+    cursor: &str,
+    limit: usize,
+) -> entries::Result<(Vec<String>, Option<String>)> {
+    let lo = format!("{key}.");
+    let hi = format!("{key}/");
+    let start = if cursor.is_empty() || cursor < lo.as_str() {
+        lo.as_str()
+    } else {
+        cursor
+    };
+    let all = view
+        .entries
+        .open(c)
+        .keys_between(&view.pairs, start, &hi, limit)?;
+    let next = if all.len() >= limit {
+        all.last().cloned()
+    } else {
+        None
+    };
+    Ok((all, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touches() {
+        let t = touch("name", "org.example", "dns", 3, "{}");
+        assert_eq!(t.key.as_deref(), Some("org.example"));
+        let t = touch("ip_literal", "1.2.3.4", "ip", 1, "{}");
+        assert_eq!(t.key.as_deref(), Some("4.3.2.1"));
+        assert!(t.ip);
+        assert!(touch("pattern", "ads*", "dns", 1, "{}").pattern);
+        assert!(touch("cosmetic", "##.ad", "browser", 0, "{}").browser);
+        assert_eq!(ip_literal_text("4.3.2.1").as_deref(), Some("1.2.3.4"));
+        assert_eq!(ip_literal_text("org.example"), None);
+    }
+}

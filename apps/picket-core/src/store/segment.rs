@@ -1,0 +1,2260 @@
+//! The segment file (`PKSEG001`, decision 0003): an immutable, checksummed file of a feed's
+//! entries.
+//!
+//! ```text
+//! "PKSEG001"
+//! blocks of the plain-name, other, address and browser sections, back to back;
+//!                 each is a unit: its stored length (u32), then a part holding its section,
+//!                 record count, feature bits and records
+//! run table       the time of every run a record names; a unit too, marked as the run table
+//! id index        chunks of 1024 (id → section, block), ids ascending
+//! key filter      over the keys of the plain-name and other sections and the first addresses
+//!                 of the address section
+//! index block     per section and block: length, records, feature bits, first key or address;
+//!                 the id chunks
+//! run table       again, the same unit
+//! footer          format, counts, id range, newest adding and closing run, where every part is
+//! trailer         footer offset and length with their CRC, then BLAKE3 of everything before it
+//! ```
+//!
+//! Every part is framed by [`codec::pack`]: nothing is read without its CRC check, and the
+//! BLAKE3 at the end, which the control store also records, covers the whole file for the scrub.
+//! A block carries its own length and section, and the run table is there twice, so that a
+//! rebuild can still read the blocks of a file whose index, footer or one run table is damaged
+//! ([`Salvage`]).
+//!
+//! A [`SegWriter`] takes records in file order (section by section, each in the section's order)
+//! and writes the file to the path it is given, synced; moving it into place is the
+//! publication's job. A [`Segment`] is an open file: its footer, run table and block index in
+//! memory, everything else read on demand.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as Atomic};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+use super::codec::{self, Reader, put_bytes, put_var};
+use super::filter::{self, Filter};
+use super::fs::{self, FileRead, FileWrite, FsRef};
+use super::record::{self, Prev, Rec, RunRef, RunTable, Sect};
+use super::sort::{Sorter, SpoolWriter, temp_name};
+use super::{Result, StoreError, corrupt, io_lost, misuse};
+
+const MAGIC: &[u8; 8] = b"PKSEG001";
+/// Record bytes a block holds before it is cut.
+const BLOCK_BYTES: usize = 8 * 1024;
+/// Entries per id-index chunk.
+const ID_CHUNK: usize = 1024;
+/// Bytes after the footer: its offset, its length, the CRC of both, the file's BLAKE3.
+const TRAILER: usize = 8 + 4 + 4 + 32;
+/// Bytes before a unit's part: its stored length.
+const UNIT_HEAD: u64 = 4;
+/// The first payload byte of a run-table unit; a block's is its section (0 to 3).
+const UNIT_RUNS: u8 = 0x10;
+/// Memory of the id-index sort.
+const ID_SORT_BYTES: usize = 8 << 20;
+/// Filter hashes a writer holds before they go to a temporary file.
+const HASHES_IN_MEMORY: usize = 1 << 20;
+const FORMAT: u64 = 1;
+
+/// What the control store records about a segment (`feed_segments`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegMeta {
+    pub records: u64,
+    /// Records not closed.
+    pub open: u64,
+    pub closed: u64,
+    pub by_sect: [u64; 4],
+    pub min_id: u64,
+    pub max_id: u64,
+    pub max_first_run: u64,
+    pub max_removed_run: u64,
+    /// The file's length.
+    pub bytes: u64,
+    pub blake3: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+struct BlockRef {
+    /// Where the block's length prefix is.
+    off: u64,
+    /// The stored length of its part.
+    len: u32,
+    records: u32,
+    features: u8,
+    /// The first record's key, or its first address in the address section.
+    first: Box<[u8]>,
+}
+
+#[derive(Clone, Debug)]
+struct ChunkRef {
+    first_id: u64,
+    off: u64,
+    len: u32,
+}
+
+/// Where the parts of a file are.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Layout {
+    sect_off: [u64; 4],
+    runs_off: u64,
+    runs_len: u64,
+    ids_off: u64,
+    filter_off: u64,
+    filter_len: u64,
+    index_off: u64,
+    index_len: u64,
+    runs2_off: u64,
+    runs2_len: u64,
+}
+
+// --- writer ------------------------------------------------------------------------------------
+
+/// The order key of the last record added, kept in reused buffers.
+#[derive(Default)]
+struct Last {
+    any: bool,
+    addr: Option<record::Addr>,
+    key: Vec<u8>,
+    rule_type: u8,
+    kind: u8,
+    flags: u16,
+    value: Vec<u8>,
+    id: u64,
+}
+
+impl Last {
+    fn ident(&self) -> record::Ident<'_> {
+        record::Ident {
+            addr: self.addr.as_ref(),
+            key: &self.key,
+            rule_type: self.rule_type,
+            kind: self.kind,
+            flags: self.flags,
+            value: &self.value,
+        }
+    }
+
+    fn set(&mut self, r: &Rec) {
+        self.any = true;
+        self.addr = r.addr;
+        self.key.clear();
+        self.key.extend_from_slice(r.key.as_bytes());
+        self.rule_type = record::type_code(r.rule_type);
+        self.kind = record::kind_code(r.kind);
+        self.flags = r.flags;
+        self.value.clear();
+        self.value.extend_from_slice(r.value_json.as_bytes());
+        self.id = r.id;
+    }
+}
+
+/// Filter hashes of a file being written: in memory while they are few, then in a spool.
+struct Hashes {
+    mem: Vec<u64>,
+    spill: Option<SpoolWriter>,
+    count: u64,
+}
+
+fn id_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    a.cmp(b)
+}
+
+/// Writes one segment file.
+pub struct SegWriter {
+    fs: FsRef,
+    staging: PathBuf,
+    path: PathBuf,
+    out: Option<Box<dyn FileWrite>>,
+    hasher: blake3::Hasher,
+    pos: u64,
+    sect: Sect,
+    layout: Layout,
+    block: Vec<u8>,
+    block_records: u32,
+    block_features: u8,
+    block_first: Vec<u8>,
+    payload: Vec<u8>,
+    packed: Vec<u8>,
+    prev: Prev,
+    last: Last,
+    index: [Vec<BlockRef>; 4],
+    runs: RunTable,
+    ids: Sorter,
+    hashes: Hashes,
+    meta: SegMeta,
+}
+
+impl SegWriter {
+    /// Starts a segment at `path` (a name under `staging/`); temporary files go to `staging`.
+    pub fn create(fs: &FsRef, path: &Path, staging: &Path) -> Result<SegWriter> {
+        let out = fs.create(path)?;
+        let mut w = SegWriter {
+            fs: fs.clone(),
+            staging: staging.to_path_buf(),
+            path: path.to_path_buf(),
+            out: Some(out),
+            hasher: blake3::Hasher::new(),
+            pos: 0,
+            sect: Sect::Plain,
+            layout: Layout::default(),
+            block: Vec::with_capacity(BLOCK_BYTES + 1024),
+            block_records: 0,
+            block_features: 0,
+            block_first: Vec::new(),
+            payload: Vec::new(),
+            packed: Vec::new(),
+            prev: Prev::default(),
+            last: Last::default(),
+            index: Default::default(),
+            runs: RunTable::default(),
+            ids: Sorter::new(fs, staging, "segids", ID_SORT_BYTES, id_cmp),
+            hashes: Hashes {
+                mem: Vec::new(),
+                spill: None,
+                count: 0,
+            },
+            meta: SegMeta {
+                records: 0,
+                open: 0,
+                closed: 0,
+                by_sect: [0; 4],
+                min_id: u64::MAX,
+                max_id: 0,
+                max_first_run: 0,
+                max_removed_run: 0,
+                bytes: 0,
+                blake3: [0; 32],
+            },
+        };
+        w.emit(MAGIC)?;
+        w.layout.sect_off[0] = w.pos;
+        Ok(w)
+    }
+
+    /// Records added so far.
+    pub fn records(&self) -> u64 {
+        self.meta.records
+    }
+
+    fn emit(&mut self, b: &[u8]) -> Result<()> {
+        if let Some(out) = self.out.as_mut() {
+            out.write_all(b)?;
+        }
+        self.hasher.update(b);
+        self.pos += b.len() as u64;
+        Ok(())
+    }
+
+    /// Frames `raw` and writes it; returns the stored length.
+    fn emit_part(&mut self, raw: &[u8], compress: bool) -> Result<u64> {
+        let mut packed = std::mem::take(&mut self.packed);
+        let r = codec::pack(raw, compress, &mut packed).and_then(|()| self.emit(&packed));
+        let len = packed.len() as u64;
+        self.packed = packed;
+        r.map(|()| len)
+    }
+
+    /// Writes `payload` as a unit (its stored length, then the framed part); returns the
+    /// stored length.
+    fn emit_unit(&mut self, payload: &[u8]) -> Result<u32> {
+        let mut packed = std::mem::take(&mut self.packed);
+        let r = codec::pack(payload, true, &mut packed).and_then(|()| match u32::try_from(packed.len()) {
+            Ok(len) => {
+                self.emit(&len.to_le_bytes())?;
+                self.emit(&packed)?;
+                Ok(len)
+            }
+            Err(_) => misuse("segment unit too large"),
+        });
+        self.packed = packed;
+        r
+    }
+
+    fn cut(&mut self) -> Result<()> {
+        if self.block_records == 0 {
+            return Ok(());
+        }
+        let off = self.pos;
+        let mut payload = std::mem::take(&mut self.payload);
+        payload.clear();
+        payload.push(u8::try_from(self.sect.index()).unwrap_or(0));
+        put_var(&mut payload, u64::from(self.block_records));
+        payload.push(self.block_features);
+        payload.extend_from_slice(&self.block);
+        let r = self.emit_unit(&payload);
+        self.payload = payload;
+        let len = r?;
+        self.index[self.sect.index()].push(BlockRef {
+            off,
+            len,
+            records: self.block_records,
+            features: self.block_features,
+            first: std::mem::take(&mut self.block_first).into_boxed_slice(),
+        });
+        self.block.clear();
+        self.block_records = 0;
+        self.block_features = 0;
+        self.prev.clear();
+        Ok(())
+    }
+
+    /// Moves to section `to`: sections never go back.
+    fn enter(&mut self, to: Sect) -> Result<()> {
+        self.cut()?;
+        for s in Sect::ALL {
+            if s > self.sect && s <= to {
+                self.layout.sect_off[s.index()] = self.pos;
+            }
+        }
+        self.sect = to;
+        self.last.any = false;
+        Ok(())
+    }
+
+    fn add_hash(&mut self, h: u64) -> Result<()> {
+        self.hashes.count += 1;
+        if self.hashes.spill.is_none() && self.hashes.mem.len() >= HASHES_IN_MEMORY {
+            let path = self.staging.join(temp_name("seghash"));
+            let mut w = SpoolWriter::create(&self.fs, path, false)?;
+            for h in self.hashes.mem.drain(..) {
+                w.push(&h.to_le_bytes())?;
+            }
+            self.hashes.mem = Vec::new();
+            self.hashes.spill = Some(w);
+        }
+        match self.hashes.spill.as_mut() {
+            Some(w) => w.push(&h.to_le_bytes()),
+            None => {
+                self.hashes.mem.push(h);
+                Ok(())
+            }
+        }
+    }
+
+    /// Adds the next record. Records come section by section, each section in its order
+    /// ([`Rec::cmp_order`]), no two alike.
+    pub fn add(&mut self, r: &Rec) -> Result<()> {
+        let sect = r.sect();
+        // Only the address section stores an address: elsewhere the record would read back
+        // without it, and in another place of its section's order.
+        if r.addr.is_some() && sect != Sect::Addr {
+            return misuse("a record with an address outside the address section");
+        }
+        if sect < self.sect {
+            return misuse("segment records out of section order");
+        }
+        if sect > self.sect {
+            self.enter(sect)?;
+        }
+        if self.last.any
+            && self.last.ident().order(&r.ident()).then(self.last.id.cmp(&r.id)) != Ordering::Less
+        {
+            return misuse("segment records out of order");
+        }
+        // What a reader looks this record up by: its key, or its first address.
+        let lead: &[u8] = match (&r.addr, sect) {
+            (Some((first, _)), Sect::Addr) => first,
+            _ => r.key.as_bytes(),
+        };
+        let new_lead = !self.last.any
+            || match (&self.last.addr, sect) {
+                (Some((first, _)), Sect::Addr) => &first[..] != lead,
+                _ => self.last.key != lead,
+            };
+        if self.block_records == 0 {
+            self.block_first.clear();
+            self.block_first.extend_from_slice(lead);
+        }
+        if new_lead && sect != Sect::Browser {
+            self.add_hash(filter::key_hash(lead))?;
+        }
+        // A lookup by key finds an address rule through the address its key parses to.
+        debug_assert!(
+            r.addr.is_none()
+                || picket_rules::ip::IpRange::parse(&r.key).map(|a| (a.first_bytes(), a.last_bytes()))
+                    == r.addr,
+            "an address rule whose address is not its key's"
+        );
+        record::encode(r, sect, &mut self.prev, &mut self.runs, &mut self.block);
+        self.block_records += 1;
+        self.block_features |= r.features();
+
+        let block_no = self.index[sect.index()].len() as u64;
+        let mut loc = [0u8; 16];
+        loc[..8].copy_from_slice(&r.id.to_be_bytes());
+        loc[8..].copy_from_slice(&(block_no * 4 + sect.index() as u64).to_be_bytes());
+        self.ids.push(&loc)?;
+        self.last.set(r);
+
+        let m = &mut self.meta;
+        m.records += 1;
+        m.by_sect[sect.index()] += 1;
+        m.min_id = m.min_id.min(r.id);
+        m.max_id = m.max_id.max(r.id);
+        m.max_first_run = m.max_first_run.max(r.first_run.id);
+        match r.removed {
+            Some(run) => {
+                m.closed += 1;
+                m.max_removed_run = m.max_removed_run.max(run.id);
+            }
+            None => m.open += 1,
+        }
+        if self.block.len() >= BLOCK_BYTES {
+            self.cut()?;
+        }
+        Ok(())
+    }
+
+    fn write_ids(&mut self) -> Result<Vec<ChunkRef>> {
+        let fresh = Sorter::new(&self.fs, &self.staging, "segids", ID_SORT_BYTES, id_cmp);
+        let mut sorted = std::mem::replace(&mut self.ids, fresh).finish()?;
+        let mut chunks = Vec::new();
+        let mut part = Vec::new();
+        let mut body = Vec::new();
+        let (mut n, mut first, mut prev) = (0usize, 0u64, 0u64);
+        let mut last: Option<u64> = None;
+        loop {
+            let next = match sorted.pull()? {
+                Some(rec) => {
+                    let mut r = Reader::new(rec);
+                    let id = u64::from_be_bytes(r.array()?);
+                    let loc = u64::from_be_bytes(r.array()?);
+                    Some((id, loc))
+                }
+                None => None,
+            };
+            if n > 0 && (next.is_none() || n == ID_CHUNK) {
+                let off = self.pos;
+                part.clear();
+                put_var(&mut part, n as u64);
+                part.extend_from_slice(&body);
+                let Ok(len) = u32::try_from(self.emit_part(&part, true)?) else {
+                    return misuse("id chunk too large");
+                };
+                chunks.push(ChunkRef {
+                    first_id: first,
+                    off,
+                    len,
+                });
+                body.clear();
+                n = 0;
+            }
+            let Some((id, loc)) = next else { break };
+            if last == Some(id) {
+                return misuse("two segment records with one id");
+            }
+            last = Some(id);
+            if n == 0 {
+                first = id;
+                prev = id;
+            }
+            put_var(&mut body, id - prev);
+            put_var(&mut body, loc);
+            prev = id;
+            n += 1;
+        }
+        Ok(chunks)
+    }
+
+    fn write_filter(&mut self) -> Result<()> {
+        let mut f = Filter::for_keys(self.hashes.count);
+        for h in self.hashes.mem.drain(..) {
+            f.insert(h);
+        }
+        if let Some(w) = self.hashes.spill.take() {
+            let spool = w.finish()?;
+            let mut rd = spool.reader()?;
+            while let Some(rec) = rd.pull()? {
+                f.insert(u64::from_le_bytes(Reader::new(rec).array()?));
+            }
+        }
+        self.layout.filter_off = self.pos;
+        self.layout.filter_len = self.emit_part(f.as_bytes(), false)?;
+        Ok(())
+    }
+
+    /// Writes the rest of the file and syncs it. The file is complete at its path; it is not yet
+    /// part of any feed.
+    pub fn finish(mut self) -> Result<SegMeta> {
+        self.enter(Sect::Browser)?;
+        let mut runs = vec![UNIT_RUNS];
+        self.runs.encode(&mut runs);
+        self.layout.runs_off = self.pos;
+        self.layout.runs_len = u64::from(self.emit_unit(&runs)?);
+
+        self.layout.ids_off = self.pos;
+        let chunks = self.write_ids()?;
+        self.write_filter()?;
+
+        let mut part = Vec::new();
+        for blocks in &self.index {
+            put_var(&mut part, blocks.len() as u64);
+            for b in blocks {
+                put_var(&mut part, u64::from(b.len));
+                put_var(&mut part, u64::from(b.records));
+                part.push(b.features);
+                put_bytes(&mut part, &b.first);
+            }
+        }
+        put_var(&mut part, chunks.len() as u64);
+        for c in &chunks {
+            put_var(&mut part, c.first_id);
+            put_var(&mut part, u64::from(c.len));
+        }
+        self.layout.index_off = self.pos;
+        self.layout.index_len = self.emit_part(&part, true)?;
+        self.layout.runs2_off = self.pos;
+        self.layout.runs2_len = u64::from(self.emit_unit(&runs)?);
+
+        part.clear();
+        let m = &self.meta;
+        let l = &self.layout;
+        for v in [
+            FORMAT,
+            m.records,
+            m.open,
+            m.closed,
+            m.by_sect[0],
+            m.by_sect[1],
+            m.by_sect[2],
+            m.by_sect[3],
+            if m.records == 0 { 0 } else { m.min_id },
+            m.max_id,
+            m.max_first_run,
+            m.max_removed_run,
+            l.sect_off[0],
+            l.sect_off[1],
+            l.sect_off[2],
+            l.sect_off[3],
+            l.runs_off,
+            l.runs_len,
+            l.ids_off,
+            l.filter_off,
+            l.filter_len,
+            l.index_off,
+            l.index_len,
+            l.runs2_off,
+            l.runs2_len,
+        ] {
+            put_var(&mut part, v);
+        }
+        let footer_off = self.pos;
+        let Ok(footer_len) = u32::try_from(self.emit_part(&part, false)?) else {
+            return misuse("segment footer too large");
+        };
+        let mut tail = Vec::with_capacity(16);
+        tail.extend_from_slice(&footer_off.to_le_bytes());
+        tail.extend_from_slice(&footer_len.to_le_bytes());
+        let crc = codec::crc32(&tail);
+        tail.extend_from_slice(&crc.to_le_bytes());
+        self.emit(&tail)?;
+        let hash = *self.hasher.finalize().as_bytes();
+        if let Some(mut out) = self.out.take() {
+            out.write_all(&hash)?;
+            out.sync()?;
+        }
+        let mut meta = self.meta.clone();
+        if meta.records == 0 {
+            meta.min_id = 0;
+        }
+        meta.bytes = self.pos + 32;
+        meta.blake3 = hash;
+        Ok(meta)
+    }
+}
+
+impl Drop for SegWriter {
+    fn drop(&mut self) {
+        // Not finished: the partial file goes with the writer.
+        if self.out.take().is_some() {
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+            let _ = self.fs.unlink(&self.path);
+        }
+    }
+}
+
+// --- reader ------------------------------------------------------------------------------------
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the open segments of a process share (decision 0003, Views and readers): the memory
+/// their key filters may take, and the file handles they may keep open while nothing reads
+/// them. The least recently used filter or idle handle goes first; both come back on demand.
+pub struct Gate {
+    filter_cap: usize,
+    handle_cap: usize,
+    tick: AtomicU64,
+    segs: Mutex<Vec<Weak<Segment>>>,
+}
+
+impl Gate {
+    pub fn new(filter_cap: usize, handle_cap: usize) -> Arc<Gate> {
+        Arc::new(Gate {
+            filter_cap,
+            handle_cap,
+            tick: AtomicU64::new(1),
+            segs: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn touch(&self) -> u64 {
+        self.tick.fetch_add(1, Atomic::Relaxed)
+    }
+
+    fn register(&self, seg: &Arc<Segment>) {
+        let mut segs = lock(&self.segs);
+        segs.retain(|w| w.strong_count() > 0);
+        segs.push(Arc::downgrade(seg));
+    }
+
+    /// The segments other than `me` that `has` holds for, least recently used first.
+    fn others(&self, me: &Segment, has: impl Fn(&Segment) -> bool) -> Vec<Arc<Segment>> {
+        let mut found: Vec<Arc<Segment>> = lock(&self.segs)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|s| !std::ptr::eq(Arc::as_ptr(s), me) && has(s))
+            .collect();
+        found.sort_by_key(|s| s.used.load(Atomic::Relaxed));
+        found
+    }
+
+    /// Makes room for the filter of `me`: other segments' filters go until it fits the cap.
+    fn make_room(&self, me: &Segment) {
+        let loaded = self.others(me, Segment::filter_loaded);
+        let mut total: usize = loaded.iter().map(|s| s.filter_bytes()).sum();
+        for s in loaded {
+            if total.saturating_add(me.filter_bytes()) <= self.filter_cap {
+                break;
+            }
+            s.drop_filter();
+            total = total.saturating_sub(s.filter_bytes());
+        }
+    }
+
+    /// Makes room for the handle of `me`: other segments' idle handles close until it fits.
+    fn free_handle(&self, me: &Segment) {
+        let open = self.others(me, Segment::handle_open);
+        let mut count = open.len();
+        for s in open {
+            if count < self.handle_cap {
+                break;
+            }
+            if s.close_if_idle() {
+                count -= 1;
+            }
+        }
+    }
+
+    /// Bytes of key filters in memory now.
+    pub fn filter_bytes(&self) -> usize {
+        let segs: Vec<Arc<Segment>> = lock(&self.segs).iter().filter_map(Weak::upgrade).collect();
+        segs.iter()
+            .filter(|s| s.filter_loaded())
+            .map(|s| s.filter_bytes())
+            .sum()
+    }
+
+    /// File handles open now.
+    pub fn open_handles(&self) -> usize {
+        let segs: Vec<Arc<Segment>> = lock(&self.segs).iter().filter_map(Weak::upgrade).collect();
+        segs.iter().filter(|s| s.handle_open()).count()
+    }
+}
+
+/// An open segment.
+pub struct Segment {
+    fs: FsRef,
+    /// The handle, while it is open: closed when idle beyond the gate's cap, opened on demand.
+    file: Mutex<Option<Arc<dyn FileRead>>>,
+    path: PathBuf,
+    meta: SegMeta,
+    layout: Layout,
+    runs: Vec<RunRef>,
+    index: [Vec<BlockRef>; 4],
+    chunks: Vec<ChunkRef>,
+    filter: Mutex<Option<Arc<Filter>>>,
+    gate: Option<Arc<Gate>>,
+    /// The gate's tick at the last read.
+    used: AtomicU64,
+    /// Set once a publication replaced the file: it is unlinked with its last reader.
+    doomed: AtomicBool,
+}
+
+impl Drop for Segment {
+    fn drop(&mut self) {
+        if self.doomed.load(Atomic::Relaxed) {
+            *lock(&self.file) = None;
+            if let Err(e) = self.fs.unlink(&self.path) {
+                tracing::warn!(path = %self.path.display(), error = %e, "cannot remove a replaced segment");
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Segment")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+fn read_part(file: &dyn FileRead, off: u64, len: u64, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<()> {
+    let Ok(len) = usize::try_from(len) else {
+        return corrupt("part length out of range");
+    };
+    if len > codec::MAX_PART {
+        return corrupt("part length out of range");
+    }
+    fs::read_exact_at(file, off, len, raw)?;
+    codec::unpack(raw, out)
+}
+
+/// Reads the unit at `off` whose part is `len` bytes long; its own length must say the same.
+fn read_unit(file: &dyn FileRead, off: u64, len: u64, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<()> {
+    let mut head = [0u8; 4];
+    file.read_at(off, &mut head)?;
+    if u64::from(u32::from_le_bytes(head)) != len {
+        return corrupt("unit length differs from what points at it");
+    }
+    read_part(file, off + UNIT_HEAD, len, raw, out)
+}
+
+/// The runs of a run-table unit's payload.
+fn runs_of(payload: &[u8]) -> Result<Vec<RunRef>> {
+    match payload.split_first() {
+        Some((&UNIT_RUNS, table)) => RunTable::decode(table),
+        _ => corrupt("not a run table"),
+    }
+}
+
+/// What the control store says a segment file is (`feed_segments`): an open that is given one
+/// refuses a file that is not it.
+#[derive(Clone, Copy, Debug)]
+pub struct Expect<'a> {
+    pub bytes: u64,
+    pub records: u64,
+    pub blake3: &'a [u8],
+}
+
+impl Segment {
+    /// Opens a segment: its trailer, footer, run table and block index are read and checked
+    /// against one another, and against `expect` when the caller has the file's row.
+    pub fn open(fs: &FsRef, path: &Path, expect: Option<Expect<'_>>) -> Result<Arc<Segment>> {
+        Segment::open_with(fs, path, expect, None)
+    }
+
+    /// [`Self::open`] for a segment whose filter and handle count against `gate`.
+    pub fn open_with(
+        fs: &FsRef,
+        path: &Path,
+        expect: Option<Expect<'_>>,
+        gate: Option<&Arc<Gate>>,
+    ) -> Result<Arc<Segment>> {
+        let file = fs.open(path)?;
+        let size = file.size()?;
+        if expect.is_some_and(|e| e.bytes != size) {
+            return corrupt("segment is not as long as its row says");
+        }
+        if size < (MAGIC.len() + TRAILER) as u64 {
+            return corrupt("segment shorter than its trailer");
+        }
+        let mut magic = [0u8; 8];
+        file.read_at(0, &mut magic)?;
+        if &magic != MAGIC {
+            // Another version of the format is not damage.
+            if magic[..5] == MAGIC[..5] && magic[5..].iter().all(u8::is_ascii_digit) {
+                return Err(StoreError::Unsupported(format!(
+                    "segment magic {}",
+                    String::from_utf8_lossy(&magic)
+                )));
+            }
+            return corrupt("not a segment file");
+        }
+        let mut tail = [0u8; TRAILER];
+        file.read_at(size - TRAILER as u64, &mut tail)?;
+        let mut t = Reader::new(&tail);
+        let footer_off = t.u64_le()?;
+        let footer_len = u64::from(t.u32_le()?);
+        if t.u32_le()? != codec::crc32(&tail[..12]) {
+            return corrupt("segment trailer checksum mismatch");
+        }
+        let hash: [u8; 32] = t.array()?;
+        if footer_off.checked_add(footer_len) != Some(size - TRAILER as u64) {
+            return corrupt("segment footer is not where the trailer says");
+        }
+        if expect.is_some_and(|e| e.blake3 != hash) {
+            return corrupt("segment is not the file its row names");
+        }
+        let (mut raw, mut part) = (Vec::new(), Vec::new());
+        read_part(file.as_ref(), footer_off, footer_len, &mut raw, &mut part)?;
+        let mut f = Reader::new(&part);
+        let format = f.var()?;
+        if format != FORMAT {
+            return Err(StoreError::Unsupported(format!("segment format {format}")));
+        }
+        let meta = SegMeta {
+            records: f.var()?,
+            open: f.var()?,
+            closed: f.var()?,
+            by_sect: [f.var()?, f.var()?, f.var()?, f.var()?],
+            min_id: f.var()?,
+            max_id: f.var()?,
+            max_first_run: f.var()?,
+            max_removed_run: f.var()?,
+            bytes: size,
+            blake3: hash,
+        };
+        let layout = Layout {
+            sect_off: [f.var()?, f.var()?, f.var()?, f.var()?],
+            runs_off: f.var()?,
+            runs_len: f.var()?,
+            ids_off: f.var()?,
+            filter_off: f.var()?,
+            filter_len: f.var()?,
+            index_off: f.var()?,
+            index_len: f.var()?,
+            runs2_off: f.var()?,
+            runs2_len: f.var()?,
+        };
+        if !f.is_empty() {
+            return corrupt("segment footer has trailing bytes");
+        }
+        // The parts tile the file from the magic to the footer, in the order the writer emits
+        // them, and the counts add up.
+        let l = &layout;
+        let tiles = l.sect_off[0] == MAGIC.len() as u64
+            && l.sect_off.windows(2).all(|w| w[0] <= w[1])
+            && l.sect_off[3] <= l.runs_off
+            && l.runs_off
+                .checked_add(UNIT_HEAD)
+                .and_then(|o| o.checked_add(l.runs_len))
+                == Some(l.ids_off)
+            && l.ids_off <= l.filter_off
+            && l.filter_off.checked_add(l.filter_len) == Some(l.index_off)
+            && l.index_off.checked_add(l.index_len) == Some(l.runs2_off)
+            && l.runs2_off
+                .checked_add(UNIT_HEAD)
+                .and_then(|o| o.checked_add(l.runs2_len))
+                == Some(footer_off);
+        let counts = meta.by_sect.iter().try_fold(0u64, |a, b| a.checked_add(*b)) == Some(meta.records)
+            && meta.open.checked_add(meta.closed) == Some(meta.records);
+        if !tiles || !counts {
+            return corrupt("segment footer contradicts itself");
+        }
+        if expect.is_some_and(|e| e.records != meta.records) {
+            return corrupt("segment does not hold the records its row says");
+        }
+
+        read_unit(
+            file.as_ref(),
+            layout.runs_off,
+            layout.runs_len,
+            &mut raw,
+            &mut part,
+        )?;
+        let runs = runs_of(&part)?;
+
+        read_part(
+            file.as_ref(),
+            layout.index_off,
+            layout.index_len,
+            &mut raw,
+            &mut part,
+        )?;
+        let mut r = Reader::new(&part);
+        let mut index: [Vec<BlockRef>; 4] = Default::default();
+        let ends = [
+            layout.sect_off[1],
+            layout.sect_off[2],
+            layout.sect_off[3],
+            layout.runs_off,
+        ];
+        for s in Sect::ALL {
+            let n = r.var_usize()?;
+            if n > part.len() {
+                return corrupt("block index count past its bytes");
+            }
+            let mut off = layout.sect_off[s.index()];
+            let mut records = 0u64;
+            let blocks = &mut index[s.index()];
+            blocks.reserve(n);
+            for _ in 0..n {
+                let len = r.var_u32()?;
+                let recs = r.var_u32()?;
+                let features = r.u8()?;
+                let first = r.len_bytes()?;
+                if s == Sect::Addr && first.len() != 16 {
+                    return corrupt("address block without its first address");
+                }
+                blocks.push(BlockRef {
+                    off,
+                    len,
+                    records: recs,
+                    features,
+                    first: first.into(),
+                });
+                off = off.saturating_add(UNIT_HEAD + u64::from(len));
+                records = records.saturating_add(u64::from(recs));
+            }
+            if off != ends[s.index()] || records != meta.by_sect[s.index()] {
+                return corrupt("block index does not cover its section");
+            }
+        }
+        let n = r.var_usize()?;
+        if n > part.len() {
+            return corrupt("id index count past its bytes");
+        }
+        let mut chunks = Vec::with_capacity(n);
+        let mut off = layout.ids_off;
+        for _ in 0..n {
+            let first_id = r.var()?;
+            let len = r.var_u32()?;
+            chunks.push(ChunkRef { first_id, off, len });
+            off = off.saturating_add(u64::from(len));
+        }
+        if off != layout.filter_off
+            || !r.is_empty()
+            || chunks.windows(2).any(|w| w[0].first_id >= w[1].first_id)
+        {
+            return corrupt("id index does not cover its chunks");
+        }
+        let seg = Arc::new(Segment {
+            fs: fs.clone(),
+            file: Mutex::new(Some(file)),
+            path: path.to_path_buf(),
+            meta,
+            layout,
+            runs,
+            index,
+            chunks,
+            filter: Mutex::new(None),
+            gate: gate.cloned(),
+            used: AtomicU64::new(0),
+            doomed: AtomicBool::new(false),
+        });
+        if let Some(g) = gate {
+            seg.used.store(g.touch(), Atomic::Relaxed);
+            g.free_handle(&seg);
+            g.register(&seg);
+        }
+        Ok(seg)
+    }
+
+    /// The file's handle, opened again when it was closed for being idle.
+    fn file(&self) -> Result<Arc<dyn FileRead>> {
+        if let Some(g) = &self.gate {
+            self.used.store(g.touch(), Atomic::Relaxed);
+        }
+        if let Some(f) = lock(&self.file).as_ref() {
+            return Ok(f.clone());
+        }
+        if let Some(g) = &self.gate {
+            g.free_handle(self);
+        }
+        let f = self.fs.open(&self.path)?;
+        Ok(lock(&self.file).get_or_insert(f).clone())
+    }
+
+    fn handle_open(&self) -> bool {
+        lock(&self.file).is_some()
+    }
+
+    /// Closes the handle unless a read is using it.
+    fn close_if_idle(&self) -> bool {
+        let mut slot = lock(&self.file);
+        match slot.as_ref() {
+            Some(f) if Arc::strong_count(f) == 1 => {
+                *slot = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Marks the file replaced: it is unlinked when the last reader of this segment is gone.
+    pub fn doom(&self) {
+        self.doomed.store(true, Atomic::Relaxed);
+    }
+
+    pub fn meta(&self) -> &SegMeta {
+        &self.meta
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The runs the file's records name.
+    pub fn runs(&self) -> &[RunRef] {
+        &self.runs
+    }
+
+    /// Bytes this open segment holds in memory for its block and id indexes.
+    pub fn index_bytes(&self) -> usize {
+        let blocks: usize = self
+            .index
+            .iter()
+            .flatten()
+            .map(|b| size_of::<BlockRef>() + b.first.len())
+            .sum();
+        blocks + self.chunks.len() * size_of::<ChunkRef>()
+    }
+
+    /// The key filter, loaded and checked on first use and kept until [`Self::drop_filter`].
+    pub fn filter(&self) -> Result<Arc<Filter>> {
+        if let Some(g) = &self.gate {
+            self.used.store(g.touch(), Atomic::Relaxed);
+        }
+        if let Some(f) = lock(&self.filter).as_ref() {
+            return Ok(f.clone());
+        }
+        // No lock of this segment is held while the gate drops other segments' filters.
+        if let Some(g) = &self.gate {
+            g.make_room(self);
+        }
+        let (mut raw, mut part) = (Vec::new(), Vec::new());
+        read_part(
+            self.file()?.as_ref(),
+            self.layout.filter_off,
+            self.layout.filter_len,
+            &mut raw,
+            &mut part,
+        )?;
+        let Some(f) = Filter::from_bytes(part) else {
+            return corrupt("key filter is not whole blocks");
+        };
+        Ok(lock(&self.filter).get_or_insert(Arc::new(f)).clone())
+    }
+
+    /// Bytes of the key filter when it is loaded.
+    pub fn filter_bytes(&self) -> usize {
+        self.layout.filter_len.try_into().unwrap_or(usize::MAX)
+    }
+
+    /// True while the key filter is in memory.
+    pub fn filter_loaded(&self) -> bool {
+        lock(&self.filter).is_some()
+    }
+
+    /// Lets the key filter go (the registry's memory cap); it loads again on demand.
+    pub fn drop_filter(&self) {
+        *lock(&self.filter) = None;
+    }
+
+    /// Reads block `n` of a section into `out`; returns its record count and where its records
+    /// start in `out`.
+    fn read_block(&self, sect: Sect, n: usize, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(u32, usize)> {
+        let Some(b) = self.index[sect.index()].get(n) else {
+            return corrupt("block past its section");
+        };
+        read_unit(self.file()?.as_ref(), b.off, u64::from(b.len), raw, out)?;
+        let mut r = Reader::new(out);
+        if usize::from(r.u8()?) != sect.index() || r.var()? != u64::from(b.records) || r.u8()? != b.features {
+            return corrupt("block differs from the index");
+        }
+        Ok((b.records, r.pos()))
+    }
+
+    /// The (id, section, block) entries of id chunk `n`.
+    fn read_chunk(&self, n: usize) -> Result<Vec<(u64, Sect, usize)>> {
+        let Some(c) = self.chunks.get(n) else {
+            return corrupt("id chunk past the index");
+        };
+        let (mut raw, mut part) = (Vec::new(), Vec::new());
+        read_part(
+            self.file()?.as_ref(),
+            c.off,
+            u64::from(c.len),
+            &mut raw,
+            &mut part,
+        )?;
+        let mut r = Reader::new(&part);
+        let count = r.var_usize()?;
+        if count > ID_CHUNK {
+            return corrupt("id chunk too large");
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut id = c.first_id;
+        for _ in 0..count {
+            let Some(next) = id.checked_add(r.var()?) else {
+                return corrupt("id overflows");
+            };
+            id = next;
+            let loc = r.var()?;
+            let Some(sect) = Sect::from_index(loc % 4) else {
+                return corrupt("id names no section");
+            };
+            let block = usize::try_from(loc / 4).or_else(|_| corrupt("id names no block"))?;
+            out.push((id, sect, block));
+        }
+        Ok(out)
+    }
+
+    /// The index of the chunk that may hold `id`.
+    fn chunk_of(&self, id: u64) -> Option<usize> {
+        self.chunks.partition_point(|c| c.first_id <= id).checked_sub(1)
+    }
+
+    /// The record with this id, if the segment has one.
+    pub fn by_id(&self, id: u64) -> Result<Option<Rec>> {
+        if self.meta.records == 0 || id < self.meta.min_id || id > self.meta.max_id {
+            return Ok(None);
+        }
+        let Some(chunk) = self.chunk_of(id) else {
+            return Ok(None);
+        };
+        let entries = self.read_chunk(chunk)?;
+        let Ok(at) = entries.binary_search_by_key(&id, |e| e.0) else {
+            return Ok(None);
+        };
+        let (_, sect, block) = entries[at];
+        let (mut raw, mut buf) = (Vec::new(), Vec::new());
+        let (records, start) = self.read_block(sect, block, &mut raw, &mut buf)?;
+        let mut r = Reader::new(buf.get(start..).unwrap_or(&[]));
+        let mut prev = Prev::default();
+        for _ in 0..records {
+            let rec = record::decode(&mut r, sect, &mut prev, &self.runs)?;
+            if rec.id == id {
+                return Ok(Some(rec));
+            }
+        }
+        corrupt("id index names a block without the record")
+    }
+
+    /// Appends to `out` the ids greater than `after` (`None`: from the lowest), ascending, at
+    /// most `max` of them.
+    pub fn ids_after(&self, after: Option<u64>, max: usize, out: &mut Vec<u64>) -> Result<()> {
+        let mut chunk = match after {
+            Some(a) => self.chunk_of(a).unwrap_or(0),
+            None => 0,
+        };
+        let mut taken = 0usize;
+        while taken < max && chunk < self.chunks.len() {
+            for (id, _, _) in self.read_chunk(chunk)? {
+                if after.is_none_or(|a| id > a) && taken < max {
+                    out.push(id);
+                    taken += 1;
+                }
+            }
+            chunk += 1;
+        }
+        Ok(())
+    }
+
+    /// Reads the whole file and compares its BLAKE3 with `want` (the control store's row, so a
+    /// file swapped whole is caught too).
+    pub fn verify(self: &Arc<Self>, want: &[u8]) -> Result<()> {
+        let mut scrub = Scrub::new(self.clone());
+        while !scrub.step(u64::MAX, want)? {}
+        Ok(())
+    }
+
+    /// A cursor before the first record of a section.
+    pub fn cursor(self: &Arc<Self>, sect: Sect) -> Cursor {
+        self.cursor_for(sect, 0)
+    }
+
+    /// A cursor that reads only the blocks holding a record with one of the `features` bits
+    /// ([`record::feature`]); 0 reads every block. Records without the bits still come by, from
+    /// the blocks that are read.
+    pub fn cursor_for(self: &Arc<Self>, sect: Sect, features: u8) -> Cursor {
+        Cursor {
+            seg: self.clone(),
+            sect,
+            features,
+            next_block: 0,
+            raw: Vec::new(),
+            buf: Vec::new(),
+            pos: 0,
+            left: 0,
+            prev: Prev::default(),
+            rec: None,
+            ended: false,
+        }
+    }
+}
+
+/// A forward cursor over one section of a segment.
+pub struct Cursor {
+    seg: Arc<Segment>,
+    sect: Sect,
+    features: u8,
+    next_block: usize,
+    raw: Vec<u8>,
+    buf: Vec<u8>,
+    pos: usize,
+    left: u32,
+    prev: Prev,
+    rec: Option<Rec>,
+    ended: bool,
+}
+
+/// Decoder positions shared by the ordered point and range reads of one entry source.
+#[derive(Default)]
+pub(crate) struct SeekCache(Vec<(Vec<u8>, Cursor)>);
+
+impl SeekCache {
+    /// Take a saved decoder only for this immutable segment and the same section and filter.
+    /// A repeated or backwards lookup must see all records at its target again.
+    pub(crate) fn seek(&mut self, cursor: &mut Cursor, target: &[u8]) -> Result<()> {
+        if let Some(i) = self.0.iter().position(|(_, c)| {
+            Arc::ptr_eq(&c.seg, &cursor.seg) && c.sect == cursor.sect && c.features == cursor.features
+        }) {
+            let (through, saved) = self.0.swap_remove(i);
+            if through.as_slice() < target {
+                *cursor = saved;
+                cursor.seek_forward(target)?;
+                return Ok(());
+            }
+        }
+        cursor.seek(target)?;
+        Ok(())
+    }
+
+    /// The caller consumed records through at most this key. The lookahead, if any, is
+    /// still on the cursor. Keep only a small working set for the lifetime of this reader.
+    pub(crate) fn save(&mut self, cursor: Cursor, through: &[u8]) {
+        const SLOTS: usize = 16;
+        // A full block can end past BLOCK_BYTES. Allow Vec to double when the next block is larger.
+        const MAX_BUFFER_CAPACITY: usize = 4 * BLOCK_BYTES;
+        if cursor.buf.capacity() > MAX_BUFFER_CAPACITY
+            || cursor.raw.capacity() > MAX_BUFFER_CAPACITY
+            || through.len() > BLOCK_BYTES
+        {
+            return;
+        }
+        if self.0.len() == SLOTS {
+            self.0.remove(0);
+        }
+        self.0.push((through.to_vec(), cursor));
+    }
+}
+
+impl Cursor {
+    /// The record the cursor is on: `None` before the first [`Self::advance`] and at the end.
+    pub fn rec(&self) -> Option<&Rec> {
+        self.rec.as_ref()
+    }
+
+    /// Takes the current record and moves to the next one.
+    pub fn pop(&mut self) -> Result<Option<Rec>> {
+        let rec = self.rec.take();
+        if rec.is_some() {
+            self.advance()?;
+        }
+        Ok(rec)
+    }
+
+    /// Moves to the next record; false at the end.
+    pub fn advance(&mut self) -> Result<bool> {
+        while self.left == 0 {
+            let blocks = &self.seg.index[self.sect.index()];
+            // Blocks without what this cursor is after are not read.
+            while blocks
+                .get(self.next_block)
+                .is_some_and(|b| self.features != 0 && b.features & self.features == 0)
+            {
+                self.next_block += 1;
+            }
+            if self.next_block >= blocks.len() {
+                self.rec = None;
+                self.ended = true;
+                return Ok(false);
+            }
+            let (records, start) =
+                self.seg
+                    .read_block(self.sect, self.next_block, &mut self.raw, &mut self.buf)?;
+            self.left = records;
+            self.pos = start;
+            self.next_block += 1;
+            self.prev.clear();
+        }
+        let mut r = Reader::new(self.buf.get(self.pos..).unwrap_or(&[]));
+        let rec = record::decode(&mut r, self.sect, &mut self.prev, &self.seg.runs)?;
+        self.pos += r.pos();
+        self.left -= 1;
+        if self.left == 0 && self.pos != self.buf.len() {
+            return corrupt("block has bytes past its records");
+        }
+        self.rec = Some(rec);
+        Ok(true)
+    }
+
+    /// The part of a record the block index orders by.
+    fn lead(sect: Sect, r: &Rec) -> &[u8] {
+        match (&r.addr, sect) {
+            (Some((first, _)), Sect::Addr) => &first[..],
+            _ => r.key.as_bytes(),
+        }
+    }
+
+    /// Moves to the first record whose key (in the address section: first address) is at least
+    /// `target`; false when there is none.
+    pub fn seek(&mut self, target: &[u8]) -> Result<bool> {
+        let blocks = &self.seg.index[self.sect.index()];
+        // Going forward within reach: no index search, no block read again.
+        let near = self
+            .rec
+            .as_ref()
+            .is_some_and(|r| Self::lead(self.sect, r) < target)
+            && blocks.get(self.next_block).is_none_or(|b| &*b.first >= target);
+        if !near {
+            // The last block that starts below the target may hold it, and so may the blocks
+            // after it; none before it can.
+            let start = blocks.partition_point(|b| &*b.first < target).saturating_sub(1);
+            self.next_block = start;
+            self.left = 0;
+            self.rec = None;
+            self.ended = false;
+        }
+        loop {
+            if self
+                .rec
+                .as_ref()
+                .is_some_and(|r| Self::lead(self.sect, r) >= target)
+            {
+                return Ok(true);
+            }
+            if !self.advance()? {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// [`Self::seek`] for a cursor that only ever moves forward: one already at or past the
+    /// target stays where it is, and one at its end stays there.
+    pub fn seek_forward(&mut self, target: &[u8]) -> Result<bool> {
+        if self.ended {
+            return Ok(false);
+        }
+        if self
+            .rec
+            .as_ref()
+            .is_some_and(|r| Self::lead(self.sect, r) >= target)
+        {
+            return Ok(true);
+        }
+        self.seek(target)
+    }
+}
+
+// --- scrub ---------------------------------------------------------------------------------------
+
+/// Reads a segment through in bounded steps and compares its content with the hash its row
+/// records (decision 0003, Scrub).
+pub struct Scrub {
+    seg: Arc<Segment>,
+    hasher: blake3::Hasher,
+    off: u64,
+    buf: Vec<u8>,
+}
+
+impl Scrub {
+    pub fn new(seg: Arc<Segment>) -> Scrub {
+        Scrub {
+            seg,
+            hasher: blake3::Hasher::new(),
+            off: 0,
+            buf: vec![0u8; 256 * 1024],
+        }
+    }
+
+    /// Reads up to `bytes` more. True once the whole file was read and is the file `want`
+    /// names; a file that is not is an error.
+    pub fn step(&mut self, bytes: u64, want: &[u8]) -> Result<bool> {
+        let body = self.seg.meta.bytes - 32;
+        let file = self.seg.file()?;
+        let stop = self.off.saturating_add(bytes).min(body);
+        while self.off < stop {
+            let n = usize::try_from(stop - self.off)
+                .unwrap_or(usize::MAX)
+                .min(self.buf.len());
+            file.read_at(self.off, &mut self.buf[..n])?;
+            self.hasher.update(&self.buf[..n]);
+            self.off += n as u64;
+        }
+        if self.off < body {
+            return Ok(false);
+        }
+        let mut stored = [0u8; 32];
+        file.read_at(body, &mut stored)?;
+        if self.hasher.finalize().as_bytes() != &stored || &stored[..] != want {
+            return corrupt("segment content does not match its hash");
+        }
+        Ok(true)
+    }
+}
+
+// --- salvage -------------------------------------------------------------------------------------
+
+/// The longest unit a salvage looks for once it has lost its place. A longer one is still read
+/// when the unit before it is intact.
+const SALVAGE_UNIT_MAX: u32 = 4 << 20;
+/// Bytes a salvage reads at a time while it looks for units.
+const SALVAGE_WINDOW: usize = 1 << 20;
+/// The shortest stored part of a unit: codec tag, one payload byte, CRC.
+const UNIT_MIN: u32 = 6;
+
+/// What a damaged segment still gives, for a rebuild: the records of every block that passes
+/// its checksum. It reads the file from the front by the units' own lengths, without the footer
+/// or any index, finds its place again after a damaged stretch, and takes the run table from
+/// whichever copy is intact. Bytes that are lost (the device cannot read them, the file ends
+/// early: [`io_lost`]) count as damage; any other read error is a failure of the moment and
+/// ends the salvage with it, so that a caller tries again instead of taking a whole file for a
+/// lost one. Records come block by block, in no order across blocks a caller may rely on.
+pub struct Salvage {
+    file: Arc<dyn FileRead>,
+    size: u64,
+    pos: u64,
+    in_sync: bool,
+    done: bool,
+    /// The window of the file the search reads units' heads from.
+    win_off: u64,
+    win: Vec<u8>,
+    raw: Vec<u8>,
+    part: Vec<u8>,
+    /// The intact blocks found: where the unit starts, the stored length of its part.
+    blocks: Vec<(u64, u32)>,
+    runs: Option<Vec<RunRef>>,
+    next: usize,
+    records: u64,
+    undecodable: u64,
+}
+
+impl Salvage {
+    /// Opens the file for a salvage. A file that cannot be opened is an error: a caller
+    /// keeps a lost file ([`StoreError::is_damage`]) apart from a failure of the moment.
+    pub fn open(fs: &FsRef, path: &Path) -> Result<Salvage> {
+        let file = fs.open(path)?;
+        let size = file.size()?;
+        Ok(Salvage {
+            file,
+            size,
+            pos: MAGIC.len() as u64,
+            in_sync: true,
+            done: false,
+            win_off: 0,
+            win: Vec::new(),
+            raw: Vec::new(),
+            part: Vec::new(),
+            blocks: Vec::new(),
+            runs: None,
+            next: 0,
+            records: 0,
+            undecodable: 0,
+        })
+    }
+
+    /// Reads `len` bytes at `off` into `buf`; bytes that are lost are zeros, which no checksum
+    /// accepts.
+    fn read_lossy(file: &dyn FileRead, off: u64, len: usize, buf: &mut Vec<u8>) -> Result<()> {
+        const PAGE: usize = 4096;
+        buf.clear();
+        buf.resize(len, 0);
+        match file.read_at(off, buf) {
+            Ok(()) => return Ok(()),
+            Err(e) if io_lost(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut at = off;
+        for page in buf.chunks_mut(PAGE) {
+            match file.read_at(at, page) {
+                Ok(()) => {}
+                Err(e) if io_lost(&e) => page.fill(0),
+                Err(e) => return Err(e.into()),
+            }
+            at += page.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// The stored length and codec tag a unit at `pos` would have.
+    fn head_at(&mut self, pos: u64) -> Result<(u32, u8)> {
+        const HEAD: usize = 5;
+        let inside = pos >= self.win_off && pos + HEAD as u64 <= self.win_off + self.win.len() as u64;
+        if !inside {
+            let len = usize::try_from(self.size - pos)
+                .unwrap_or(usize::MAX)
+                .min(SALVAGE_WINDOW);
+            // A window that failed to read is not kept as one that was read.
+            self.win_off = u64::MAX;
+            Self::read_lossy(self.file.as_ref(), pos, len, &mut self.win)?;
+            self.win_off = pos;
+        }
+        let at = usize::try_from(pos - self.win_off).unwrap_or(usize::MAX);
+        Ok(match self.win.get(at..).and_then(|w| w.first_chunk::<HEAD>()) {
+            Some(h) => (u32::from_le_bytes([h[0], h[1], h[2], h[3]]), h[4]),
+            None => (0, u8::MAX),
+        })
+    }
+
+    /// Takes the unit at `pos` if it is one: a block is noted, a run table kept.
+    fn take_unit(&mut self, pos: u64, len: u32) -> Result<bool> {
+        let Ok(n) = usize::try_from(len) else {
+            return Ok(false);
+        };
+        Self::read_lossy(self.file.as_ref(), pos + UNIT_HEAD, n, &mut self.raw)?;
+        if codec::unpack(&self.raw, &mut self.part).is_err() {
+            return Ok(false);
+        }
+        Ok(match self.part.first() {
+            Some(&UNIT_RUNS) => match runs_of(&self.part) {
+                Ok(runs) => {
+                    self.runs.get_or_insert(runs);
+                    true
+                }
+                Err(_) => false,
+            },
+            Some(&s) if Sect::from_index(u64::from(s)).is_some() => {
+                self.blocks.push((pos, len));
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Looks through up to `bytes` more of the file for units; true once all of it was seen.
+    /// After an error the scan goes on where it was when it is called again.
+    pub fn scan(&mut self, bytes: u64) -> Result<bool> {
+        let stop = self.pos.saturating_add(bytes);
+        while !self.done && self.pos < stop {
+            if self.pos + UNIT_HEAD + u64::from(UNIT_MIN) > self.size {
+                self.done = true;
+                break;
+            }
+            let (len, tag) = self.head_at(self.pos)?;
+            let end = self.pos + UNIT_HEAD + u64::from(len);
+            // After a damaged stretch every byte may start a unit: only a length and a tag that
+            // look like one are worth a checksum.
+            let plausible = len >= UNIT_MIN
+                && end <= self.size
+                && codec::known_tag(tag)
+                && usize::try_from(len).is_ok_and(|n| n <= codec::MAX_PART)
+                && (self.in_sync || len <= SALVAGE_UNIT_MAX);
+            if plausible && self.take_unit(self.pos, len)? {
+                self.pos = end;
+                self.in_sync = true;
+            } else {
+                self.pos += 1;
+                self.in_sync = false;
+            }
+        }
+        Ok(self.done)
+    }
+
+    /// True when a run table was found: without one no record can be read.
+    pub fn has_runs(&self) -> bool {
+        self.runs.is_some()
+    }
+
+    /// Appends the records of the next readable block to `out`; false after the last. Call it
+    /// once [`Self::scan`] has returned true. After an error the same block is read again.
+    pub fn next_block(&mut self, out: &mut Vec<Rec>) -> Result<bool> {
+        let Some(runs) = self.runs.take() else {
+            return Ok(false);
+        };
+        let mut got = false;
+        while let Some(&(off, len)) = self.blocks.get(self.next) {
+            let from = out.len();
+            match self.decode_block(off, len, &runs, out) {
+                Ok(()) => {
+                    self.next += 1;
+                    self.records += (out.len() - from) as u64;
+                    got = true;
+                    break;
+                }
+                Err(e) if !e.is_corrupt() => {
+                    out.truncate(from);
+                    self.runs = Some(runs);
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.next += 1;
+                    out.truncate(from);
+                    self.undecodable += 1;
+                }
+            }
+        }
+        self.runs = Some(runs);
+        Ok(got)
+    }
+
+    fn decode_block(&mut self, off: u64, len: u32, runs: &[RunRef], out: &mut Vec<Rec>) -> Result<()> {
+        let n = usize::try_from(len).or_else(|_| corrupt("unit length out of range"))?;
+        Self::read_lossy(self.file.as_ref(), off + UNIT_HEAD, n, &mut self.raw)?;
+        codec::unpack(&self.raw, &mut self.part)?;
+        let mut r = Reader::new(&self.part);
+        let Some(sect) = Sect::from_index(u64::from(r.u8()?)) else {
+            return corrupt("block names no section");
+        };
+        let records = r.var()?;
+        let _features = r.u8()?;
+        let mut prev = Prev::default();
+        for _ in 0..records {
+            let rec = record::decode(&mut r, sect, &mut prev, runs)?;
+            // A record in a block of another section than its own was not written by this code.
+            if rec.sect() != sect {
+                return corrupt("record in a block of another section");
+            }
+            out.push(rec);
+        }
+        if !r.is_empty() {
+            return corrupt("block has bytes past its records");
+        }
+        Ok(())
+    }
+
+    /// Records read so far.
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// Blocks that passed their checksum and still did not decode.
+    pub fn undecodable(&self) -> u64 {
+        self.undecodable
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use picket_rules::{Kind, RuleType};
+
+    use super::super::fs::{Fs, MemFs, Op};
+    use super::super::record::tests::{cidr, name, run};
+    use super::super::record::{Seen, feature};
+    use super::*;
+
+    pub(crate) fn mem() -> (FsRef, MemFs) {
+        let m = MemFs::new();
+        m.create_dir_all(Path::new("/d/staging")).unwrap();
+        (Arc::new(m.clone()), m)
+    }
+
+    pub(crate) fn file_order(a: &Rec, b: &Rec) -> Ordering {
+        a.sect().cmp(&b.sect()).then_with(|| a.cmp_order(b))
+    }
+
+    /// Writes `recs` (sorted here into file order) as a segment.
+    pub(crate) fn write(fs: &FsRef, path: &str, mut recs: Vec<Rec>) -> SegMeta {
+        recs.sort_by(file_order);
+        let mut w = SegWriter::create(fs, Path::new(path), Path::new("/d/staging")).unwrap();
+        for r in &recs {
+            w.add(r).unwrap();
+        }
+        w.finish().unwrap()
+    }
+
+    fn sample(n: u64) -> Vec<Rec> {
+        let mut recs = Vec::new();
+        for i in 0..n {
+            let mut r = name(
+                10_000 + i * 3,
+                &format!("host{i:05}.example{}.com", i % 7),
+                4 + i % 3,
+            );
+            if i % 11 == 0 {
+                r.removed = Some(run(9));
+            }
+            if i % 5 == 0 {
+                r.seen = Seen::Every;
+            }
+            recs.push(r);
+        }
+        for i in 0..n / 20 {
+            let mut allow = name(900_000 + i, &format!("ok{i}.example.org"), 5);
+            allow.flags = 4;
+            allow.raw = format!("@@||ok{i}.example.org^");
+            allow.value_json = format!("{{\"pattern\":\"{}\"}}", allow.raw);
+            recs.push(allow);
+            recs.push(cidr(800_000 + i, &format!("10.{}.{}.0/24", i / 250, i % 250), 5));
+            recs.push(Rec {
+                rule_type: RuleType::Browser,
+                kind: Kind::Cosmetic,
+                key: format!("site{i}.example##.ad"),
+                raw: format!("site{i}.example##.ad"),
+                flags: 0,
+                value_json: "{}".to_string(),
+                ..name(700_000 + i, "x", 5)
+            });
+        }
+        recs
+    }
+
+    fn read_everything(seg: &Arc<Segment>) -> Vec<Rec> {
+        let mut got = Vec::new();
+        for s in Sect::ALL {
+            let mut c = seg.cursor(s);
+            while c.advance().unwrap() {
+                got.push(c.rec().unwrap().clone());
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn a_segment_reads_back_every_record_in_order() {
+        let (fs, m) = mem();
+        let recs = sample(6000);
+        let meta = write(&fs, "/d/staging/a.seg", recs.clone());
+        assert_eq!(meta.records, recs.len() as u64);
+        assert_eq!(
+            meta.closed,
+            recs.iter().filter(|r| r.removed.is_some()).count() as u64
+        );
+        assert_eq!(
+            meta.bytes,
+            m.read(Path::new("/d/staging/a.seg")).unwrap().len() as u64
+        );
+        assert_eq!(m.files().len(), 1, "temporary files are gone");
+
+        let seg = Segment::open(&fs, Path::new("/d/staging/a.seg"), None).unwrap();
+        assert_eq!(seg.meta(), &meta);
+        seg.verify(&meta.blake3).unwrap();
+        let mut want = recs.clone();
+        want.sort_by(file_order);
+        assert_eq!(read_everything(&seg), want);
+        // Far fewer bytes than the text: names here are about 27 bytes a line.
+        assert!(meta.bytes < recs.len() as u64 * 16, "{} bytes", meta.bytes);
+    }
+
+    #[test]
+    fn lookups_by_id_key_and_address() {
+        let (fs, _m) = mem();
+        let recs = sample(6000);
+        write(&fs, "/d/staging/a.seg", recs.clone());
+        let seg = Segment::open(&fs, Path::new("/d/staging/a.seg"), None).unwrap();
+
+        for r in recs.iter().step_by(97) {
+            assert_eq!(seg.by_id(r.id).unwrap().as_ref(), Some(r));
+        }
+        assert_eq!(seg.by_id(10_001).unwrap(), None);
+        assert_eq!(seg.by_id(5).unwrap(), None);
+        assert_eq!(seg.by_id(u64::MAX).unwrap(), None);
+
+        let mut ids: Vec<u64> = recs.iter().map(|r| r.id).collect();
+        ids.sort_unstable();
+        let mut got = Vec::new();
+        seg.ids_after(None, 2500, &mut got).unwrap();
+        assert_eq!(got, ids[..2500]);
+        let mut next = Vec::new();
+        seg.ids_after(got.last().copied(), usize::MAX, &mut next).unwrap();
+        assert_eq!(next, ids[2500..]);
+
+        // A key seek lands on the first record at or after the key, forward or backward.
+        let mut c = seg.cursor(Sect::Plain);
+        let mut keys: Vec<&str> = recs
+            .iter()
+            .filter(|r| r.sect() == Sect::Plain)
+            .map(|r| r.key.as_str())
+            .collect();
+        keys.sort_unstable();
+        for probe in [keys[4000], keys[10], keys[10], keys[5999], keys[0]] {
+            assert!(c.seek(probe.as_bytes()).unwrap());
+            assert_eq!(c.rec().unwrap().key, probe);
+        }
+        assert!(c.seek(b"com.example0.host00000!").unwrap());
+        assert!(c.rec().unwrap().key.as_str() > "com.example0.host00000!");
+        assert!(!c.seek(b"zzz").unwrap());
+        assert!(c.rec().is_none());
+
+        // The filter holds the keys of the two keyed sections and the first addresses of the
+        // address section; browser rules are not looked up by key.
+        let f = seg.filter().unwrap();
+        for r in &recs {
+            match r.sect() {
+                Sect::Plain | Sect::Other => assert!(f.may_contain(filter::key_hash(r.key.as_bytes()))),
+                Sect::Addr => assert!(f.may_contain(filter::key_hash(&r.addr.unwrap().0))),
+                Sect::Browser => {}
+            }
+        }
+        let browser_hits = recs
+            .iter()
+            .filter(|r| r.sect() == Sect::Browser && f.may_contain(filter::key_hash(r.key.as_bytes())))
+            .count();
+        assert!(browser_hits < 30, "{browser_hits} browser keys in the filter");
+        assert!(seg.filter_loaded());
+        seg.drop_filter();
+        assert!(!seg.filter_loaded());
+
+        let net = picket_rules::ip::IpRange::parse("10.0.7.0/24").unwrap();
+        let mut a = seg.cursor(Sect::Addr);
+        assert!(a.seek(&net.first_bytes()).unwrap());
+        assert_eq!(a.rec().unwrap().key, "10.0.7.0/24");
+    }
+
+    #[test]
+    fn an_empty_segment_is_a_valid_file() {
+        let (fs, _m) = mem();
+        let meta = write(&fs, "/d/staging/e.seg", Vec::new());
+        assert_eq!((meta.records, meta.min_id, meta.max_id), (0, 0, 0));
+        let seg = Segment::open(&fs, Path::new("/d/staging/e.seg"), None).unwrap();
+        seg.verify(&meta.blake3).unwrap();
+        for s in Sect::ALL {
+            assert!(!seg.cursor(s).advance().unwrap());
+        }
+        assert_eq!(seg.by_id(1).unwrap(), None);
+        assert!(!seg.filter().unwrap().may_contain(1));
+    }
+
+    #[test]
+    fn the_writer_refuses_records_out_of_order() {
+        let (fs, m) = mem();
+        let mut w = SegWriter::create(&fs, Path::new("/d/staging/o.seg"), Path::new("/d/staging")).unwrap();
+        w.add(&name(2, "b.example", 1)).unwrap();
+        assert!(w.add(&name(1, "a.example", 1)).is_err());
+        assert!(w.add(&name(2, "b.example", 1)).is_err());
+        w.add(&cidr(3, "10.0.0.0/8", 1)).unwrap();
+        assert!(w.add(&name(4, "c.example", 1)).is_err(), "sections never go back");
+        drop(w);
+        assert!(m.files().is_empty(), "an unfinished segment leaves no file");
+    }
+
+    #[test]
+    fn the_writer_refuses_an_address_on_a_browser_rule() {
+        let (fs, _m) = mem();
+        let mut w = SegWriter::create(&fs, Path::new("/d/staging/a.seg"), Path::new("/d/staging")).unwrap();
+        let odd = Rec {
+            rule_type: RuleType::Browser,
+            kind: Kind::Cosmetic,
+            ..cidr(1, "10.0.0.0/8", 1)
+        };
+        assert_eq!(odd.sect(), Sect::Browser);
+        assert!(w.add(&odd).is_err(), "it would read back without its address");
+        w.add(&cidr(1, "10.0.0.0/8", 1)).unwrap();
+    }
+
+    #[test]
+    fn an_open_checks_the_file_against_its_row() {
+        let (fs, m) = mem();
+        let path = Path::new("/d/staging/a.seg");
+        let meta = write(&fs, "/d/staging/a.seg", sample(300));
+        let row = Expect {
+            bytes: meta.bytes,
+            records: meta.records,
+            blake3: &meta.blake3,
+        };
+        Segment::open(&fs, path, Some(row)).unwrap();
+        for wrong in [
+            Expect {
+                bytes: meta.bytes + 1,
+                ..row
+            },
+            Expect {
+                records: meta.records - 1,
+                ..row
+            },
+            Expect {
+                blake3: &[7; 32],
+                ..row
+            },
+            Expect { blake3: &[], ..row },
+        ] {
+            let err = Segment::open(&fs, path, Some(wrong)).unwrap_err();
+            assert!(err.is_corrupt(), "{err}");
+        }
+        // Another feed's segment under this name is a whole, valid file: only the row tells.
+        let other = write(&fs, "/d/staging/b.seg", sample(280));
+        m.overwrite(path, &m.read(Path::new("/d/staging/b.seg")).unwrap());
+        assert!(Segment::open(&fs, path, Some(row)).unwrap_err().is_corrupt());
+        let seg = Segment::open(&fs, path, None).unwrap();
+        assert!(seg.verify(&meta.blake3).unwrap_err().is_corrupt());
+        seg.verify(&other.blake3).unwrap();
+    }
+
+    #[test]
+    fn another_format_version_is_unsupported_not_damage() {
+        let (fs, m) = mem();
+        let path = Path::new("/d/staging/a.seg");
+        write(&fs, "/d/staging/a.seg", sample(50));
+        let good = m.read(path).unwrap();
+
+        // A footer that says format 2, correctly framed.
+        let tail = good.len() - TRAILER;
+        let footer_off =
+            usize::try_from(u64::from_le_bytes(good[tail..tail + 8].try_into().unwrap())).unwrap();
+        let mut bad = good.clone();
+        assert_eq!((bad[footer_off], bad[footer_off + 1]), (0, 1), "stored, format 1");
+        bad[footer_off + 1] = 2;
+        let crc = codec::crc32(&bad[footer_off..tail - 4]);
+        bad[tail - 4..tail].copy_from_slice(&crc.to_le_bytes());
+        m.overwrite(path, &bad);
+        let err = Segment::open(&fs, path, None).unwrap_err();
+        assert!(matches!(err, StoreError::Unsupported(_)), "{err}");
+        assert!(!err.is_corrupt());
+
+        let mut bad = good.clone();
+        bad[..8].copy_from_slice(b"PKSEG002");
+        m.overwrite(path, &bad);
+        let err = Segment::open(&fs, path, None).unwrap_err();
+        assert!(matches!(err, StoreError::Unsupported(_)), "{err}");
+
+        let mut bad = good;
+        bad[..8].copy_from_slice(b"PKKV0001");
+        m.overwrite(path, &bad);
+        assert!(Segment::open(&fs, path, None).unwrap_err().is_corrupt());
+    }
+
+    #[test]
+    fn a_cursor_for_a_feature_reads_only_the_blocks_that_have_it() {
+        let (fs, m) = mem();
+        let mut recs = Vec::new();
+        for i in 0..3000u64 {
+            let mut allow = name(1 + i, &format!("ok{i:04}.example.org"), 5);
+            allow.flags = 4;
+            allow.raw = format!("@@||ok{i:04}.example.org^");
+            allow.value_json = format!("{{\"pattern\":\"{}\"}}", allow.raw);
+            recs.push(allow);
+            recs.push(cidr(10_000 + i, &format!("10.{}.{}.0/24", i / 250, i % 250), 5));
+        }
+        // The patterns sort after every name: they share the section's last blocks.
+        for i in 0..40u64 {
+            recs.push(Rec {
+                kind: Kind::Pattern,
+                key: format!("~ads{i:02}*.example."),
+                raw: format!("~ads{i:02}*.example."),
+                value_json: "{}".to_string(),
+                ..name(20_000 + i, "x", 5)
+            });
+        }
+        write(&fs, "/d/staging/a.seg", recs.clone());
+        let seg = Segment::open(&fs, Path::new("/d/staging/a.seg"), None).unwrap();
+        let walk = |sect: Sect, features: u8| {
+            let mut c = seg.cursor_for(sect, features);
+            let mut got = Vec::new();
+            while c.advance().unwrap() {
+                got.push(c.rec().unwrap().clone());
+            }
+            got
+        };
+        let others = recs.iter().filter(|r| r.sect() == Sect::Other).count();
+        let patterns = walk(Sect::Other, feature::PATTERN);
+        assert_eq!(
+            patterns.iter().filter(|r| r.kind == Kind::Pattern).count(),
+            40,
+            "every record with the feature comes by"
+        );
+        assert!(patterns.len() < others / 2, "{} of {others} read", patterns.len());
+        assert_eq!(walk(Sect::Other, feature::ALLOW | feature::PATTERN).len(), others);
+        assert_eq!(walk(Sect::Other, 0).len(), others);
+
+        // An address section without exceptions costs a scan for them no read at all.
+        m.count_only(&[Op::Read]);
+        let before = m.calls();
+        let special = feature::ALLOW | feature::BADFILTER | feature::REWRITE | feature::ENTITY;
+        assert!(walk(Sect::Addr, special).is_empty());
+        assert_eq!(m.calls(), before);
+        assert_eq!(walk(Sect::Addr, feature::IP).len(), 3000);
+    }
+
+    fn read_all(fs: &FsRef, path: &Path, want: &[u8]) -> Result<()> {
+        let seg = Segment::open(fs, path, None)?;
+        for s in Sect::ALL {
+            let mut c = seg.cursor(s);
+            while c.advance()? {}
+        }
+        seg.filter()?;
+        let mut ids = Vec::new();
+        seg.ids_after(None, usize::MAX, &mut ids)?;
+        for id in ids.iter().step_by(37) {
+            seg.by_id(*id)?;
+        }
+        seg.verify(want)
+    }
+
+    #[test]
+    fn damage_anywhere_is_an_error_never_a_panic() {
+        let (fs, m) = mem();
+        let meta = write(&fs, "/d/staging/a.seg", sample(400));
+        let path = Path::new("/d/staging/a.seg");
+        let good = m.read(path).unwrap();
+        read_all(&fs, path, &meta.blake3).unwrap();
+        // A flipped bit anywhere fails some check (every byte is under a CRC or the hash), and a
+        // file cut anywhere does not open.
+        for i in (0..good.len()).step_by(7) {
+            let mut bad = good.clone();
+            bad[i] ^= 0x04;
+            m.overwrite(path, &bad);
+            assert!(
+                read_all(&fs, path, &meta.blake3).is_err(),
+                "flip at {i} of {}",
+                good.len()
+            );
+        }
+        for n in (0..good.len()).step_by(13) {
+            m.overwrite(path, &good[..n]);
+            assert!(read_all(&fs, path, &meta.blake3).is_err(), "cut at {n}");
+        }
+    }
+
+    fn salvage(fs: &FsRef, path: &Path) -> (Vec<Rec>, bool) {
+        let mut s = Salvage::open(fs, path).unwrap();
+        // Small steps: the search resumes where it stopped.
+        while !s.scan(1000).unwrap() {}
+        let mut out = Vec::new();
+        while s.next_block(&mut out).unwrap() {}
+        assert_eq!(s.records(), out.len() as u64);
+        assert_eq!(s.undecodable(), 0);
+        out.sort_by(file_order);
+        (out, s.has_runs())
+    }
+
+    #[test]
+    fn a_salvage_reads_every_intact_block_without_the_indexes() {
+        let (fs, m) = mem();
+        let path = Path::new("/d/staging/a.seg");
+        let mut want = sample(6000);
+        write(&fs, "/d/staging/a.seg", want.clone());
+        want.sort_by(file_order);
+        let good = m.read(path).unwrap();
+        let seg = Segment::open(&fs, path, None).unwrap();
+        let l = seg.layout.clone();
+        let at = |off: u64| usize::try_from(off).unwrap();
+        assert_eq!(salvage(&fs, path), (want.clone(), true));
+
+        // The magic, the id index, the filter, the block index, the footer and the trailer gone:
+        // every record is still there. So it is with either run table gone as well, not with
+        // both.
+        let mut bad = good.clone();
+        bad[at(l.ids_off)..at(l.runs2_off)].fill(0);
+        let footer = at(l.runs2_off + UNIT_HEAD + l.runs2_len);
+        bad[footer..].fill(0xEE);
+        bad[..8].fill(0);
+        m.overwrite(path, &bad);
+        assert!(Segment::open(&fs, path, None).is_err());
+        assert_eq!(salvage(&fs, path), (want.clone(), true));
+        let mut first_gone = bad.clone();
+        first_gone[at(l.runs_off) + 9] ^= 1;
+        m.overwrite(path, &first_gone);
+        assert_eq!(salvage(&fs, path), (want.clone(), true));
+        let mut second_gone = bad.clone();
+        second_gone[at(l.runs2_off) + 9] ^= 1;
+        m.overwrite(path, &second_gone);
+        assert_eq!(salvage(&fs, path), (want.clone(), true));
+        first_gone[at(l.runs2_off) + 9] ^= 1;
+        m.overwrite(path, &first_gone);
+        assert_eq!(salvage(&fs, path), (Vec::new(), false));
+
+        // A damaged block costs its own records, whether the damage is in its bytes or in its
+        // length: the search finds the next block again.
+        let blocks = &seg.index[Sect::Plain.index()];
+        assert!(blocks.len() > 4);
+        let victim = &blocks[2];
+        let lost: Vec<Rec> = {
+            let mut c = seg.cursor(Sect::Plain);
+            let mut all = Vec::new();
+            while c.advance().unwrap() {
+                all.push(c.rec().unwrap().clone());
+            }
+            let skip: usize = blocks[..2].iter().map(|b| b.records as usize).sum();
+            all[skip..skip + victim.records as usize].to_vec()
+        };
+        let rest: Vec<Rec> = want.iter().filter(|r| !lost.contains(r)).cloned().collect();
+        assert_eq!(rest.len() + lost.len(), want.len());
+        for hit in [at(victim.off) + 40, at(victim.off) + 1, at(victim.off) + 3] {
+            let mut bad = good.clone();
+            bad[hit] ^= 0x20;
+            m.overwrite(path, &bad);
+            let (got, runs) = salvage(&fs, path);
+            assert!(runs);
+            assert_eq!(got.len(), rest.len(), "damage at {hit}");
+            assert_eq!(got, rest);
+        }
+
+        // Anything at all in place of the file is no records, not a failure.
+        for junk in [
+            Vec::new(),
+            vec![0u8; 5],
+            vec![0xFF; 70_000],
+            good[..good.len() / 2].to_vec(),
+        ] {
+            m.overwrite(path, &junk);
+            let (got, runs) = salvage(&fs, path);
+            assert!(got.is_empty() && !runs);
+        }
+    }
+
+    #[test]
+    fn a_salvage_keeps_lost_bytes_apart_from_a_read_that_failed() {
+        use super::super::fs::Fault;
+        let (fs, m) = mem();
+        let path = Path::new("/d/staging/a.seg");
+        let mut want = sample(3000);
+        write(&fs, "/d/staging/a.seg", want.clone());
+        want.sort_by(file_order);
+        m.count_only(&[Op::Read]);
+        let reads = {
+            let before = m.calls();
+            assert_eq!(salvage(&fs, path).0, want);
+            m.calls() - before
+        };
+        assert!(reads > 4, "{reads}");
+        for n in 0..reads {
+            // Bytes the device cannot read are damage: the salvage goes on with the rest.
+            let mut s = Salvage::open(&fs, path).unwrap();
+            m.fail_at(n, Fault::Device);
+            while !s.scan(1000).unwrap() {}
+            let mut got = Vec::new();
+            while s.next_block(&mut got).unwrap() {}
+            m.heal();
+            assert!(got.len() <= want.len(), "read {n}");
+
+            // A read that failed for another reason ends the step with its error, and the
+            // salvage goes on from there: no record is taken for lost.
+            let mut s = Salvage::open(&fs, path).unwrap();
+            m.fail_at(n, Fault::Error);
+            let mut failed = 0;
+            loop {
+                match s.scan(1000) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => {
+                        assert!(!e.is_damage(), "{e}");
+                        failed += 1;
+                    }
+                }
+            }
+            let mut got = Vec::new();
+            loop {
+                match s.next_block(&mut got) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        assert!(!e.is_damage(), "{e}");
+                        failed += 1;
+                    }
+                }
+            }
+            m.heal();
+            assert_eq!(failed, 1, "read {n}");
+            got.sort_by(file_order);
+            assert_eq!(got, want, "read {n}");
+        }
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let digits: Vec<u8> = s
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .map(|b| u8::try_from(char::from(b).to_digit(16).unwrap()).unwrap())
+            .collect();
+        digits.chunks(2).map(|p| p[0] * 16 + p[1]).collect()
+    }
+
+    /// One record of every shape the format tells apart, as the golden file holds them.
+    fn golden_records() -> Vec<Rec> {
+        let mut closed = name(11, "ads.example.com", 3);
+        closed.removed = Some(run(7));
+        closed.seen = Seen::Run(run(6));
+        closed.first_seen = Some(run(3).at - 86_400_000_000);
+        let mut hosts = name(12, "tracker.example.net", 3);
+        hosts.raw = "0.0.0.0 tracker.example.net".to_string();
+        hosts.value_json = "{}".to_string();
+        hosts.seen = Seen::Every;
+        hosts.dropped = Some(run(7));
+        let mut bare = name(13, "xn--bcher-kva.example", 4);
+        bare.raw = "xn--bcher-kva.example".to_string();
+        bare.value_json = "{}".to_string();
+        bare.line_no = None;
+        let mut spelled = name(14, "mixed.example", 4);
+        spelled.raw = "||MIXED.example^".to_string();
+        spelled.value_json = "{\"pattern\":\"||MIXED.example^\"}".to_string();
+        let mut allow = name(15, "ok.example.org", 4);
+        allow.flags = 4;
+        allow.raw = "@@||ok.example.org^".to_string();
+        allow.value_json = "{\"pattern\":\"@@||ok.example.org^\"}".to_string();
+        let mut rewrite = name(16, "re.example.org", 4);
+        rewrite.raw = "||re.example.org^$dnsrewrite=1.2.3.4".to_string();
+        rewrite.value_json =
+            "{\"pattern\":\"||re.example.org^$dnsrewrite=1.2.3.4\",\"dnsrewrite\":{\"a\":\"1.2.3.4\"}}"
+                .to_string();
+        let pattern = Rec {
+            kind: Kind::Pattern,
+            key: "ads*.example.".to_string(),
+            raw: "||ads*.example.^".to_string(),
+            value_json: "{\"pattern\":\"||ads*.example.^\"}".to_string(),
+            ..name(17, "x", 4)
+        };
+        let mut literal = cidr(18, "192.0.2.7", 4);
+        literal.kind = Kind::IpLiteral;
+        literal.raw = "||192.0.2.7^".to_string();
+        literal.value_json = "{\"pattern\":\"||192.0.2.7^\"}".to_string();
+        let cosmetic = Rec {
+            rule_type: RuleType::Browser,
+            kind: Kind::Cosmetic,
+            key: "example.com##.ad".to_string(),
+            raw: "example.com##.ad".to_string(),
+            flags: 0,
+            value_json: "{}".to_string(),
+            ..name(21, "x", 5)
+        };
+        vec![
+            closed,
+            hosts,
+            bare,
+            spelled,
+            allow,
+            rewrite,
+            pattern,
+            literal,
+            cidr(19, "10.0.0.0/8", 4),
+            cidr(20, "2001:db8::/32", 5),
+            cosmetic,
+        ]
+    }
+
+    /// A segment file as this format version writes it. A build that no longer reads these
+    /// bytes to these records reads no existing store: that is a new format, which takes a new
+    /// schema version (there are no migrations), never a change to this constant. What the file
+    /// holds depends on `picket-rules` for the reversed spelling of a name in the templates, the
+    /// section of a rule, and the address a key parses to.
+    const GOLDEN: &str = "\
+        504b5345473030317d0000000181013dcc310ac2301487f1ffcb53104cacd073a4a7d0c1c1dd4988e903a5a64a2c92a1 \
+        43a1b7ea5d7a96766ae78fef874d87cc7f4221c985ef5b0a57fec07b8d9ca66918fbad2205b3c4f04a52820f1903c7b6 \
+        bd5e6ee7d372ded5cea4dada877f4ab4d5df810d188a90d7d2ac7e139daf2482b58126a61969e866988800000001c401 \
+        8d8bcd0a82501046a73bd1aa9f6b8f30b88a18e86725f40cbd8170c141a252192f14787d8cde37372aee5c7ee73b6781 \
+        3fd8b8ac3eb07cddbb7a091b8cf608604398e0d4c0b6d47cd8e513963b8bb0326ba30268a32e8a43501915cdd3382b6a \
+        958f3ebcdc4e7ce60b5fe1de50e5bc172d28a139051d69849434e4bab0ffdaf60ff8a855395f00000001603d8cbd0e40 \
+        301845efd712d2b05089d113f4cfa03a19f43d443ca4d19b556370ef76927318df444a02c008618dfaae7da45e7294d4 \
+        3c6015a85e5de64e2d3b753d07314cd4de59fa77a075c6d8709d3e043dbb48722872e005f93018f42200000000030100 \
+        00106578616d706c652e636f6d23232e616488001516040005014568677231000000012f1360656690916aed4d606360 \
+        675893717f0290c1c6c0719503c4606138b036ba0fc86065487134ea0732008a99fd64000b0000010001000100010101 \
+        0101010102010201020103ae3a48c200000860006008000102400000010000810600010000400084042400c440004020 \
+        0080000001000000020e4a0000400008800000440064834030022800000000003999f8e201543d8c310e802014436970 \
+        d2183980936c0e9cc19b18a26c124958584818b900e785bf4087a669da8738a5edf9ad32415bf719a55f8f0c5e560ae7 \
+        6871f34bb0a15a67721c60a22f882125bdb1ec0de681073431000000012f1360656690916aed4d606360675893717f02 \
+        90c1c6c0719503c4606138b036ba0fc86065487134ea0732008a99fd6400010b0a01040303010b1505070889019502f8 \
+        029e0331d303ef0345b404548805316cf6ba1cbd020000000000002600000046d7a14c4d04d562b51230ab3330cc7099 \
+        b9f0ea5002b60e3bcabdcf6afe1da6c01eb4c4";
+
+    #[test]
+    fn the_golden_file_still_reads() {
+        let (fs, _m) = mem();
+        let mut want = golden_records();
+        want.sort_by(file_order);
+        let path = Path::new("/d/staging/golden.seg");
+        let mut file = fs.create(path).unwrap();
+        file.write_all(&unhex(GOLDEN)).unwrap();
+        file.sync().unwrap();
+        let seg = Segment::open(&fs, path, None).unwrap();
+        let hash = seg.meta().blake3;
+        seg.verify(&hash).unwrap();
+        assert_eq!(read_everything(&seg), want);
+        assert_eq!(
+            seg.meta().by_sect,
+            [4, 3, 3, 1],
+            "plain names, other rules, address rules, browser rules"
+        );
+        for r in &want {
+            assert_eq!(seg.by_id(r.id).unwrap().as_ref(), Some(r));
+        }
+        let f = seg.filter().unwrap();
+        assert!(f.may_contain(filter::key_hash(b"com.example.ads")));
+        let ten = picket_rules::ip::IpRange::parse("10.0.0.0/8").unwrap();
+        assert!(f.may_contain(filter::key_hash(&ten.first_bytes())));
+        assert_eq!(salvage(&fs, path).0, want);
+    }
+}

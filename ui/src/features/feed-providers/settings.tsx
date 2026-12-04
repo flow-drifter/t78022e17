@@ -1,0 +1,353 @@
+// A feed provider's settings (providers.md §2): where its files come from (the module's own
+// form), when it is checked, and which of its files become feeds. The module's settings and the
+// trigger are drawn from core's own schema, so a new module or trigger kind needs no change here.
+import * as React from "react";
+import { Link } from "@tanstack/react-router";
+import { PlusIcon, Trash2Icon } from "lucide-react";
+import { SchemaForm, type FieldOverride } from "@/components/schema-form/schema-form";
+import { Field } from "@/components/patterns/field";
+import { FormSection } from "@/components/patterns/form";
+import { Explain } from "@/components/patterns/page";
+import { IdSelect } from "@/components/patterns/select";
+import { RichText } from "@/components/patterns/text";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import type { Issue, FeedProviderDef, ModuleInfo } from "@/api/types";
+import { defaultFeed, formatRefusal, formatsNote, moduleFormats } from "@/lib/feed-formats";
+import { openapiRoot } from "@/lib/openapi";
+import { defaultValue, type SchemaRoot } from "@/lib/schema";
+import type { ListsFormApi } from "@/features/lists/entity-form";
+import { NameIdFields } from "@/features/lists/id-field";
+import { Setting } from "@/features/lists/settings";
+import { ARCHIVE_FORMATS } from "@/lib/terms";
+import { WithSecretPicker } from "@/features/secrets/secret-picker";
+import { EXCLUDE_CAP, moduleFacts } from "./data";
+
+export type ProviderForm = ListsFormApi<"feed-providers">;
+
+export const PROVIDER_LABELS: Record<string, string> = {
+  name: "Name",
+  id: "Id",
+  enabled: "Checked",
+  module: "Download module",
+  config: "The module's settings",
+  trigger: "When it is checked",
+  files: "Files taken",
+  exclude: "Files excluded",
+};
+
+/** Feed settings a `files` entry gives the feeds it adds: any feed setting but its identity. */
+const FEED_SETTINGS_HIDDEN = ["id", "name", "provider", "file", "system"];
+const FEED_SCHEMA = { $ref: "#/components/schemas/FeedDef" };
+const TRIGGER_SCHEMA = { $ref: "#/components/schemas/Trigger" };
+
+/**
+ * The settings a feed is created with: a `files` entry's, or a feed's added by URL. With the
+ * provider's module known, the format is one the module writes (core refuses another), and the
+ * form says why when that is fewer than every format.
+ */
+export function FeedTemplateForm({
+  value,
+  onChange,
+  disabled,
+  idPrefix,
+  module,
+  formatError,
+}: {
+  value: unknown;
+  onChange: (v: Record<string, unknown>) => void;
+  disabled?: boolean;
+  idPrefix: string;
+  /** The download module of the provider the feed belongs to, when it is known. */
+  module?: ModuleInfo;
+  /** Core's problem with the format, shown at the format. */
+  formatError?: string | null;
+}) {
+  const note = formatsNote(module);
+  const overrides = React.useMemo<Record<string, FieldOverride> | undefined>(() => {
+    if (!note) return undefined;
+    const formats = moduleFormats(module);
+    return {
+      format: ({ id, value: format, onChange: set, disabled: off, error }) => {
+        const now = typeof format === "string" ? format : null;
+        // A format the module does not write (a provider whose module was changed) stays visible.
+        const other = now !== null && !formats.includes(now) ? [{ value: now, label: `${now} (${module?.id} does not write it)` }] : [];
+        return (
+          <div className="space-y-1">
+            <IdSelect
+              id={id}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={`${id}-formats`}
+              value={now}
+              onChange={(v) => set(v ?? undefined)}
+              disabled={off}
+              options={[...other, ...formats.map((f) => ({ value: f }))]}
+              className="w-full font-mono"
+            />
+            <p id={`${id}-formats`} className="text-small text-muted-foreground">
+              {note}
+            </p>
+          </div>
+        );
+      },
+    };
+  }, [note, module]);
+  const errors = React.useMemo(() => (formatError ? { format: formatError } : undefined), [formatError]);
+  return (
+    <SchemaForm
+      schema={FEED_SCHEMA}
+      root={openapiRoot}
+      value={value ?? defaultFeed(module)}
+      onChange={(v) => onChange((v ?? {}) as Record<string, unknown>)}
+      hidden={FEED_SETTINGS_HIDDEN}
+      overrides={overrides}
+      errors={errors}
+      mode="create"
+      disabled={disabled}
+      idPrefix={idPrefix}
+    />
+  );
+}
+
+const archiveControl: FieldOverride = ({ id, value, onChange, disabled }) => (
+  <IdSelect id={id} value={typeof value === "string" ? value : "auto"} options={ARCHIVE_FORMATS} disabled={disabled} onChange={(mode) => onChange(mode ?? "auto")} />
+);
+
+/** A module's own settings (its Config JSON Schema). */
+export function ModuleConfigForm({ module, value, onChange, disabled }: { module: ModuleInfo | undefined; value: unknown; onChange: (v: unknown) => void; disabled?: boolean }) {
+  if (!module) return <SchemaForm schema={{ description: "The module's settings as JSON." }} value={value} onChange={onChange} disabled={disabled} idPrefix="cfg-json" />;
+  const schema = module.config_schema as SchemaRoot;
+  return (
+    <WithSecretPicker>
+      <SchemaForm overrides={module.id === "http" ? { archive: archiveControl } : undefined} schema={schema} root={schema} value={value} onChange={onChange} disabled={disabled} idPrefix={`cfg-${module.id}`} />
+    </WithSecretPicker>
+  );
+}
+
+export function ProviderBasics({ api }: { api: ProviderForm }) {
+  return (
+    <FormSection title="Basics">
+      {api.creating ? (
+        <NameIdFields api={api} nameHelp="What people call the provider. Its feeds are named after it." namePlaceholder="HaGeZi lists" />
+      ) : (
+        <Setting api={api} spec={{ path: "name", label: "Name", own: true, help: "What people call the provider. Its id never changes.", control: { kind: "text" } }} />
+      )}
+      <Setting
+        api={api}
+        spec={{
+          path: "enabled",
+          label: PROVIDER_LABELS.enabled ?? "Enabled",
+          help: "A provider that is off is not checked, so none of its feeds are downloaded. Bundles keep the entries its feeds had.",
+          control: { kind: "switch", on: "On: checked for changes", off: "Off: not checked" },
+        }}
+      />
+    </FormSection>
+  );
+}
+
+/** Where the files come from: the module and its settings. */
+export function ProviderSource({ api, modules }: { api: ProviderForm; modules: ModuleInfo[] | undefined }) {
+  const module = modules?.find((m) => m.id === api.v.module);
+  const f = api.field("module");
+  const pick = (m: string | null) => {
+    const mi = modules?.find((x) => x.id === m);
+    api.set("module", m ?? "");
+    api.set("config", mi ? (defaultValue(mi.config_schema as SchemaRoot, mi.config_schema as SchemaRoot) ?? {}) : {});
+    if (api.creating) api.set("files", mi?.fixed_file ? [fileEntry(mi.fixed_file, defaultFeed(mi))] : []);
+  };
+  return (
+    <FormSection
+      title="Where its files come from"
+      description={api.creating ? undefined : "Changing the module or its settings makes the next check a first check: every file is downloaded again."}
+      errors={api.errorsIn(["module", "config"])}
+    >
+      <Field id={f.id} label={PROVIDER_LABELS.module} required error={f.error} help="The kind of source: github reads repository files. http reads a file or archive at a URL.">
+        {(control) =>
+          modules ? (
+            <IdSelect
+              {...control}
+              value={api.v.module || null}
+              nullable={api.creating}
+              noneLabel="Choose a module"
+              className="w-full sm:w-96"
+              options={modules.map((m) => ({ value: m.id, label: `${m.id} ${m.lists_files ? "(lists files: patterns allowed)" : "(one file)"}` }))}
+              onChange={pick}
+            />
+          ) : (
+            <Input {...control} className="w-full font-mono sm:w-96" value={api.v.module ?? ""} onChange={(e) => api.set("module", e.target.value)} autoComplete="off" />
+          )
+        }
+      </Field>
+      {module && (module.config_schema as { description?: string }).description ? (
+        <p className="text-small text-muted-foreground">
+          <RichText text={(module.config_schema as { description?: string }).description} />
+        </p>
+      ) : null}
+      {api.v.module ? <ModuleConfigForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} /> : <p className="text-body text-muted-foreground">Choose a module first: its settings follow.</p>}
+      {api.field("config").error && (
+        <p role="alert" className="text-small text-critical-foreground">
+          {api.field("config").error}
+        </p>
+      )}
+    </FormSection>
+  );
+}
+
+/** When the provider is checked: the trigger, from core's schema, with what each kind means. */
+export function ProviderTrigger({ api }: { api: ProviderForm }) {
+  const overrides = React.useMemo<Record<string, FieldOverride>>(
+    () => ({
+      queue_url: ({ renderDefault }) => (
+        <div className="space-y-1">
+          {renderDefault()}
+          <p className="text-small text-muted-foreground">
+            The two AWS keys below take only a reference to a stored secret, written <span className="font-mono">{"${secret:name}"}</span>: pick one, or store a new one, with Secret beside each. Stored secrets are listed under{" "}
+            <Link to="/secrets" className="underline underline-offset-2">
+              Secrets
+            </Link>
+            .
+          </p>
+        </div>
+      ),
+    }),
+    [],
+  );
+  return (
+    <FormSection
+      title="When it is checked"
+      description="One check covers every feed of the provider that is on. Whatever is chosen, two checks are never closer together than the shortest time between checks."
+      errors={api.errorsIn(["trigger"])}
+    >
+      <WithSecretPicker>
+        <SchemaForm schema={TRIGGER_SCHEMA} root={openapiRoot} value={api.v.trigger ?? { kind: "dynamic" }} onChange={(t) => api.set("trigger", t)} overrides={overrides} idPrefix="trigger" />
+      </WithSecretPicker>
+      <Explain>
+        dynamic: Picket learns when each feed usually changes and checks shortly after. cron: at fixed times, in UTC. sqs: when a message arrives on an AWS queue, and at least as often as the backstop.
+      </Explain>
+      {api.field("trigger").error && (
+        <p role="alert" className="text-small text-critical-foreground">
+          {api.field("trigger").error}
+        </p>
+      )}
+    </FormSection>
+  );
+}
+
+type FileEntry = NonNullable<FeedProviderDef["files"]>[number];
+
+function fileEntry(match: string, template: Record<string, unknown>): FileEntry {
+  const { category, ...feed } = template;
+  return { match, feed, ...(category ? { default_category: category as FileEntry["default_category"] } : {}) };
+}
+
+/** Which files become feeds: the patterns taken, each with the settings of the feeds it adds, and the files excluded. */
+export function ProviderFiles({ api, module, hasListing = false }: { api: ProviderForm; module: ModuleInfo | undefined; hasListing?: boolean }) {
+  const files = api.v.files ?? [];
+  const fixed = moduleFacts(api.v, module ? [module] : undefined, hasListing).oneFile ? module?.fixed_file : null;
+  const set = (i: number, entry: FileEntry) => api.set("files", files.map((f, j) => (j === i ? entry : f)));
+  return (
+    <div id="files" className="scroll-mt-20">
+    <FormSection
+      title="Which files become feeds"
+      description={
+        fixed
+          ? "This module's providers have exactly one file, read by one feed. The settings here are the ones its feed is created with."
+          : "Each file that matches a pattern here, and none of the excluded ones, is one feed. A pattern may use * for any text within a folder and ** across folders."
+      }
+      errors={api.errorsIn(["files", "exclude"])}
+    >
+      {files.length === 0 && <p className="text-body text-muted-foreground">No pattern yet: the provider takes no file. Add one here, or pick single files on its Files tab once it is created.</p>}
+      <ol className="space-y-3" aria-label="Files taken">
+        {files.map((f, i) => {
+          // The entry is one field: core names its problems `files[i]`, and a part of it
+          // (`files[i].feed.format`) is said here too (`providerIssueAt`).
+          const fid = api.field(`files[${i}]`);
+          const compact = !!fixed && files.length === 1 && f.match === fixed;
+          const formatError = FORMAT_PROBLEM.exec(fid.error ?? "")?.[1] ?? null;
+          return (
+            <li key={i} className="space-y-2 rounded-md border p-3 outline-none" {...(compact ? { id: fid.id, tabIndex: -1 } : {})}>
+              {compact && fid.error && (
+                <p role="alert" className="text-small text-critical-foreground">
+                  {fid.error}
+                </p>
+              )}
+              {!compact && (
+                <div className="flex flex-wrap items-end gap-2">
+                  <Field id={fid.id} label={`Files to take (entry ${i + 1})`} error={fid.error} help="A pattern such as adblock/*.txt, or one file's whole path." className="min-w-0 flex-1">
+                    {(control) => <Input {...control} className="w-full font-mono" value={f.match} onChange={(e) => set(i, { ...f, match: e.target.value })} autoComplete="off" spellCheck={false} />}
+                  </Field>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => api.set("files", files.filter((_, j) => j !== i))} aria-label={`Remove entry ${i + 1}`}>
+                    <Trash2Icon /> Remove
+                  </Button>
+                </div>
+              )}
+              {/* A problem with the format is shown at the format: the settings open for it. */}
+              <details className="rounded-md border bg-muted/20 p-2" open={(!!fixed && api.creating) || formatError !== null}>
+                <summary className="cursor-pointer text-body font-medium">Settings of the feeds this adds</summary>
+                <p className="my-2 text-small text-muted-foreground">What the list is (its format) and how its rules are kept. A feed already made keeps its own settings: change those on the feed's page.</p>
+                <FeedTemplateForm
+                  value={{ ...(typeof f.feed === "object" && f.feed !== null ? f.feed : {}), ...(f.default_category ? { category: f.default_category } : {}) }}
+                  onChange={(value) => {
+                    const { category, ...feed } = value;
+                    set(i, { ...f, feed, default_category: category as FileEntry["default_category"] });
+                  }}
+                  idPrefix={`file-${i}-feed`}
+                  module={module}
+                  formatError={formatError}
+                />
+              </details>
+            </li>
+          );
+        })}
+      </ol>
+      {!fixed && (
+        <Button type="button" variant="outline" size="sm" disabled={files.length >= EXCLUDE_CAP} onClick={() => api.set("files", [...files, fileEntry("", defaultFeed(module))])}>
+          <PlusIcon /> Add a pattern
+        </Button>
+      )}
+      {!fixed && (
+        <Setting
+          api={api}
+          spec={{
+            path: "exclude",
+            label: PROVIDER_LABELS.exclude ?? "Excluded files",
+            help: `Files never to make feeds of, as patterns. Deleting a feed adds its file here, so it does not come back; removing an entry lets the file become a feed again. At most ${EXCLUDE_CAP}.`,
+            control: { kind: "tags", placeholder: "adblock/legacy-*.txt" },
+          }}
+        />
+      )}
+      {!api.creating && !fixed && <Explain>Saving a change that stops taking a file deletes that file's feed. The form asks first, naming the feeds.</Explain>}
+    </FormSection>
+    </div>
+  );
+}
+
+/**
+ * Core names a problem with a part of a `files` entry by that part (`files[0].feed.format`,
+ * config/validate.rs). The form shows an entry as one field, so the problem is shown at the
+ * entry, saying which part it is about.
+ */
+export function providerIssueAt(issue: Issue): Issue {
+  const m = /^(files\[\d+\])\.(.+)$/.exec(issue.field ?? "");
+  const field = m?.[1];
+  const rest = m?.[2];
+  if (!field || !rest) return issue;
+  const part = rest === "feed" ? "the feed settings" : `the feed settings (${rest.replace(/^feed\./, "")})`;
+  return { ...issue, field, message: `${part}: ${issue.message}` };
+}
+
+/** An entry's problem that is about its feed's format (`providerIssueAt`): the text after the part. */
+const FORMAT_PROBLEM = /^the feed settings \(format\): (.+)$/s;
+
+/** The form's own checks: what core would refuse anyway, said by the field. */
+export function validateProvider(v: FeedProviderDef, module?: ModuleInfo): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!v.module) out.module = "Choose the download module.";
+  (v.files ?? []).forEach((f, i) => {
+    const refused = formatRefusal(module, (f.feed as { format?: unknown } | null | undefined)?.format);
+    if (!f.match.trim()) out[`files[${i}]`] = "Type a pattern or a path, or remove the entry.";
+    else if (refused) out[`files[${i}]`] = `the feed settings (format): ${refused}`;
+  });
+  if ((v.exclude ?? []).length > EXCLUDE_CAP) out.exclude = `At most ${EXCLUDE_CAP} excluded files.`;
+  return out;
+}

@@ -1,0 +1,1305 @@
+name: ci
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  schedule:
+    # Weekly: every job, including the fuzz workspaces, arm64 and CodeQL.
+    - cron: 23 4 * * 1
+  # By hand (Actions → ci → Run workflow): every job, or one group of them.
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: Jobs to run
+        type: choice
+        default: all
+        options:
+          - all
+          - rust
+          - edge
+          - deny
+          - fuzz
+          - workload
+          - ui
+          - browser-extension
+          - container
+          - codeql
+          - codeql-fuzz
+permissions:
+  contents: read
+concurrency:
+  # A PR's new push cancels its older run. Pushes to main each get their own group: a shared group
+  # would replace a waiting run, and the next run, routed by its own diff, would not test the
+  # replaced push's changes. Manual runs (per job group) and the weekly run get their own too.
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUST_BACKTRACE: '1'
+  # The edge side of the workspace. Its tests run natively on arm64 (edge-arm64), where the edge
+  # ships. The x86_64 test shards run the rest.
+  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
+jobs:
+  changes:
+    name: Changes and lint
+    # Ready runs wait for this checkout and lint before any build can start.
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'ubuntu-slim' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    outputs:
+      rust: ${{ steps.select.outputs.rust }}
+      rust_files: ${{ steps.filter.outputs.rust_files }}
+      full: ${{ steps.select.outputs.full }}
+      edge: ${{ steps.select.outputs.edge }}
+      oracle: ${{ steps.select.outputs.oracle }}
+      deny: ${{ steps.select.outputs.deny }}
+      fuzz: ${{ steps.select.outputs.fuzz }}
+      fuzz_cache_prefix: ${{ steps.fuzz-cache-key.outputs.prefix }}
+      fuzz_parallel: ${{ github.ref != 'refs/heads/main' || steps.fuzz-cache-probe.outputs.cache-hit == 'true' }}
+      # The changed paths the fuzz filter matched (JSON): the fuzz job picks the workspaces they reach.
+      fuzz_files: ${{ steps.filter.outputs.fuzz_files }}
+      workload: ${{ steps.select.outputs.workload }}
+      workload_smoke: ${{ steps.select.outputs.workload_smoke }}
+      ui: ${{ steps.select.outputs.ui }}
+      browser_extension: ${{ steps.select.outputs.browser_extension }}
+      container: ${{ steps.select.outputs.container }}
+      deps: ${{ steps.select.outputs.deps }}
+      codeql_rust: ${{ steps.select.outputs.codeql_rust }}
+      codeql_js: ${{ steps.select.outputs.codeql_js }}
+      codeql_fuzz: ${{ steps.select.outputs.codeql_fuzz }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Which jobs a change needs. PRs: the PR's diff against its base. Pushes to main: exactly the
+      # pushed range, by SHA (by branch name, paths-filter would read origin/main, which a later
+      # push may already have moved). Weekly and manual runs select everything (below), so they
+      # skip this. Changing this workflow selects every job.
+      - name: Select jobs by changed paths
+        id: filter
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ''  # git diff, not the GitHub API
+          base: ${{ github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}
+          ref: ${{ github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.sha || '' }}
+          predicate-quantifier: some-with-excludes
+          list-files: json
+          filters: |
+            rust:
+              - '**/*.rs'
+              - '**/Cargo.toml'
+              - Cargo.lock
+              - tools/storage-bench/Cargo.lock
+              - rust-toolchain.toml
+              - '.cargo/**'
+              - 'apps/**'
+              - 'crates/**'
+              - 'build-support/**'
+              # Crate data, templates and local fixtures can be embedded by Rust builds.
+              - 'fixtures/**'
+              - 'packaging/**'
+              - clippy.toml
+              - rustfmt.toml
+              - .config/nextest.toml
+              # picket-core's openapi.rs unit test fails while the UI's copy of the API document
+              # differs from the code's (#145).
+              - ui/src/api/openapi.json
+              - scripts/check-provider-workspace.sh
+              - scripts/check-storage-bench.py
+              - scripts/ci-rust-tests.sh
+              - scripts/install-ci-tool.sh
+              - .github/workflows/ci.yml
+              - '!fuzz/**'
+              - '!tools/workload/**'
+              - '!tools/storage-bench/results/**'
+              - '!packaging/docker/**'
+              - '!**/*.{md,rst,adoc}'
+            oracle:
+              - 'tools/urlfilter-oracle/**'
+              - '!tools/urlfilter-oracle/**/*.{md,rst,adoc}'
+              # The baseline test also checks the version named in this document.
+              - crates/picket-rules/PARITY.md
+            edge:
+              - Cargo.toml
+              - Cargo.lock
+              - rust-toolchain.toml
+              - '.cargo/**'
+              - 'apps/picket-edge*/**'
+              - 'crates/**'
+              - 'build-support/**'
+              - 'fixtures/**'
+              - 'packaging/**'
+              - .config/nextest.toml
+              - scripts/check-edge-aarch64.sh
+              - scripts/helper-kernel-tests.sh
+              - scripts/install-ci-tool.sh
+              - .github/workflows/ci.yml
+              # Core-only dependencies.
+              - '!crates/picket-download/**'
+              - '!crates/picket-download-alphamountain/**'
+              - '!crates/picket-schedule/**'
+              - '!packaging/docker/**'
+              - '!**/*.{md,rst,adoc}'
+            deny:
+              - '**/Cargo.toml'
+              - Cargo.lock
+              - deny.toml
+              - scripts/check-deny.sh
+              # The updater's own allowlist (scripts/check-updater-deps.sh).
+              - apps/picket-edge-update/deny.toml
+              - scripts/check-updater-deps.sh
+              - scripts/test_check_updater_deps.py
+              - scripts/install-ci-tool.sh
+              - .github/workflows/ci.yml
+              - '!fuzz/**'
+              - '!tools/workload/**'
+            # The fuzz workspaces and the code they build (#159): the job builds and checks the
+            # workspaces whose path dependencies a change touches (scripts/fuzz.sh affected).
+            fuzz:
+              - 'fuzz/**'
+              - 'crates/**'
+              - 'apps/**'
+              - Cargo.toml
+              # Build scripts include these (firmware.json, unit files, release keys).
+              - 'packaging/**'
+              - 'build-support/**'
+              # Read only by the lockfile comparison (scripts/fuzz.sh lockcheck).
+              - Cargo.lock
+              - rust-toolchain.toml
+              - rustfmt.toml
+              - scripts/fuzz.sh
+              - .github/workflows/ci.yml
+              - '!packaging/docker/**'
+              - '!**/*.{md,rst,adoc}'
+            # The workload harness (tools/workload, its own workspace). Rustup, rustfmt, clippy and
+            # cargo read the repository root's toolchain, formatting, lint and cargo settings too.
+            workload:
+              - 'tools/workload/**'
+              - rust-toolchain.toml
+              - rustfmt.toml
+              - clippy.toml
+              - '.cargo/**'
+              - .github/workflows/ci.yml
+              - '!**/*.{md,rst,adoc}'
+              # Committed measurements, not code.
+              - '!tools/workload/results/**'
+            # Live HTTP smoke test of tools/workload's Core client against picket-core.
+            workload_smoke:
+              - 'apps/picket-core/src/web/**'
+              - 'apps/picket-core/src/feeds/**'
+              - 'apps/picket-core/src/cli.rs'
+              - 'apps/picket-core/src/main.rs'
+              - 'apps/picket-core/Cargo.toml'
+              - 'tools/workload/src/api.rs'
+              - 'tools/workload/Cargo.toml'
+              - 'tools/workload/Cargo.lock'
+              - 'scripts/check-workload-smoke.sh'
+              - Cargo.toml
+              - Cargo.lock
+              - rust-toolchain.toml
+              - '.cargo/**'
+              - .github/workflows/ci.yml
+              - '!**/*.{md,rst,adoc}'
+            ui:
+              - 'ui/**'
+              - .node-version
+              - .github/workflows/ci.yml
+              - '!**/*.{md,rst,adoc}'
+            browser_extension:
+              - 'browser-extension/**'
+              - .node-version
+              - .github/workflows/ci.yml
+              - '!**/*.{md,rst,adoc}'
+            container:
+              - 'packaging/docker/**'
+              - scripts/check-container.sh
+              - .github/workflows/ci.yml
+              - '!**/*.{md,rst,adoc}'
+            deps:
+              - '**/Cargo.toml'
+              - '**/Cargo.lock'
+              - '**/package.json'
+              - '**/package-lock.json'
+              - '.github/workflows/**'
+            workflows:
+              - '.github/workflows/**'
+              - .github/dependabot.yml
+              - .github/zizmor.yml
+              # It installs zizmor.
+              - scripts/install-ci-tool.sh
+            codeql_rust:
+              - '**/*.rs'
+              - '**/Cargo.toml'
+              - Cargo.lock
+              - rust-toolchain.toml
+              - .github/codeql/codeql-config.yml
+              - .github/workflows/ci.yml
+              - '!fuzz/**'
+            codeql_js:
+              - '**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}'
+              - '**/package.json'
+              - '**/package-lock.json'
+              - .node-version
+              - .github/codeql/codeql-config.yml
+              - .github/workflows/ci.yml
+            codeql_fuzz:
+              - .github/codeql/codeql-fuzz-config.yml
+              - .github/workflows/ci.yml
+
+      - name: Selected jobs
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          PICKED: ${{ inputs.jobs }}
+          RUST: ${{ steps.filter.outputs.rust }}
+          EDGE: ${{ steps.filter.outputs.edge }}
+          ORACLE: ${{ steps.filter.outputs.oracle }}
+          DENY: ${{ steps.filter.outputs.deny }}
+          FUZZ: ${{ steps.filter.outputs.fuzz }}
+          WORKLOAD: ${{ steps.filter.outputs.workload }}
+          WORKLOAD_SMOKE: ${{ steps.filter.outputs.workload_smoke }}
+          UI: ${{ steps.filter.outputs.ui }}
+          BROWSER_EXTENSION: ${{ steps.filter.outputs.browser_extension }}
+          CONTAINER: ${{ steps.filter.outputs.container }}
+          DEPS: ${{ steps.filter.outputs.deps }}
+          CODEQL_RUST: ${{ steps.filter.outputs.codeql_rust }}
+          CODEQL_JS: ${{ steps.filter.outputs.codeql_js }}
+          CODEQL_FUZZ: ${{ steps.filter.outputs.codeql_fuzz }}
+        run: |
+          # PRs and pushes follow the changed paths. Weekly runs select every group.
+          case "$EVENT" in
+            pull_request) if [ "$DRAFT" = true ]; then mode=draft; else mode=paths; fi ;;
+            push) mode=paths ;;
+            workflow_dispatch) mode=${PICKED:-all} ;;
+            *) mode=all ;;
+          esac
+          if [ "$mode" = draft ]; then echo full=false; else echo full=true; fi >> "$GITHUB_OUTPUT"
+          for pair in rust:"$RUST":rust edge:"$EDGE":edge oracle:"$ORACLE":edge deny:"$DENY":deny fuzz:"$FUZZ":fuzz \
+            workload:"$WORKLOAD":workload workload_smoke:"$WORKLOAD_SMOKE":workload ui:"$UI":ui \
+            browser_extension:"$BROWSER_EXTENSION":browser-extension container:"$CONTAINER":container deps:"$DEPS":- \
+            codeql_rust:"$CODEQL_RUST":codeql codeql_js:"$CODEQL_JS":codeql codeql_fuzz:"$CODEQL_FUZZ":codeql-fuzz; do
+            name=${pair%%:*}
+            rest=${pair#*:}
+            changed=${rest%%:*}
+            group=${rest#*:}
+            case "$mode" in
+              paths) value=$changed ;;
+              # Drafts run Rust formatting and the API-backed dependency review when relevant.
+              draft)
+                case "$name" in
+                  rust|deps) value=$changed ;;
+                  *) value=false ;;
+                esac
+                ;;
+              all) value=true ;;
+              *) if [ "$group" = "$mode" ]; then value=true; else value=false; fi ;;
+            esac
+            [ "$value" = true ] || value=false
+            echo "$name=$value" | tee -a "$GITHUB_OUTPUT"
+          done
+
+      # Cheap checks run here, before any long job starts: a mistake fails the run in a minute.
+      # rustfmt runs first in the Rust, fuzz and workload jobs, which have the toolchain.
+      - name: Install typos (pinned prebuilt)
+        run: scripts/install-ci-tool.sh typos
+
+      - name: typos
+        run: typos
+
+      - name: Install zizmor (pinned prebuilt)
+        if: steps.filter.outputs.workflows == 'true' || github.event_name == 'schedule' || inputs.jobs == 'all'
+        run: scripts/install-ci-tool.sh zizmor
+
+      - name: zizmor (workflow security)
+        if: steps.filter.outputs.workflows == 'true' || github.event_name == 'schedule' || inputs.jobs == 'all'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --format=github .
+
+      - name: Identify the compiled fuzz dependency cache
+        if: steps.select.outputs.fuzz == 'true'
+        id: fuzz-cache-key
+        env:
+          PREFIX: fuzz-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/fuzz.sh', 'fuzz/*/Cargo.lock') }}
+        run: echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+
+      # A cold main run builds all selected workspaces together to seed one shared cache.
+      # Once the full entry exists, main can fan out exactly like a PR.
+      - name: Check for a full fuzz dependency cache on main
+        id: fuzz-cache-probe
+        if: github.ref == 'refs/heads/main' && steps.select.outputs.fuzz == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz
+          key: ${{ steps.fuzz-cache-key.outputs.prefix }}-all
+          lookup-only: true
+
+  shell-lint:
+    name: Shell and workflow lint
+    # Scoped dispatches execute only their requested group.
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
+    # Independent of change selection so lint failures cannot suppress security scans.
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install ShellCheck and actionlint (pinned prebuilts)
+        run: |
+          scripts/install-ci-tool.sh shellcheck
+          scripts/install-ci-tool.sh actionlint
+
+      - name: ShellCheck (tracked shell scripts)
+        shell: bash
+        run: |
+          git ls-files -z '*.sh' \
+            'packaging/**/debian/preinst' \
+            'packaging/**/debian/postinst' \
+            'packaging/**/debian/prerm' \
+            'packaging/**/debian/postrm' \
+            packaging/docker/picket-core-container | xargs -0 -r shellcheck
+
+      - name: actionlint (workflows and embedded shell)
+        run: actionlint
+
+  rust:
+    name: ${{ needs.changes.outputs.full == 'true' && 'Rust (x86_64)' || 'Rust formatting' }}
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: rustfmt
+        run: |
+          cargo fmt --all --check
+          # The generated lookup #[path] declarations are outside cargo fmt's module walk.
+          find crates/picket-lookup/src/modules -name '*.rs' -exec rustfmt --edition 2024 --check {} +
+          # Download providers have explicit mod declarations and are covered by cargo fmt.
+
+      # Keep the check and test-build caches separate, since they compile different targets.
+      - name: Cargo cache (dependencies and their build output)
+        if: needs.changes.outputs.full == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-checks
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo clippy
+        if: needs.changes.outputs.full == 'true'
+        run: cargo clippy --profile ci --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo clippy (package-ci)
+        if: needs.changes.outputs.full == 'true'
+        run: >-
+          cargo clippy --profile ci -p picket-api -p picket-edge-update
+          --all-targets --locked
+          --features picket-api/package-ci,picket-edge-update/package-ci -- -D warnings
+
+      - name: cargo doc (broken links fail)
+        if: needs.changes.outputs.full == 'true'
+        env:
+          # Docs may link to private items: they're documented, just not in the public docs.
+          RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
+        run: cargo doc --profile ci --workspace --no-deps --locked
+
+  rust-independent:
+    name: Rust (${{ matrix.check }})
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [doctests, storage-bench, provider]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo cache (dependencies and their build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Doctests reuse the test build. The bench checks the same CI profile as Clippy.
+          # The downstream fixture builds its own workspace in the default debug profile.
+          shared-key: ${{ matrix.check == 'doctests' && 'rust' || matrix.check == 'storage-bench' && 'rust-checks' || 'rust-provider' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.check == 'provider' }}
+
+      - name: Doctests
+        if: matrix.check == 'doctests'
+        run: cargo test --profile ci --workspace --doc --locked
+
+      - name: Check storage-bench when its dependencies change
+        if: matrix.check == 'storage-bench'
+        env:
+          PICKET_STORAGE_BENCH_CHANGED_FILES: ${{ needs.changes.outputs.rust_files }}
+        run: python3 scripts/check-storage-bench.py
+
+      - name: Build the locked downstream provider workspace when affected
+        if: matrix.check == 'provider'
+        env:
+          PICKET_PROVIDER_CHANGED_FILES: ${{ needs.changes.outputs.rust_files }}
+        run: scripts/check-provider-workspace.sh
+
+  rust-test-build:
+    name: Build x86_64 test binaries
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.workload_smoke == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      archive: ${{ steps.archive.outputs.artifact-id }}
+      core: ${{ steps.core.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Restore Rust test dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Reuse the original Rust job's cache. Only a full test build populates it.
+          shared-key: rust
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.changes.outputs.rust == 'true' }}
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        if: needs.changes.outputs.rust == 'true'
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Compile and archive the x86_64 test suite
+        id: build-tests
+        if: needs.changes.outputs.rust == 'true'
+        run: scripts/ci-rust-tests.sh archive --archive-file "$RUNNER_TEMP/rust-tests.tar.zst"
+
+      - name: Upload the test archive
+        if: needs.changes.outputs.rust == 'true'
+        id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rust-tests-x86_64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rust-tests.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build core for a workload-only smoke test
+        id: build-core
+        if: needs.changes.outputs.rust != 'true'
+        run: cargo build --profile ci --locked -p picket-core --bin picket-core
+
+      - name: Upload core for the workload smoke test
+        if: >-
+          !cancelled() && needs.changes.outputs.workload_smoke == 'true' &&
+          (steps.build-tests.outcome == 'success' || steps.build-core.outcome == 'success')
+        id: core
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workload-core-x86_64-${{ github.run_attempt }}
+          path: target/ci/picket-core
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 30
+
+  rust-tests:
+    name: Rust tests (x86_64, shard ${{ matrix.shard }})
+    needs: [changes, rust-test-build]
+    # A later workload upload can fail after the Rust test archive is available.
+    if: >-
+      !cancelled() && needs.changes.outputs.rust == 'true' &&
+      (needs.rust-test-build.result == 'success' || needs.rust-test-build.outputs.archive != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Download the compiled test suite
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.rust-test-build.outputs.archive }}
+          path: ${{ runner.temp }}/rust-tests
+
+      # Core integration tests start the binary at its build-time CARGO_BIN_EXE path.
+      - name: Run archived tests
+        env:
+          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
+        run: >-
+          cargo-nextest nextest run --profile ci --partition "$PARTITION"
+          --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst"
+          --extract-to "$GITHUB_WORKSPACE"
+
+  edge-arm64:
+    name: ${{ needs.changes.outputs.oracle == 'true' && needs.changes.outputs.edge != 'true' && 'Go oracle parity (arm64)' || 'Edge tests (arm64)' }}
+    needs: changes
+    if: needs.changes.outputs.edge == 'true' || needs.changes.outputs.oracle == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo cache (dependencies and their build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          # Only a full edge build should populate the shared arm64 dependency cache.
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.changes.outputs.edge == 'true' }}
+
+      # The full edge suite already runs this test when an edge input also changed.
+      - name: Check Go oracle parity baseline
+        if: needs.changes.outputs.edge != 'true'
+        run: cargo test --profile ci --locked -p picket-rules --test parity_baseline
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        if: needs.changes.outputs.edge == 'true'
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Edge-side tests on aarch64
+        id: edge-tests
+        if: needs.changes.outputs.edge == 'true'
+        run: |
+          set -f
+          packages=""
+          for package in $EDGE_PACKAGES; do packages="$packages --package $package"; done
+          # shellcheck disable=SC2086 # one word per flag
+          cargo nextest run --profile ci --cargo-profile ci --locked $packages
+
+      # Reuse the test build to check allocations on paths excluded by reporting and publish
+      # the on/off timings in the ARM job log. Shared-runner timings have no pass threshold.
+      - name: Check waterfall allocations on arm64 (unoptimized CI timings)
+        if: ${{ !cancelled() && steps.edge-tests.outcome != 'skipped' }}
+        run: cargo test --profile ci --locked -p picket-edge --test alloc waterfall_capture_cost -- --ignored --nocapture
+
+      # The run above skips the helper's real-kernel test (opt-in). This runs it against the
+      # runner's kernel once per iptables backend and fails unless each run completed (#199).
+      - name: Helper real-kernel tests (legacy and nft iptables)
+        if: needs.changes.outputs.edge == 'true'
+        env:
+          CARGO_PROFILE: ci
+        run: scripts/helper-kernel-tests.sh legacy nft
+
+  edge-aarch64:
+    name: Edge aarch64 cross-build
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ZIG_VERSION: 0.16.0
+      ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+      CARGO_ZIGBUILD_VERSION: 0.24.1
+      PICKET_RELEASE_PUB: ${{ vars.RELEASE_PUB }}
+      # A PR warns (never fails) when an edge binary grows by more than this against main.
+      EDGE_SIZE_WARN_PERCENT: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Cache zig and cargo-zigbuild
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.local/zig-${{ env.ZIG_VERSION }}
+            ~/.local/cargo-zigbuild-${{ env.CARGO_ZIGBUILD_VERSION }}
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}-cargo-zigbuild-${{ env.CARGO_ZIGBUILD_VERSION }}-${{ hashFiles('scripts/install-ci-tool.sh') }}
+
+      - name: Install pinned Rust, aarch64 and llvm-objdump
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup target add aarch64-unknown-linux-gnu
+          rustup component add llvm-tools
+
+      - name: Pruned ARM dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: edge-aarch64-zig-${{ env.ZIG_VERSION }}-zigbuild-${{ env.CARGO_ZIGBUILD_VERSION }}-${{ hashFiles('scripts/check-edge-aarch64.sh') }}
+          cache-bin: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install zig (pinned, SHA-256 checked)
+        run: |
+          dir="$HOME/.local/zig-$ZIG_VERSION"
+          if [ ! -x "$dir/zig" ]; then
+            tarball="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            tmp="$(mktemp -d)"
+            # Zig's community mirrors first (ziglang.org itself is slow from here); the pinned
+            # SHA-256 checks whichever source answers.
+            for url in \
+              "https://pkg.alexrp.com/zig/$tarball" \
+              "https://pkg.hexops.org/zig/$tarball" \
+              "https://zig.linus.dev/zig/$tarball" \
+              "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
+              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --retry 2 -o "$tmp/$tarball" "$url" \
+                && echo "$ZIG_SHA256  $tmp/$tarball" | sha256sum -c --quiet -; then
+                break
+              fi
+              rm -f "$tmp/$tarball"
+            done
+            if [ ! -f "$tmp/$tarball" ]; then
+              echo "no source gave a zig $ZIG_VERSION tarball matching ZIG_SHA256" >&2
+              exit 1
+            fi
+            mkdir -p "$dir"
+            tar -xJf "$tmp/$tarball" -C "$dir" --strip-components=1
+            rm -rf "$tmp"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Install cargo-zigbuild (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-zigbuild
+
+      - name: Edge binaries for aarch64, glibc floor 2.41 (build-and-test.md §3)
+        run: scripts/check-edge-aarch64.sh
+
+      - name: Edge binary sizes
+        run: |
+          out=target/aarch64-unknown-linux-gnu/release
+          for binary in picket-edge picket-edge-helper picket-edge-update; do
+            echo "$binary $(stat -c %s "$out/$binary")"
+          done | tee edge-binary-sizes.txt
+
+      - name: Edge binary sizes on main
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: edge-binary-sizes-main/sizes.txt
+          key: edge-binary-sizes-${{ github.event.pull_request.base.sha }}
+          restore-keys: edge-binary-sizes-
+
+      - name: Compare edge binary sizes with main (warns, never fails)
+        if: github.event_name == 'pull_request'
+        run: |
+          main=edge-binary-sizes-main/sizes.txt
+          if [ ! -f "$main" ]; then
+            echo "No edge binary sizes from main yet." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo '| Edge binary | main (bytes) | this PR (bytes) | change |'
+            echo '|---|---:|---:|---:|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r binary size; do
+            old=$(awk -v b="$binary" '$1 == b { print $2 }' "$main")
+            if [ -z "$old" ]; then
+              echo "| $binary | | $size | new |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            delta=$((size - old))
+            percent=$(awk -v d="$delta" -v o="$old" 'BEGIN { printf "%+.2f", 100 * d / o }')
+            echo "| $binary | $old | $size | $delta ($percent %) |" >> "$GITHUB_STEP_SUMMARY"
+            if awk -v d="$delta" -v o="$old" -v w="$EDGE_SIZE_WARN_PERCENT" 'BEGIN { exit !(100 * d / o > w) }'; then
+              echo "::warning title=Edge binary size::$binary grew by $delta bytes ($percent %) against main, over $EDGE_SIZE_WARN_PERCENT %"
+            fi
+          done < edge-binary-sizes.txt
+
+      - name: Keep these sizes for PRs to compare against
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p edge-binary-sizes-main
+          cp edge-binary-sizes.txt edge-binary-sizes-main/sizes.txt
+
+      - name: Save the edge binary sizes
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: edge-binary-sizes-main/sizes.txt
+          key: edge-binary-sizes-${{ github.sha }}
+
+  deny:
+    name: cargo deny
+    needs: changes
+    if: needs.changes.outputs.deny == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_DENY_VERSION: 0.22.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo-deny
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.local/cargo-deny-${{ env.CARGO_DENY_VERSION }}
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_DENY_VERSION }}-${{ hashFiles('scripts/install-ci-tool.sh') }}
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo downloads cache (no build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-deny (pinned prebuilt)
+        id: install-deny
+        run: scripts/install-ci-tool.sh cargo-deny
+
+      - name: cargo deny
+        run: scripts/check-deny.sh
+
+      - name: Updater allowlist guard tests (empty, commented-out and missing lists)
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest scripts/test_check_updater_deps.py -v
+
+      # Also when the workspace-wide check fails (an unrelated advisory must not hide this one).
+      - name: Updater dependency allowlist (build-and-test.md §4)
+        if: ${{ !cancelled() && steps.install-deny.outcome == 'success' }}
+        run: scripts/check-updater-deps.sh
+
+  # Change-triggered fuzzing (#159, decision 0011): the canary proves the coverage flags work;
+  # each workspace the change reaches is built instrumented, and each of its targets replays its
+  # committed corpus and the nightly one (fuzz.yml), then runs a fixed number of mutations from
+  # seed 1. Workspaces the change doesn't reach are listed as left to the nightly campaign.
+  fuzz:
+    name: Fuzz workspaces (${{ matrix.group }})
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    # PRs and warm main runs split the build. Only the combined job seeds a compiled cache.
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.changes.outputs.fuzz_parallel == 'true' && '["core","edge","other"]' || '["all"]') }}
+    timeout-minutes: 180
+    env:
+      # One target directory: the workspaces share most of their crates.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/fuzz
+    # bash with pipefail: a failing script piped into tee or tr fails its step.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: rustfmt (cargo fmt doesn't reach the fuzz workspaces)
+        if: (matrix.group == 'all' || matrix.group == 'other')
+        run: find fuzz -name '*.rs' -exec rustfmt --edition 2024 --check {} +
+
+      - name: Cargo downloads cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            fuzz/bundle
+            fuzz/canary
+            fuzz/core
+            fuzz/download
+            fuzz/edge
+            fuzz/helper
+            fuzz/lookup
+            fuzz/rules
+            fuzz/update
+            fuzz/wire
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && (matrix.group == 'all' || matrix.group == 'other') }}
+
+      - name: Workspaces this change reaches
+        id: affected
+        env:
+          GROUP: ${{ matrix.group }}
+          EVENT: ${{ github.event_name }}
+          FUZZ_FILES: ${{ needs.changes.outputs.fuzz_files }}
+          CACHE_PREFIX: ${{ needs.changes.outputs.fuzz_cache_prefix }}
+        run: |
+          # PRs and pushes: by the changed paths. Weekly and manual runs: every workspace.
+          list=-
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
+            list="$RUNNER_TEMP/changed.txt"
+            printf '%s' "${FUZZ_FILES:-[]}" | jq -r '.[]' > "$list"
+          fi
+          affected=$(scripts/fuzz.sh affected "$list")
+          all=$(scripts/fuzz.sh workspaces)
+          selected=()
+          skipped=()
+          for ws in $all; do
+            case "$ws" in
+              core|edge) group=$ws ;;
+              *) group=other ;;
+            esac
+            [[ $GROUP == all || $GROUP == "$group" ]] || continue
+            if grep -Fxq "$ws" <<< "$affected"; then selected+=("$ws"); else skipped+=("$ws"); fi
+          done
+          # Verify the instrumentation on each runner that will exercise targets.
+          canary=false
+          if (( ${#selected[@]} > 0 )); then
+            canary=true
+          elif [[ -z $affected && ( $GROUP == all || $GROUP == other ) ]]; then
+            if [[ $list == - ]] || grep -q '^fuzz/canary/' "$list"; then canary=true; fi
+          fi
+          scope=partial
+          if [[ $GROUP == all && ${#selected[@]} -gt 0 && ${#skipped[@]} -eq 0 ]]; then scope=all; fi
+          {
+            echo "canary=$canary"
+            echo "workspaces=${selected[*]}"
+            echo "cache_prefix=$CACHE_PREFIX"
+            echo "cache_save_key=$CACHE_PREFIX-$scope"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "Fuzz workspaces selected for $GROUP: ${selected[*]:-none}"
+            echo
+            echo "Unaffected workspaces in this group: ${skipped[*]:-none}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore compiled fuzz dependencies
+        id: fuzz-build-cache
+        if: steps.affected.outputs.canary == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz
+          key: ${{ steps.affected.outputs.cache_prefix }}-all
+          restore-keys: |
+            ${{ steps.affected.outputs.cache_prefix }}-partial
+            fuzz-deps-v2-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Nightly corpora (restore only)
+        if: steps.affected.outputs.workspaces != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz-out/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - name: Canary (the planted crash must be found)
+        if: steps.affected.outputs.canary == 'true'
+        run: scripts/fuzz.sh canary
+
+      - name: Build the affected workspaces instrumented
+        if: steps.affected.outputs.workspaces != ''
+        env:
+          WORKSPACES: ${{ steps.affected.outputs.workspaces }}
+        run: |
+          # shellcheck disable=SC2086 # one word per workspace
+          scripts/fuzz.sh build $WORKSPACES
+
+      - name: Replay the corpora and run each target briefly
+        if: steps.affected.outputs.workspaces != ''
+        env:
+          WORKSPACES: ${{ steps.affected.outputs.workspaces }}
+        run: |
+          # shellcheck disable=SC2086 # one word per workspace
+          scripts/fuzz.sh check $WORKSPACES
+
+      - name: Targets run
+        if: ${{ !cancelled() && steps.affected.outputs.workspaces != '' }}
+        run: |
+          [ -f target/fuzz-out/results.tsv ] || { echo "No target ran." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          scripts/fuzz.sh report target/fuzz-out/results.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Fuzz lockfiles against Cargo.lock (warns)
+        if: ${{ !cancelled() && (matrix.group == 'all' || matrix.group == 'other') }}
+        run: scripts/fuzz.sh lockcheck
+
+      - name: Prune local crates from the shared fuzz target
+        id: prune-fuzz-build-cache
+        if: >-
+          matrix.group == 'all' &&
+          steps.affected.outputs.workspaces != '' &&
+          steps.fuzz-build-cache.outputs.cache-hit != 'true' &&
+          steps.fuzz-build-cache.outputs.cache-matched-key != steps.affected.outputs.cache_save_key &&
+          github.ref == 'refs/heads/main'
+        run: scripts/fuzz.sh prune-cache
+
+      - name: Save compiled fuzz dependencies from main
+        if: steps.prune-fuzz-build-cache.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz
+          key: ${{ steps.affected.outputs.cache_save_key }}
+
+      - name: Keep the failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-failures-${{ matrix.group }}
+          path: target/fuzz-out/artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  workload:
+    name: Workload harness
+    needs: [changes, rust-test-build]
+    # Workload edits outside the smoke test can skip the core build.
+    if: >-
+      !cancelled() && needs.changes.result == 'success' &&
+      (needs.changes.outputs.workload == 'true' ||
+      (needs.changes.outputs.workload_smoke == 'true' && needs.changes.outputs.full == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tools/workload
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: rustfmt
+        if: needs.changes.outputs.workload == 'true'
+        run: cargo fmt --check
+
+      - name: Cargo cache (dependencies and their build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/workload
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.changes.outputs.workload == 'true' }}
+
+      - name: cargo clippy
+        if: needs.changes.outputs.workload == 'true'
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        if: needs.changes.outputs.workload == 'true'
+        run: cargo test --profile ci --locked
+
+      # The build baseline.sh and the README's runs use.
+      - name: Release build
+        if: needs.changes.outputs.workload == 'true'
+        run: cargo build --release --locked
+
+      - name: Download core for the workload smoke test
+        id: fetch-core
+        if: >-
+          !cancelled() && needs.changes.outputs.workload_smoke == 'true' &&
+          (needs.rust-test-build.result == 'success' || needs.rust-test-build.outputs.core != '')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.rust-test-build.outputs.core }}
+          path: ${{ runner.temp }}/workload-core
+
+      - name: Workload harness core API smoke test
+        if: ${{ !cancelled() && steps.fetch-core.outcome == 'success' }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/tools/workload/target
+          PICKET_CORE_BIN: ${{ runner.temp }}/workload-core/picket-core
+        run: |
+          chmod +x "$PICKET_CORE_BIN"
+          ../../scripts/check-workload-smoke.sh
+
+  ui:
+    name: UI
+    needs: changes
+    if: needs.changes.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Pinned Node and npm cache
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: UI lint, typecheck, build and tests
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+          # The API types are openapi-typescript's output for the committed document, which core's
+          # unit test keeps equal to the code's (#145).
+          npm run gen:api
+          git diff --exit-code -- src/api/schema.d.ts || {
+            echo "::error file=ui/src/api/schema.d.ts::not generated from src/api/openapi.json: run ui/scripts/update-openapi.sh"
+            exit 1
+          }
+          npm run lint
+          npm run build
+          npm test
+
+  browser-extension:
+    name: Browser extension
+    needs: changes
+    if: needs.changes.outputs.browser_extension == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+      options: --ipc=host
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Pinned Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+
+      - name: Cache npm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.npm
+          key: browser-extension-npm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.node-version') }}-${{ hashFiles('browser-extension/package-lock.json') }}
+
+      - name: Browser extension build, lint, test and reproducible packages
+        working-directory: browser-extension
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          npm run lint
+          npm test
+          npm run package
+          first="$(mktemp -d)"
+          cp dist/*.sha256 "$first/"
+          rm -rf dist
+          npm run package
+          for f in "$first"/*.sha256; do cmp "$f" "dist/$(basename "$f")"; done
+
+      - name: Real-browser tests (Chromium and Firefox)
+        working-directory: browser-extension
+        run: |
+          # The tests make their certificates with the openssl CLI.
+          command -v openssl >/dev/null || { apt-get update && apt-get install -y --no-install-recommends openssl; }
+          # The image must hold the browsers this @playwright/test expects (its tag follows the
+          # version; test/ci.test.ts checks the two match).
+          node -e "const { chromium, firefox } = require('@playwright/test'); const fs = require('node:fs'); for (const b of [chromium, firefox]) { if (!fs.existsSync(b.executablePath())) { console.error('the image has no ' + b.executablePath() + ': its tag does not match @playwright/test'); process.exit(1); } }"
+          # GitHub Actions container jobs run as root with HOME=/github/home (owned by pwuser),
+          # which Firefox refuses unless HOME is owned by the current user.
+          HOME=/root npm run test:browser -- --project=chromium --project=firefox
+
+      - name: Keep the test results of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: browser-extension-test-results
+          path: browser-extension/test-results/
+          retention-days: 7
+
+  container:
+    name: Core container smoke test
+    needs: changes
+    if: needs.changes.outputs.container == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build and exercise the container entrypoint
+        run: scripts/check-container.sh
+
+  dependency-review:
+    name: Review dependency changes
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.deps == 'true'
+    runs-on: ubuntu-slim  # one API-backed action
+    timeout-minutes: 10
+    steps:
+      - name: Check for newly introduced vulnerabilities
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime, development, unknown
+          license-check: false
+          comment-summary-in-pr: never
+
+  # CodeQL publishes from main. The weekly run scans every scope.
+  # An explicit status check lets CodeQL run after a lint failure. CI still reports the failure.
+  codeql-rust:
+    name: CodeQL (rust)
+    needs: changes
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'schedule' || needs.changes.outputs.codeql_rust == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # CodeQL reads the workflow run's details
+      security-events: write  # uploads the analysis to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: rust
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+
+      - name: Analyze and upload results
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:rust
+
+  codeql-js:
+    name: CodeQL (javascript-typescript)
+    needs: changes
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'schedule' || needs.changes.outputs.codeql_js == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # CodeQL reads the workflow run's details
+      security-events: write  # uploads the analysis to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: javascript-typescript
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+
+      - name: Analyze and upload results
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:javascript-typescript
+
+  # Scan the harnesses on main when their scan configuration changes, weekly, and on demand.
+  codeql-fuzz:
+    name: CodeQL (rust, fuzz workspaces)
+    needs: changes
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'schedule' || needs.changes.outputs.codeql_fuzz == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # CodeQL reads the workflow run's details
+      security-events: write  # uploads the analysis to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: rust
+          build-mode: none
+          config-file: ./.github/codeql/codeql-fuzz-config.yml
+
+      - name: Analyze and upload results
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:rust/fuzz
+
+  # The one check to require in branch protection. It fails if change selection failed or a
+  # selected job didn't pass; unselected jobs skip, which passes. CodeQL isn't part of it.
+  ci:
+    # Draft PRs and scoped dispatches publish their own check names.
+    name: ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'Draft CI' || (github.event_name == 'workflow_dispatch' && inputs.jobs != 'all') && 'Partial CI' || 'CI' }}
+    needs:
+      - changes
+      - shell-lint
+      - rust
+      - rust-independent
+      - rust-test-build
+      - rust-tests
+      - edge-arm64
+      - edge-aarch64
+      - deny
+      - fuzz
+      - workload
+      - ui
+      - browser-extension
+      - container
+      - dependency-review
+    if: always()
+    runs-on: ubuntu-slim  # jq over the jobs' results
+    timeout-minutes: 5
+    steps:
+      - name: Require the selected jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e '.changes.result == "success"
+            and ([.[].result] | all(. == "success" or . == "skipped"))' >/dev/null

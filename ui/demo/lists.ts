@@ -1,0 +1,349 @@
+// The demo's stand-in for what the Lists pages read and write beyond bundles (DESIGN §10): two
+// feed providers with their status, checks and file listing, new feeds waiting for a review,
+// files that got no feed, a held update with its history, and the writes the review makes
+// (a feed turned off or deleted, a provider save that deletes several feeds), answered the way
+// core answers them.
+import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
+import { hex, iso, type DemoState } from "./seed";
+
+interface Answer {
+  status: number;
+  body: unknown;
+}
+
+const ok = (body: unknown): Answer => ({ status: 200, body });
+const page = <T>(items: T[]) => ({ items, next_cursor: null });
+const notFound = (what: string): Answer => ({ status: 404, body: { error: { code: "not_found", message: `no such ${what}` } } });
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+
+interface Lists {
+  providers: FeedProviderDef[];
+  /** Every file each provider's source holds. */
+  listing: Record<string, string[]>;
+  /** When "Check now" was last asked, per provider: the check runs for a few seconds. */
+  checkAt: Record<string, number>;
+  /** How an admin ended a feed's held update (API-NEEDS A-7): accepted or discarded, and when. */
+  ended: Record<string, { how: "accepted" | "discarded"; at: number }>;
+}
+
+const state = new WeakMap<DemoState, Lists>();
+
+function listsOf(s: DemoState): Lists {
+  let l = state.get(s);
+  if (l) return l;
+  const template = (s.fixtures["/feed-providers/hagezi"] ?? {}) as FeedProviderDef;
+  const mine = s.feeds.filter((f) => f.provider === "hagezi");
+  l = {
+    providers: [
+      { ...template, id: "hagezi", name: "HaGeZi", enabled: true, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
+      { ...template, id: "oisd-big", name: "OISD big", module: "http", enabled: true, config: { url: "https://big.oisd.nl/" }, files: [{ match: "response", feed: { format: "adblock" } }], exclude: [], trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m" } } as FeedProviderDef,
+    ],
+    listing: {
+      hagezi: [
+        "README.md",
+        "LICENSE",
+        ...mine.map((f) => f.file ?? ""),
+        "adblock/doh.txt",
+        "adblock/gambling.txt",
+        "adblock/legacy-2023.txt",
+        "adblock/native.apple.txt",
+        "adblock/native.winoffice.txt",
+        ...["doh", "gambling", "light", "pro", "tif", "ultimate"].map((n) => `hosts/${n}.txt`),
+        ...["light", "pro", "tif"].map((n) => `wildcard/${n}-onlydomains.txt`),
+        "docs/sources/overview.md",
+      ],
+    },
+    checkAt: {},
+    ended: {},
+  };
+  state.set(s, l);
+  return l;
+}
+
+/** A pattern of `files` or `exclude` (modules/download/glob.rs): `*` within a folder, `**` across folders. */
+function glob(pattern: string): RegExp {
+  const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const body = pattern
+    .split(/(\\.|\*\*|\*)/)
+    .map((part) => (part === "**" ? ".*" : part === "*" ? "[^/]*" : /^\\.$/.test(part) ? literal(part.slice(1)) : literal(part)))
+    .join("");
+  return new RegExp(`^${body}$`);
+}
+
+/** Whether the provider's `files` select the file and no `exclude` entry takes it out. */
+function selects(p: FeedProviderDef, file: string): boolean {
+  const any = (patterns: string[]) => patterns.some((x) => glob(x).test(file));
+  return any((p.files ?? []).map((f) => f.match ?? "")) && !any(p.exclude ?? []);
+}
+
+const inBundle = (s: DemoState, feed: string) => s.bundles.some((b) => (b.def.feeds ?? []).some((f) => f.feed === feed));
+const pending = (s: DemoState) => s.feeds.filter((f) => f.provider && f.enabled !== false && !inBundle(s, f.id ?? ""));
+
+/** Core resolves a new feed's alert once the feed is in a bundle, off or gone (feeds/select.rs `resolve_reviewed`). */
+function reconcile(s: DemoState) {
+  const waiting = new Set(pending(s).map((f) => f.id));
+  s.alerts = s.alerts.map((a) => (a.kind === "feed_added" && a.feed && a.state === "open" && !waiting.has(a.feed) ? ({ ...a, state: "resolved" } as Alert) : a));
+}
+
+function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number) {
+  const template = (s.fixtures["/feed-providers/hagezi/status"] ?? {}) as Record<string, unknown>;
+  const checking = now - (l.checkAt[p.id ?? ""] ?? 0) < 6_000;
+  const lists = p.module === "github";
+  return {
+    ...template,
+    provider: p.id,
+    name: p.name,
+    module: p.module,
+    enabled: p.enabled !== false,
+    trigger: p.trigger?.kind ?? "dynamic",
+    feeds: s.feeds.filter((f) => f.provider === p.id).map((f) => f.id),
+    checking,
+    checks_24h: lists ? 41 : 4,
+    failures_24h: lists ? 2 : 0,
+    failing_since: null,
+    last_check: iso(checking ? now : now - 22 * MIN),
+    last_ok: iso(now - 22 * MIN),
+    next_check: iso(now + 13 * MIN),
+    k: lists ? 2 : null,
+    listing: lists ? { files: l.listing[p.id ?? ""]?.length ?? 0, whole: true } : null,
+    listing_incomplete: false,
+    paused_until: null,
+  };
+}
+
+/** The provider's checks: about one every 35 minutes for three days, two of them failed. */
+function checks(now: number) {
+  return Array.from({ length: 120 }, (_, i) => {
+    const failed = i === 7 || i === 8;
+    return { id: 500 - i, t: iso(now - 22 * MIN - i * 35 * MIN), cause: i === 3 ? "check_now" : "trigger", ok: !failed, duration_ms: failed ? 30_000 : 380 + ((i * 37) % 240), error: failed ? "github: 503 Service Unavailable" : null };
+  });
+}
+
+/** core's listing: a folder's folders and files (`delimiter=/`), or a search of every path. */
+function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams) {
+  const files = [...(l.listing[p.id ?? ""] ?? [])].sort();
+  const feedOf = (file: string) => s.feeds.find((f) => f.provider === p.id && f.file === file)?.id ?? null;
+  const row = (file: string) => ({ file, selected: selects(p, file), feed: feedOf(file) });
+  const summary = files.length ? { files: files.length, whole: true } : null;
+  const needle = q.get("q")?.toLowerCase();
+  if (needle) return { prefixes: [], items: files.filter((f) => f.toLowerCase().includes(needle)).map(row), next_cursor: null, listing: summary };
+  const prefix = q.get("prefix") ?? "";
+  const prefixes = new Map<string, { prefix: string; files: number; feeds: number }>();
+  const items = [];
+  for (const f of files) {
+    if (!f.startsWith(prefix)) continue;
+    const slash = f.indexOf("/", prefix.length);
+    if (slash < 0) {
+      items.push(row(f));
+      continue;
+    }
+    const key = f.slice(0, slash + 1);
+    const at = prefixes.get(key) ?? { prefix: key, files: 0, feeds: 0 };
+    at.files += 1;
+    at.feeds += feedOf(f) ? 1 : 0;
+    prefixes.set(key, at);
+  }
+  return { prefixes: [...prefixes.values()], items, next_cursor: null, listing: summary };
+}
+
+/** A seeded feed's status and updates: HaGeZi Pro has an update held by the change limit, until an admin accepts or discards it. */
+function feedStatus(s: DemoState, l: Lists, f: FeedDef, now: number) {
+  const template = (s.fixtures["/feeds/manual-block/status"] ?? {}) as Record<string, unknown> & { latest_run?: Record<string, unknown> };
+  const held = f.id === "hagezi-pro";
+  const total = { browser: 0, dns: f.provider ? 184_000 : 240, ip: 0 };
+  const parse = (kept: number) => ({ ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries: { browser: 0, dns: kept, ip: 0 } });
+  const applied = { ...template.latest_run, parse: parse(total.dns), id: 11, feed_id: f.id, status: "accepted", gate: null, error: null, source_run: null, total, added: { browser: 0, dns: 310, ip: 0 }, removed: { browser: 0, dns: 120, ip: 0 }, downloaded_at: iso(now - 26 * HOUR), confirmed_at: iso(now - 3 * HOUR), updated_at: iso(now - 26 * HOUR) };
+  const heldRun = { ...applied, parse: parse(114_470), id: 12, status: "held", gate: "change_ratio", error: "70310 dns changes (+390 −69920) against 184000 entries, over the limit of 36800", added: { browser: 0, dns: 390, ip: 0 }, removed: { browser: 0, dns: 69_920, ip: 0 }, total: { browser: 0, dns: 114_470, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
+  const ended = l.ended[f.id ?? ""];
+  const resolution = ended ? { how: ended.how, by: "admin", run: ended.how === "accepted" ? 13 : 12, at: iso(ended.at) } : null;
+  const accepted = ended?.how === "accepted" ? [{ ...heldRun, id: 13, status: "accepted", gate: null, error: null, source_run: 12, resolution, updated_at: iso(ended.at) }] : [];
+  const runs = held ? [...accepted, { ...heldRun, resolution }, applied] : [applied];
+  const pending =
+    held && !ended
+      ? {
+          run: 12,
+          status: "held",
+          gate: "change_ratio",
+          reason: heldRun.error,
+          since: heldRun.downloaded_at,
+          downloaded_at: heldRun.downloaded_at,
+          blob: hex("hagezi-pro-12"),
+          changes: [{ rule_type: "dns", added: 390, removed: 69_920, previous: 184_000, limit: 36_800 }],
+          in_use: { run: 11, at: applied.confirmed_at, total },
+          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - 2 * HOUR + 24 * HOUR), explanation: "" },
+          actions: ["accept", "discard", "check_now"],
+          accept: null,
+          regate_queued: false,
+          last_judged: null,
+        }
+      : null;
+  return {
+    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, pending_update: pending, latest_run: runs[0], totals: total, last_change: iso(now - 26 * HOUR), last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: 41, failures_24h: 2, changes_7d: 5 },
+    runs,
+  };
+}
+
+/**
+ * Whether each safety check ran (`BundleDetail.safety_checks`, API-NEEDS A-42): a block bundle
+ * is checked against warn-common for its feeds that name it, and against each allow bundle a
+ * profile uses beside it, each at the block bundle's newest build. `id`: a block bundle gives
+ * its pairs, a reference or allow bundle the pairs it is in.
+ */
+export function safetyChecks(s: DemoState, id: string) {
+  const own = s.bundles.find((b) => b.def.id === id);
+  if (!own) return [];
+  const warnOn = (feed: string) => {
+    const f = s.feeds.find((x) => x.id === feed);
+    return f ? (f.safety_check_against ?? (f.category === "security" ? ["warn-common"] : [])) : [];
+  };
+  const pairs = s.bundles
+    .filter((b) => (b.def.purpose ?? "block") === "block")
+    .flatMap((b) => {
+      const block = b.def.id ?? "";
+      const feeds = (b.def.feeds ?? []).map((f) => f.feed ?? "");
+      const checked = { state: "checked", checked_at: iso(b.builtAt), limit: 2_000_000, pending: null, reason: null, over: null };
+      const warn = feeds.filter((f) => warnOn(f).includes("warn-common"));
+      const allow = [...new Set(s.profiles.filter((p) => (p.block ?? []).includes(block)).flatMap((p) => p.allow ?? []))].sort();
+      return [
+        ...(warn.length ? [{ ...checked, bundle: block, reference: "warn-common", kind: "warn", feeds: warn, names: 31 }] : []),
+        ...allow.map((a) => ({ ...checked, bundle: block, reference: a, kind: "allow", feeds, names: 12 })),
+      ];
+    });
+  return pairs.filter((p) => ((own.def.purpose ?? "block") === "block" ? p.bundle === id : p.reference === id));
+}
+
+/**
+ * The safety findings of the demo: three entries of HaGeZi feeds in Common blocks that are also on
+ * the reference list (they still block), and one an allow bundle overrides.
+ */
+function findings(s: DemoState, now: number) {
+  const row = (id: number, kind: "warn" | "allow", value: string, feed: string, by_bundle: string, by_feed: string, agoH: number) => ({
+    id,
+    kind,
+    value,
+    raw: `||${value}^`,
+    feed,
+    bundle: "block-common",
+    by_bundle,
+    by_feed,
+    status: "open",
+    first_seen: iso(now - agoH * HOUR),
+    last_seen: iso(now - 5 * HOUR),
+  });
+  const inCommon = (feed: string) => s.bundles.some((b) => b.def.id === "block-common" && (b.def.feeds ?? []).some((f) => f.feed === feed));
+  return [
+    row(41, "warn", "connectivitycheck.gstatic.com", "hagezi-tif", "warn-common", "manual-warn", 5),
+    row(42, "warn", "time.apple.com", "hagezi-light", "warn-common", "manual-warn", 29),
+    row(43, "warn", "ocsp.digicert.com", "hagezi-light", "warn-common", "manual-warn", 53),
+    row(44, "allow", "cdn.example.net", "hagezi-light", "allow-common", "manual-allow", 77),
+  ].filter((r) => inCommon(r.feed));
+}
+
+export function lists(s: DemoState, method: string, path: string, seg: string[], q: URLSearchParams, body: unknown, now: number, publish: () => void): Answer | null {
+  const l = listsOf(s);
+  // A bundle save may have taken a new feed in: its alert is resolved by then.
+  reconcile(s);
+  const provider = seg[0] === "feed-providers" && seg.length >= 2 ? l.providers.find((p) => p.id === seg[1]) : undefined;
+  if (method === "GET") {
+    if (path === "/safety-findings") {
+      // A feed is checked against the bundles its `safety_check_against` names; unset, a security feed's category gives warn-common.
+      const mine = s.feeds.filter((f) => (f.safety_check_against ?? (f.category === "security" ? ["warn-common"] : [])).includes("warn-common")).map((f) => f.id ?? "");
+      const open = findings(s, now).filter((r) => r.kind === "warn").length;
+      return ok((s.fixtures["/safety-findings"] as { bundle: string }[]).map((w) => (w.bundle === "warn-common" ? { ...w, checked_feeds: mine, open_findings: open } : w)));
+    }
+    if (seg[0] === "bundles" && seg[2] === "safety-findings" && s.bundles.some((b) => b.def.id === seg[1])) {
+      const rows = findings(s, now).filter((r) => r.bundle === seg[1] || r.by_bundle === seg[1]);
+      const kind = q.get("kind");
+      const counts = { warn: rows.filter((r) => r.kind === "warn").length, allow: rows.filter((r) => r.kind === "allow").length, complete: true };
+      return ok({ alerts: [], counts, findings: page(kind ? rows.filter((r) => r.kind === kind) : rows) });
+    }
+    if (path === "/feed-providers") return ok(page(l.providers));
+    if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
+    if (path === "/feed-providers-review") {
+      const since = (id?: string) => s.alerts.find((a) => a.kind === "feed_added" && a.feed === id)?.first_seen ?? iso(now - 9 * HOUR);
+      return ok(pending(s).map((f, i) => ({ feed: f.id, name: f.name, alert: 100 + i, provider: f.provider, file: f.file, since: since(f.id) })));
+    }
+    if (seg[0] === "feed-providers" && seg.length >= 2) {
+      if (!provider) return notFound("feed provider");
+      if (seg.length === 2) return ok(provider);
+      if (seg[2] === "status") return ok(providerStatus(s, l, provider, now));
+      if (seg[2] === "checks") return ok(page(provider.id === "hagezi" ? checks(now) : checks(now).slice(0, 12).map((c) => ({ ...c, ok: true, error: null, duration_ms: 610 }))));
+      if (seg[2] === "listing") return ok(listing(s, l, provider, q));
+      return null;
+    }
+    if (seg[0] === "feeds" && seg.length >= 3 && (seg[2] === "status" || seg[2] === "runs")) {
+      const f = s.feeds.find((x) => x.id === seg[1]);
+      if (!f || !f.provider) return null;
+      const view = feedStatus(s, l, f, now);
+      if (seg[2] === "status") return ok(view.status);
+      if (seg.length === 3) return ok(page(view.runs));
+      const run = view.runs.find((r) => String(r.id) === seg[3]);
+      return run ? ok({ run, policy_drops: [] }) : notFound("update");
+    }
+    return null;
+  }
+  if (seg[0] === "feeds" && seg.length === 2 && (method === "PUT" || method === "DELETE")) {
+    const i = s.feeds.findIndex((f) => f.id === seg[1]);
+    if (i < 0) return notFound("feed");
+    const f = s.feeds[i];
+    if (method === "PUT") {
+      s.feeds[i] = { ...(body as FeedDef), id: f.id };
+      reconcile(s);
+      publish();
+      return ok({ id: f.id, entity: s.feeds[i], warnings: [] });
+    }
+    if (f.system) return { status: 403, body: { error: { code: "forbidden", message: `feed "${f.id}" is a system feed` } } };
+    s.feeds.splice(i, 1);
+    for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => x.feed !== f.id) };
+    const p = l.providers.find((x) => x.id === f.provider);
+    if (p && f.file) p.exclude = [...(p.exclude ?? []), f.file.includes("*") ? f.file.replace(/[\\*]/g, "\\$&") : f.file];
+    reconcile(s);
+    publish();
+    return ok({ id: f.id, entity: null, warnings: [] });
+  }
+  if (provider && method === "PUT" && seg.length === 2) {
+    const next = { ...(body as FeedProviderDef), id: provider.id };
+    const gone = s.feeds.filter((f) => f.provider === provider.id && f.file && !selects(next, f.file));
+    if (gone.length > 0 && q.get("delete_unselected") !== "true")
+      return { status: 409, body: { error: { code: "conflict", message: `this edit stops selecting feeds ${gone.map((f) => f.id).join(", ")}; they will be deleted: save again with delete_unselected=true to confirm` } } };
+    const ids = new Set(gone.map((f) => f.id));
+    s.feeds = s.feeds.filter((f) => !ids.has(f.id));
+    for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };
+    l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
+    reconcile(s);
+    publish();
+    return ok({ id: provider.id, entity: next, warnings: [], feeds_deleted: [...ids] });
+  }
+  // An admin ends the held update (API-NEEDS A-7): accept applies exactly the download reviewed.
+  if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {
+    const f = s.feeds.find((x) => x.id === seg[1]);
+    if (!f || f.id !== "hagezi-pro" || seg[3] !== "12") return notFound("update");
+    const done = l.ended[f.id];
+    if (seg[4] === "accept") {
+      if (done?.how === "discarded") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
+      l.ended[f.id] = done ?? { how: "accepted", at: now };
+      publish();
+      return ok({ run: 12, state: "accepted", accepted_as: 13, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: 13, at: iso(l.ended[f.id].at) } });
+    }
+    if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
+    l.ended[f.id] = done ?? { how: "discarded", at: now };
+    publish();
+    return ok(feedStatus(s, l, f, now).runs.find((r) => r.id === 12));
+  }
+  if (provider && method === "POST" && seg[2] === "check") {
+    l.checkAt[provider.id ?? ""] = now;
+    return { status: 202, body: { result: "started" } };
+  }
+  if (provider && method === "POST" && seg[2] === "files") {
+    const file = (body as { file: string }).file;
+    const id = `${provider.id}-${file.replace(/^.*\//, "").replace(/\.[a-z]+$/, "")}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+    const template = s.feeds.find((f) => f.provider === provider.id) ?? s.feeds[0];
+    s.feeds.push({ ...template, id, name: file, file, provider: provider.id, enabled: true, system: false } as FeedDef);
+    provider.files = [...(provider.files ?? []), { match: file, feed: (body as { feed: Record<string, unknown> }).feed }];
+    provider.exclude = (provider.exclude ?? []).filter((x) => x !== file);
+    publish();
+    return ok({ id: provider.id, entity: provider, warnings: [], feeds_added: [id] });
+  }
+  return null;
+}
