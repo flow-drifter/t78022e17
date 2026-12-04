@@ -326,6 +326,7 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.config("feeds"),
   qk.config("feed-providers"),
   qk.edges,
+  ["edge-interface-check"],
   qk.settings,
   qk.identity,
   qk.tempAllows,
@@ -384,7 +385,10 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       if (edge) inv(qk.edgeStatus(edge));
       // A session started or ended: what the edge reports (its interfaces) may have changed, so a
       // listener draft's check that names the edge is read again; a heartbeat leaves it.
-      if (edge && isSessionChange(field(ev.data, "event"))) stale.push({ queryKey: ["listener-check"], predicate: (q) => (q.queryKey[3] as string[] | undefined)?.includes(edge) ?? true });
+      if (edge && isSessionChange(field(ev.data, "event"))) {
+        stale.push({ queryKey: ["listener-check"], predicate: (q) => (q.queryKey[3] as string[] | undefined)?.includes(edge) ?? true });
+        inv(["edge-interface-check", edge]);
+      }
       break;
     }
     case "temp_allow": {

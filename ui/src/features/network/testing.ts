@@ -116,6 +116,19 @@ export function networkCore(start: Partial<NetworkCore> = {}, extra: Route[] = [
         return { edges: ids.map((edge) => ({ edge, name: (state.edges.find((e) => e.id === edge)?.name as string | undefined) ?? null, ...listenerFit(draft, state.statuses[edge] as Rec | undefined) })) };
       },
     },
+    {
+      method: "POST",
+      path: /^\/edges\/[^/]+\/interface-checks$/,
+      body: (c: Call) => {
+        const inv = (state.statuses[id(c)] as EdgeStatusView | undefined)?.interfaces;
+        const names = Object.fromEntries((c.body as { names: string[] }).names.map((name) => {
+          if (inv?.state !== "ok") return [name, "unknown"];
+          if (inv.items.some((i) => i.name === name)) return [name, "ok"];
+          return [name, inv.truncated ? "unknown" : "problem"];
+        }));
+        return { inventory: inv?.state ?? "never", names };
+      },
+    },
     { method: "GET", path: "/listeners", pure: true, body: () => page(state.listeners) },
     { method: "GET", path: /^\/listeners\/[^/]+$/, body: (c: Call) => state.listeners.find((x) => x.id === id(c)) },
     {

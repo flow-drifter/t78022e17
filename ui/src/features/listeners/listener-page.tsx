@@ -5,12 +5,12 @@ import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
 import { ImpactNote } from "@/components/patterns/impact";
-import { AddressListInput } from "@/components/patterns/inputs";
 import { Explain, Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { SettingField } from "@/components/patterns/setting-field";
 import { QueryView } from "@/components/patterns/states";
 import { StatusText, type Tone } from "@/components/patterns/status";
+import { TagInput } from "@/components/patterns/tag-input";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -22,7 +22,7 @@ import { schemaProvenance } from "@/lib/provenance";
 import { LISTENER_PROTO, label, options } from "@/lib/terms";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { isDnsName, isIpAddress, isUnspecified, isZoneItself, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
+import { canonicalIp, isDnsName, isIpAddress, isUnspecified, isZoneItself, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
 import { CopyValue } from "@/features/network/copy";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
@@ -61,14 +61,14 @@ interface ListenerValues {
 }
 
 // Field names follow core's, so a problem core names (`bind`, `tls.managed`, `limits`) lands on its field.
-const LABELS: Record<string, string> = {
+const LABELS = {
   id: "Id",
   name: "Name",
   proto: "Protocol",
   bind: "Address and port",
   edges: "Edges that run it",
   interfaces: "Networks it accepts queries from",
-  ips: "Addresses devices reach it at",
+  ips: "IP addresses devices reach it at",
   tls: "Certificate",
   "tls.managed": "TLS name",
   api: "Temporary-allow endpoint",
@@ -117,6 +117,39 @@ function idleMs(text: string): number | null {
   return ms >= 1000 && ms <= 600_000 ? ms : null;
 }
 
+function deviceIpHelp(v: ListenerValues): string {
+  if (v.proto === "dns") return "For plain DNS, only the first IP address is used. It is shown as the DNS server to set on devices.";
+  if (v.tls === "managed") return "Set the hostname under Certificate → TLS name. The edge answers DNS queries for that name with these IP addresses. The LAN CA includes private IPv4 and unique-local IPv6 addresses in its certificate.";
+  return "Enter the IP addresses devices use to connect. Any IP address or hostname used for TLS must already be covered by the certificate files.";
+}
+
+function defaultDeviceIps(v: ListenerValues): string | undefined {
+  if (v.ips.length > 0) return undefined;
+  if (v.where === "one") return "Uses the IP address it listens on.";
+  if (v.proto !== "dns" && v.tls === "managed") return "The certificate covers DNS names only.";
+  return undefined;
+}
+
+function deviceIpProblem(ips: string[]): string | null {
+  if (ips.length > 32) return "Enter at most 32 IP addresses.";
+  const invalid = ips.filter((entry) => {
+    const ip = canonicalIp(entry);
+    return ip === null || isUnspecified(ip);
+  });
+  return invalid.length ? `Enter a specific IP address for each entry. Check ${invalid.join(", ")}.` : null;
+}
+
+/** Keep the first spelling and order, including the first IP shown to devices. */
+function distinctDeviceIps(entries: string[]): string[] {
+  const seen = new Set<string>();
+  return entries.filter((entry) => {
+    const key = canonicalIp(entry) ?? entry;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 function validate(v: ListenerValues, isNew: boolean, zones: string[] | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (v.name.trim() === "") out.name = "Give the listener a name.";
@@ -130,8 +163,8 @@ function validate(v: ListenerValues, isNew: boolean, zones: string[] | undefined
   const badNames = v.interfaces.filter((n) => !isInterfaceName(n));
   if (badNames.length > 0) out.interfaces = `Not an interface name: ${badNames.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
   else if (v.where !== "one" && v.edges.length > 0 && v.interfaces.length === 0) out.interfaces = "A listener on every address must say which networks it accepts queries from, so it is never an open resolver. List their interfaces, for example br0.";
-  const badIps = v.ips.filter((a) => !isIpAddress(a) || isUnspecified(a));
-  if (badIps.length > 0) out.ips = `Not a single address: ${badIps.join(", ")}.`;
+  const ipProblem = deviceIpProblem(v.ips);
+  if (ipProblem) out.ips = ipProblem;
   if (v.proto !== "dns") {
     if (v.tls === "managed") {
       const n = v.managed.trim().toLowerCase();
@@ -388,9 +421,11 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
     v.max_connections !== "512" && { label: "Connections at once", value: v.max_connections },
     v.udp_payload !== "1232" && { label: "Largest UDP answer", value: `${v.udp_payload} bytes` },
     v.idle_timeout_s !== "10" && { label: "Close an idle connection after", value: `${v.idle_timeout_s} s` },
-    v.ips.length > 0 && { label: "Addresses devices reach it at", value: v.ips.join(", ") },
+    v.ips.length > 0 && { label: LABELS.ips, value: v.ips.join(", ") },
   ].filter((n): n is { label: string; value: string } => !!n);
-  const advancedErrors = ["max_connections", "udp_payload", "idle_timeout_s", "ips", "limits"].filter((f) => form.field(f).error).length;
+  const ipsField = form.field("ips");
+  const ipsError = ipsField.error ?? deviceIpProblem(v.ips);
+  const advancedErrors = ["max_connections", "udp_payload", "idle_timeout_s", "limits"].filter((f) => form.field(f).error).length + Number(!!ipsError);
   const bindField = form.field("bind");
   return (
     <>
@@ -504,7 +539,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
           </FormSection>
         </When>
 
-        <FormSection title="Advanced" advanced description="Connection limits, and the addresses on a managed certificate." notes={limitNotes} errors={advancedErrors}>
+        <FormSection title="Advanced" advanced description="Connection limits and the IP addresses devices use." notes={limitNotes} errors={advancedErrors}>
           {form.field("limits").error && (
             <p role="alert" id={form.field("limits").id} tabIndex={-1} className="text-small text-critical-foreground">
               {form.field("limits").error}
@@ -522,14 +557,20 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
             </SettingField>
           </When>
           <SettingField
-            label="Addresses devices reach it at"
-            help="Only when they differ from the address it listens on, as with a listener on every address. A LAN CA certificate carries them."
+            label={LABELS.ips}
+            help={deviceIpHelp(v)}
             provenance={v.ips.length === 0 ? { source: "default" } : { source: "override", inherited: v.where === "one" ? "the address it listens on" : "none" }}
             onReset={() => form.set("ips", [])}
-            effective={v.ips.length === 0 ? (v.where === "one" ? "The address it listens on." : "None: a managed certificate carries its name only.") : undefined}
-            {...form.field("ips")}
+            effective={defaultDeviceIps(v)}
+            {...ipsField}
+            error={ipsError}
           >
-            {(control) => <AddressListInput {...control} value={v.ips} onChange={(x) => form.set("ips", x)} placeholder="192.168.1.1" />}
+            {(control) => (
+              <div className="space-y-2">
+                <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={v.ips} onChange={(entries) => form.set("ips", distinctDeviceIps(entries))} placeholder="Add an IP address" />
+                <AddressChoices sources={sources} ips={v.ips} onChange={(ips) => form.set("ips", ips)} />
+              </div>
+            )}
           </SettingField>
         </FormSection>
 
@@ -571,7 +612,10 @@ function Usage({ l }: { l: ListenerDef }) {
   }
   const host = name ?? address;
   if (!host) return <p className="text-body text-muted-foreground">It has no name and listens on every address: devices use one of the edge&apos;s addresses that its certificate carries.</p>;
-  const hostPort = (def: string) => (port && port !== def ? `${host}:${port}` : host);
+  const hostPort = (defaultPort: string) => {
+    if (port && port !== defaultPort) return joinBind(host, port);
+    return l.proto === "doh" && host.includes(":") ? `[${host}]` : host;
+  };
   return (
     <Facts
       items={

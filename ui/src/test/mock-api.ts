@@ -137,6 +137,10 @@ export function mockApi(routes: Route[] = []) {
       const edges = [...new Set(((body as { edges?: string[] } | null)?.edges ?? []).filter((e) => typeof e === "string"))].sort();
       return respond(200, { edges: edges.map((edge) => ({ edge, name: null, state: "unknown", inventory: "never", problems: [] })) });
     }
+    if (req.method === "POST" && /^\/edges\/[^/]+\/interface-checks$/.test(path)) {
+      const names = (body as { names: string[] }).names;
+      return respond(200, { inventory: "never", names: Object.fromEntries(names.map((n) => [n, "unknown"])) });
+    }
     // What needs a person (web/attention.rs), for a core that serves no route of its own for it:
     // nothing on its way to an alert, and the open alerts served here counted exactly.
     if (req.method === "GET" && path === "/attention") {
@@ -184,7 +188,7 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
   };
 }
 
-/** The calls that change something: every call but a GET and core's read-only POSTs (a listener draft's check). */
+/** The calls that change something: exclude GETs and the read-only listener and interface checks. */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && c.path === "/listener-checks"));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
 }

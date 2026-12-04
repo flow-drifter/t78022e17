@@ -170,6 +170,22 @@ pub struct InterfacesView {
     pub truncated: bool,
 }
 
+impl InterfacesView {
+    /// Whether the report establishes that the edge has the named interface.
+    pub fn check_name(&self, name: &str) -> FitState {
+        if self.state != InventoryState::Ok {
+            return FitState::Unknown;
+        }
+        if self.items.iter().any(|i| i.name == name) {
+            FitState::Ok
+        } else if self.truncated {
+            FitState::Unknown
+        } else {
+            FitState::Problem
+        }
+    }
+}
+
 /// True when this core heard from the edge within the offline threshold: its session is alive,
 /// so its last report is what it sees now. A stored `last_seen` from before a restart doesn't
 /// count: the edge may have changed since.
@@ -282,15 +298,13 @@ pub fn check_listener(listener: &ListenerDef, live: &EdgeLive, online: bool) -> 
     if inv.state == InventoryState::Ok {
         // Bounded like the config's own check of the list.
         for name in listener.interfaces.iter().take(MAX_PROBLEMS) {
-            if !inv.items.iter().any(|i| i.name == *name) {
-                if inv.truncated {
-                    unseen = true;
-                    continue;
-                }
-                problems.push(ListenerProblem {
+            match inv.check_name(name) {
+                FitState::Ok => {}
+                FitState::Unknown => unseen = true,
+                FitState::Problem => problems.push(ListenerProblem {
                     code: ProblemCode::InterfaceMissing,
                     detail: name.clone(),
-                });
+                }),
             }
         }
         if let Ok(addr) = listener.bind.parse::<SocketAddr>() {

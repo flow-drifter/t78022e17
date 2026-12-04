@@ -15,13 +15,15 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
-import { edgeDef, saveEdge, useEdgeMutation, useEntities, useSettings } from "@/api/queries";
+import { edgeDef, saveEdge, useEdgeInterfaceCheck, useEdgeMutation, useEntities, useSettings } from "@/api/queries";
 import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
 import { schemaDefault } from "@/lib/provenance";
 import { FW_MODE, PLATFORM, label, options } from "@/lib/terms";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Choice } from "@/features/network/choice";
+import { inventorySignature } from "@/features/network/freshness";
+import { SettingsInterfaceCheck } from "@/features/network/interface-inventory";
 import { InterfacePicker, type InterfaceSource } from "@/features/network/interface-picker";
 import { inventoryOf, isInterfaceName } from "@/features/network/inventory";
 import { UnitInput, rangeText, wholeNumber } from "@/features/network/unit-input";
@@ -30,6 +32,8 @@ import { edgeFollowKey } from "./search";
 
 type Platform = NonNullable<EdgeView["platform"]>;
 type FwMode = "enforce" | "monitor" | "off";
+const MAX_INTERFACES_PER_SETTING = 64; // picket_api::edge_limits::FIREWALL_INTERFACES
+const TOO_MANY_INTERFACES = `Choose at most ${MAX_INTERFACES_PER_SETTING} interfaces.`;
 
 /** A number setting: its range as core checks it, and its unit. Keyed by core's field path. */
 const NUMBERS = {
@@ -154,7 +158,8 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
   if (v["logging.ssd_spool_max_mib"].trim() !== "" && wholeNumber(v["logging.ssd_spool_max_mib"], 1, 1_048_576) === null) out["logging.ssd_spool_max_mib"] = `${rangeText(1, 1_048_576, "MiB")} Leave it empty for no limit.`;
   const names = v["firewall.interfaces"].map((i) => i.name);
   const bad = names.filter((n) => !isInterfaceName(n));
-  if (bad.length > 0) out["firewall.interfaces"] = `Not an interface name: ${bad.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
+  if (names.length > MAX_INTERFACES_PER_SETTING) out["firewall.interfaces"] = TOO_MANY_INTERFACES;
+  else if (bad.length > 0) out["firewall.interfaces"] = `Not an interface name: ${bad.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
   else if (new Set(names).size !== names.length) out["firewall.interfaces"] = "An interface is listed twice.";
   for (const f of ["firewall.always_reachable", "firewall.exempt_sources"] as const) {
     const wrong = v[f].filter((a) => !isAddressOrRange(a));
@@ -165,6 +170,7 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
     const wrong = on.filter((n) => !isInterfaceName(n));
     if (names.length === 0) out["unifi.redirect"] = "The check is made by the edge's firewall helper, which runs only when the destination firewall covers a network. Add a network above (its mode can be Off), or turn the check off.";
     if (on.length === 0) out["unifi.redirect.interfaces"] = "List the networks whose port-53 traffic the gateway redirects to this edge.";
+    else if (on.length > MAX_INTERFACES_PER_SETTING) out["unifi.redirect.interfaces"] = TOO_MANY_INTERFACES;
     else if (wrong.length > 0) out["unifi.redirect.interfaces"] = `Not an interface name: ${wrong.join(", ")}.`;
     else if (listeners && !redirectCovered(edge, on, listeners)) out["unifi.redirect.interfaces"] = "One plain-DNS listener on this edge must accept queries from all of these networks: the redirect sends their port-53 traffic to it. Add them to that listener's networks first.";
   }
@@ -246,12 +252,37 @@ function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "l
 
 const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form.errors).filter((k) => k === prefix || k.startsWith(`${prefix}.`)).length;
 
+/** Check both interface settings together, then show each picker its own result. */
+function useSettingsInterfaceCheck(id: string, v: EdgeValues, firewallNames: string[], status: EdgeStatusView | undefined, enabled: boolean) {
+  const redirectNames = v.platform === "unifi" && v.redirect ? v["unifi.redirect.interfaces"] : [];
+  const checkable = [firewallNames, redirectNames].filter((names) => names.length <= MAX_INTERFACES_PER_SETTING).flat();
+  const check = useEdgeInterfaceCheck(id, checkable, inventorySignature(status), enabled);
+  const inventory = inventoryOf(status);
+  const checkNames = (names: string[]) => {
+    if (names.length > MAX_INTERFACES_PER_SETTING) return <p className="text-small text-attention-foreground">{TOO_MANY_INTERFACES}</p>;
+    return <SettingsInterfaceCheck check={check} names={names} reportState={inventory.state} />;
+  };
+  return { inventory, checkNames };
+}
+
+function edgeImpact(v: EdgeValues, edge: EdgeView) {
+  const fw = v["firewall.interfaces"];
+  const enforcing = fw.filter((i) => i.mode === "enforce").map((i) => i.name);
+  return [
+    v.key.trim() !== (edge.key ?? "") && "The machine that holds the old key can no longer connect as this edge; the one that holds the new key can.",
+    v.platform !== edge.platform && `The platform changes to ${label(PLATFORM, v.platform)}: ${v.platform === "unifi" ? "the UniFi options apply" : "the UniFi options no longer apply, and the port-53 redirect check is removed"}.`,
+    enforcing.length > 0 && `On ${enforcing.join(", ")} devices whose profile uses the destination firewall can connect only to addresses a DNS answer gave them.`,
+    fw.length === 0 && (edge.firewall?.interfaces ?? []).length > 0 && "The destination firewall is no longer in effect on any network of this edge.",
+    "The edge gets the change with its next configuration; an offline edge follows when it reconnects. This page then shows whether it applied it.",
+  ];
+}
+
 /**
  * An edge's settings: who it is, what its destination firewall covers, and its budgets and
  * limits. Sections for UniFi are shown on UniFi only. Saving is followed to the edge with the
  * shared rollout chain; deleting says which listeners lose this edge.
  */
-export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; statusLoading?: boolean; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
+export function EdgeSettings({ edge, status, statusLoading, active, guard, onDeleted }: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; statusLoading?: boolean; active: boolean; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
   const id = edge.id ?? "";
   const listeners = useEntities("listeners");
   const profiles = useEntities("profiles");
@@ -285,7 +316,9 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
   const v = form.values;
   const unifi = v.platform === "unifi";
   const fw = v["firewall.interfaces"];
-  const source: InterfaceSource[] = [{ edge: id, name: edge.name || id, inventory: inventoryOf(status), loading: statusLoading, online: status ? status.online : (edge.status?.online ?? null) }];
+  const firewallNames = fw.map((i) => i.name);
+  const { inventory, checkNames } = useSettingsInterfaceCheck(id, v, firewallNames, status, active && !statusLoading);
+  const source: InterfaceSource[] = [{ edge: id, name: edge.name || id, inventory, loading: statusLoading, online: status ? status.online : (edge.status?.online ?? null) }];
   // Names the configuration already uses on this edge: offered while typing, not a report.
   const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
   const known = [...new Set([...mine.flatMap((l) => l.interfaces ?? []), ...fw.map((i) => i.name)])];
@@ -305,7 +338,6 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
       "firewall.interfaces",
       names.map((n) => fw.find((i) => i.name === n) ?? { name: n, mode: "monitor" }),
     );
-  const enforcing = fw.filter((i) => i.mode === "enforce").map((i) => i.name);
   const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"], v.platform);
   const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"], v.platform);
   const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"], v.platform);
@@ -370,7 +402,7 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
             help="The interfaces of those networks on the edge, for example br0. Each has its own mode below."
             {...form.field("firewall.interfaces")}
           >
-            {(control) => <InterfacePicker value={fw.map((i) => i.name)} onChange={setFw} sources={source} suggestions={known} control={control} />}
+            {(control) => <InterfacePicker selectionCheck={checkNames(firewallNames)} value={firewallNames} onChange={setFw} sources={source} suggestions={known} control={control} />}
           </Field>
           {fw.length > 0 && (
             <fieldset className="grid gap-1.5">
@@ -430,7 +462,7 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
                 help="The interfaces whose port-53 traffic the gateway redirects. One plain-DNS listener on this edge must accept queries from all of them."
                 {...form.field("unifi.redirect.interfaces")}
               >
-                {(control) => <InterfacePicker value={v["unifi.redirect.interfaces"]} onChange={(x) => form.set("unifi.redirect.interfaces", x)} sources={source} suggestions={known} control={control} />}
+                {(control) => <InterfacePicker selectionCheck={checkNames(v["unifi.redirect.interfaces"])} value={v["unifi.redirect.interfaces"]} onChange={(x) => form.set("unifi.redirect.interfaces", x)} sources={source} suggestions={known} control={control} />}
               </Field>
               <div className="flex items-start gap-2.5">
                 <Checkbox id={`${form.field("unifi.redirect").id}-ipv6`} checked={v.redirect_ipv6} onCheckedChange={(c) => form.set("redirect_ipv6", c === true)} aria-describedby={`${form.field("unifi.redirect").id}-ipv6-help`} className="mt-0.5" />
@@ -540,15 +572,7 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
           </Field>
         </FormSection>
 
-        <ImpactNote
-          lines={[
-            v.key.trim() !== (edge.key ?? "") && "The machine that holds the old key can no longer connect as this edge; the one that holds the new key can.",
-            v.platform !== edge.platform && `The platform changes to ${label(PLATFORM, v.platform)}: ${unifi ? "the UniFi options apply" : "the UniFi options no longer apply, and the port-53 redirect check is removed"}.`,
-            enforcing.length > 0 && `On ${enforcing.join(", ")} devices whose profile uses the destination firewall can connect only to addresses a DNS answer gave them.`,
-            fw.length === 0 && (edge.firewall?.interfaces ?? []).length > 0 && "The destination firewall is no longer in effect on any network of this edge.",
-            "The edge gets the change with its next configuration; an offline edge follows when it reconnects. This page then shows whether it applied it.",
-          ]}
-        />
+        <ImpactNote lines={edgeImpact(v, edge)} />
       </FormShell>
       <OutcomeNote outcome={out.outcome} onDismiss={out.clear} />
       <ConfirmImpact

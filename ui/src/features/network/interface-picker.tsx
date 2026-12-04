@@ -215,6 +215,7 @@ export function InterfacePicker({
   suggestions = [],
   control,
   placeholder = "br0",
+  selectionCheck,
 }: Readonly<{
   value: string[];
   onChange: (v: string[]) => void;
@@ -223,6 +224,8 @@ export function InterfacePicker({
   suggestions?: string[];
   control: ControlProps;
   placeholder?: string;
+  /** Core checks the selected names for an edge settings field. */
+  selectionCheck?: React.ReactNode;
 }>) {
   const now = useNow();
   const reporting = sources.filter((s) => hasInventory(s.inventory));
@@ -234,7 +237,7 @@ export function InterfacePicker({
   const note = inventoryNote(sources);
   // A chosen name that an edge which reports its interfaces does not list: missing from a current
   // report, not known from a stale one. A report cut short proves nothing missing.
-  const missing = value.flatMap((v) => reporting.filter((s) => hasInventory(s.inventory) && !s.inventory.truncated && !s.inventory.items.some((it) => it.name === v)).map((s) => ({ name: v, source: s, stale: s.inventory.state === "stale" })));
+  const missing = selectionCheck === undefined ? value.flatMap((v) => reporting.filter((s) => hasInventory(s.inventory) && !s.inventory.truncated && !s.inventory.items.some((it) => it.name === v)).map((s) => ({ name: v, source: s, stale: s.inventory.state === "stale" }))) : [];
   const cut = reporting.filter((s) => hasInventory(s.inventory) && s.inventory.truncated).map((s) => s.name);
   const when = reporting.map((s) => ({ edge: s.edge, words: reportWords(s, now) }));
   const named = sources.length > 1;
@@ -306,6 +309,7 @@ export function InterfacePicker({
         suggestions={suggestions.filter((s) => !value.includes(s) && !reported.has(s))}
         placeholder={placeholder}
       />
+      {selectionCheck}
       {missing.length > 0 && (
         <ul className="space-y-0.5" aria-label="Interfaces an edge does not report">
           {missing.map((m) => (
@@ -342,33 +346,53 @@ export function InterfacePicker({
 /** At most this many reported addresses are offered as buttons. */
 const ADDRESS_CHOICES = 12;
 
-/**
- * The addresses the chosen edges report, offered for a listener's one address (#7): each with the
- * interface and edge that holds it. Choosing one sets only the address; the networks the listener
- * accepts queries from stay as they are. Wildcard, loopback and IPv6 link-local addresses are left
- * out: a device on a network cannot be pointed at those.
- */
-export function AddressChoices({ sources, value, onChoose }: Readonly<{ sources: InterfaceSource[]; value: string; onChoose: (ip: string) => void }>) {
+/** Reported IPs for a listener's bind or its list of addresses for devices. */
+type AddressSelection =
+  | { value: string; onChoose: (ip: string) => void }
+  | { ips: string[]; onChange: (ips: string[]) => void };
+
+/** Binds must keep their exact socket text. Device IP selections use canonical addresses. */
+function reportedAddress(cidr: string, canonical: boolean): string | null {
+  const raw = addressOnly(cidr);
+  const ip = canonicalIp(raw);
+  if (!ip || isWildcardOrLoopback(ip) || /^fe[89ab][0-9a-f]:/.test(ip)) return null;
+  return canonical ? ip : raw;
+}
+
+function reportedAddresses(sources: InterfaceSource[], canonical: boolean): Map<string, string[]> {
   const held = new Map<string, string[]>();
   for (const s of sources) {
     if (!hasInventory(s.inventory)) continue;
     const last = s.inventory.state === "stale" ? " (last report)" : "";
-    for (const it of s.inventory.items)
+    for (const it of s.inventory.items) {
       for (const a of it.addresses) {
-        const ip = addressOnly(a);
-        if (isWildcardOrLoopback(ip) || canonicalIp(ip)?.startsWith("fe80:") !== false) continue;
-        held.set(ip, [...(held.get(ip) ?? []), it.name + " on " + s.name + last]);
+        const choice = reportedAddress(a, canonical);
+        if (!choice) continue;
+        held.set(choice, [...(held.get(choice) ?? []), it.name + " on " + s.name + last]);
       }
+    }
   }
+  return held;
+}
+
+export function AddressChoices(props: Readonly<{ sources: InterfaceSource[] } & AddressSelection>) {
+  const multiple = "ips" in props;
+  const selected = new Set(multiple ? props.ips.map(canonicalIp) : [props.value]);
+  const label = multiple ? "Reported IP addresses for devices" : "Addresses the chosen edges report";
+  const held = reportedAddresses(props.sources, multiple);
   if (held.size === 0) return null;
   const shown = [...held.entries()].slice(0, ADDRESS_CHOICES);
+  const choose = (ip: string) => {
+    if (multiple) props.onChange(selected.has(ip) ? props.ips.filter((a) => canonicalIp(a) !== ip) : [...props.ips, ip]);
+    else props.onChoose(ip);
+  };
   return (
     <div className="space-y-1">
-      <p className="text-small text-muted-foreground">Addresses the chosen edges report. Choosing one sets only the address, not the networks it accepts queries from.</p>
-      <ul aria-label="Addresses the chosen edges report" className="flex flex-wrap gap-1.5">
+      <p className="text-small text-muted-foreground">{multiple ? "Choose IP addresses the selected edges report, or enter another IP address above." : "Addresses the chosen edges report. Choosing one sets only the address, not the networks it accepts queries from."}</p>
+      <ul aria-label={label} className="flex flex-wrap gap-1.5">
         {shown.map(([ip, where]) => (
           <li key={ip}>
-            <Button type="button" variant="outline" size="sm" aria-pressed={value === ip} onClick={() => onChoose(ip)} className="h-auto py-1 whitespace-normal aria-pressed:border-primary aria-pressed:bg-accent">
+            <Button type="button" variant="outline" size="sm" aria-pressed={selected.has(ip)} onClick={() => choose(ip)} className="h-auto py-1 whitespace-normal aria-pressed:border-primary aria-pressed:bg-accent">
               <SafeText mono>{ip}</SafeText>
               <span className="text-small text-muted-foreground">
                 <SafeText>{where.join(", ")}</SafeText>

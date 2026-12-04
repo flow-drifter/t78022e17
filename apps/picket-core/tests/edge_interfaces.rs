@@ -48,6 +48,24 @@ async fn validate(c: &Core, draft: Value) -> Value {
     r.json().await.unwrap()
 }
 
+/// Check names from the firewall and redirect settings without saving a configuration.
+async fn post_names(c: &Core, edge: &str, names: &[&str]) -> reqwest::Response {
+    client()
+        .post(format!("{}/api/ui/v1/edges/{edge}/interface-checks", c.base("http")))
+        .header("cookie", c.cookie())
+        .header("X-Picket-UI", "1")
+        .json(&json!({"names": names}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn check_names(c: &Core, edge: &str, names: &[&str]) -> Value {
+    let r = post_names(c, edge, names).await;
+    assert_eq!(r.status(), 200);
+    r.json().await.unwrap()
+}
+
 fn names(v: &Value) -> Vec<String> {
     v["interfaces"]["items"]
         .as_array()
@@ -82,10 +100,18 @@ async fn stored(c: &Core, edge: &str, column: &'static str) -> Option<Value> {
 async fn an_edges_interfaces_show_in_its_status_with_their_freshness() {
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
+    assert_eq!(post_names(&c, "absent", &["br0"]).await.status(), 404);
+    let too_many = vec!["br0"; 2 * picket_api::edge_limits::FIREWALL_INTERFACES + 1];
+    assert_eq!(post_names(&c, &a.id, &too_many).await.status(), 400);
     // Nothing reported yet.
     let v = status(&c, &a.id).await;
     assert_eq!(v["interfaces"]["state"], "never");
     assert_eq!(v["interfaces"]["items"], json!([]));
+
+    assert_eq!(
+        check_names(&c, &a.id, &["br0"]).await,
+        json!({"inventory": "never", "names": {"br0": "unknown"}})
+    );
 
     // The hello's report shows, by name, with everything a picker needs.
     let mut h = hello("b1");
@@ -104,6 +130,10 @@ async fn an_edges_interfaces_show_in_its_status_with_their_freshness() {
     );
     assert!(v["interfaces"]["reported_at"].is_string());
     assert_eq!(v["interfaces"]["truncated"], false);
+    assert_eq!(
+        check_names(&c, &a.id, &["br0", "br40", "br0"]).await,
+        json!({"inventory": "ok", "names": {"br0": "ok", "br40": "problem"}})
+    );
 
     // A heartbeat without a report keeps the last one: it says nothing changed.
     send(
@@ -163,11 +193,20 @@ async fn an_edges_interfaces_show_in_its_status_with_their_freshness() {
     );
     assert_eq!(names(&status(&c, &a.id).await), ["eth1"]);
 
+    assert_eq!(
+        check_names(&c, &a.id, &["eth1"]).await,
+        json!({"inventory": "unavailable", "names": {"eth1": "unknown"}})
+    );
+
     // Core hasn't heard from the edge itself (a restart, or the edge went away): what it holds
     // is the last report, not the edge's present.
     c.state.edges.hub.update_live(&a.id, |l| l.last_seen_mono = None);
     let v = status(&c, &a.id).await;
     assert_eq!(v["interfaces"]["state"], "stale");
+    assert_eq!(
+        check_names(&c, &a.id, &["eth1", "br40"]).await,
+        json!({"inventory": "stale", "names": {"eth1": "unknown", "br40": "unknown"}})
+    );
     assert_eq!(names(&v), ["eth1"]);
 
     // A new boot's hello without a report (tables not read yet) clears the old one.
@@ -192,6 +231,10 @@ async fn a_report_is_bounded_and_never_ends_the_session() {
     let v = status(&c, &a.id).await;
     let items = v["interfaces"]["items"].as_array().unwrap();
     assert_eq!(items.len(), picket_api::session::MAX_INTERFACES);
+    assert_eq!(
+        check_names(&c, &a.id, &["v000", "v299"]).await,
+        json!({"inventory": "ok", "names": {"v000": "ok", "v299": "unknown"}})
+    );
     assert!(
         items
             .iter()

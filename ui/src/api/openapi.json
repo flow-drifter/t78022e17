@@ -4173,6 +4173,42 @@
         },
         "type": "object"
       },
+      "EdgeInterfaceCheck": {
+        "description": "Advisory check of the interface names used by an edge's firewall and UniFi redirect settings.",
+        "properties": {
+          "inventory": {
+            "$ref": "#/components/schemas/InventoryState"
+          },
+          "names": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/FitState"
+            },
+            "description": "One result per requested name. Only a current, complete report can establish absence.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "inventory",
+          "names"
+        ],
+        "type": "object"
+      },
+      "EdgeInterfaceNames": {
+        "properties": {
+          "names": {
+            "description": "Names from this edge's firewall and port-53 redirect settings.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 128,
+            "type": "array"
+          }
+        },
+        "required": [
+          "names"
+        ],
+        "type": "object"
+      },
       "EdgeRollout": {
         "description": "One edge in the fleet view (`GET /rollout`).",
         "properties": {
@@ -23064,6 +23100,93 @@
           }
         ],
         "summary": "Flush the edge's DNS cache, or one lookup provider's RAM tier (409 not_on_edge for a provider the edge doesn't run: no profile uses it for lookups while answering)",
+        "tags": [
+          "edges"
+        ]
+      }
+    },
+    "/api/ui/v1/edges/{id}/interface-checks": {
+      "post": {
+        "operationId": "checkEdgeInterfaces",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeInterfaceNames"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeInterfaceCheck"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Too many interface names"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No edge with this id"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Check the firewall and redirect interface names in saved or draft settings against this edge's report",
         "tags": [
           "edges"
         ]

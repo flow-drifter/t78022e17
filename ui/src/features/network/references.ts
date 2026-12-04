@@ -1,5 +1,7 @@
 import type { Consumer, Consumers } from "@/components/patterns/impact";
 import type { EdgeView, ForwardZoneDef, ListenerDef, ProfileDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
+import { canonicalIp, isUnspecified, splitBind } from "./addresses";
+import { addressOnly, type EdgeInterface } from "./inventory";
 
 // What uses a Network object, worked out from the configuration the UI already reads, until core
 // serves references itself (API-NEEDS A-6). Core refuses a delete that would leave one of these
@@ -83,7 +85,7 @@ const FIREWALL_EFFECT: Record<string, string> = {
  * What an edge's own settings use an interface for: the networks its destination firewall covers
  * (`firewall.interfaces`) and the ones its port-53 redirect check covers
  * (`unifi.redirect.interfaces`). Configuration only: whether the edge reports an interface of that
- * name is a separate question, and neither of these has a check in core (API-NEEDS A-13).
+ * name is checked separately by core.
  */
 export function edgeInterfaceUses(name: string, edge: Pick<EdgeView, "firewall" | "unifi">): Consumer[] {
   const out: Consumer[] = [];
@@ -99,16 +101,24 @@ export function edgeInterfaceNames(edge: Pick<EdgeView, "firewall" | "unifi">): 
 }
 
 /**
- * Everything in the configuration that names an interface on one edge: the listeners assigned to
- * the edge that accept queries from it, and the edge's own settings. The edge page shows it beside
- * each interface the edge reports, so a reported name can be told from one nothing uses.
+ * Listeners assigned to this edge can use an interface by name, by its bind IP, or both.
+ * Use host addresses from the report, including IPv6 written differently in a listener.
  */
-export function interfaceUses(name: string, edge: Pick<EdgeView, "id" | "firewall" | "unifi">, listeners: ListenerDef[]): Consumer[] {
-  const id = edge.id ?? "";
-  const mine = listeners
-    .filter((l) => (l.edges ?? []).includes(id) && (l.interfaces ?? []).includes(name))
-    .map((l) => ({ kind: "Listener", label: l.name || l.id || "", to: "/listeners/$listenerId" as const, params: { listenerId: l.id ?? "" }, effect: "accepts queries from it" }));
-  return [...mine, ...edgeInterfaceUses(name, edge)];
+export function interfaceUses(it: EdgeInterface, edge: Pick<EdgeView, "id" | "firewall" | "unifi">, listeners: ListenerDef[]): Consumer[] {
+  const addresses = new Set(it.addresses.map((a) => canonicalIp(addressOnly(a))));
+  const uses: Consumer[] = [];
+  for (const l of listeners) {
+    if (!(l.edges ?? []).includes(edge.id ?? "")) continue;
+    const named = (l.interfaces ?? []).includes(it.name);
+    const bindIp = canonicalIp(splitBind(l.bind ?? "")?.ip ?? "");
+    const bound = bindIp !== null && !isUnspecified(bindIp) && addresses.has(bindIp);
+    if (!named && !bound) continue;
+    const effects = [];
+    if (bound) effects.push(`listens on ${l.bind}`);
+    if (named) effects.push("accepts queries from it");
+    uses.push({ kind: "Listener", label: l.name || l.id || "", to: "/listeners/$listenerId", params: { listenerId: l.id ?? "" }, effect: effects.join(" and ") });
+  }
+  return [...uses, ...edgeInterfaceUses(it.name, edge)];
 }
 
 const PLAIN = new Set(["udp", "tcp"]);
