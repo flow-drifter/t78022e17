@@ -2,7 +2,8 @@ import { JsonBlock } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { copyText } from "@/features/network/copy";
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
+import "./waterfall.css";
 
 export function time(us: number) {
   if (us < 1_000) return `${us.toLocaleString()} µs`;
@@ -16,10 +17,18 @@ export function axisLimit(end: number) {
   return 2 * Math.ceil(Math.max(1, end) / (2 * step)) * step;
 }
 
-export function Axis({ scale, origin }: { readonly scale: number; readonly origin: string }) {
-  return <div className="grid grid-cols-[44%_1fr] items-end px-1 text-caption text-muted-foreground">
-    <span>{origin}</span><span className="flex justify-between tabular-nums"><span>0</span><span>{time(scale / 2)}</span><span>{time(scale)}</span></span>
+export function Axis({ scale, origin, column }: { scale: number; origin: string; column: string }) {
+  return <div className="waterfall-grid waterfall-axis">
+    <span>{origin}</span>
+    <span className="waterfall-ticks">
+      {[0, 1, 2, 3, 4].map(i => <span key={i} style={{ left: `${i * 25}%` }}>{i === 0 ? "0" : time(scale * i / 4)}</span>)}
+    </span>
+    <span className="text-right">{column}</span>
   </div>;
+}
+
+export function markerPosition(end: number, scale: number): CSSProperties {
+  return { left: `clamp(4px, ${100 * end / scale}%, calc(100% - 4px))` };
 }
 
 export function segment(start: number, end: number, scale: number) {

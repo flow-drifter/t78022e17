@@ -1,0 +1,150 @@
+/* Each chart has its own time origin. Keep its axis, bars and values on the same columns. */
+.waterfall {
+  container-type: inline-size;
+  --waterfall-label: 33%;
+  --waterfall-value: 5.25rem;
+}
+.waterfall-grid {
+  display: grid;
+  grid-template-columns: minmax(0, var(--waterfall-label)) minmax(0, 1fr) var(--waterfall-value);
+  align-items: center;
+  padding-inline: .5rem;
+}
+.waterfall-axis, .waterfall-meta {
+  color: var(--muted-foreground);
+  font-size: .75rem;
+  line-height: 1.35;
+}
+.waterfall-axis { min-height: 2rem; padding-block: .4rem; }
+.waterfall-axis > :first-child { padding-right: .4rem; }
+.waterfall-ticks { position: relative; height: 1em; }
+.waterfall-ticks > span {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.waterfall-ticks > :first-child { transform: translateY(-50%); }
+.waterfall-ticks > :last-child { transform: translate(-100%, -50%); }
+.waterfall-group {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .45rem;
+  background: var(--muted);
+  padding: .2rem .5rem;
+  border-block: 1px solid var(--border);
+  font-size: .78rem;
+  font-weight: 650;
+}
+.waterfall-row {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  font-size: .82rem;
+  color: var(--foreground);
+}
+.waterfall-row:hover, .waterfall-row[aria-pressed=true] { background-color: var(--accent); }
+.waterfall-row:focus-visible, .waterfall-toggle:focus-visible {
+  position: relative;
+  z-index: 2;
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.waterfall-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding-block: .3rem;
+  padding-right: .55rem;
+}
+.waterfall-label > .waterfall-meta { margin-inline-start: .45rem; }
+.waterfall-value {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.waterfall-lane {
+  align-self: stretch;
+  position: relative;
+  display: block;
+  min-height: 1.8rem;
+  box-shadow: inset -1px 0 var(--border);
+  background-image: linear-gradient(to right, var(--border) 1px, transparent 1px);
+  background-size: 25% 100%;
+}
+.waterfall-bar {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  min-width: 1px;
+  height: .46rem;
+  border-radius: 2px;
+  background: currentColor;
+}
+.waterfall-hatch {
+  background: repeating-linear-gradient(125deg, currentColor 0 1px, transparent 1px 4px);
+}
+.waterfall-finish {
+  position: absolute;
+  inset-block: 0;
+  border-left: 1px solid currentColor;
+  opacity: .55;
+}
+[data-delivery=sent] { --delivery-color: var(--ok-foreground); }
+[data-delivery=failed] { --delivery-color: var(--critical-foreground); }
+[data-delivery=cancelled] { --delivery-color: var(--attention-foreground); }
+[data-delivery=http_handoff] { --delivery-color: var(--info-foreground); }
+.waterfall-finish, .waterfall-milestone { color: var(--delivery-color); }
+.waterfall-diamond {
+  position: absolute;
+  top: 50%;
+  width: .55rem;
+  height: .55rem;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: currentColor;
+  outline: 1px solid var(--card);
+}
+.waterfall-toggle {
+  position: absolute;
+  z-index: 1;
+  inset-inline-start: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.waterfall-detail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  margin-top: .4rem;
+  padding: .6rem .5rem;
+  border-top: 1px solid var(--border);
+  font-size: .8rem;
+}
+@container (max-width: 620px) {
+  .waterfall-grid { grid-template-columns: minmax(0, 36%) minmax(0, 1fr) 4.2rem; }
+  .waterfall-label > .waterfall-meta { display: block; margin-inline-start: 0; }
+  .waterfall-ticks > :nth-child(even) { display: none; }
+}
+@container (max-width: 395px) {
+  .waterfall-grid { grid-template-columns: minmax(0, 1fr) auto; column-gap: .5rem; padding-inline: .35rem; }
+  .waterfall-label { grid-column: 1; grid-row: 1; padding-block: .25rem 0; }
+  .waterfall-label > .waterfall-meta { display: inline; margin-inline-start: .4rem; }
+  .waterfall-value { grid-column: 2; grid-row: 1; }
+  .waterfall-lane, .waterfall-ticks { grid-column: 1 / -1; grid-row: 2; }
+  .waterfall-lane { min-height: .95rem; }
+  .waterfall-axis { row-gap: .5rem; padding-block: .5rem; }
+  .waterfall-axis > :last-child { grid-column: 2; grid-row: 1; }
+  .waterfall-ticks > :nth-child(even) { display: inline; }
+  .waterfall-ticks { margin-bottom: .1rem; }
+  .waterfall-toggle { top: 0; transform: none; }
+}
