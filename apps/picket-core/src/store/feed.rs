@@ -146,6 +146,9 @@ struct Inner {
     pins: HashMap<u64, BTreeMap<u64, usize>>,
     /// Stores with a file that failed a check, and what failed: they wait for a rebuild.
     damaged: BTreeMap<u64, String>,
+    /// Monotonic count of times each store has been newly marked damaged (never cleared on repair),
+    /// so pinned readers detect a damage-mark + repair cycle that occurred between two calls.
+    damage_marks: HashMap<u64, u64>,
 }
 
 /// The current view of every feed store.
@@ -377,6 +380,8 @@ impl Registry {
                 std::collections::btree_map::Entry::Occupied(_) => false,
                 std::collections::btree_map::Entry::Vacant(v) => {
                     v.insert(why.to_string());
+                    let marks = inner.damage_marks.entry(dir).or_insert(0);
+                    *marks = marks.saturating_add(1);
                     self.damage_gen.fetch_add(1, Ordering::Release);
                     true
                 }
@@ -422,6 +427,11 @@ impl Registry {
     /// Monotonic generation bumped whenever any store's damaged flag changes.
     pub fn damage_gen(&self) -> u64 {
         self.damage_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonic count of times store `dir` has been marked damaged (never reset on repair).
+    pub fn damage_mark_count(&self, dir: u64) -> u64 {
+        lock(&self.inner).damage_marks.get(&dir).copied().unwrap_or(0)
     }
 
     /// True while store `dir` waits for a rebuild.

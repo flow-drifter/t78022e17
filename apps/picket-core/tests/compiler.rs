@@ -1810,6 +1810,22 @@ async fn fold_while_ordered_entries_held_preserves_snapshot() {
     .unwrap();
     let before = reader.keys_between("example.fold.", "example.fold/", 200).unwrap();
     assert_eq!(before.len(), 100);
+    let capture_ids = |rdr: &mut picket_core::entries::seg::OrderedEntries, keys: &[String]| {
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            let mut ids = Vec::new();
+            rdr.at_key(k, false, &mut |_, e| {
+                ids.push((e.feed, e.id, e.first_run, e.removed_run));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+            ids.sort();
+            out.push((k.clone(), ids));
+        }
+        out
+    };
+    let expected = capture_ids(&mut reader, &before);
+    assert!(expected.iter().all(|(_, ids)| ids.len() == 1));
 
     // Add more runs and trigger store maintenance/folding while `reader` and `_pin` are alive.
     for rev in 4..8usize {
@@ -1821,15 +1837,7 @@ async fn fold_while_ordered_entries_held_preserves_snapshot() {
     }
     while picket_core::feeds::maintain::step(&c.state).await.unwrap() {}
 
-    // The held reader still sees the exact pinned snapshot cleanly.
-    let mut hits = 0usize;
-    for k in &before {
-        reader
-            .at_key(k, false, &mut |_, _| {
-                hits += 1;
-                std::ops::ControlFlow::Continue(())
-            })
-            .unwrap();
-    }
-    assert_eq!(hits, 100);
+    // The held reader still sees the exact pinned snapshot per key cleanly.
+    let actual = capture_ids(&mut reader, &before);
+    assert_eq!(actual, expected, "pinned snapshot entries must match per key");
 }

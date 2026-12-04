@@ -972,25 +972,25 @@ impl CoreStore {
                 // like `com.ads-click` before `com.ads.`): every key in `ranges[0]` is strictly
                 // greater than `ranges[0].start`, so refilling it early would only waste probes
                 // and risk out-of-order range scans.
-                while let Some(front) = ranges.first() {
-                    if !last_key.is_empty() && last_key.as_str() >= front.end.as_str() {
-                        ranges.remove(0);
-                    } else {
-                        break;
-                    }
-                }
-                let take_changed_before_range = ranges
-                    .first()
-                    .is_some_and(|r| changed.front().is_some_and(|c| c.as_str() <= r.start.as_str()));
-
-                let key = if take_changed_before_range {
-                    changed.pop_front().unwrap_or_default()
-                } else {
-                    // Refill the front subtree range's buffer if needed.
-                    while let Some(front) = ranges.first_mut() {
-                        if !front.buf.is_empty() {
+                let key = loop {
+                    while let Some(front) = ranges.first() {
+                        if !last_key.is_empty() && last_key.as_str() >= front.end.as_str() {
+                            ranges.remove(0);
+                        } else {
                             break;
                         }
+                    }
+                    // Defer refilling `ranges[0]` whenever `changed.front()` sorts at or before
+                    // `ranges[0].start` (including after dropping an empty front range).
+                    if ranges
+                        .first()
+                        .is_some_and(|r| changed.front().is_some_and(|c| c.as_str() <= r.start.as_str()))
+                    {
+                        break changed.pop_front().unwrap_or_default();
+                    }
+                    if let Some(front) = ranges.first_mut()
+                        && front.buf.is_empty()
+                    {
                         if front.exhausted {
                             ranges.remove(0);
                             continue;
@@ -1034,15 +1034,15 @@ impl CoreStore {
                         }
                         if batch.is_empty() {
                             ranges.remove(0);
-                        } else {
-                            front.buf.extend(batch);
+                            continue;
                         }
+                        front.buf.extend(batch);
                     }
 
                     // Pick the smaller of the next changed key and the next buffered subtree key.
                     let range_front = ranges.first().and_then(|r| r.buf.front());
-                    match (changed.front(), range_front) {
-                        (None, None) => break,
+                    break match (changed.front(), range_front) {
+                        (None, None) => String::new(),
                         (Some(_), None) => changed.pop_front().unwrap_or_default(),
                         (None, Some(_)) => ranges[0].buf.pop_front().unwrap_or_default(),
                         (Some(c), Some(r)) => match c.cmp(r) {
@@ -1053,9 +1053,12 @@ impl CoreStore {
                                 changed.pop_front().unwrap_or_default()
                             }
                         },
-                    }
+                    };
                 };
-                if key.is_empty() || (!last_key.is_empty() && key <= last_key) {
+                if key.is_empty() {
+                    break;
+                }
+                if !last_key.is_empty() && key <= last_key {
                     continue;
                 }
                 last_key.clone_from(&key);
@@ -2076,6 +2079,7 @@ mod tests {
 
     #[test]
     fn build_incr_handles_hyphenated_siblings_parity() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-hyphen"));
         let mut store = CoreStore::open(&root, StoreMode::Fresh)?;
         let f1 = FeedSpec {

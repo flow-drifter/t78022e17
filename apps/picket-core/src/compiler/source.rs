@@ -538,22 +538,23 @@ impl<'a> View<'a> {
         }
         let mut out = Vec::new();
         let mut local_bad = 0u64;
+        let mut hit_cap = false;
         for k in &keys {
-            let mut at_k = Vec::new();
             src.at_key(k, false, &mut |_, e| {
                 if e.rule_type == RuleType::Dns
                     && e.ip.is_none()
                     && let Some(row) = self.row(e, &mut local_bad)
                 {
-                    at_k.push(row);
+                    out.push(row);
+                    if out.len() >= limit {
+                        hit_cap = true;
+                        return ControlFlow::Break(());
+                    }
                 }
                 ControlFlow::Continue(())
             })?;
-            for row in at_k {
-                out.push(row);
-                if out.len() >= limit {
-                    return self.below(c, key, limit, bad);
-                }
+            if hit_cap {
+                return self.below(c, key, limit, bad);
             }
         }
         *bad += local_bad;

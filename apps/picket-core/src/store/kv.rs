@@ -979,6 +979,33 @@ impl KvCursor {
         self.on = false;
         self.advance()
     }
+
+    /// Positions the cursor on `target` if present without reading the following block when
+    /// `target` falls in the gap between two blocks. Reuses the already-decoded block when
+    /// `target` maps to it; returns `true` iff `self.key() == Some(target)`.
+    pub fn seek_exact(&mut self, target: &[u8]) -> Result<bool> {
+        let Some(n) = self.file.block_of(target) else {
+            self.on = false;
+            return Ok(false);
+        };
+        if !(self.block.is_some() && self.next_block == n + 1) {
+            self.block = Some(self.file.block(n, false)?);
+            self.next_block = n + 1;
+        }
+        self.ended = false;
+        let Some(b) = &self.block else {
+            self.on = false;
+            return Ok(false);
+        };
+        let i = b.lower_bound(target);
+        if i < b.len() {
+            self.at = i;
+            self.on = true;
+            return Ok(b.key(i) == target);
+        }
+        self.on = false;
+        Ok(false)
+    }
 }
 
 // --- scrub ---------------------------------------------------------------------------------------

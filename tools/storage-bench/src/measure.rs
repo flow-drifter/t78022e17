@@ -389,7 +389,7 @@ pub fn phase_controlled<T>(
             }
         }
         Err(err) if crate::progress::is_timeout(&err) => {
-            let msg = err.to_string();
+            let msg = format!("{err:#}");
             let detail = serde_json::json!({
                 "timeout_reason": &msg,
                 "store_stats": stats_val,
@@ -486,6 +486,7 @@ mod tests {
 
     #[test]
     fn phase_controlled_marks_overrun_ok_as_timed_out() {
+        let _serial = crate::progress::test_serial_lock();
         let dir = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-measure-overrun"));
         std::fs::create_dir_all(&dir).unwrap();
         let txns = TxnLog::default();

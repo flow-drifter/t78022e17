@@ -229,6 +229,70 @@ pub(crate) fn at_key_cached(
     at_key_hashed(cache, segs, key, hash, addr, None, out)
 }
 
+fn load_segment_filter(
+    seg: &Segment,
+    filters: &mut Option<&mut [Option<Weak<Filter>>]>,
+    idx: usize,
+) -> Result<Arc<Filter>> {
+    let Some(slot) = filters.as_deref_mut().and_then(|slots| slots.get_mut(idx)) else {
+        return seg.filter();
+    };
+    if let Some(f) = slot.as_ref().and_then(Weak::upgrade) {
+        seg.touch_used();
+        return Ok(f);
+    }
+    let f = seg.filter()?;
+    *slot = Some(Arc::downgrade(&f));
+    Ok(f)
+}
+
+struct KeyProbe<'a> {
+    key: &'a [u8],
+    hash: u64,
+    addr: Option<([u8; 16], u64)>,
+}
+
+fn probe_segment_key(
+    cache: &mut SeekCache,
+    seg: &Arc<Segment>,
+    probe: &KeyProbe<'_>,
+    filters: &mut Option<&mut [Option<Weak<Filter>>]>,
+    idx: usize,
+    found: &mut Vec<Rec>,
+) -> Result<()> {
+    let m = seg.meta();
+    let plain = m.by_sect[Sect::Plain.index()] > 0 && seg.may_hold_lead(Sect::Plain, probe.key);
+    let other = m.by_sect[Sect::Other.index()] > 0 && seg.may_hold_lead(Sect::Other, probe.key);
+    let keyed = plain || other;
+    let addressed = probe
+        .addr
+        .filter(|(first, _)| m.by_sect[Sect::Addr.index()] > 0 && seg.may_hold_lead(Sect::Addr, first));
+    if !keyed && addressed.is_none() {
+        return Ok(());
+    }
+    let f = load_segment_filter(seg, filters, idx)?;
+    if keyed {
+        stats::inc_filter_probe();
+        if f.may_contain(probe.hash) {
+            stats::inc_filter_hit();
+            if plain {
+                collect_at(cache, seg, Sect::Plain, probe.key, None, found)?;
+            }
+            if other {
+                collect_at(cache, seg, Sect::Other, probe.key, None, found)?;
+            }
+        }
+    }
+    if let Some((first, first_hash)) = addressed {
+        stats::inc_filter_probe();
+        if f.may_contain(first_hash) {
+            stats::inc_filter_hit();
+            collect_at(cache, seg, Sect::Addr, &first, Some(probe.key), found)?;
+        }
+    }
+    Ok(())
+}
+
 /// [`at_key_cached`] with precomputed key/address hashes and optional per-segment `Weak<Filter>`
 /// cache slots (ordered to match `segs`, oldest first) so hot point reads stay lock-free without
 /// pinning filters outside [`super::segment::Gate`]'s memory cap.
@@ -241,50 +305,10 @@ pub(crate) fn at_key_hashed(
     mut filters: Option<&mut [Option<Weak<Filter>>]>,
     out: &mut Vec<Rec>,
 ) -> Result<()> {
+    let probe = KeyProbe { key, hash, addr };
     let mut found: Vec<Rec> = Vec::new();
     for (idx, seg) in segs.iter().enumerate().rev() {
-        let m = seg.meta();
-        let plain = m.by_sect[Sect::Plain.index()] > 0 && seg.may_hold_lead(Sect::Plain, key);
-        let other = m.by_sect[Sect::Other.index()] > 0 && seg.may_hold_lead(Sect::Other, key);
-        let keyed = plain || other;
-        let addressed = addr
-            .filter(|(first, _)| m.by_sect[Sect::Addr.index()] > 0 && seg.may_hold_lead(Sect::Addr, first));
-        if !keyed && addressed.is_none() {
-            continue;
-        }
-        let f = match filters.as_deref_mut().and_then(|slots| slots.get_mut(idx)) {
-            Some(slot) => match slot.as_ref().and_then(Weak::upgrade) {
-                Some(f) => {
-                    seg.touch_used();
-                    f
-                }
-                None => {
-                    let f = seg.filter()?;
-                    *slot = Some(Arc::downgrade(&f));
-                    f
-                }
-            },
-            None => seg.filter()?,
-        };
-        if keyed {
-            stats::inc_filter_probe();
-            if f.may_contain(hash) {
-                stats::inc_filter_hit();
-                if plain {
-                    collect_at(cache, seg, Sect::Plain, key, None, &mut found)?;
-                }
-                if other {
-                    collect_at(cache, seg, Sect::Other, key, None, &mut found)?;
-                }
-            }
-        }
-        if let Some((first, first_hash)) = addressed {
-            stats::inc_filter_probe();
-            if f.may_contain(first_hash) {
-                stats::inc_filter_hit();
-                collect_at(cache, seg, Sect::Addr, &first, Some(key), &mut found)?;
-            }
-        }
+        probe_segment_key(cache, seg, &probe, &mut filters, idx, &mut found)?;
     }
     out.append(&mut found);
     Ok(())

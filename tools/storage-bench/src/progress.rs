@@ -5,12 +5,36 @@
 //! processed work units, RSS, and `picket_core::store::stats::StoreStats` deltas.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use picket_core::store::stats::StoreStats;
+
+/// Computes `Instant::now() + dur`, rejecting durations that overflow `Instant`.
+pub fn checked_deadline(dur: Duration, flag: &str) -> Result<Instant> {
+    Instant::now()
+        .checked_add(dur)
+        .ok_or_else(|| anyhow::anyhow!("{flag}: duration {dur:?} exceeds representable Instant"))
+}
+
+/// Validates a timeout duration option up front so an unrepresentable deadline is rejected before
+/// touching benchmark directories.
+pub fn validate_timeout(dur: Option<Duration>, flag: &str) -> Result<Option<Duration>> {
+    if let Some(d) = dur {
+        let _ = checked_deadline(d, flag)?;
+    }
+    Ok(dur)
+}
+
+#[cfg(test)]
+pub(crate) fn test_serial_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Returned when a phase or total-run wall-clock deadline expires.
 #[derive(Clone, Debug)]
@@ -33,6 +57,7 @@ pub fn is_timeout(err: &anyhow::Error) -> bool {
 }
 
 struct Active {
+    id: u64,
     phase: String,
     stage: String,
     unit_label: &'static str,
@@ -45,6 +70,7 @@ struct Active {
     last_stats: StoreStats,
 }
 
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
 static ACTIVE: OnceLock<Mutex<Option<Active>>> = OnceLock::new();
 
@@ -52,16 +78,18 @@ fn slot() -> &'static Mutex<Option<Active>> {
     ACTIVE.get_or_init(|| Mutex::new(None))
 }
 
-/// RAII guard clearing the active phase monitor on drop.
+/// RAII guard clearing its own active phase monitor on drop.
 pub struct Scope {
-    _private: (),
+    id: u64,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        ACTIVE_FLAG.store(false, Ordering::Release);
         let mut g = slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *g = None;
+        if g.as_ref().is_some_and(|a| a.id == self.id) {
+            *g = None;
+            ACTIVE_FLAG.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -73,8 +101,10 @@ pub fn enter(
     progress_every: Option<Duration>,
 ) -> Scope {
     let now = Instant::now();
+    let id = NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed);
     let mut g = slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     *g = Some(Active {
+        id,
         phase: phase.to_string(),
         stage: String::new(),
         unit_label: "items",
@@ -87,7 +117,7 @@ pub fn enter(
         last_stats: StoreStats::snapshot(),
     });
     ACTIVE_FLAG.store(true, Ordering::Release);
-    Scope { _private: () }
+    Scope { id }
 }
 
 /// Updates the current sub-stage label and resets the processed-unit counter.

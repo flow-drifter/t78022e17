@@ -889,7 +889,7 @@ fn render_sample(c: &rusqlite::Connection, view: &View<'_>, rows: &[&Row]) -> Re
         .map(|r| {
             let raw = resolved
                 .get(&(r.feed.clone(), r.entry_id))
-                .and_then(|v| v.as_ref())
+                .and_then(Option::as_ref)
                 .map(|x| x.0.as_str())
                 .unwrap_or("");
             format!("{raw} ({})", r.feed)
@@ -959,7 +959,7 @@ fn scan_chunk(
                 .map(Arc::new);
             *cached_patterns = Some(loaded);
         }
-        let patterns = cached_patterns.as_ref().and_then(|p| p.as_ref());
+        let patterns = cached_patterns.as_ref().and_then(Option::as_ref);
         if patterns.is_none() {
             out.gaps.insert(gap::PATTERNS);
         }
@@ -1029,7 +1029,7 @@ fn scan_chunk(
                 let loaded = view.ip_rules(c, MAX_RELATED, &mut bad)?.ok().map(Arc::new);
                 *cached_ip_rules = Some(loaded);
             }
-            match cached_ip_rules.as_ref().and_then(|p| p.as_ref()) {
+            match cached_ip_rules.as_ref().and_then(Option::as_ref) {
                 Some(ips) => fits &= add_related_slice(&mut rows, ips.as_ref()),
                 None => {
                     out.gaps.insert(gap::IPS);
@@ -1099,7 +1099,7 @@ fn scan_chunk(
                 .map(|r| {
                     let raw = raw_map
                         .get(&(r.feed.clone(), r.entry_id))
-                        .and_then(|v| v.as_ref())
+                        .and_then(Option::as_ref)
                         .map(|x| x.0.as_str())
                         .unwrap_or("");
                     format!("{raw} ({})", r.feed)
@@ -1156,7 +1156,7 @@ fn scan_patterns(
             .map(Arc::new);
         *cached_patterns = Some(loaded);
     }
-    let blocks: Option<Vec<Row>> = cached_patterns.as_ref().and_then(|p| p.as_ref()).map(|p| {
+    let blocks: Option<Vec<Row>> = cached_patterns.as_ref().and_then(Option::as_ref).map(|p| {
         p.iter()
             .filter(|r| !r.rule.is_exception() && !r.rule.is_badfilter())
             .cloned()
@@ -1166,12 +1166,13 @@ fn scan_patterns(
         out.gaps.insert(gap::PATTERNS);
     }
     let blocks = blocks.unwrap_or_default();
+    let no_blocks = blocks.is_empty();
     let mut rows: Vec<Row> = pats.clone();
-    rows.extend(blocks.iter().cloned());
+    rows.extend(blocks);
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
     // No block pattern: nothing for the scanner to find.
-    let report = if blocks.is_empty() {
+    let report = if no_blocks {
         CrossFeedReport::default()
     } else {
         cross_feed_cancellations_within(
@@ -1210,7 +1211,7 @@ fn scan_patterns(
                     .map(|r| {
                         let raw = raw_map
                             .get(&(r.feed.clone(), r.entry_id))
-                            .and_then(|v| v.as_ref())
+                            .and_then(Option::as_ref)
                             .map(|x| x.0.as_str())
                             .unwrap_or("");
                         format!("{raw} ({})", r.feed)

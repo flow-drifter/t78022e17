@@ -30,6 +30,7 @@ pub struct StoreStats {
     pub kv_block_reads: u64,
     pub kv_block_cache_hits: u64,
     pub kv_block_cache_misses: u64,
+    /// Number of open `WorkDb::with` accesses (each callback may execute one or more SQL statements).
     pub workdb_queries: u64,
 }
 

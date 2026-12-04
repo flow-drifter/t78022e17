@@ -291,9 +291,11 @@ impl Sorter {
             cmp: self.cmp,
             arena: self.arena,
             slots: self.slots,
-            runs: self.runs,
+            runs: std::collections::VecDeque::from(self.runs),
+            next_round: Vec::new(),
             pushed: self.pushed,
             active: None,
+            failed: false,
         })
     }
 
@@ -311,10 +313,12 @@ impl Sorter {
 struct ActiveMerge {
     merged: Sorted,
     writer: SpoolWriter,
-    tail: Vec<Spool>,
 }
 
 /// Resumable multi-pass merger produced by [`Sorter::into_merge`].
+///
+/// Merges disjoint adjacent batches in rounds (`O(N log_64 R)` intermediate I/O) while keeping
+/// strict oldest-first tie-breaking across all runs and failing closed after any error.
 pub struct SorterMerge {
     fs: FsRef,
     dir: PathBuf,
@@ -323,53 +327,90 @@ pub struct SorterMerge {
     cmp: Cmp,
     arena: Vec<u8>,
     slots: Vec<(usize, usize)>,
-    runs: Vec<Spool>,
+    runs: std::collections::VecDeque<Spool>,
+    next_round: Vec<Spool>,
     pushed: u64,
     /// Wrapped in `Mutex` solely so `SorterMerge: Sync` (for `&Ctx` across `.await`); accessed
     /// lock-free via `into_inner` under `&mut self`.
     active: Option<std::sync::Mutex<ActiveMerge>>,
+    failed: bool,
 }
 
 impl SorterMerge {
+    fn fail(&mut self) {
+        self.failed = true;
+        self.active = None;
+        self.runs.clear();
+        self.next_round.clear();
+        self.arena.clear();
+        self.slots.clear();
+    }
+
+    fn finish_final(&mut self) -> Result<Sorted> {
+        let mut all_runs = std::mem::take(&mut self.next_round);
+        all_runs.extend(self.runs.drain(..));
+        let (arena, cmp) = (&self.arena, self.cmp);
+        self.slots
+            .sort_by(|a, b| cmp(&arena[a.0..a.0 + a.1], &arena[b.0..b.0 + b.1]));
+        let mut readers = Vec::with_capacity(all_runs.len());
+        for run in &all_runs {
+            readers.push(run.reader()?);
+        }
+        Sorted::from_parts(
+            self.cmp,
+            std::mem::take(&mut self.arena),
+            std::mem::take(&mut self.slots),
+            readers,
+            all_runs,
+            self.pushed,
+        )
+    }
+
+    fn start_next_batch(&mut self) -> Result<()> {
+        if self.runs.len() < 2 {
+            self.next_round.extend(self.runs.drain(..));
+            self.runs = std::collections::VecDeque::from(std::mem::take(&mut self.next_round));
+        }
+        let excess = self.runs.len() + self.next_round.len() - MAX_MERGE_WAYS;
+        let batch_len = (excess + 1).min(MAX_MERGE_WAYS).min(self.runs.len());
+        let batch: Vec<Spool> = self.runs.drain(..batch_len).collect();
+        let mut readers = Vec::with_capacity(batch.len());
+        let mut total = 0u64;
+        for run in &batch {
+            total = total.saturating_add(run.records());
+            readers.push(run.reader()?);
+        }
+        let merged = Sorted::from_parts(self.cmp, Vec::new(), Vec::new(), readers, batch, total)?;
+        let path = self.dir.join(temp_name(&self.tag));
+        let writer = SpoolWriter::create(&self.fs, path, self.compress)?;
+        self.active = Some(std::sync::Mutex::new(ActiveMerge { merged, writer }));
+        Ok(())
+    }
+
     /// Runs at most `max_records` of intermediate run merging. Returns `Ok(None)` while more
     /// intermediate merging remains, or `Ok(Some(sorted))` once the final merge stream is ready.
     pub fn step(&mut self, max_records: usize) -> Result<Option<Sorted>> {
+        if self.failed {
+            return super::misuse("sorter merge failed on an earlier step");
+        }
         if self.active.is_none() {
-            if self.runs.len() <= MAX_MERGE_WAYS {
-                let (arena, cmp) = (&self.arena, self.cmp);
-                self.slots
-                    .sort_by(|a, b| cmp(&arena[a.0..a.0 + a.1], &arena[b.0..b.0 + b.1]));
-                let mut readers = Vec::with_capacity(self.runs.len());
-                for run in &self.runs {
-                    readers.push(run.reader()?);
-                }
-                return Ok(Some(Sorted::from_parts(
-                    self.cmp,
-                    std::mem::take(&mut self.arena),
-                    std::mem::take(&mut self.slots),
-                    readers,
-                    std::mem::take(&mut self.runs),
-                    self.pushed,
-                )?));
+            if self.runs.len() + self.next_round.len() <= MAX_MERGE_WAYS {
+                return match self.finish_final() {
+                    Ok(sorted) => Ok(Some(sorted)),
+                    Err(e) => {
+                        self.fail();
+                        Err(e)
+                    }
+                };
             }
-            // Merge only as many oldest runs as needed (at most MAX_MERGE_WAYS) to drop toward
-            // MAX_MERGE_WAYS while preserving strict oldest-first stability across all runs.
-            let batch_len = (self.runs.len() - MAX_MERGE_WAYS + 1).min(MAX_MERGE_WAYS);
-            let tail = self.runs.split_off(batch_len);
-            let batch = std::mem::take(&mut self.runs);
-            let mut readers = Vec::with_capacity(batch.len());
-            let mut total = 0u64;
-            for run in &batch {
-                total = total.saturating_add(run.records());
-                readers.push(run.reader()?);
+            if let Err(e) = self.start_next_batch() {
+                self.fail();
+                return Err(e);
             }
-            let merged = Sorted::from_parts(self.cmp, Vec::new(), Vec::new(), readers, batch, total)?;
-            let path = self.dir.join(temp_name(&self.tag));
-            let writer = SpoolWriter::create(&self.fs, path, self.compress)?;
-            self.active = Some(std::sync::Mutex::new(ActiveMerge { merged, writer, tail }));
         }
 
         let Some(active_mtx) = self.active.take() else {
+            self.fail();
             return super::misuse("active merge missing");
         };
         let mut act = active_mtx
@@ -377,14 +418,29 @@ impl SorterMerge {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let budget = max_records.max(1);
         for _ in 0..budget {
-            match act.merged.pull()? {
-                Some(rec) => act.writer.push(rec)?,
+            let next = match act.merged.pull() {
+                Ok(n) => n,
+                Err(e) => {
+                    self.fail();
+                    return Err(e);
+                }
+            };
+            match next {
+                Some(rec) => {
+                    if let Err(e) = act.writer.push(rec) {
+                        self.fail();
+                        return Err(e);
+                    }
+                }
                 None => {
-                    let new_spool = act.writer.finish()?;
-                    let mut next_runs = Vec::with_capacity(1 + act.tail.len());
-                    next_runs.push(new_spool);
-                    next_runs.extend(act.tail);
-                    self.runs = next_runs;
+                    let new_spool = match act.writer.finish() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.fail();
+                            return Err(e);
+                        }
+                    };
+                    self.next_round.push(new_spool);
                     return Ok(None);
                 }
             }

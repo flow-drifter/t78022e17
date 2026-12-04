@@ -204,20 +204,23 @@ impl Compiler {
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn set_ancestor_cache_cap(&self, cap: Option<usize>) {
-        *self.ancestor_cache_cap.lock().unwrap_or_else(|p| p.into_inner()) = cap;
+        *self
+            .ancestor_cache_cap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cap;
     }
 
     pub(crate) fn ancestor_cache_cap(&self) -> usize {
         self.ancestor_cache_cap
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unwrap_or(build::ANCESTOR_CACHE_CAP)
     }
 
     pub(crate) fn take_injected_failure(&self, bundle: &str) -> Option<String> {
         self.inject_failure
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(bundle)
     }
 

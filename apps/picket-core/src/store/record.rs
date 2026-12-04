@@ -589,6 +589,46 @@ pub fn decode(r: &mut Reader<'_>, sect: Sect, prev: &mut Prev, runs: &[RunRef]) 
         .ok_or_else(|| super::StoreError::Corrupt("record lead compared below empty target".into()))
 }
 
+#[inline]
+fn decode_addr_prefix(r: &mut Reader<'_>, prev: &mut Prev) -> Result<([u8; 16], [u8; 16])> {
+    let shared = usize::from(r.u8()?);
+    if shared > 16 {
+        return corrupt("address shares more than it has");
+    }
+    let rest = r.bytes(16 - shared)?;
+    let mut first = prev.first;
+    first[shared..].copy_from_slice(rest);
+    let f = u128::from_be_bytes(first);
+    let last = match r.u8()? {
+        LAST_SAME => first,
+        LAST_EXPLICIT => r.array::<16>()?,
+        h if h <= 128 => (f | low_mask(u32::from(h))).to_be_bytes(),
+        _ => return corrupt("unknown address range code"),
+    };
+    prev.first = first;
+    Ok((first, last))
+}
+
+#[inline]
+fn skip_raw_and_value(r: &mut Reader<'_>, raw_t: u8) -> Result<()> {
+    if raw_t == VERBATIM {
+        if std::str::from_utf8(r.len_bytes()?).is_err() {
+            return corrupt("record text is not UTF-8");
+        }
+    } else if raw_t != TEMPLATE_KEY && template_frame(raw_t).is_none() {
+        return corrupt("unknown raw template");
+    }
+    let val_t = r.u8()?;
+    if val_t == VERBATIM {
+        if std::str::from_utf8(r.len_bytes()?).is_err() {
+            return corrupt("record text is not UTF-8");
+        }
+    } else if !matches!(val_t, VALUE_EMPTY | VALUE_PATTERN) {
+        return corrupt("unknown value template");
+    }
+    Ok(())
+}
+
 /// Reads the next record of a block of section `sect`, returning `Ok(None)` without heap
 /// allocations when its lead (first address for `Sect::Addr`, else key) is strictly below
 /// `target`. Full framing, run-index, template-code, and UTF-8 validation still run on skipped
@@ -601,22 +641,7 @@ pub fn decode_if_ge(
     target: &[u8],
 ) -> Result<Option<Rec>> {
     let addr = if sect == Sect::Addr {
-        let shared = usize::from(r.u8()?);
-        if shared > 16 {
-            return corrupt("address shares more than it has");
-        }
-        let rest = r.bytes(16 - shared)?;
-        let mut first = prev.first;
-        first[shared..].copy_from_slice(rest);
-        let f = u128::from_be_bytes(first);
-        let last = match r.u8()? {
-            LAST_SAME => first,
-            LAST_EXPLICIT => r.array::<16>()?,
-            h if h <= 128 => (f | low_mask(u32::from(h))).to_be_bytes(),
-            _ => return corrupt("unknown address range code"),
-        };
-        prev.first = first;
-        Some((first, last))
+        Some(decode_addr_prefix(r, prev)?)
     } else {
         None
     };
@@ -668,21 +693,7 @@ pub fn decode_if_ge(
     };
     let raw_t = r.u8()?;
     if !keep {
-        if raw_t == VERBATIM {
-            if std::str::from_utf8(r.len_bytes()?).is_err() {
-                return corrupt("record text is not UTF-8");
-            }
-        } else if raw_t != TEMPLATE_KEY && template_frame(raw_t).is_none() {
-            return corrupt("unknown raw template");
-        }
-        let val_t = r.u8()?;
-        if val_t == VERBATIM {
-            if std::str::from_utf8(r.len_bytes()?).is_err() {
-                return corrupt("record text is not UTF-8");
-            }
-        } else if !matches!(val_t, VALUE_EMPTY | VALUE_PATTERN) {
-            return corrupt("unknown value template");
-        }
+        skip_raw_and_value(r, raw_t)?;
         return Ok(None);
     }
     let key = key_str.to_owned();

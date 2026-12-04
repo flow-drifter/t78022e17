@@ -156,30 +156,38 @@ fn incomplete_reports(runs: &[&Value]) -> Vec<(String, String)> {
             continue;
         }
         let layout = run["layout"].as_str().unwrap_or("?").to_string();
-        if let Some(st) = run.get("status").and_then(Value::as_str) {
-            if st != "completed" {
-                let phase_note = run
-                    .get("timed_out_phase")
-                    .and_then(Value::as_str)
-                    .map(|p| format!(" (timed_out_phase={p})"))
-                    .unwrap_or_default();
-                out.push((layout, format!("status={st}{phase_note}")));
-                continue;
-            }
-        } else {
-            // Legacy reports without `status` must have completed the full run (`feeds_final`
-            // and `maintain` present) — rejecting `first-build-only` reports stopped at `settle`.
-            let has_final = run.get("extra").and_then(|e| e.get("feeds_final")).is_some();
-            let has_maintain = run["phases"]
-                .as_array()
-                .is_some_and(|ps| ps.iter().any(|p| p["name"].as_str() == Some("maintain")));
-            if !has_final || !has_maintain {
-                out.push((
-                    layout,
-                    "incomplete legacy report (missing feeds_final or maintain phase)".to_string(),
-                ));
-                continue;
-            }
+        if let Some(st) = run.get("status").and_then(Value::as_str)
+            && st != "completed"
+        {
+            let phase_note = run
+                .get("timed_out_phase")
+                .and_then(Value::as_str)
+                .map(|p| format!(" (timed_out_phase={p})"))
+                .unwrap_or_default();
+            out.push((layout, format!("status={st}{phase_note}")));
+            continue;
+        }
+        // Every comparable report (legacy or modern) must include full-run evidence: `feeds_final`,
+        // final query digests, a build phase, and the final `maintain` phase.
+        let has_final = run.get("extra").and_then(|e| e.get("feeds_final")).is_some();
+        let has_queries = run
+            .get("extra")
+            .and_then(|e| e.get("queries"))
+            .and_then(Value::as_object)
+            .is_some_and(|q| !q.is_empty());
+        let has_build = run["phases"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"].as_str() == Some("build-fresh")));
+        let has_maintain = run["phases"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"].as_str() == Some("maintain")));
+        if !has_final || !has_queries || !has_build || !has_maintain {
+            out.push((
+                layout,
+                "incomplete report (missing feeds_final, queries, build-fresh, or maintain phase)"
+                    .to_string(),
+            ));
+            continue;
         }
         if let Some(phases) = run["phases"].as_array()
             && let Some(bad) = phases.iter().find(|p| {
@@ -607,18 +615,30 @@ mod tests {
         let legacy = json!({
             "layout": "segments-z",
             "ingests": [{"feed": "f0", "out": {"run": 1, "staged": 10, "added": 10, "removed": 0, "dropped": 0, "open": 10}}],
-            "phases": [{"name": "import", "elapsed_ms": 10}, {"name": "maintain", "elapsed_ms": 5}],
+            "phases": [{"name": "import", "elapsed_ms": 10}, {"name": "build-fresh", "elapsed_ms": 12}, {"name": "maintain", "elapsed_ms": 5}],
             "extra": {"feeds_final": {}, "queries": {"answers_blake3": "x"}}
         });
         let modern = json!({
             "layout": "core",
             "status": "completed",
             "ingests": [{"feed": "f0", "elapsed_ms": 999, "out": {"run": 1, "staged": 10, "added": 10, "removed": 0, "dropped": 0, "open": 10}}],
-            "phases": [{"name": "import", "status": "completed", "elapsed_ms": 10}],
-            "extra": {"queries": {"answers_blake3": "x"}}
+            "phases": [
+                {"name": "import", "status": "completed", "elapsed_ms": 10},
+                {"name": "build-fresh", "status": "completed", "elapsed_ms": 12},
+                {"name": "maintain", "status": "completed", "elapsed_ms": 5}
+            ],
+            "extra": {"feeds_final": {}, "queries": {"answers_blake3": "x"}}
         });
         assert!(incomplete_reports(&[&legacy, &modern]).is_empty());
         assert!(mismatches(&[&legacy, &modern]).is_empty());
+
+        let incomplete_modern = json!({
+            "layout": "core",
+            "status": "completed",
+            "phases": [{"name": "import", "status": "completed", "elapsed_ms": 10}],
+            "extra": {}
+        });
+        assert_eq!(incomplete_reports(&[&modern, &incomplete_modern]).len(), 1);
 
         let timed_out = json!({
             "layout": "core",

@@ -50,7 +50,7 @@ impl RunOpts {
     fn control(&self) -> PhaseControl {
         PhaseControl {
             probe: self.probe,
-            phase_deadline: self.phase_timeout.map(|d| Instant::now() + d),
+            phase_deadline: self.phase_timeout.and_then(|d| Instant::now().checked_add(d)),
             run_deadline: self.run_deadline,
             progress_every: self.progress_every,
             quiet: false,
@@ -115,8 +115,10 @@ impl Ctx {
             .collect();
         let ctrl = self.opts.control();
         let store = &mut self.store;
+        // Accumulate committed feed outputs outside the fallible closure so a timeout on a later
+        // feed still retains durable ingests in the partial report.
+        let mut outs = Vec::new();
         let res = measure::phase_controlled(&self.root, Some(&self.probe), &self.txns, name, ctrl, || {
-            let mut outs = Vec::new();
             let mut slowest = (0u128, String::new());
             let (mut staged, mut added, mut removed) = (0u64, 0u64, 0u64);
             for (spec, path) in &feeds {
@@ -140,11 +142,9 @@ impl Ctx {
                 "feeds": feeds.len(), "staged": staged, "added": added, "removed": removed,
                 "slowest_feed": slowest.1, "slowest_ms": slowest.0 as u64,
             });
-            Ok((outs, detail))
+            Ok(((), detail))
         })?;
-        if let Some(outs) = res.value {
-            self.ingests.extend(outs);
-        }
+        self.ingests.extend(outs);
         self.record_phase(name, res.phase, res.timed_out);
         Ok(!res.timed_out)
     }
@@ -171,8 +171,9 @@ impl Ctx {
     fn build(&mut self, bundles: &[BundleSpec], mode: BuildMode, name: &str) -> Result<bool> {
         let ctrl = self.opts.control();
         let store = &mut self.store;
+        // Retain published bundle heads even if a subsequent bundle hits a deadline.
+        let mut outs = Vec::new();
         let res = measure::phase_controlled(&self.root, Some(&self.probe), &self.txns, name, ctrl, || {
-            let mut outs = Vec::new();
             let mut per_bundle = Vec::new();
             let (mut keys, mut changed, mut recomputed) = (0u64, 0u64, 0u64);
             crate::compile::take_special_us();
@@ -203,14 +204,12 @@ impl Ctx {
                 "bundles": bundles.len(), "keys": keys, "changed": changed, "recomputed": recomputed,
                 "special_ms": special_ms, "per_bundle": per_bundle,
             });
-            Ok((outs, detail))
+            Ok(((), detail))
         })?;
-        if let Some(outs) = res.value {
-            for (b, elapsed_ms, o) in outs {
-                self.heads.entry(b.clone()).or_default().push(o.head_id.clone());
-                self.builds
-                    .push(json!({ "bundle": b, "phase": name, "elapsed_ms": elapsed_ms, "out": o }));
-            }
+        for (b, elapsed_ms, o) in outs {
+            self.heads.entry(b.clone()).or_default().push(o.head_id.clone());
+            self.builds
+                .push(json!({ "bundle": b, "phase": name, "elapsed_ms": elapsed_ms, "out": o }));
         }
         self.record_phase(name, res.phase, res.timed_out);
         Ok(!res.timed_out)
@@ -542,16 +541,19 @@ pub fn run(args: &Args) -> Result<()> {
     }
     let out = args.path("out")?;
     let stop = args.opt("stop-after").map(str::to_string);
-    let phase_timeout = args
-        .opt("phase-timeout-secs")
-        .map(|v| v.parse::<u64>().context("--phase-timeout-secs"))
-        .transpose()?
-        .map(Duration::from_secs);
+    let phase_timeout = crate::progress::validate_timeout(
+        args.opt("phase-timeout-secs")
+            .map(|v| v.parse::<u64>().context("--phase-timeout-secs"))
+            .transpose()?
+            .map(Duration::from_secs),
+        "--phase-timeout-secs",
+    )?;
     let run_deadline = args
         .opt("timeout-secs")
         .map(|v| v.parse::<u64>().context("--timeout-secs"))
         .transpose()?
-        .map(|s| Instant::now() + Duration::from_secs(s));
+        .map(|s| crate::progress::checked_deadline(Duration::from_secs(s), "--timeout-secs"))
+        .transpose()?;
     let progress_every = args
         .opt("progress-secs")
         .map(|v| v.parse::<u64>().context("--progress-secs"))
@@ -651,8 +653,16 @@ pub fn run(args: &Args) -> Result<()> {
                 let ok = ctx.simple("maintain", |s| s.maintain())?;
                 if ok {
                     extra.insert("feeds_after_retention".into(), ctx.digests()?);
+                    if let Err(err) = crate::progress::check_deadlines(None, ctx.opts.run_deadline) {
+                        extra.insert("post_maintain_timeout".into(), json!(format!("{err:#}")));
+                        ctx.timed_out_phase = Some("maintain".to_string());
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
                 }
-                ok
             }
             other => {
                 if let Some(n) = other.strip_prefix("update-") {
@@ -672,11 +682,11 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
 
-    let omitted_phases: Vec<String> = if let Some(to) = &ctx.timed_out_phase {
-        planned.iter().skip_while(|p| *p != to).skip(1).cloned().collect()
-    } else {
-        Vec::new()
-    };
+    let omitted_phases: Vec<String> = full_planned
+        .iter()
+        .filter(|p| !ctx.completed_phases.contains(p) && ctx.timed_out_phase.as_deref() != Some(p.as_str()))
+        .cloned()
+        .collect();
     let status = if aborted {
         "timed_out"
     } else if stopped_early {

@@ -17,7 +17,6 @@
 //! merge of shards rewrites no file. An address run's key is its shard's name, a zero byte and
 //! its first address (16 bytes, big-endian); its value is its last address and its value.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as Atomic};
@@ -605,6 +604,60 @@ pub struct KeyLookup {
     files: Vec<LookupFile>,
 }
 
+enum ProbeHit {
+    Miss,
+    Tombstone,
+    Found(KeyRec),
+}
+
+impl LookupFile {
+    fn decode_cursor_value(&self) -> Result<ProbeHit> {
+        match self.cursor.value() {
+            Some(v) => decode_rec(v).map(ProbeHit::Found),
+            None => Ok(ProbeHit::Tombstone),
+        }
+    }
+
+    fn probe_key(&mut self, kb: &[u8], hash: u64) -> Result<ProbeHit> {
+        if self.file.meta().records == 0 {
+            return Ok(ProbeHit::Miss);
+        }
+        stats::inc_filter_probe();
+        let f = match &self.filter {
+            Some(f) => f,
+            None => self.filter.insert(self.file.key_filter()?),
+        };
+        if !f.may_contain(hash) {
+            return Ok(ProbeHit::Miss);
+        }
+        stats::inc_filter_hit();
+        if self.started && kb < self.min_seek.as_slice() {
+            // Out-of-order probe (e.g. ancestor lookup): leave the ascending cursor in place.
+            return match self.file.get_hashed(kb, hash)? {
+                Some(Some(v)) => decode_rec(&v).map(ProbeHit::Found),
+                Some(None) => Ok(ProbeHit::Tombstone),
+                None => Ok(ProbeHit::Miss),
+            };
+        }
+        let hit = match self.cursor.seek_exact(kb) {
+            Ok(hit) => hit,
+            Err(e) => {
+                self.cursor = self.file.cursor();
+                self.started = false;
+                self.min_seek.clear();
+                return Err(e);
+            }
+        };
+        self.min_seek.clear();
+        self.min_seek.extend_from_slice(kb);
+        self.started = true;
+        if hit {
+            return self.decode_cursor_value();
+        }
+        Ok(ProbeHit::Miss)
+    }
+}
+
 impl KeyLookup {
     pub fn new(view: Arc<KeySetView>) -> KeyLookup {
         let files = view
@@ -631,61 +684,10 @@ impl KeyLookup {
         let kb = key.as_bytes();
         let hash = filter::key_hash(kb);
         for lf in &mut self.files {
-            if lf.file.meta().records == 0 {
-                continue;
-            }
-            stats::inc_filter_probe();
-            let f = match &lf.filter {
-                Some(f) => f,
-                None => lf.filter.insert(lf.file.key_filter()?),
-            };
-            if !f.may_contain(hash) {
-                continue;
-            }
-            stats::inc_filter_hit();
-            if lf.started && kb < lf.min_seek.as_slice() {
-                // Out-of-order probe (e.g. ancestor lookup): leave the ascending cursor in place.
-                match lf.file.get_hashed(kb, hash)? {
-                    Some(Some(v)) => return decode_rec(&v).map(Some),
-                    Some(None) => return Ok(None),
-                    None => continue,
-                }
-            }
-            if lf.started {
-                if lf.cursor.ended() {
-                    continue;
-                }
-                if let Some(cur) = lf.cursor.key() {
-                    match cur.cmp(kb) {
-                        Ordering::Equal => {
-                            return match lf.cursor.value() {
-                                Some(v) => decode_rec(v).map(Some),
-                                None => Ok(None),
-                            };
-                        }
-                        Ordering::Greater => {
-                            // `cur` is the first key >= `min_seek`, and `min_seek <= kb < cur`,
-                            // so `kb` is absent and we keep the loaded block intact.
-                            continue;
-                        }
-                        Ordering::Less => {}
-                    }
-                }
-            }
-            if let Err(e) = lf.cursor.seek(kb) {
-                lf.cursor = lf.file.cursor();
-                lf.started = false;
-                lf.min_seek.clear();
-                return Err(e);
-            }
-            lf.min_seek.clear();
-            lf.min_seek.extend_from_slice(kb);
-            lf.started = true;
-            if lf.cursor.key() == Some(kb) {
-                return match lf.cursor.value() {
-                    Some(v) => decode_rec(v).map(Some),
-                    None => Ok(None),
-                };
+            match lf.probe_key(kb, hash)? {
+                ProbeHit::Miss => continue,
+                ProbeHit::Tombstone => return Ok(None),
+                ProbeHit::Found(rec) => return Ok(Some(rec)),
             }
         }
         Ok(None)

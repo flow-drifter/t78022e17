@@ -3,6 +3,7 @@
 
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 MIB = 1024.0 * 1024.0
@@ -30,12 +31,32 @@ def fmt_stats(st: dict) -> str:
     return " ".join(parts)
 
 
-def summarize(path: Path) -> None:
-    data = json.loads(path.read_text())
+def load_report(raw: str) -> tuple[str, dict]:
+    if raw == "-":
+        return "<stdin>", json.load(sys.stdin)
+    cwd_base = Path.cwd().resolve()
+    cwd_target = (cwd_base / raw).resolve()
+    if cwd_target.is_relative_to(cwd_base):
+        return cwd_target.name, json.loads(cwd_target.read_text(encoding="utf-8"))
+    script_base = Path(__file__).resolve().parent
+    script_target = (script_base / raw).resolve()
+    if script_target.is_relative_to(script_base):
+        return script_target.name, json.loads(script_target.read_text(encoding="utf-8"))
+    tmp_base = Path(tempfile.gettempdir()).resolve()
+    tmp_target = (tmp_base / raw).resolve()
+    if tmp_target.is_relative_to(tmp_base):
+        return tmp_target.name, json.loads(tmp_target.read_text(encoding="utf-8"))
+    raise ValueError(
+        f"refusing path outside working, script, or temp directory: {raw}"
+    )
+
+
+def summarize(raw: str) -> None:
+    label, data = load_report(raw)
     kind = data.get("kind") or data.get("layout", "?")
     workload = data.get("workload", "?")
     status = data.get("status", "completed")
-    print(f"=== {path.name} ({kind} on {workload}, status={status}) ===")
+    print(f"=== {label} ({kind} on {workload}, status={status}) ===")
     if data.get("timed_out_phase"):
         print(f"  timed_out_phase: {data['timed_out_phase']}")
     if data.get("omitted_phases"):
@@ -73,7 +94,7 @@ def main(argv: list[str]) -> int:
         print("usage: summarize-run.py REPORT.json [REPORT2.json ...]", file=sys.stderr)
         return 2
     for arg in argv:
-        summarize(Path(arg))
+        summarize(arg)
     return 0
 
 

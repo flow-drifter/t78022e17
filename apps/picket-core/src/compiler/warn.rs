@@ -1714,10 +1714,7 @@ impl RecheckJob {
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
-                        let mut ordered = match ordered_in {
-                            Some(o) => o,
-                            None => view.open_ordered()?,
-                        };
+                        let mut ordered = ordered_in;
                         let (warn, _) = concerned(&model, &block);
                         let mut ops = Vec::new();
                         let mut checked = 0usize;
@@ -1727,9 +1724,13 @@ impl RecheckJob {
                                 return Ok::<_, anyhow::Error>((ops, Some((after, below)), ordered));
                             }
                             if let Some(cursor) = below.take() {
+                                let ord = match ordered.as_mut() {
+                                    Some(o) => o,
+                                    None => ordered.insert(view.open_ordered()?),
+                                };
                                 // Every descendant of a subdomain rule, a page at a time (CP9).
                                 let (page, next) = super::source::descendants_page_ordered(
-                                    &mut ordered,
+                                    ord,
                                     &view,
                                     &after,
                                     &cursor,
@@ -1737,14 +1738,7 @@ impl RecheckJob {
                                 )?;
                                 for d in &page {
                                     check_key_one_ordered(
-                                        c,
-                                        &mut ordered,
-                                        &view,
-                                        &block,
-                                        &matcher,
-                                        &warn,
-                                        d,
-                                        &mut ops,
+                                        c, ord, &view, &block, &matcher, &warn, d, &mut ops,
                                     )?;
                                 }
                                 checked += page.len();
@@ -1754,16 +1748,11 @@ impl RecheckJob {
                             let Some((k, f)) = matcher.keyed_after(&after) else {
                                 return Ok((ops, None, ordered));
                             };
-                            check_key_one_ordered(
-                                c,
-                                &mut ordered,
-                                &view,
-                                &block,
-                                &matcher,
-                                &warn,
-                                k,
-                                &mut ops,
-                            )?;
+                            let ord = match ordered.as_mut() {
+                                Some(o) => o,
+                                None => ordered.insert(view.open_ordered()?),
+                            };
+                            check_key_one_ordered(c, ord, &view, &block, &matcher, &warn, k, &mut ops)?;
                             checked += 1;
                             after = k.clone();
                             if !f.subs().is_empty() {
@@ -1781,7 +1770,7 @@ impl RecheckJob {
                 .await?;
                 match next {
                     Some((after, below)) => {
-                        self.keyed_src = Some(ordered_back);
+                        self.keyed_src = ordered_back;
                         RStage::Keyed { m, b, after, below }
                     }
                     None if matcher_has_patterns(&self.matcher) => RStage::Patterns {
