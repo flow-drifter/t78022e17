@@ -160,7 +160,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
             <span className="text-small">{answer && <><SafeText>{answer}</SafeText>{record.answers.length > 1 && ` +${record.answers.length - 1}`} · </>}
               <SafeText>{record.rcode}</SafeText> · {record.proto.toUpperCase()}</span>
           </div>
-          <strong className="text-xl leading-none tracking-tight tabular-nums">{time(delivery?.end_us ?? total)}</strong>
+          <strong className="text-title font-semibold tracking-tight tabular-nums">{time(delivery?.end_us ?? total)}</strong>
         </div>
         {trace.truncated && <p className="text-small text-attention-foreground">Partial trace. Some operations or source names were omitted.</p>}
         {!trace.spans.length && <p className="text-small">No operations retained.</p>}

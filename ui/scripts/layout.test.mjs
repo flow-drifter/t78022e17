@@ -19,7 +19,7 @@ after(async () => {
   await demo?.close();
 });
 
-test("registered pages and their linked tabs share the desktop shell gutters", async t => {
+test("registered pages and their linked tabs share the desktop shell gutters and title typography", async t => {
   const page = await browser.newPage({ baseURL, viewport: { width: 1920, height: 1080 } });
   await page.goto("/queries");
   const record = new URL(await page.locator('main a[href*="record="]').first().getAttribute("href"), baseURL).searchParams.get("record");
@@ -72,9 +72,16 @@ test("registered pages and their linked tabs share the desktop shell gutters", a
       const bounds = main.getBoundingClientRect();
       const style = getComputedStyle(main);
       const expected = [bounds.left + parseFloat(style.paddingLeft), bounds.right - parseFloat(style.paddingRight)];
-      const sections = [main.querySelector("h1").closest("header") ?? main.firstElementChild, ...main.querySelectorAll('[role="tabpanel"]')];
-      return { expected, actual: sections.filter(el => el.checkVisibility()).map(el => [el.getBoundingClientRect().left, el.getBoundingClientRect().right]) };
+      const heading = main.querySelector("h1");
+      const titleStyle = getComputedStyle(heading);
+      const sections = [heading.closest("header") ?? main.firstElementChild, ...main.querySelectorAll('[role="tabpanel"]')];
+      return {
+        expected,
+        actual: sections.filter(el => el.checkVisibility()).map(el => [el.getBoundingClientRect().left, el.getBoundingClientRect().right]),
+        title: [titleStyle.fontSize, titleStyle.lineHeight, titleStyle.fontWeight],
+      };
     });
+    assert.deepEqual(positions.title, ["20px", "28px", "600"], route);
     assert.ok(positions.actual.length, route);
     for (const edges of positions.actual) assert.deepEqual(edges, positions.expected, route);
   }
@@ -91,6 +98,31 @@ test("registered pages and their linked tabs share the desktop shell gutters", a
     return [frame.left - bounds.left, bounds.right - frame.right, frame.top - bounds.top, bounds.bottom - frame.bottom];
   });
   assert.deepEqual(gaps, [1, 1, 1, 1], "headerless table meets the four panel borders");
+  await page.close();
+});
+
+test("chart headings, technical text and standalone status messages use the shared type scale", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } });
+  const typography = locator => locator.evaluate(el => {
+    const style = getComputedStyle(el);
+    return [style.fontSize, style.lineHeight, style.fontWeight];
+  });
+
+  await page.goto("/lookup-providers/q9?tab=activity");
+  for (const name of ["On the edges", "Calls, timeouts and errors"]) {
+    assert.deepEqual(await typography(page.getByRole("heading", { name, exact: true })), ["15px", "22px", "600"], name);
+  }
+  const tick = page.locator(".recharts-cartesian-axis-tick-value").first();
+  assert.equal((await typography(tick))[0], "12px", "chart caption");
+
+  await page.goto("/browser-extension");
+  assert.deepEqual(await typography(page.getByText("sha256sum", { exact: true })), ["12px", "16px", "400"]);
+  await page.goto("/queries");
+  const domain = page.locator("main td .font-mono").first();
+  assert.ok(await domain.evaluate(el => getComputedStyle(el).fontSize === getComputedStyle(el.parentElement).fontSize), "inline domain inherits its size");
+
+  await page.goto("/dnssec");
+  assert.deepEqual(await typography(page.getByText("The audit is on.", { exact: true })), ["14px", "20px", "400"]);
   await page.close();
 });
 
@@ -130,6 +162,15 @@ test("dense tables fit on either side of the sidebar breakpoint and expose their
       await table.getByText(detail, { exact: true }).filter({ visible: true }).waitFor();
       await table.getByRole("button", { name: /^Less about / }).first().click();
     }
+  }
+  for (const [route, width] of [["/lookup-providers", 640], ["/queries", 1024], ["/devices", 1280]]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(route);
+    const table = page.locator("main table").first();
+    assert.ok(await table.evaluate(el => {
+      const parent = el.parentElement.getBoundingClientRect();
+      return el.getBoundingClientRect().right <= parent.right && document.documentElement.scrollWidth === innerWidth;
+    }), route + " at " + width);
   }
   await page.close();
 });

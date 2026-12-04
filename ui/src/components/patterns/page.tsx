@@ -78,8 +78,8 @@ export function PageHeader({
           </ol>
         </nav>
       )}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0 space-y-1.5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+        <div className="min-w-0 space-y-1.5 sm:flex-[1_1_18rem]">
           <h1 className="text-title font-semibold tracking-tight break-words">{title}</h1>
           {badges}
           {description && <p className="max-w-3xl text-body text-muted-foreground">{description}</p>}

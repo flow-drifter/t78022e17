@@ -19,7 +19,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
   return (
     <div className="space-y-4">
       <TimeRangeBar {...inv.bar} />
-      <h3 className="text-heading font-semibold">On the edges</h3>
+      <h2 className="text-section font-semibold">On the edges</h2>
       <Explain>Lookups made before answering, from each edge's reports. Choose one edge above to see it alone.</Explain>
       <div className="grid gap-4 xl:grid-cols-2">
         <MetricPanel
@@ -96,7 +96,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
       </div>
-      <h3 className="text-heading font-semibold">On core</h3>
+      <h2 className="text-section font-semibold">On core</h2>
       <Explain>Core's lookups after answering, its retries and rechecks for this provider, and the verdicts it publishes to edges. Not limited to one edge.</Explain>
       <div className="grid gap-4 xl:grid-cols-2">
         <MetricPanel

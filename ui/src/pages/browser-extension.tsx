@@ -1,5 +1,6 @@
 import { DownloadIcon } from "lucide-react";
-import { PageHeader, Section } from "@/components/common/page";
+import { Section } from "@/components/common/page";
+import { PageHeader } from "@/components/patterns/page";
 import { QueryView } from "@/components/common/states";
 import { CopyField } from "@/components/common/copy-button";
 import { Mono, SafeText } from "@/components/common/text";
@@ -49,7 +50,7 @@ export function BrowserExtensionPage() {
         title="Browser extension"
         description="A block page and temporary allows in Brave and Firefox, served by the edge's bypass API. Check a download's SHA-256 before installing it."
       />
-      <QueryView query={builds} what="Browser extension builds" rows={3} empty={<p className="text-sm text-muted-foreground">No builds in this core package.</p>} isEmpty={(d) => d.items.length === 0}>
+      <QueryView query={builds} what="Browser extension builds" rows={3} empty={<p className="text-body text-muted-foreground">No builds in this core package.</p>} isEmpty={(d) => d.items.length === 0}>
         {(d) => (
           <div className="grid gap-4 lg:grid-cols-2">
             {d.items.map((b) => {
@@ -57,7 +58,7 @@ export function BrowserExtensionPage() {
               return (
                 <Section key={b.path} title={<span className="capitalize">{b.browser}</span>} description={`Version ${b.version}, ${formatBytes(b.size)}`}>
                   <div className="space-y-3">
-                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                    <div className="flex flex-wrap items-center gap-2 text-body">
                       <SafeText mono>{b.file}</SafeText>
                       {href && (
                         <Button asChild size="sm" variant="outline">
@@ -67,7 +68,7 @@ export function BrowserExtensionPage() {
                         </Button>
                       )}
                     </div>
-                    <div className="text-sm">
+                    <div className="text-body">
                       SHA-256 <CopyField value={b.sha256} label="Copy the SHA-256" />
                     </div>
                   </div>
@@ -80,16 +81,16 @@ export function BrowserExtensionPage() {
       <div className="grid gap-4 lg:grid-cols-2">
         {Object.entries(STEPS).map(([browser, steps]) => (
           <Section key={browser} title={<span>Install in <span className="capitalize">{browser}</span></span>}>
-            <ol className="list-decimal space-y-1 pl-5 text-sm">
+            <ol className="list-decimal space-y-1 pl-5 text-body">
               {steps.map((s) => (
                 <li key={s}>{s}</li>
               ))}
             </ol>
-            {browser === "firefox" && <p className="mt-2 text-xs text-muted-foreground">Accepted risk: {FIREFOX_RISK}</p>}
+            {browser === "firefox" && <p className="mt-2 text-caption text-muted-foreground">Accepted risk: {FIREFOX_RISK}</p>}
           </Section>
         ))}
       </div>
-      <p className="text-xs text-muted-foreground">
+      <p className="text-caption text-muted-foreground">
         Verify a download with <Mono>sha256sum</Mono> (Linux) or <Mono>shasum -a 256</Mono> (macOS) and compare it with the sum shown here.
       </p>
     </div>
