@@ -70,6 +70,12 @@ export interface Selection<R> {
   disabled?: (row: R) => boolean;
 }
 
+const SORT_HEADING = {
+  asc: { aria: "ascending", icon: ArrowUpIcon },
+  desc: { aria: "descending", icon: ArrowDownIcon },
+  none: { aria: "none", icon: ChevronsUpDownIcon },
+} as const;
+
 const ORDER: Breakpoint[] = ["sm", "md", "lg", "xl"];
 // Written out in full: Tailwind finds class names by reading the source.
 const COLUMN_FROM: Record<Breakpoint, string> = { sm: "hidden sm:table-cell", md: "hidden md:table-cell", lg: "hidden lg:table-cell", xl: "hidden xl:table-cell" };
@@ -190,24 +196,35 @@ export function CollectionTable<R>({
                 </th>
               )}
               {columns.map((c, i) => {
-                const active = sort?.id === c.id ? sort.dir : null;
+                const direction = sort?.id === c.id ? sort.dir : "none";
+                const { aria, icon: SortIcon } = SORT_HEADING[direction];
+                let heading: React.ReactNode = c.header;
+                if (c.headerHidden) {
+                  heading = <span className="sr-only">{c.header}</span>;
+                } else if (c.sort) {
+                  heading = (
+                    <button type="button" onClick={() => cycle(c)} className="-mx-1 inline-flex h-7 items-center gap-1 rounded px-1 hover:text-foreground">
+                      {c.header}
+                      <SortIcon className={cn("size-3.5", direction === "none" && "opacity-60")} aria-hidden />
+                    </button>
+                  );
+                }
                 return (
                   <th
                     key={c.id}
                     scope="col"
-                    aria-sort={c.sort ? (active === "asc" ? "ascending" : active === "desc" ? "descending" : "none") : undefined}
-                    className={cn("px-3 py-2 font-medium max-sm:px-2 first:ps-4", i === columns.length - 1 && endGutter, c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"], c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden", c.priority === "action" && "max-sm:w-24", c.align === "right" && "text-right", c.className)}
-                  >
-                    {c.headerHidden ? (
-                      <span className="sr-only">{c.header}</span>
-                    ) : c.sort ? (
-                      <button type="button" onClick={() => cycle(c)} className="-mx-1 inline-flex h-7 items-center gap-1 rounded px-1 hover:text-foreground">
-                        {c.header}
-                        {active === "asc" ? <ArrowUpIcon className="size-3.5" aria-hidden /> : active === "desc" ? <ArrowDownIcon className="size-3.5" aria-hidden /> : <ChevronsUpDownIcon className="size-3.5 opacity-60" aria-hidden />}
-                      </button>
-                    ) : (
-                      c.header
+                    aria-sort={c.sort ? aria : undefined}
+                    className={cn(
+                      "px-3 py-2 font-medium max-sm:px-2 first:ps-4",
+                      i === columns.length - 1 && endGutter,
+                      c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
+                      c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
+                      c.priority === "action" && "max-sm:w-24",
+                      c.align === "right" && "text-right",
+                      c.className,
                     )}
+                  >
+                    {heading}
                   </th>
                 );
               })}

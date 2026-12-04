@@ -281,7 +281,8 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
   const [busy, setBusy] = React.useState(false);
   const [said, setSaid] = React.useState<{ tone: "done" | "failed"; text: string } | null>(null);
   // The rows an action was taken on leave the list: focus goes to what happened, not to the page's top.
-  const note = React.useRef<HTMLParagraphElement>(null);
+  const note = React.useRef<HTMLOutputElement>(null);
+  const noteTone = said?.tone === "failed" ? "border-critical/40 bg-critical-surface text-critical-foreground" : "bg-muted/40";
   const tell = (tone: "done" | "failed", text: string) => {
     setSaid({ tone, text });
     setSelected(new Set());
@@ -404,9 +405,15 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
             <LockNote locked={locked} what="deleting a feed changes which files this provider takes" />
           </div>
         )}
-        <p ref={note} tabIndex={-1} role={said?.tone === "failed" ? "alert" : "status"} data-slot="review-note" className={said ? (said.tone === "failed" ? "mb-3 rounded-md border border-critical/40 bg-critical-surface p-2 text-body text-critical-foreground outline-none" : "mb-3 rounded-md border bg-muted/40 p-2 text-body outline-none") : "sr-only"}>
+        <output
+          ref={note}
+          tabIndex={-1}
+          role={said?.tone === "failed" ? "alert" : undefined}
+          data-slot="review-note"
+          className={said ? `mb-3 block rounded-md border p-2 text-body outline-none ${noteTone}` : "sr-only"}
+        >
           {said?.text ?? ""}
-        </p>
+        </output>
         <QueryView query={feeds} what="The feeds" rows={4}>
           {() =>
             review && bundles.data === undefined ? (

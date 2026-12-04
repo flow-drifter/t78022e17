@@ -20,7 +20,7 @@ npm run lint      # eslint (no warnings allowed)
 npm run typecheck # TypeScript only; build also runs it once
 npm run build     # type-check and build ui/dist
 npm test          # vitest: API client, schema forms, every page and the main flows
-npx playwright-core install --only-shell chromium  # install the layout test browser once
+./node_modules/.bin/playwright-core install --only-shell chromium  # install the layout test browser once
 npm run test:layout  # check desktop, tablet and phone layouts in Chromium
 npm run dev       # dev server; proxies /api, /lists, /lanca to PICKET_CORE_DEV_URL
 ```

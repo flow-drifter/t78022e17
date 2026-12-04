@@ -1134,7 +1134,7 @@ jobs:
           npm run lint
           npm run build
           npm test
-          npx playwright-core install --only-shell chromium
+          ./node_modules/.bin/playwright-core install --only-shell chromium
           npm run test:layout
 
   browser-extension:

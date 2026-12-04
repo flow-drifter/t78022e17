@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 import { escapeControl } from "@/lib/text";
 
 /** The scope every investigation page shares besides its time range: one edge, or all of them. */
-export function EdgeSelector({ value, onChange, allowEach, className }: { value: string; onChange: (e: string) => void; allowEach?: boolean; className?: string }) {
+export function EdgeSelector({ value, onChange, allowEach, className }: Readonly<{ value: string; onChange: (e: string) => void; allowEach?: boolean; className?: string }>) {
   const edges = useEdges();
   return (
     <Select value={value} onValueChange={onChange}>
