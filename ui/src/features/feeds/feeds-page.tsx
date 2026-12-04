@@ -136,7 +136,7 @@ export function FeedsPage() {
   const bundles = useEntities("bundles");
   const search = useSearch({ from: "/feeds" });
   const navigate = useNavigate({ from: "/feeds" });
-  const { text, inputProps, cancel } = useListFilter("/feeds");
+  const { text, inputKey, inputProps, cancel } = useListFilter("/feeds");
   const filter = search.show ?? "all";
   const setFilter = (value: string | null) => {
     cancel();
@@ -192,7 +192,7 @@ export function FeedsPage() {
         <div className="flex flex-wrap items-end gap-2 pb-3" role="search" aria-label="Filter feeds">
           <label className="flex min-w-0 flex-col gap-1 text-small text-muted-foreground">
             Name, id or provider
-            <Input {...inputProps} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
+            <Input key={inputKey} {...inputProps} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
           </label>
           <label className="flex flex-col gap-1 text-small text-muted-foreground">
             Show

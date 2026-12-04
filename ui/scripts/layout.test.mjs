@@ -342,6 +342,29 @@ test("feed filters wait for IME composition to finish", async () => {
   await page.close();
 });
 
+test("Back abandons an active IME composition and restores the previous feed filter", async () => {
+  const page = await browser.newPage({ baseURL });
+  await page.goto("/feeds?q=manual");
+  const show = page.getByRole("combobox", { name: "Which feeds to show" });
+  await show.click();
+  await page.getByRole("option", { name: "Manual lists" }).click();
+  await page.waitForURL(url => url.searchParams.get("show") === "manual");
+  const input = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
+  await input.focus();
+  await input.evaluate(el => el.select());
+  const ime = await page.context().newCDPSession(page);
+  await ime.send("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
+  assert.equal(await input.inputValue(), "に");
+  await page.goBack();
+  await show.getByText("All feeds", { exact: true }).waitFor();
+  await ime.send("Input.insertText", { text: "日本" });
+  assert.equal(await input.inputValue(), "manual");
+  assert.equal(new URL(page.url()).search, "?q=manual");
+  await input.fill("hagezi");
+  await page.waitForURL(url => url.searchParams.get("q") === "hagezi");
+  await page.close();
+});
+
 test("desktop object links, numeric columns and primary actions use the same presentation", async () => {
   const page = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
   for (const [path, tableName] of [["/feeds", "Feeds"], ["/bundles/block-common", "Bundle feeds"]]) {
