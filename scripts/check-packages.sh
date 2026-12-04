@@ -449,9 +449,11 @@ contents() {
 	core_pid=""
 }
 
-check_modules() {
-	core_curl -sSf -b "$work/cookies" "$base/api/ui/v1/$1" -o "$work/modules.json" || return 1
-	python3 -c 'import json, sys; ids=sorted(m["id"] for m in json.load(open(sys.argv[1]))); print(ids); sys.exit(ids != sorted(sys.argv[2].split()))' "$work/modules.json" "$2"
+check_modules() { # API path, expected IDs
+	modules_path=$1
+	modules_ids=$2
+	core_curl -sSf -b "$work/cookies" "$base/api/ui/v1/$modules_path" -o "$work/modules.json" || return 1
+	python3 -c 'import json, sys; ids=sorted(m["id"] for m in json.load(open(sys.argv[1]))); print(ids); sys.exit(ids != sorted(sys.argv[2].split()))' "$work/modules.json" "$modules_ids"
 }
 
 # Clean means no complaint at all, not just exit 0 (verify exits 0 on some warnings).
@@ -467,22 +469,27 @@ free_port() {
 }
 
 wait_http() { # url, seconds
+	wait_url=$1
+	wait_secs=$2
 	i=0
-	while [ "$i" -lt "$2" ]; do
-		if core_curl -s -o /dev/null --max-time 5 "$1" 2>/dev/null; then return 0; fi
+	while [ "$i" -lt "$wait_secs" ]; do
+		if core_curl -s -o /dev/null --max-time 5 "$wait_url" 2>/dev/null; then return 0; fi
 		i=$((i + 1))
 		sleep 1
 	done
 	# The last try says why.
-	core_curl -sS -o /dev/null --max-time 5 "$1"
+	core_curl -sS -o /dev/null --max-time 5 "$wait_url"
 }
 
 same_body() { # url, file
-	core_curl -sSf --max-time 20 "$1" -o "$work/body" && cmp -s "$work/body" "$2"
+	body_url=$1
+	body_file=$2
+	core_curl -sSf --max-time 20 "$body_url" -o "$work/body" && cmp -s "$work/body" "$body_file"
 }
 
 api_document() { # base URL
-	core_curl -sSf -b "$work/cookies" "$1/api/ui/v1/openapi.json" -o "$work/openapi.json" &&
+	doc_base=$1
+	core_curl -sSf -b "$work/cookies" "$doc_base/api/ui/v1/openapi.json" -o "$work/openapi.json" &&
 		grep -q '"openapi"' "$work/openapi.json"
 }
 
@@ -525,14 +532,16 @@ e2_at() { # core base URL, package-transitions.py arguments
 # Signs in as admin with the first password (decision 0009: POST /api/ui/v1/session with
 # X-Picket-UI: 1), keeping the session cookie in $work/cookies, and checks the session answers.
 sign_in() { # base URL, password file
+	sign_in_base=$1
+	sign_in_password=$2
 	umask 077
-	as_root head -n 1 "$2" | python3 -c 'import json, sys; print(json.dumps({"user": "admin", "password": sys.stdin.read().strip()}))' > "$work/sign-in.json"
+	as_root head -n 1 "$sign_in_password" | python3 -c 'import json, sys; print(json.dumps({"user": "admin", "password": sys.stdin.read().strip()}))' > "$work/sign-in.json"
 	umask 022
 	core_curl -sSf --max-time 20 -c "$work/cookies" -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' \
-		--data-binary @"$work/sign-in.json" -o /dev/null "$1/api/ui/v1/session" || return 1
+		--data-binary @"$work/sign-in.json" -o /dev/null "$sign_in_base/api/ui/v1/session" || return 1
 	rm -f "$work/sign-in.json"
 	grep -q 'picket-session' "$work/cookies" &&
-		[ "$(core_curl -sS -b "$work/cookies" -o /dev/null -w '%{http_code}' "$1/api/ui/v1/session")" = 200 ]
+		[ "$(core_curl -sS -b "$work/cookies" -o /dev/null -w '%{http_code}' "$sign_in_base/api/ui/v1/session")" = 200 ]
 }
 
 # --- C: core lifecycle ---------------------------------------------------------------------------
@@ -948,8 +957,9 @@ e2_upstream() {
 
 # The known allowed and blocked names, asked at the edge's listener (<when> names the moment).
 e2_answers() { # when (DNS only: no core API call, so no core certificate)
-	check "$1: a known allowed name is answered" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
-	check "$1: a known blocked name is blocked" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
+	answers_when=$1
+	check "$answers_when: a known allowed name is answered" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
+	check "$answers_when: a known blocked name is blocked" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
 }
 
 never_forwarded_blocked() {

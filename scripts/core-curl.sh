@@ -56,12 +56,16 @@ for a; do
 	https://127.0.0.1:*)
 		rest=${a#https://127.0.0.1:}
 		p=${rest%%[/?#]*}
-		case $p in '' | *[!0-9]*) die "no port in $a" ;; esac
+		case $p in
+		'' | *[!0-9]*) die "no port in $a" ;;
+		*) ;;
+		esac
 		[ -z "$port" ] || [ "$port" = "$p" ] || die "one core port per call, got $port and $p"
 		port=$p
 		a="https://$url_host:$p${rest#"$p"}"
 		;;
 	https://* | http://*) die "only https://127.0.0.1:PORT URLs, got $a" ;;
+	*) ;;
 	esac
 	set -- "$@" "$a"
 done
