@@ -7,6 +7,7 @@ use rusqlite::OptionalExtension;
 use super::{Feeds, sqs::PollOwner};
 use crate::config::ConfigStore;
 use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
+use crate::error::CoreError;
 use crate::modules::download::client::{Http, HttpError, HttpOptions, HttpRoute, RouteGuard, Socks5};
 use crate::settings::{Resolver, ResolverUpstream};
 use crate::state::SharedState;
@@ -32,6 +33,10 @@ struct RouteSnapshot {
 pub(super) struct RouteRevision {
     pub(super) creation_gen: Option<i64>,
     pub(super) proxy_gen: i64,
+}
+
+pub(super) fn route_changed() -> CoreError {
+    CoreError::Conflict("The provider selection or outbound route changed. Retry the request.".into())
 }
 
 async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) -> Result<RouteSnapshot> {
@@ -63,7 +68,7 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                     },
                 )
                 .optional()?
-                .context("feed provider no longer exists")?;
+                .ok_or_else(route_changed)?;
             let revision = RouteRevision {
                 creation_gen,
                 proxy_gen,
@@ -73,10 +78,7 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                 revision: expected,
             } = selection
             {
-                ensure!(
-                    proxy == selected && expected == revision,
-                    "provider route changed during the check"
-                );
+                ensure!(proxy == selected && expected == revision, route_changed());
             }
             let definition = match (selected, body) {
                 (None, _) => None,
@@ -115,7 +117,7 @@ impl ProviderRoute {
                     // An external source can finish after a route edit has committed.
                     ensure!(
                         snapshot(config, provider, selection.clone()).await? == stored,
-                        "provider proxy changed while resolving its credentials"
+                        route_changed()
                     );
                 }
                 (Some(route), None)
@@ -169,12 +171,10 @@ impl ProviderRoute {
                     .await;
                 let resolver_matches =
                     !direct || expected_resolver.as_deref() == direct_resolver(&config.settings().resolver);
-                if matches!(current, Ok(true)) && resolver_matches {
-                    Ok(())
-                } else {
-                    Err(HttpError::Refused(
-                        "provider route changed or is unavailable".into(),
-                    ))
+                match current {
+                    Ok(true) if resolver_matches => Ok(()),
+                    Ok(_) => Err(HttpError::RouteChanged),
+                    Err(_) => Err(HttpError::Refused("provider route is unavailable".into())),
                 }
             }
         })
@@ -248,7 +248,7 @@ impl Feeds {
             }
             ensure!(
                 previous.snapshot.revision <= route.snapshot.revision,
-                "provider route has been superseded"
+                route_changed()
             );
         }
         let opts = HttpOptions {

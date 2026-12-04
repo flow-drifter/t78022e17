@@ -2769,6 +2769,47 @@ async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() 
     c.stop.cancel();
 }
 
+/// Coalesce both provider edits into one reload while the direct poller is in receive backoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_sqs_poller_wakes_after_a_proxy_edit_is_reverted_between_reloads() {
+    let (srv, queue, _) = servers().await;
+    let (c, poll) = start_manual(
+        &srv,
+        &queue,
+        json!({}),
+        picket_core::clock::ManualTime::new(),
+        true,
+    )
+    .await;
+    queue.lock().unwrap().receive_fails = true;
+    let (backoff, resume) = pause_once(&c, PausePoint::ReceiveBackoff);
+    poll.send(()).unwrap();
+    backoff.await;
+
+    let (snapshot, release) = pause_once(&c, PausePoint::ReloadRead);
+    save_config(
+        &c,
+        Method::POST,
+        "/proxies",
+        &json!({"id":"temporary","name":"Temporary","address":"127.0.0.1:1"}),
+    )
+    .await;
+    snapshot.await;
+    edit_provider(&c, |p| p["proxy"] = json!("temporary")).await;
+    edit_provider(&c, |p| p["proxy"] = Value::Null).await;
+    release.send(()).unwrap();
+    reloaded(&c).await;
+    queue.lock().unwrap().receive_fails = false;
+    resume.send(()).unwrap();
+
+    // Manual time stays frozen. Only the route revision can interrupt the failed receive's backoff.
+    wait_receives(&queue, 2).await;
+    wait_until("the next direct receive clears the failure", || async {
+        trigger_state(&c).await["receive_failing_since"].is_null()
+    })
+    .await;
+}
+
 /// While a download waits on a secret source, move the proxy and rotate its password.
 /// A successful retry must use the new endpoint; even a TCP connection to the old one fails the test.
 #[tokio::test(flavor = "multi_thread")]

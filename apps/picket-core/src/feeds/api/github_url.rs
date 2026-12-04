@@ -10,9 +10,10 @@ use super::{AddUrl, AddedUrl, select_file, unchanged_provider};
 use crate::config::model::FeedProviderDef;
 use crate::config::{Actor, EntityKind, Model, Op, store};
 use crate::error::{CoreError, CoreResult};
-use crate::feeds::proxy::{RouteRevision, Selection, direct_resolver};
+use crate::feeds::proxy::{RouteRevision, Selection, direct_resolver, route_changed};
 use crate::feeds::{ProviderGenerations, feed_config, provider_generations, select};
 use crate::modules::download::github::{self, UrlFile};
+use crate::modules::download::{CheckError, client::HttpError};
 use crate::settings::Resolver;
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiResult};
@@ -82,8 +83,17 @@ fn shared_proxy<'a>(mut providers: impl Iterator<Item = &'a Candidate>) -> CoreR
     Ok(proxy)
 }
 
-fn route_changed() -> CoreError {
-    CoreError::Conflict("The repository's providers or outbound route changed. Retry adding the URL.".into())
+fn discovery_error(error: CheckError) -> ApiError {
+    if let CheckError::Failed(cause) = &error
+        && matches!(cause.downcast_ref::<HttpError>(), Some(HttpError::RouteChanged))
+    {
+        return route_changed().into();
+    }
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "upstream",
+        format!("cannot resolve the repository's default branch: {error}"),
+    )
 }
 
 async fn discover(
@@ -116,13 +126,7 @@ async fn discover(
     github::default_branch(&http, &url.owner, &url.repo, None)
         .await
         .map(Some)
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "upstream",
-                format!("cannot resolve the repository's default branch: {e}"),
-            )
-        })
+        .map_err(discovery_error)
 }
 
 fn new_provider(

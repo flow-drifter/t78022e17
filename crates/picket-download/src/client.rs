@@ -113,6 +113,8 @@ pub enum HttpError {
     Timeout(&'static str),
     #[error("{0}")]
     Refused(String),
+    #[error("provider route changed")]
+    RouteChanged,
     #[error("the body is larger than {0} bytes")]
     TooLarge(u64),
     #[error("cancelled")]
@@ -130,8 +132,10 @@ impl HttpError {
         let mut src = std::error::Error::source(&e);
         let mut depth = 0;
         while let Some(s) = src {
-            if let Some(Self::Refused(reason)) = s.downcast_ref::<Self>() {
-                return Self::Refused(reason.clone());
+            match s.downcast_ref::<Self>() {
+                Some(Self::RouteChanged) => return Self::RouteChanged,
+                Some(Self::Refused(reason)) => return Self::Refused(reason.clone()),
+                _ => {}
             }
             if depth < 4 {
                 msg.push_str(": ");
@@ -741,7 +745,7 @@ mod tests {
                 if first {
                     Ok(())
                 } else {
-                    Err(HttpError::Refused("route retired".into()))
+                    Err(HttpError::RouteChanged)
                 }
             }
         }));
@@ -749,7 +753,7 @@ mod tests {
         let result = http
             .send(Req::get("https://feed.example/list".parse().unwrap()))
             .await;
-        assert!(matches!(result, Err(HttpError::Refused(msg)) if msg == "route retired"));
+        assert!(matches!(result, Err(HttpError::RouteChanged)));
         assert!(admitted.load(Ordering::SeqCst) >= 2);
         assert!(server.seen().is_empty());
     }

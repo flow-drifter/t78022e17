@@ -676,6 +676,78 @@ async fn github_add_by_url_rechecks_routes_before_attaching_or_creating_a_provid
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_github_discovery_routes_return_conflicts_before_connecting_or_following_a_redirect() {
+    use picket_core::feeds::sqs::PausePoint;
+    use std::time::Duration;
+
+    let deadline = Duration::from_secs(15);
+    let (redirect, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let entered = tokio_util::sync::CancellationToken::new();
+    let received = entered.clone();
+    let srv = TestServer::start(&["github.com"], move |req| {
+        if req.path.ends_with("/git-upload-pack") {
+            received.cancel();
+            gate.lock().unwrap().recv_timeout(deadline).unwrap();
+            Reply::status(307).header("location", "/redirected")
+        } else {
+            Reply::status(503)
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let mut proxy = json!({"id":"relay","name":"Relay","address":"127.0.0.1:1"});
+    assert_eq!(post(&c, "/proxies", proxy.clone()).await.0, StatusCode::CREATED);
+    let mut provider = json!({"id":"repo","name":"Repo","module":"github","proxy":"relay","enabled":false,"config":{"owner":"o","repo":"r"}});
+    assert_eq!(
+        post(&c, "/feed-providers", provider.clone()).await.0,
+        StatusCode::CREATED
+    );
+    let add = || {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({"url":"https://raw.githubusercontent.com/o/r/main/x.txt"}),
+        )
+    };
+    let (snapshot, resume) = c
+        .state
+        .feeds
+        .sqs_pause_once(PausePoint::BeforeGithubDiscoveryRoute);
+    let edit = async {
+        tokio::time::timeout(deadline, snapshot).await.unwrap().unwrap();
+        proxy["address"] = json!("127.0.0.1:2");
+        assert_eq!(put(&c, "/proxies/relay", proxy).await.0, StatusCode::OK);
+        resume.send(()).unwrap();
+    };
+    let ((status, result), ()) = tokio::join!(add(), edit);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["error"]["code"], "conflict");
+    assert!(srv.seen().is_empty());
+
+    provider["proxy"] = Value::Null;
+    assert_eq!(
+        put(&c, "/feed-providers/repo", provider.clone()).await.0,
+        StatusCode::OK
+    );
+    let change_before_redirect = async {
+        tokio::time::timeout(deadline, entered.cancelled()).await.unwrap();
+        provider["proxy"] = json!("relay");
+        assert_eq!(put(&c, "/feed-providers/repo", provider).await.0, StatusCode::OK);
+        redirect.send(()).unwrap();
+    };
+    let ((status, result), ()) = tokio::join!(add(), change_before_redirect);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["error"]["code"], "conflict");
+    // A stable but unavailable proxy is an upstream failure.
+    let (status, result) = add().await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{result}");
+    assert_eq!(result["error"]["code"], "upstream");
+    assert_eq!(srv.seen().len(), 1);
+    assert_eq!(get_json(&c, "/feed-providers/repo").await["files"], json!([]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn github_add_by_url_binds_discovery_and_save_to_the_same_direct_resolver() {
     use picket_core::feeds::sqs::PausePoint;

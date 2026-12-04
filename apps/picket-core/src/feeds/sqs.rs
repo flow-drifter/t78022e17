@@ -118,7 +118,7 @@ type Pause = (
 #[derive(PartialEq)]
 struct PollSelection {
     owner: Arc<PollOwner>,
-    proxy_revision: Option<i64>,
+    proxy_revision: i64,
 }
 
 /// The persisted identity that owns the queue requests and their results. The route may
@@ -152,7 +152,7 @@ impl PollOwner {
 /// One provider's long-poll task.
 struct Task {
     selection: PollSelection,
-    route: watch::Sender<Option<i64>>,
+    route: watch::Sender<i64>,
     cancel: CancellationToken,
     generation: u64,
     handle: tokio::task::JoinHandle<()>,
@@ -257,7 +257,7 @@ pub async fn sync(state: &SharedState) {
                                     creation_gen: p.generations.route.creation_gen,
                                     trigger_gen: p.generations.trigger,
                                 }),
-                                proxy_revision: d.proxy.as_ref().map(|_| p.generations.route.proxy_gen),
+                                proxy_revision: p.generations.route.proxy_gen,
                             },
                         )
                     })
@@ -316,7 +316,7 @@ pub async fn sync(state: &SharedState) {
 fn spawn_poller(
     s: SharedState,
     owner: Arc<PollOwner>,
-    changes: watch::Receiver<Option<i64>>,
+    changes: watch::Receiver<i64>,
     cancel: CancellationToken,
     generation: u64,
 ) -> tokio::task::JoinHandle<()> {
@@ -800,7 +800,7 @@ async fn poll(
     state: SharedState,
     owner: Arc<PollOwner>,
     cancel: CancellationToken,
-    mut route: watch::Receiver<Option<i64>>,
+    mut route: watch::Receiver<i64>,
 ) -> bool {
     let provider = &owner.provider;
     let Trigger::Sqs { queue_url, .. } = &owner.trigger else {
@@ -850,6 +850,7 @@ async fn poll(
                 t.saturating_duration_since(state.clock.instant()).min(PAUSE_TICK)
             });
             tokio::select! {
+                _ = route.changed() => {}
                 () = &mut checked => {}
                 () = sleep(&state, &cancel, tick.max(Duration::from_millis(50))) => {}
             }
@@ -905,9 +906,7 @@ async fn poll(
             let deadline = state.clock.instant() + wait;
             #[cfg(feature = "testkit")]
             state.feeds.sqs.checkpoint(PausePoint::RedeliveryWait(wait)).await;
-            cancel
-                .run_until_cancelled(state.clock.sleep_until(deadline))
-                .await;
+            wait_for_retry(&state, &cancel, &mut route, deadline).await;
         }
     }
 }
@@ -921,12 +920,21 @@ async fn sleep(state: &SharedState, cancel: &CancellationToken, d: Duration) {
 async fn sleep_receive_backoff(
     state: &SharedState,
     cancel: &CancellationToken,
-    route: &mut watch::Receiver<Option<i64>>,
+    route: &mut watch::Receiver<i64>,
     d: Duration,
 ) {
     let deadline = state.clock.instant() + d;
     #[cfg(feature = "testkit")]
     state.feeds.sqs.checkpoint(PausePoint::ReceiveBackoff).await;
+    wait_for_retry(state, cancel, route, deadline).await;
+}
+
+async fn wait_for_retry(
+    state: &SharedState,
+    cancel: &CancellationToken,
+    route: &mut watch::Receiver<i64>,
+    deadline: tokio::time::Instant,
+) {
     tokio::select! {
         _ = cancel.cancelled() => {},
         _ = route.changed() => {},
