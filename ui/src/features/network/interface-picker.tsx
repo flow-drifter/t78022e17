@@ -351,25 +351,35 @@ type AddressSelection =
   | { value: string; onChoose: (ip: string) => void }
   | { ips: string[]; onChange: (ips: string[]) => void };
 
-export function AddressChoices(props: Readonly<{ sources: InterfaceSource[] } & AddressSelection>) {
-  const multiple = "ips" in props;
-  const selected = new Set(multiple ? props.ips.map(canonicalIp) : [props.value]);
-  const label = multiple ? "Reported IP addresses for devices" : "Addresses the chosen edges report";
+/** Binds must keep their exact socket text. Device IP selections use canonical addresses. */
+function reportedAddress(cidr: string, canonical: boolean): string | null {
+  const raw = addressOnly(cidr);
+  const ip = canonicalIp(raw);
+  if (!ip || isWildcardOrLoopback(ip) || /^fe[89ab][0-9a-f]:/.test(ip)) return null;
+  return canonical ? ip : raw;
+}
+
+function reportedAddresses(sources: InterfaceSource[], canonical: boolean): Map<string, string[]> {
   const held = new Map<string, string[]>();
-  for (const s of props.sources) {
+  for (const s of sources) {
     if (!hasInventory(s.inventory)) continue;
     const last = s.inventory.state === "stale" ? " (last report)" : "";
     for (const it of s.inventory.items) {
       for (const a of it.addresses) {
-        const raw = addressOnly(a);
-        const ip = canonicalIp(raw);
-        if (!ip || isWildcardOrLoopback(ip) || /^fe[89ab][0-9a-f]:/.test(ip)) continue;
-        // A bind is compared with allowed_binds as exact socket text.
-        const choice = multiple ? ip : raw;
+        const choice = reportedAddress(a, canonical);
+        if (!choice) continue;
         held.set(choice, [...(held.get(choice) ?? []), it.name + " on " + s.name + last]);
       }
     }
   }
+  return held;
+}
+
+export function AddressChoices(props: Readonly<{ sources: InterfaceSource[] } & AddressSelection>) {
+  const multiple = "ips" in props;
+  const selected = new Set(multiple ? props.ips.map(canonicalIp) : [props.value]);
+  const label = multiple ? "Reported IP addresses for devices" : "Addresses the chosen edges report";
+  const held = reportedAddresses(props.sources, multiple);
   if (held.size === 0) return null;
   const shown = [...held.entries()].slice(0, ADDRESS_CHOICES);
   const choose = (ip: string) => {

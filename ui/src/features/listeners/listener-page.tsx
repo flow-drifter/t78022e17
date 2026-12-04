@@ -117,6 +117,19 @@ function idleMs(text: string): number | null {
   return ms >= 1000 && ms <= 600_000 ? ms : null;
 }
 
+function deviceIpHelp(v: ListenerValues): string {
+  if (v.proto === "dns") return "For plain DNS, only the first IP address is used. It is shown as the DNS server to set on devices.";
+  if (v.tls === "managed") return "Set the hostname under Certificate → TLS name. The edge answers DNS queries for that name with these IP addresses. The LAN CA includes private IPv4 and unique-local IPv6 addresses in its certificate.";
+  return "Enter the IP addresses devices use to connect. Any IP address or hostname used for TLS must already be covered by the certificate files.";
+}
+
+function defaultDeviceIps(v: ListenerValues): string | undefined {
+  if (v.ips.length > 0) return undefined;
+  if (v.where === "one") return "Uses the IP address it listens on.";
+  if (v.proto !== "dns" && v.tls === "managed") return "The certificate covers DNS names only.";
+  return undefined;
+}
+
 function deviceIpProblem(ips: string[]): string | null {
   if (ips.length > 32) return "Enter at most 32 IP addresses.";
   const invalid = ips.filter((entry) => {
@@ -545,20 +558,16 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
           </When>
           <SettingField
             label={LABELS.ips}
-            help={v.proto === "dns"
-              ? "For plain DNS, only the first IP address is used. It is shown as the DNS server to set on devices."
-              : v.tls === "managed"
-                ? "Set the hostname under Certificate → TLS name. The edge answers DNS queries for that name with these IP addresses. The LAN CA includes private IPv4 and unique-local IPv6 addresses in its certificate."
-                : "Enter the IP addresses devices use to connect. Any IP address or hostname used for TLS must already be covered by the certificate files."}
+            help={deviceIpHelp(v)}
             provenance={v.ips.length === 0 ? { source: "default" } : { source: "override", inherited: v.where === "one" ? "the address it listens on" : "none" }}
             onReset={() => form.set("ips", [])}
-            effective={v.ips.length === 0 && (v.where === "one" ? "Uses the IP address it listens on." : v.proto !== "dns" && v.tls === "managed" ? "The certificate covers DNS names only." : undefined)}
+            effective={defaultDeviceIps(v)}
             {...ipsField}
             error={ipsError}
           >
             {(control) => (
               <div className="space-y-2">
-                <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={v.ips} onChange={(entries) => form.set("ips", distinctDeviceIps(entries))} placeholder="192.168.1.1" />
+                <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={v.ips} onChange={(entries) => form.set("ips", distinctDeviceIps(entries))} placeholder="Add an IP address" />
                 <AddressChoices sources={sources} ips={v.ips} onChange={(ips) => form.set("ips", ips)} />
               </div>
             )}
