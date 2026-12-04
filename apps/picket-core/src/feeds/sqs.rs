@@ -714,6 +714,32 @@ async fn record(
     }
 }
 
+/// Record a successful receive before any delete. Only newly seen messages wake the
+/// provider, and only after their nudge is durable.
+async fn record_received(
+    state: &SharedState,
+    provider: &str,
+    queue: &str,
+    cancel: &CancellationToken,
+    messages: &[MessageIds],
+    seen: &VecDeque<String>,
+) -> Recorded {
+    let new_ids: Vec<String> = messages
+        .iter()
+        .filter(|message| !seen.contains(&message.id))
+        .map(|message| message.id.clone())
+        .collect();
+    if new_ids.is_empty() {
+        return record(state, provider, queue, cancel, Event::ReceiveOk).await;
+    }
+    let outcome = record(state, provider, queue, cancel, Event::Nudge(&new_ids)).await;
+    if outcome == Recorded::Stored {
+        tracing::info!(provider = %provider, messages = new_ids.len(), "SQS nudge");
+        state.feeds.want_now(provider, Cause::Sqs);
+    }
+    outcome
+}
+
 /// The ids already seen and whether a nudge is pending.
 async fn stored(state: &SharedState, provider: &str) -> (VecDeque<String>, bool) {
     let p = provider.to_string();
@@ -828,7 +854,7 @@ async fn poll(
         let checked = state.feeds.checked.notified();
         tokio::pin!(checked);
         checked.as_mut().enable();
-        let (mut seen, nudged) = stored(&state, &provider).await;
+        let (seen, nudged) = stored(&state, &provider).await;
         if nudged || state.feeds.is_checking(&provider) {
             let tick = pending.next_try.map_or(PAUSE_TICK, |t| {
                 t.saturating_duration_since(state.clock.instant()).min(PAUSE_TICK)
@@ -844,7 +870,8 @@ async fn poll(
             _ = route.changed() => continue,
             r = client::receive(&client, queue_url) => r,
         };
-        match r {
+        let msgs = match r {
+            Ok(messages) => messages,
             Err(e) => {
                 failures += 1;
                 if record(
@@ -860,71 +887,53 @@ async fn poll(
                     return true;
                 }
                 sleep_receive_backoff(&state, &cancel, &mut route, backoff(failures)).await;
+                continue;
             }
-            Ok(msgs) => {
-                let new: Vec<String> = msgs
-                    .iter()
-                    .map(|m| m.id.clone())
-                    .filter(|id| !seen.contains(id))
-                    .collect();
-                seen.extend(new.iter().cloned());
-                let stored = if new.is_empty() {
-                    record(&state, &provider, queue_url, &cancel, Event::ReceiveOk).await
-                } else {
-                    record(&state, &provider, queue_url, &cancel, Event::Nudge(&new)).await
-                };
-                match stored {
-                    Recorded::Gone => return true,
-                    Recorded::Failed => {
-                        // The nudge (or the receive) isn't durable: nothing is deleted, so the
-                        // messages come back after their visibility timeout (feed-scheduling.md
-                        // §7: the nudge is recorded before the batch is deleted).
-                        failures += 1;
-                        sleep_receive_backoff(&state, &cancel, &mut route, backoff(failures)).await;
-                        continue;
-                    }
-                    Recorded::Stored => failures = 0,
-                }
-                if !new.is_empty() {
-                    tracing::info!(provider = %provider, messages = new.len(), "SQS nudge");
-                    state.feeds.want_now(&provider, Cause::Sqs);
-                }
-                // A message whose delete is pending takes its fresh receipt handle and waits for
-                // the pending backoff (feed-scheduling.md §7 Errors); the others are deleted now.
-                let fresh: Vec<MessageIds> = msgs.iter().filter(|m| !pending.refresh(m)).cloned().collect();
-                if !fresh.is_empty() {
-                    if delete_messages(
-                        &state,
-                        &provider,
-                        queue_url,
-                        &cancel,
-                        &mut pending,
-                        &fresh,
-                        &client,
-                    )
-                    .await
-                        == Recorded::Gone
-                    {
-                        return true;
-                    }
-                } else if !msgs.is_empty() {
-                    // The queue handed back only messages whose delete is pending (a visibility
-                    // timeout shorter than the backoff): the next receive waits for their retry,
-                    // at most a long poll's time, so a receive and a core.db write don't loop.
-                    let wait = pending
-                        .next_try
-                        .map_or(Duration::ZERO, |t| {
-                            t.saturating_duration_since(state.clock.instant())
-                        })
-                        .min(Duration::from_secs(u64::from(WAIT_SECONDS)));
-                    let deadline = state.clock.instant() + wait;
-                    #[cfg(feature = "testkit")]
-                    state.feeds.sqs.checkpoint(PausePoint::RedeliveryWait(wait)).await;
-                    cancel
-                        .run_until_cancelled(state.clock.sleep_until(deadline))
-                        .await;
-                }
+        };
+        match record_received(&state, &provider, queue_url, &cancel, &msgs, &seen).await {
+            Recorded::Gone => return true,
+            Recorded::Failed => {
+                // Leave the messages in SQS so they can return after their visibility timeout.
+                failures += 1;
+                sleep_receive_backoff(&state, &cancel, &mut route, backoff(failures)).await;
+                continue;
             }
+            Recorded::Stored => failures = 0,
+        }
+        // A message whose delete is pending takes its fresh receipt handle and waits for
+        // the pending backoff (feed-scheduling.md §7 Errors); the others are deleted now.
+        let fresh: Vec<MessageIds> = msgs.iter().filter(|m| !pending.refresh(m)).cloned().collect();
+        if !fresh.is_empty() {
+            if delete_messages(
+                &state,
+                &provider,
+                queue_url,
+                &cancel,
+                &mut pending,
+                &fresh,
+                &client,
+            )
+            .await
+                == Recorded::Gone
+            {
+                return true;
+            }
+        } else if !msgs.is_empty() {
+            // The queue handed back only messages whose delete is pending (a visibility
+            // timeout shorter than the backoff): the next receive waits for their retry,
+            // at most a long poll's time, so a receive and a core.db write don't loop.
+            let wait = pending
+                .next_try
+                .map_or(Duration::ZERO, |t| {
+                    t.saturating_duration_since(state.clock.instant())
+                })
+                .min(Duration::from_secs(u64::from(WAIT_SECONDS)));
+            let deadline = state.clock.instant() + wait;
+            #[cfg(feature = "testkit")]
+            state.feeds.sqs.checkpoint(PausePoint::RedeliveryWait(wait)).await;
+            cancel
+                .run_until_cancelled(state.clock.sleep_until(deadline))
+                .await;
         }
     }
 }
