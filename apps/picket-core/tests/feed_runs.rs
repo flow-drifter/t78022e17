@@ -3108,3 +3108,172 @@ async fn a_rebuild_keeps_when_an_aggregated_entry_was_last_seen() {
     }
     assert!(read_back > 2000 && read_back < 4010, "{read_back} entries read back");
 }
+
+/// Replaying an older source listing during a rebuild must not mark aggregate entries added or
+/// refreshed by a later import as dropped, whether recovery salvages them or replays their blobs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_keeps_post_listing_imports_undropped() {
+    use picket_core::feeds::testkit;
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let mut def = json!({
+        "id": "ag-imp",
+        "name": "AG Import",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/list.txt")},
+        "format": "plain",
+        "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}},
+        "update_gates": {"max_parse_error_ratio": 1.0, "max_change_ratio": 1.0, "max_drop_ratio": 1.0}
+    });
+    create_feed(&c, def.clone()).await;
+
+    let download = |text: &'static str, want_runs: i64| {
+        let c = &c;
+        let body = &body;
+        async move {
+            *body.lock().unwrap() = text.to_string();
+            check_now(c, "ag-imp").await;
+            wait_until("the download", || async {
+                runs(c, "ag-imp").await == want_runs && !c.state.feeds.is_busy("ag-imp")
+            })
+            .await;
+        }
+    };
+    let import = |text: &'static str, want_runs: i64| {
+        let c = &c;
+        async move {
+            let r = ui(c, Method::POST, "/feeds/ag-imp/import?mode=merge")
+                .header("content-type", "text/plain")
+                .body(text)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            wait_until("the import", || async {
+                runs(c, "ag-imp").await == want_runs && !c.state.feeds.is_busy("ag-imp")
+            })
+            .await;
+        }
+    };
+    let rebuild = |want_runs: i64| {
+        let c = &c;
+        async move {
+            let dir = testkit::view(&c.state, "ag-imp").unwrap().dir;
+            assert!(c.state.entries.registry().mark_damaged(dir, "test rebuild"));
+            wait_until("the rebuild", || async {
+                runs(c, "ag-imp").await == want_runs
+                    && newest_run(c, "ag-imp").await["kind"] == "rebuild"
+                    && !c.state.feeds.is_busy("ag-imp")
+            })
+            .await;
+        }
+    };
+    let dropped = |name: &str| {
+        let key = picket_rules::name::reverse_dotted(name);
+        common::feeds::stored(&c, "ag-imp")
+            .into_iter()
+            .find(|r| r.is_open() && r.key == key)
+            .unwrap_or_else(|| panic!("missing open entry {name}"))
+            .dropped_at
+    };
+
+    // Run 1: initial listing. Run 2: drops `gone.example` and `refreshed.example`.
+    download("keep.example\ngone.example\nrefreshed.example\n", 1).await;
+    download("keep.example\n", 2).await;
+    assert!(dropped("keep.example").is_none());
+    assert!(dropped("gone.example").is_some());
+    assert!(dropped("refreshed.example").is_some());
+
+    // Run 3: post-listing import adds `later.example` and refreshes `refreshed.example`.
+    import("later.example\nrefreshed.example\n", 3).await;
+    assert!(dropped("keep.example").is_none());
+    assert!(dropped("gone.example").is_some());
+    assert!(dropped("refreshed.example").is_none());
+    assert!(dropped("later.example").is_none());
+
+    // Case A: partial segment loss (base lost, import delta intact).
+    let view = testkit::view(&c.state, "ag-imp").unwrap();
+    assert!(view.segs.len() >= 2);
+    std::fs::remove_file(view.segs[0].path()).unwrap();
+    drop(view);
+    rebuild(4).await;
+    assert!(dropped("keep.example").is_none(), "listed entry stays undropped");
+    assert!(dropped("gone.example").is_some(), "un-refreshed entry stays dropped");
+    assert!(
+        dropped("later.example").is_none(),
+        "salvaged post-listing import must not be marked dropped"
+    );
+    assert!(
+        dropped("refreshed.example").is_none(),
+        "salvaged refreshed entry must not be marked dropped"
+    );
+
+    // Case B: full segment loss (salvage empty; recovery relies on replayed blobs).
+    let view = testkit::view(&c.state, "ag-imp").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild(5).await;
+    assert!(dropped("keep.example").is_none());
+    assert!(dropped("gone.example").is_some());
+    assert!(
+        dropped("later.example").is_none(),
+        "replayed post-listing import must stay undropped"
+    );
+    assert!(
+        dropped("refreshed.example").is_none(),
+        "post-listing import must clear dropped on replay"
+    );
+
+    // Case C: post-listing import re-imports the exact bytes of an earlier full replacement.
+    let rep_body = "keep.example\nreimported.example\n";
+    download(rep_body, 6).await;
+    // Switch policy so Run 7 is a full replacement of `rep_body` (`replay_from = 7`),
+    // drop `reimported.example` on Run 8, then re-import `rep_body` on Run 9.
+    def["format_options"] = json!({"strict_hostnames": true});
+    update_feed(&c, "ag-imp", def).await;
+    wait_until("the replacement reingest", || async {
+        runs(&c, "ag-imp").await == 7 && !c.state.feeds.is_busy("ag-imp")
+    })
+    .await;
+    download("keep.example\n", 8).await;
+    assert!(dropped("reimported.example").is_some());
+    import(rep_body, 9).await;
+    assert!(dropped("reimported.example").is_none());
+
+    let view = testkit::view(&c.state, "ag-imp").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild(10).await;
+    assert!(dropped("keep.example").is_none());
+    assert!(
+        dropped("reimported.example").is_none(),
+        "post-listing import matching the replacement blob must still refresh on replay"
+    );
+    assert_eq!(testkit::view(&c.state, "ag-imp").unwrap().dropped_min, [None; 3]);
+
+    // Case D: salvaged post-listing import survives rebuild undropped even after its blob is pruned.
+    import("blobless.example\n", 11).await;
+    assert!(dropped("blobless.example").is_none());
+    let blobless_run = newest_run(&c, "ag-imp").await["id"].as_i64().unwrap();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute("UPDATE feed_runs SET blob = NULL WHERE id = ?1", [blobless_run])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let view = testkit::view(&c.state, "ag-imp").unwrap();
+    std::fs::remove_file(view.segs[0].path()).unwrap();
+    drop(view);
+    rebuild(12).await;
+    assert!(
+        dropped("blobless.example").is_none(),
+        "salvaged post-listing import must stay undropped even when its blob was pruned"
+    );
+    assert_eq!(testkit::view(&c.state, "ag-imp").unwrap().dropped_min, [None; 3]);
+}

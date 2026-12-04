@@ -18,7 +18,7 @@ pub(crate) fn ascii(name: &str, strict: bool) -> Result<Cow<'_, str>, NameError>
         Cow::Borrowed(name)
     } else {
         let ascii = encode_hostname(name)?;
-        if ascii.split('.').any(str::is_empty) || (name.is_ascii() && !name.eq_ignore_ascii_case(&ascii)) {
+        if label_dropped(name, &ascii) || (name.is_ascii() && !name.eq_ignore_ascii_case(&ascii)) {
             return Err(NameError::Idna);
         }
         Cow::Owned(ascii)
@@ -27,6 +27,24 @@ pub(crate) fn ascii(name: &str, strict: bool) -> Result<Cow<'_, str>, NameError>
         validate_strict(name, &encoded)?;
     }
     Ok(encoded)
+}
+
+// Reject UTS 46 normalization that collapses a non-empty label to empty (e.g. a soft-hyphen
+// label) or changes the label count, while leaving existing empty labels for `check_rule_name`.
+fn label_dropped(name: &str, ascii: &str) -> bool {
+    let mut orig = name.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']);
+    let mut enc = ascii.split('.');
+    loop {
+        match (orig.next(), enc.next()) {
+            (Some(o), Some(e)) => {
+                if !o.is_empty() && e.is_empty() {
+                    return true;
+                }
+            }
+            (None, None) => return false,
+            _ => return true,
+        }
+    }
 }
 
 fn service_label(label: &str) -> bool {
@@ -69,6 +87,12 @@ fn validate_strict(name: &str, ascii: &str) -> Result<(), NameError> {
     let mut encoded = ascii.split('.');
     for original in name.split('.') {
         let label = encoded.next().ok_or(NameError::Idna)?;
+        if original.is_empty() {
+            if !label.is_empty() {
+                return Err(NameError::Idna);
+            }
+            continue;
+        }
         if original.starts_with('_') {
             if !service_label(original) {
                 return Err(NameError::Idna);
@@ -100,6 +124,9 @@ fn validate_strict(name: &str, ascii: &str) -> Result<(), NameError> {
     }
     if encoded.next().is_some() {
         return Err(NameError::Idna);
+    }
+    if hostname.is_empty() {
+        return Ok(());
     }
     idna::domain_to_ascii_strict(&hostname.join("."))
         .map(|_| ())
@@ -354,6 +381,96 @@ mod tests {
             assert!(
                 matches!(item(Format::Adblock, text, true), Item::Rule(_)),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_label_adblock_fragments_and_operands_preserve_idn_validity() {
+        for strict in [false, true] {
+            // Leading-dot Adblock fragments and anchored empty-label patterns keep pattern/network
+            // classification for valid ASCII, Unicode and A-label spellings alike.
+            for (line, kind) in [
+                (".example.com", Kind::Pattern),
+                (".bücher.com", Kind::Pattern),
+                (".xn--bcher-kva.com", Kind::Pattern),
+                (".рф", Kind::Pattern),
+                (".xn--p1ai", Kind::Pattern),
+                ("||.example.com^", Kind::Pattern),
+                ("||.bücher.com^", Kind::Pattern),
+                (".example.com$image", Kind::Network),
+                (".bücher.com$image", Kind::Network),
+                (".xn--bcher-kva.com$image", Kind::Network),
+                (".рф$image", Kind::Network),
+                (".xn--p1ai$image", Kind::Network),
+            ] {
+                assert!(
+                    matches!(item(Format::Adblock, line, strict), Item::Rule(ref r) if r.kind == kind),
+                    "{line} ({strict}): {:?}",
+                    item(Format::Adblock, line, strict)
+                );
+            }
+            // Plain and hosts feeds still reject empty labels as BadName.
+            for (fmt, line) in [
+                (Format::Plain, "..bücher.com"),
+                (Format::Plain, "a..xn--bcher-kva.com"),
+                (Format::Hosts, "0.0.0.0 .bücher.com"),
+                (Format::Hosts, "0.0.0.0 .xn--bcher-kva.com"),
+            ] {
+                assert_eq!(
+                    item(fmt, line, strict),
+                    Item::Error(ErrorReason::BadName),
+                    "{line} ({strict})"
+                );
+            }
+            // Corrupt A-labels and normalization-dropped labels remain BadName even with empty labels.
+            for line in [
+                ".xn--a.com",
+                ".xn--a.com$image",
+                "||.xn--a.com^",
+                "a.\u{00ad}.com",
+                "\u{00ad}.com",
+                "||site.com^$denyallow=a..xn--a.*",
+            ] {
+                assert_eq!(
+                    item(Format::Adblock, line, strict),
+                    Item::Error(ErrorReason::BadName),
+                    "{line} ({strict})"
+                );
+            }
+            // Empty-label $denyallow entities and invalid values match across compatible and strict modes.
+            for line in [
+                "||site.com^$denyallow=a..b.*",
+                "||site.com^$denyallow=a..bücher.*",
+                "||site.com^$denyallow=a..xn--bcher-kva.*",
+            ] {
+                assert!(
+                    matches!(item(Format::Adblock, line, strict), Item::Rule(ref r) if r.kind == Kind::Name),
+                    "{line} ({strict}): {:?}",
+                    item(Format::Adblock, line, strict)
+                );
+            }
+            assert!(
+                matches!(
+                    item(Format::Adblock, "||site.com^$denyallow=bad..name", strict),
+                    Item::Warning {
+                        reason: crate::classify::WarnReason::InvalidModifierValue,
+                        ..
+                    }
+                ),
+                "bad..name ({strict})"
+            );
+        }
+        // Strict-invalid IDN labels with leading dots stay patterns in compatible mode and fail in strict mode.
+        for line in [".☃.com", ".xn--n3h.com"] {
+            assert!(
+                matches!(item(Format::Adblock, line, false), Item::Rule(ref r) if r.kind == Kind::Pattern),
+                "{line} (compat)"
+            );
+            assert_eq!(
+                item(Format::Adblock, line, true),
+                Item::Error(ErrorReason::BadName),
+                "{line} (strict)"
             );
         }
     }
