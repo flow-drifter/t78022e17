@@ -536,7 +536,7 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
             }
             {...form.field("key")}
           >
-            {(control) => <Input {...control} value={v.key} onChange={(e) => form.set("key", e.target.value)} autoComplete="off" spellCheck={false} className="font-mono" />}
+            {(control) => <Input {...control} value={v.key} onChange={(e) => form.set("key", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-xl font-mono" />}
           </Field>
         </FormSection>
 

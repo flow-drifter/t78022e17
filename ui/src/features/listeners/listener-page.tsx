@@ -415,14 +415,14 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
             onChange={(w) => form.set("where", w)}
             field={{ id: `${bindField.id}-where`, error: null }}
           />
-          <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
+          <div className="grid max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
             <When applies={v.where === "one"}>
               <Field label="IP address" required help="An address the edge has on the network it serves, such as the gateway's own address." id={bindField.id} error={bindField.error}>
                 {(control) => <Input {...control} value={v.ip} onChange={(e) => form.set("ip", e.target.value)} autoComplete="off" spellCheck={false} placeholder="192.168.1.1" className="font-mono" />}
               </Field>
             </When>
             <Field label="Port" required id={v.where === "one" ? `${bindField.id}-port` : bindField.id} error={v.where === "one" ? null : bindField.error} help={`Usually ${DEFAULT_PORT[v.proto]} for ${label(LISTENER_PROTO, v.proto)}.`}>
-              {(control) => <Input {...control} value={v.port} onChange={(e) => form.set("port", e.target.value)} inputMode="numeric" autoComplete="off" className="font-mono" />}
+              {(control) => <Input {...control} value={v.port} onChange={(e) => form.set("port", e.target.value)} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
             </Field>
           </div>
           {v.where === "one" && <AddressChoices sources={sources} value={v.ip} onChoose={(ip) => form.set("ip", ip)} />}

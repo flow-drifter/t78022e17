@@ -246,6 +246,9 @@
 }
 
 @layer components {
+  .collection-frame {
+    @apply rounded-lg border bg-card;
+  }
   .panel-body {
     --panel-gutter: calc(var(--spacing) * 4);
     padding-inline: var(--panel-gutter);
@@ -255,7 +258,16 @@
   }
   /* Only the table reaches the panel edges. Filters, empty states and pagination keep their
      padding. A full-width group inside a panel can host tables alongside its other content. */
-  :is(.panel-body, .panel-table-group) > [data-slot="collection"] > .collection-frame {
+  :is(.panel-body, .panel-body .panel-table-group) > [data-slot="collection"] > .collection-frame {
     margin-inline: calc(-1 * var(--panel-gutter, 0px));
+    border-inline-width: 0;
+    border-radius: 0;
+    background-color: transparent;
+  }
+  .panel-body-flush:first-child > [data-slot="collection"]:first-child > .collection-frame:first-child {
+    border-top-width: 0;
+  }
+  .panel-body-flush:last-child > [data-slot="collection"]:last-child > .collection-frame:last-child {
+    border-bottom-width: 0;
   }
 }

@@ -69,7 +69,7 @@ export function FormSection({
           </span>
         )}
       </div>
-      {description && <p className="mt-0.5 text-small text-muted-foreground">{description}</p>}
+      {description && <p className="mt-0.5 max-w-3xl text-small text-muted-foreground">{description}</p>}
       {advanced && !open && (
         <p className="mt-1 text-small" data-slot="section-summary">
           {notes.length === 0 ? (

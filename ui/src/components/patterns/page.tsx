@@ -121,7 +121,7 @@ export function Panel({
                 {title}
               </h2>
             )}
-            {description && <p className="text-small text-muted-foreground">{description}</p>}
+            {description && <p className="max-w-3xl text-small text-muted-foreground">{description}</p>}
           </div>
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </div>

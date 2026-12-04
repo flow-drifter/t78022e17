@@ -46,7 +46,7 @@ export function IdField({ id, state, label = "Id", error }: { id?: string; state
       error={bad ? ID_RULE : error || null}
       help={state.id === "" ? "Taken from the name; or type one." : state.edited ? "It never changes once created." : "From the name; edit it if you like. It never changes once created."}
     >
-      {(control) => <Input {...control} value={state.input} placeholder={state.derived || undefined} onChange={(e) => state.set(e.target.value)} className="font-mono" autoComplete="off" />}
+      {(control) => <Input {...control} value={state.input} placeholder={state.derived || undefined} onChange={(e) => state.set(e.target.value)} className="max-w-md font-mono" autoComplete="off" />}
     </Field>
   );
 }
@@ -77,6 +77,7 @@ export function NameIdFields({ api, nameHelp, namePlaceholder }: { api: NameIdFo
           <Input
             {...control}
             value={name}
+            className="max-w-md"
             placeholder={namePlaceholder}
             autoComplete="off"
             onChange={(e) => {

@@ -197,7 +197,7 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
             }}
             field={form.field("protocol")}
           />
-          <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
+          <div className="grid max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
             <Field
               label="IP address"
               required
@@ -211,7 +211,7 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
               {(control) => <Input {...control} value={v.ip} onChange={(e) => form.set("ip", e.target.value)} autoComplete="off" spellCheck={false} placeholder={encrypted ? "1.1.1.1" : "192.168.1.2"} className="font-mono" />}
             </Field>
             <Field label="Port" required {...form.field("port")}>
-              {(control) => <Input {...control} value={v.port} onChange={(e) => form.set("port", e.target.value)} inputMode="numeric" autoComplete="off" className="font-mono" />}
+              {(control) => <Input {...control} value={v.port} onChange={(e) => form.set("port", e.target.value)} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
             </Field>
           </div>
           <When applies={encrypted}>

@@ -193,7 +193,7 @@ function AddUrl() {
         }}
       >
         <Field label="Feed URL" required error={url && !urlValid ? "An https:// URL without spaces." : null} help="The address the list is downloaded from.">
-          {(control) => <Input {...control} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://raw.githubusercontent.com/owner/repo/main/list.txt" className="w-full font-mono" autoComplete="off" spellCheck={false} />}
+          {(control) => <Input {...control} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://raw.githubusercontent.com/owner/repo/main/list.txt" className="w-full max-w-xl font-mono" autoComplete="off" spellCheck={false} />}
         </Field>
         <Field label="Feed name (optional)" error={nameProblem} help="What the feed is called. Left empty, it is named after its file. A provider created for the URL is named after the address; rename it on its page.">
           {(control) => <Input {...control} value={name} onChange={(e) => setName(e.target.value)} className="w-full sm:w-96" />}

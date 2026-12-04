@@ -172,7 +172,7 @@ export function CollectionTable<R>({
           </Button>
         </div>
       )}
-      <div className="collection-frame rounded-lg border bg-card">
+      <div className="collection-frame">
         {/* Below `sm` the columns' widths are set, not measured: the table is exactly as wide as the
             screen, whatever a cell holds (DESIGN §7). The primary and status columns share what the
             fixed-width ones leave. */}

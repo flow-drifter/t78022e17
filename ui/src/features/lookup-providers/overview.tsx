@@ -222,7 +222,7 @@ export function ProviderActions({ provider }: { provider: LookupProviderDef }) {
           </div>
         )}
         <div className="flex flex-wrap items-end gap-3 border-t pt-3">
-          <Field label="Flush cached verdicts on" help="A flush makes the provider be asked again about every name. Verdicts are not lost for good; they are fetched again as queries come.">
+          <Field className="sm:w-72" label="Flush cached verdicts on" help="A flush makes the provider be asked again about every name. Verdicts are not lost for good; they are fetched again as queries come.">
             {(control) => (
               <IdSelect
                 {...control}
