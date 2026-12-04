@@ -105,7 +105,7 @@ export function FeedProvidersPage() {
   const statuses = useProviderStatuses();
   const feeds = useEntities("feeds");
   const bundles = useEntities("bundles");
-  const { text, changeText } = useListFilter("/feed-providers");
+  const { text, inputProps } = useListFilter("/feed-providers");
   const byId = React.useMemo(() => new Map((statuses.data ?? []).map((s) => [s.provider, s])), [statuses.data]);
   const pending = React.useMemo(() => (feeds.data && bundles.data ? pendingByProvider(feeds.data, bundles.data) : null), [feeds.data, bundles.data]);
   const rows: Row[] = (providers.data ?? []).map((p) => {
@@ -173,7 +173,7 @@ export function FeedProvidersPage() {
         <div className="flex flex-wrap items-end gap-2 pb-3" role="search" aria-label="Filter feed providers">
           <label className="flex min-w-0 flex-col gap-1 text-small text-muted-foreground">
             Name, id, module or URL
-            <Input value={text} maxLength={512} onChange={e => changeText(e.target.value)} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter providers by name, id, module or URL" />
+            <Input {...inputProps} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter providers by name, id, module or URL" />
           </label>
           <span className="pb-2 text-small text-muted-foreground" role="status">
             {providers.data ? (shown.length === rows.length ? `${formatNumber(rows.length)} providers` : `${formatNumber(shown.length)} of ${formatNumber(rows.length)} providers`) : ""}

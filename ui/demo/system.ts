@@ -39,25 +39,40 @@ const HEAVY_LANE: Queue = {
   id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1,
   oldest_ready_s: null, status: { state: "running", waiting_reason: null },
 };
+// Heavy kinds have their own detail view, even when no work of that kind is queued.
+const IDLE_HEAVY_KINDS = [
+  ["bundle_build", "Bundle builds and compaction"], ["feed_store_maintenance", "Feed store maintenance"],
+  ["feed_rebuild", "Feed store rebuilds"], ["retention", "Retention"], ["feed_reingest", "Feed re-ingest"],
+  ["feed_confirm", "Feed confirmations"], ["feed_regate", "Feed gate checks"], ["feed_accept", "Accepted feed runs"],
+  ["feed_expire", "Feed expiry"], ["feed_import", "Feed imports"], ["feed_purge", "Feed purges"],
+  ["browser_list", "Browser list builds"], ["tier_dry_run", "Tier dry runs"], ["cold_share", "Cold share checks"],
+  ["warnings_recheck", "Warning checks"], ["warnings_resolve", "Warning resolution"], ["verdict_base", "Verdict set bases"],
+  ["verdict_delta", "Verdict set deltas"],
+] as const;
 const QUEUE_ROWS: Queue[] = [
   lightQueue("light", "Light lane", 2), HEAVY_LANE,
   lightQueue("crosscheck", "Cross-check", 0), lightQueue("dnssec", "DNSSEC validation", 6),
   lightQueue("lookup", "Async lookups", 0), lightQueue("attribution", "Log analysis", 14),
+  lightQueue("feed_check", "Feed checks", 0), lightQueue("retro_match", "Retro-match", 0),
   { ...HEAVY_LANE, id: RUNNING_JOB.kind, name: RUNNING_JOB.name },
+  ...IDLE_HEAVY_KINDS.map(([id, name]): Queue => ({
+    ...HEAVY_LANE, id, name, in_flight: 0, status: { state: "idle", waiting_reason: null },
+  })),
 ];
 
 function queues(window: string, now: number, id?: string): Answer {
-  const rows = QUEUE_ROWS.map(queue => queue.id === "attribution" ? { ...queue, sampled_at: iso(now) } : queue);
+  const rows = QUEUE_ROWS.map(queue => ["attribution", "retro_match"].includes(queue.id) ? { ...queue, sampled_at: iso(now) } : queue);
   const row = rows.find(queue => queue.id === id);
   if (id !== undefined && !row) return refuse(404, "not_found", "unknown queue");
   const seconds = QUEUE_WINDOWS.get(window);
   if (seconds === undefined) return refuse(400, "bad_request", "window is 1h, 6h, 24h or 72h");
   const dropped = { window_s: seconds, by_reason: {} };
   if (!row) return ok(rows.map(queue => ({ ...queue, dropped })));
+  const running = row.in_flight > 0 ? RUNNING_JOB : null;
   const detail: components["schemas"]["QueueDetail"] = {
     ...row, dropped, retries: 0, next_retry: null,
-    wait_ms: row.lane === "heavy" ? RUNNING_JOB.wait_ms : null, run_ms: null,
-    heavy: row.lane === "heavy" ? { running: RUNNING_JOB, waiting: [], waiting_total: 0 } : null,
+    wait_ms: running?.wait_ms ?? null, run_ms: null,
+    heavy: row.lane === "heavy" ? { running, waiting: [], waiting_total: 0 } : null,
   };
   return ok(detail);
 }
