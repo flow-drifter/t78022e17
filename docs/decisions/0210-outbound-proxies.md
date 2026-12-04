@@ -22,11 +22,12 @@ Exports containing a proxy use portable format 2 so an older core refuses the do
 
 Core requires database schema 23 even when every provider connects directly.
 
-1. Export the configuration with the schema-21 or schema-22 binary and retain its data directory for rollback.
-2. Initialize a fresh directory with the new binary and the same LAN CA zones, then restore the export. The new installation keeps the core identity and LAN CA generated during initialization.
-3. Before switching traffic, verify that the edges accept the new core fingerprint and that clients using LAN certificates trust the new LAN CA. Supply the required values listed in the restore result’s `missing_secrets` and verify the affected providers can use their credentials.
+1. Export the configuration with the schema-21 or schema-22 binary and retain the original export and data directory for rollback.
+2. Prepare a copy of the export for the new core. In `configuration.feed_providers`, record the IDs of enabled providers whose `trigger.kind` is `sqs`, then set `enabled` to `false` for each of them in the copy. Restore starts pollers for enabled SQS providers as soon as it reloads the configuration. Disabling them in the copy keeps the old core as the only queue consumer during staging.
+3. Initialize a fresh directory with the new binary and the same LAN CA zones, then restore the prepared copy. The new installation keeps the core identity and LAN CA generated during initialization. Verify that the edges accept its fingerprint and that clients using LAN certificates trust its CA. Supply the required values listed in `missing_secrets` and verify credentials for the enabled providers. Keep the staged SQS providers disabled through these checks.
+4. At cutover, stop the old core and wait for it to exit. Switch traffic to the new core, enable only the SQS providers recorded in step 2, and verify that their queue receives succeed. Use **Check now** on those providers to pick up feed changes whose queue notifications the old core already acknowledged after export.
 
-To roll back, run the old binary with its retained directory and restore the previous trust settings wherever they changed. This returns core to its pre-cutover state. Configuration changes and history recorded after cutover remain in the new directory.
+To roll back, stop the new core and wait for it to exit before restarting the old binary with its retained directory. Restore the previous trust settings wherever they changed. Use **Check now** on the old core for providers whose queue notifications the new core may have acknowledged. Configuration changes and history recorded after cutover remain in the new directory.
 
 ## Shared configuration integration
 
