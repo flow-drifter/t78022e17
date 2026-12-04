@@ -2344,7 +2344,7 @@ async fn add_by_url(
                     .provider_http(
                         &s,
                         &candidate.id,
-                        super::proxy::Selection::Check(&candidate.proxy),
+                        super::proxy::Selection::Check(candidate.proxy.clone()),
                     )
                     .await?;
                 Some(

@@ -1290,7 +1290,11 @@ async fn prepare(
     let settings = state.settings();
     let http = state
         .feeds
-        .provider_http(state, &pdef.id, super::proxy::Selection::Check(&pdef.proxy))
+        .provider_http(
+            state,
+            &pdef.id,
+            super::proxy::Selection::Check(pdef.proxy.clone()),
+        )
         .await?;
     let max = u64::from(settings.feeds.max_download_mib) * 1024 * 1024;
     let staging = state.data_dir.join("staging");

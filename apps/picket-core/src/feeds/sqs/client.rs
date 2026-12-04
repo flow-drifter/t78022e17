@@ -1,6 +1,7 @@
 //! The SQS SDK uses the feed HTTP pool and DNS resolver, with operation-specific response limits.
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use aws_credential_types::credential_fn::provide_credentials_fn;
 use aws_credential_types::provider::error::CredentialsError;
@@ -17,8 +18,7 @@ use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_smithy_types::body::SdkBody;
 use tracing::instrument::WithSubscriber;
 
-use super::{DELETE_BATCH, DeleteRound, MessageIds, SqsError, WAIT_SECONDS};
-use crate::config::model::Trigger;
+use super::{DELETE_BATCH, DeleteRound, MessageIds, PollOwner, SqsError, WAIT_SECONDS};
 use crate::modules::download::client::{HttpError, Req};
 use crate::state::SharedState;
 
@@ -33,21 +33,20 @@ const MAX_RECEIPT_HANDLE: usize = 8192;
 /// One client per task. Each operation reads the provider's route and current credentials.
 pub(super) fn client(
     state: &SharedState,
-    provider: &str,
+    owner: Arc<PollOwner>,
     region: String,
-    trigger: Trigger,
 ) -> Option<aws_sdk_sqs::Client> {
     let endpoint = url::Url::parse(&format!("https://sqs.{region}.amazonaws.com/")).ok()?;
     let connector = SharedHttpConnector::new(Transport {
         state: state.clone(),
-        provider: provider.to_owned(),
+        owner: Arc::clone(&owner),
         endpoint: endpoint.clone(),
     });
     let state = state.clone();
     let credentials = provide_credentials_fn(move || {
-        let (state, trigger) = (state.clone(), trigger.clone());
+        let (state, owner) = (state.clone(), Arc::clone(&owner));
         async move {
-            super::creds(&state, &trigger)
+            super::creds(&state, &owner.trigger)
                 .await
                 .map_err(CredentialsError::provider_error)
         }
@@ -68,7 +67,7 @@ pub(super) fn client(
 
 #[derive(Clone)]
 struct Transport {
-    provider: String,
+    owner: Arc<PollOwner>,
     state: SharedState,
     endpoint: url::Url,
 }
@@ -118,8 +117,8 @@ impl Transport {
             .feeds
             .provider_http(
                 &self.state,
-                &self.provider,
-                crate::feeds::proxy::Selection::Current,
+                &self.owner.provider,
+                crate::feeds::proxy::Selection::Sqs(Arc::clone(&self.owner)),
             )
             .await
             .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))?;

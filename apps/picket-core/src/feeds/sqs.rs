@@ -42,6 +42,7 @@
 //!   message and error, the message count, the failing streaks and the recent message ids.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 
@@ -114,9 +115,35 @@ type Pause = (
 /// secret source is re-read for every network operation independently of this revision.
 #[derive(PartialEq)]
 struct PollSelection {
+    owner: Arc<PollOwner>,
+    proxy_revision: Option<i64>,
+}
+
+/// The persisted identity that owns the queue requests and their results. The route may
+/// change while this owner remains active.
+#[derive(PartialEq)]
+pub(super) struct PollOwner {
+    provider: String,
     trigger: Trigger,
     creation_gen: Option<i64>,
-    proxy_revision: Option<i64>,
+}
+
+impl PollOwner {
+    pub(super) fn is_current(&self, db: &rusqlite::Connection) -> anyhow::Result<bool> {
+        let trigger: Option<String> = db
+            .query_row(
+                "SELECT f.trigger_json FROM feed_providers f
+                 LEFT JOIN feed_provider_state s ON s.provider_id = f.id
+                 WHERE f.id = ?1 AND f.enabled AND s.creation_gen IS ?2",
+                rusqlite::params![self.provider, self.creation_gen],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(trigger) = trigger else {
+            return Ok(false);
+        };
+        Ok(serde_json::from_str::<Trigger>(&trigger)? == self.trigger)
+    }
 }
 
 /// One provider's long-poll task.
@@ -221,8 +248,11 @@ pub async fn sync(state: &SharedState) {
                         (
                             id.clone(),
                             PollSelection {
-                                trigger: d.trigger.clone(),
-                                creation_gen: p.creation_gen,
+                                owner: Arc::new(PollOwner {
+                                    provider: id.clone(),
+                                    trigger: d.trigger.clone(),
+                                    creation_gen: p.creation_gen,
+                                }),
                                 proxy_revision: d.proxy.as_ref().map(|_| p.proxy_gen),
                             },
                         )
@@ -236,8 +266,7 @@ pub async fn sync(state: &SharedState) {
     m.retain(|id, t| {
         // A task that ended by itself is started again below while it is wanted.
         if let Some(next) = wanted.get(id)
-            && t.selection.trigger == next.trigger
-            && t.selection.creation_gen == next.creation_gen
+            && t.selection.owner == next.owner
             && !t.handle.is_finished()
         {
             if t.selection.proxy_revision != next.proxy_revision {
@@ -262,8 +291,7 @@ pub async fn sync(state: &SharedState) {
         let (route, changes) = watch::channel(selection.proxy_revision);
         let handle = spawn_poller(
             state.clone(),
-            id.clone(),
-            selection.trigger.clone(),
+            Arc::clone(&selection.owner),
             changes,
             cancel.clone(),
             generation,
@@ -283,27 +311,19 @@ pub async fn sync(state: &SharedState) {
 
 fn spawn_poller(
     s: SharedState,
-    provider: String,
-    trigger: Trigger,
+    owner: Arc<PollOwner>,
     changes: watch::Receiver<Option<i64>>,
     cancel: CancellationToken,
     generation: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let gone = poll(
-            s.clone(),
-            provider.clone(),
-            trigger.clone(),
-            cancel.clone(),
-            changes,
-        )
-        .await;
+        let gone = poll(s.clone(), Arc::clone(&owner), cancel.clone(), changes).await;
         if !cancel.is_cancelled() {
             #[cfg(feature = "testkit")]
             s.feeds.sqs.checkpoint(PausePoint::TaskEnding).await;
-            s.feeds.sqs.ended(&provider, generation).await;
+            s.feeds.sqs.ended(&owner.provider, generation).await;
             if gone {
-                restart_if_back(&s, &provider, &trigger).await;
+                restart_if_back(&s, owner).await;
             }
         }
         #[cfg(feature = "testkit")]
@@ -315,27 +335,12 @@ fn spawn_poller(
 /// is already this one again (an edit undone before its reload) starts a task at once: the
 /// reload that brought it back may have run while the ending task was still registered. Any
 /// other stored trigger waits for its own reload, which starts its task.
-async fn restart_if_back(state: &SharedState, provider: &str, t: &Trigger) {
-    let p = provider.to_string();
-    let stored: Option<String> = state
+async fn restart_if_back(state: &SharedState, owner: Arc<PollOwner>) {
+    if state
         .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(
-                c.query_row(
-                    "SELECT trigger_json FROM feed_providers WHERE id = ?1",
-                    [&p],
-                    |r| r.get(0),
-                )
-                .optional()?,
-            )
-        })
+        .read(move |db| owner.is_current(db))
         .await
-        .ok()
-        .flatten();
-    if stored
-        .and_then(|j| serde_json::from_str::<Trigger>(&j).ok())
-        .as_ref()
-        == Some(t)
+        .unwrap_or(false)
     {
         sync(state).await;
     }
@@ -508,7 +513,7 @@ impl Pending {
 /// Runs a cancellable delete round and records what it means for the delete streak.
 async fn delete_messages(
     state: &SharedState,
-    provider: &str,
+    owner: &Arc<PollOwner>,
     queue: &str,
     cancel: &CancellationToken,
     pending: &mut Pending,
@@ -526,8 +531,8 @@ async fn delete_messages(
     #[cfg(feature = "testkit")]
     state.feeds.sqs.checkpoint(PausePoint::DeleteComplete).await;
     match pending.settle(tried, &round, state.clock.instant()) {
-        Streak::Ended => record(state, provider, queue, cancel, Event::DeleteDone).await,
-        Streak::Failing(msg) => record(state, provider, queue, cancel, Event::DeleteFailed(&msg)).await,
+        Streak::Ended => record(state, owner, cancel, Event::DeleteDone).await,
+        Streak::Failing(msg) => record(state, owner, cancel, Event::DeleteFailed(&msg)).await,
         Streak::Unchanged => Recorded::Stored,
     }
 }
@@ -571,20 +576,20 @@ enum Recorded {
 /// (in one transaction), unless the task was stopped (`cancel`).
 async fn record(
     state: &SharedState,
-    provider: &str,
-    queue: &str,
+    owner: &Arc<PollOwner>,
     cancel: &CancellationToken,
     ev: Event<'_>,
 ) -> Recorded {
     let now = state.clock.now();
-    let queue = queue.to_string();
+    let provider = &owner.provider;
+    let owner = Arc::clone(owner);
     let cancel = cancel.clone();
     let threshold = state
         .settings()
         .alerts
         .threshold(crate::alerts::delayed::FEED_PROVIDER_TRIGGER_DOWN);
     let alerts = state.alerts.clone();
-    let p = provider.to_string();
+
     let (ids, err, start): (Vec<String>, Option<String>, Option<String>) = match &ev {
         Event::Nudge(ids) => (ids.to_vec(), None, None),
         Event::ReceiveFailed(e) | Event::DeleteFailed(e) => (vec![], Some(e.to_string()), None),
@@ -609,23 +614,14 @@ async fn record(
             // writer runs one transaction at a time, and whoever stops a task cancels it before
             // it ends the trigger state (`sqs::sync` before [`trigger_left`]), so a result of a
             // request still in flight never lands after that (README §2 Alerts).
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || !owner.is_current(&tx)? {
                 return Ok::<_, anyhow::Error>(false);
             }
-            // Still this provider with this queue (a trigger edit or a deletion).
-            let trigger: Option<String> = tx
-                .query_row("SELECT trigger_json FROM feed_providers WHERE id = ?1", [&p], |r| r.get(0))
-                .optional()?;
-            let mine = trigger
-                .and_then(|t| serde_json::from_str::<Trigger>(&t).ok())
-                .is_some_and(|t| matches!(t, Trigger::Sqs { ref queue_url, .. } if *queue_url == queue));
-            if !mine {
-                return Ok(false);
-            }
-            super::store::ensure_provider_state(&tx, &p)?;
+            let p = &owner.provider;
+            super::store::ensure_provider_state(&tx, p)?;
             let cur: Option<String> = tx.query_row(
                 "SELECT trigger_state_json FROM feed_provider_state WHERE provider_id = ?1",
-                [&p],
+                [p],
                 |r| r.get(0),
             )?;
             let mut st: TriggerState = cur.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -718,8 +714,7 @@ async fn record(
 /// provider, and only after their nudge is durable.
 async fn record_received(
     state: &SharedState,
-    provider: &str,
-    queue: &str,
+    owner: &Arc<PollOwner>,
     cancel: &CancellationToken,
     messages: &[MessageIds],
     seen: &VecDeque<String>,
@@ -730,12 +725,12 @@ async fn record_received(
         .map(|message| message.id.clone())
         .collect();
     if new_ids.is_empty() {
-        return record(state, provider, queue, cancel, Event::ReceiveOk).await;
+        return record(state, owner, cancel, Event::ReceiveOk).await;
     }
-    let outcome = record(state, provider, queue, cancel, Event::Nudge(&new_ids)).await;
+    let outcome = record(state, owner, cancel, Event::Nudge(&new_ids)).await;
     if outcome == Recorded::Stored {
-        tracing::info!(provider = %provider, messages = new_ids.len(), "SQS nudge");
-        state.feeds.want_now(provider, Cause::Sqs);
+        tracing::info!(provider = %owner.provider, messages = new_ids.len(), "SQS nudge");
+        state.feeds.want_now(&owner.provider, Cause::Sqs);
     }
     outcome
 }
@@ -799,25 +794,25 @@ async fn creds(state: &SharedState, t: &Trigger) -> Result<Credentials, SqsError
 /// longer this trigger (then `true`: [`sync`] starts it again once it is wanted).
 async fn poll(
     state: SharedState,
-    provider: String,
-    t: Trigger,
+    owner: Arc<PollOwner>,
     cancel: CancellationToken,
     mut route: watch::Receiver<Option<i64>>,
 ) -> bool {
-    let Trigger::Sqs { queue_url, .. } = &t else {
+    let provider = &owner.provider;
+    let Trigger::Sqs { queue_url, .. } = &owner.trigger else {
         return false;
     };
     let Some((region, _, _)) = crate::config::validate::parse_queue_url(queue_url) else {
         return false;
     };
-    let Some(client) = client::client(&state, &provider, region, t.clone()) else {
+    let Some(client) = client::client(&state, Arc::clone(&owner), region) else {
         return false;
     };
     let mut failures = 0u32;
     let mut pending = Pending::default();
     let mut revision = *route.borrow_and_update();
     tracing::info!(provider = %provider, "SQS trigger polling");
-    if record(&state, &provider, queue_url, &cancel, Event::Start(queue_url)).await == Recorded::Gone {
+    if record(&state, &owner, &cancel, Event::Start(queue_url)).await == Recorded::Gone {
         return true;
     }
     loop {
@@ -834,16 +829,7 @@ async fn poll(
         }
         let tried = pending.due(state.clock.instant());
         if !tried.is_empty()
-            && delete_messages(
-                &state,
-                &provider,
-                queue_url,
-                &cancel,
-                &mut pending,
-                &tried,
-                &client,
-            )
-            .await
+            && delete_messages(&state, &owner, queue_url, &cancel, &mut pending, &tried, &client).await
                 == Recorded::Gone
         {
             return true;
@@ -854,8 +840,8 @@ async fn poll(
         let checked = state.feeds.checked.notified();
         tokio::pin!(checked);
         checked.as_mut().enable();
-        let (seen, nudged) = stored(&state, &provider).await;
-        if nudged || state.feeds.is_checking(&provider) {
+        let (seen, nudged) = stored(&state, provider).await;
+        if nudged || state.feeds.is_checking(provider) {
             let tick = pending.next_try.map_or(PAUSE_TICK, |t| {
                 t.saturating_duration_since(state.clock.instant()).min(PAUSE_TICK)
             });
@@ -874,14 +860,7 @@ async fn poll(
             Ok(messages) => messages,
             Err(e) => {
                 failures += 1;
-                if record(
-                    &state,
-                    &provider,
-                    queue_url,
-                    &cancel,
-                    Event::ReceiveFailed(&e.to_string()),
-                )
-                .await
+                if record(&state, &owner, &cancel, Event::ReceiveFailed(&e.to_string())).await
                     == Recorded::Gone
                 {
                     return true;
@@ -890,7 +869,7 @@ async fn poll(
                 continue;
             }
         };
-        match record_received(&state, &provider, queue_url, &cancel, &msgs, &seen).await {
+        match record_received(&state, &owner, &cancel, &msgs, &seen).await {
             Recorded::Gone => return true,
             Recorded::Failed => {
                 // Leave the messages in SQS so they can return after their visibility timeout.
@@ -904,16 +883,7 @@ async fn poll(
         // the pending backoff (feed-scheduling.md §7 Errors); the others are deleted now.
         let fresh: Vec<MessageIds> = msgs.iter().filter(|m| !pending.refresh(m)).cloned().collect();
         if !fresh.is_empty() {
-            if delete_messages(
-                &state,
-                &provider,
-                queue_url,
-                &cancel,
-                &mut pending,
-                &fresh,
-                &client,
-            )
-            .await
+            if delete_messages(&state, &owner, queue_url, &cancel, &mut pending, &fresh, &client).await
                 == Recorded::Gone
             {
                 return true;
