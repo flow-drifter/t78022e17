@@ -59,7 +59,7 @@ export default defineConfig(({ mode }) => ({
     setupFiles: ["./src/test/setup.ts"],
     css: false,
     restoreMocks: true,
-    include: ["src/**/*.test.{ts,tsx}"],
+    include: ["src/**/*.test.{ts,tsx}", "demo/**/*.test.ts"],
     // Whole-app tests wait up to 8 s per step under a loaded machine; CI's shared runner (the Rust
     // job runs beside this one) took over 15 s for the longest flows.
     testTimeout: 45_000,

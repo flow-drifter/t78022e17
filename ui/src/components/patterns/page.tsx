@@ -126,7 +126,7 @@ export function Panel({
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </div>
       )}
-      <div className={cn("min-w-0", flush ? "" : "px-4 pb-4", !title && !actions && !flush && "pt-4")}>{children}</div>
+      <div className={cn("panel-body min-w-0", flush ? "panel-body-flush" : "pb-4", !title && !actions && !flush && "pt-4")}>{children}</div>
     </section>
   );
 }

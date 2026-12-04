@@ -232,7 +232,7 @@ export function LookupProviderPage() {
   const p = provider.data;
   const warnings = p ? providerWarnings(p, modules.data ?? []) : [];
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={<SafeText>{p?.name || providerId}</SafeText>}
         documentTitle={p?.name || providerId}
@@ -396,7 +396,7 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
 export function NewLookupProviderPage() {
   const modules = useLookupModules();
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="New lookup provider"
         crumbs={[{ label: "Lookup providers", to: "/lookup-providers" }, { label: "New lookup provider" }]}

@@ -205,7 +205,7 @@ function Results() {
           <LoadingState rows={4} />
         )
       ) : (
-        <div className="space-y-3">
+        <div className="panel-table-group space-y-3">
           <PagedListError query={results} placement="top" what="older results" />
           <CollectionTable
             label="DNSSEC results"
@@ -276,7 +276,7 @@ function Queue({ crosscheckOn }: { crosscheckOn: boolean }) {
     >
       <QueryView query={queue} what="The DNSSEC queue" rows={4}>
         {(q) => (
-          <div className="space-y-3">
+          <div className="panel-table-group space-y-3">
             <p className="text-body text-muted-foreground">
               {formatNumber(q.depth)} queued{q.items.length < q.depth ? `; the first ${formatNumber(q.items.length)} shown` : ""}.
             </p>

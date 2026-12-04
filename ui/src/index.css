@@ -244,3 +244,18 @@
 .cm-editor {
   height: 100%;
 }
+
+@layer components {
+  .panel-body {
+    --panel-gutter: calc(var(--spacing) * 4);
+    padding-inline: var(--panel-gutter);
+  }
+  .panel-body-flush {
+    --panel-gutter: 0px;
+  }
+  /* Only the table reaches the panel edges. Filters, empty states and pagination keep their
+     padding. A full-width group inside a panel can host tables alongside its other content. */
+  :is(.panel-body, .panel-table-group) > [data-slot="collection"] > .collection-frame {
+    margin-inline: calc(-1 * var(--panel-gutter, 0px));
+  }
+}

@@ -65,7 +65,7 @@ export function BlockedBy({ details }: { details: Record<string, unknown> }) {
   if (feeds.length === 0 && providers.length === 0) return null;
   return (
     <Panel title="What blocked it" description="The feeds and lookup providers the device's profile alerts on that blocked the request, as of the latest time this alert was raised.">
-      <div className="space-y-4">
+      <div className="panel-table-group space-y-4">
         {feeds.length > 0 && (
           <CollectionTable
             label="Blocking feeds"
@@ -168,7 +168,7 @@ export function PublicSuffixes({ details: d }: { details: Record<string, unknown
         )
       }
     >
-      <div className="space-y-3 text-body" data-testid="public-suffixes">
+      <div className="panel-table-group space-y-3 text-body" data-testid="public-suffixes">
         {suffixes !== null && (
           <p>
             {`${formatNumber(suffixes)} public suffix${suffixes === 1 ? "" : "es"}`}
@@ -316,7 +316,7 @@ export function ColdShare({ details: d }: { details: Record<string, unknown> }) 
         )
       }
     >
-      <div className="space-y-3 text-body" data-testid="cold-share">
+      <div className="panel-table-group space-y-3 text-body" data-testid="cold-share">
         {blocks !== null && cold !== null && (
           <p>{`${formatNumber(cold)} of ${formatNumber(blocks)} blocks (${formatPercent(num(d.share))}) over the last ${num(d.window_h) ?? 24} h came from the cold part; the limit is ${formatPercent(num(d.limit))}.`}</p>
         )}

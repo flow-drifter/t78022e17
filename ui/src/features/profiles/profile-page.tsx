@@ -187,7 +187,7 @@ export function ProfilePage() {
   const { defaultProfile } = useReach(profileId);
   const p = profile.data;
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={<SafeText>{p?.name || profileId}</SafeText>}
         documentTitle={p?.name || profileId}
@@ -240,7 +240,7 @@ export function NewProfilePage() {
   const waiting = !!search.from && source.data === undefined && !source.error;
   const initial = React.useMemo(() => (source.data ? copyOf(source.data) : undefined), [source.data]);
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="New profile"
         crumbs={[{ label: "Profiles", to: "/profiles" }, { label: "New profile" }]}

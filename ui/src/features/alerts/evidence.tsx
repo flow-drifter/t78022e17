@@ -203,7 +203,7 @@ function EvidenceBody({ ev, alertId }: { ev: Evidence; alertId: number }) {
           <CountTable title="Name" counts={ev.counts.name} other={other("name_other")} />
         </div>
       )}
-      <div className="space-y-2">
+      <div className="panel-table-group space-y-2">
         <h3 className="text-body font-medium" data-testid="evidence-copies">
           Copies ({items.length < ev.total ? `${formatNumber(items.length)} of ${formatNumber(ev.total)}` : formatNumber(ev.total)})
         </h3>

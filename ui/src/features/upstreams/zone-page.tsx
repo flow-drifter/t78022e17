@@ -155,7 +155,7 @@ const CRUMB = { label: "Upstreams", to: "/upstreams" } as const;
 export function NewForwardZonePage() {
   const navigate = useNavigate();
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader title="New forward zone" crumbs={[CRUMB, { label: "New forward zone" }]} description="A forward zone sends the names of one DNS zone to an upstream group of its own, for the profiles that list it: a local domain answered by the router, for example." />
       <ZoneForm onSaved={(id) => void navigate({ to: "/forward-zones/$zoneId", params: { zoneId: id } })} />
     </div>
@@ -169,7 +169,7 @@ export function ForwardZonePage() {
   const profiles = useEntities("profiles");
   const z = zone.data;
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={
           <span>

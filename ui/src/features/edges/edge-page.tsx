@@ -735,7 +735,7 @@ export function EdgePage() {
         </div>
       )}
       {(settingsSeen || tab === "settings") && (
-        <div {...tabPanelProps("settings")} hidden={tab !== "settings"} className="mx-auto max-w-3xl outline-none">
+        <div {...tabPanelProps("settings")} hidden={tab !== "settings"} className="outline-none">
           <EdgeSettings key={edge.id} edge={edge} status={s} statusLoading={status.data === undefined && !status.error} guard={guard} onDeleted={() => void navigate({ to: "/edges" })} />
         </div>
       )}

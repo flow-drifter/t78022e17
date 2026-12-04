@@ -265,7 +265,7 @@ const CRUMB = { label: "Upstreams", to: "/upstreams" } as const;
 export function NewUpstreamPage() {
   const navigate = useNavigate();
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader title="New upstream" crumbs={[CRUMB, { label: "New upstream" }]} description="An upstream is one resolver the edges ask, reached by IP address. It answers nothing until an upstream group lists it." />
       <UpstreamForm onSaved={(id) => void navigate({ to: "/upstreams/$upstreamId", params: { upstreamId: id } })} />
     </div>
@@ -279,7 +279,7 @@ export function UpstreamPage() {
   const groups = useEntities("upstream-groups");
   const u = upstream.data;
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={
           <span>

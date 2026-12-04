@@ -279,7 +279,7 @@ function EdgeCertificates({ ca }: { ca: LancaView }) {
       title="Edge certificates"
       description="Each edge gets its listener certificates from core by itself and reports the root they come from. This is the edges' side only: whether a device trusts the root is not part of it."
     >
-      <div className="space-y-3">
+      <div className="panel-table-group space-y-3">
         <StatusText tone={summary.ok ? "ok" : "attention"}>{summary.text}</StatusText>
         {ca.listeners.length > 0 && (
           <CollectionTable

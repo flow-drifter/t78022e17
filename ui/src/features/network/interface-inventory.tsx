@@ -192,7 +192,7 @@ export function InterfaceInventory({ status, edge, listeners }: Readonly<{ statu
   const none = listed && inv.truncated ? "None reported" : "None";
   return (
     <Panel title="Network interfaces" description="The interfaces the edge reports, the addresses each holds, and what in the configuration names each interface.">
-      <div className="space-y-3">
+      <div className="panel-table-group space-y-3">
         <ul aria-label="How current the interface report is" className="space-y-0.5">
           {lines.map((w) => (
             <li key={w.word} className="text-small">

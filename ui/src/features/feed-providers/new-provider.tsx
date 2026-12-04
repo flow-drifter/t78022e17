@@ -308,7 +308,7 @@ export function NewFeedProviderPage() {
   const start = search.start ?? "preset";
   const modules = useDownloadModules();
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="Add a feed provider"
         crumbs={[{ label: "Feed providers", to: "/feed-providers" }, { label: "Add a feed provider" }]}

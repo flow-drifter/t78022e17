@@ -91,12 +91,10 @@ function Reference({ w, open }: { w: ReferenceSafetyFindings; open: boolean }) {
           <h3 className="text-small font-medium">Whether each check ran</h3>
           <BundleSafetyChecks id={w.bundle} side="reference" />
         </div>
-        <div className="space-y-1">
+        <div className="panel-table-group space-y-1">
           <h3 className="text-small font-medium">Findings</h3>
           {open ? (
-            <div className="overflow-hidden rounded-md border">
-              <Findings bundle={w.bundle} />
-            </div>
+            <Findings bundle={w.bundle} />
           ) : (
             <Link to="/safety-checks" search={{ bundle: w.bundle }} className="text-body underline underline-offset-2">
               {w.open_findings > 0 ? `Show its ${w.open_findings} ${w.open_findings === 1 ? "finding" : "findings"}` : "Show its findings"}
@@ -150,7 +148,7 @@ export function SafetyChecksPage() {
   const q = useSafetyFindingsByReference();
   const search: SafetyChecksSearch = useSearch({ strict: false });
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="Safety checks"
         badges={<ModeBadge mode="observing" />}

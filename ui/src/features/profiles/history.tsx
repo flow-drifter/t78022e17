@@ -74,7 +74,7 @@ export function ProfileHistory({ profileId }: { profileId: string }) {
           const rows = page.items.filter((c) => c.entity === "profile" && c.entity_id === profileId);
           const whole = !page.next_cursor;
           return (
-            <div className="space-y-3">
+            <div className="panel-table-group space-y-3">
               <CollectionTable
                 label="Changes to this profile"
                 columns={COLUMNS}

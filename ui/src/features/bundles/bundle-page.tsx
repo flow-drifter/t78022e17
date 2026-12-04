@@ -200,7 +200,7 @@ export function BundlePage() {
   const bundle = useEntity("bundles", bundleId);
   const b = bundle.data;
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={<SafeText>{b?.name || bundleId}</SafeText>}
         documentTitle={b?.name || bundleId}
@@ -249,7 +249,7 @@ function NewBundleForm({ purpose }: { purpose: NonNullable<NewBundleSearch["purp
 export function NewBundlePage() {
   const search: NewBundleSearch = useSearch({ strict: false });
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="New bundle"
         crumbs={[{ label: "Bundles", to: "/bundles" }, { label: "New bundle" }]}

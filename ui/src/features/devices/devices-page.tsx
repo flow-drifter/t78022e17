@@ -339,7 +339,7 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
     },
   ];
   return (
-    <div className="space-y-3">
+    <div className="panel-table-group space-y-3">
       <CollectionTable
         label="Clients"
         columns={columns}

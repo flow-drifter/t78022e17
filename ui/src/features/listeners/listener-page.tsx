@@ -595,7 +595,7 @@ export function NewListenerPage() {
   const search: NewListenerSearch = useSearch({ strict: false });
   const navigate = useNavigate();
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="New listener"
         crumbs={[CRUMB, { label: "New listener" }]}
@@ -617,7 +617,7 @@ export function ListenerPage() {
   const on = useListenerOnEdges(l, listenerFollowKey(listenerId));
   const users = consumersFrom([listener, listeners, edges, settings], () => (l ? listenerUsers(l, listeners.data ?? [], edges.data ?? [], settings.data?.settings) : []));
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={
           <span>

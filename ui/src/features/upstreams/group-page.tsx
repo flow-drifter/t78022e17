@@ -292,7 +292,7 @@ const CRUMB = { label: "Upstreams", to: "/upstreams" } as const;
 export function NewUpstreamGroupPage() {
   const navigate = useNavigate();
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader title="New upstream group" crumbs={[CRUMB, { label: "New upstream group" }]} description="An upstream group is the set of resolvers a profile, or a forward zone, gets its answers from." />
       <GroupForm onSaved={(id) => void navigate({ to: "/upstream-groups/$groupId", params: { groupId: id } })} />
     </div>
@@ -309,7 +309,7 @@ export function UpstreamGroupPage() {
   const g = group.data;
   const transport = g && upstreams.data ? groupTransport(g.upstreams ?? [], upstreams.data) : null;
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={
           <span>

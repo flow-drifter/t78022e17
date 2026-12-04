@@ -214,7 +214,7 @@ export function NewEdgePage() {
   const pending = usePendingEdges();
   if (search.pending) {
     return (
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className="space-y-4">
         <PageHeader
           title="Approve a waiting key"
           crumbs={[{ ...CRUMB }, { label: "Waiting for approval", to: "/edges", search: { tab: "waiting" } }, { label: "Approve" }]}
@@ -247,7 +247,7 @@ export function NewEdgePage() {
     );
   }
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="New edge"
         crumbs={[{ ...CRUMB }, { label: "New edge" }]}
