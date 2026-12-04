@@ -677,6 +677,75 @@ async fn github_add_by_url_rechecks_routes_before_attaching_or_creating_a_provid
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn github_add_by_url_binds_discovery_and_save_to_the_same_direct_resolver() {
+    use picket_core::feeds::sqs::PausePoint;
+
+    let (srv, repo) = github::fake().await;
+    repo.lock().unwrap().set(1, &[("x.txt", "example.com")]);
+    let c = core_with(Some(&srv), None).await;
+    let provider = json!({
+        "id": "repo", "name": "Repo", "enabled": false, "module": "github",
+        "config": {"owner": "o", "repo": "r"}
+    });
+    assert_eq!(post(&c, "/feed-providers", provider).await.0, StatusCode::CREATED);
+    let add = || {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({"url": "https://raw.githubusercontent.com/o/r/main/x.txt"}),
+        )
+    };
+    let temporary =
+        json!({"protocol": "dot", "ip": "127.0.0.1", "port": 853, "tls_host": "resolver.example"});
+
+    // Change the resolver after the repository snapshot, before the pool is acquired.
+    let (snapshot, resume) = c
+        .state
+        .feeds
+        .sqs_pause_once(PausePoint::BeforeGithubDiscoveryRoute);
+    let edit = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), snapshot)
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, result) = put(&c, "/settings", json!({"resolver": temporary})).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        resume.send(()).unwrap();
+    };
+    let ((status, result), ()) = tokio::join!(add(), edit);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert!(
+        srv.seen().iter().all(|r| r.host != "github.com"),
+        "a different client resolver sent discovery"
+    );
+    assert_eq!(get_json(&c, "/feed-providers/repo").await["files"], json!([]));
+
+    // A fresh request can use that resolver. Restore system DNS while its reply is in flight.
+    let release = tokio_util::sync::CancellationToken::new();
+    repo.lock().unwrap().refs_release = Some(release.clone());
+    let restore = async {
+        wait_until("branch discovery through the prepared client", || async {
+            srv.seen().iter().any(|r| r.host == "github.com")
+        })
+        .await;
+        let (status, result) = put(&c, "/settings", json!({"resolver": "system"})).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        release.cancel();
+    };
+    let ((status, result), ()) = tokio::join!(add(), restore);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(get_json(&c, "/feed-providers/repo").await["files"], json!([]));
+
+    let (status, result) = add().await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["provider"], "repo");
+    assert_eq!(
+        get_json(&c, "/feed-providers/repo").await["files"][0]["match"],
+        "x.txt"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn github_add_by_url_preserves_the_repository_proxy_for_a_new_branch() {
     let (srv, _) = github::fake().await;
     let c = core_with(Some(&srv), None).await;

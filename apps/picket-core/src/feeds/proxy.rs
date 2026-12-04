@@ -98,7 +98,7 @@ struct ProviderRoute {
     owner: Option<Arc<PollOwner>>,
 }
 
-fn direct_resolver(resolver: &Resolver) -> Option<&ResolverUpstream> {
+pub(super) fn direct_resolver(resolver: &Resolver) -> Option<&ResolverUpstream> {
     match resolver {
         Resolver::Named(_) => None,
         Resolver::Upstream(upstream) => Some(upstream),

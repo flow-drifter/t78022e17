@@ -100,6 +100,7 @@ pub enum PausePoint {
     TaskExited,
     BeforeDelete,
     BeforeCheckRoute,
+    BeforeGithubDiscoveryRoute,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,

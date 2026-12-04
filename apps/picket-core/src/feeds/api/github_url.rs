@@ -10,9 +10,10 @@ use super::{AddUrl, AddedUrl, select_file, unchanged_provider};
 use crate::config::model::FeedProviderDef;
 use crate::config::{Actor, EntityKind, Model, Op, store};
 use crate::error::{CoreError, CoreResult};
-use crate::feeds::proxy::{RouteRevision, Selection};
+use crate::feeds::proxy::{RouteRevision, Selection, direct_resolver};
 use crate::feeds::{ProviderGenerations, feed_config, provider_generations, select};
 use crate::modules::download::github::{self, UrlFile};
+use crate::settings::Resolver;
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiResult};
 
@@ -81,7 +82,16 @@ fn shared_proxy<'a>(mut providers: impl Iterator<Item = &'a Candidate>) -> CoreR
     Ok(proxy)
 }
 
-async fn discover(s: &SharedState, repo: &[Candidate], url: &UrlFile) -> ApiResult<Option<String>> {
+fn route_changed() -> CoreError {
+    CoreError::Conflict("The repository's providers or outbound route changed. Retry adding the URL.".into())
+}
+
+async fn discover(
+    s: &SharedState,
+    repo: &[Candidate],
+    url: &UrlFile,
+    resolver: &Resolver,
+) -> ApiResult<Option<String>> {
     let Some(candidate) = repo.first() else {
         return Ok(None);
     };
@@ -92,7 +102,17 @@ async fn discover(s: &SharedState, repo: &[Candidate], url: &UrlFile) -> ApiResu
         proxy: shared_proxy(repo.iter())?.map(str::to_owned),
         revision: candidate.revision,
     };
+    #[cfg(feature = "testkit")]
+    s.feeds
+        .sqs
+        .checkpoint(crate::feeds::sqs::PausePoint::BeforeGithubDiscoveryRoute)
+        .await;
     let http = s.feeds.provider_http(s, &candidate.id, selection).await?;
+    // The save rechecks this same resolver. A client prepared during an intervening
+    // settings edit must not send discovery through a different one.
+    if candidate.proxy.is_none() && http.options().resolver.as_ref() != direct_resolver(resolver) {
+        return Err(route_changed().into());
+    }
     github::default_branch(&http, &url.owner, &url.repo, None)
         .await
         .map(Some)
@@ -155,7 +175,7 @@ pub(super) async fn add(
     {
         return Ok(added);
     }
-    let default = discover(s, &repo, &url).await?;
+    let default = discover(s, &repo, &url, &model.settings.resolver).await?;
     let direct_resolver = repo
         .first()
         .filter(|p| p.proxy.is_none() && default.is_some())
@@ -173,9 +193,7 @@ pub(super) async fn add(
                         .as_ref()
                         .is_some_and(|r| *r != before.settings.resolver)
                 {
-                    return Err(CoreError::Conflict(
-                        "The repository's providers or outbound route changed. Retry adding the URL.".into(),
-                    ));
+                    return Err(route_changed());
                 }
                 let branch = url.branch.as_ref().or(default.as_ref());
                 let mut matching = repo
