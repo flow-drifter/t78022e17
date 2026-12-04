@@ -59,6 +59,7 @@ test_modules!(
     recheck,
     retention,
     sessions,
+    shared_resolver,
     store_crash,
     transition_check,
     ui_backend,
