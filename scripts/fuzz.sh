@@ -120,9 +120,16 @@ build() {
         if RUSTFLAGS="$fuzz_rustflags ${FUZZ_EXTRA_RUSTFLAGS:-}" cargo build --manifest-path "fuzz/$ws/Cargo.toml" \
             --release --locked --target "$triple" --bins; then
             mkdir -p "$out/bin/$ws"
-            # Workspaces share target names (dns_config…), so each copies its own out at once.
             for t in $(targets "$ws"); do
-                cp "$CARGO_TARGET_DIR/$triple/release/$t" "$out/bin/$ws/$t"
+                src="$CARGO_TARGET_DIR/$triple/release/$t"
+                dst="$out/bin/$ws/$t"
+                # A runner dedicated to this workspace can exercise the build output in place.
+                if [ "${FUZZ_SINGLE_WORKSPACE:-}" = "$ws" ] && [ "$#" -eq 1 ] && ln -f "$src" "$dst" 2>/dev/null; then
+                    continue
+                fi
+                # Workspaces can share target names. Replace any old link with an independent copy.
+                cp "$src" "$dst.tmp.$$"
+                mv -f "$dst.tmp.$$" "$dst"
             done
         else
             status=1

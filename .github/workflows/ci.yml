@@ -955,6 +955,7 @@ jobs:
         if: steps.affected.outputs.workspaces != ''
         env:
           WORKSPACES: ${{ steps.affected.outputs.workspaces }}
+          FUZZ_SINGLE_WORKSPACE: ${{ matrix.group }}
         run: |
           # shellcheck disable=SC2086 # one word per workspace
           scripts/fuzz.sh build $WORKSPACES
