@@ -55,10 +55,13 @@ pub struct CanonicalDigest {
 
 /// Validates and prepares `root` for a fresh `prod-build` run.
 ///
-/// Refuses to modify any non-empty directory that does not contain [`PROD_SENTINEL`] (and
-/// specifically refuses live Core instance directories carrying `.picket-core-instance` or
-/// `.picket-core-init` without the sentinel).
+/// Rejects empty paths, acquires Core's directory lock (`instance::lock_data_dir`) BEFORE
+/// inspecting or removing any files so a concurrent `prod-build` or live Core process can never
+/// have its data wiped, and refuses any non-empty directory that does not carry [`PROD_SENTINEL`].
 pub fn prepare_prod_dir(root: &Path) -> Result<()> {
+    if root.as_os_str().is_empty() {
+        bail!("--dir must not be empty");
+    }
     match std::fs::symlink_metadata(root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
@@ -68,41 +71,45 @@ pub fn prepare_prod_dir(root: &Path) -> Result<()> {
             if !md.is_dir() {
                 bail!("{} exists and is not a directory", root.display());
             }
-            let entries = std::fs::read_dir(root)
-                .with_context(|| format!("read {}", root.display()))?
-                .collect::<std::io::Result<Vec<_>>>()?;
-            if !entries.is_empty() {
-                let sentinel = entries.iter().find(|e| e.file_name() == PROD_SENTINEL);
-                let sentinel_ok = sentinel
-                    .map(|e| std::fs::symlink_metadata(e.path()))
-                    .transpose()?
-                    .is_some_and(|m| m.is_file() && m.len() == 0);
-                if !sentinel_ok {
-                    if entries
-                        .iter()
-                        .any(|e| e.file_name() == instance::MARKER || e.file_name() == instance::INIT_FILE)
-                    {
-                        bail!(
-                            "refusing to overwrite live Core instance at {}; choose a dedicated scratch directory",
-                            root.display()
-                        );
-                    }
-                    bail!(
-                        "refusing to wipe non-empty directory {} without {PROD_SENTINEL} sentinel",
-                        root.display()
-                    );
-                }
-                for entry in entries {
-                    let p = entry.path();
-                    if entry.file_type()?.is_dir() {
-                        std::fs::remove_dir_all(&p).with_context(|| format!("remove dir {}", p.display()))?;
-                    } else {
-                        std::fs::remove_file(&p).with_context(|| format!("remove file {}", p.display()))?;
-                    }
-                }
+        }
+    }
+
+    // Acquire Core's exclusive directory lock BEFORE inspecting or deleting any files.
+    let lock = instance::lock_data_dir(root).map_err(|e| anyhow!("lock {}: {e}", root.display()))?;
+    let entries = std::fs::read_dir(root)
+        .with_context(|| format!("read {}", root.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    if !entries.is_empty() {
+        let sentinel = entries.iter().find(|e| e.file_name() == PROD_SENTINEL);
+        let sentinel_ok = sentinel
+            .map(|e| std::fs::symlink_metadata(e.path()))
+            .transpose()?
+            .is_some_and(|m| m.is_file() && m.len() == 0);
+        if !sentinel_ok {
+            if entries
+                .iter()
+                .any(|e| e.file_name() == instance::MARKER || e.file_name() == instance::INIT_FILE)
+            {
+                bail!(
+                    "refusing to overwrite live Core instance at {}; choose a dedicated scratch directory",
+                    root.display()
+                );
+            }
+            bail!(
+                "refusing to wipe non-empty directory {} without {PROD_SENTINEL} sentinel",
+                root.display()
+            );
+        }
+        for entry in entries {
+            let p = entry.path();
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&p).with_context(|| format!("remove dir {}", p.display()))?;
+            } else {
+                std::fs::remove_file(&p).with_context(|| format!("remove file {}", p.display()))?;
             }
         }
     }
+    drop(lock);
 
     let init_res = instance::init(&InitOptions {
         data_dir: root.to_path_buf(),
@@ -112,10 +119,21 @@ pub fn prepare_prod_dir(root: &Path) -> Result<()> {
         lanca_zones: None,
     });
     if let Err(err) = init_res {
-        // Restore sentinel if directory is now partially initialized so subsequent retries can clean it.
-        let _ = std::fs::File::create(root.join(PROD_SENTINEL));
+        // Only restore the sentinel if we still exclusively own the directory and partial init
+        // files were written (never on EXIT_IN_USE or if another process took the lock).
+        if err.code != picket_core::error::EXIT_IN_USE
+            && let Ok(_relock) = instance::lock_data_dir(root)
+            && std::fs::read_dir(root)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some()
+        {
+            let _ = std::fs::File::create(root.join(PROD_SENTINEL));
+        }
         return Err(anyhow!("instance::init failed: {err}"));
     }
+    let _relock =
+        instance::lock_data_dir(root).map_err(|e| anyhow!("re-lock {} after init: {e}", root.display()))?;
     std::fs::File::create_new(root.join(PROD_SENTINEL))
         .with_context(|| format!("write {PROD_SENTINEL} in {}", root.display()))?;
     Ok(())
@@ -201,7 +219,19 @@ fn canonical_rich_set(rich: &RichSegment, cache: &mut HashMap<u32, String>, idx:
     if let Some(s) = cache.get(&idx) {
         return Ok(s.clone());
     }
-    let rules: Vec<_> = rich.set(idx).iter().filter_map(|&rid| rich.rule(rid)).collect();
+    if !rich.has_set(idx) {
+        bail!("unknown rich set index {idx}");
+    }
+    let mut rules: Vec<String> = Vec::new();
+    for &rid in rich.set(idx) {
+        let r = rich
+            .rule(rid)
+            .ok_or_else(|| anyhow!("rich set {idx} references unknown rule id {rid}"))?;
+        rules.push(serde_json::to_string(r)?);
+    }
+    // Sort serialized rule entries so the digest is independent of internal `RichBuilder` rule ID
+    // numbering while preserving each rule's explicit rewrite order fields.
+    rules.sort();
     let encoded = serde_json::to_string(&rules)?;
     cache.insert(idx, encoded.clone());
     Ok(encoded)
@@ -435,7 +465,14 @@ async fn ingest_one(
     }))
 }
 
-async fn build_one(state: &SharedState, bundle_id: &str) -> Result<(Value, CanonicalDigest)> {
+struct BuildOutcome {
+    info: Value,
+    head_id: String,
+    mode: &'static str,
+    delta_keys: u64,
+}
+
+async fn build_one(state: &SharedState, bundle_id: &str) -> Result<BuildOutcome> {
     let s0 = StoreStats::snapshot();
     let t_total = Instant::now();
     let mut job = BuildJob::new(state.clone(), bundle_id);
@@ -472,25 +509,56 @@ async fn build_one(state: &SharedState, bundle_id: &str) -> Result<(Value, Canon
     let head_id = row
         .head_id
         .ok_or_else(|| anyhow!("build {bundle_id}: missing head_id"))?;
-    let digest = canonical_digest(state, bundle_id, &head_id)?;
+    let mode_str = mode.unwrap_or("unknown");
+    let stat_u64 = |k: &str| row.stats.as_ref().and_then(|v| v[k].as_u64()).unwrap_or(0);
+    let delta_keys = stat_u64("keys_added")
+        .saturating_add(stat_u64("keys_deleted"))
+        .saturating_add(stat_u64("keys_changed"))
+        .saturating_add(stat_u64("moves"));
     let subphases_ms: BTreeMap<&'static str, u64> =
         subphases_us.into_iter().map(|(k, us)| (k, us / 1000)).collect();
-    let out = json!({
+    let info = json!({
         "bundle": bundle_id,
-        "mode": mode.unwrap_or("unknown"),
+        "mode": mode_str,
         "elapsed_ms": elapsed_ms,
-        "head_id": digest.head_id,
-        "answers_digest": digest.answers_digest,
-        "keys_count": digest.keys_count,
-        "keys_digest": digest.keys_digest,
-        "runs_count": digest.runs_count,
-        "runs_digest": digest.runs_digest,
+        "head_id": head_id,
         "subphases_ms": subphases_ms,
         "subphase_steps": subphase_steps,
         "build_stats": row.stats,
         "store_stats": stats_delta,
     });
-    Ok((out, digest))
+    Ok(BuildOutcome {
+        info,
+        head_id,
+        mode: mode_str,
+        delta_keys,
+    })
+}
+
+fn check_full_parity(
+    bundle: &str,
+    inc: &CanonicalDigest,
+    full: &CanonicalDigest,
+    full_mode: &str,
+    full_delta_keys: u64,
+) -> (bool, Value) {
+    let digest_eq = inc.keys_count == full.keys_count
+        && inc.keys_digest == full.keys_digest
+        && inc.runs_count == full.runs_count
+        && inc.runs_digest == full.runs_digest
+        && inc.answers_digest == full.answers_digest;
+    let mode_ok = full_mode == "full";
+    let delta_ok = full_delta_keys == 0;
+    let matches = digest_eq && mode_ok && delta_ok;
+    let payload = json!({
+        "bundle": bundle,
+        "mode": full_mode,
+        "delta_keys": full_delta_keys,
+        "matches": matches,
+        "incremental": inc,
+        "full": full,
+    });
+    (matches, payload)
 }
 
 /// Contention probe routed through Core's own serialized `Db` writer channel so it measures real
@@ -569,7 +637,9 @@ pub fn run(args: &Args) -> Result<()> {
     let w = Workload::load(&wdir)?;
     let selected_bundles = select_bundles(&w, args.opt("bundles"))?;
     let stop = args.opt("stop-after").map(str::to_string);
+    let full_planned = planned_phases(w.revisions.len(), None)?;
     let planned = planned_phases(w.revisions.len(), stop.as_deref())?;
+    let stopped_early = planned.len() < full_planned.len();
     let phase_timeout = args
         .opt("phase-timeout-secs")
         .map(|v| v.parse::<u64>().context("--phase-timeout-secs"))
@@ -621,7 +691,7 @@ pub fn run(args: &Args) -> Result<()> {
     let mut phases: Vec<Phase> = Vec::new();
     let mut completed_phases: Vec<String> = Vec::new();
     let mut timed_out_phase: Option<String> = None;
-    let mut latest_digests: BTreeMap<String, CanonicalDigest> = BTreeMap::new();
+    let mut latest_heads: BTreeMap<String, String> = BTreeMap::new();
     let mut full_parity: Option<Value> = None;
     let mut parity_failed = false;
     let mut run_seq = 0i64;
@@ -632,6 +702,7 @@ pub fn run(args: &Args) -> Result<()> {
         phase_deadline: phase_timeout.map(|d| Instant::now() + d),
         run_deadline,
         progress_every,
+        quiet: true,
     };
 
     eprintln!(
@@ -676,6 +747,10 @@ pub fn run(args: &Args) -> Result<()> {
                 res.phase.probe = dist;
                 res.phase.probe_failed = failed;
             }
+            if let Some(obj) = res.phase.detail.as_object_mut() {
+                obj.insert("probe_enabled".to_string(), json!(probe_enabled));
+            }
+            measure::print_phase(&res.phase);
             if res.timed_out {
                 timed_out_phase = Some(ph_name.clone());
                 phases.push(res.phase);
@@ -706,10 +781,16 @@ pub fn run(args: &Args) -> Result<()> {
                     .collect()
             };
 
+            // Compute the incremental canonical digest OUTSIDE the timed `phase_controlled`
+            // window right before `build-full` overwrites the bundle's head.
             let pre_full_digest = if is_full {
-                target_bundles
-                    .first()
-                    .and_then(|b| latest_digests.get(&b.id).cloned())
+                if let Some(b) = target_bundles.first()
+                    && let Some(prev_head) = latest_heads.get(&b.id)
+                {
+                    Some(canonical_digest(&state, &b.id, prev_head)?)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -730,16 +811,16 @@ pub fn run(args: &Args) -> Result<()> {
             let mut res = measure::phase_controlled(&root, None, &txns, ph_name, ctrl, || {
                 rt.block_on(async {
                     let mut per_bundle = Vec::new();
-                    let mut digests = Vec::new();
+                    let mut outcomes = Vec::new();
                     for b in &target_bundles {
                         crate::progress::set_stage(format!("bundle={}", b.id), "steps");
                         crate::progress::checkpoint()?;
-                        let (info, dig) = build_one(&state, &b.id).await?;
-                        per_bundle.push(info);
-                        digests.push((b.id.clone(), dig));
+                        let out = build_one(&state, &b.id).await?;
+                        per_bundle.push(out.info);
+                        outcomes.push((b.id.clone(), out.head_id, out.mode, out.delta_keys));
                     }
                     Ok((
-                        digests,
+                        outcomes,
                         json!({ "bundles": target_bundles.len(), "per_bundle": per_bundle }),
                     ))
                 })
@@ -749,28 +830,25 @@ pub fn run(args: &Args) -> Result<()> {
                 res.phase.probe = dist;
                 res.phase.probe_failed = failed;
             }
-            if let Some(digests) = res.value {
-                for (bid, dig) in digests {
+            if let Some(obj) = res.phase.detail.as_object_mut() {
+                obj.insert("probe_enabled".to_string(), json!(probe_enabled));
+            }
+            measure::print_phase(&res.phase);
+            // Compute the full-build canonical digest OUTSIDE the timed window and check parity.
+            if let Some(outcomes) = res.value {
+                for (bid, head_id, mode, delta_keys) in outcomes {
                     if is_full && let Some(inc) = pre_full_digest.as_ref() {
-                        let matches = inc.keys_count == dig.keys_count
-                            && inc.keys_digest == dig.keys_digest
-                            && inc.runs_count == dig.runs_count
-                            && inc.runs_digest == dig.runs_digest
-                            && inc.answers_digest == dig.answers_digest;
+                        let dig = canonical_digest(&state, &bid, &head_id)?;
+                        let (matches, payload) = check_full_parity(&bid, inc, &dig, mode, delta_keys);
                         if !matches {
                             parity_failed = true;
                             eprintln!(
-                                "  [PARITY MISMATCH] bundle={bid}: incremental != full (inc={inc:?}, full={dig:?})"
+                                "  [PARITY MISMATCH] bundle={bid} mode={mode} delta_keys={delta_keys}: incremental != full (inc={inc:?}, full={dig:?})"
                             );
                         }
-                        full_parity = Some(json!({
-                            "bundle": bid,
-                            "matches": matches,
-                            "incremental": inc,
-                            "full": dig,
-                        }));
+                        full_parity = Some(payload);
                     }
-                    latest_digests.insert(bid, dig);
+                    latest_heads.insert(bid, head_id);
                 }
             }
             if res.timed_out {
@@ -791,7 +869,7 @@ pub fn run(args: &Args) -> Result<()> {
     };
     let status = if aborted {
         "timed_out"
-    } else if stop.is_some() {
+    } else if stopped_early {
         "stopped_early"
     } else {
         "completed"
@@ -810,7 +888,7 @@ pub fn run(args: &Args) -> Result<()> {
         "host": measure::host(&root),
         "total_ms": total.elapsed().as_millis() as u64,
         "phases": phases,
-        "digests": latest_digests,
+        "heads": latest_heads,
         "full_parity": full_parity,
     });
     if let Some(d) = out.parent() {
@@ -928,9 +1006,105 @@ mod tests {
         let report: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(report["status"], "completed");
         assert_eq!(report["full_parity"]["matches"], true);
+        assert_eq!(report["full_parity"]["mode"], "full");
+        assert_eq!(report["full_parity"]["delta_keys"], 0);
         for ph in report["phases"].as_array().unwrap() {
             assert_eq!(ph["probe_failed"], 0, "probe should never hit SQLITE_BUSY: {ph}");
+            assert_eq!(
+                ph["detail"]["probe_enabled"], true,
+                "probe_enabled must reflect DbProbe: {ph}"
+            );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_prod_dir_rejects_empty_path_and_active_lock() {
+        // 1. Empty path must fail without touching or writing sentinel in cwd.
+        let err = prepare_prod_dir(Path::new("")).unwrap_err();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
+        assert!(
+            std::fs::symlink_metadata(PROD_SENTINEL).is_err(),
+            "empty --dir must never write sentinel into current working directory"
+        );
+
+        // 2. Active lock on a sentinel-marked directory prevents wiping any file.
+        let active = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-active-lock"));
+        prepare_prod_dir(&active).unwrap();
+        let sentinel_data = active.join("keep-while-running.dat");
+        std::fs::write(&sentinel_data, b"live-instance-state").unwrap();
+        let _held_lock = instance::lock_data_dir(&active).unwrap();
+        let err = prepare_prod_dir(&active).unwrap_err();
+        assert!(err.to_string().contains("lock"), "expected lock failure: {err}");
+        assert_eq!(
+            std::fs::read(&sentinel_data).unwrap(),
+            b"live-instance-state",
+            "active locked benchmark dir must not lose any files"
+        );
+        assert!(
+            std::fs::symlink_metadata(active.join("core.db")).is_ok(),
+            "core.db must survive refused concurrent prepare_prod_dir"
+        );
+        drop(_held_lock);
+        let _ = std::fs::remove_dir_all(&active);
+    }
+
+    #[test]
+    fn canonical_rich_set_is_intern_order_independent_and_rejects_unknown_idx() {
+        use picket_bundle::rich::RichBuilder;
+        use picket_rules::Flags;
+        use picket_rules::rule::RichRule;
+
+        let r_a = RichRule {
+            flags: Flags::B_EXACT | Flags::B_SUBS,
+            ..RichRule::default()
+        };
+        let r_b = RichRule {
+            flags: Flags::IMP_A_EXACT,
+            ..RichRule::default()
+        };
+
+        let mut b1 = RichBuilder::new();
+        b1.rule(&r_a);
+        b1.rule(&r_b);
+        let s1 = b1.set(&[r_a.clone(), r_b.clone()]);
+        let seg1 = RichSegment::from_bytes(&b1.to_bytes().unwrap()).unwrap();
+
+        let mut b2 = RichBuilder::new();
+        // Opposite interning order assigns opposite rule IDs.
+        b2.rule(&r_b);
+        b2.rule(&r_a);
+        let s2 = b2.set(&[r_b, r_a]);
+        let seg2 = RichSegment::from_bytes(&b2.to_bytes().unwrap()).unwrap();
+
+        let mut c1 = HashMap::new();
+        let mut c2 = HashMap::new();
+        assert_eq!(
+            canonical_rich_set(&seg1, &mut c1, s1).unwrap(),
+            canonical_rich_set(&seg2, &mut c2, s2).unwrap(),
+            "canonical rich set digest must not depend on internal rule ID numbering"
+        );
+        assert!(
+            canonical_rich_set(&seg1, &mut c1, 9999).is_err(),
+            "unknown rich set index must error instead of resolving to []"
+        );
+    }
+
+    #[test]
+    fn check_full_parity_detects_digest_mode_and_delta_mismatches() {
+        let base = CanonicalDigest {
+            head_id: "h1".into(),
+            answers_digest: "d1".into(),
+            keys_count: 10,
+            keys_digest: "k1".into(),
+            runs_count: 2,
+            runs_digest: "r1".into(),
+        };
+        assert!(check_full_parity("all", &base, &base, "full", 0).0);
+        assert!(!check_full_parity("all", &base, &base, "incremental", 0).0);
+        assert!(!check_full_parity("all", &base, &base, "full", 1).0);
+        let mut diff = base.clone();
+        diff.keys_digest = "k2".into();
+        assert!(!check_full_parity("all", &base, &diff, "full", 0).0);
     }
 }

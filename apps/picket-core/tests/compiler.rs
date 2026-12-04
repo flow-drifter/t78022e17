@@ -1286,7 +1286,18 @@ fn canonical_bundle_state(
     let rich = RichSegment::from_bytes(&blobs.blob(rich_id).expect("rich blob")).unwrap();
     let resolve_rich = |v: BundleValue| -> Option<String> {
         let idx = v.rich_idx()?;
-        let rules: Vec<_> = rich.set(idx).iter().filter_map(|&r| rich.rule(r)).collect();
+        assert!(rich.has_set(idx), "unknown rich set index {idx}");
+        let mut rules: Vec<String> = rich
+            .set(idx)
+            .iter()
+            .map(|&r| {
+                let rule = rich
+                    .rule(r)
+                    .unwrap_or_else(|| panic!("rich set {idx} references unknown rule {r}"));
+                serde_json::to_string(rule).unwrap()
+            })
+            .collect();
+        rules.sort();
         Some(serde_json::to_string(&rules).unwrap())
     };
 
@@ -1389,21 +1400,41 @@ async fn many_feed_incremental_build_scales_and_matches_fresh() {
     let h1 = build(&c, "incr20").await.unwrap();
     assert_ne!(h0, h1);
 
-    // Run 3: delta segment 2 on all 20 feeds (60 segments total) — measure StoreStats during the
-    // incremental build across all 60 segments.
+    // Run 3: delta segment 2 on all 20 feeds (60 segments total) — build incrementally and verify
+    // per-reader seek-cache scaling across all 60 segments (isolated from concurrent test threads).
     for i in 0..20usize {
         save(&c, &format!("mf{i:02}"), &make_feed_text(i, 2)).await;
     }
-    let stats_before = picket_core::store::stats::StoreStats::snapshot();
     let h_incr = build(&c, "incr20").await.unwrap();
-    let stats_delta = picket_core::store::stats::StoreStats::snapshot().since(stats_before);
     assert_ne!(h1, h_incr);
     assert_eq!(last_build(&c, "incr20").await.1, "incremental");
+
+    let pairs: Vec<(String, i64)> = (0..20usize)
+        .map(|i| (format!("mf{i:02}"), picket_core::entries::HEAD))
+        .collect();
+    let pair_refs: Vec<(&str, i64)> = pairs.iter().map(|(f, r)| (f.as_str(), *r)).collect();
+    let mut reader =
+        picket_core::entries::seg::OrderedEntries::open(c.state.entries.registry().clone(), &pair_refs, true)
+            .unwrap();
+    let mut keys: Vec<String> = c
+        .state
+        .keys
+        .head_rows("incr20")
+        .unwrap()
+        .into_iter()
+        .map(|(k, _, _, _)| k)
+        .collect();
+    keys.sort();
+    for k in &keys {
+        reader
+            .at_key(k, false, &mut |_, _| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+    }
     assert!(
-        stats_delta.seek_cache_hits > stats_delta.seek_cache_misses,
-        "expected seek cache hits ({}) > misses ({}) across 60 segments",
-        stats_delta.seek_cache_hits,
-        stats_delta.seek_cache_misses
+        reader.seek_hits() > reader.seek_misses(),
+        "expected per-reader seek cache hits ({}) > misses ({}) across 60 segments",
+        reader.seek_hits(),
+        reader.seek_misses()
     );
 
     // Fresh build of a sibling bundle over the exact same 20 feeds at the final revision.
@@ -1571,6 +1602,74 @@ async fn below_ordered_skips_ip_only_members_and_preserves_member_priority_at_ca
         sample.iter().any(|v| v.as_str().is_some_and(|s| s.contains("z-target.sub.example") && s.contains("early-dns"))),
         "expected early-dns z-target in sample: {d}"
     );
+
+    // Direct `below_ordered` vs `below` exact parity across 1, cap, and cap + 1 descendants
+    // (including a numeric prefix with IP-only members so both paths match identically).
+    manual_feed(&c, "num-dns", json!({})).await;
+    manual_feed(&c, "num-ip-only", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "cap-parity",
+        json!({
+            "id": "cap-parity",
+            "name": "cap-parity",
+            "feeds": [
+                {"feed": "num-dns", "rule_types": ["dns"]},
+                {"feed": "num-ip-only", "rule_types": ["ip"]}
+            ]
+        }),
+    )
+    .await;
+    let mut ip_text = String::new();
+    for i in 0..20usize {
+        ip_text.push_str(&format!("||10.0.{i}.4^\n"));
+    }
+    save(&c, "num-ip-only", &ip_text).await;
+    for count in [1usize, 1000, 1001] {
+        let mut dns_text = String::from("@@||3.4^\n");
+        for i in 0..count {
+            dns_text.push_str(&format!("||n{i:04}.3.4^\n"));
+        }
+        save(&c, "num-dns", &dns_text).await;
+        build(&c, "cap-parity").await.unwrap();
+
+        let entries = c.state.entries.clone();
+        let (spec, runs) = {
+            let m = c.state.config.model().await.unwrap();
+            let b = m.bundles.get("cap-parity").unwrap();
+            let spec = picket_core::compiler::spec::Spec::of(b, &m);
+            let runs: std::collections::BTreeMap<String, i64> = spec
+                .members
+                .iter()
+                .map(|m| (m.feed.clone(), picket_core::entries::HEAD))
+                .collect();
+            (spec, runs)
+        };
+        let (ord_orders, raw_orders) = c
+            .state
+            .db
+            .read(move |db| {
+                let view = picket_core::compiler::source::View::new(&entries, &spec, &runs);
+                let mut ord = view.open_ordered()?;
+                let mut bad_a = 0u64;
+                let mut bad_b = 0u64;
+                let limit = picket_core::compiler::guard::BELOW_PER_CANCELLER + 1;
+                let a = view.below_ordered(db, &mut ord, "4.3", limit, &mut bad_a)?;
+                let b = view.below(db, "4.3", limit, &mut bad_b)?;
+                assert_eq!(bad_a, bad_b);
+                let ao: Vec<_> = a.into_iter().map(|r| (r.feed, r.entry_id)).collect();
+                let bo: Vec<_> = b.into_iter().map(|r| (r.feed, r.entry_id)).collect();
+                Ok::<_, anyhow::Error>((ao, bo))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ord_orders, raw_orders,
+            "count={count}: below_ordered must match below row-for-row"
+        );
+        assert_eq!(ord_orders.len(), count.min(1001));
+    }
 }
 
 /// Forcing `Phase::Keys`'s `ancestor_cache` to clear repeatedly (tiny cap) must preserve exact
@@ -1628,4 +1727,109 @@ async fn ancestor_cache_clear_preserves_subsumption_parity() {
         canonical_bundle_state(&c, "ac-incr", &h_incr),
         canonical_bundle_state(&c, "ac-fresh", &h_fresh)
     );
+}
+
+/// Exercises `Phase::Expand` across >512 roots (`EXPAND_BATCH`) with hyphenated siblings across
+/// steps AND `Phase::Cancellations` across >1000 cancellers (reusing `OrderedEntries`, cached
+/// patterns, cached IP rules, and batched `raw_of` across chunks), verifying exact parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expand_over_512_roots_hyphenated_and_multi_chunk_cancellers() {
+    let c = core().await;
+    manual_feed(&c, "mc-blocks", json!({})).await;
+    manual_feed(&c, "mc-allows", json!({})).await;
+    let feeds = json!([{"feed": "mc-blocks"}, {"feed": "mc-allows"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "mc-incr",
+        json!({"id": "mc-incr", "name": "mc-incr", "feeds": feeds}),
+    )
+    .await;
+
+    let mut b1 = String::new();
+    for i in 0..600usize {
+        b1.push_str(&format!("||r{i:04}.example^\n||sub.r{i:04}.example^\n"));
+        b1.push_str(&format!("||r{i:04}-alt.example^\n||sub.r{i:04}-alt.example^\n"));
+    }
+    b1.push_str("||192.0.2.10^\n||192.0.2.11^\n");
+    save(&c, "mc-blocks", &b1).await;
+
+    let mut a1 = String::from("@@||192.0.2.10^\n");
+    for i in 0..1050usize {
+        a1.push_str(&format!("@@||c{i:04}.cancel.example^\n"));
+    }
+    save(&c, "mc-allows", &a1).await;
+    let _ = build(&c, "mc-incr").await.unwrap();
+
+    // Remove all 600 base roots AND 600 hyphenated roots (> 512 Expand batch) while keeping their
+    // subdomains, so Expand must rediscover every subdomain across multiple EXPAND_BATCH pages.
+    let mut b2 = String::new();
+    for i in 0..600usize {
+        b2.push_str(&format!("||sub.r{i:04}.example^\n||sub.r{i:04}-alt.example^\n"));
+    }
+    b2.push_str("||192.0.2.10^\n||192.0.2.11^\n||c0005.cancel.example^\n||c1045.cancel.example^\n");
+    save(&c, "mc-blocks", &b2).await;
+    let h_incr = build(&c, "mc-incr").await.unwrap();
+    assert_eq!(last_build(&c, "mc-incr").await.1, "incremental");
+
+    put_entity(
+        &c,
+        "bundles",
+        "mc-fresh",
+        json!({"id": "mc-fresh", "name": "mc-fresh", "feeds": feeds}),
+    )
+    .await;
+    let h_fresh = build(&c, "mc-fresh").await.unwrap();
+    assert_eq!(
+        canonical_bundle_state(&c, "mc-incr", &h_incr),
+        canonical_bundle_state(&c, "mc-fresh", &h_fresh)
+    );
+}
+
+/// Holding a persistent `OrderedEntries` reader while the feed store folds/replaces segments must
+/// keep the pinned snapshot readable without errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fold_while_ordered_entries_held_preserves_snapshot() {
+    let c = core().await;
+    manual_feed(&c, "fold-feed", json!({})).await;
+    for rev in 0..4usize {
+        let mut text = String::new();
+        for i in 0..100usize {
+            text.push_str(&format!("||h{i:03}-r{rev}.fold.example^\n"));
+        }
+        save(&c, "fold-feed", &text).await;
+    }
+
+    let (runs, _pin) = c.state.entries.registry().snapshot(["fold-feed"]);
+    let snap_run = runs["fold-feed"];
+    let mut reader = picket_core::entries::seg::OrderedEntries::open(
+        c.state.entries.registry().clone(),
+        &[("fold-feed", snap_run)],
+        true,
+    )
+    .unwrap();
+    let before = reader.keys_between("example.fold.", "example.fold/", 200).unwrap();
+    assert_eq!(before.len(), 100);
+
+    // Add more runs and trigger store maintenance/folding while `reader` and `_pin` are alive.
+    for rev in 4..8usize {
+        let mut text = String::new();
+        for i in 0..100usize {
+            text.push_str(&format!("||h{i:03}-r{rev}.fold.example^\n"));
+        }
+        save(&c, "fold-feed", &text).await;
+    }
+    while picket_core::feeds::maintain::step(&c.state).await.unwrap() {}
+
+    // The held reader still sees the exact pinned snapshot cleanly.
+    let mut hits = 0usize;
+    for k in &before {
+        reader
+            .at_key(k, false, &mut |_, _| {
+                hits += 1;
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+    }
+    assert_eq!(hits, 100);
 }

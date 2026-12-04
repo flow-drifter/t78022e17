@@ -1443,7 +1443,6 @@ impl Segment {
             cache_blocks,
             from_cache: false,
             next_block: 0,
-            cur_block: None,
             block: None,
             pos: 0,
             left: 0,
@@ -1462,7 +1461,6 @@ pub struct Cursor {
     cache_blocks: bool,
     from_cache: bool,
     next_block: usize,
-    cur_block: Option<usize>,
     block: Option<Arc<CachedBlock>>,
     pos: usize,
     left: u32,
@@ -1503,6 +1501,8 @@ pub(crate) struct SeekCache {
     hand: usize,
     slots: Vec<SeekSlot>,
     index: HashMap<SeekKey, usize>,
+    hits: u64,
+    misses: u64,
 }
 
 impl Default for SeekCache {
@@ -1520,7 +1520,17 @@ impl SeekCache {
             hand: 0,
             slots: Vec::new(),
             index: HashMap::new(),
+            hits: 0,
+            misses: 0,
         }
+    }
+
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub(crate) fn misses(&self) -> u64 {
+        self.misses
     }
 
     #[cfg(test)]
@@ -1562,6 +1572,7 @@ impl SeekCache {
         if let Some(&i) = self.index.get(&key) {
             let slot = self.remove_at(i);
             if slot.through.as_slice() < target {
+                self.hits += 1;
                 stats::inc_seek_cache_hit();
                 *cursor = slot.cursor;
                 cursor.from_cache = true;
@@ -1569,6 +1580,7 @@ impl SeekCache {
                 return Ok(());
             }
         }
+        self.misses += 1;
         stats::inc_seek_cache_miss();
         cursor.from_cache = false;
         cursor.seek(target)?;
@@ -1677,7 +1689,6 @@ impl Cursor {
         if self.next_block >= blocks.len() {
             self.rec = None;
             self.block = None;
-            self.cur_block = None;
             self.pos = 0;
             self.left = 0;
             self.prev.shrink();
@@ -1688,7 +1699,6 @@ impl Cursor {
         let blk = self.seg.read_block(self.sect, block_idx, self.cache_blocks)?;
         self.left = blk.records;
         self.pos = blk.start;
-        self.cur_block = Some(block_idx);
         self.block = Some(blk);
         self.next_block = block_idx + 1;
         self.prev.clear();
@@ -1739,7 +1749,6 @@ impl Cursor {
             // after it; none before it can.
             let start = blocks.partition_point(|b| &*b.first < target).saturating_sub(1);
             self.next_block = start;
-            self.cur_block = None;
             self.block = None;
             self.pos = 0;
             self.left = 0;

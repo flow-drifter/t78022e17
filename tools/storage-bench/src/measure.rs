@@ -293,6 +293,9 @@ pub struct PhaseControl {
     pub phase_deadline: Option<Instant>,
     pub run_deadline: Option<Instant>,
     pub progress_every: Option<Duration>,
+    /// When true, suppresses printing the phase summary line (caller prints via [`print_phase`]
+    /// after attaching external probe metrics).
+    pub quiet: bool,
 }
 
 impl Default for PhaseControl {
@@ -302,8 +305,29 @@ impl Default for PhaseControl {
             phase_deadline: None,
             run_deadline: None,
             progress_every: None,
+            quiet: false,
         }
     }
+}
+
+/// Prints a one-line stderr summary for `ph`.
+pub fn print_phase(ph: &Phase) {
+    let tag = if ph.status == "timed_out" {
+        " TIMED_OUT"
+    } else {
+        ""
+    };
+    eprintln!(
+        "  [{}{tag}] {:.2}s written={:.1}MiB rss_peak={:.1}MiB disk={:.1}MiB peak={:.1}MiB txn_max={:.0}ms probe_p99={:.1}ms",
+        ph.name,
+        ph.elapsed_ms as f64 / 1000.0,
+        mib(ph.written_bytes),
+        mib(ph.peak_rss_bytes),
+        mib(ph.disk_after_total),
+        mib(ph.disk_peak_total),
+        ph.txn.max_us as f64 / 1000.0,
+        ph.probe.p99_us as f64 / 1000.0,
+    );
 }
 
 /// Outcome of [`phase_controlled`].
@@ -338,7 +362,8 @@ pub fn phase_controlled<T>(
     let _scope = crate::progress::enter(name, ctrl.phase_deadline, ctrl.run_deadline, ctrl.progress_every);
     let t = Instant::now();
     let r = f();
-    let elapsed = t.elapsed();
+    let finished_at = Instant::now();
+    let elapsed = finished_at.saturating_duration_since(t);
     drop(_scope);
     let (probe, probe_failed) = probe.map(Probe::finish).unwrap_or_default();
     let disk_peak = sampler.finish(root);
@@ -351,7 +376,7 @@ pub fn phase_controlled<T>(
             if let Some(obj) = detail.as_object_mut() {
                 obj.entry("store_stats".to_string()).or_insert(stats_val);
             }
-            match crate::progress::check_deadlines(ctrl.phase_deadline, ctrl.run_deadline) {
+            match crate::progress::check_deadlines_at(finished_at, ctrl.phase_deadline, ctrl.run_deadline) {
                 Ok(()) => (Some(val), detail, false),
                 Err(err) => {
                     let msg = err.to_string();
@@ -397,17 +422,9 @@ pub fn phase_controlled<T>(
         probe_failed,
         detail,
     };
-    let tag = if timed_out { " TIMED_OUT" } else { "" };
-    eprintln!(
-        "  [{name}{tag}] {:.2}s written={:.1}MiB rss_peak={:.1}MiB disk={:.1}MiB peak={:.1}MiB txn_max={:.0}ms probe_p99={:.1}ms",
-        ph.elapsed_ms as f64 / 1000.0,
-        mib(ph.written_bytes),
-        mib(ph.peak_rss_bytes),
-        mib(ph.disk_after_total),
-        mib(ph.disk_peak_total),
-        ph.txn.max_us as f64 / 1000.0,
-        ph.probe.p99_us as f64 / 1000.0,
-    );
+    if !ctrl.quiet {
+        print_phase(&ph);
+    }
     Ok(ControlledOut {
         value,
         phase: ph,
@@ -485,6 +502,7 @@ mod tests {
                 phase_deadline: Some(expired),
                 run_deadline: None,
                 progress_every: None,
+                quiet: false,
             },
             || Ok((42u64, serde_json::json!({"ok": true}))),
         )

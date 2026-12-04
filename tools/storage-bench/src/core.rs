@@ -2094,26 +2094,74 @@ mod tests {
             max_shard_keys: 100_000,
         };
 
+        // Include `ads.com` plus 24 hyphenated siblings (`ads-a.com`..`ads-x.com`, which sort
+        // between `com.ads` and `com.ads.` because `'-' < '.'`) and > DESC_PAGE descendants under
+        // `ads.com` so an unguarded range refill would fire on every hyphenated sibling!
+        let mut s1_r0_text = String::from("||ads.com^\n||ads-keep.com^\n");
+        let mut s2_r0_text = String::from("||sub.ads-keep.com^\n");
+        for i in 0..24u8 {
+            let ch = (b'a' + i) as char;
+            s1_r0_text.push_str(&format!("||ads-{ch}.com^\n"));
+            s2_r0_text.push_str(&format!("||sub.ads-{ch}.com^\n"));
+        }
+        for i in 0..(SUBTREE_PAGE + 50) {
+            s2_r0_text.push_str(&format!("||sub{i:04}.ads.com^\n"));
+        }
+
         let s1_r0 = root.join("f1-r0.txt");
         let s2_r0 = root.join("f2-r0.txt");
-        std::fs::write(&s1_r0, "||ads.com^\n||ads-click.com^\n||ads-promo.com^\n")?;
-        std::fs::write(
-            &s2_r0,
-            "||sub1.ads.com^\n||sub2.ads.com^\n||sub1.ads-click.com^\n||sub1.ads-promo.com^\n",
-        )?;
+        std::fs::write(&s1_r0, &s1_r0_text)?;
+        std::fs::write(&s2_r0, &s2_r0_text)?;
         store.ingest(&f1, &s1_r0)?;
         store.ingest(&f2, &s2_r0)?;
         let _ = store.build(&bundle, BuildMode::Fresh)?;
 
-        // Drop `ads.com` and `ads-click.com` together so `com.ads-click.` inserts before `com.ads.`.
+        // Drop `ads.com` and all 24 hyphenated siblings together so `com.ads-a`..`com.ads-x` are
+        // popped from `changed` BEFORE `com.ads.` begins draining.
         let s1_r1 = root.join("f1-r1.txt");
-        std::fs::write(&s1_r1, "||ads-promo.com^\n||extra.com^\n")?;
+        std::fs::write(&s1_r1, "||ads-keep.com^\n||extra.com^\n")?;
         store.ingest(&f1, &s1_r1)?;
-        let incr = store.build(&bundle, BuildMode::Incremental)?;
-        let full = store.build(&bundle, BuildMode::Full)?;
-        assert_eq!(incr.keys, full.keys);
 
-        // Verify incremental head agrees with a completely fresh bundle over the same feeds.
+        let dump_rows = |st: &CoreStore, bid: &str| -> Result<Vec<(String, u64)>> {
+            let mut w = st.key_reg.view(bid).walk("")?;
+            let mut out = Vec::new();
+            while let Some((k, rec)) = w.pull()? {
+                out.push((k, rec.value));
+            }
+            Ok(out)
+        };
+        let answers_digest = |dir: &Path, head_id: &str| -> Result<String> {
+            let bytes = std::fs::read(picket_core::blobs::path(dir, head_id)?)?;
+            Ok(Head::from_bytes(&bytes)?.answers_digest)
+        };
+
+        let stats_before = picket_core::store::stats::StoreStats::snapshot();
+        let incr = store.build(&bundle, BuildMode::Incremental)?;
+        let stats_delta = picket_core::store::stats::StoreStats::snapshot().since(stats_before);
+        let incr_rows = dump_rows(&store, &bundle.id)?;
+        let incr_digest = answers_digest(&root, &incr.head_id)?;
+
+        let full = store.build(&bundle, BuildMode::Full)?;
+        let full_rows = dump_rows(&store, &bundle.id)?;
+        let full_digest = answers_digest(&root, &full.head_id)?;
+        assert_eq!(incr.keys, full.keys);
+        assert_eq!(full.changed, full.keys);
+        assert_eq!(
+            incr_rows, full_rows,
+            "every compiled (key, value) must match full"
+        );
+        assert_eq!(incr_digest, full_digest, "answers_digest must match full");
+        // Without deferred range refill, each of the 24 hyphenated siblings refilled the active
+        // `com.ads.` range prematurely (48+ calls instead of 1 per sibling + 2 pages for `com.ads.`).
+        // With deferral: 1 `com.ads.` initial + 1 `com.ads.` second page + 24 hyphen siblings + 1
+        // `extra.com` = ~27 calls (definitely <= 35, never > 45).
+        assert!(
+            stats_delta.keys_between_calls <= 35,
+            "deferred range refill must not repeatedly refill `com.ads.` for each hyphenated sibling (got {} calls)",
+            stats_delta.keys_between_calls
+        );
+
+        // Verify incremental head agrees identically with a completely fresh bundle over the same feeds.
         let fresh_bundle = BundleSpec {
             id: "b".to_string(),
             feeds: vec!["f1".to_string(), "f2".to_string()],
@@ -2125,7 +2173,11 @@ mod tests {
         fresh_store.ingest(&f1, &s1_r1)?;
         fresh_store.ingest(&f2, &s2_r0)?;
         let fresh = fresh_store.build(&fresh_bundle, BuildMode::Fresh)?;
+        let fresh_rows = dump_rows(&fresh_store, &fresh_bundle.id)?;
+        let fresh_digest = answers_digest(&fresh_root, &fresh.head_id)?;
         assert_eq!(incr.keys, fresh.keys);
+        assert_eq!(incr_rows, fresh_rows);
+        assert_eq!(incr_digest, fresh_digest);
 
         drop(fresh_store);
         drop(store);

@@ -135,26 +135,51 @@ fn answers(r: &Value) -> serde_json::Map<String, Value> {
     obj
 }
 
-/// Completion status of a run report (legacy reports without `status` default to `"completed"`).
-fn report_status(r: &Value) -> &str {
-    r.get("status").and_then(Value::as_str).unwrap_or("completed")
-}
-
-/// Reports that did not complete every phase (timed out, stopped early, or contain a non-completed
-/// phase).
+/// Reports that are unsupported (`prod-build`), did not complete every phase (timed out, stopped
+/// early, or contain a non-completed phase), or are incomplete legacy reports (missing
+/// `feeds_final` / `maintain`).
 fn incomplete_reports(runs: &[&Value]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for &run in runs {
-        let layout = run["layout"].as_str().unwrap_or("?").to_string();
-        let st = report_status(run);
-        if st != "completed" {
-            let phase_note = run
-                .get("timed_out_phase")
+        if run.get("kind").and_then(Value::as_str) == Some("prod-build")
+            || run.get("layout").and_then(Value::as_str).is_none()
+        {
+            let kind = run
+                .get("kind")
                 .and_then(Value::as_str)
-                .map(|p| format!(" (timed_out_phase={p})"))
-                .unwrap_or_default();
-            out.push((layout, format!("status={st}{phase_note}")));
+                .unwrap_or("unknown")
+                .to_string();
+            out.push((
+                kind,
+                "unsupported report kind for layout compare (expected adapter run report)".to_string(),
+            ));
             continue;
+        }
+        let layout = run["layout"].as_str().unwrap_or("?").to_string();
+        if let Some(st) = run.get("status").and_then(Value::as_str) {
+            if st != "completed" {
+                let phase_note = run
+                    .get("timed_out_phase")
+                    .and_then(Value::as_str)
+                    .map(|p| format!(" (timed_out_phase={p})"))
+                    .unwrap_or_default();
+                out.push((layout, format!("status={st}{phase_note}")));
+                continue;
+            }
+        } else {
+            // Legacy reports without `status` must have completed the full run (`feeds_final`
+            // and `maintain` present) — rejecting `first-build-only` reports stopped at `settle`.
+            let has_final = run.get("extra").and_then(|e| e.get("feeds_final")).is_some();
+            let has_maintain = run["phases"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p["name"].as_str() == Some("maintain")));
+            if !has_final || !has_maintain {
+                out.push((
+                    layout,
+                    "incomplete legacy report (missing feeds_final or maintain phase)".to_string(),
+                ));
+                continue;
+            }
         }
         if let Some(phases) = run["phases"].as_array()
             && let Some(bad) = phases.iter().find(|p| {
@@ -582,8 +607,8 @@ mod tests {
         let legacy = json!({
             "layout": "segments-z",
             "ingests": [{"feed": "f0", "out": {"run": 1, "staged": 10, "added": 10, "removed": 0, "dropped": 0, "open": 10}}],
-            "phases": [{"name": "import", "elapsed_ms": 10}],
-            "extra": {"queries": {"answers_blake3": "x"}}
+            "phases": [{"name": "import", "elapsed_ms": 10}, {"name": "maintain", "elapsed_ms": 5}],
+            "extra": {"feeds_final": {}, "queries": {"answers_blake3": "x"}}
         });
         let modern = json!({
             "layout": "core",
@@ -619,5 +644,38 @@ mod tests {
             "extra": {"queries": {"answers_blake3": "x"}}
         });
         assert_eq!(incomplete_reports(&[&phase_bad]).len(), 1);
+
+        // Rejects `prod-build` reports (even with conflicting digests/full_parity).
+        let prod_a = json!({
+            "kind": "prod-build",
+            "workload": "scale-10",
+            "status": "completed",
+            "full_parity": { "matches": true },
+            "phases": []
+        });
+        let prod_b = json!({
+            "kind": "prod-build",
+            "workload": "scale-10",
+            "status": "completed",
+            "full_parity": { "matches": false },
+            "phases": []
+        });
+        assert_eq!(incomplete_reports(&[&prod_a, &prod_b]).len(), 2);
+
+        // Rejects committed legacy first-build-only report (no `status`, stopped at `settle`).
+        let legacy_partial_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("results/first-build-only/scale-150/sql-current-1.json");
+        assert!(
+            legacy_partial_path.is_file(),
+            "expected committed legacy first-build-only fixture at {}",
+            legacy_partial_path.display()
+        );
+        let legacy_partial: Value =
+            serde_json::from_slice(&std::fs::read(&legacy_partial_path).unwrap()).unwrap();
+        assert_eq!(
+            incomplete_reports(&[&legacy_partial]).len(),
+            1,
+            "legacy first-build-only report must be rejected as incomplete"
+        );
     }
 }

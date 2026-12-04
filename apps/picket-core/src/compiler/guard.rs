@@ -381,6 +381,9 @@ pub struct CancelScan {
     /// Bundle patterns loaded once per scan (`None` = not loaded yet; `Some(None)` = over
     /// `MAX_PATTERN_RULES` cap; `Some(Some(pats))` = loaded).
     patterns: Option<Option<Arc<Vec<Row>>>>,
+    /// Bundle IP rules loaded once per scan when an IP canceller is encountered (`None` = not
+    /// loaded yet; `Some(None)` = over `MAX_RELATED` cap; `Some(Some(ips))` = loaded).
+    ip_rules: Option<Option<Arc<Vec<Row>>>>,
 }
 
 /// An exception pattern while the scan runs.
@@ -552,6 +555,7 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
                     gaps: BTreeSet::new(),
                     ordered: None,
                     patterns: None,
+                    ip_rules: None,
                 });
                 return Ok(false);
             }
@@ -584,16 +588,18 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
             let work = scan.work_left.min(SCAN_WORK_PER_STEP);
             let mut ordered = scan.ordered.take();
             let mut patterns = scan.patterns.take();
-            let (out, ordered_back, patterns_back) = state
+            let mut ip_rules = scan.ip_rules.take();
+            let (out, ordered_back, patterns_back, ip_rules_back) = state
                 .db
                 .read(move |c| {
                     let view = View::new(&entries, &spec, &runs);
-                    let out = scan_chunk(c, &view, &mut ordered, &mut patterns, chunk, work)?;
-                    Ok::<_, anyhow::Error>((out, ordered, patterns))
+                    let out = scan_chunk(c, &view, &mut ordered, &mut patterns, &mut ip_rules, chunk, work)?;
+                    Ok::<_, anyhow::Error>((out, ordered, patterns, ip_rules))
                 })
                 .await?;
             scan.ordered = ordered_back;
             scan.patterns = patterns_back;
+            scan.ip_rules = ip_rules_back;
             scan.work_left = scan.work_left.saturating_sub(out.spent);
             scan.gaps.extend(out.gaps);
             scan.unscanned.extend(out.unscanned);
@@ -854,23 +860,41 @@ fn cancel_kind(r: &Rule) -> CancelKind {
     }
 }
 
-/// The rules a report names, as alert samples: `raw (feed)`.
-fn render_sample(c: &rusqlite::Connection, view: &View<'_>, rows: &[&Row]) -> Result<Vec<String>> {
-    rows.iter()
-        .map(|r| {
-            let raw = view.raw_of(c, r)?.map(|x| x.0).unwrap_or_default();
-            Ok(format!("{raw} ({})", r.feed))
-        })
-        .collect()
+/// Resolves unique `(feed, entry_id)` raw lines in ascending `(feed, id)` order for better
+/// `IdChunkCache` and `BlockCache` locality, returning a lookup table for callers to populate
+/// findings and samples in their original order.
+fn resolve_raw_batch(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    rows: &[&Row],
+) -> Result<std::collections::HashMap<(String, i64), Option<crate::entries::RawLine>>> {
+    let mut todo: Vec<(&str, i64, &Row)> = Vec::with_capacity(rows.len());
+    for &r in rows {
+        todo.push((r.feed.as_str(), r.entry_id, r));
+    }
+    todo.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    todo.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    let mut out = std::collections::HashMap::with_capacity(todo.len());
+    for (feed, id, row) in todo {
+        out.insert((feed.to_string(), id), view.raw_of(c, row)?);
+    }
+    Ok(out)
 }
 
-/// What one chunk's scan found: the findings of its keyed and `$badfilter` cancellers, its
-/// exception patterns (left for their own steps), what it couldn't check, and the work spent.
-struct ChunkOut {
-    found: Vec<Found>,
-    unscanned: Vec<Row>,
-    gaps: BTreeSet<&'static str>,
-    spent: u64,
+/// The rules a report names, as alert samples: `raw (feed)`.
+fn render_sample(c: &rusqlite::Connection, view: &View<'_>, rows: &[&Row]) -> Result<Vec<String>> {
+    let resolved = resolve_raw_batch(c, view, rows)?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let raw = resolved
+                .get(&(r.feed.clone(), r.entry_id))
+                .and_then(|v| v.as_ref())
+                .map(|x| x.0.as_str())
+                .unwrap_or("");
+            format!("{raw} ({})", r.feed)
+        })
+        .collect())
 }
 
 /// Adds rows to the related set, up to [`MAX_RELATED`]; false when some didn't fit.
@@ -884,6 +908,26 @@ fn add_related(rows: &mut BTreeMap<OrderKey, Row>, v: Vec<Row>) -> bool {
     true
 }
 
+/// Like [`add_related`], borrowing `slice` and cloning only rows that actually get inserted.
+fn add_related_slice(rows: &mut BTreeMap<OrderKey, Row>, slice: &[Row]) -> bool {
+    for r in slice {
+        if rows.len() >= MAX_RELATED && !rows.contains_key(&r.order) {
+            return false;
+        }
+        rows.entry(r.order.clone()).or_insert_with(|| r.clone());
+    }
+    true
+}
+
+/// What one chunk's scan found: the findings of its keyed and `$badfilter` cancellers, its
+/// exception patterns (left for their own steps), what it couldn't check, and the work spent.
+struct ChunkOut {
+    found: Vec<Found>,
+    unscanned: Vec<Row>,
+    gaps: BTreeSet<&'static str>,
+    spent: u64,
+}
+
 /// Scans one chunk of cancellers within `work`. Keyed and `$badfilter` cancellers meet the rules
 /// they can cancel (their keys, the keys above and, with a subdomain flag, below them, every
 /// pattern, the IP rules when one is an IP rule); exception patterns are left for
@@ -893,6 +937,7 @@ fn scan_chunk(
     view: &View<'_>,
     ordered: &mut Option<OrderedEntries>,
     cached_patterns: &mut Option<Option<Arc<Vec<Row>>>>,
+    cached_ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
     cancellers: Vec<Row>,
     work: u64,
 ) -> Result<ChunkOut> {
@@ -966,7 +1011,7 @@ fn scan_chunk(
             }
         }
         match patterns {
-            Some(p) => fits &= add_related(&mut rows, p.as_ref().clone()),
+            Some(p) => fits &= add_related_slice(&mut rows, p.as_ref()),
             // Without the patterns, those that can cancel one weren't fully checked: an
             // exception, or a `$badfilter` rule or `@@…$dnsrewrite` written as a pattern.
             None => cut.extend(
@@ -980,9 +1025,13 @@ fn scan_chunk(
             ),
         }
         if !ip_cancellers.is_empty() {
-            match view.ip_rules(c, MAX_RELATED, &mut bad)? {
-                Ok(ips) => fits &= add_related(&mut rows, ips),
-                Err(_) => {
+            if cached_ip_rules.is_none() {
+                let loaded = view.ip_rules(c, MAX_RELATED, &mut bad)?.ok().map(Arc::new);
+                *cached_ip_rules = Some(loaded);
+            }
+            match cached_ip_rules.as_ref().and_then(|p| p.as_ref()) {
+                Some(ips) => fits &= add_related_slice(&mut rows, ips.as_ref()),
+                None => {
                     out.gaps.insert(gap::IPS);
                     cut.extend(ip_cancellers);
                 }
@@ -1012,6 +1061,29 @@ fn scan_chunk(
             out.gaps.insert(gap::WORK);
         }
         let mut reported: HashSet<&OrderKey> = HashSet::new();
+        let mut need_raw: Vec<&Row> = Vec::new();
+        for rep in &report.cancellers {
+            let Some(row) = rows.get(rep.canceller) else {
+                continue;
+            };
+            if !mine.contains(&row.order) {
+                continue;
+            }
+            reported.insert(&row.order);
+            need_raw.push(row);
+            for i in &rep.sample {
+                if let Some(s) = rows.get(*i) {
+                    need_raw.push(s);
+                }
+            }
+        }
+        for row in rows.iter().filter(|r| mine.contains(&r.order)) {
+            if cut.contains(&row.order) && !reported.contains(&row.order) {
+                need_raw.push(row);
+            }
+        }
+        let raw_map = resolve_raw_batch(c, view, &need_raw)?;
+
         for rep in &report.cancellers {
             let Some(row) = rows.get(rep.canceller) else {
                 continue;
@@ -1020,23 +1092,34 @@ fn scan_chunk(
             if !mine.contains(&row.order) {
                 continue;
             }
-            reported.insert(&row.order);
-            let sample: Vec<&Row> = rep.sample.iter().filter_map(|i| rows.get(*i)).collect();
+            let sample: Vec<String> = rep
+                .sample
+                .iter()
+                .filter_map(|i| rows.get(*i))
+                .map(|r| {
+                    let raw = raw_map
+                        .get(&(r.feed.clone(), r.entry_id))
+                        .and_then(|v| v.as_ref())
+                        .map(|x| x.0.as_str())
+                        .unwrap_or("");
+                    format!("{raw} ({})", r.feed)
+                })
+                .collect();
             out.found.push(Found {
                 ident: Identity::from_row(row),
                 kind: rep.kind,
                 count: rep.count,
                 proven: rep.proven,
                 exhaustive: rep.proven && !report.capped && !cut.contains(&row.order),
-                raw: view.raw_of(c, row)?,
-                sample: render_sample(c, view, &sample)?,
+                raw: raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten(),
+                sample,
             });
         }
         // Found cancelling nothing among candidates that were cut: it may still.
         for row in rows.iter().filter(|r| mine.contains(&r.order)) {
             if cut.contains(&row.order) && !reported.contains(&row.order) {
                 let mut f = Found::unchecked(row);
-                f.raw = view.raw_of(c, row)?;
+                f.raw = raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten();
                 out.found.push(f);
             }
         }
@@ -1105,19 +1188,38 @@ fn scan_patterns(
         out.gaps.insert(gap::WORK);
     }
     let complete = out.gaps.is_empty();
+    let mut need_raw: Vec<&Row> = Vec::with_capacity(pats.len());
+    for (i, row) in pats.iter().enumerate() {
+        need_raw.push(row);
+        if let Some(rep) = report.get(i) {
+            for j in &rep.sample {
+                if let Some(s) = rows.get(*j) {
+                    need_raw.push(s);
+                }
+            }
+        }
+    }
+    let raw_map = resolve_raw_batch(c, view, &need_raw)?;
     for (i, row) in pats.into_iter().enumerate() {
         let (count, sample) = match report.get(i) {
             Some(rep) => (
                 rep.count,
-                render_sample(
-                    c,
-                    view,
-                    &rep.sample.iter().filter_map(|j| rows.get(*j)).collect::<Vec<_>>(),
-                )?,
+                rep.sample
+                    .iter()
+                    .filter_map(|j| rows.get(*j))
+                    .map(|r| {
+                        let raw = raw_map
+                            .get(&(r.feed.clone(), r.entry_id))
+                            .and_then(|v| v.as_ref())
+                            .map(|x| x.0.as_str())
+                            .unwrap_or("");
+                        format!("{raw} ({})", r.feed)
+                    })
+                    .collect(),
             ),
             None => (0, Vec::new()),
         };
-        let raw = view.raw_of(c, &row)?;
+        let raw = raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten();
         out.pending.push(Pending {
             row,
             count,

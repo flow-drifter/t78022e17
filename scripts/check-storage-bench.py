@@ -27,6 +27,8 @@ if changed:
         print("The changed files do not affect storage-bench.")
         raise SystemExit(0)
 
-# Weekly and manual Rust runs have no path list and always check the benchmark.
+# Weekly and manual Rust runs have no path list and always check and test the benchmark.
 subprocess.run(["cargo", "check", "--manifest-path", manifest, "--profile", "ci",
                 "--locked", "--all-targets"], check=True)
+subprocess.run(["cargo", "test", "--manifest-path", manifest, "--profile", "ci",
+                "--locked"], check=True)

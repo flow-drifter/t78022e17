@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use picket_rules::RuleType;
@@ -153,6 +154,9 @@ pub struct Registry {
     root: PathBuf,
     gate: Arc<Gate>,
     inner: Mutex<Inner>,
+    /// Monotonic counter bumped whenever any store's damaged status changes so readers can skip
+    /// acquiring `inner` on every hot-path lookup when no damage has been reported.
+    damage_gen: AtomicU64,
     /// Called when a store is newly marked damaged ([`Registry::on_damage`]).
     damage_hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -177,6 +181,7 @@ impl Registry {
             root: root.to_path_buf(),
             gate: Gate::new(FILTER_CAP, IDLE_HANDLES),
             inner: Mutex::new(Inner::default()),
+            damage_gen: AtomicU64::new(0),
             damage_hook: std::sync::OnceLock::new(),
         })
     }
@@ -257,7 +262,9 @@ impl Registry {
             }
         }
         inner.pins.remove(&dir);
-        inner.damaged.remove(&dir);
+        if inner.damaged.remove(&dir).is_some() {
+            self.damage_gen.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// The current view of store `dir`.
@@ -370,6 +377,7 @@ impl Registry {
                 std::collections::btree_map::Entry::Occupied(_) => false,
                 std::collections::btree_map::Entry::Vacant(v) => {
                     v.insert(why.to_string());
+                    self.damage_gen.fetch_add(1, Ordering::Release);
                     true
                 }
             }
@@ -406,7 +414,14 @@ impl Registry {
 
     /// The store is whole again.
     pub fn clear_damaged(&self, dir: u64) {
-        lock(&self.inner).damaged.remove(&dir);
+        if lock(&self.inner).damaged.remove(&dir).is_some() {
+            self.damage_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Monotonic generation bumped whenever any store's damaged flag changes.
+    pub fn damage_gen(&self) -> u64 {
+        self.damage_gen.load(Ordering::Acquire)
     }
 
     /// True while store `dir` waits for a rebuild.

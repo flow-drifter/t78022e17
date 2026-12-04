@@ -53,6 +53,7 @@ impl RunOpts {
             phase_deadline: self.phase_timeout.map(|d| Instant::now() + d),
             run_deadline: self.run_deadline,
             progress_every: self.progress_every,
+            quiet: false,
         }
     }
 }
@@ -536,6 +537,9 @@ pub fn run(args: &Args) -> Result<()> {
     let layout = args.get("layout")?.to_string();
     let wdir = args.path("workload")?;
     let root = args.path("dir")?;
+    if root.as_os_str().is_empty() {
+        bail!("--dir must not be empty");
+    }
     let out = args.path("out")?;
     let stop = args.opt("stop-after").map(str::to_string);
     let phase_timeout = args
@@ -561,9 +565,12 @@ pub fn run(args: &Args) -> Result<()> {
         progress_every,
         allow_partial: args.flag("allow-partial"),
     };
+    // Validate workload and `--stop-after` BEFORE opening/wiping `--dir`.
+    let w_check = Workload::load(&wdir)?;
+    let full_planned = planned_phases(w_check.revisions.len(), None)?;
+    let planned = planned_phases(w_check.revisions.len(), stop.as_deref())?;
+    let stopped_early = planned.len() < full_planned.len();
     let mut ctx = Ctx::open(&layout, &root, &wdir, StoreMode::Fresh, opts)?;
-    let revs = ctx.w.revisions.len();
-    let planned = planned_phases(revs, stop.as_deref())?;
     eprintln!("{layout} on {} ({})", ctx.w.name, root.display());
     let total = Instant::now();
     let mut extra = serde_json::Map::new();
@@ -672,7 +679,7 @@ pub fn run(args: &Args) -> Result<()> {
     };
     let status = if aborted {
         "timed_out"
-    } else if stop.is_some() {
+    } else if stopped_early {
         "stopped_early"
     } else {
         "completed"

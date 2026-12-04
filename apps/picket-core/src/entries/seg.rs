@@ -11,11 +11,10 @@
 
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Weak};
 
-use picket_rules::name::reverse_dotted;
 use picket_rules::{Kind, RuleType};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -28,7 +27,7 @@ use crate::store::feed::{FeedView, Registry};
 use crate::store::filter::{self, Filter};
 use crate::store::record::{self, Addr, Rec, Sect, feature, kind_code, kind_of, type_code, type_of};
 use crate::store::segment::{SeekCache, Segment};
-use crate::store::sort::{Sorted, Sorter};
+use crate::store::sort::{Sorted, Sorter, SorterMerge};
 use crate::store::stats;
 use crate::store::view::{self, Merge};
 use crate::store::{self, StoreError};
@@ -38,8 +37,12 @@ use crate::store::{self, StoreError};
 const BY_ID_COST: u64 = 16;
 /// Memory budget of [`OrderStream`]'s external merge sort under `staging/`.
 pub const ORDER_SORT_BYTES: usize = 16 << 20;
-/// Maximum segment records (live or closed) [`OrderStream::step`] pulls per scanning step.
+/// Maximum segment records (live or closed) [`OrderStream::step`] pulls per scanning or merging step.
 pub const ORDER_SCAN_PER_STEP: usize = 200_000;
+/// Maximum cached IPv4 literal entries across all feeds in one [`OrderedEntries`] reader
+/// (`262_144 * 4 B = 1 MiB`); feeds exceeding the remaining budget fall back to a bounded
+/// `O(limit)` streaming scan of `Sect::Addr`.
+const DEFAULT_NUMERIC_ADDR_CAP: usize = 262_144;
 /// First 12 bytes of an IPv4-mapped IPv6 address (`::ffff:0.0.0.0`).
 const IPV4_MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 const IPV4_MAPPED_START: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
@@ -177,6 +180,89 @@ fn resolve_view(reg: &Registry, feed: &str, run: i64) -> Result<Option<Arc<FeedV
     Ok(Some(v))
 }
 
+const fn dec_digits(n: u8) -> (usize, [u8; 3]) {
+    if n < 10 {
+        (1, [b'0' + n, 0, 0])
+    } else if n < 100 {
+        (2, [b'0' + n / 10, b'0' + n % 10, 0])
+    } else {
+        (3, [b'0' + n / 100, b'0' + (n / 10) % 10, b'0' + n % 10])
+    }
+}
+
+const fn cmp_u8_lex_lt(a: u8, b: u8) -> bool {
+    let (la, da) = dec_digits(a);
+    let (lb, db) = dec_digits(b);
+    let min = if la < lb { la } else { lb };
+    let mut i = 0;
+    while i < min {
+        if da[i] != db[i] {
+            return da[i] < db[i];
+        }
+        i += 1;
+    }
+    la < lb
+}
+
+const fn build_lex_tables() -> ([u8; 256], [u8; 256]) {
+    let mut rank = [0u8; 256];
+    let mut inv = [0u8; 256];
+    let mut x = 0u8;
+    loop {
+        let mut r = 0u8;
+        let mut y = 0u8;
+        loop {
+            if cmp_u8_lex_lt(y, x) {
+                r += 1;
+            }
+            if y == u8::MAX {
+                break;
+            }
+            y += 1;
+        }
+        rank[x as usize] = r;
+        inv[r as usize] = x;
+        if x == u8::MAX {
+            break;
+        }
+        x += 1;
+    }
+    (rank, inv)
+}
+
+const LEX_TABLES: ([u8; 256], [u8; 256]) = build_lex_tables();
+/// Maps each canonical decimal octet (`0..=255`) to its ASCII lexicographical rank.
+/// Because `'.'` (46) < `'0'..='9'` (48..=57), big-endian `u32` order of
+/// `[LEX_RANK[d], LEX_RANK[c], LEX_RANK[b], LEX_RANK[a]]` is identical to ASCII order of `"d.c.b.a"`.
+const LEX_RANK: [u8; 256] = LEX_TABLES.0;
+const INV_LEX_RANK: [u8; 256] = LEX_TABLES.1;
+
+fn encode_rev_ipv4(ip: std::net::Ipv4Addr) -> u32 {
+    let [a, b, c, d] = ip.octets();
+    u32::from_be_bytes([
+        LEX_RANK[usize::from(d)],
+        LEX_RANK[usize::from(c)],
+        LEX_RANK[usize::from(b)],
+        LEX_RANK[usize::from(a)],
+    ])
+}
+
+fn format_rev_ipv4_stack(code: u32, buf: &mut [u8; 16]) -> &str {
+    let bytes = code.to_be_bytes();
+    let mut len = 0usize;
+    for (idx, &rank) in bytes.iter().enumerate() {
+        if idx > 0 {
+            buf[len] = b'.';
+            len += 1;
+        }
+        let oct = INV_LEX_RANK[usize::from(rank)];
+        let (dlen, d) = dec_digits(oct);
+        buf[len..len + dlen].copy_from_slice(&d[..dlen]);
+        len += dlen;
+    }
+    std::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
 /// True when `hi` is a reversed-name subtree upper bound (`"<prefix>/"`) whose prefix is 1 to 3
 /// canonical decimal IPv4 octets — the only subtree bounds that can strictly contain reversed
 /// 4-octet IPv4 literals stored in `Sect::Addr` (e.g. `"4.3/"` covering `"4.3.2.1"`).
@@ -204,18 +290,38 @@ fn is_numeric_subtree_hi(hi: &str) -> bool {
     octets >= 1
 }
 
-/// Scans `Sect::Addr` of `v` at `run` once and returns all distinct live reversed IPv4 literal
-/// domain keys (including `$badfilter` entries targeting an IPv4 literal), sorted ascending.
-fn scan_numeric_addr_keys(
+enum NumericAddrEntry {
+    /// Sorted, deduplicated compact reversed-IPv4 codes (4 bytes per entry).
+    Cached(Vec<u32>),
+    /// Feed exceeded the reader's remaining cache cap; answer queries via bounded streaming scan.
+    Uncached,
+}
+
+struct NumericScanQuery<'a> {
+    after: &'a str,
+    hi: &'a str,
+    limit: usize,
+    cache_budget: Option<usize>,
+}
+
+/// Scans `Sect::Addr` of `v` at `run` once, streaming the smallest `q.limit` matching reversed
+/// IPv4 literals strictly in `(q.after, q.hi)` into `top` (`O(limit)` memory, zero per-record
+/// `String` allocations) and optionally collecting all live IPv4 literal codes up to
+/// `q.cache_budget` entries.
+fn scan_numeric_addr(
     reg: &Registry,
     report_damage: bool,
     v: &FeedView,
     run: i64,
-) -> Result<Vec<String>> {
+    q: NumericScanQuery<'_>,
+    top: &mut BTreeSet<u32>,
+) -> Result<Option<Vec<u32>>> {
     if v.segs.iter().all(|s| s.meta().by_sect[Sect::Addr.index()] == 0) {
-        return Ok(Vec::new());
+        return Ok(q.cache_budget.map(|_| Vec::new()));
     }
-    let mut out = Vec::new();
+    let mut cached = q.cache_budget.map(|_| Vec::<u32>::new());
+    let cap = q.cache_budget.unwrap_or(0);
+    let mut stack = [0u8; 16];
     let mut m = Merge::streaming_with_features(&v.segs, Sect::Addr, feature::IP);
     m.seek(&IPV4_MAPPED_START)
         .map_err(|e| fail_view(reg, report_damage, v, e))?;
@@ -231,39 +337,37 @@ fn scan_numeric_addr_keys(
         }
         let is_ip_literal = r.kind == Kind::IpLiteral
             || (r.kind == Kind::Badfilter && r.value_json.contains("\"ip_literal\""));
-        if !is_ip_literal || r.key.parse::<std::net::Ipv4Addr>().is_err() {
+        if !is_ip_literal {
             continue;
         }
-        out.push(reverse_dotted(&r.key));
-    }
-    out.sort();
-    out.dedup();
-    Ok(out)
-}
-
-/// Collects reversed domain keys of live IPv4 literal entries (and `$badfilter` entries targeting
-/// an IPv4 literal) in `Sect::Addr` whose reversed key lies strictly in `(after, hi)`.
-fn collect_numeric_addr_descendants<'a>(
-    reg: &Registry,
-    report_damage: bool,
-    views: impl IntoIterator<Item = (&'a FeedView, i64)>,
-    after: &str,
-    hi: &str,
-    limit: usize,
-    out: &mut Vec<String>,
-) -> Result<()> {
-    let mut seen: HashMap<(u64, i64), ()> = HashMap::new();
-    for (v, run) in views {
-        if seen.insert((v.dir, run), ()).is_some() {
+        let Ok(ip) = r.key.parse::<std::net::Ipv4Addr>() else {
             continue;
+        };
+        let code = encode_rev_ipv4(ip);
+        if let Some(buf) = cached.as_mut() {
+            if buf.len() < cap {
+                buf.push(code);
+            } else {
+                // Exceeded remaining cache budget: drop partial buffer immediately and finish
+                // streaming into the O(limit) `top` set only.
+                cached = None;
+            }
         }
-        let keys = scan_numeric_addr_keys(reg, report_damage, v, run)?;
-        let start = keys.partition_point(|k| k.as_str() <= after);
-        for k in keys[start..].iter().take_while(|k| k.as_str() < hi).take(limit) {
-            out.push(k.clone());
+        if q.limit > 0 {
+            if top.len() == q.limit && top.last().is_some_and(|&max| code >= max) {
+                continue;
+            }
+            let rev = format_rev_ipv4_stack(code, &mut stack);
+            if rev > q.after && rev < q.hi && top.insert(code) && top.len() > q.limit {
+                top.pop_last();
+            }
         }
     }
-    Ok(())
+    if let Some(buf) = cached.as_mut() {
+        buf.sort_unstable();
+        buf.dedup();
+    }
+    Ok(cached)
 }
 
 /// A record of `v` as the seam's entry, borrowing `r` and formatting `first_seen_at` via `ts`.
@@ -720,37 +824,16 @@ impl EntrySource for SegEntries<'_> {
                 resolved.push((v, *run));
             }
         }
-        let mut out = {
-            let mut cache = self.seeks.borrow_mut();
-            keys_between_heap(
-                &self.reg,
-                self.report_damage,
-                &mut cache,
-                &resolved,
-                after,
-                hi,
-                limit,
-            )?
-        };
-        if is_numeric_subtree_hi(hi) {
-            let mut extra = Vec::new();
-            collect_numeric_addr_descendants(
-                &self.reg,
-                self.report_damage,
-                resolved.iter().map(|(v, r)| (v.as_ref(), *r)),
-                after,
-                hi,
-                limit,
-                &mut extra,
-            )?;
-            if !extra.is_empty() {
-                out.extend(extra);
-                out.sort();
-                out.dedup();
-                out.truncate(limit);
-            }
-        }
-        Ok(out)
+        let mut cache = self.seeks.borrow_mut();
+        keys_between_heap(
+            &self.reg,
+            self.report_damage,
+            &mut cache,
+            &resolved,
+            after,
+            hi,
+            limit,
+        )
     }
 
     fn special(
@@ -863,7 +946,7 @@ impl EntrySource for SegEntries<'_> {
         let mut best: Vec<Entry> = Vec::new();
         let keep = limit.max(1);
         for sect in Sect::ALL {
-            let mut m = Merge::new(&v.segs, sect);
+            let mut m = Merge::streaming(&v.segs, sect);
             while let Some(r) = self.st(&v, m.pull())? {
                 if !v.live(&r, run) {
                     continue;
@@ -952,7 +1035,7 @@ impl EntrySource for SegEntries<'_> {
                 _ => (0, None),
             };
             for (i, sect) in Sect::ALL.iter().enumerate().skip(start_sect) {
-                let mut m = Merge::new(segs, *sect);
+                let mut m = Merge::streaming(segs, *sect);
                 if let Some(p) = pos.take() {
                     self.st(&v, resume(&mut m, &p))?;
                 }
@@ -1032,7 +1115,7 @@ impl EntrySource for SegEntries<'_> {
             Added::Patterns => &[Sect::Other],
         };
         for sect in sects {
-            let mut m = Merge::new(segs, *sect);
+            let mut m = Merge::streaming(segs, *sect);
             while let Some(r) = self.st(&v, m.pull())? {
                 if r.first_run.id != run_id {
                     continue;
@@ -1411,11 +1494,15 @@ pub struct OrderedEntries {
     slots: Vec<FeedSlot>,
     views: Vec<ResolvedFeed>,
     unique_views: bool,
+    checked_damage_gen: u64,
     seeks: SeekCache,
     range: Option<RangeHeap>,
-    /// Lazily populated sorted reversed IPv4 literal keys per `(view.dir, run)`.
-    /// Stays empty unless a 1..=3-octet numeric subtree query is issued.
-    numeric_addr: HashMap<(u64, i64), Vec<String>>,
+    /// Lazily populated compact reversed IPv4 literal indices per `(view.dir, run)`.
+    /// Bounded in total entry count by `numeric_addr_cap`; stays empty unless a 1..=3-octet
+    /// numeric subtree query with an active `ip_mask` is issued.
+    numeric_addr: HashMap<(u64, i64), NumericAddrEntry>,
+    numeric_addr_count: usize,
+    numeric_addr_cap: usize,
     ts: TsCache,
     scratch_recs: Vec<Rec>,
 }
@@ -1426,6 +1513,7 @@ impl OrderedEntries {
         let mut by_view: HashMap<(u64, *const FeedView), usize> = HashMap::new();
         let mut slots: Vec<FeedSlot> = Vec::with_capacity(feeds.len());
         let mut unique_views = true;
+        let checked_damage_gen = reg.damage_gen();
 
         for &(feed, run) in feeds {
             let resolved = match resolve_view(&reg, feed, run)? {
@@ -1461,22 +1549,41 @@ impl OrderedEntries {
             slots,
             views,
             unique_views,
+            checked_damage_gen,
             seeks: SeekCache::default(),
             range: None,
             numeric_addr: HashMap::new(),
+            numeric_addr_count: 0,
+            numeric_addr_cap: DEFAULT_NUMERIC_ADDR_CAP,
             ts: TsCache::default(),
             scratch_recs: Vec::new(),
         })
     }
 
     /// Re-verifies that no feed store held by this reader was marked damaged since `open`.
-    pub fn check_health(&self) -> Result<()> {
+    /// O(1) lock-free atomic check when the registry's damage generation has not changed.
+    pub fn check_health(&mut self) -> Result<()> {
+        let damage_gen = self.reg.damage_gen();
+        if damage_gen == self.checked_damage_gen {
+            return Ok(());
+        }
         for slot in &self.slots {
             if let Some(idx) = slot.resolved {
                 check_usable(&self.reg, &self.views[idx].view, &slot.feed, slot.run)?;
             }
         }
+        self.checked_damage_gen = damage_gen;
         Ok(())
+    }
+
+    /// Seek-cache hits observed by this reader instance.
+    pub fn seek_hits(&self) -> u64 {
+        self.seeks.hits()
+    }
+
+    /// Seek-cache misses observed by this reader instance.
+    pub fn seek_misses(&self) -> u64 {
+        self.seeks.misses()
     }
 
     /// Point lookup at `key` across the snapshot feeds, yielding `(slot_index, Entry)` to `f`.
@@ -1554,14 +1661,17 @@ impl OrderedEntries {
         Ok(())
     }
 
-    /// Distinct keys strictly in `(after, hi)` across all feeds in this reader, ascending, at most `limit`.
+    /// Distinct `dns` keys strictly in `(after, hi)` across all feeds in this reader, ascending,
+    /// at most `limit` (matches [`EntrySource::keys_between`]).
     pub fn keys_between(&mut self, after: &str, hi: &str, limit: usize) -> Result<Vec<String>> {
         self.keys_between_masked(None, None, after, hi, limit)
     }
 
     /// Like [`Self::keys_between`], restricting `Plain`/`Other` DNS scans to slots where
-    /// `dns_mask[slot]` is true and numeric-prefix `Sect::Addr` IPv4-literal scans to slots where
-    /// `ip_mask` (if given, else `dns_mask`) is true.
+    /// `dns_mask[slot]` is true. When `ip_mask` is `Some(m)` and `hi` is a 1..=3-octet canonical
+    /// numeric IPv4 prefix (`"<prefix>/"`), also discovers reversed IPv4 literal keys from
+    /// `Sect::Addr` in slots where `m[slot]` is true. When `ip_mask` is `None`, only `dns` keys
+    /// are scanned.
     pub fn keys_between_filtered(
         &mut self,
         dns_mask: &[bool],
@@ -1573,11 +1683,13 @@ impl OrderedEntries {
         self.keys_between_masked(Some(dns_mask), ip_mask, after, hi, limit)
     }
 
-    fn resolved_for_mask(&self, mask: &[bool]) -> Vec<(Arc<FeedView>, i64)> {
+    fn resolved_for_mask(&self, mask: Option<&[bool]>) -> Vec<(Arc<FeedView>, i64)> {
         let mut out = Vec::new();
         let mut seen: HashMap<(u64, i64), ()> = HashMap::new();
         for (i, slot) in self.slots.iter().enumerate() {
-            if !mask.get(i).copied().unwrap_or(false) {
+            if let Some(m) = mask
+                && !m.get(i).copied().unwrap_or(false)
+            {
                 continue;
             }
             let Some(vidx) = slot.resolved else {
@@ -1589,6 +1701,13 @@ impl OrderedEntries {
             }
         }
         out
+    }
+
+    fn mask_matches(&self, rh_mask: &[bool], dns_mask: Option<&[bool]>) -> bool {
+        match dns_mask {
+            Some(m) => rh_mask == m,
+            None => rh_mask.len() == self.slots.len() && rh_mask.iter().all(|&b| b),
+        }
     }
 
     fn keys_between_masked(
@@ -1604,15 +1723,15 @@ impl OrderedEntries {
         if limit == 0 || after >= hi {
             return Ok(Vec::new());
         }
-        let dns_bits: Vec<bool> = match dns_mask {
-            Some(m) => m.to_vec(),
-            None => vec![true; self.slots.len()],
-        };
 
-        // Numeric subtree prefixes (e.g. `4.3/` covering reversed IPv4 literal `4.3.2.1`) use a
-        // non-destructive fallback so `RangeHeap::high_water` never advances past a truncated `limit`.
-        if is_numeric_subtree_hi(hi) {
-            let dns_resolved = self.resolved_for_mask(&dns_bits);
+        // Numeric subtree prefixes (e.g. `4.3/` covering reversed IPv4 literal `4.3.2.1`) with an
+        // active `ip_mask` use a non-destructive fallback so `RangeHeap::high_water` never
+        // advances past a truncated `limit`.
+        if let Some(ip_m) = ip_mask
+            && is_numeric_subtree_hi(hi)
+            && ip_m.iter().any(|&b| b)
+        {
+            let dns_resolved = self.resolved_for_mask(dns_mask);
             let mut out = keys_between_heap(
                 &self.reg,
                 self.report_damage,
@@ -1622,27 +1741,75 @@ impl OrderedEntries {
                 hi,
                 limit,
             )?;
-            let ip_bits: Vec<bool> = match ip_mask {
-                Some(m) => m.to_vec(),
-                None => vec![true; self.slots.len()],
-            };
-            let ip_resolved = self.resolved_for_mask(&ip_bits);
-            let mut extra = Vec::new();
+            let ip_resolved = self.resolved_for_mask(Some(ip_m));
+            let mut top_codes: BTreeSet<u32> = BTreeSet::new();
+            let mut stack = [0u8; 16];
             for (v, run) in &ip_resolved {
                 let cache_key = (v.dir, *run);
-                if !self.numeric_addr.contains_key(&cache_key) {
-                    let keys = scan_numeric_addr_keys(&self.reg, self.report_damage, v, *run)?;
-                    self.numeric_addr.insert(cache_key, keys);
-                }
-                if let Some(keys) = self.numeric_addr.get(&cache_key) {
-                    let start = keys.partition_point(|k| k.as_str() <= after);
-                    for k in keys[start..].iter().take_while(|k| k.as_str() < hi).take(limit) {
-                        extra.push(k.clone());
+                match self.numeric_addr.get(&cache_key) {
+                    Some(NumericAddrEntry::Cached(codes)) => {
+                        let start =
+                            codes.partition_point(|&code| format_rev_ipv4_stack(code, &mut stack) <= after);
+                        for &code in &codes[start..] {
+                            if format_rev_ipv4_stack(code, &mut stack) >= hi {
+                                break;
+                            }
+                            if top_codes.len() == limit && top_codes.last().is_some_and(|&max| code >= max) {
+                                break;
+                            }
+                            if top_codes.insert(code) && top_codes.len() > limit {
+                                top_codes.pop_last();
+                            }
+                        }
+                    }
+                    Some(NumericAddrEntry::Uncached) => {
+                        let _ = scan_numeric_addr(
+                            &self.reg,
+                            self.report_damage,
+                            v,
+                            *run,
+                            NumericScanQuery {
+                                after,
+                                hi,
+                                limit,
+                                cache_budget: None,
+                            },
+                            &mut top_codes,
+                        )?;
+                    }
+                    None => {
+                        let remaining = self.numeric_addr_cap.saturating_sub(self.numeric_addr_count);
+                        let budget = (remaining > 0).then_some(remaining);
+                        let maybe_codes = scan_numeric_addr(
+                            &self.reg,
+                            self.report_damage,
+                            v,
+                            *run,
+                            NumericScanQuery {
+                                after,
+                                hi,
+                                limit,
+                                cache_budget: budget,
+                            },
+                            &mut top_codes,
+                        )?;
+                        match maybe_codes {
+                            Some(codes) => {
+                                self.numeric_addr_count = self.numeric_addr_count.saturating_add(codes.len());
+                                self.numeric_addr
+                                    .insert(cache_key, NumericAddrEntry::Cached(codes));
+                            }
+                            None => {
+                                self.numeric_addr.insert(cache_key, NumericAddrEntry::Uncached);
+                            }
+                        }
                     }
                 }
             }
-            if !extra.is_empty() {
-                out.extend(extra);
+            if !top_codes.is_empty() {
+                for code in top_codes {
+                    out.push(format_rev_ipv4_stack(code, &mut stack).to_owned());
+                }
                 out.sort();
                 out.dedup();
                 out.truncate(limit);
@@ -1654,10 +1821,12 @@ impl OrderedEntries {
         // hyphenated sibling `com.ads-click.` queried after `com.ads.`), answer non-destructively.
         let use_heap = match &self.range {
             None => true,
-            Some(rh) => rh.mask == dns_bits && (!rh.initialized || after >= rh.high_water.as_str()),
+            Some(rh) => {
+                self.mask_matches(&rh.mask, dns_mask) && (!rh.initialized || after >= rh.high_water.as_str())
+            }
         };
         if !use_heap {
-            let dns_resolved = self.resolved_for_mask(&dns_bits);
+            let dns_resolved = self.resolved_for_mask(dns_mask);
             return keys_between_heap(
                 &self.reg,
                 self.report_damage,
@@ -1672,11 +1841,22 @@ impl OrderedEntries {
         // Take ownership of the heap before mutating so any mid-call error drops it cleanly.
         let mut rh = match self.range.take() {
             Some(rh) => rh,
-            None => RangeHeap::new(&self.slots, &self.views, dns_bits),
+            None => {
+                let dns_bits: Vec<bool> = match dns_mask {
+                    Some(m) => m.to_vec(),
+                    None => vec![true; self.slots.len()],
+                };
+                RangeHeap::new(&self.slots, &self.views, dns_bits)
+            }
         };
         let keys = rh.query(&self.reg, self.report_damage, after, hi, limit)?;
         self.range = Some(rh);
         Ok(keys)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_numeric_addr_cap(&mut self, cap: usize) {
+        self.numeric_addr_cap = cap;
     }
 
     #[cfg(test)]
@@ -1705,6 +1885,7 @@ enum OrderState {
         merge: Option<Merge>,
         sorter: Option<Sorter>,
     },
+    Merging(Box<SorterMerge>),
     Draining {
         sorted: Sorted,
     },
@@ -1922,16 +2103,27 @@ impl OrderStream {
                     let sr = sorter
                         .take()
                         .ok_or_else(|| staging_err(&self.view, anyhow::anyhow!("order sorter missing")))?;
-                    let sorted = sr.finish().map_err(|e| staging_err(&self.view, e))?;
-                    self.state = OrderState::Draining { sorted };
+                    let sm = sr.into_merge().map_err(|e| staging_err(&self.view, e))?;
+                    self.state = OrderState::Merging(Box::new(sm));
                     if scanned == 0 {
-                        // Empty feed: finish immediately without an extra empty step.
+                        // Empty feed: finish immediately without extra empty steps.
                         return self.step(scan_budget, row_limit);
                     }
                 }
                 Ok(OrderStep::Scanning)
             }
+            OrderState::Merging(sm) => {
+                check_usable(&self.reg, &self.view, &self.feed, self.run)?;
+                match sm.step(scan_budget).map_err(|e| staging_err(&self.view, e))? {
+                    None => Ok(OrderStep::Scanning),
+                    Some(sorted) => {
+                        self.state = OrderState::Draining { sorted };
+                        self.step(scan_budget, row_limit)
+                    }
+                }
+            }
             OrderState::Draining { sorted } => {
+                check_usable(&self.reg, &self.view, &self.feed, self.run)?;
                 let mut entries = Vec::with_capacity(row_limit.min(4096));
                 let mut done = false;
                 while entries.len() < row_limit {
@@ -2710,7 +2902,6 @@ mod tests {
         let mut ordered = OrderedEntries::open(reg.clone(), &pairs, true).unwrap();
 
         mem.count_only(&[Op::Read]);
-        let stats_before = stats::StoreStats::snapshot();
         let reads_before = mem.calls();
         for key in &all_keys {
             let mut hits = 0usize;
@@ -2724,19 +2915,18 @@ mod tests {
             assert_eq!(hits, 1, "expected 1 hit for {key}");
         }
         let reads = mem.calls() - reads_before;
-        let delta = stats::StoreStats::snapshot().since(stats_before);
         // With 48 segments cached in CLOCK SeekCache, ascending lookups across all keys should
-        // read far fewer blocks than key count and achieve high seek-cache hit ratio.
+        // read far fewer blocks than key count and achieve high per-reader seek-cache hit ratio.
         assert!(
             reads < (all_keys.len() / 2) as u64,
             "expected bounded reads across 48 segments, got {reads} for {} keys",
             all_keys.len()
         );
         assert!(
-            delta.seek_cache_hits > delta.seek_cache_misses,
+            ordered.seek_hits() > ordered.seek_misses(),
             "expected seek cache hits ({}) > misses ({})",
-            delta.seek_cache_hits,
-            delta.seek_cache_misses
+            ordered.seek_hits(),
+            ordered.seek_misses()
         );
 
         // Hyphenated sibling query order: querying `com.ads.` then `com.ads-click.` (`'-' < '.'`)
@@ -2752,8 +2942,12 @@ mod tests {
             .unwrap();
         assert_eq!(sub_f00.len(), 5);
 
-        // Numeric wildcard prefix discovers IPv4 literal `1.2.3.4` as reversed `"4.3.2.1"`.
-        let num_desc = ordered.keys_between("4.3.", "4.3/", 10).unwrap();
+        // Plain `keys_between` is DNS-only; explicit `ip_mask` discovers IPv4 literal `1.2.3.4` as `"4.3.2.1"`.
+        assert!(ordered.keys_between("4.3.", "4.3/", 10).unwrap().is_empty());
+        let all_mask = vec![true; pairs.len()];
+        let num_desc = ordered
+            .keys_between_filtered(&all_mask, Some(&all_mask), "4.3.", "4.3/", 10)
+            .unwrap();
         assert_eq!(num_desc, vec!["4.3.2.1".to_string()]);
     }
 
@@ -3063,6 +3257,29 @@ mod tests {
             assert!(!is_numeric_subtree_hi(bad), "expected non-numeric prefix: {bad}");
         }
 
+        // Verify compact `u32` LEX_RANK encoding matches ASCII reversed-IPv4 ordering exactly.
+        let sample_octs: [u8; 13] = [0, 1, 2, 9, 10, 11, 19, 20, 99, 100, 101, 199, 255];
+        let mut pairs: Vec<(u32, String)> = Vec::new();
+        for &a in &sample_octs {
+            for &b in &sample_octs {
+                let ip = std::net::Ipv4Addr::new(10, 0, a, b);
+                let code = encode_rev_ipv4(ip);
+                let mut stack = [0u8; 16];
+                let formatted = format_rev_ipv4_stack(code, &mut stack).to_owned();
+                let want = reverse_dotted(&ip.to_string());
+                assert_eq!(formatted, want);
+                pairs.push((code, want));
+            }
+        }
+        let mut by_code = pairs.clone();
+        by_code.sort_by_key(|(c, _)| *c);
+        let mut by_text = pairs;
+        by_text.sort_by(|(_, a), (_, b)| a.cmp(b));
+        assert_eq!(
+            by_code, by_text,
+            "u32 LEX_RANK order must match reversed ASCII order"
+        );
+
         let w = World::new();
         let (fs, mem) = mem();
         let reg = Registry::new(fs.clone(), Path::new("/d"));
@@ -3091,12 +3308,42 @@ mod tests {
         reg.install(row1.view(vec![seg1]));
         reg.install(row2.view(vec![seg2]));
 
-        let mut ordered = OrderedEntries::open(reg, &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
+        // `SegEntries::keys_between` and `SqlEntries::keys_between` both return DNS-only (empty here).
+        let seg_src = SegEntries::new(&w.c, reg.clone());
+        let sql_src = SqlEntries::new(&w.c);
+        assert!(
+            seg_src
+                .keys_between(&[("f1", HEAD), ("f2", HEAD)], "1.", "1/", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            seg_src
+                .keys_between(&[("f1", HEAD), ("f2", HEAD)], "1.", "1/", 10)
+                .unwrap(),
+            sql_src
+                .keys_between(&[("f1", HEAD), ("f2", HEAD)], "1.", "1/", 10)
+                .unwrap()
+        );
+
+        let mut ordered = OrderedEntries::open(reg.clone(), &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
+        let all_mask = [true, true];
+        let only_f1 = [true, false];
+
+        // Plain `keys_between` and `keys_between_filtered(_, None, ..)` are strictly DNS-only.
+        assert!(ordered.keys_between("1.", "1/", 10).unwrap().is_empty());
+        assert!(
+            ordered
+                .keys_between_filtered(&all_mask, None, "1.", "1/", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(ordered.numeric_addr.is_empty());
 
         // 4-octet queries must NOT populate `numeric_addr` or scan `Sect::Addr`.
         assert!(
             ordered
-                .keys_between("0.0.0.10.", "0.0.0.10/", 10)
+                .keys_between_filtered(&all_mask, Some(&all_mask), "0.0.0.10.", "0.0.0.10/", 10)
                 .unwrap()
                 .is_empty()
         );
@@ -3105,13 +3352,19 @@ mod tests {
         // Transient I/O error during the first 1..=3-octet scan must not poison the cache.
         mem.count_only(&[Op::Read]);
         mem.fail_at(0, Fault::Error);
-        assert!(ordered.keys_between("0.0.10.", "0.0.10/", 5).is_err());
+        assert!(
+            ordered
+                .keys_between_filtered(&all_mask, Some(&all_mask), "0.0.10.", "0.0.10/", 5)
+                .is_err()
+        );
         mem.heal();
         assert!(ordered.numeric_addr.is_empty());
 
         // First successful 1..=3-octet query populates `numeric_addr` across both feeds and
         // merges top-`limit` keys cleanly across feeds.
-        let q1 = ordered.keys_between("1.", "1/", 3).unwrap();
+        let q1 = ordered
+            .keys_between_filtered(&all_mask, Some(&all_mask), "1.", "1/", 3)
+            .unwrap();
         assert_eq!(q1, vec!["1.0.0.10", "1.1.0.10", "1.2.0.10"]);
         assert_eq!(ordered.numeric_addr.len(), 2);
 
@@ -3119,10 +3372,268 @@ mod tests {
         // (verified by failing every read while querying cached numeric subtrees).
         mem.count_only(&[Op::Read]);
         mem.fail_at(0, Fault::Error);
-        let q2 = ordered.keys_between("2.", "2/", 2).unwrap();
-        let q3 = ordered.keys_between("2.1.0.10", "2/", 10).unwrap();
+        let q2 = ordered
+            .keys_between_filtered(&all_mask, Some(&all_mask), "2.", "2/", 2)
+            .unwrap();
+        let q3 = ordered
+            .keys_between_filtered(&all_mask, Some(&all_mask), "2.1.0.10", "2/", 10)
+            .unwrap();
+        let q_f1 = ordered
+            .keys_between_filtered(&only_f1, Some(&only_f1), "2.", "2/", 10)
+            .unwrap();
         mem.heal();
         assert_eq!(q2, vec!["2.0.0.10", "2.1.0.10"]);
         assert_eq!(q3, vec!["2.2.0.10", "2.3.0.10"]);
+        assert_eq!(q_f1, vec!["2.0.0.10", "2.1.0.10", "2.2.0.10", "2.3.0.10"]);
+
+        // Bounded cache cap fallback: with cap = 10 against 200 IPs and `limit = 1`, neither feed
+        // retains a full index and `limit = 1` still returns the exact globally smallest match.
+        let mut capped = OrderedEntries::open(reg, &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
+        capped.set_numeric_addr_cap(10);
+        let one = capped
+            .keys_between_filtered(&all_mask, Some(&all_mask), "1.", "1/", 1)
+            .unwrap();
+        assert_eq!(one, vec!["1.0.0.10"]);
+        assert_eq!(
+            capped.numeric_addr_count, 0,
+            "feeds over cap must not be retained"
+        );
+        let paged = capped
+            .keys_between_filtered(&all_mask, Some(&all_mask), "1.0.0.10", "1/", 2)
+            .unwrap();
+        assert_eq!(paged, vec!["1.1.0.10", "1.2.0.10"]);
+    }
+
+    #[test]
+    fn ordered_entries_randomized_vs_bruteforce() {
+        use crate::store::record::tests::name;
+        use crate::store::segment::tests::write;
+
+        for seed in 1..=25u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let w = World::new();
+            let (fs, _mem) = mem();
+            let reg = Registry::new(fs.clone(), Path::new("/d"));
+
+            let n_feeds = 2 + (rng.next() as usize % 3);
+            let mut feed_names = Vec::new();
+            // Ground truth: per feed, list of (key, is_ip, first_run, removed_run).
+            type TruthRow = (String, bool, u64, Option<u64>);
+            let mut truth: Vec<Vec<TruthRow>> = Vec::new();
+            let mut next_id = 1u64;
+
+            for f in 0..n_feeds {
+                let fname = format!("rf{f}");
+                let mut segs = Vec::new();
+                let mut ftruth: Vec<TruthRow> = Vec::new();
+                for s in 0..2usize {
+                    let mut recs = Vec::new();
+                    let run_id = (s + 1) as u64;
+                    for _ in 0..18 {
+                        let first_run = run_id;
+                        let removed = if rng.next().is_multiple_of(4) {
+                            Some(run_id + 1)
+                        } else {
+                            None
+                        };
+                        if rng.next().is_multiple_of(5) {
+                            let ip = format!(
+                                "{}.{}.{}.{}",
+                                1 + (rng.next() % 4),
+                                rng.next() % 4,
+                                rng.next() % 4,
+                                1 + (rng.next() % 3)
+                            );
+                            let mut lit = name(next_id, &ip, first_run);
+                            lit.key = ip.clone();
+                            lit.rule_type = RuleType::Ip;
+                            lit.kind = Kind::IpLiteral;
+                            lit.addr = IpRange::parse(&ip).map(|r| (r.first_bytes(), r.last_bytes()));
+                            if let Some(rm) = removed {
+                                lit.removed = Some(at_run(rm));
+                            }
+                            ftruth.push((reverse_dotted(&ip), true, first_run, removed));
+                            recs.push(lit);
+                        } else {
+                            let prefix = match rng.next() % 5 {
+                                0 => "com.ads",
+                                1 => "com.ads-click",
+                                2 => "com.ads_track",
+                                3 => "1.2",
+                                _ => "org.example",
+                            };
+                            let leaf = format!("k{}", rng.next() % 8);
+                            let rev_key = format!("{prefix}.{leaf}");
+                            let mut r = name(next_id, "placeholder.invalid", first_run);
+                            r.key = rev_key.clone();
+                            if let Some(rm) = removed {
+                                r.removed = Some(at_run(rm));
+                            }
+                            ftruth.push((rev_key, false, first_run, removed));
+                            recs.push(r);
+                        }
+                        next_id += 1;
+                    }
+                    let path = format!("/d/staging/rand-{seed}-f{f}-s{s}.seg");
+                    write(&fs, &path, recs);
+                    segs.push(Segment::open(&fs, Path::new(&path), None).unwrap());
+                }
+                let row = control::ensure_store(&w.c, &fname).unwrap();
+                let mut view = row.view(segs);
+                view.first_run = 1;
+                view.head_run = 3;
+                reg.install(view);
+                feed_names.push(fname);
+                truth.push(ftruth);
+            }
+
+            let runs: Vec<i64> = (0..n_feeds)
+                .map(|i| match (seed as usize + i) % 3 {
+                    0 => HEAD,
+                    1 => 1,
+                    _ => 2,
+                })
+                .collect();
+            let pairs: Vec<(&str, i64)> = feed_names
+                .iter()
+                .zip(&runs)
+                .map(|(f, &r)| (f.as_str(), r))
+                .collect();
+            let mut ordered = OrderedEntries::open(reg, &pairs, true).unwrap();
+
+            let oracle =
+                |dns_mask: &[bool], ip_mask: Option<&[bool]>, after: &str, hi: &str, limit: usize| {
+                    let mut set = BTreeSet::new();
+                    let allow_ip = ip_mask.is_some() && is_numeric_subtree_hi(hi);
+                    for (i, entries) in truth.iter().enumerate() {
+                        let run = runs[i];
+                        for (k, is_ip, first, rem) in entries {
+                            let live = if run == HEAD {
+                                rem.is_none()
+                            } else {
+                                let r = run as u64;
+                                *first <= r && rem.is_none_or(|rm| r < rm)
+                            };
+                            if !live || k.as_str() <= after || k.as_str() >= hi {
+                                continue;
+                            }
+                            if *is_ip {
+                                if allow_ip && ip_mask.unwrap()[i] {
+                                    set.insert(k.clone());
+                                }
+                            } else if dns_mask[i] {
+                                set.insert(k.clone());
+                            }
+                        }
+                    }
+                    set.into_iter().take(limit).collect::<Vec<_>>()
+                };
+
+            let queries = [
+                ("com.ads.", "com.ads/", 2),
+                ("com.ads-click.", "com.ads-click/", 3),
+                ("com.ads_track.", "com.ads_track/", 2),
+                ("1.", "1/", 3),
+                ("1.2.", "1.2/", 2),
+                ("org.example.", "org.example/", 1),
+                ("com.ads.k2", "com.ads/", 5),
+            ];
+            let all_true = vec![true; n_feeds];
+            let alt_dns: Vec<bool> = (0..n_feeds).map(|i| i % 2 == 0).collect();
+            let alt_ip: Vec<bool> = (0..n_feeds).map(|i| i % 2 == 1).collect();
+
+            for (after, hi, limit) in queries {
+                let got_dns = ordered.keys_between(after, hi, limit).unwrap();
+                let want_dns = oracle(&all_true, None, after, hi, limit);
+                assert_eq!(got_dns, want_dns, "seed={seed} dns ({after},{hi})");
+
+                let got_both = ordered
+                    .keys_between_filtered(&alt_dns, Some(&alt_ip), after, hi, limit)
+                    .unwrap();
+                let want_both = oracle(&alt_dns, Some(&alt_ip), after, hi, limit);
+                assert_eq!(got_both, want_both, "seed={seed} filtered ({after},{hi})");
+            }
+        }
+    }
+
+    #[test]
+    fn order_stream_resumable_merge_over_64_runs_and_draining_health_check() {
+        use crate::store::record::tests::name;
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, mem) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+
+        // Large enough records (~5 MiB total > 64 * 64 KiB FRAME) so a 1-byte budget spills >64
+        // runs in `OrderStream`.
+        let pad = "x".repeat(2000);
+        let mut recs = Vec::new();
+        for i in 0..2400u64 {
+            let mut r = name(i + 1, &format!("h{i:04}.example"), 1);
+            r.value_json = format!("{{\"pad\":\"{pad}\"}}");
+            r.line_no = Some(2400 - i);
+            recs.push(r);
+        }
+        write(&fs, "/d/staging/big-ord.seg", recs);
+        let seg = Segment::open(&fs, Path::new("/d/staging/big-ord.seg"), None).unwrap();
+        let row = control::ensure_store(&w.c, "big").unwrap();
+        let dir = row.dir;
+        reg.install(row.view(vec![seg]));
+
+        // 1. Mid-merge cancellation cleans up all staging files cleanly.
+        let mut cancel_stream = OrderStream::open_with_budget(reg.clone(), "big", HEAD, 1, true)
+            .unwrap()
+            .unwrap();
+        let mut merge_steps = 0usize;
+        loop {
+            let budget = if matches!(cancel_stream.state, OrderState::Merging(_)) {
+                5
+            } else {
+                10_000
+            };
+            match cancel_stream.step(budget, 100).unwrap() {
+                OrderStep::Scanning => {
+                    if matches!(cancel_stream.state, OrderState::Merging(_)) {
+                        merge_steps += 1;
+                        if merge_steps == 3 {
+                            break;
+                        }
+                    }
+                }
+                OrderStep::Rows { .. } => panic!("expected resumable Merging yields before Draining"),
+            }
+        }
+        assert_eq!(merge_steps, 3, "must yield multiple times during >64-run merge");
+        drop(cancel_stream);
+        let staging_left: Vec<_> = mem
+            .files()
+            .into_iter()
+            .filter(|p| p.to_string_lossy().contains("/order-"))
+            .collect();
+        assert!(
+            staging_left.is_empty(),
+            "dropping OrderStream mid-merge must leave zero staging files, found {staging_left:?}"
+        );
+
+        // 2. Marking store damaged while Draining fails the next step cleanly.
+        let mut drain_stream = OrderStream::open_with_budget(reg.clone(), "big", HEAD, 1 << 20, true)
+            .unwrap()
+            .unwrap();
+        loop {
+            match drain_stream.step(10_000, 100).unwrap() {
+                OrderStep::Scanning => continue,
+                OrderStep::Rows { entries, done } => {
+                    assert_eq!(entries.len(), 100);
+                    assert!(!done);
+                    break;
+                }
+            }
+        }
+        reg.mark_damaged(dir, "injected damage during drain");
+        assert!(
+            drain_stream.step(10_000, 100).is_err(),
+            "OrderStream::step must recheck feed health while Draining"
+        );
     }
 }

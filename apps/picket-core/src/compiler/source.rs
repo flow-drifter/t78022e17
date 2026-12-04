@@ -511,10 +511,10 @@ impl<'a> View<'a> {
     }
 
     /// [`Self::below`] accelerated with a persistent [`crate::entries::seg::OrderedEntries`]
-    /// reader. Restricts subtree scans to DNS-taking members (and IP-taking members on numeric
-    /// prefixes), keeps O(1) empty-subtree returns for uncapped cancellers, and falls back to
-    /// member-priority [`Self::below`] only when the cap `limit` is reached so an earlier member's
-    /// later-sorting descendants cannot be crowded out by another feed's earlier-sorting subtree.
+    /// reader. Strictly DNS-only (matching [`Self::below`]'s `RuleType::Dns` feed-key scan),
+    /// keeps O(1) empty-subtree returns for uncapped cancellers, and falls back to member-priority
+    /// [`Self::below`] only when the cap `limit` is reached so an earlier member's later-sorting
+    /// descendants cannot be crowded out by another feed's earlier-sorting subtree.
     pub fn below_ordered(
         &self,
         c: &Connection,
@@ -529,8 +529,7 @@ impl<'a> View<'a> {
         let lo = format!("{key}.");
         let hi = format!("{key}/");
         let dns_mask = self.dns_mask();
-        let ip_mask = self.ip_mask();
-        let keys = src.keys_between_filtered(&dns_mask, Some(&ip_mask), &lo, &hi, limit)?;
+        let keys = src.keys_between_filtered(&dns_mask, None, &lo, &hi, limit)?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -540,7 +539,17 @@ impl<'a> View<'a> {
         let mut out = Vec::new();
         let mut local_bad = 0u64;
         for k in &keys {
-            for row in self.key_rules_ordered(src, k, &mut local_bad)? {
+            let mut at_k = Vec::new();
+            src.at_key(k, false, &mut |_, e| {
+                if e.rule_type == RuleType::Dns
+                    && e.ip.is_none()
+                    && let Some(row) = self.row(e, &mut local_bad)
+                {
+                    at_k.push(row);
+                }
+                ControlFlow::Continue(())
+            })?;
+            for row in at_k {
                 out.push(row);
                 if out.len() >= limit {
                     return self.below(c, key, limit, bad);
@@ -795,35 +804,8 @@ pub fn keys_page(
 }
 
 /// The keys strictly below `key` that some member feed lists at the snapshot (bundles.md §2
-/// "listed descendants": a prefix scan on the reversed name), at most `limit` after `cursor`.
-pub fn descendants_page(
-    c: &Connection,
-    view: &View<'_>,
-    key: &str,
-    cursor: &str,
-    limit: usize,
-) -> entries::Result<(Vec<String>, Option<String>)> {
-    let lo = format!("{key}.");
-    let hi = format!("{key}/");
-    let start = if cursor.is_empty() || cursor < lo.as_str() {
-        lo.as_str()
-    } else {
-        cursor
-    };
-    let all = view
-        .entries
-        .open(c)
-        .keys_between(&view.pairs, start, &hi, limit)?;
-    let next = if all.len() >= limit {
-        all.last().cloned()
-    } else {
-        None
-    };
-    Ok((all, next))
-}
-
-/// [`descendants_page`] accelerated with a persistent [`crate::entries::seg::OrderedEntries`]
-/// reader.
+/// "listed descendants": a prefix scan on the reversed name), at most `limit` after `cursor`,
+/// accelerated with a persistent [`crate::entries::seg::OrderedEntries`] reader.
 pub fn descendants_page_ordered(
     src: &mut crate::entries::seg::OrderedEntries,
     view: &View<'_>,

@@ -114,9 +114,12 @@ pub fn add_units(n: u64) {
     }
 }
 
-/// Checks explicit deadlines without touching the global scope.
-pub fn check_deadlines(phase_deadline: Option<Instant>, run_deadline: Option<Instant>) -> Result<()> {
-    let now = Instant::now();
+/// Checks explicit deadlines against `now` without touching the global scope.
+pub fn check_deadlines_at(
+    now: Instant,
+    phase_deadline: Option<Instant>,
+    run_deadline: Option<Instant>,
+) -> Result<()> {
     if let Some(dl) = phase_deadline
         && now >= dl
     {
@@ -136,6 +139,11 @@ pub fn check_deadlines(phase_deadline: Option<Instant>, run_deadline: Option<Ins
         .into());
     }
     Ok(())
+}
+
+/// Checks explicit deadlines against `Instant::now()` without touching the global scope.
+pub fn check_deadlines(phase_deadline: Option<Instant>, run_deadline: Option<Instant>) -> Result<()> {
+    check_deadlines_at(Instant::now(), phase_deadline, run_deadline)
 }
 
 /// Checks the active phase/run deadlines and emits a periodic non-percentage progress snapshot
