@@ -596,6 +596,143 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
     assert_eq!(result["existing"], true);
 }
 
+/// A second provider changes the route decision while the response to ls-refs is in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_add_by_url_rechecks_routes_before_attaching_or_creating_a_provider() {
+    let (srv, repo) = github::fake().await;
+    let release = tokio_util::sync::CancellationToken::new();
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &[("x.txt", "example.com")]);
+        r.refs_release = Some(release.clone());
+    }
+    let c = core_with(Some(&srv), None).await;
+    let original = json!({"id":"first","name":"First","enabled":false,"module":"github","config":{"owner":"o","repo":"r"}});
+    assert_eq!(
+        post(&c, "/feed-providers", original.clone()).await.0,
+        StatusCode::CREATED
+    );
+    let (status, result) = post(
+        &c,
+        "/proxies",
+        json!({"id":"other","name":"Other","address":"127.0.0.1:1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    let add = |branch: &str| {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({
+                "url":format!("https://raw.githubusercontent.com/o/r/{branch}/x.txt"), "provider":"new-branch"
+            }),
+        )
+    };
+    let edit = async {
+        wait_until("both branch discovery requests", || async {
+            srv.seen()
+                .iter()
+                .filter(|request| request.host == "github.com")
+                .count()
+                == 2
+        })
+        .await;
+        let mut other = original;
+        other["id"] = json!("second");
+        other["proxy"] = json!("other");
+        let (status, result) = post(&c, "/feed-providers", other).await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        release.cancel();
+    };
+    let (existing_branch, new_branch, ()) = tokio::join!(add("main"), add("dev"), edit);
+    for (status, result) in [existing_branch, new_branch] {
+        assert_eq!(status, StatusCode::CONFLICT, "{result}");
+        assert!(result["error"]["message"].as_str().unwrap().contains("Retry"));
+    }
+    assert_eq!(get_json(&c, "/feed-providers/first").await["files"], json!([]));
+    assert_eq!(get_json(&c, "/feed-providers/second").await["files"], json!([]));
+    assert_eq!(
+        ui(&c, Method::GET, "/feed-providers/new-branch")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let (status, result) = add("main").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("different outbound routes")
+    );
+    assert_eq!(
+        srv.seen()
+            .iter()
+            .filter(|request| request.host == "github.com")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_add_by_url_preserves_the_repository_proxy_for_a_new_branch() {
+    let (srv, _) = github::fake().await;
+    let c = core_with(Some(&srv), None).await;
+    let (status, result) = post(
+        &c,
+        "/proxies",
+        json!({"id":"repo-proxy","name":"Repository proxy","address":"127.0.0.1:1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    let mut pinned = json!({
+        "id":"main", "name":"Main", "enabled":false, "module":"github", "proxy":"repo-proxy",
+        "config":{"owner":"o","repo":"r","branch":"main"}
+    });
+    assert_eq!(
+        post(&c, "/feed-providers", pinned.clone()).await.0,
+        StatusCode::CREATED
+    );
+    let add = |branch: &str| {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({
+                "url":format!("https://raw.githubusercontent.com/o/r/{branch}/x.txt"), "provider":branch
+            }),
+        )
+    };
+    let (status, result) = add("staging").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/staging").await["proxy"],
+        "repo-proxy"
+    );
+    pinned["id"] = json!("other");
+    pinned["proxy"] = Value::Null;
+    assert_eq!(post(&c, "/feed-providers", pinned).await.0, StatusCode::CREATED);
+    for branch in ["main", "dev"] {
+        let (status, result) = add(branch).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("different outbound routes")
+        );
+    }
+    assert_eq!(
+        ui(&c, Method::GET, "/feed-providers/dev")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
 /// providers.md §3 "Adding a feed by URL": a raw.githubusercontent.com URL on the default branch
 /// maps onto the provider that follows it (the default branch resolved with ls-refs); another
 /// branch gets a new provider; any other https URL goes to the http provider of that URL

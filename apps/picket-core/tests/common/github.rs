@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use picket_core::modules::download::testkit::{Reply, Seen, TestServer};
+use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
 use serde_json::json;
 use sha1::Digest as _;
 
@@ -25,6 +25,8 @@ pub struct Repo {
     pub walkable: bool,
     /// Tree answers wait this long (a check in flight).
     pub slow_trees: Option<std::time::Duration>,
+    /// Hold the ls-refs response until the test finishes editing the repository providers.
+    pub refs_release: Option<tokio_util::sync::CancellationToken>,
     /// Every answer is a 503 (GitHub down).
     pub down: bool,
 }
@@ -85,7 +87,16 @@ fn handle(r: &Repo, s: &Seen) -> Reply {
                 pkt(&format!("{} refs/heads/gh-pages\n", r.head)),
                 pkt(&format!("{} refs/heads/main\n", r.head))
             );
-            Reply::ok(answer).header("content-type", "application/x-git-upload-pack-result")
+            let mut reply = Reply::ok(answer).header("content-type", "application/x-git-upload-pack-result");
+            if let Some(release) = &r.refs_release
+                && let ReplyBody::Bytes(chunk) = reply.body
+            {
+                reply.body = ReplyBody::Gated {
+                    chunk,
+                    release: release.clone(),
+                };
+            }
+            reply
         }
         "api.github.com" => {
             let rest = past(&s.path, 3);

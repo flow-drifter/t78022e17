@@ -127,25 +127,31 @@ async fn feed_config(
             let tx = db.unchecked_transaction()?;
             let kind = crate::config::EntityKind::Feed;
             let model = crate::config::store::load_selected(&tx, Some(kind), &modules)?;
-            let mut statement = tx.prepare(
-                "SELECT provider_id, creation_gen, proxy_gen, source_gen, trigger_gen
-                 FROM feed_provider_state",
-            )?;
-            let rows = statement.query_map([], |row| {
-                let route = proxy::RouteRevision {
-                    creation_gen: row.get(1)?,
-                    proxy_gen: row.get(2)?,
-                };
-                let generations = ProviderGenerations {
-                    route,
-                    source: row.get(3)?,
-                    trigger: row.get(4)?,
-                };
-                Ok((row.get(0)?, generations))
-            })?;
-            Ok((model, rows.collect::<rusqlite::Result<_>>()?))
+            Ok((model, provider_generations(&tx)?))
         })
         .await
+}
+
+fn provider_generations(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<HashMap<String, ProviderGenerations>> {
+    let mut statement = tx.prepare(
+        "SELECT provider_id, creation_gen, proxy_gen, source_gen, trigger_gen
+         FROM feed_provider_state",
+    )?;
+    let rows = statement.query_map([], |row| {
+        let route = proxy::RouteRevision {
+            creation_gen: row.get(1)?,
+            proxy_gen: row.get(2)?,
+        };
+        let generations = ProviderGenerations {
+            route,
+            source: row.get(3)?,
+            trigger: row.get(4)?,
+        };
+        Ok((row.get(0)?, generations))
+    })?;
+    rows.collect()
 }
 
 /// What started a check of a provider (`feed_provider_checks.cause`, `due_cause`).
