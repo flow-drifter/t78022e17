@@ -33,17 +33,19 @@ function toggleLabel(s: Span, collapsed: boolean) {
 
 function deliveryDescription(proto: string, outcome: string) {
   if (outcome === "http_handoff") return "First body frame handed to HTTP";
-  if (outcome === "failed") return "Send failed";
-  if (outcome === "cancelled") return "Delivery cancelled";
+  if (outcome === "failed" || outcome === "cancelled") {
+    const phases: Record<string, string> = { udp: "UDP delivery", tcp: "TCP delivery", dot: "DoT delivery", doh: "HTTP response handoff" };
+    return phases[proto] ?? "Reply delivery";
+  }
   if (proto === "udp") return "UDP socket accepted";
   if (proto === "tcp") return "TCP write flushed";
   if (proto === "dot") return "DoT write flushed";
   return "Send completed";
 }
 
-function SpanRow({ span: s, nested, hasChildren, collapsed, selected, onToggle, onSelect, scale, marker }: {
+function SpanRow({ span: s, depth, hasChildren, collapsed, selected, onToggle, onSelect, scale, marker }: {
   readonly span: Span;
-  readonly nested: boolean;
+  readonly depth: number;
   readonly hasChildren: boolean;
   readonly collapsed: boolean;
   readonly selected: boolean;
@@ -53,16 +55,17 @@ function SpanRow({ span: s, nested, hasChildren, collapsed, selected, onToggle, 
   readonly marker?: React.CSSProperties;
 }) {
   const sourceFirst = s.source && ["upstream_attempt", "provider"].includes(s.operation);
-  return <div className="relative">
+  return <div className="waterfall-operation" data-parent={hasChildren || undefined} data-nested={depth > 0 || undefined}
+    style={{ "--waterfall-indent": `${Math.min(depth, 3) * 0.8}rem` } as React.CSSProperties}>
     {hasChildren && <button type="button" aria-label={toggleLabel(s, collapsed)}
       aria-expanded={!collapsed} onClick={onToggle} className="waterfall-toggle">
       {collapsed ? <ChevronRightIcon size={14} /> : <ChevronDownIcon size={14} />}
     </button>}
     <button type="button" aria-pressed={selected} onClick={onSelect} className="waterfall-row waterfall-grid">
-      <span className={`waterfall-label ${nested ? "pl-8" : hasChildren ? "pl-5" : ""}`}>
+      <span className="waterfall-label">
         {sourceFirst ? <><span className="sr-only">{label(s)} · </span><SafeText>{s.source}</SafeText></> :
           <>{label(s)}{s.source && <> · <SafeText>{s.source}</SafeText></>}</>}
-        <span className="waterfall-meta">{s.cached && "Cached · "}{s.operation === "provider" && s.cached === false && "Live · "}{s.role && `${words(s.role)} · `}{words(s.outcome)}</span>
+        {" "}<span className="waterfall-meta">{s.cached && "Cached · "}{s.operation === "provider" && s.cached === false && "Live · "}{s.role && `${words(s.role)} · `}{words(s.outcome)}</span>
       </span>
       <span aria-hidden="true" className="waterfall-lane">
         <i className={`waterfall-bar ${s.operation === "provider" ? "text-observing" : "text-info"} ${s.outcome === "cancelled" ? "waterfall-cancelled" : ""}`}
@@ -92,18 +95,18 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
     siblings.push(span);
     children.set(parent, siblings);
   }
-  const sections = new Map<string, Span[]>();
-  function addChildren(parent: number | null) {
+  const sections = new Map<string, { span: Span; depth: number }[]>();
+  function addChildren(parent: number | null, depth: number, section?: string) {
     for (const s of (children.get(parent) ?? []).sort((a, b) => a.start_us - b.start_us)) {
-      const heading = group(s);
+      const heading = section ?? group(s);
       const bucket = sections.get(heading) ?? [];
-      bucket.push(s);
+      bucket.push({ span: s, depth });
       sections.set(heading, bucket);
-      if (!collapsed.has(s.id)) addChildren(s.id);
+      if (!collapsed.has(s.id)) addChildren(s.id, depth + 1, heading);
     }
   }
-  addChildren(null);
-  const selected = [...sections.values()].flat().find(s => s.id === selectedId);
+  addChildren(null, 0);
+  const selected = [...sections.values()].flat().find(row => row.span.id === selectedId)?.span;
   const toggle = (id: number) => collapse((old) => {
     const next = new Set(old);
     if (next.has(id)) next.delete(id);
@@ -119,7 +122,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
     cancelled: "bg-attention-surface text-attention-foreground", http_handoff: "bg-info-surface text-info-foreground",
   };
   const deliveryTone = delivery ? tones[delivery.outcome] : "bg-muted text-foreground";
-  const deliverySelected = Boolean(delivery && (selectedId === -1 || !trace.spans.length));
+  const deliverySelected = Boolean(delivery && selectedId === -1);
   const marker = delivery ? markerPosition(delivery.end_us, scale) : undefined;
   const deliveryText = delivery && deliveryDescription(record.proto, delivery.outcome);
   const answer = record.decision === "allow" && record.rcode === "NOERROR" && record.answers[0];
@@ -145,17 +148,15 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
             <div className="waterfall-group">{heading}
               {heading === "Inline lookup providers" && <span className="waterfall-meta font-normal">Edge waits for these checks</span>}
             </div>
-            {spans.map(s => {
-              const parent = s.parent == null ? undefined : trace.spans[s.parent];
-              return <SpanRow key={s.id} span={s} nested={Boolean(parent && group(parent) === heading)}
-                hasChildren={children.has(s.id)} collapsed={collapsed.has(s.id)} selected={selected?.id === s.id}
-                onToggle={() => toggle(s.id)} onSelect={() => select(s.id)} scale={scale} marker={marker} />;
-            })}
-            {showDelivery && <button type="button" aria-pressed={deliverySelected} onClick={() => select(-1)}
+            {spans.map(({ span, depth }) =>
+              <SpanRow key={span.id} span={span} depth={depth}
+                hasChildren={children.has(span.id)} collapsed={collapsed.has(span.id)} selected={selected?.id === span.id}
+                onToggle={() => toggle(span.id)} onSelect={() => select(selectedId === span.id ? undefined : span.id)} scale={scale} marker={marker} />)}
+            {showDelivery && <button type="button" aria-pressed={deliverySelected} onClick={() => select(deliverySelected ? undefined : -1)}
               aria-label={`${deliveryTitle} · ${deliveryText} · Elapsed ${time(showDelivery.end_us - showDelivery.start_us)} · Finished +${time(showDelivery.end_us)}`} className="waterfall-row">
               <span className="waterfall-grid">
                 <span className="waterfall-label">{deliveryText}</span>
-                <span aria-hidden="true" className="waterfall-lane"><i className="waterfall-bar text-info" style={segment(showDelivery.start_us, showDelivery.end_us, scale)} /><i className="waterfall-finish" style={marker} /></span>
+                <span aria-hidden="true" className="waterfall-lane"><i className="waterfall-bar waterfall-delivery-bar" style={segment(showDelivery.start_us, showDelivery.end_us, scale)} /><i className="waterfall-finish" style={marker} /></span>
                 <span className="waterfall-value">{time(showDelivery.end_us - showDelivery.start_us)}</span>
               </span>
               <span className="waterfall-grid waterfall-milestone font-semibold">
@@ -166,6 +167,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
             </button>}
           </React.Fragment>;
         })}
+        {!selected && !deliverySelected && (trace.spans.length > 0 || delivery) && <p className="waterfall-hint">Select an operation to inspect its timing and recorded JSON.</p>}
         {delivery && deliverySelected && <div className="waterfall-detail">
           <div><strong>{deliveryText}</strong><p>Start {time(delivery.start_us)} · Finish {time(delivery.end_us)} · Elapsed {time(delivery.end_us - delivery.start_us)}</p></div>
           <TimingJson title={deliveryTitle} value={delivery} />

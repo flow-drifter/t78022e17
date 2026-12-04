@@ -2,7 +2,8 @@
 .waterfall {
   container-type: inline-size;
   --waterfall-label: 33%;
-  --waterfall-value: 5.25rem;
+  --waterfall-value: 6.1rem;
+  --waterfall-toggle: 1.5rem;
 }
 .waterfall-grid {
   display: grid;
@@ -46,9 +47,10 @@
   color: var(--foreground);
 }
 .waterfall-row:hover, .waterfall-row[aria-pressed=true] { background-color: var(--accent); }
+.waterfall-row[aria-pressed=true] { box-shadow: inset 3px 0 var(--primary); }
+.waterfall-operation { position: relative; }
+.waterfall-operation:is([data-parent], [data-nested]) .waterfall-label { padding-left: calc(var(--waterfall-toggle) + var(--waterfall-indent)); }
 .waterfall-row:focus-visible, .waterfall-toggle:focus-visible {
-  position: relative;
-  z-index: 2;
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
@@ -68,7 +70,6 @@
 }
 .waterfall-lane {
   align-self: stretch;
-  overflow: hidden;
   position: relative;
   display: block;
   min-height: 1.8rem;
@@ -85,7 +86,8 @@
   border-radius: 2px;
   background: currentColor;
 }
-.waterfall-cancelled {
+.waterfall-lane[data-untimed] { background: none; box-shadow: none; }
+.waterfall-cancelled, [data-delivery=cancelled] .waterfall-delivery-bar {
   background: transparent;
   border: 1px dashed currentColor;
 }
@@ -102,7 +104,7 @@
 [data-delivery=failed] { --delivery-color: var(--critical-foreground); }
 [data-delivery=cancelled] { --delivery-color: var(--attention-foreground); }
 [data-delivery=http_handoff] { --delivery-color: var(--info-foreground); }
-.waterfall-finish, .waterfall-milestone { color: var(--delivery-color); }
+.waterfall-finish, .waterfall-milestone, .waterfall-delivery-bar { color: var(--delivery-color); }
 .waterfall-diamond {
   position: absolute;
   top: 50%;
@@ -115,15 +117,17 @@
 .waterfall-toggle {
   position: absolute;
   z-index: 1;
-  inset-inline-start: 0;
+  inset-inline-start: var(--waterfall-indent);
   top: 50%;
   transform: translateY(-50%);
-  width: 24px;
-  height: 24px;
+  width: var(--waterfall-toggle);
+  height: var(--waterfall-toggle);
   display: grid;
   place-items: center;
   cursor: pointer;
 }
+.waterfall-hint { margin: .4rem .5rem 0; font-size: .75rem; color: var(--muted-foreground); }
+.waterfall-milestone { border-top: 1px solid var(--border); }
 .waterfall-detail {
   display: flex;
   align-items: center;
@@ -135,8 +139,12 @@
   border-top: 1px solid var(--border);
   font-size: .8rem;
 }
-@container (max-width: 620px) {
-  .waterfall-grid { grid-template-columns: minmax(0, 36%) minmax(0, 1fr) 4.2rem; }
+@media (pointer: coarse) {
+  .waterfall { --waterfall-toggle: 2.25rem; }
+  .waterfall-operation[data-parent] .waterfall-label { min-height: var(--waterfall-toggle); }
+}
+@container (max-width: 520px) {
+  .waterfall-grid { grid-template-columns: minmax(0, 36%) minmax(0, 1fr) var(--waterfall-value); }
   .waterfall-label > .waterfall-meta { display: block; margin-inline-start: 0; }
   .waterfall-ticks > :nth-child(even) { display: none; }
 }
@@ -146,10 +154,14 @@
   .waterfall-label > .waterfall-meta { display: inline; margin-inline-start: .4rem; }
   .waterfall-value { grid-column: 2; grid-row: 1; }
   .waterfall-lane, .waterfall-ticks { grid-column: 1 / -1; grid-row: 2; }
-  .waterfall-lane { min-height: .95rem; }
+  .waterfall-lane { min-height: 1.15rem; }
   .waterfall-axis { row-gap: .5rem; padding-block: .5rem; }
   .waterfall-axis > :last-child { grid-column: 2; grid-row: 1; }
   .waterfall-ticks > :nth-child(even) { display: inline; }
   .waterfall-ticks { margin-bottom: .1rem; }
   .waterfall-toggle { top: 0; transform: none; }
+}
+
+@container (max-width: 315px) {
+  .waterfall-ticks > :nth-child(even) { display: none; }
 }

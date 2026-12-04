@@ -447,7 +447,7 @@ describe("a record (GET logs/{id})", () => {
     const waterfall = within(heading.closest("section")!);
     expect(waterfall.getByText(/Partial trace/)).toBeInTheDocument();
     expect(waterfall.getByRole("button", { name: /^Query filter/ })).toBeInTheDocument();
-    expect(waterfall.getByRole("button", { name: /Firewall.*ack timeout/ })).toBeInTheDocument();
+    expect(waterfall.getByRole("button", { name: /Firewall ack timeout/ })).toBeInTheDocument();
     await user.click(waterfall.getByRole("button", { name: /Collapse Query filter/ }));
     expect(waterfall.queryByRole("button", { name: /Lookup provider/ })).toBeNull();
     await user.click(waterfall.getByRole("button", { name: /Collapse DNS resolution/ }));
@@ -551,7 +551,9 @@ describe("a record (GET logs/{id})", () => {
     renderApp(`/queries/${recordId(3)}`);
     expect(await screen.findByRole("button", {name: "Answer sent by Edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs"}, T)).toBeInTheDocument();
     expect(screen.getByText("Since Edge request start")).toBeInTheDocument();
-    expect(screen.getByRole("button", {name: "Answer sent by Edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs"})).toHaveAttribute("aria-pressed", "true");
+    const delivery = screen.getByRole("button", {name: /UDP socket accepted/});
+    await userEvent.click(delivery);
+    expect(delivery).toHaveAttribute("aria-pressed", "true");
     const core = within(screen.getByRole("heading", {name: "Async lookup waterfall"}).closest("section")!);
     expect(core.getByRole("button", {name: /reputation.*shared lookup.*24 ms before lookup.*65 ms provider lookup.*89 ms/})).toBeInTheDocument();
     expect(core.getByRole("button", {name: /category.*Awaiting completion/})).toBeInTheDocument();
