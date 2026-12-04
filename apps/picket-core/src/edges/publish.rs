@@ -754,7 +754,6 @@ impl Publisher {
             changed.push(cand);
         }
         over_budget_alerts(state, budgets).await?;
-        retire_requests(state, retire).await?;
         for p in &rebase_sets {
             crate::lookups::verdict_sets::request_base(state, p);
         }
@@ -785,6 +784,9 @@ impl Publisher {
         if !changed.is_empty() {
             self.publish(state, changed).await?;
         }
+        // After the manifests that leave them out are swapped in: a request reads as retired
+        // only once no manifest core serves carries it any more.
+        retire_requests(state, retire).await?;
         failed.map_or(Ok(()), Err)
     }
 
