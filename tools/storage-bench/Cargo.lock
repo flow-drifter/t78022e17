@@ -2203,6 +2203,7 @@ dependencies = [
  "percent-encoding",
  "picket-api",
  "picket-lookup",
+ "picket-proxy",
  "picket-rules",
  "picket-schedule",
  "rand 0.10.4",
@@ -2264,6 +2265,16 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "picket-proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "percent-encoding",
+ "reqwest",
+ "tokio",
 ]
 
 [[package]]

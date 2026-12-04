@@ -1905,6 +1905,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/proxies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List proxies */
+        get: operations["listProxies"];
+        put?: never;
+        /** Create one of the proxies */
+        post: operations["createProxies"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/proxies/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one of the proxies */
+        get: operations["getProxies"];
+        /** Replace one of the proxies */
+        put: operations["putProxies"];
+        post?: never;
+        /** Delete one of the proxies */
+        delete: operations["deleteProxies"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/query-summary": {
         parameters: {
             query?: never;
@@ -3332,6 +3369,8 @@ export interface components {
             lookup_providers?: components["schemas"]["LookupProviderDef"][];
             /** @default [] */
             profiles?: components["schemas"]["ProfileDef"][];
+            /** @default [] */
+            proxies?: components["schemas"]["ProxyDef"][];
             /**
              * @description Secrets by name only. On restore a name may carry a `value`; one without keeps the stored
              *     value of that secret.
@@ -4248,7 +4287,7 @@ export interface components {
          * @description The kinds of entity the UI API edits generically.
          * @enum {string}
          */
-        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
         /**
          * @description One entry of the feed's accepted version (storage.md §3 `feed_entries`): as its latest applied
          *     run left it, never an unfinished run's (#185).
@@ -4544,6 +4583,7 @@ export interface components {
              *       "listeners": [],
              *       "lookup_providers": [],
              *       "profiles": [],
+             *       "proxies": [],
              *       "secrets": [],
              *       "settings": {},
              *       "upstream_groups": [],
@@ -4799,6 +4839,8 @@ export interface components {
             module?: string;
             /** @default  */
             name?: string;
+            /** @description Shared SOCKS5 route for downloads and SQS operations. Omit for direct HTTPS. */
+            proxy?: string | null;
             /**
              * @description System providers can be edited but not deleted (read-only).
              * @default false
@@ -7371,6 +7413,27 @@ export interface components {
         /** @description A page of ProviderStatus items (cursor pagination). */
         ProviderStatusPage: {
             items: components["schemas"]["ProviderStatus"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor: string | null;
+        };
+        ProxyAuth: {
+            /** @description A named secret reference for the proxy password, in the form `${secret:name}`. */
+            password_secret: string;
+            /** @description A named secret reference for the proxy username, in the form `${secret:name}`. */
+            username_secret: string;
+        };
+        /** @description A named SOCKS5 CONNECT route. A literal address bootstraps without DNS. */
+        ProxyDef: {
+            /** @description Numeric IPv4 or bracketed IPv6 address and TCP port. */
+            address: string;
+            /** @description Omit for an unauthenticated SOCKS5 server. */
+            authentication?: components["schemas"]["ProxyAuth"] | null;
+            id: string;
+            name: string;
+        };
+        /** @description A page of ProxyDef items (cursor pagination). */
+        ProxyDefPage: {
+            items: components["schemas"]["ProxyDef"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
@@ -15143,6 +15206,181 @@ export interface operations {
             };
         };
     };
+    listProxies: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+                /** @description Items per page (default 100, 1 to 500; else 400). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyDefPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    createProxies: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getProxies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyDef"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    putProxies: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteProxies: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     getQuerySummary: {
         parameters: {
             query?: {
@@ -15271,7 +15509,7 @@ export interface operations {
                  * @description The entity kind (`bundle`, `profile`, `lookup_provider`, …; `settings` with id
                  *     `settings`).
                  */
-                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
             };
             header?: never;
             path?: never;

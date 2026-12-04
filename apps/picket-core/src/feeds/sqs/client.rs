@@ -30,11 +30,17 @@ const RECEIVE_REPLY_LIMIT: usize = (6 * MAX_RECEIVE_MESSAGES as usize + 1) << 20
 const MAX_MESSAGE_ID: usize = 1024;
 const MAX_RECEIPT_HANDLE: usize = 8192;
 
-/// One client per task. Each request reads the current secret values and resolver settings.
-pub(super) fn client(state: &SharedState, region: String, trigger: Trigger) -> Option<aws_sdk_sqs::Client> {
+/// One client per task. Each operation reads the provider's route and current credentials.
+pub(super) fn client(
+    state: &SharedState,
+    provider: &str,
+    region: String,
+    trigger: Trigger,
+) -> Option<aws_sdk_sqs::Client> {
     let endpoint = url::Url::parse(&format!("https://sqs.{region}.amazonaws.com/")).ok()?;
     let connector = SharedHttpConnector::new(Transport {
         state: state.clone(),
+        provider: provider.to_owned(),
         endpoint: endpoint.clone(),
     });
     let state = state.clone();
@@ -62,6 +68,7 @@ pub(super) fn client(state: &SharedState, region: String, trigger: Trigger) -> O
 
 #[derive(Clone)]
 struct Transport {
+    provider: String,
     state: SharedState,
     endpoint: url::Url,
 }
@@ -109,8 +116,13 @@ impl Transport {
         let http = self
             .state
             .feeds
-            .http(&self.state.settings().resolver)
-            .map_err(|_| HttpError::Refused("cannot build the SQS HTTP client".into()))?;
+            .provider_http(
+                &self.state,
+                &self.provider,
+                crate::feeds::proxy::Selection::Current,
+            )
+            .await
+            .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))?;
         let mut resp = http.send_with_redirect_limit(req, 0).await?;
         let mut out = http::Response::new(());
         *out.status_mut() = resp.status;

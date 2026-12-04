@@ -1,0 +1,51 @@
+import { expect, it } from "vitest";
+import { screen, within, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { entityStore } from "@/test/helpers";
+import { mockApi } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
+
+it("creates, edits and removes an unused proxy through the management page", async () => {
+  const user = userEvent.setup();
+  const store = entityStore("proxies", []);
+  mockApi(store.routes);
+  renderApp("/proxies");
+  await user.click(await screen.findByRole("button", { name: "New proxy" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText(/^Name/), "Feed relay");
+  await user.type(dialog.getByLabelText(/^Proxy address/), "192.0.2.18:1080");
+  await user.click(dialog.getByRole("button", { name: "Create proxy" }));
+  expect(await screen.findByText("192.0.2.18:1080")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  const address = within(screen.getByRole("dialog")).getByLabelText(/^Proxy address/);
+  await user.clear(address);
+  await user.type(address, "192.0.2.19:1080");
+  await user.click(screen.getByRole("button", { name: "Save proxy" }));
+  expect(await screen.findByText("192.0.2.19:1080")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Delete" }));
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete proxy" }));
+  await waitFor(() => expect(store.list()).toHaveLength(0));
+});
+
+it("searches routes and creates one without submitting the provider form", async () => {
+  const user = userEvent.setup();
+  const routes = entityStore("proxies", [{ id: "west", name: "West egress", address: "192.0.2.12:1080" }]);
+  const { calls } = mockApi(routes.routes);
+  renderApp("/new/feed-provider?start=module");
+  await user.click(await screen.findByRole("button", { name: "Outbound route" }));
+  const picker = within(screen.getByRole("dialog"));
+  await user.type(picker.getByLabelText("Search proxies"), "direct");
+  expect(picker.getByRole("button", { name: "Direct connection" })).toBeVisible();
+  await user.clear(picker.getByLabelText("Search proxies"));
+  await user.type(picker.getByLabelText("Search proxies"), "west");
+  await user.click(picker.getByRole("button", { name: /West egress/ }));
+  expect(screen.getByRole("button", { name: "Outbound route" })).toHaveTextContent("West egress");
+  await user.click(screen.getByRole("button", { name: "Outbound route" }));
+  await user.click(screen.getByRole("button", { name: "New proxy" }));
+  const editor = within(screen.getByRole("dialog"));
+  await user.type(editor.getByLabelText(/^Name/), "New route");
+  await user.type(editor.getByLabelText(/^Proxy address/), "192.0.2.21:1080");
+  await user.click(editor.getByRole("button", { name: "Create proxy" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Outbound route" })).toHaveTextContent("New route"));
+  expect(calls.some((c) => c.method === "POST" && c.path === "/feed-providers")).toBe(false);
+});

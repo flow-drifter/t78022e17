@@ -1,0 +1,19 @@
+[package]
+name = "picket-proxy"
+description = "Explicit SOCKS5 routes for Picket's outbound connections"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+percent-encoding = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["socks"], optional = true }
+tokio.workspace = true
+
+[features]
+http-client = ["dep:percent-encoding", "dep:reqwest"]

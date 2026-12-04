@@ -168,6 +168,26 @@ pub fn edges(m: &Model) -> Vec<Edge> {
             }
         }
     }
+    for (id, proxy) in &m.proxies {
+        if let Some(auth) = &proxy.authentication {
+            push(
+                K::Proxy,
+                id,
+                "authentication.username_secret",
+                "credential",
+                K::Secret,
+                &auth.username_secret,
+            );
+            push(
+                K::Proxy,
+                id,
+                "authentication.password_secret",
+                "credential",
+                K::Secret,
+                &auth.password_secret,
+            );
+        }
+    }
     for (id, g) in &m.upstream_groups {
         for u in &g.upstreams {
             push(K::UpstreamGroup, id, "upstreams", "member", K::Upstream, u);
@@ -184,6 +204,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         );
     }
     for (id, p) in &m.feed_providers {
+        if let Some(proxy) = &p.proxy {
+            push(K::FeedProvider, id, "proxy", "proxy", K::Proxy, proxy);
+        }
         for (i, f) in p.files.iter().enumerate() {
             let safety_check_against = f
                 .feed
@@ -261,6 +284,7 @@ pub fn name_of(m: &Model, kind: EntityKind, id: &str) -> Option<String> {
         K::Client => m.clients.iter().find(|c| c.name == id).map(|c| c.name.clone()),
         K::Profile => m.profiles.get(id).map(|e| e.name.clone()),
         K::Upstream => m.upstreams.get(id).map(|e| e.name.clone()),
+        K::Proxy => m.proxies.get(id).map(|p| p.name.clone()),
         K::UpstreamGroup => m.upstream_groups.get(id).map(|e| e.name.clone()),
         K::ForwardZone => m.forward_zones.get(id).map(|e| e.zone.clone()),
         K::FeedProvider => m.feed_providers.get(id).map(|e| e.name.clone()),

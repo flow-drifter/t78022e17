@@ -2303,7 +2303,22 @@ async fn add_by_url(
                 .any(|p| p.config.get("branch").and_then(Value::as_str).is_none())
                 && u.branch.is_some();
             let default_branch = if needs_default || (u.branch.is_none() && !same_repo.is_empty()) {
-                let http = s.feeds.http(&s.settings().resolver)?;
+                // The matching repository may only be reachable through a provider's route.
+                // Do not discover its branch through a different route when the choice is ambiguous.
+                let candidate = same_repo[0];
+                if same_repo.iter().any(|p| p.proxy != candidate.proxy) {
+                    return Err(ApiError::unprocessable(
+                        "This repository has providers with different outbound routes. Add the file from the intended provider.",
+                    ));
+                }
+                let http = s
+                    .feeds
+                    .provider_http(
+                        &s,
+                        &candidate.id,
+                        super::proxy::Selection::Check(&candidate.proxy),
+                    )
+                    .await?;
                 Some(
                     crate::modules::download::github::default_branch(&http, &u.owner, &u.repo, None)
                         .await

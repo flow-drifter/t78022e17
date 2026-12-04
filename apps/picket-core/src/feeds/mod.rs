@@ -75,6 +75,7 @@ pub mod metrics;
 pub mod misp;
 pub mod pending;
 pub mod presets;
+mod proxy;
 pub mod purge;
 pub mod rebuild;
 pub mod restore;
@@ -279,8 +280,9 @@ struct ProviderRt {
     setup_failures: u32,
     /// Loaded from the stored state at start, before the first reload gave it its definition.
     restored: bool,
-    /// The provider's source generation as the runtime last loaded it: another one with the
-    /// same config means the provider was deleted and created again between two reloads.
+    /// Stable across edits, including an indirect edit to a selected proxy.
+    creation_gen: Option<i64>,
+    proxy_gen: i64,
     source_gen: Option<i64>,
     /// Monotonic incarnation ID minted when a provider runtime is created or recreated, so a
     /// `trigger_edited` commit distinguishes delete/recreate from non-trigger reload edits.
@@ -446,6 +448,7 @@ pub struct Feeds {
     http_opts: HttpOptions,
     transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
     http: Mutex<Option<(Option<ResolverUpstream>, Http)>>,
+    proxied_http: Mutex<HashMap<String, (crate::modules::download::client::Socks5, Http)>>,
     inner: Mutex<Inner>,
     pub(crate) claims: Arc<crate::queues::Claims<String>>,
     checked: Notify,
@@ -511,6 +514,7 @@ impl Feeds {
             http_opts,
             transport,
             http: Mutex::new(None),
+            proxied_http: Mutex::default(),
             inner: Mutex::new(Inner::default()),
             claims: Default::default(),
             checked: Notify::new(),
@@ -2004,6 +2008,14 @@ impl Feeds {
         };
         #[cfg(feature = "testkit")]
         self.sqs.checkpoint(sqs::PausePoint::ReloadRead).await;
+        if let Ok(mut pool) = self.proxied_http.lock() {
+            pool.retain(|id, _| {
+                model
+                    .feed_providers
+                    .get(id)
+                    .is_some_and(|p| p.enabled && p.proxy.is_some())
+            });
+        }
         // Deleted feeds' data to retire (written with each deletion): the feed id is taken for
         // the purge in the same step that loads a feed created again with that id, so the new
         // feed's first check can't start before the purge is done.
@@ -2019,12 +2031,14 @@ impl Feeds {
                 tracing::warn!(error = %format!("{e:#}"), "cannot close the deleted feeds' stores yet");
             }
         }
-        let gens: HashMap<String, Option<i64>> = state
+        let gens: HashMap<String, (Option<i64>, Option<i64>, i64)> = state
             .db
             .read(|c| {
-                let mut st = c.prepare("SELECT provider_id, source_gen FROM feed_provider_state")?;
+                let mut st = c.prepare(
+                    "SELECT provider_id, creation_gen, source_gen, proxy_gen FROM feed_provider_state",
+                )?;
                 let v = st
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?
+                    .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
                     .collect::<rusqlite::Result<HashMap<_, _>>>()?;
                 Ok::<_, anyhow::Error>(v)
             })
@@ -2073,13 +2087,16 @@ impl Feeds {
             };
             for (id, def) in &model.feed_providers {
                 let p = i.providers.entry(id.clone()).or_default();
-                let sgen = gens.get(id).copied().flatten();
-                let recreated = p.def.as_ref().is_some_and(|old| {
-                    old.module == def.module
-                        && old.config == def.config
-                        && p.source_gen.is_some()
-                        && p.source_gen != sgen
-                });
+                let (creation, sgen, proxy_gen) = gens.get(id).copied().unwrap_or_default();
+                if p.proxy_gen != proxy_gen
+                    && let Ok(mut pool) = self.proxied_http.lock()
+                {
+                    pool.remove(id);
+                }
+                p.proxy_gen = proxy_gen;
+                let recreated = p.creation_gen.is_some() && creation.is_some() && p.creation_gen != creation;
+                let source_changed = p.source_gen.is_some() && sgen.is_some() && p.source_gen != sgen;
+                p.creation_gen = creation;
                 p.source_gen = sgen;
                 if recreated {
                     // Deleted and created again between two reloads: a new provider.
@@ -2111,7 +2128,11 @@ impl Feeds {
                     }
                     Some(old) => {
                         let mut edit = false;
-                        if old.module != def.module || old.config != def.config {
+                        if source_changed
+                            || old.module != def.module
+                            || old.config != def.config
+                            || old.proxy != def.proxy
+                        {
                             edit = true;
                             p.last_check = None;
                             if key(&old) != key(def) {

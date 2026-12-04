@@ -97,6 +97,7 @@ pub enum PausePoint {
     ReloadWaiting,
     TaskEnding,
     TaskExited,
+    BeforeDelete,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,
@@ -109,9 +110,17 @@ type Pause = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+/// A route revision wakes an affected poller even during receive backoff. An external
+/// secret source is re-read for every network operation independently of this revision.
+#[derive(PartialEq)]
+struct PollSelection {
+    trigger: Trigger,
+    proxy_revision: Option<(Option<i64>, i64)>,
+}
+
 /// One provider's long-poll task.
 struct Task {
-    trigger: Trigger,
+    selection: PollSelection,
     cancel: CancellationToken,
     generation: u64,
     handle: tokio::task::JoinHandle<()>,
@@ -199,15 +208,22 @@ pub async fn sync(state: &SharedState) {
     let lock = tasks.observe_lock(lock, PausePoint::SyncWaiting);
     let mut m = lock.await;
     // The feeds lock is taken inside the task map's; nothing takes them the other way round.
-    let wanted: HashMap<String, Trigger> = state
+    let wanted: HashMap<_, _> = state
         .feeds
         .with(|i| {
             i.providers
                 .iter()
                 .filter_map(|(id, p)| {
                     let d = p.def.as_ref()?;
-                    (d.enabled && matches!(d.trigger, Trigger::Sqs { .. }))
-                        .then(|| (id.clone(), d.trigger.clone()))
+                    (d.enabled && matches!(d.trigger, Trigger::Sqs { .. })).then(|| {
+                        (
+                            id.clone(),
+                            PollSelection {
+                                trigger: d.trigger.clone(),
+                                proxy_revision: d.proxy.as_ref().map(|_| (p.creation_gen, p.proxy_gen)),
+                            },
+                        )
+                    })
                 })
                 .collect()
         })
@@ -216,13 +232,13 @@ pub async fn sync(state: &SharedState) {
     tasks.checkpoint(PausePoint::SyncRead).await;
     m.retain(|id, t| {
         // A task that ended by itself is started again below while it is wanted.
-        let keep = wanted.get(id) == Some(&t.trigger) && !t.handle.is_finished();
+        let keep = wanted.get(id) == Some(&t.selection) && !t.handle.is_finished();
         if !keep {
             t.cancel.cancel();
         }
         keep
     });
-    for (id, t) in wanted {
+    for (id, selection) in wanted {
         if m.contains_key(&id) {
             continue;
         }
@@ -232,11 +248,17 @@ pub async fn sync(state: &SharedState) {
             .sqs
             .next_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let handle = spawn_poller(state.clone(), id.clone(), t.clone(), cancel.clone(), generation);
+        let handle = spawn_poller(
+            state.clone(),
+            id.clone(),
+            selection.trigger.clone(),
+            cancel.clone(),
+            generation,
+        );
         m.insert(
             id,
             Task {
-                trigger: t,
+                selection,
                 cancel,
                 generation,
                 handle,
@@ -471,6 +493,8 @@ async fn delete_messages(
     tried: &[MessageIds],
     client: &aws_sdk_sqs::Client,
 ) -> Recorded {
+    #[cfg(feature = "testkit")]
+    state.feeds.sqs.checkpoint(PausePoint::BeforeDelete).await;
     let Some(round) = cancel
         .run_until_cancelled(client::delete_all(client, queue, tried))
         .await
@@ -732,7 +756,7 @@ async fn poll(state: SharedState, provider: String, t: Trigger, cancel: Cancella
     let Some((region, _, _)) = crate::config::validate::parse_queue_url(queue_url) else {
         return false;
     };
-    let Some(client) = client::client(&state, region, t.clone()) else {
+    let Some(client) = client::client(&state, &provider, region, t.clone()) else {
         return false;
     };
     let mut failures = 0u32;

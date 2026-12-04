@@ -26,6 +26,8 @@ use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use url::Url;
 
+pub use picket_proxy::Socks5;
+
 /// Client settings. Tests add a root and map host names to a local server; production uses
 /// the defaults.
 #[derive(Clone, Debug)]
@@ -45,6 +47,8 @@ pub struct HttpOptions {
     /// Port paired with IPs returned by the configured DNS server in loopback integration tests.
     #[cfg(feature = "testkit")]
     pub test_dns_port: u16,
+    /// Explicit SOCKS5 route, with destination names resolved by the proxy.
+    pub proxy: Option<Socks5>,
     /// Core's resolver: `None` for the host's.
     pub resolver: Option<crate::client::resolver::ResolverUpstream>,
 }
@@ -64,6 +68,7 @@ impl Default for HttpOptions {
             resolve: vec![],
             #[cfg(feature = "testkit")]
             test_dns_port: 0,
+            proxy: None,
             resolver: None,
         }
     }
@@ -103,7 +108,10 @@ impl HttpError {
             src = s.source();
             depth += 1;
         }
-        Self::Transport(crate::sanitize_for_message(&msg, 400))
+        Self::Transport(crate::sanitize_for_message(
+            &picket_lookup::secrets::redact_resolved(&msg),
+            400,
+        ))
     }
 }
 
@@ -326,6 +334,9 @@ pub fn user_agent() -> String {
 
 impl Http {
     pub fn new(opts: HttpOptions) -> anyhow::Result<Self> {
+        if opts.proxy.is_some() {
+            return Self::with_route(opts, None, None);
+        }
         let resolver = opts
             .resolver
             .as_ref()
@@ -372,14 +383,18 @@ impl Http {
             .connect_timeout(opts.connect_timeout)
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(4);
-        for (host, addr) in &opts.resolve {
-            b = b.resolve(host, *addr);
-        }
-        if let Some(resolver) = resolver {
-            b = b.dns_resolver(resolver);
-        }
-        if let Some(proxy) = proxy {
-            b = b.proxy(proxy);
+        if let Some(route) = &opts.proxy {
+            b = route.configure_http(b)?;
+        } else {
+            for (host, addr) in &opts.resolve {
+                b = b.resolve(host, *addr);
+            }
+            if let Some(resolver) = resolver {
+                b = b.dns_resolver(resolver);
+            }
+            if let Some(proxy) = proxy {
+                b = b.proxy(proxy);
+            }
         }
         Ok(Self {
             client: b.build()?,
@@ -413,6 +428,11 @@ impl Http {
         loop {
             if url.scheme() != "https" {
                 return Err(HttpError::Refused("downloads are HTTPS only".into()));
+            }
+            if let Some(route) = &self.opts.proxy {
+                route
+                    .validate_http_destination(&url)
+                    .map_err(|e| HttpError::Refused(e.to_string()))?;
             }
             let mut rb = self.client.request(method.clone(), url.clone());
             for h in &req.headers {

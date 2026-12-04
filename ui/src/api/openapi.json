@@ -2793,6 +2793,13 @@
             },
             "type": "array"
           },
+          "proxies": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ProxyDef"
+            },
+            "type": "array"
+          },
           "secrets": {
             "default": [],
             "description": "Secrets by name only. On restore a name may carry a `value`; one without keeps the stored\nvalue of that secret.",
@@ -4745,6 +4752,7 @@
           "profile",
           "upstream",
           "upstream_group",
+          "proxy",
           "forward_zone",
           "feed_provider",
           "feed",
@@ -5488,6 +5496,7 @@
               "listeners": [],
               "lookup_providers": [],
               "profiles": [],
+              "proxies": [],
               "secrets": [],
               "settings": {},
               "upstream_groups": [],
@@ -5926,6 +5935,13 @@
           "name": {
             "default": "",
             "type": "string"
+          },
+          "proxy": {
+            "description": "Shared SOCKS5 route for downloads and SQS operations. Omit for direct HTTPS.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "system": {
             "default": false,
@@ -13405,6 +13421,80 @@
           "items": {
             "items": {
               "$ref": "#/components/schemas/ProviderStatus"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "ProxyAuth": {
+        "additionalProperties": false,
+        "properties": {
+          "password_secret": {
+            "description": "A named secret reference for the proxy password, in the form `${secret:name}`.",
+            "type": "string"
+          },
+          "username_secret": {
+            "description": "A named secret reference for the proxy username, in the form `${secret:name}`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username_secret",
+          "password_secret"
+        ],
+        "type": "object"
+      },
+      "ProxyDef": {
+        "additionalProperties": false,
+        "description": "A named SOCKS5 CONNECT route. A literal address bootstraps without DNS.",
+        "properties": {
+          "address": {
+            "description": "Numeric IPv4 or bracketed IPv6 address and TCP port.",
+            "type": "string"
+          },
+          "authentication": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProxyAuth"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Omit for an unauthenticated SOCKS5 server."
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "address"
+        ],
+        "type": "object"
+      },
+      "ProxyDefPage": {
+        "description": "A page of ProxyDef items (cursor pagination).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProxyDef"
             },
             "type": "array"
           },
@@ -28361,6 +28451,283 @@
         ]
       }
     },
+    "/api/ui/v1/proxies": {
+      "get": {
+        "operationId": "listProxies",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyDefPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List proxies",
+        "tags": [
+          "proxies"
+        ]
+      },
+      "post": {
+        "operationId": "createProxies",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProxyDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Create one of the proxies",
+        "tags": [
+          "proxies"
+        ]
+      }
+    },
+    "/api/ui/v1/proxies/{id}": {
+      "delete": {
+        "operationId": "deleteProxies",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Delete one of the proxies",
+        "tags": [
+          "proxies"
+        ]
+      },
+      "get": {
+        "operationId": "getProxies",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyDef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get one of the proxies",
+        "tags": [
+          "proxies"
+        ]
+      },
+      "put": {
+        "operationId": "putProxies",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProxyDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Replace one of the proxies",
+        "tags": [
+          "proxies"
+        ]
+      }
+    },
     "/api/ui/v1/query-summary": {
       "get": {
         "operationId": "getQuerySummary",
@@ -28595,6 +28962,7 @@
                 "profile",
                 "upstream",
                 "upstream_group",
+                "proxy",
                 "forward_zone",
                 "feed_provider",
                 "feed",

@@ -2653,6 +2653,10 @@
   },
   "upstream_group": "cloudflare"
  },
+ "/proxies": {
+  "items": [],
+  "next_cursor": null
+ },
  "/secrets": {
   "items": [],
   "next_cursor": null

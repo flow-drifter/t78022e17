@@ -20,6 +20,7 @@ import type { ListsFormApi } from "@/features/lists/entity-form";
 import { NameIdFields } from "@/features/lists/id-field";
 import { Setting } from "@/features/lists/settings";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
+import { ProxyPicker } from "@/features/proxies/proxy-picker";
 import { WithSecretPicker } from "@/features/secrets/secret-picker";
 import { EXCLUDE_CAP, moduleFacts } from "./data";
 
@@ -32,6 +33,7 @@ export const PROVIDER_LABELS: Record<string, string> = {
   module: "Download module",
   config: "The module's settings",
   trigger: "When it is checked",
+  proxy: "Outbound route",
   files: "Files taken",
   exclude: "Files excluded",
 };
@@ -132,6 +134,9 @@ export function ProviderBasics({ api }: { api: ProviderForm }) {
       ) : (
         <Setting api={api} spec={{ path: "name", label: "Name", own: true, help: "What people call the provider. Its id never changes.", control: { kind: "text" } }} />
       )}
+      <Field {...api.field("proxy")} label="Outbound route" help="Applies to downloads and SQS receives and deletes. A selected proxy resolves destination names.">
+        {(control) => <ProxyPicker {...control} value={api.v.proxy} onChange={(proxy) => api.set("proxy", proxy)} />}
+      </Field>
       <Setting
         api={api}
         spec={{

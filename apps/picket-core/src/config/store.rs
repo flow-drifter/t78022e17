@@ -181,6 +181,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         )?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamDef {
+                proxy: DirectConnection,
                 id: r.get(0)?,
                 name: r.get(1)?,
                 protocol: parse_enum(&r.get::<_, String>(2)?),
@@ -201,11 +202,19 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         }
     }
 
+    if want(EntityKind::Proxy) {
+        let mut st = conn.prepare("SELECT body_json FROM proxies")?;
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            let p: ProxyDef = serde_json::from_str(&row?)?;
+            m.proxies.insert(p.id.clone(), p);
+        }
+    }
     if want(EntityKind::UpstreamGroup) {
         let mut st =
             conn.prepare("SELECT id, name, strategy, optimistic, members_json FROM upstream_groups")?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamGroupDef {
+                proxy: DirectConnection,
                 id: r.get(0)?,
                 name: r.get(1)?,
                 strategy: parse_enum(&r.get::<_, String>(2)?),
@@ -242,7 +251,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut st = conn.prepare(
-            "SELECT id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json
+            "SELECT id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id
              FROM feed_providers",
         )?;
         let rows = st.query_map([], |r| {
@@ -257,6 +266,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 trigger: json("feed provider trigger", r.get(6)?),
                 files: json("feed provider files", r.get(7)?),
                 exclude: json("feed provider exclude", r.get(8)?),
+                proxy: r.get(9)?,
             })
         })?;
         for p in rows {
@@ -362,6 +372,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             settings.breaker = json("provider breaker", r.get(12)?);
             settings.after_answer_max_attempts = u32::try_from(r.get::<_, i64>(13)?).unwrap_or(5);
             Ok(LookupProviderDef {
+                proxy: DirectConnection,
                 id: r.get(0)?,
                 name: r.get(1)?,
                 module: r.get(2)?,
@@ -508,6 +519,15 @@ pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
     Ok(())
 }
 
+pub fn write_proxy(tx: &Transaction<'_>, p: &ProxyDef) -> Result<()> {
+    tx.execute(
+        "INSERT INTO proxies(id, body_json) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET body_json = excluded.body_json",
+        params![p.id, to_json(p)?],
+    )?;
+    Ok(())
+}
+
 pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
     tx.execute(
         "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -558,11 +578,11 @@ pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
 
 pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<()> {
     tx.execute(
-        "INSERT INTO feed_providers(id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO feed_providers(id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled, module = excluded.module,
             config_json = excluded.config_json, trigger_json = excluded.trigger_json, files_json = excluded.files_json,
-            exclude_json = excluded.exclude_json",
+            exclude_json = excluded.exclude_json, proxy_id = excluded.proxy_id",
         params![
             p.id,
             p.name,
@@ -572,7 +592,8 @@ pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<
             to_json(&p.config)?,
             to_json(&p.trigger)?,
             to_json(&p.files)?,
-            to_json(&p.exclude)?
+            to_json(&p.exclude)?,
+            p.proxy
         ],
     )?;
     tx.execute(
@@ -729,6 +750,9 @@ fn delete_rows(tx: &Transaction<'_>, kind: EntityKind, id: &str) -> Result<()> {
         }
         EntityKind::Upstream => {
             tx.execute("DELETE FROM upstreams WHERE id = ?1", [id])?;
+        }
+        EntityKind::Proxy => {
+            tx.execute("DELETE FROM proxies WHERE id = ?1", [id])?;
         }
         EntityKind::UpstreamGroup => {
             tx.execute("DELETE FROM upstream_groups WHERE id = ?1", [id])?;
@@ -992,6 +1016,20 @@ pub fn apply_selected(
             }
             if before.entity_value(kind, &id).is_none() {
                 return Err(CoreError::NotFound(format!("no {} {id:?}", kind.as_str())));
+            }
+            if kind == EntityKind::Proxy {
+                let users: Vec<_> = before
+                    .feed_providers
+                    .values()
+                    .filter(|p| p.proxy.as_deref() == Some(id.as_str()))
+                    .map(|p| p.id.as_str())
+                    .collect();
+                if !users.is_empty() {
+                    return Err(CoreError::Conflict(format!(
+                        "proxy {id:?} is used by feed providers {}",
+                        users.join(", ")
+                    )));
+                }
             }
             if kind == EntityKind::FeedProvider {
                 // providers.md §2: a provider can't be deleted while a feed uses it.
@@ -1260,6 +1298,7 @@ fn remove(m: &mut Model, kind: EntityKind, id: &str) {
         EntityKind::Client => m.clients.retain(|c| c.name != id),
         EntityKind::Profile => drop(m.profiles.remove(id)),
         EntityKind::Upstream => drop(m.upstreams.remove(id)),
+        EntityKind::Proxy => drop(m.proxies.remove(id)),
         EntityKind::UpstreamGroup => drop(m.upstream_groups.remove(id)),
         EntityKind::ForwardZone => drop(m.forward_zones.remove(id)),
         EntityKind::FeedProvider => drop(m.feed_providers.remove(id)),
@@ -1357,6 +1396,16 @@ fn insert(
             let mut u: UpstreamDef = parse(kind, body)?;
             let id = resolve_id!(u, id);
             m.upstreams.insert(id.clone(), u);
+            id
+        }
+        EntityKind::Proxy => {
+            let mut body = body;
+            if let (Some(id), Some(fields)) = (path_id, body.as_object_mut()) {
+                fields.entry("id").or_insert_with(|| Value::String(id.into()));
+            }
+            let mut p: ProxyDef = parse(kind, body)?;
+            let id = resolve_id!(p, id);
+            m.proxies.insert(id.clone(), p);
             id
         }
         EntityKind::UpstreamGroup => {
@@ -1482,6 +1531,17 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
         }
         EntityKind::Profile => write_profile(tx, &after.profiles[id])?,
         EntityKind::Upstream => write_upstream(tx, &after.upstreams[id])?,
+        EntityKind::Proxy => {
+            let proxy = &after.proxies[id];
+            write_proxy(tx, proxy)?;
+            if before
+                .proxies
+                .get(id)
+                .is_some_and(|old| old.address != proxy.address || old.authentication != proxy.authentication)
+            {
+                invalidate_proxy_consumers(tx, id)?;
+            }
+        }
         EntityKind::UpstreamGroup => write_group(tx, &after.upstream_groups[id])?,
         EntityKind::ForwardZone => write_zone(tx, &after.forward_zones[id])?,
         EntityKind::FeedProvider => persist_provider(tx, before, after, id)?,
@@ -1520,6 +1580,43 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
     Ok(())
 }
 
+/// Discard in-flight observations and HTTP validators when a shared route changes.
+fn invalidate_proxy_consumers(tx: &Transaction<'_>, proxy: &str) -> Result<()> {
+    let mut providers = tx.prepare("SELECT id FROM feed_providers WHERE proxy_id = ?1")?;
+    for provider in providers.query_map([proxy], |r| r.get::<_, String>(0))? {
+        let id = provider?;
+        invalidate_provider_source(tx, &id, false)?;
+        tx.execute(
+            "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",
+            [&id],
+        )?;
+        crate::feeds::store::new_provider_list_gen(tx, &id)?;
+        let mut feeds = tx.prepare("SELECT id FROM feeds WHERE provider_id = ?1")?;
+        for feed in feeds.query_map([&id], |r| r.get::<_, String>(0))? {
+            invalidate_feed_source(tx, &feed?)?;
+        }
+    }
+    Ok(())
+}
+
+fn invalidate_provider_source(tx: &Transaction<'_>, id: &str, created: bool) -> Result<()> {
+    crate::feeds::store::new_provider_source_gen(tx, id)?;
+    tx.execute(
+        "UPDATE feed_provider_state SET state_json = NULL, next_check_at = NULL, due_cause = ?2 WHERE provider_id = ?1",
+        params![id, if created { "first" } else { "edit" }],
+    )?;
+    Ok(())
+}
+
+fn invalidate_feed_source(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE feed_state SET last_json = NULL, next_check_at = NULL WHERE feed_id = ?1",
+        [id],
+    )?;
+    crate::feeds::store::new_source_gen(tx, id)?;
+    Ok(())
+}
+
 /// Writes a feed provider and what its edit changes (feeds.md §3 "Editing a feed provider"): a
 /// new `module` or `config` clears the `last` of the provider and of each of its feeds, gives
 /// them new source generations and makes the provider due at once; one that points elsewhere
@@ -1539,14 +1636,17 @@ fn persist_provider(tx: &Transaction<'_>, before: &Model, after: &Model, id: &st
             .unwrap_or_default()
     };
     let created = old.is_none();
-    let source_changed = old.is_some_and(|o| o.module != p.module || o.config != p.config);
+    let source_changed =
+        old.is_some_and(|o| o.module != p.module || o.config != p.config || o.proxy != p.proxy);
     let elsewhere = old.is_some_and(|o| key(o) != key(p));
     if created || source_changed {
-        crate::feeds::store::new_provider_source_gen(tx, id)?;
-        tx.execute(
-            "UPDATE feed_provider_state SET state_json = NULL, next_check_at = NULL, due_cause = ?2 WHERE provider_id = ?1",
-            params![id, if created { "first" } else { "edit" }],
-        )?;
+        invalidate_provider_source(tx, id, created)?;
+        if old.is_some_and(|o| o.proxy != p.proxy) {
+            tx.execute(
+                "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",
+                [id],
+            )?;
+        }
         if elsewhere || reg.get(&p.module).is_some_and(|m| !m.can_list(&p.config)) {
             // What the old source's listing selected and skipped goes with it: the new source's
             // first listing (or, for a provider that never lists, the selection right after)
@@ -1561,11 +1661,7 @@ fn persist_provider(tx: &Transaction<'_>, before: &Model, after: &Model, id: &st
         }
         let now = crate::util::now_ts();
         for f in after.feeds.values().filter(|f| f.provider.as_deref() == Some(id)) {
-            tx.execute(
-                "UPDATE feed_state SET last_json = NULL, next_check_at = NULL WHERE feed_id = ?1",
-                [&f.id],
-            )?;
-            crate::feeds::store::new_source_gen(tx, &f.id)?;
+            invalidate_feed_source(tx, &f.id)?;
             if elsewhere {
                 // A new model epoch (feed-scheduling.md §4): a fresh model, warm start and
                 // seen_blake3; the staleness reference is dropped (§8).
@@ -1757,6 +1853,14 @@ pub fn set_secret(
             updated_at = excluded.updated_at",
         params![name, sealed, picket_api::ids::new_id64(), crate::util::now_ts()],
     )?;
+    // Wake affected SQS long polls/backoff and retire their pools without resetting feed validators.
+    tx.execute(
+        "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id IN
+         (SELECT f.id FROM feed_providers f JOIN proxies p ON p.id = f.proxy_id
+          WHERE json_extract(p.body_json, '$.authentication.username_secret') = ?1
+             OR json_extract(p.body_json, '$.authentication.password_secret') = ?1)",
+        [format!("${{secret:{name}}}")],
+    )?;
     journal::record(
         tx,
         actor.ip.as_deref(),
@@ -1792,6 +1896,16 @@ pub fn delete_secret(tx: &Transaction<'_>, name: &str, actor: &Actor) -> CoreRes
         return Err(CoreError::Conflict(format!(
             "feed provider {:?} references secret {name:?}",
             p.id
+        )));
+    }
+    if let Some(proxy) = m.proxies.values().find(|p| {
+        p.authentication
+            .as_ref()
+            .is_some_and(|auth| auth.username_secret == name || auth.password_secret == name)
+    }) {
+        return Err(CoreError::Conflict(format!(
+            "proxy {:?} references secret {name:?}",
+            proxy.id
         )));
     }
     delete_rows(tx, EntityKind::Secret, name)?;
@@ -1831,6 +1945,7 @@ fn entity_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
             .collect(),
         EntityKind::Profile => vals(&m.profiles),
         EntityKind::Upstream => vals(&m.upstreams),
+        EntityKind::Proxy => vals(&m.proxies),
         EntityKind::UpstreamGroup => vals(&m.upstream_groups),
         EntityKind::ForwardZone => vals(&m.forward_zones),
         EntityKind::FeedProvider => vals(&m.feed_providers),

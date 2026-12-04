@@ -121,8 +121,9 @@ export function invalidateProviders(qc: ReturnType<typeof useQueryClient>) {
 export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind) {
   void qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
   void qc.invalidateQueries({ queryKey: qk.issues });
+  void qc.invalidateQueries({ queryKey: qk.changes });
   // Statuses derive from definitions.
-  if (!kind || kind === "feeds" || kind === "feed-providers") {
+  if (!kind || kind === "feeds" || kind === "feed-providers" || kind === "proxies") {
     void qc.invalidateQueries({ queryKey: ["feeds"] });
     invalidateProviders(qc);
   }

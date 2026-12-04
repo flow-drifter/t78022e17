@@ -99,7 +99,7 @@ pub fn max_entities(kind: EntityKind) -> usize {
     match kind {
         EntityKind::Edge => MAX_ENTITIES,
         EntityKind::Client => edge_limits::CLIENTS,
-        EntityKind::Listener | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
+        EntityKind::Proxy | EntityKind::Listener | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
         EntityKind::Upstream | EntityKind::Bundle | EntityKind::Secret => 512,
         EntityKind::ForwardZone | EntityKind::Feed => 1024,
         // 256, plus one per feed (1,024): an `http` provider is one URL, so each feed of its
@@ -137,6 +137,7 @@ const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Client,
     EntityKind::Profile,
     EntityKind::Upstream,
+    EntityKind::Proxy,
     EntityKind::UpstreamGroup,
     EntityKind::ForwardZone,
     EntityKind::FeedProvider,
@@ -175,13 +176,14 @@ fn size_rules(m: &Model, o: &mut Out) {
         }
     }
     let mut n = Count(0);
-    let parts: [&dyn erased::Json; 13] = [
+    let parts: [&dyn erased::Json; 14] = [
         &m.settings,
         &m.edges,
         &m.listeners,
         &m.clients,
         &m.profiles,
         &m.upstreams,
+        &m.proxies,
         &m.upstream_groups,
         &m.forward_zones,
         &m.feed_providers,
@@ -263,6 +265,7 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Client
         | EntityKind::Profile
         | EntityKind::Upstream
+        | EntityKind::Proxy
         | EntityKind::UpstreamGroup
         | EntityKind::ForwardZone
         | EntityKind::Feed
@@ -340,6 +343,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     client_rules(m, &mut o);
     profile_rules(m, &mut o);
     upstream_rules(m, &mut o);
+    proxy_rules(m, &mut o);
     group_rules(m, &mut o);
     edge_upstream_rules(m, &mut o);
     zone_rules(m, &mut o);
@@ -1862,6 +1866,57 @@ fn upstream_rules(m: &Model, o: &mut Out) {
                     "trust_store must be PEM certificates (at most {}, 64 KiB)",
                     edge_limits::TRUST_STORE_CERTS
                 ),
+            );
+        }
+    }
+}
+
+fn proxy_rules(m: &Model, o: &mut Out) {
+    for (id, p) in &m.proxies {
+        check_id(o, "proxy", id);
+        check_name(o, "proxy", id, &p.name);
+        let ip = crate::net::canonical_ip(p.address.ip());
+        if p.address.port() == 0
+            || picket_api::is_unspecified(ip)
+            || ip.is_multicast()
+            || ip == std::net::Ipv4Addr::BROADCAST
+        {
+            o.err(
+                "proxy",
+                id,
+                Some("address"),
+                "bad_address",
+                "Use a unicast proxy IP and a nonzero TCP port.".into(),
+            );
+        }
+        if let Some(auth) = &p.authentication {
+            for (field, name) in [
+                ("authentication.username_secret", &auth.username_secret),
+                ("authentication.password_secret", &auth.password_secret),
+            ] {
+                if !m.secrets.get(name).is_some_and(|secret| secret.has_value) {
+                    o.warn(
+                        "proxy",
+                        id,
+                        Some(field),
+                        "secret_missing",
+                        format!("Proxy secret {name:?} has no local value. A secret source must supply it before the proxy can be used."),
+                    );
+                }
+            }
+        }
+    }
+    for (id, p) in &m.feed_providers {
+        if p.proxy
+            .as_ref()
+            .is_some_and(|route| !m.proxies.contains_key(route))
+        {
+            o.err(
+                "feed_provider",
+                id,
+                Some("proxy"),
+                "unknown_proxy",
+                "The selected SOCKS5 proxy does not exist.".into(),
             );
         }
     }

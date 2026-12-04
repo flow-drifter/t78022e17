@@ -363,6 +363,45 @@ async fn an_sqs_provider_is_restored_without_its_keys() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
+    let (srv, _) = server().await;
+    let c = core_with(&srv).await;
+    let (_, mut doc) = export(&c).await;
+    let proxy = json!({"id":"relay","name":"Relay","address":"192.0.2.10:1080","authentication":{
+        "username_secret":"${secret:relay-user}","password_secret":"${secret:relay-pass}"}});
+    doc["configuration"]["proxies"] = json!([proxy]);
+    doc["configuration"]["feed_providers"] = json!([{"id":"news","name":"News","module":"http","enabled":false,
+        "proxy":"relay","config":{"url":"https://lists.example/news.txt"},"files":[{"match":"response","feed":{"format":"plain"}}]}]);
+    let response = restore(&c, &doc).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status: Value = response.json().await.unwrap();
+    assert_eq!(status["missing_secrets"], json!(["relay-pass", "relay-user"]));
+    let (_, exported) = export(&c).await;
+    assert_eq!(exported["configuration"]["proxies"], json!([proxy]));
+    assert_eq!(exported["configuration"]["feed_providers"][0]["proxy"], "relay");
+    for (path, invalid) in [
+        ("/configuration/feed_providers/0/proxy", json!("absent")),
+        ("/configuration/proxies/0/address", json!("0.0.0.0:0")),
+        (
+            "/configuration/proxies/0/authentication/password_secret",
+            json!("plain-password"),
+        ),
+        ("/configuration/upstream_groups/0", {
+            let mut group = doc["configuration"]["upstream_groups"][0].clone();
+            group["proxy"] = json!("relay");
+            group
+        }),
+    ] {
+        let mut bad = doc.clone();
+        *bad.pointer_mut(path).unwrap() = invalid;
+        let response = restore(&c, &bad).await;
+        assert!(response.status().is_client_error(), "{path}");
+        assert!(!response.text().await.unwrap().contains("plain-password"));
+    }
+    assert_eq!(export(&c).await.1["configuration"]["proxies"], json!([proxy]));
+}
+
 /// A restored core keeps naming, and keeps the files of, the heads each edge runs until the
 /// bundle's downloaded feeds have their first runs (core.md §2; "Convergence": a core restored
 /// from a backup). Requests are compared by equality ("Edge requests").

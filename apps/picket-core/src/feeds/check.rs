@@ -1288,7 +1288,10 @@ async fn prepare(
     pstate: &store::ProviderState,
 ) -> Result<(Ctx, Value, picket_lookup::secrets::Redactor)> {
     let settings = state.settings();
-    let http = state.feeds.http(&settings.resolver)?;
+    let http = state
+        .feeds
+        .provider_http(state, &pdef.id, super::proxy::Selection::Check(&pdef.proxy))
+        .await?;
     let max = u64::from(settings.feeds.max_download_mib) * 1024 * 1024;
     let staging = state.data_dir.join("staging");
     // Secrets resolved just before the call (providers.md §2), redacted from every message.
@@ -2004,7 +2007,7 @@ pub async fn choose_ks(state: &SharedState) {
         if state
             .feeds
             .provider_def(&p.id)
-            .is_none_or(|d| d.module != p.module || d.config != p.config)
+            .is_none_or(|d| d.module != p.module || d.config != p.config || d.proxy != p.proxy)
         {
             continue;
         }

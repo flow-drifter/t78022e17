@@ -23,6 +23,7 @@ http.workspace = true
 jiff.workspace = true
 percent-encoding.workspace = true
 picket-api.workspace = true
+picket-proxy = { workspace = true, features = ["http-client"] }
 picket-lookup.workspace = true
 picket-rules.workspace = true
 picket-schedule.workspace = true
