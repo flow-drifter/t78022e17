@@ -985,6 +985,40 @@ async fn flush_counts(state: &SharedState) {
 mod tests {
     use super::*;
 
+    /// #11: a member that timed out is passed over for the next query while another hasn't
+    /// failed; an answer clears it; with every member failed, the group's order applies again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_member_moves_the_next_query_on() {
+        let member = |id: &str| CrosscheckMember {
+            upstream: id.into(),
+            operator: "quad9".into(),
+            server: DnsServer {
+                transport: picket_api::edge_config::UpstreamProtocol::Dot,
+                ip: "192.0.2.1".parse().unwrap(),
+                port: 853,
+                tls_host: Some("dns.example".into()),
+                trust_store: None,
+                path: None,
+            },
+        };
+        let group = CrosscheckGroup {
+            id: "checker".into(),
+            members: vec![member("a"), member("b")],
+        };
+        let rt = Runtime::default();
+        let pick = |rt: &Runtime| rt.pick(&group).map(|m| m.upstream.clone());
+        assert_eq!(pick(&rt).as_deref(), Some("a"));
+        rt.record(&group.members[0], &Asked::Retry("timeout".into()));
+        assert_eq!(pick(&rt).as_deref(), Some("b"), "a is passed over");
+        rt.record(&group.members[1], &Asked::Retry("timeout".into()));
+        assert_eq!(pick(&rt).as_deref(), Some("a"), "every member failed: the group's order");
+        rt.record(&group.members[0], &Asked::NoAnswer("SERVFAIL".into(), None));
+        assert_eq!(pick(&rt).as_deref(), Some("a"), "an answer clears it");
+        tokio::time::advance(SKIP_FAILED + Duration::from_secs(1)).await;
+        assert_eq!(pick(&rt).as_deref(), Some("a"));
+        assert!(rt.pick(&CrosscheckGroup { id: "empty".into(), members: vec![] }).is_none());
+    }
+
     #[test]
     fn judging() {
         let a = |addrs: &[&str], data: bool| {

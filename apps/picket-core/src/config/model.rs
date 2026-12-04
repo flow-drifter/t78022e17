@@ -825,6 +825,11 @@ impl BundleDef {
 // ---------------------------------------------------------------------------------------------
 // Lookup providers (providers.md §4)
 
+/// A lookup provider. Read, it is the effective definition. Saved (`POST`, `PUT`), the body is
+/// its intent (#12): `id`, `name`, `module`, `preset` and only the fields set on it. A field left
+/// out inherits from the code defaults and the preset; a field sent is set here, even when it
+/// equals the inherited value, and `null` is a value, not a reset. `GET
+/// lookup-providers/{id}/resolved` shows what it stores, inherits and runs with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LookupProviderDef {
