@@ -451,7 +451,8 @@ describe("a record (GET logs/{id})", () => {
     await user.click(waterfall.getByRole("button", { name: /Collapse Query filter/ }));
     expect(waterfall.queryByRole("button", { name: /Lookup provider/ })).toBeNull();
     await user.click(waterfall.getByRole("button", { name: /Collapse DNS resolution/ }));
-    await user.click(waterfall.getByRole("button", { name: /Show compact timeline/ }));
+    expect(waterfall.queryByRole("button", { name: /compact timeline/i })).toBeNull();
+    await user.click(waterfall.getByRole("button", { name: /Expand Query filter/ }));
     expect(waterfall.queryByRole("button", { name: /Upstream attempt/ })).toBeNull();
     const row = waterfall.getByRole("button", { name: /Lookup provider/ });
     row.focus();
@@ -471,6 +472,24 @@ describe("a record (GET logs/{id})", () => {
     expect(row).toHaveAttribute("aria-pressed", "true");
   });
 
+  it.each([
+    ["udp", "sent", "UDP socket accepted"],
+    ["tcp", "sent", "TCP write flushed"],
+    ["dot", "sent", "DoT write flushed"],
+    ["doh", "http_handoff", "First body frame handed to HTTP"],
+    ["udp", "failed", "Send failed"],
+    ["tcp", "cancelled", "Delivery cancelled"],
+  ])("shows the observed %s delivery boundary for %s", async (proto, outcome, label) => {
+    const d = detailOf(3);
+    d.proto = proto;
+    d.trace = { truncated: false, spans: [], delivery: { start_us: 42, end_us: 84, outcome } };
+    mockApi([{ path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp(`/queries/${recordId(3)}`);
+    const marker = await screen.findByRole("button", { name: new RegExp(label) }, T);
+    expect(marker).toHaveTextContent("42 µs");
+    expect(marker).toHaveTextContent("+84 µs");
+  });
+
   it("refreshes late Edge and Core timings after opening a query uploaded from an offline Edge", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true, now: CAPTURED });
     try {
@@ -483,7 +502,7 @@ describe("a record (GET logs/{id})", () => {
       const reads = gets(calls, path).length;
       d.trace = { truncated: false, spans: [], delivery: { start_us: 42, end_us: 84, outcome: "sent" } };
       await act(() => vi.advanceTimersByTimeAsync(5100));
-      expect(await screen.findByRole("button", { name: "Answer sent by Edge · 84 µs" }, T)).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: "Answer sent by Edge · UDP socket accepted · 84 µs" }, T)).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Async lookup waterfall" })).not.toBeInTheDocument();
       const provider = { provider: "reputation", queued_us: 0, shared: false, prior_failures: 0 };
       d.async_waterfall = { truncated: false, spans: [{ ...provider, outcome: "unavailable", start_us: null, end_us: null }] };
@@ -529,9 +548,9 @@ describe("a record (GET logs/{id})", () => {
     ] };
     mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
     renderApp(`/queries/${recordId(3)}`);
-    expect(await screen.findByRole("button", {name: "Answer sent by Edge · 84 µs"}, T)).toBeInTheDocument();
+    expect(await screen.findByRole("button", {name: "Answer sent by Edge · UDP socket accepted · 84 µs"}, T)).toBeInTheDocument();
     expect(screen.getByText("Since Edge request start")).toBeInTheDocument();
-    expect(screen.getByRole("button", {name: "Answer sent by Edge · 84 µs"})).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", {name: "Answer sent by Edge · UDP socket accepted · 84 µs"})).toHaveAttribute("aria-pressed", "true");
     const core = within(screen.getByRole("heading", {name: "Async lookup waterfall"}).closest("section")!);
     expect(core.getByRole("button", {name: /reputation.*shared lookup.*24 ms before lookup.*65 ms provider lookup.*89 ms/})).toBeInTheDocument();
     expect(core.getByRole("button", {name: /category.*Awaiting completion/})).toBeInTheDocument();

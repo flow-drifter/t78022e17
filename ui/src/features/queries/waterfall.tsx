@@ -1,10 +1,9 @@
 import * as React from "react";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { AsyncWaterfall } from "./async-waterfall";
-import { Axis, axisLimit, segment, time, TimingJson } from "./timing-axis";
+import { Axis, axisLimit, markerPosition, segment, time, TimingJson } from "./timing-axis";
 import { Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
-import { Button } from "@/components/ui/button";
 import { escapeControl } from "@/lib/text";
 import type { LogDetail } from "./evidence";
 
@@ -14,7 +13,7 @@ const LABELS = new Map(Object.entries({
   resolution: "DNS resolution", upstream_attempt: "Upstream attempt", provider: "Lookup provider",
   response_checks: "Response checks", firewall: "Firewall", reply: "Build reply",
 }));
-const COMPACT = new Set(["answer_cache", "resolution", "upstream_attempt", "provider", "firewall"]);
+const GROUPS = ["Request handling", "Upstream DNS", "Inline lookup providers", "Reply to client"];
 const words = (s: string) => escapeControl(s.replaceAll("_", " "));
 const label = (s: Span) => LABELS.get(s.operation) ?? words(s.operation);
 
@@ -32,13 +31,50 @@ function toggleLabel(s: Span, collapsed: boolean) {
   return `${action} ${label(s)} operations${source}${role}, span ${s.id}`;
 }
 
-function labelPadding(s: Span, hasChildren: boolean) {
-  if (s.parent != null) return "pl-10";
-  return hasChildren ? "pl-7" : "pl-2";
+function deliveryDescription(proto: string, outcome: string) {
+  if (outcome === "http_handoff") return "First body frame handed to HTTP";
+  if (outcome === "failed") return "Send failed";
+  if (outcome === "cancelled") return "Delivery cancelled";
+  if (proto === "udp") return "UDP socket accepted";
+  if (proto === "tcp") return "TCP write flushed";
+  if (proto === "dot") return "DoT write flushed";
+  return "Send completed";
+}
+
+function SpanRow({ span: s, nested, hasChildren, collapsed, selected, onToggle, onSelect, scale, marker }: {
+  span: Span;
+  nested: boolean;
+  hasChildren: boolean;
+  collapsed: boolean;
+  selected: boolean;
+  onToggle: () => void;
+  onSelect: () => void;
+  scale: number;
+  marker?: React.CSSProperties;
+}) {
+  const sourceFirst = s.source && ["upstream_attempt", "provider"].includes(s.operation);
+  return <div className="relative">
+    {hasChildren && <button type="button" aria-label={toggleLabel(s, collapsed)}
+      aria-expanded={!collapsed} onClick={onToggle} className="waterfall-toggle">
+      {collapsed ? <ChevronRightIcon size={14} /> : <ChevronDownIcon size={14} />}
+    </button>}
+    <button type="button" aria-pressed={selected} onClick={onSelect} className="waterfall-row waterfall-grid">
+      <span className={`waterfall-label ${nested || hasChildren ? "pl-5" : ""}`}>
+        {sourceFirst ? <><span className="sr-only">{label(s)} · </span><SafeText>{s.source}</SafeText></> :
+          <>{label(s)}{s.source && <> · <SafeText>{s.source}</SafeText></>}</>}
+        <span className="waterfall-meta">{s.cached && "Cached · "}{s.operation === "provider" && s.cached === false && "Live · "}{s.role && `${words(s.role)} · `}{words(s.outcome)}</span>
+      </span>
+      <span aria-hidden="true" className="waterfall-lane">
+        <i className={`waterfall-bar ${s.operation === "provider" ? "text-observing" : "text-info"} ${s.outcome === "cancelled" ? "waterfall-hatch" : ""}`}
+          style={segment(s.start_us, s.start_us + s.duration_us, scale)} />
+        {marker && <i className="waterfall-finish" style={marker} />}
+      </span>
+      <span className="waterfall-value">{time(s.duration_us)}</span>
+    </button>
+  </div>;
 }
 
 export function Waterfall({ record }: { readonly record: LogDetail }) {
-  const [full, setFull] = React.useState(true);
   const [selectedId, select] = React.useState<number>();
   const [collapsed, collapse] = React.useState<ReadonlySet<number>>(new Set());
   const trace = record.trace;
@@ -57,24 +93,17 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
     children.set(parent, siblings);
   }
   const sections = new Map<string, Span[]>();
-  const compact = trace.spans.some((s) => COMPACT.has(s.operation));
-  function addChildren(parent: number | null, section?: string) {
+  function addChildren(parent: number | null) {
     for (const s of (children.get(parent) ?? []).sort((a, b) => a.start_us - b.start_us)) {
-      let heading = section;
-      if (full || !compact || COMPACT.has(s.operation)) {
-        heading ??= group(s);
-        const bucket = sections.get(heading) ?? [];
-        bucket.push(s);
-        sections.set(heading, bucket);
-        if (collapsed.has(s.id)) continue;
-      }
-      addChildren(s.id, heading);
+      const heading = group(s);
+      const bucket = sections.get(heading) ?? [];
+      bucket.push(s);
+      sections.set(heading, bucket);
+      if (!collapsed.has(s.id)) addChildren(s.id);
     }
   }
   addChildren(null);
-  const rows = [...sections].flatMap(([heading, spans]) =>
-    spans.map((span, i) => ({ span, heading: i === 0 ? heading : undefined })));
-  const selected = (rows.find(({span}) => span.id === selectedId) ?? rows[0])?.span;
+  const selected = [...sections.values()].flat().find(s => s.id === selectedId);
   const toggle = (id: number) => collapse((old) => {
     const next = new Set(old);
     if (next.has(id)) next.delete(id);
@@ -90,68 +119,69 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
     cancelled: "bg-attention-surface text-attention-foreground", http_handoff: "bg-info-surface text-info-foreground",
   };
   const deliveryTone = delivery ? tones[delivery.outcome] : "bg-muted text-foreground";
-  const deliverySelected = Boolean(delivery && (selectedId === -1 || !selected));
-  const marker = delivery && { left: `clamp(4px, ${100 * delivery.end_us / scale}%, calc(100% - 4px))` };
-  return (
-    <><Panel title="Request waterfall" description="Upstream DNS and inline provider waits share the Edge request clock.">
-      <div className="space-y-3">
-        <div className={`flex flex-wrap items-center justify-between gap-2 rounded-md px-3 py-2 ${deliveryTone}`}>
-          <span className="flex flex-wrap items-baseline gap-2"><strong>{deliveryTitle}</strong><span className="font-mono text-body">{time(delivery?.end_us ?? total)}</span><span className="text-caption"><SafeText>{record.rcode}</SafeText> · {record.proto.toUpperCase()}</span></span>
-          {compact && trace.spans.some((s) => !COMPACT.has(s.operation)) && (
-            <Button variant="outline" size="sm" aria-expanded={full} onClick={() => setFull(!full)}>{full ? "Show compact timeline" : "Show full timeline"}</Button>
-          )}
+  const deliverySelected = Boolean(delivery && (selectedId === -1 || !trace.spans.length));
+  const marker = delivery ? markerPosition(delivery.end_us, scale) : undefined;
+  const deliveryText = delivery && deliveryDescription(record.proto, delivery.outcome);
+  const answer = record.decision === "allow" && record.rcode === "NOERROR" && record.answers[0];
+  return <>
+    <Panel title="Request waterfall">
+      <div className="waterfall" data-delivery={delivery?.outcome}>
+        <div className={`mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md px-3 py-2 ${deliveryTone}`}>
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+            <strong className="flex items-center gap-2 text-body"><i aria-hidden className="size-2 rounded-full bg-current" />{deliveryTitle}</strong>
+            <span className="text-small">{answer && <><SafeText>{answer}</SafeText>{record.answers.length > 1 && ` +${record.answers.length - 1}`} · </>}
+              <SafeText>{record.rcode}</SafeText> · {record.proto.toUpperCase()}</span>
+          </div>
+          <strong className="text-xl leading-none tracking-tight tabular-nums">{time(delivery?.end_us ?? total)}</strong>
         </div>
         {trace.truncated && <p className="text-small text-attention-foreground">Partial trace. Some operations or source names were omitted.</p>}
-        {!rows.length && <p className="text-small">No operations retained.</p>}
-        {(rows.length > 0 || delivery) && (
-          <div className="space-y-1">
-            <Axis origin="Since Edge request start" scale={scale} />
-            {rows.map(({span: s, heading}) => (
-              <React.Fragment key={s.id}>
-                {heading && <div className="border-y bg-muted/50 px-2 py-1 text-caption font-semibold">{heading}</div>}
-                <div className="relative">
-                {children.has(s.id) && (
-                  <button type="button" aria-label={toggleLabel(s, collapsed.has(s.id))} aria-expanded={!collapsed.has(s.id)}
-                    onClick={() => toggle(s.id)} className="absolute top-1 left-0 z-10 rounded p-1 focus-visible:ring-2 focus-visible:ring-ring">
-                    {collapsed.has(s.id) ? <ChevronRightIcon size={16} /> : <ChevronDownIcon size={16} />}
-                  </button>
-                )}
-                <button type="button" aria-pressed={!deliverySelected && s.id === selected?.id} onClick={() => select(s.id)}
-                  className="grid w-full grid-cols-[44%_1fr] items-center rounded border border-transparent py-1 pr-1 text-left text-small hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-pressed:border-border aria-pressed:bg-muted">
-                  <span className={`min-w-0 pr-2 ${labelPadding(s, children.has(s.id))}`}>
-                    <span className="block break-words">{label(s)}{s.source && <> · <SafeText>{s.source}</SafeText></>}</span>
-                    <span className="block text-caption text-muted-foreground">{s.operation === "provider" && "Inline · "}{s.cached === true && "Cached · "}{s.role && `${words(s.role)} · `}{words(s.outcome)} · {time(s.duration_us)}</span>
-                  </span>
-                  <span aria-hidden="true" className="relative h-4 overflow-hidden rounded-sm bg-background ring-1 ring-border">
-                    <span className={`absolute top-1/2 h-2 min-w-px -translate-y-1/2 rounded-sm ${s.operation === "provider" ? "bg-observing" : "bg-info"}`} style={segment(s.start_us,s.start_us+s.duration_us,scale)} />
-                    {marker && <i className="absolute inset-y-0 border-l border-foreground/60" style={marker} />}
-                  </span>
-                </button>
-                </div>
-              </React.Fragment>
-            ))}
-          </div>
-        )}
-        {delivery && <button type="button" aria-pressed={deliverySelected} onClick={() => select(-1)}
-          className="grid w-full grid-cols-[44%_1fr] items-center rounded border border-transparent p-1 aria-pressed:border-border aria-pressed:bg-muted text-left text-small font-semibold focus-visible:ring-2 focus-visible:ring-ring">
-          <span>{deliveryTitle} · {time(delivery.end_us)}</span>
-          <span aria-hidden="true" className="relative h-4"><i className="absolute top-1 h-2 min-w-px bg-info" style={segment(delivery.start_us,delivery.end_us,scale)} />
-            <i className="absolute top-1 h-2 w-2 -translate-x-1/2 rotate-45 bg-foreground" style={marker ?? undefined} /></span>
-        </button>}
-        {delivery && deliverySelected && <div className="space-y-2 text-small"><p>Start {time(delivery.start_us)} · Finish {time(delivery.end_us)} · Elapsed {time(delivery.end_us-delivery.start_us)}</p><TimingJson title={deliveryTitle} value={delivery}/></div>}
-        {selected && !deliverySelected && (
-          <div className="space-y-1 border-t pt-2 text-small">
-            <div className="font-semibold">{label(selected)}{selected.source && <> · <SafeText>{selected.source}</SafeText></>}</div>
+        {!trace.spans.length && <p className="text-small">No operations retained.</p>}
+        {(trace.spans.length > 0 || delivery) && <Axis origin="Since Edge request start" scale={scale} column="Duration" />}
+        {GROUPS.map(heading => {
+          const spans = sections.get(heading) ?? [];
+          const showDelivery = heading === "Reply to client" && delivery;
+          if (!spans.length && !showDelivery) return null;
+          return <React.Fragment key={heading}>
+            <div className="waterfall-group">{heading}
+              {heading === "Inline lookup providers" && <span className="waterfall-meta font-normal">Edge waits for these checks</span>}
+            </div>
+            {spans.map(s => {
+              const parent = s.parent == null ? undefined : trace.spans[s.parent];
+              return <SpanRow key={s.id} span={s} nested={Boolean(parent && group(parent) === heading)}
+                hasChildren={children.has(s.id)} collapsed={collapsed.has(s.id)} selected={selected?.id === s.id}
+                onToggle={() => toggle(s.id)} onSelect={() => select(s.id)} scale={scale} marker={marker} />;
+            })}
+            {showDelivery && <button type="button" aria-pressed={deliverySelected} onClick={() => select(-1)}
+              aria-label={`${deliveryTitle} · ${deliveryText} · ${time(showDelivery.end_us)}`} className="waterfall-row">
+              <span className="waterfall-grid">
+                <span className="waterfall-label">{deliveryText}</span>
+                <span aria-hidden="true" className="waterfall-lane"><i className="waterfall-bar text-info" style={segment(showDelivery.start_us, showDelivery.end_us, scale)} /><i className="waterfall-finish" style={marker} /></span>
+                <span className="waterfall-value">{time(showDelivery.end_us - showDelivery.start_us)}</span>
+              </span>
+              <span className="waterfall-grid waterfall-milestone font-semibold">
+                <span className="waterfall-label">{deliveryTitle}</span>
+                <span aria-hidden="true" className="waterfall-lane"><i className="waterfall-finish" style={marker} /><i className="waterfall-diamond" style={marker} /></span>
+                <span className="waterfall-value">+{time(showDelivery.end_us)}</span>
+              </span>
+            </button>}
+          </React.Fragment>;
+        })}
+        {delivery && deliverySelected && <div className="waterfall-detail">
+          <div><strong>{deliveryText}</strong><p>Start {time(delivery.start_us)} · Finish {time(delivery.end_us)} · Elapsed {time(delivery.end_us - delivery.start_us)}</p></div>
+          <TimingJson title={deliveryTitle} value={delivery} />
+        </div>}
+        {selected && <div className="waterfall-detail">
+          <div><strong>{label(selected)}{selected.source && <> · <SafeText>{selected.source}</SafeText></>}</strong>
             <p>Start {time(selected.start_us)} · Finish {time(selected.start_us + selected.duration_us)} · Elapsed {time(selected.duration_us)}</p>
             <p>Outcome {words(selected.outcome)}{selected.role && ` · ${words(selected.role)}`}{selected.cached && " · cached"}{selected.fail_mode && ` · fail ${selected.fail_mode}`}</p>
-            {selected.role === "shared_wait" && <p className="text-small text-muted-foreground">This query joined an existing resolution. The bar covers its own wait.</p>}
-            {selected.fail_mode && ["timeout", "error", "unknown", "rejected"].includes(selected.outcome) && (
-              <p className="text-small text-muted-foreground">{selected.fail_mode === "closed" ? "The provider’s failure policy blocks the query on this result." : "The provider’s failure policy lets the query continue on this result."}</p>
-            )}
-            <TimingJson title={label(selected)} value={selected} />
+            {selected.role === "shared_wait" && <p>This query joined an existing resolution. The bar covers its own wait.</p>}
+            {selected.fail_mode && ["timeout", "error", "unknown", "rejected"].includes(selected.outcome) &&
+              <p>{selected.fail_mode === "closed" ? "The provider’s failure policy blocks the query on this result." : "The provider’s failure policy lets the query continue on this result."}</p>}
           </div>
-        )}
+          <TimingJson title={label(selected)} value={selected} />
+        </div>}
       </div>
-    </Panel>{record.async_waterfall && <AsyncWaterfall trace={record.async_waterfall} />}</>
-  );
+    </Panel>
+    {record.async_waterfall && <AsyncWaterfall trace={record.async_waterfall} />}
+  </>;
 }
