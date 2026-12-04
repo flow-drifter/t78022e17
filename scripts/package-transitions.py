@@ -26,11 +26,16 @@ systemd and the packages; this file talks to core and to the edge's DNS listener
   update-refused EDGE        the same must be refused as a downgrade (409 would_downgrade)
 
 API calls read core's address from PICKET_E2_BASE (https://127.0.0.1:8443) and the session
-cookie from the curl cookie file PICKET_E2_COOKIES (check-packages.sh signs in).
+cookie from the curl cookie file PICKET_E2_COOKIES (check-packages.sh signs in). They verify core's
+certificate (#55): PICKET_E2_CA is core's LAN CA root (lanca/ca.crt in its data directory) and
+PICKET_E2_TLS_NAME a name its web certificate carries (`scripts/core-curl --tls-name`). The
+certificate never names loopback, so the request goes to PICKET_E2_BASE with its Host, and TLS
+checks the certificate against PICKET_E2_TLS_NAME.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import random
@@ -206,13 +211,49 @@ def _validate_base_url(base: str) -> str:
     return base.rstrip("/")
 
 
-def _build_loopback_opener(ctx: ssl.SSLContext) -> urllib.request.OpenerDirector:
+class _CoreHTTPSConnection(http.client.HTTPSConnection):
+    """Connects to the loopback address of the URL, and checks core's certificate against
+    `tls_name`, a name it carries (it never names loopback)."""
+
+    def __init__(self, *args, tls_name: str, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._tls_name = tls_name
+
+    def connect(self) -> None:
+        http.client.HTTPConnection.connect(self)
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tls_name)
+
+
+class _CoreHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, ctx: ssl.SSLContext, tls_name: str) -> None:
+        super().__init__(context=ctx)
+        self._core_context = ctx
+        self._tls_name = tls_name
+
+    def https_open(self, req):
+        return self.do_open(_CoreHTTPSConnection, req, context=self._core_context, tls_name=self._tls_name)
+
+
+def _core_tls() -> tuple[ssl.SSLContext, str]:
+    """Core's LAN CA root as the only trust anchor, hostname checks on, and the name to check."""
+    cafile = os.environ.get("PICKET_E2_CA", "")
+    tls_name = os.environ.get("PICKET_E2_TLS_NAME", "")
+    if not cafile or not tls_name:
+        fail("PICKET_E2_CA (core's LAN CA root) and PICKET_E2_TLS_NAME (a name its web certificate carries) must be set")
+    try:
+        ctx = ssl.create_default_context(cafile=cafile)
+    except OSError as e:  # ssl.SSLError included
+        fail(f"PICKET_E2_CA {cafile!r}: {e}")
+    return ctx, tls_name
+
+
+def _build_loopback_opener(ctx: ssl.SSLContext, tls_name: str) -> urllib.request.OpenerDirector:
     """Build an HTTPS-only, no-proxy, non-redirecting opener for the local test Core."""
     opener = urllib.request.OpenerDirector()
     for handler in (
         urllib.request.ProxyHandler({}),
         urllib.request.UnknownHandler(),
-        urllib.request.HTTPSHandler(context=ctx),
+        _CoreHTTPSHandler(ctx, tls_name),
         urllib.request.HTTPDefaultErrorHandler(),
         _NoRedirectHandler(),
         urllib.request.HTTPErrorProcessor(),
@@ -232,16 +273,14 @@ def api(method: str, path: str, body: object | None = None, ok: tuple[int, ...] 
     req.add_header("X-Picket-UI", "1")
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    # Core's own certificate (decision 0009 setup): the check is on the same host.
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    opener = _build_loopback_opener(ctx)
+    opener = _build_loopback_opener(*_core_tls())
     try:
         with opener.open(req, timeout=HTTP_TIMEOUT) as r:
             status, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read()
+    except urllib.error.URLError as e:
+        fail(f"{method} {path}: {e.reason}")
     value = json.loads(raw) if raw else None
     if status not in ok:
         fail(f"{method} {path}: {status} {raw[:500]!r}")

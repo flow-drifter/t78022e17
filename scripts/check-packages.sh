@@ -423,6 +423,7 @@ contents() {
 
 	# The release binary must serve this UI, not the placeholder (which also answers 200).
 	data="$work/data"
+	core_data=$data
 	web_port=$(free_port)
 	edge_port=$(free_port)
 	check "core init on an empty data directory" "$work/root/usr/bin/picket-core" init --data-dir "$data" \
@@ -432,7 +433,7 @@ contents() {
 	base="https://127.0.0.1:$web_port"
 	check "core answers on its web port" wait_http "$base/" 60
 	# The UI's files are public; the API needs a session (decision 0009).
-	check "the API refuses a request without a session" test "$(curl -ks -o /dev/null -w '%{http_code}' "$base/api/ui/v1/session")" = 401
+	check "the API refuses a request without a session" test "$(core_curl -s -o /dev/null -w '%{http_code}' "$base/api/ui/v1/session")" = 401
 	check "sign in as admin (POST /api/ui/v1/session)" sign_in "$base" "$data/initial-password"
 	check "packaged download modules" check_modules download-modules "${PICKET_DOWNLOAD_IDS:-alphamountain_threat_1000 github http}"
 	check "packaged lookup modules" check_modules lookup-modules "${PICKET_LOOKUP_IDS:-dns http_json}"
@@ -441,15 +442,15 @@ contents() {
 	asset=$(cd "$ui" && find assets -type f -name '*.js' | LC_ALL=C sort | head -n 1)
 	[ -n "$asset" ] || die "no hashed script in ui/dist/assets"
 	check "GET /$asset is the built asset" same_body "$base/$asset" "$ui/$asset"
-	check "a missing asset is 404, not HTML" test "$(curl -ks -o /dev/null -w '%{http_code}' "$base/assets/missing-0000.js")" = 404
-	check "the UI API document is served to the session" sh -c "curl -ksf -b '$work/cookies' '$base/api/ui/v1/openapi.json' | grep -q '\"openapi\"'"
+	check "a missing asset is 404, not HTML" test "$(core_curl -s -o /dev/null -w '%{http_code}' "$base/assets/missing-0000.js")" = 404
+	check "the UI API document is served to the session" api_document "$base"
 	kill "$core_pid"
 	wait "$core_pid" 2>/dev/null || true
 	core_pid=""
 }
 
 check_modules() {
-	curl -ksf -b "$work/cookies" "$base/api/ui/v1/$1" -o "$work/modules.json" || return 1
+	core_curl -sf -b "$work/cookies" "$base/api/ui/v1/$1" -o "$work/modules.json" || return 1
 	python3 -c 'import json, sys; ids=sorted(m["id"] for m in json.load(open(sys.argv[1]))); print(ids); sys.exit(ids != sorted(sys.argv[2].split()))' "$work/modules.json" "$2"
 }
 
@@ -468,15 +469,50 @@ free_port() {
 wait_http() { # url, seconds
 	i=0
 	while [ "$i" -lt "$2" ]; do
-		if curl -ks -o /dev/null --max-time 5 "$1"; then return 0; fi
+		if core_curl -s -o /dev/null --max-time 5 "$1" 2>/dev/null; then return 0; fi
 		i=$((i + 1))
 		sleep 1
 	done
-	return 1
+	# The last try says why.
+	core_curl -sS -o /dev/null --max-time 5 "$1"
 }
 
 same_body() { # url, file
-	curl -ksf --max-time 20 "$1" -o "$work/body" && cmp -s "$work/body" "$2"
+	core_curl -sf --max-time 20 "$1" -o "$work/body" && cmp -s "$work/body" "$2"
+}
+
+api_document() { # base URL
+	core_curl -sf -b "$work/cookies" "$1/api/ui/v1/openapi.json" -o "$work/openapi.json" &&
+		grep -q '"openapi"' "$work/openapi.json"
+}
+
+# Core's certificate (#55). Core's web certificate carries its LAN names and addresses, never
+# loopback, where the checks reach it. core_curl (scripts/core-curl.sh) and the API calls of
+# package-transitions.py (e2_at) trust only core's LAN CA root and check the certificate against a
+# name it carries. Both files are read from core's data directory ($core_data) before every call:
+# never from the network, and current after core re-issues its certificate.
+core_data=/var/lib/picket-core
+core_tls() {
+	mkdir -p "$work/core-tls"
+	for f in ca.crt web.crt; do
+		if [ -r "$core_data/lanca/$f" ]; then
+			cat "$core_data/lanca/$f"
+		else
+			as_root cat "$core_data/lanca/$f"
+		fi > "$work/core-tls/$f.tmp" || return 1
+		mv "$work/core-tls/$f.tmp" "$work/core-tls/$f"
+	done
+}
+core_curl() { core_tls && PICKET_CORE_TLS=$work/core-tls "$root/scripts/core-curl.sh" "$@"; }
+
+# package-transitions.py with core's address, session cookie, LAN CA root and certificate name.
+e2_at() { # core base URL, package-transitions.py arguments
+	e2_base=$1
+	shift
+	core_tls || return 1
+	e2_tls_name=$(PICKET_CORE_TLS=$work/core-tls "$root/scripts/core-curl.sh" --tls-name) || return 1
+	PICKET_E2_BASE=$e2_base PICKET_E2_COOKIES=$work/cookies PICKET_E2_CA=$work/core-tls/ca.crt \
+		PICKET_E2_TLS_NAME=$e2_tls_name python3 -I "$root/scripts/package-transitions.py" "$@"
 }
 
 # Signs in as admin with the first password (decision 0009: POST /api/ui/v1/session with
@@ -485,11 +521,11 @@ sign_in() { # base URL, password file
 	umask 077
 	as_root head -n 1 "$2" | python3 -c 'import json, sys; print(json.dumps({"user": "admin", "password": sys.stdin.read().strip()}))' > "$work/sign-in.json"
 	umask 022
-	curl -ksf --max-time 20 -c "$work/cookies" -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' \
+	core_curl -sf --max-time 20 -c "$work/cookies" -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' \
 		--data-binary @"$work/sign-in.json" -o /dev/null "$1/api/ui/v1/session" || return 1
 	rm -f "$work/sign-in.json"
 	grep -q 'picket-session' "$work/cookies" &&
-		[ "$(curl -ks -b "$work/cookies" -o /dev/null -w '%{http_code}' "$1/api/ui/v1/session")" = 200 ]
+		[ "$(core_curl -s -b "$work/cookies" -o /dev/null -w '%{http_code}' "$1/api/ui/v1/session")" = 200 ]
 }
 
 # --- C: core lifecycle ---------------------------------------------------------------------------
@@ -499,11 +535,12 @@ core_active() { as_root systemctl is-active --quiet picket-core.service; }
 wait_core() { # seconds
 	i=0
 	while [ "$i" -lt "$1" ]; do
-		if core_active && curl -ks -o /dev/null --max-time 5 "https://127.0.0.1:8443/"; then return 0; fi
+		if core_active && core_curl -s -o /dev/null --max-time 5 "https://127.0.0.1:8443/" 2>/dev/null; then return 0; fi
 		i=$((i + 1))
 		sleep 1
 	done
-	return 1
+	# The last try says why.
+	core_active && core_curl -sS -o /dev/null --max-time 5 "https://127.0.0.1:8443/"
 }
 
 mode_owner() { # path -> "<octal mode> <user>:<group>"
@@ -543,7 +580,7 @@ core_lifecycle() {
 	as_root systemctl restart picket-core.service
 	check "core back after placing the extension builds" wait_core 60
 	xpi=$(basename "$(ls "$out"/extension/*.xpi)")
-	check "GET /browser-extension/$xpi is the packaged build" sh -c "curl -ksf 'https://127.0.0.1:8443/browser-extension/$xpi' | cmp -s - '$out/extension/$xpi'"
+	check "GET /browser-extension/$xpi is the packaged build" same_body "https://127.0.0.1:8443/browser-extension/$xpi" "$out/extension/$xpi"
 
 	identity=$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core)
 	check "core identity readable" test -n "$identity"
@@ -872,7 +909,7 @@ E2_UPSTREAM_PORT=15399
 E2_UPSTREAM_LOG=/run/picket-e2-upstream.log
 CORE_BASE=https://127.0.0.1:8443
 
-e2() { PICKET_E2_BASE=$CORE_BASE PICKET_E2_COOKIES=$work/cookies python3 -I "$root/scripts/package-transitions.py" "$@"; }
+e2() { e2_at "$CORE_BASE" "$@"; }
 
 require_pair() {
 	vn=$(sed -n 's/^next_version\t//p' "$out/BUILD-INFO.tsv")
@@ -1158,6 +1195,7 @@ edge_install_dns() {
 		--web-port "$core_web_port" --edge-port "$core_edge_port"
 	"$core_bin" run --data-dir "$work/core-data" > "$work/core.log" 2>&1 &
 	edge_core_pid=$!
+	core_data="$work/core-data"
 	local_core_base="https://127.0.0.1:$core_web_port"
 	check "local core answers on its web port" wait_http "$local_core_base/" 60
 	check "sign in to local core" sign_in "$local_core_base" "$work/core-data/initial-password"
@@ -1166,15 +1204,13 @@ edge_install_dns() {
 	printf '{"core_url": "https://127.0.0.1:%s", "core_key": "%s"}\n' "$core_edge_port" "$core_key" > "$work/edge-dns.json"
 	as_root install -o root -g picket -m 0640 "$work/edge-dns.json" /etc/picket/edge.json
 	as_root systemctl restart picket-edge.service
-	edge=$(PICKET_E2_BASE=$local_core_base PICKET_E2_COOKIES=$work/cookies python3 -I "$root/scripts/package-transitions.py" enroll "$E2_EDGE") ||
+	edge=$(e2_at "$local_core_base" enroll "$E2_EDGE") ||
 		die "the edge's key never showed up as pending"
 	record "edge enrolled at local core" pass
 	check "policy: local resolver, listener $E2_LISTEN, blocked.e2.picket.example.org blocked" \
-		env PICKET_E2_BASE="$local_core_base" PICKET_E2_COOKIES="$work/cookies" \
-		python3 -I "$root/scripts/package-transitions.py" policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN"
+		e2_at "$local_core_base" policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN"
 	check "edge runs core's config and bundles" \
-		env PICKET_E2_BASE="$local_core_base" PICKET_E2_COOKIES="$work/cookies" \
-		python3 -I "$root/scripts/package-transitions.py" wait-applied "$edge" 300
+		e2_at "$local_core_base" wait-applied "$edge" 300
 	check "readiness: state.json reports ready_version $v" wait_edge_ready /var/lib/picket/state.json "$v" 60
 	check "known allowed name is answered" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
 	check "known blocked name is blocked" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
@@ -1274,17 +1310,23 @@ guest_run() {
 	as_root systemd-run -M "$machine" --wait --pipe --collect --quiet "$@"
 }
 
+# core-curl.sh in the guest reads core's LAN CA root and web certificate from
+# /var/lib/picket-core/lanca itself (#55); /root/picket-check/e2 runs package-transitions.py with them.
+guest_curl=/root/picket-check/core-curl.sh
+
 guest_wait_core() { # seconds
 	i=0
 	while [ "$i" -lt "$1" ]; do
 		if as_root systemctl -M "$machine" is-active --quiet picket-core.service &&
-			guest_run curl -ks -o /dev/null --max-time 5 https://127.0.0.1:8443/; then
+			guest_run "$guest_curl" -s -o /dev/null --max-time 5 https://127.0.0.1:8443/ 2>/dev/null; then
 			return 0
 		fi
 		i=$((i + 1))
 		sleep 1
 	done
-	return 1
+	# The last try says why.
+	as_root systemctl -M "$machine" is-active --quiet picket-core.service &&
+		guest_run "$guest_curl" -sS -o /dev/null --max-time 5 https://127.0.0.1:8443/
 }
 
 guest_sign_in() {
@@ -1294,12 +1336,12 @@ guest_sign_in() {
 		umask 077
 		head -n 1 /var/lib/picket-core/initial-password |
 			python3 -c "import json, sys; print(json.dumps({\"user\": \"admin\", \"password\": sys.stdin.read().strip()}))" > /run/picket-sign-in.json
-		curl -ksf --max-time 20 -c /run/picket-cookies -H "X-Picket-UI: 1" -H "Content-Type: application/json" \
+		/root/picket-check/core-curl.sh -sf --max-time 20 -c /run/picket-cookies -H "X-Picket-UI: 1" -H "Content-Type: application/json" \
 			--data-binary @/run/picket-sign-in.json -o /dev/null https://127.0.0.1:8443/api/ui/v1/session
 		rm -f /run/picket-sign-in.json
 		umask 022
 		grep -q "picket-session" /run/picket-cookies &&
-			[ "$(curl -ks -b /run/picket-cookies -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 200 ]
+			[ "$(/root/picket-check/core-curl.sh -s -b /run/picket-cookies -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 200 ]
 	'
 }
 
@@ -1475,6 +1517,17 @@ prepare_reboot_rootfs() {
 	as_root chmod -R go-w "$rootfs/root/picket-check/edge-rel" || return 1
 	as_root cp -R "$out/ui/dist" "$rootfs/root/picket-check/ui-dist" || return 1
 	as_root install -m 0755 "$root/scripts/package-transitions.py" "$rootfs/root/picket-check/package-transitions.py" || return 1
+	as_root install -m 0755 "$root/scripts/core-curl.sh" "$rootfs/root/picket-check/core-curl.sh" || return 1
+	# package-transitions.py with the guest core's address, session, LAN CA root and certificate name.
+	cat <<EOF | as_root tee "$rootfs/root/picket-check/e2" >/dev/null || return 1
+#!/bin/sh
+set -eu
+PICKET_E2_TLS_NAME=\$(/root/picket-check/core-curl.sh --tls-name)
+export PICKET_E2_BASE=$CORE_BASE PICKET_E2_COOKIES=/run/picket-cookies
+export PICKET_E2_CA=/var/lib/picket-core/lanca/ca.crt PICKET_E2_TLS_NAME
+exec python3 -I /root/picket-check/package-transitions.py "\$@"
+EOF
+	as_root chmod 0755 "$rootfs/root/picket-check/e2" || return 1
 	# Persistent stub upstream resolver unit (named without the picket- prefix so the updater never retires it).
 	cat <<EOF | as_root tee "$rootfs/etc/systemd/system/test-e2-upstream.service" >/dev/null || return 1
 [Unit]
@@ -1747,8 +1800,7 @@ core_reboot() {
 	identity=$(guest_run /usr/bin/picket-core identity --data-dir /var/lib/picket-core)
 	pw_sum=$(guest_run /bin/sh -c 'sha256sum /var/lib/picket-core/initial-password | cut -d" " -f1')
 	check "boot 1: sign in to core" guest_sign_in
-	edge_port=$(guest_run env PICKET_E2_BASE="$CORE_BASE" PICKET_E2_COOKIES=/run/picket-cookies \
-		python3 -I /root/picket-check/package-transitions.py edge-port) || die "guest core edge port"
+	edge_port=$(guest_run /root/picket-check/e2 edge-port) || die "guest core edge port"
 	check "boot 1: install edge release on debian platform" \
 		guest_run "/root/picket-check/edge-rel/picket-edge-$v-$arch/picket-edge-update" install --platform debian
 	guest_run /bin/sh -c "
@@ -1756,14 +1808,12 @@ core_reboot() {
 		install -o root -g picket -m 0640 /run/edge.json /etc/picket/edge.json
 		rm -f /run/edge.json
 		systemctl restart picket-edge.service"
-	edge_id=$(guest_run env PICKET_E2_BASE="$CORE_BASE" PICKET_E2_COOKIES=/run/picket-cookies \
-		python3 -I /root/picket-check/package-transitions.py enroll "$E2_EDGE") || die "guest edge enrollment"
+	edge_id=$(guest_run /root/picket-check/e2 enroll "$E2_EDGE") || die "guest edge enrollment"
 	record "boot 1: edge enrolled at core" pass
 	check "boot 1: policy applied and edge ready" guest_run /bin/sh -c "
 		set -eu
-		export PICKET_E2_BASE='$CORE_BASE' PICKET_E2_COOKIES=/run/picket-cookies
-		python3 -I /root/picket-check/package-transitions.py policy '$edge_id' '$E2_UPSTREAM_PORT' '$E2_LISTEN'
-		python3 -I /root/picket-check/package-transitions.py wait-applied '$edge_id' 300"
+		/root/picket-check/e2 policy '$edge_id' '$E2_UPSTREAM_PORT' '$E2_LISTEN'
+		/root/picket-check/e2 wait-applied '$edge_id' 300"
 	check "boot 1: edge reports ready_version $v" guest_wait_edge_ready "$v" 60
 	check "boot 1: allowed and blocked DNS queries answered before reboot" guest_run /bin/sh -c "
 		set -eu
@@ -1802,16 +1852,16 @@ core_reboot() {
 		[ \"\$(sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)\" = '$pw_sum' ]"
 	# shellcheck disable=SC2016 # expanded inside the guest shell
 	check "boot 2: API refuses unauthenticated request" guest_run /bin/sh -c '
-		[ "$(curl -ks -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 401 ]'
+		[ "$(/root/picket-check/core-curl.sh -s -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 401 ]'
 	check "boot 2: sign in with initial password" guest_sign_in
 	asset=$(cd "$out/ui/dist" && find assets -type f -name '*.js' | LC_ALL=C sort | head -n 1)
 	[ -n "$asset" ] || die "no hashed script in $out/ui/dist/assets"
 	check "boot 2: core serves assembled UI and API after reboot" guest_run /bin/sh -c "
 		set -eu
-		curl -ksf --max-time 20 https://127.0.0.1:8443/ | cmp -s - /root/picket-check/ui-dist/index.html
-		curl -ksf --max-time 20 'https://127.0.0.1:8443/$asset' | cmp -s - '/root/picket-check/ui-dist/$asset'
-		[ \"\$(curl -ks -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/assets/missing-0000.js)\" = 404 ]
-		curl -ksf -b /run/picket-cookies https://127.0.0.1:8443/api/ui/v1/openapi.json | grep -q '\"openapi\"'"
+		$guest_curl -sf --max-time 20 https://127.0.0.1:8443/ | cmp -s - /root/picket-check/ui-dist/index.html
+		$guest_curl -sf --max-time 20 'https://127.0.0.1:8443/$asset' | cmp -s - '/root/picket-check/ui-dist/$asset'
+		[ \"\$($guest_curl -s -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/assets/missing-0000.js)\" = 404 ]
+		$guest_curl -sf -b /run/picket-cookies https://127.0.0.1:8443/api/ui/v1/openapi.json | grep -q '\"openapi\"'"
 	check "boot 2: edge reports ready_version $v after reboot" guest_wait_edge_ready "$v" 60
 	check "boot 2: edge answers known allowed and blocked queries after reboot" guest_run /bin/sh -c "
 		set -eu

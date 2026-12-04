@@ -29,6 +29,8 @@ on:
       - scripts/check-packages.sh
       - scripts/stamp-package-version.py
       - scripts/package-transitions.py
+      - scripts/test_package_transitions.py
+      - scripts/core-curl.sh
       - .github/workflows/packages.yml
       - '!packaging/docker/**'
       - '!browser-extension/test/**'
@@ -59,6 +61,8 @@ on:
       - scripts/check-packages.sh
       - scripts/stamp-package-version.py
       - scripts/package-transitions.py
+      - scripts/test_package_transitions.py
+      - scripts/core-curl.sh
       - .github/workflows/packages.yml
       - '!packaging/docker/**'
       - '!browser-extension/test/**'
@@ -97,6 +101,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - name: The E2 helper verifies core's certificate (unit tests)
+        run: python3 -m unittest scripts/test_package_transitions.py -v
 
       - name: Install the pinned Rust toolchain
         run: |

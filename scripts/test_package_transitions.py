@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 """Unit tests for transport hardening in scripts/package-transitions.py."""
+# ruff: noqa: S603, S607 (openssl makes the test certificates)
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
 import io
+import json
+import os
 import pathlib
+import shutil
 import ssl
+import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "package-transitions.py"
 SPEC = importlib.util.spec_from_file_location("package_transitions", SCRIPT_PATH)
@@ -41,7 +50,7 @@ class LoopbackTransportTests(unittest.TestCase):
 
     def test_opener_forbids_file_http_and_redirects(self) -> None:
         ctx = ssl.create_default_context()
-        opener = mod._build_loopback_opener(ctx)
+        opener = mod._build_loopback_opener(ctx, "10.0.0.2")
         with self.assertRaises(urllib.error.URLError):
             opener.open("file:///etc/passwd", timeout=1)
         with self.assertRaises(urllib.error.URLError):
@@ -61,6 +70,97 @@ class LoopbackTransportTests(unittest.TestCase):
         self.assertEqual(ctx_err.exception.code, 302)
         self.assertIn("unexpected redirect", str(ctx_err.exception))
         ctx_err.exception.close()
+
+
+def _openssl(*args: str) -> None:
+    subprocess.run(["openssl", *args], check=True, capture_output=True)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class CoreCertificateTests(unittest.TestCase):
+    """A server on loopback with a certificate for a LAN address only, as core's (#55)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = pathlib.Path(cls.tmp.name)
+        cls.dir = d
+        for name in ("ca", "other-ca"):
+            _openssl(
+                "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                "-keyout", str(d / f"{name}.key"), "-out", str(d / f"{name}.crt"), "-days", "2",
+                "-subj", f"/CN={name}", "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            )
+        _openssl(
+            "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+            "-keyout", str(d / "web.key"), "-out", str(d / "web.csr"), "-subj", "/",
+        )
+        (d / "ext").write_text(
+            "subjectAltName=critical,IP:10.123.0.1\nbasicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
+            "authorityKeyIdentifier=keyid\nsubjectKeyIdentifier=hash\n"
+        )
+        _openssl(
+            "x509", "-req", "-in", str(d / "web.csr"), "-CA", str(d / "ca.crt"), "-CAkey", str(d / "ca.key"),
+            "-days", "1", "-extfile", str(d / "ext"), "-out", str(d / "web.crt"),
+        )
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        server_ctx.load_cert_chain(d / "web.crt", d / "web.key")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = json.dumps({"host": self.headers.get("Host")}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args) -> None:
+                pass
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server.socket = server_ctx.wrap_socket(cls.server.socket, server_side=True)
+        cls.url = f"https://127.0.0.1:{cls.server.server_address[1]}/"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.tmp.cleanup()
+
+    def _open(self, ca: str, tls_name: str) -> dict:
+        with mock.patch.dict(os.environ, {"PICKET_E2_CA": str(self.dir / ca), "PICKET_E2_TLS_NAME": tls_name}):
+            opener = mod._build_loopback_opener(*mod._core_tls())
+        with opener.open(self.url, timeout=5) as r:
+            return json.loads(r.read())
+
+    def test_verifies_the_certificate_against_its_name_on_loopback(self) -> None:
+        got = self._open("ca.crt", "10.123.0.1")
+        self.assertEqual(got["host"], self.url.removeprefix("https://").rstrip("/"))
+
+    def test_rejects_a_name_the_certificate_does_not_carry(self) -> None:
+        for name in ("10.123.0.2", "127.0.0.1", "core.home.arpa"):
+            with self.assertRaises(urllib.error.URLError, msg=name):
+                self._open("ca.crt", name)
+
+    def test_rejects_another_root(self) -> None:
+        with self.assertRaises(urllib.error.URLError):
+            self._open("other-ca.crt", "10.123.0.1")
+
+    def test_context_verifies(self) -> None:
+        with mock.patch.dict(os.environ, {"PICKET_E2_CA": str(self.dir / "ca.crt"), "PICKET_E2_TLS_NAME": "x"}):
+            ctx, _ = mod._core_tls()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+    def test_needs_the_root_and_the_name(self) -> None:
+        for env in ({}, {"PICKET_E2_CA": str(self.dir / "ca.crt")}, {"PICKET_E2_TLS_NAME": "10.123.0.1"}):
+            with mock.patch.dict(os.environ, env, clear=True), self.assertRaises(SystemExit, msg=env):
+                mod._core_tls()
 
 
 if __name__ == "__main__":
