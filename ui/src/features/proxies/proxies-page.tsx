@@ -5,7 +5,7 @@ import { useDeleteEntity, useEntities } from "@/api/queries";
 import type { FeedProviderDef, ProxyDef } from "@/api/types";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Confirm } from "@/components/patterns/confirm";
-import { Empty, PageHeader, Panel } from "@/components/patterns/page";
+import { Empty, PageHeader } from "@/components/patterns/page";
 import { ErrorState, LoadingState } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
@@ -59,8 +59,14 @@ export function ProxiesPage() {
       {proxies.error && <ErrorState error={proxies.error} onRetry={() => void proxies.refetch()} />}
       {proxies.isPending && <LoadingState />}
       {proxies.data &&
-        <Panel flush><CollectionTable label="Proxies" rows={proxies.data} columns={columns} rowKey={(p) => p.id} rowLabel={(p) => p.name}
-          empty={<Empty title="No proxies yet">Providers connect directly until you select a proxy.</Empty>} /></Panel>}
+        <CollectionTable
+          label="Proxies"
+          rows={proxies.data}
+          columns={columns}
+          rowKey={(p) => p.id}
+          rowLabel={(p) => p.name}
+          empty={<Empty title="No proxies yet">Providers connect directly until you select a proxy.</Empty>}
+        />}
       {editor && <ProxyEditor saved={editor === "new" ? undefined : editor} onSaved={() => setEditor(null)} onClose={() => setEditor(null)} />}
     </>
   );
