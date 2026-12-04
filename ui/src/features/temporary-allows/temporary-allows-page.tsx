@@ -231,7 +231,7 @@ function AllowSection({ state, edge, pointAt }: { state: Wanted; edge: string; p
   if (q.data === undefined) body = q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={3} />;
   else
     body = (
-      <div className="space-y-3">
+      <div className="panel-table-group space-y-3">
         <OutcomeNote outcome={outcome} onDismiss={clear} />
         <PagedListError query={q} placement="top" what="more allows" />
         <CollectionTable

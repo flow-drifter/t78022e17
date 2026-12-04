@@ -179,7 +179,7 @@ function ImportNewList() {
       <FormSection title="The new feed" description="The import makes a manual list. Its id must be free.">
         <IdField state={id} label="New feed id" />
         <Field label="Name (optional)" help={declared?.name ? "Left empty, the file's own name is used." : "Left empty, the id is shown."}>
-          {(control) => <Input {...control} value={name} onChange={(e) => setName(e.target.value)} placeholder={declared?.name ?? undefined} autoComplete="off" />}
+          {(control) => <Input {...control} value={name} onChange={(e) => setName(e.target.value)} placeholder={declared?.name ?? undefined} className="max-w-md" autoComplete="off" />}
         </Field>
         {isPlainList(kind) && (
           <Field label="Format" help="How the file's lines are read.">
@@ -236,7 +236,7 @@ export function NewFeedPage() {
     </Link>
   );
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={start === "import" ? "Import a list" : "New manual list"}
         crumbs={[{ label: "Feeds", to: "/feeds" }, { label: start === "import" ? "Import a list" : "New manual list" }]}

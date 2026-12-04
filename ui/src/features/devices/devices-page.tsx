@@ -117,10 +117,10 @@ function SeenDevices() {
     },
     { id: "profile", header: "Profile, by the current configuration", priority: "status", cell: (dev) => <ProfileCell p={of(dev)} known={known} /> },
     { id: "last", header: "Last seen", priority: "detail", from: "sm", className: "whitespace-nowrap", sort: (a, b) => Date.parse(a.last_seen ?? "") - Date.parse(b.last_seen ?? ""), cell: (dev) => <TimeAgo value={dev.last_seen} /> },
-    { id: "queries", header: "Queries", priority: "detail", from: "sm", align: "right", className: "tabular-nums", sort: (a, b) => a.queries - b.queries, cell: (dev) => formatCompact(dev.queries) },
-    { id: "macs", header: "MAC addresses", priority: "detail", from: "md", cell: (dev) => <DeviceMacs device={dev} /> },
-    { id: "addresses", header: "Source addresses", priority: "detail", from: "lg", cell: (dev) => <SafeText mono>{dev.addresses.join(", ")}</SafeText> },
-    { id: "edge", header: "Edge", priority: "detail", from: "lg", className: "whitespace-nowrap", cell: (dev) => <SafeText>{dev.edge}</SafeText> },
+    { id: "queries", header: "Queries", priority: "detail", from: "md", align: "right", className: "tabular-nums", sort: (a, b) => a.queries - b.queries, cell: (dev) => formatCompact(dev.queries) },
+    { id: "macs", header: "MAC addresses", priority: "detail", from: "xl", cell: (dev) => <DeviceMacs device={dev} /> },
+    { id: "addresses", header: "Source addresses", priority: "detail", from: "xl", cell: (dev) => <SafeText mono>{dev.addresses.join(", ")}</SafeText> },
+    { id: "edge", header: "Edge", priority: "detail", from: "xl", className: "whitespace-nowrap", cell: (dev) => <SafeText>{dev.edge}</SafeText> },
     {
       id: "add",
       header: "Add as client",
@@ -132,7 +132,7 @@ function SeenDevices() {
         !dev.client && !of(dev).entry ? (
           <Button asChild size="sm" variant="outline">
             <Link to="/new/client" search={{ device: dev.key }} aria-label={`Add ${deviceLabel(dev)} as a client`}>
-              <UserPlusIcon /> <span className="hidden sm:inline">Add as client</span>
+              <UserPlusIcon /> <span className="hidden md:inline">Add as client</span>
             </Link>
           </Button>
         ) : null,
@@ -339,7 +339,7 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
     },
   ];
   return (
-    <div className="space-y-3">
+    <div className="panel-table-group space-y-3">
       <CollectionTable
         label="Clients"
         columns={columns}

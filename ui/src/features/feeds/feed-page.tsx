@@ -305,7 +305,7 @@ export function FeedPage() {
   // form's draft stay.
   if (feed.data === undefined)
     return (
-      <div className="mx-auto max-w-5xl space-y-4">
+      <div className="space-y-4">
         <PageHeader title={<SafeText>{feedId}</SafeText>} documentTitle={feedId} crumbs={[{ label: "Feeds", to: "/feeds" }, { label: <SafeText>{feedId}</SafeText> }]} />
         {feed.error ? <ErrorState error={feed.error} onRetry={() => void feed.refetch()} /> : <LoadingState rows={8} />}
         <p className="text-small text-muted-foreground">
@@ -316,7 +316,7 @@ export function FeedPage() {
       </div>
     );
   return (
-    <div className="mx-auto max-w-5xl">
+    <div>
       <FeedBody key={feedId} feed={feed.data} />
     </div>
   );

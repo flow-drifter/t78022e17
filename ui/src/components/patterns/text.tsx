@@ -25,7 +25,7 @@ export function SafeText({
   const text = multiline ? escapeControlKeepLines(children) : escapeControl(children);
   return (
     <span
-      className={cn(mono && "font-mono text-[0.85em]", multiline && "whitespace-pre-wrap", "break-words", className)}
+      className={cn(mono ? "font-mono wrap-anywhere" : "break-words", multiline && "whitespace-pre-wrap", className)}
       title={title ? text : undefined}
     >
       {text}
@@ -54,7 +54,7 @@ export function RichText({ text, className }: { text: string | undefined; classN
     <span className={className}>
       {parts.map((p, i) =>
         p.startsWith("`") && p.endsWith("`") && p.length > 2 ? (
-          <code key={i} className="rounded bg-muted px-1 py-px font-mono text-[0.85em]">
+          <code key={i} className="rounded bg-muted px-1 py-px font-mono">
             {p.slice(1, -1)}
           </code>
         ) : (
@@ -66,5 +66,5 @@ export function RichText({ text, className }: { text: string | undefined; classN
 }
 
 export function Mono({ children, className }: { children: React.ReactNode; className?: string }) {
-  return <code className={cn("font-mono text-[0.85em]", className)}>{children}</code>;
+  return <code className={cn("font-mono wrap-anywhere", className)}>{children}</code>;
 }

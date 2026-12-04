@@ -516,13 +516,12 @@ export function Updates({ feed, open }: { feed: FeedDef; open: number | undefine
     <Panel
       title="Updates"
       description="One for each change to the feed's entries: a download, a re-read after a settings change, an expiry sweep or an import. An update that is held or rejected changes nothing; the feed keeps what it had."
-      flush
     >
       <PagedListError query={q} placement="top" what="The updates" />
       {q.isPending ? (
-        <LoadingState rows={6} className="m-4" />
+        <LoadingState rows={6} />
       ) : q.error && items.length === 0 ? (
-        <ErrorState error={q.error} onRetry={() => void q.refetch()} className="m-4" />
+        <ErrorState error={q.error} onRetry={() => void q.refetch()} />
       ) : (
         <CollectionTable
           label="Updates"
@@ -533,7 +532,7 @@ export function Updates({ feed, open }: { feed: FeedDef; open: number | undefine
           selectedRow={named.state === "found" ? String(named.run.id) : undefined}
           onRowClick={(r) => setOpen(r.id)}
           empty={
-            <Empty title="No updates yet." className="m-4">
+            <Empty title="No updates yet.">
               {feed.provider ? "The first one is stored when the provider's next check downloads this feed's file." : "The first one is stored when the file is saved."}
             </Empty>
           }

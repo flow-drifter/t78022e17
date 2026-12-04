@@ -55,10 +55,10 @@ const COLUMNS: Column<SafetyFinding>[] = [
         <StatusText tone="observing">{label(SAFETY_FINDING, x.kind)}: still blocks</StatusText>
       ),
   },
-  { id: "raw", header: "Block entry", priority: "detail", from: "lg", cell: (x) => (x.raw ? <SafeText mono>{x.raw}</SafeText> : <span className="text-muted-foreground">Not stated</span>) },
+  { id: "raw", header: "Block entry", priority: "detail", from: "xl", cell: (x) => (x.raw ? <SafeText mono>{x.raw}</SafeText> : <span className="text-muted-foreground">Not stated</span>) },
   { id: "in", header: "Blocked by", priority: "detail", from: "md", cell: (x) => <Where feed={x.feed} bundle={x.bundle} /> },
   { id: "by", header: "Matched by", priority: "detail", from: "md", cell: (x) => <Where feed={x.by_feed} bundle={x.by_bundle} /> },
-  { id: "since", header: "First found", priority: "detail", from: "lg", sort: (a, b) => a.first_seen.localeCompare(b.first_seen), cell: (x) => <TimeAgo value={x.first_seen} /> },
+  { id: "since", header: "First found", priority: "detail", from: "xl", sort: (a, b) => a.first_seen.localeCompare(b.first_seen), cell: (x) => <TimeAgo value={x.first_seen} /> },
 ];
 
 /** The findings loaded so far, with Load more while core has more. A finding leaves the list by itself once its cause is gone. */
@@ -72,7 +72,7 @@ export function FindingsList({ q, label: name, none }: { q: ReturnType<typeof us
         rows={items}
         rowKey={(x) => String(x.id)}
         rowLabel={(x) => x.value}
-        empty={<div className="p-4 text-body text-muted-foreground">{none}</div>}
+        empty={<div className="text-body text-muted-foreground">{none}</div>}
         more={{ hasMore: q.hasNextPage, loading: q.isFetching, onMore: () => void q.fetchNextPage(), label: "Load more findings" }}
       />
       <PagedListError query={q} placement="bottom" what="More findings" />
@@ -206,7 +206,7 @@ export function BundleFindings({ bundle }: { bundle: BundleDef }) {
                 </ul>
               )}
             </Panel>
-            <Panel title={w.title} description={w.description} flush>
+            <Panel title={w.title} description={w.description}>
               {purpose === "block" && <KindFilter counts={data.pages[0]?.counts} kind={kind} onKind={setKind} />}
               <FindingsList q={q} label={w.title} none={w.none} />
             </Panel>

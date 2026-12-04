@@ -1,31 +1,8 @@
 import * as React from "react";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { useDocumentTitle } from "@/components/patterns/page";
 import { cn } from "@/lib/utils";
 
-export function PageHeader({
-  title,
-  description,
-  actions,
-  children,
-}: {
-  title: React.ReactNode;
-  description?: React.ReactNode;
-  actions?: React.ReactNode;
-  children?: React.ReactNode;
-}) {
-  useDocumentTitle(typeof title === "string" ? title : null);
-  return (
-    <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-      <div className="min-w-0 space-y-1">
-        <h1 className="text-2xl font-semibold tracking-tight break-words">{title}</h1>
-        {description && <div className="text-sm text-muted-foreground">{description}</div>}
-        {children}
-      </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
-    </div>
-  );
-}
+export { PageHeader } from "@/components/patterns/page";
 
 export function Section({
   title,
@@ -46,7 +23,7 @@ export function Section({
     <Card className={cn("gap-3", className)}>
       {(title || actions || description) && (
         <CardHeader>
-          {title && <CardTitle className="text-base leading-none">{title}</CardTitle>}
+          {title && <CardTitle>{title}</CardTitle>}
           {description && <CardDescription>{description}</CardDescription>}
           {actions && <CardAction className="flex flex-wrap gap-2">{actions}</CardAction>}
         </CardHeader>

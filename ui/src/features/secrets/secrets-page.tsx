@@ -266,7 +266,7 @@ export function SecretsPage() {
         if (!r.writable) return <span className="text-small text-muted-foreground">Managed in {r.source}</span>;
         return (
           <span className="flex flex-wrap justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => edit(r.name)} aria-label={`${r.state === "set" ? "Replace the value of" : "Set the value of"} ${r.name}`}>
+            <Button type="button" variant="outline" size="sm" className="max-sm:h-auto max-sm:max-w-full max-sm:py-1 max-sm:whitespace-normal" onClick={() => edit(r.name)} aria-label={`${r.state === "set" ? "Replace the value of" : "Set the value of"} ${r.name}`}>
               {r.state === "set" ? "Replace value" : "Set value"}
             </Button>
             {r.state !== "missing" && r.source === "local" && (

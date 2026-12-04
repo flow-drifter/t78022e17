@@ -183,8 +183,8 @@ export function FeedsPage() {
         }
         actions={create}
       />
-      <Panel flush>
-        <div className="flex flex-wrap items-end gap-2 px-4 py-3" role="search" aria-label="Filter feeds">
+      <Panel>
+        <div className="flex flex-wrap items-end gap-2 pb-3" role="search" aria-label="Filter feeds">
           <label className="flex min-w-0 flex-col gap-1 text-small text-muted-foreground">
             Name, id or provider
             <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
@@ -207,11 +207,11 @@ export function FeedsPage() {
               rowLabel={(f) => f.name || f.id || ""}
               empty={
                 rows.length === 0 ? (
-                  <Empty title="No feeds yet." action={create} className="m-4">
+                  <Empty title="No feeds yet." action={create}>
                     Add a feed provider to download lists, or write a manual list of your own.
                   </Empty>
                 ) : (
-                  <Empty title="No feed matches." className="m-4">
+                  <Empty title="No feed matches.">
                     Change the text or what is shown.
                   </Empty>
                 )

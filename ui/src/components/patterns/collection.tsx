@@ -70,9 +70,18 @@ export interface Selection<R> {
   disabled?: (row: R) => boolean;
 }
 
+const SORT_HEADING = {
+  asc: { aria: "ascending", icon: ArrowUpIcon },
+  desc: { aria: "descending", icon: ArrowDownIcon },
+  none: { aria: "none", icon: ChevronsUpDownIcon },
+} as const;
+
 const ORDER: Breakpoint[] = ["sm", "md", "lg", "xl"];
 // Written out in full: Tailwind finds class names by reading the source.
 const COLUMN_FROM: Record<Breakpoint, string> = { sm: "hidden sm:table-cell", md: "hidden md:table-cell", lg: "hidden lg:table-cell", xl: "hidden xl:table-cell" };
+// Once all detail columns are visible the disclosure disappears and the last data cell
+// becomes the outside edge of the table.
+const END_GUTTER_FROM: Record<Breakpoint, string> = { sm: "sm:pe-4", md: "md:pe-4", lg: "lg:pe-4", xl: "xl:pe-4" };
 const CELL_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden" };
 const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden" };
 
@@ -159,6 +168,8 @@ export function CollectionTable<R>({
   const hidden = columns.filter((c) => c.priority !== "detail" && c.hiddenBelowSm).length;
   const span = (narrow ? columns.length - details.length - hidden : columns.length) + (selection ? 1 : 0) + (widest ? 1 : 0);
 
+  const endGutter = widest ? END_GUTTER_FROM[widest] : "last:pe-4";
+
   return (
     <div data-slot="collection" className={cn("space-y-2", className)}>
       {selection && someSelected && (
@@ -172,7 +183,7 @@ export function CollectionTable<R>({
           </Button>
         </div>
       )}
-      <div className="rounded-lg border bg-card">
+      <div className="collection-frame">
         {/* Below `sm` the columns' widths are set, not measured: the table is exactly as wide as the
             screen, whatever a cell holds (DESIGN §7). The primary and status columns share what the
             fixed-width ones leave. */}
@@ -180,34 +191,45 @@ export function CollectionTable<R>({
           <thead>
             <tr className="border-b text-small text-muted-foreground">
               {selection && (
-                <th scope="col" className="w-9 py-2 pl-3">
+                <th scope="col" className="w-10 py-2 ps-4">
                   <Checkbox checked={allSelected ? true : someSelected ? "indeterminate" : false} onCheckedChange={toggleAll} aria-label="Select all rows" disabled={selectable.length === 0} />
                 </th>
               )}
-              {columns.map((c) => {
-                const active = sort?.id === c.id ? sort.dir : null;
+              {columns.map((c, i) => {
+                const direction = sort?.id === c.id ? sort.dir : "none";
+                const { aria, icon: SortIcon } = SORT_HEADING[direction];
+                let heading: React.ReactNode = c.header;
+                if (c.headerHidden) {
+                  heading = <span className="sr-only">{c.header}</span>;
+                } else if (c.sort) {
+                  heading = (
+                    <button type="button" onClick={() => cycle(c)} className="-mx-1 inline-flex h-7 items-center gap-1 rounded px-1 hover:text-foreground">
+                      {c.header}
+                      <SortIcon className={cn("size-3.5", direction === "none" && "opacity-60")} aria-hidden />
+                    </button>
+                  );
+                }
                 return (
                   <th
                     key={c.id}
                     scope="col"
-                    aria-sort={c.sort ? (active === "asc" ? "ascending" : active === "desc" ? "descending" : "none") : undefined}
-                    className={cn("px-3 py-2 font-medium max-sm:px-2", c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"], c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden", c.priority === "action" && "max-sm:w-24", c.align === "right" && "text-right", c.className)}
-                  >
-                    {c.headerHidden ? (
-                      <span className="sr-only">{c.header}</span>
-                    ) : c.sort ? (
-                      <button type="button" onClick={() => cycle(c)} className="-mx-1 inline-flex h-7 items-center gap-1 rounded px-1 hover:text-foreground">
-                        {c.header}
-                        {active === "asc" ? <ArrowUpIcon className="size-3.5" aria-hidden /> : active === "desc" ? <ArrowDownIcon className="size-3.5" aria-hidden /> : <ChevronsUpDownIcon className="size-3.5 opacity-60" aria-hidden />}
-                      </button>
-                    ) : (
-                      c.header
+                    aria-sort={c.sort ? aria : undefined}
+                    className={cn(
+                      "px-3 py-2 font-medium max-sm:px-2 first:ps-4",
+                      i === columns.length - 1 && endGutter,
+                      c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
+                      c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
+                      c.priority === "action" && "max-sm:w-24",
+                      c.align === "right" && "text-right",
+                      c.className,
                     )}
+                  >
+                    {heading}
                   </th>
                 );
               })}
               {widest && (
-                <th scope="col" className={cn("w-10 py-2 pr-2", ROW_BELOW[widest])}>
+                <th scope="col" className={cn("w-13 py-2 pe-4", ROW_BELOW[widest])}>
                   <span className="sr-only">More</span>
                 </th>
               )}
@@ -226,15 +248,16 @@ export function CollectionTable<R>({
                     className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", onRowClick && "cursor-pointer", expanded && "border-b-0")}
                   >
                     {selection && (
-                      <td className="py-2 pl-3 align-top" onClick={(e) => e.stopPropagation()}>
+                      <td className="py-2 ps-4 align-top" onClick={(e) => e.stopPropagation()}>
                         <Checkbox checked={selection.selected.has(key)} onCheckedChange={() => toggle(key)} aria-label={selection.label(r)} disabled={selection.disabled?.(r)} />
                       </td>
                     )}
-                    {columns.map((c) => (
+                    {columns.map((c, i) => (
                       <td
                         key={c.id}
                         className={cn(
-                          "px-3 py-2 align-top max-sm:px-2",
+                          "px-3 py-2 align-top max-sm:px-2 first:ps-4",
+                          i === columns.length - 1 && endGutter,
                           // Long names wrap anywhere rather than widen the table past the screen.
                           c.priority === "primary" && "min-w-0 [overflow-wrap:anywhere]",
                           c.priority !== "action" && "max-sm:break-words",
@@ -249,7 +272,7 @@ export function CollectionTable<R>({
                       </td>
                     ))}
                     {widest && (
-                      <td className={cn("py-1.5 pr-2 text-right align-top", ROW_BELOW[widest])} onClick={(e) => e.stopPropagation()}>
+                      <td className={cn("py-1.5 pe-4 text-right align-top", ROW_BELOW[widest])} onClick={(e) => e.stopPropagation()}>
                         <Button
                           type="button"
                           variant="ghost"
@@ -273,7 +296,7 @@ export function CollectionTable<R>({
                   </tr>
                   {widest && expanded && (
                     <tr id={detailId} data-slot="row-detail" className={cn("border-b bg-muted/30 last:border-0", ROW_BELOW[widest])}>
-                      <td colSpan={span} className="px-3 pt-0 pb-3">
+                      <td colSpan={span} className="px-4 pt-0 pb-3">
                         <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-small">
                           {details.map((c) => (
                             <div key={c.id} className={cn("contents", CELL_BELOW[c.from ?? "sm"])}>

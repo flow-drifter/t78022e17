@@ -83,7 +83,7 @@ function AddByKey() {
           }
           {...form.field("key")}
         >
-          {(control) => <Input {...control} value={v.key} onChange={(e) => form.set("key", e.target.value)} autoComplete="off" spellCheck={false} placeholder="SHA256:…" className="font-mono" />}
+          {(control) => <Input {...control} value={v.key} onChange={(e) => form.set("key", e.target.value)} autoComplete="off" spellCheck={false} placeholder="SHA256:…" className="max-w-xl font-mono" />}
         </Field>
         <Choice legend="Platform" options={PLATFORMS} value={v.platform} onChange={(p) => form.set("platform", p)} field={form.field("platform")} />
       </FormSection>
@@ -170,7 +170,7 @@ function Approve({ pending }: { pending: PendingEdge }) {
             help="How the edge is shown. Your choice: the name the key claims is not used unless you take it."
             after={
               pending.claimed_name ? (
-                <Button type="button" variant="outline" size="sm" onClick={() => form.set("name", pending.claimed_name ?? "")}>
+                <Button type="button" variant="outline" size="sm" className="justify-self-start" onClick={() => form.set("name", pending.claimed_name ?? "")}>
                   Use the claimed name
                 </Button>
               ) : undefined
@@ -214,7 +214,7 @@ export function NewEdgePage() {
   const pending = usePendingEdges();
   if (search.pending) {
     return (
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className="space-y-4">
         <PageHeader
           title="Approve a waiting key"
           crumbs={[{ ...CRUMB }, { label: "Waiting for approval", to: "/edges", search: { tab: "waiting" } }, { label: "Approve" }]}
@@ -247,7 +247,7 @@ export function NewEdgePage() {
     );
   }
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="New edge"
         crumbs={[{ ...CRUMB }, { label: "New edge" }]}

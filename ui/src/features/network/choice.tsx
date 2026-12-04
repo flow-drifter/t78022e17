@@ -36,7 +36,7 @@ export function Choice<T extends string>({
   const helpId = help ? `${field.id}-help` : undefined;
   const errId = field.error ? `${field.id}-error` : undefined;
   return (
-    <fieldset id={field.id} tabIndex={-1} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} disabled={disabled} className={cn("grid gap-1.5 outline-none", className)} data-slot="choice">
+    <fieldset id={field.id} tabIndex={-1} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} disabled={disabled} className={cn("grid min-w-0 max-w-3xl gap-1.5 outline-none", className)} data-slot="choice">
       <legend className="mb-1.5 text-body font-medium">{legend}</legend>
       {help && (
         <p id={helpId} className="text-small text-muted-foreground">

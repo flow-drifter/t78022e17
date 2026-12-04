@@ -14,7 +14,7 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 
 const theme = EditorView.theme({
-  "&": { fontSize: "12.5px", backgroundColor: "var(--background)", color: "var(--foreground)" },
+  "&": { fontSize: "var(--text-small)", backgroundColor: "var(--background)", color: "var(--foreground)" },
   ".cm-content": { fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", caretColor: "var(--foreground)" },
   ".cm-gutters": { backgroundColor: "var(--muted)", color: "var(--muted-foreground)", borderRight: "1px solid var(--border)" },
   ".cm-activeLine": { backgroundColor: "color-mix(in oklab, var(--accent) 60%, transparent)" },

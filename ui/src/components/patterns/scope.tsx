@@ -1,14 +1,15 @@
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useEdges, useSettings } from "@/api/queries";
 import { parseDuration } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { escapeControl } from "@/lib/text";
 
 /** The scope every investigation page shares besides its time range: one edge, or all of them. */
-export function EdgeSelector({ value, onChange, allowEach }: { value: string; onChange: (e: string) => void; allowEach?: boolean }) {
+export function EdgeSelector({ value, onChange, allowEach, className }: Readonly<{ value: string; onChange: (e: string) => void; allowEach?: boolean; className?: string }>) {
   const edges = useEdges();
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger size="sm" aria-label="Edge" className="min-w-40">
+      <SelectTrigger size="sm" aria-label="Edge" className={cn("w-52 min-w-0", className)}>
         <SelectValue />
       </SelectTrigger>
       <SelectContent>

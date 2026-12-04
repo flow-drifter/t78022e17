@@ -9,6 +9,7 @@ import { IdSelect, type SelectOption } from "@/components/patterns/select";
 import { SettingField } from "@/components/patterns/setting-field";
 import { TagInput } from "@/components/patterns/tag-input";
 import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
 import { Switch } from "@/components/ui/switch";
 import { formatNumber, formatPercent, formatSeconds, parseDuration } from "@/lib/format";
 import type { ListsFormApi, ListsKind } from "./entity-form";
@@ -119,7 +120,7 @@ export function Setting<K extends ListsKind>({ api, spec }: { api: ListsFormApi<
   return (
     <SettingField label={spec.label} help={spec.help} id={f.id} error={f.error} provenance={spec.own ? undefined : api.prov(spec.path, (def) => sayValue(spec, def))} onReset={spec.own ? undefined : () => api.reset(spec.path)}>
       {(control) => {
-        if (c.kind === "text") return <Input {...control} value={(value as string | null) ?? ""} placeholder={c.placeholder} className={c.mono ? "font-mono" : undefined} autoComplete="off" onChange={(e) => set(e.target.value)} />;
+        if (c.kind === "text") return <Input {...control} value={(value as string | null) ?? ""} placeholder={c.placeholder} className={cn("max-w-xl", c.mono && "font-mono")} autoComplete="off" onChange={(e) => set(e.target.value)} />;
         if (c.kind === "number") return <NumberText {...control} value={value as number | null} onChange={set} nullable={c.none !== undefined} min={c.min ?? 0} suffix={c.none !== undefined ? `${c.unit}; empty: ${c.none}` : c.unit} />;
         if (c.kind === "percent") return <NumberText {...control} value={value as number | null} onChange={set} scale={100} nullable={c.none !== undefined} suffix={c.none !== undefined ? `%; empty: ${c.none}` : "%"} />;
         if (c.kind === "duration") return <DurationInput {...control} value={value as string} units={c.units} onChange={(d) => set(d ?? "")} unitLabel={`${spec.label}: unit`} />;

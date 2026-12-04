@@ -391,7 +391,7 @@ export function FieldShell({
           *
         </span>
       )}
-      {name && name !== label && <code className="font-mono text-[0.7rem] text-muted-foreground">{name}</code>}
+      {name && name !== label && <code className="font-mono text-caption text-muted-foreground">{name}</code>}
       <InfoTip text={description} label={`About ${label}`} />
     </div>
   );

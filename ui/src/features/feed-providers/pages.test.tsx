@@ -221,6 +221,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
     expect((bundles.get("block-common")?.feeds as Rec[]).map((f) => f.feed)).toEqual(expect.arrayContaining(["hagezi-tif", "hagezi-ult", "hagezi-pro"]));
     await waitFor(() => expect(note()).toHaveTextContent("Added 2 feeds to the bundle Common blocks. The bundle is being built again. They no longer wait for a review."), T);
     await waitFor(() => expect(document.activeElement).toBe(note()), T);
+    expect(note()).toHaveRole("status");
     expect(await screen.findByText("No feed waits for a review.", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/Of this provider's 4 feeds, 3 are in a bundle and 1 is off/)).toBeInTheDocument();
   });
@@ -294,7 +295,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
     const before = mutations(calls).length;
     await user.click(within(dialog).getByRole("button", { name: "Delete the feed" }));
     await waitFor(() => expect(note()).toHaveTextContent("Nothing was deleted: the provider has no room for more excluded files."), T);
-    expect(note()).toHaveAttribute("role", "alert");
+    expect(note()).toHaveRole("alert");
     expect(mutations(calls)).toHaveLength(before);
     expect(feeds.get("hagezi-tif")).toBeDefined();
   });
@@ -323,7 +324,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
     await review();
     await user.click(screen.getByRole("button", { name: "Turn off HaGeZi TIF" }));
     await waitFor(() => expect(note()).toHaveTextContent(/Turned off 0 of 1 feed\. Not turned off: hagezi-tif: .*disk full/), T);
-    expect(note()).toHaveAttribute("role", "alert");
+    expect(note()).toHaveRole("alert");
     expect(screen.getByRole("button", { name: "Turn off HaGeZi TIF" })).toBeInTheDocument();
   });
 

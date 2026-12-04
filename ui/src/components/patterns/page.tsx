@@ -78,14 +78,14 @@ export function PageHeader({
           </ol>
         </nav>
       )}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0 space-y-1.5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+        <div className="min-w-0 space-y-1.5 sm:flex-[1_1_18rem]">
           <h1 className="text-title font-semibold tracking-tight break-words">{title}</h1>
           {badges}
           {description && <p className="max-w-3xl text-body text-muted-foreground">{description}</p>}
           {children}
         </div>
-        {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+        {actions && <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">{actions}</div>}
       </div>
     </header>
   );
@@ -98,7 +98,6 @@ export function Panel({
   actions,
   children,
   className,
-  flush,
   id,
 }: {
   title?: React.ReactNode;
@@ -106,8 +105,6 @@ export function Panel({
   actions?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
-  /** The content reaches the card's edges (a table). */
-  flush?: boolean;
   id?: string;
 }) {
   const headingId = React.useId();
@@ -121,12 +118,12 @@ export function Panel({
                 {title}
               </h2>
             )}
-            {description && <p className="text-small text-muted-foreground">{description}</p>}
+            {description && <p className="max-w-3xl text-small text-muted-foreground">{description}</p>}
           </div>
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </div>
       )}
-      <div className={cn("min-w-0", flush ? "" : "px-4 pb-4", !title && !actions && !flush && "pt-4")}>{children}</div>
+      <div className="panel-body min-w-0">{children}</div>
     </section>
   );
 }

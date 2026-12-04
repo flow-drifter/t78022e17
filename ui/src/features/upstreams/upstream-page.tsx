@@ -197,7 +197,7 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
             }}
             field={form.field("protocol")}
           />
-          <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
+          <div className="grid max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
             <Field
               label="IP address"
               required
@@ -211,7 +211,7 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
               {(control) => <Input {...control} value={v.ip} onChange={(e) => form.set("ip", e.target.value)} autoComplete="off" spellCheck={false} placeholder={encrypted ? "1.1.1.1" : "192.168.1.2"} className="font-mono" />}
             </Field>
             <Field label="Port" required {...form.field("port")}>
-              {(control) => <Input {...control} value={v.port} onChange={(e) => form.set("port", e.target.value)} inputMode="numeric" autoComplete="off" className="font-mono" />}
+              {(control) => <Input {...control} value={v.port} onChange={(e) => form.set("port", e.target.value)} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
             </Field>
           </div>
           <When applies={encrypted}>
@@ -265,7 +265,7 @@ const CRUMB = { label: "Upstreams", to: "/upstreams" } as const;
 export function NewUpstreamPage() {
   const navigate = useNavigate();
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader title="New upstream" crumbs={[CRUMB, { label: "New upstream" }]} description="An upstream is one resolver the edges ask, reached by IP address. It answers nothing until an upstream group lists it." />
       <UpstreamForm onSaved={(id) => void navigate({ to: "/upstreams/$upstreamId", params: { upstreamId: id } })} />
     </div>
@@ -279,7 +279,7 @@ export function UpstreamPage() {
   const groups = useEntities("upstream-groups");
   const u = upstream.data;
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={
           <span>

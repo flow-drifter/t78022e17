@@ -128,7 +128,7 @@ export function OrderedPicker({
             aria-label={id ? undefined : addLabel}
             aria-labelledby={id ? `${id}-label ${id}-add` : undefined}
           >
-            <span id={id ? `${id}-add` : undefined} className="flex items-center gap-1.5 text-muted-foreground">
+            <span id={id ? `${id}-add` : undefined} className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
               <PlusIcon className="size-3.5" />
               <SelectValue placeholder={addLabel} />
             </span>

@@ -92,7 +92,7 @@ export function LookupProvidersPage() {
         description="A lookup provider is an external service asked whether a name is bad. A profile that attaches one decides when it is asked: before answering, where the edge waits for the verdict and can block, or after answering, where core checks later and can only alert."
         actions={create}
       />
-      <Panel flush>
+      <Panel>
         <QueryView query={providers} what="Lookup providers" rows={4}>
           {(list) => (
             <CollectionTable
@@ -102,7 +102,7 @@ export function LookupProvidersPage() {
               rowKey={(p) => p.id ?? ""}
               rowLabel={(p) => p.name || p.id || ""}
               empty={
-                <Empty title="No lookup providers yet." action={create} className="m-4">
+                <Empty title="No lookup providers yet." action={create}>
                   Blocking works from bundles alone. A lookup provider adds a live check of names no list holds yet.
                 </Empty>
               }

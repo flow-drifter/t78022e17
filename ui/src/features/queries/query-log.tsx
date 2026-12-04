@@ -218,7 +218,7 @@ export function QueryLogPage() {
 export function QueryRecordPage() {
   const { recordId = "" } = useParams({ strict: false });
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="space-y-4">
       <PageHeader title="Query record" crumbs={[{ label: "Queries", to: "/queries" }, { label: "Record" }]} description="What happened to this query, and why." />
       <RecordView id={recordId} />
     </div>
@@ -334,7 +334,7 @@ function SearchForm({ search, apply }: { search: QueriesSearch; apply: (s: Queri
             </div>
             <div className="space-y-1.5">
               <Label>Edge</Label>
-              <EdgeSelector value={draft.edge ?? "all"} onChange={(v) => set("edge", v === "all" ? undefined : v)} />
+              <EdgeSelector className="w-full" value={draft.edge ?? "all"} onChange={(v) => set("edge", v === "all" ? undefined : v)} />
             </div>
           </div>
         </details>

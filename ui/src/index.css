@@ -110,9 +110,7 @@
   --sidebar-border: oklch(0.28 0.02 265);
 }
 
-@theme inline {
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+@theme static {
   /* Type scale (DESIGN §7): page title, section title, body, secondary, caption. */
   --text-title: 1.25rem;
   --text-title--line-height: 1.75rem;
@@ -124,6 +122,11 @@
   --text-small--line-height: 1.125rem;
   --text-caption: 0.75rem;
   --text-caption--line-height: 1rem;
+}
+
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -243,4 +246,42 @@
 /* CodeMirror fills its container; its own theme comes from the editor component. */
 .cm-editor {
   height: 100%;
+}
+
+@layer components {
+  .collection-frame {
+    @apply rounded-lg border bg-card;
+  }
+  .panel-body {
+    --panel-gutter: calc(var(--spacing) * 4);
+    padding: 0 var(--panel-gutter) var(--panel-gutter);
+  }
+  .panel-body:first-child {
+    padding-top: var(--panel-gutter);
+  }
+
+  /* Groups opt into the panel's full width. A grid, sub-card or other wrapper starts a
+     separate layout, so a table inside it keeps its own frame. */
+  @scope (.panel-body) to (:not(.panel-table-group, [data-slot="collection"], .collection-frame)) {
+    .collection-frame {
+      margin-inline: calc(-1 * var(--panel-gutter));
+      border-inline-width: 0;
+      border-radius: 0;
+      background-color: transparent;
+    }
+  }
+  /* Remove the shared edge only when the table meets it. A filter, empty state, bulk bar or
+     pagination button still receives the normal panel padding. */
+  @scope (.panel-body:first-child) to (:not(:first-child:is(.panel-table-group, [data-slot="collection"], .collection-frame))) {
+    .collection-frame {
+      margin-top: calc(-1 * var(--panel-gutter));
+      border-top-width: 0;
+    }
+  }
+  @scope (.panel-body) to (:not(:last-child:is(.panel-table-group, [data-slot="collection"], .collection-frame))) {
+    .collection-frame {
+      margin-bottom: calc(-1 * var(--panel-gutter));
+      border-bottom-width: 0;
+    }
+  }
 }

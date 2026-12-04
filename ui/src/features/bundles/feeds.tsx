@@ -234,7 +234,7 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
       title="Feeds"
       description={block ? "The lists this bundle is built from, with the rule types taken from each and where its entries are kept on the edge." : "The lists this bundle is built from, with the rule types taken from each."}
     >
-      <div className="space-y-4">
+      <div className="panel-table-group space-y-4">
         <LockNote locked={locked} what="adding or removing a feed here changes this bundle too" />
         <CollectionTable
           label="Bundle feeds"
@@ -267,7 +267,7 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
         )}
         <OutcomeNote outcome={purpose.outcome} onDismiss={purpose.clear} />
 
-        <section aria-label="Add a feed" className="space-y-2 border-t pt-3">
+        <section aria-label="Add a feed" className="panel-table-group space-y-2 border-t pt-3">
           <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
               <h3 className="text-body font-semibold">Add a feed</h3>

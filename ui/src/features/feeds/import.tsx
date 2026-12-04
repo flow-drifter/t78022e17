@@ -74,6 +74,7 @@ export function ImportSource({
         <Label htmlFor="imp-file">File</Label>
         <Input
           id="imp-file"
+          className="max-w-md"
           type="file"
           accept={accept}
           onChange={(e) => {
@@ -109,7 +110,7 @@ export function ImportSource({
               onChange({ file: null, text, info: text ? inspectImport(text.slice(0, HEAD_BYTES), text.length <= HEAD_BYTES) : null });
             }}
             rows={6}
-            className="font-mono text-small"
+            className="max-w-3xl font-mono text-small"
             placeholder={pastePlaceholder}
           />
         </div>

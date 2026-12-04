@@ -273,7 +273,7 @@ export function NewClientPage() {
   const profile = search.profile;
   const initial = React.useMemo(() => (from ? { ...newClientOf(from), ...(profile ? { profile } : {}) } : profile ? { profile } : undefined), [from, profile]);
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title="New client"
         crumbs={[{ label: "Devices", to: "/devices" }, { label: "Clients", to: "/devices", search: { tab: "clients" } }, { label: "New client" }]}
@@ -296,7 +296,7 @@ export function ClientPage() {
   const navigate = useNavigate();
   const entry = useEntity("clients", clientName);
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={
           <span>

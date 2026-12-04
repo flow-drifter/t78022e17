@@ -1,0 +1,246 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { chromium } from "playwright-core";
+import { createServer } from "vite";
+
+let demo;
+let browser;
+let baseURL;
+
+before(async () => {
+  demo = await createServer({ mode: "demo", logLevel: "error", server: { host: "127.0.0.1", port: 0 } });
+  await demo.listen();
+  baseURL = demo.resolvedUrls.local[0];
+  browser = await chromium.launch();
+});
+
+after(async () => {
+  await browser?.close();
+  await demo?.close();
+});
+
+test("registered pages and their linked tabs share the desktop shell gutters and title typography", async t => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 1920, height: 1080 } });
+  await page.goto("/queries");
+  const record = new URL(await page.locator('main a[href*="record="]').first().getAttribute("href"), baseURL).searchParams.get("record");
+  assert.ok(record);
+  const detailPages = {
+    "/alerts/$alertId": "/alerts/102",
+    "/bundles/$bundleId": "/bundles/block-common",
+    "/clients/$clientName": "/clients/emma-tablet",
+    "/devices/$deviceKey": "/devices/emma-tablet",
+    "/edges/$edgeId": "/edges/e-home",
+    "/feed-providers/$providerId": "/feed-providers/hagezi",
+    "/feeds/$feedId": "/feeds/manual-block",
+    "/forward-zones/$zoneId": "/forward-zones/layout-zone",
+    "/listeners/$listenerId": "/listeners/lan-dns",
+    "/lookup-providers/$providerId": "/lookup-providers/q9",
+    "/profiles/$profileId": "/profiles/kids",
+    "/profiles/$profileId/devices": "/profiles/kids/devices",
+    "/profiles/$profileId/trials/$bundleId": "/profiles/default/trials/block-social-trial",
+    "/queries/$recordId": "/queries/" + encodeURIComponent(record),
+    "/upstream-groups/$groupId": "/upstream-groups/cloudflare",
+    "/upstreams/$upstreamId": "/upstreams/cf-dot-1",
+  };
+  await page.route("**/api/ui/v1/forward-zones/layout-zone", route => route.fulfill({
+    json: { id: "layout-zone", zone: "example.test", group: "cloudflare", fallback: "none" },
+  }));
+  const paths = await page.evaluate(async () => {
+    const { routes } = await import("/src/routes/index.ts");
+    return routes.filter(route => route.options.component).map(route => route.options.path);
+  });
+  assert.ok(paths.includes("/edges") && paths.includes("/listeners/$listenerId"));
+  const pages = new Set(paths.map(path => {
+    const route = path.includes("$") ? detailPages[path] : path;
+    assert.ok(route, "Add a demo example for " + path);
+    return route;
+  }));
+  const routeCount = pages.size;
+  assert.equal((await page.locator("main").boundingBox()).width, 1600);
+  for (const route of pages) {
+    await page.goto(route);
+    await page.locator("main h1").waitFor();
+    if (new URL(route, baseURL).searchParams.has("tab")) {
+      await page.getByRole("tabpanel").first().waitFor();
+    } else {
+      const tabs = await page.locator('main a[role="tab"][href]').evaluateAll(links =>
+        links.filter(link => link.pathname === location.pathname && new URL(link.href).searchParams.has("tab")).map(link => link.pathname + link.search)
+      );
+      for (const tab of tabs) pages.add(tab);
+    }
+    const positions = await page.locator("main").evaluate(main => {
+      const bounds = main.getBoundingClientRect();
+      const style = getComputedStyle(main);
+      const expected = [bounds.left + parseFloat(style.paddingLeft), bounds.right - parseFloat(style.paddingRight)];
+      const heading = main.querySelector("h1");
+      const titleStyle = getComputedStyle(heading);
+      const sections = [heading.closest("header") ?? main.firstElementChild, ...main.querySelectorAll('[role="tabpanel"]')];
+      return {
+        expected,
+        actual: sections.filter(el => el.checkVisibility()).map(el => [el.getBoundingClientRect().left, el.getBoundingClientRect().right]),
+        title: [titleStyle.fontSize, titleStyle.lineHeight, titleStyle.fontWeight],
+      };
+    });
+    assert.deepEqual(positions.title, ["20px", "28px", "600"], route);
+    assert.ok(positions.actual.length, route);
+    for (const edges of positions.actual) assert.deepEqual(edges, positions.expected, route);
+  }
+
+  assert.ok(pages.has("/edges/e-home?tab=settings"), "Visited Edge Settings");
+  t.diagnostic(`Checked ${routeCount} pages and ${pages.size - routeCount} linked tabs`);
+
+  await page.goto("/profiles");
+  const table = page.getByRole("table", { name: "Profiles", exact: true });
+  const gaps = await table.evaluate(el => {
+    const panel = el.closest("section");
+    const frame = el.parentElement.getBoundingClientRect();
+    const bounds = panel.getBoundingClientRect();
+    return [frame.left - bounds.left, bounds.right - frame.right, frame.top - bounds.top, bounds.bottom - frame.bottom];
+  });
+  assert.deepEqual(gaps, [1, 1, 1, 1], "headerless table meets the four panel borders");
+  await page.close();
+});
+
+test("chart headings, technical text and standalone status messages use the shared type scale", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } });
+  const typography = locator => locator.evaluate(el => {
+    const style = getComputedStyle(el);
+    return [style.fontSize, style.lineHeight, style.fontWeight];
+  });
+
+  await page.goto("/lookup-providers/q9?tab=activity");
+  for (const name of ["On the edges", "Calls, timeouts and errors"]) {
+    assert.deepEqual(await typography(page.getByRole("heading", { name, exact: true })), ["15px", "22px", "600"], name);
+  }
+  const tick = page.locator(".recharts-cartesian-axis-tick-value").first();
+  assert.equal((await typography(tick))[0], "12px", "chart caption");
+
+  await page.goto("/browser-extension");
+  assert.deepEqual(await typography(page.getByText("sha256sum", { exact: true })), ["12px", "16px", "400"]);
+  await page.goto("/queries");
+  const domain = page.locator("main td .font-mono").first();
+  assert.ok(await domain.evaluate(el => getComputedStyle(el).fontSize === getComputedStyle(el.parentElement).fontSize), "inline domain inherits its size");
+
+  await page.goto("/dnssec");
+  assert.deepEqual(await typography(page.getByText("The audit is on.", { exact: true })), ["14px", "20px", "400"]);
+  await page.close();
+});
+
+test("panel tables meet the border while filters, empty states and nested grids keep their gutters", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
+  await page.goto("/feeds");
+  const table = page.getByRole("table", { name: "Feeds", exact: true });
+  const leftInset = locator => locator.evaluate(el => el.getBoundingClientRect().left - el.closest("section").getBoundingClientRect().left);
+  assert.equal(await leftInset(table), 1);
+  const filters = page.getByRole("search", { name: "Filter feeds" });
+  assert.equal(await leftInset(filters), 17);
+  await filters.getByRole("textbox").fill("no-such-layout-fixture");
+  const empty = page.getByText("No feed matches.", { exact: true }).locator("..");
+  assert.equal(await leftInset(empty), 17);
+
+  await page.goto("/alerts/102");
+  const counts = page.getByRole("table", { name: "Evidence counts per client", exact: true });
+  const copies = page.getByRole("table", { name: "Evidence copies", exact: true });
+  assert.ok(await leftInset(counts) > 1);
+  assert.equal(await leftInset(copies), 1);
+  await page.close();
+});
+
+test("dense tables fit on either side of the sidebar breakpoint and expose their folded details", async () => {
+  const page = await browser.newPage({ baseURL });
+  for (const [route, name, detail] of [
+    ["/devices", "Seen devices", "MAC addresses"],
+    ["/upstreams", "Upstreams", "TLS name"],
+    ["/safety-checks", "Findings against warn-common", "Block entry"],
+  ]) {
+    await page.goto(route);
+    const table = page.getByRole("table", { name, exact: true });
+    for (const width of [640, 768, 1024]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.ok(await table.evaluate(el => el.getBoundingClientRect().right <= el.closest("section").getBoundingClientRect().right), name + " at " + width);
+      await table.getByRole("button", { name: /^More about / }).first().click();
+      await table.getByText(detail, { exact: true }).filter({ visible: true }).waitFor();
+      await table.getByRole("button", { name: /^Less about / }).first().click();
+    }
+  }
+  for (const [route, width] of [["/lookup-providers", 640], ["/queries", 1024], ["/devices", 1280]]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(route);
+    const table = page.locator("main table").first();
+    assert.ok(await table.evaluate(el => {
+      const parent = el.parentElement.getBoundingClientRect();
+      return el.getBoundingClientRect().right <= parent.right && document.documentElement.scrollWidth === innerWidth;
+    }), route + " at " + width);
+  }
+  await page.close();
+});
+
+test("the profile selector, its popup and row actions stay within a phone viewport", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 320, height: 720 } });
+  await page.goto("/new/client");
+  const select = page.getByRole("combobox", { name: "Profile", exact: true });
+  const trigger = await select.boundingBox();
+  const value = await select.locator("[data-slot=select-value]").boundingBox();
+  assert.ok(value.x + value.width <= trigger.x + trigger.width && trigger.x + trigger.width <= 320);
+  await select.focus();
+  await page.keyboard.press("Space");
+  const popup = await page.getByRole("listbox").boundingBox();
+  assert.ok(popup.x >= 0 && popup.x + popup.width <= 320);
+  await page.keyboard.press("Escape");
+
+  await page.goto("/secrets");
+  const replace = page.getByRole("button", { name: "Replace the value of github_token" });
+  assert.ok(await replace.evaluate(button => {
+    const cell = button.closest("td").getBoundingClientRect();
+    const action = button.getBoundingClientRect();
+    return action.left >= cell.left && action.right <= cell.right;
+  }));
+
+  const address = "2001:0db8:0000:0000:0000:ffff:ffff:ffff";
+  await page.route("**/api/ui/v1/config-changes?*", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.items[0].source_ip = address;
+    await route.fulfill({ response, json: data });
+  });
+  await page.goto("/history");
+  const show = page.getByRole("button", { name: "Show the change", exact: true }).first();
+  assert.ok(await show.evaluate(button => button.getBoundingClientRect().right <= button.closest("td").getBoundingClientRect().right));
+  await show.click();
+  await page.getByRole("button", { name: "Hide the change", exact: true }).first().waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.setViewportSize({ width: 640, height: 900 });
+  const history = page.getByRole("table", { name: "Changes to the configuration" });
+  await history.getByRole("button", { name: /^More about / }).first().click();
+  await history.getByText(address, { exact: true }).filter({ visible: true }).waitFor();
+  await page.setViewportSize({ width: 768, height: 900 });
+  await history.getByRole("columnheader", { name: "From address" }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 768);
+  await page.close();
+});
+
+test("a long edge name fits the page header and the expanded Query Log filter grid", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 640, height: 900 } });
+  const name = "Building network segment ".repeat(10).trim();
+  await page.route("**/api/ui/v1/edges?*", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const edge = data.items.find(edge => edge.id === "e-home");
+    edge.name = name;
+    await route.fulfill({ response, json: data });
+  });
+  await page.goto("/temporary-allows?edge=e-home");
+  const edge = page.getByRole("combobox", { name: "Edge", exact: true });
+  await edge.getByText(name, { exact: true }).waitFor();
+  assert.ok(await edge.evaluate(el => {
+    const heading = el.closest("header").querySelector("h1").getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    return box.left >= heading.right && box.right <= document.documentElement.clientWidth;
+  }));
+
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await page.goto("/queries");
+  await page.locator("summary").filter({ hasText: "More filters" }).click();
+  assert.ok(await edge.evaluate(el => el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right));
+  await page.close();
+});

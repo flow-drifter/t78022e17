@@ -4,6 +4,7 @@
 // names the secret; an export can be downloaded and restored; the password can be changed.
 // Charts of core's own resources get plausible values, so limits and headroom have something to
 // show. Nothing here pretends a change it does not make: what it cannot do is refused.
+import type { SecretView } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 
 interface Answer {
@@ -204,7 +205,16 @@ export function withSystem(inner: Inner): Inner {
     };
 
     if (method === "GET") {
-      if (path === "/secrets") return ok(page(st.secrets));
+      if (path === "/secrets") {
+        const items = st.secrets.map((secret): SecretView => ({
+          ...secret,
+          reference: `\${secret:${secret.name}}`,
+          source: "local",
+          writable: true,
+          edges: [],
+        }));
+        return ok(page(items));
+      }
       if (path === "/config/issues") {
         return ok(page([{ severity: "warning", entity: "profile", id: "guests", field: null, code: "unused", message: "no client entry uses this profile, so it filters nothing" }]));
       }

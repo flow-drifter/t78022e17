@@ -288,7 +288,7 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
             </span>
           </div>
         )}
-        <main id="main" className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 sm:p-5">
+        <main id="main" className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
           {children ?? <Outlet />}
         </main>
       </div>

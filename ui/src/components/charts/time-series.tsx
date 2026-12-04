@@ -156,18 +156,18 @@ export function TimeSeriesChart({
         allowDataOverflow={!!interval}
         scale="time"
         tickFormatter={(t: number) => timeTick(t, span, zone)}
-        tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+        tick={{ fontSize: "var(--text-caption)", fill: "var(--muted-foreground)" }}
         stroke="var(--border)"
         minTickGap={40}
       />
-      <YAxis tickFormatter={(v: number) => format(v)} tick={{ fontSize: 11, fill: "var(--muted-foreground)" }} stroke="var(--border)" width={56} />
+      <YAxis tickFormatter={(v: number) => format(v)} tick={{ fontSize: "var(--text-caption)", fill: "var(--muted-foreground)" }} stroke="var(--border)" width={56} />
       <Tooltip
         labelFormatter={(t) => formatInstant(new Date(Number(t) * 1000), zone)}
         formatter={(v, name) => [v === undefined ? "—" : format(Number(v)), name]}
-        contentStyle={{ background: "var(--popover)", border: "1px solid var(--border)", borderRadius: 6, fontSize: 12, color: "var(--popover-foreground)" }}
+        contentStyle={{ background: "var(--popover)", border: "1px solid var(--border)", borderRadius: 6, fontSize: "var(--text-caption)", color: "var(--popover-foreground)" }}
       />
       {refLines?.map((r) => (
-        <ReferenceLine key={r.label} y={r.y} stroke="var(--destructive)" strokeDasharray="4 4" label={{ value: r.label, fontSize: 10, fill: "var(--muted-foreground)", position: "insideTopRight" }} />
+        <ReferenceLine key={r.label} y={r.y} stroke="var(--destructive)" strokeDasharray="4 4" label={{ value: r.label, fontSize: "var(--text-caption)", fill: "var(--muted-foreground)", position: "insideTopRight" }} />
       ))}
       {boundaries.map((b) => (
         <ReferenceLine
@@ -177,7 +177,7 @@ export function TimeSeriesChart({
           strokeWidth={1.5}
           strokeDasharray={BOUNDARY_DASH[b.kind]}
           ifOverflow="extendDomain"
-          label={{ value: b.label, fontSize: 10, fill: "var(--muted-foreground)", position: "insideTopRight" }}
+          label={{ value: b.label, fontSize: "var(--text-caption)", fill: "var(--muted-foreground)", position: "insideTopRight" }}
         />
       ))}
       {drag && drag.a !== drag.b && <ReferenceArea x1={Math.min(drag.a, drag.b)} x2={Math.max(drag.a, drag.b)} fill="var(--primary)" fillOpacity={0.15} stroke="var(--primary)" />}

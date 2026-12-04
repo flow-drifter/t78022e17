@@ -615,10 +615,12 @@ Components use tokens only — no literal colours.
 - **Typography.** System UI font stack (no web fonts: the CSP allows none). Scale: page title
   20/28 semibold, section title 15/22 semibold, body 14/20, secondary 13/18, caption 12/16.
   Tabular figures everywhere; `font-mono` for names, addresses, rules and ids. Numbers align
-  right in tables.
+  right in tables. Inline monospace text inherits the surrounding size. Chart labels use the
+  caption scale and code editors use the secondary scale.
   The classes are `text-title`, `text-section`, `text-body`, `text-small`, `text-caption`.
 - **Density and layout.** 4 px spacing unit; content max width 1600 px; cards for sections,
-  tables full-bleed inside cards.
+  tables full-bleed inside cards. The app shell sets the width for collection, detail and create
+  pages and their tabs. Limit individual fields and reading text within that shared width.
 - **Tables at phone width.** One table, no horizontal scroll at 390 px. The identifying column,
   the status column and the row's primary action are always visible; lower-priority fields are
   reached through the row's disclosure or the record's page (§6.12). Filters wrap, and the

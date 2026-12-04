@@ -53,8 +53,8 @@ export function Field({
   if (error) control["aria-invalid"] = true;
   if (required) control["aria-required"] = true;
   return (
-    <div data-slot="field" data-invalid={error ? "" : undefined} className={cn("grid gap-1.5", className)}>
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+    <div data-slot="field" data-invalid={error ? "" : undefined} className={cn("grid min-w-0 max-w-3xl gap-1.5", className)}>
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
         <span>
           <label id={`${id}-label`} htmlFor={id} className="text-body font-medium">
             {label}

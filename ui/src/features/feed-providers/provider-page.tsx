@@ -249,7 +249,7 @@ export function FeedProviderPage() {
   }, [facts, statuses.isSuccess, search.tab, navigate, providerId]);
   const state = p ? providerState(p, statuses.data?.find((s) => s.provider === providerId)) : null;
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
+    <div className="space-y-4">
       <PageHeader
         title={<SafeText>{p?.name || providerId}</SafeText>}
         documentTitle={p?.name || providerId}

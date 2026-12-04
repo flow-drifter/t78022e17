@@ -58,11 +58,11 @@ export function Entries({ feedId }: { feedId: string }) {
     { id: "allow", header: "Action", priority: "action", cell: (e) => (entryName(e) !== null ? <AppendRuleButton purpose="allow" name={entryName(e) ?? ""} /> : null) },
   ];
   return (
-    <Panel title="Entries" description="The rules the feed holds now, with when each was first seen. Allow appends an allow line for the entry's name to a manual list." flush>
+    <Panel title="Entries" description="The rules the feed holds now, with when each was first seen. Allow appends an allow line for the entry's name to a manual list.">
       <form
         role="search"
         aria-label="Search this feed's entries"
-        className="flex flex-wrap items-end gap-2 px-4 pb-3"
+        className="flex flex-wrap items-end gap-2 pb-3"
         onSubmit={(e) => {
           e.preventDefault();
           setApplied(q.trim());
@@ -82,9 +82,9 @@ export function Entries({ feedId }: { feedId: string }) {
       </form>
       <PagedListError query={query} placement="top" what="The entries" />
       {query.isPending ? (
-        <LoadingState rows={6} className="m-4" />
+        <LoadingState rows={6} />
       ) : query.error && items.length === 0 ? (
-        <ErrorState error={query.error} onRetry={() => void query.refetch()} className="m-4" />
+        <ErrorState error={query.error} onRetry={() => void query.refetch()} />
       ) : (
         <CollectionTable
           label="Entries"
@@ -93,7 +93,7 @@ export function Entries({ feedId }: { feedId: string }) {
           rowKey={(e) => String(e.id)}
           rowLabel={(e) => e.raw}
           empty={
-            <Empty title={applied || type !== "all" ? "No entry matches." : "No entries."} className="m-4">
+            <Empty title={applied || type !== "all" ? "No entry matches." : "No entries."}>
               {applied || type !== "all" ? "Try another text or rule type." : "The feed holds no rules yet: its first accepted update fills it."}
             </Empty>
           }

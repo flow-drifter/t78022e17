@@ -73,7 +73,7 @@ export function ProviderActivity({ id }: { id: string }) {
           provider's activity (API need A-14). A feed's own updates are on the feed's page.
         </Explain>
       </Panel>
-      <Panel flush title="Check history" description="Every check of the provider, newest first. Core keeps them for 60 days.">
+      <Panel title="Check history" description="Every check of the provider, newest first. Core keeps them for 60 days.">
         <PagedListError query={q} placement="top" what="more checks" />
         <CollectionTable
           label="Provider checks"
@@ -82,7 +82,7 @@ export function ProviderActivity({ id }: { id: string }) {
           rowKey={(c) => String(c.id)}
           rowLabel={(c) => formatTime(c.t)}
           empty={
-            <Empty title="No checks yet." className="m-4">
+            <Empty title="No checks yet.">
               The first check runs soon after the provider is created or turned on.
             </Empty>
           }

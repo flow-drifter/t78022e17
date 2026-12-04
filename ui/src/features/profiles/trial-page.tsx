@@ -415,48 +415,42 @@ export function TrialPage() {
         <Panel
           title="Names it would have blocked"
           description="Each name opens its queries under this profile in this range. The query list cannot show only the ones this bundle would have blocked, so it shows all queries for the name."
-          flush
         >
-          <div className="px-4 pb-4">
-            <QueryView query={results} what="Trial results" rows={5}>
-              {(d) => (
-                <div className="space-y-2">
-                  <CollectionTable
-                    label="Names it would have blocked"
-                    columns={nameColumns}
-                    rows={d.names}
-                    rowKey={(n) => n.name}
-                    rowLabel={(n) => n.name}
-                    empty={<Empty title={waiting ? "Nothing checked yet." : "Nothing it would have blocked in this time range."}>{waiting ? "The bundle has no built version yet." : undefined}</Empty>}
-                  />
-                  {d.names.length > 0 && <Explain>{trialNames(d.total, d.names.length).note}</Explain>}
-                </div>
-              )}
-            </QueryView>
-          </div>
+          <QueryView query={results} what="Trial results" rows={5}>
+            {(d) => (
+              <div className="panel-table-group space-y-2">
+                <CollectionTable
+                  label="Names it would have blocked"
+                  columns={nameColumns}
+                  rows={d.names}
+                  rowKey={(n) => n.name}
+                  rowLabel={(n) => n.name}
+                  empty={<Empty title={waiting ? "Nothing checked yet." : "Nothing it would have blocked in this time range."}>{waiting ? "The bundle has no built version yet." : undefined}</Empty>}
+                />
+                {d.names.length > 0 && <Explain>{trialNames(d.total, d.names.length).note}</Explain>}
+              </div>
+            )}
+          </QueryView>
         </Panel>
         <Panel
           title="Devices it would have affected"
           description="A device's link opens the device; All its queries opens every query of the device under this profile, not only the matches. For a row that is a source address, the link opens every query from that address."
-          flush
         >
-          <div className="px-4 pb-4">
-            <QueryView query={results} what="Trial results" rows={5}>
-              {(d) => (
-                <div className="space-y-2">
-                  <CollectionTable
-                    label="Devices it would have affected"
-                    columns={deviceColumns}
-                    rows={d.devices}
-                    rowKey={(x) => x.key}
-                    rowLabel={(x) => labelOf(x.key)}
-                    empty={<Empty title={waiting ? "Nothing checked yet." : "No device in this time range."} />}
-                  />
-                  {(d.devices.length > 0 || d.total > 0) && <Explain>{trialDevices(d.total, d.devices.length, d.names.length).note}</Explain>}
-                </div>
-              )}
-            </QueryView>
-          </div>
+          <QueryView query={results} what="Trial results" rows={5}>
+            {(d) => (
+              <div className="panel-table-group space-y-2">
+                <CollectionTable
+                  label="Devices it would have affected"
+                  columns={deviceColumns}
+                  rows={d.devices}
+                  rowKey={(x) => x.key}
+                  rowLabel={(x) => labelOf(x.key)}
+                  empty={<Empty title={waiting ? "Nothing checked yet." : "No device in this time range."} />}
+                />
+                {(d.devices.length > 0 || d.total > 0) && <Explain>{trialDevices(d.total, d.devices.length, d.names.length).note}</Explain>}
+              </div>
+            )}
+          </QueryView>
         </Panel>
       </div>
 

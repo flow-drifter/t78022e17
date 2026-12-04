@@ -47,7 +47,7 @@ const COLUMNS: Column<ConfigChange>[] = [
     ),
   },
   { id: "what", header: "What changed", priority: "status", cell: (c) => changeWords(c) },
-  { id: "from", header: "From address", priority: "detail", from: "md", cell: (c) => (c.source_ip ? <SafeText mono>{c.source_ip}</SafeText> : <span className="text-muted-foreground">Picket itself</span>) },
+  { id: "from", header: "From address", priority: "detail", from: "md", cell: (c) => (c.source_ip ? <SafeText mono className="break-all">{c.source_ip}</SafeText> : <span className="text-muted-foreground">Picket itself</span>) },
   {
     id: "diff",
     header: "Before and after",
@@ -74,7 +74,7 @@ export function ProfileHistory({ profileId }: { profileId: string }) {
           const rows = page.items.filter((c) => c.entity === "profile" && c.entity_id === profileId);
           const whole = !page.next_cursor;
           return (
-            <div className="space-y-3">
+            <div className="panel-table-group space-y-3">
               <CollectionTable
                 label="Changes to this profile"
                 columns={COLUMNS}
