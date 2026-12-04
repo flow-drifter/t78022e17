@@ -71,7 +71,7 @@ Settled, not reopened here (all 1 Dec 2026):
 - **Batching by headroom** ("use up to the free headroom"): safety sets the smallest step; the free
   headroom, with a margin, sets how many steps go into one swap (§3.5).
 - **A revert that can't run** raises the operational alert `recovery_unavailable` once and keeps
-  serving; it retries, and a newer target that fits runs (15:12 UTC). Issue #223 covers an edge out
+  serving; it retries, and a newer target that fits runs (15:12 UTC). Issue #56 covers an edge out
   of memory.
 - **Adopted from Codex by the lead:** the revert undoes the completed swaps in reverse order, from
   the store (§3.7); core judges a forward attempt and its revert against the same pair (O, T) (§4).
@@ -708,7 +708,8 @@ serves a step state: safe for (O, T), but a **leftover**, and still `reverting`.
   a new attempt id. With the journal pending (no restart since) it publishes only step states of T's
   sequence, so it is a normal attempt held to the gate, unless T's was degraded. If it fails, its
   revert continues towards O.
-- Platform support for an edge out of memory (freeing RAM, a controlled reboot): issue #223.
+- An edge out of memory (detection, restarts after a kill mid-attempt, freeing RAM, a controlled
+  reboot): issue #56, decision record 0210.
 
 **Leftovers.** A leftover is a served state that isn't a complete revision while no attempt or
 revert runs: what a failed revert leaves, or a `start_from_disk` fallback. Every attempt from one,
@@ -737,6 +738,9 @@ left out, like a bundle the edge doesn't hold today (`filter.rs:348, 363, 409`).
 state that can false-block: it raises `activation_unstaged` (`start_from_disk`) naming bundles and
 heads, serves a leftover, and core judges it (§4). O's config ran before, so a restart never refuses
 every query; an older stored config runs only when O's can't (today's loop), with the same event.
+A restart after the kernel killed the edge mid-attempt doesn't retry T at once and forever: the
+edge counts attempts on T's config and heads it didn't live through, waits, runs the next step by
+step, and refuses T after three (issue #56, decision record 0210).
 
 **Store retention.** **O's blobs stay on disk until a later revision completes** (a completed
 config swap), as do those of every head a journaled state holds. At d309166 `gc` runs only after a

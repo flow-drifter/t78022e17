@@ -387,6 +387,9 @@ pub struct BundleManager {
     /// A start from disk runs: a bundle head it can't load falls back ([`Self::fall_back`]),
     /// reported by its `activation_unstaged` event, not `activation_failed`.
     from_disk: AtomicBool,
+    /// The activation under way is cautious ([`ActivationTarget::cautious`], #56): its plan and
+    /// its revert publish one step at a time.
+    cautious: AtomicBool,
     /// The activation under way emitted its `activation_failed` before its attempt began (a
     /// head the preflight or the plan couldn't read): convergence emits no second one (#262).
     failed_early: AtomicBool,
@@ -974,6 +977,7 @@ impl BundleManager {
             degraded: AtomicBool::new(false),
             disk_leftover: AtomicBool::new(false),
             from_disk: AtomicBool::new(false),
+            cautious: AtomicBool::new(false),
             failed_early: AtomicBool::new(false),
             journal: Mutex::new(journal::Journal::default()),
             tuning,
@@ -1601,9 +1605,8 @@ impl BundleManager {
     }
 
     /// The memory the bundle budget holds now, and of it the replaced parts held past their
-    /// deadline: what the next step is planned from (#153 §5.2, §3.5 "Freeing").
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
+    /// deadline: what the next step is planned from (#153 §5.2, §3.5 "Freeing"), and what
+    /// `status` and heartbeats show beside the process's RSS (#56).
     pub fn accounted(&self, edge: &Edge) -> (usize, usize) {
         (self.resident(edge), self.lingering_bytes())
     }
@@ -2464,8 +2467,10 @@ impl BundleManager {
         self.set_failed_at(None);
         self.failed_early.store(false, Relaxed);
         self.from_disk.store(t.from_disk, Relaxed);
+        self.cautious.store(t.cautious, Relaxed);
         let mut a = self.activate_locked(edge, t).await;
         self.from_disk.store(false, Relaxed);
+        self.cautious.store(false, Relaxed);
         let finished_attempt = self.attempt.lock().unwrap_or_else(|p| p.into_inner()).take();
         {
             let mut j = self.lock_journal();
@@ -3941,15 +3946,16 @@ impl BundleManager {
         Ok(b)
     }
 
-    /// The testkit's `step_by_step` tuning ([`BundleTuning`]).
+    /// Each publication one step: a cautious activation's (#56), or the testkit's `step_by_step`
+    /// tuning ([`BundleTuning`]).
     fn step_by_step(&self) -> bool {
         #[cfg(feature = "testkit")]
         {
-            self.tuning.step_by_step
+            self.tuning.step_by_step || self.cautious.load(Relaxed)
         }
         #[cfg(not(feature = "testkit"))]
         {
-            false
+            self.cautious.load(Relaxed)
         }
     }
 

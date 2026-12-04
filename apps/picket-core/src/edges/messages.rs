@@ -465,6 +465,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         spool: _,
         logs: LogsInfo { dropped },
         rss: _,
+        bundle_mem: _,
         mem_available: _,
         cpu_ms: _,
         cgroup_mem: _,

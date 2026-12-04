@@ -192,6 +192,14 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
     // Step 1.
     let state = Arc::new(StateStore::load_or_reset(&layout.state_json())?);
     state.record_start().context("writing state.json at start")?;
+    // How the previous run ended: a kill for memory, an activation attempt it cut short (#56).
+    let ended = crate::oom::at_start(&layout, &state).unwrap_or_else(|e| {
+        tracing::warn!(
+            "recording how the previous run ended: {}",
+            crate::diag::cap_chain(&e)
+        );
+        crate::oom::Ended::default()
+    });
     let unusable = convergence::unusable_stored(&layout, &state.get());
     if !unusable.is_empty() {
         tracing::warn!(
@@ -328,6 +336,7 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         fetch_now,
         heartbeat_now: Notify::new(),
         secrets,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
     // The data path's seams: the firewall ensure point and the recent-blocks ring.
@@ -422,7 +431,11 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
             firmware::self_check(Arc::clone(&e), ft)
         });
         let e = Arc::clone(&edge);
-        sup.spawn("memory", Kind::Background, move || memory_monitor(Arc::clone(&e)));
+        // A kill for memory this start found (#56): `oom_killed` holds for an hour of uptime.
+        let oom = ended.oom.and_then(|_| state.get().oom_kill.clone());
+        sup.spawn("memory", Kind::Background, move || {
+            memory_monitor(Arc::clone(&e), oom.clone())
+        });
         // UniFi features that fight Picket, checked in files (edge-unifi.md §7).
         if platform == HostPlatform::Unifi {
             let c = Arc::clone(&edge.conditions);
@@ -576,6 +589,8 @@ impl Running {
     /// Stops every task and flushes the log buffer to the spool.
     pub async fn shutdown(self) {
         systemd::notify_stopping();
+        // An attempt this stop cuts short wasn't killed (#56).
+        crate::oom::stop(&self.edge);
         // Pending `tls_version_refused` counts go out with the buffer (listeners::handshake).
         self.edge.dns.listeners.tls_refusals.drain_and_log(&self.edge);
         #[expect(
@@ -619,10 +634,22 @@ impl Running {
     }
 }
 
-/// `memory_low` while MemAvailable is under 512 MiB (with 32 MiB of hysteresis).
-async fn memory_monitor(edge: Arc<Edge>) -> Result<()> {
+/// `memory_low` while MemAvailable is under 512 MiB (with 32 MiB of hysteresis); `oom_killed`
+/// for the first [`crate::oom::OOM_HOLD`] of uptime when this start found a kill for memory (#56).
+async fn memory_monitor(edge: Arc<Edge>, oom: Option<crate::oom::OomKill>) -> Result<()> {
     let mut low = false;
+    let mut killed = false;
     loop {
+        if let Some(o) = &oom {
+            let hold = edge.started.elapsed() < crate::oom::OOM_HOLD;
+            if hold && !killed {
+                edge.conditions
+                    .set(condition_kind::OOM_KILLED, None, Some(o.detail()));
+            } else if !hold && killed {
+                edge.conditions.clear(condition_kind::OOM_KILLED, None);
+            }
+            killed = hold;
+        }
         if let (_, Some(avail)) = sysinfo::meminfo() {
             if !low && avail < MEMORY_LOW {
                 low = true;

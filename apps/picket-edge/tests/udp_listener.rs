@@ -156,6 +156,7 @@ fn bench(workers: usize, log: &str, upstream: Option<SocketAddr>, inline_run: u3
             config_changed: true,
             from_disk: false,
             attempt_id: None,
+            cautious: false,
         };
         assert_eq!(
             picket_edge::dns::activation::DnsActivator

@@ -85,6 +85,7 @@ pub fn status(edge: &Edge) -> Value {
     convergence.activation.clone_from(&have.activation);
     let ship = edge.log_control.status.load();
     let (mem_total, mem_available) = sysinfo::meminfo();
+    let (accounted, lingering) = edge.bundles.accounted(edge);
     let swap = picket_api::host::this_swap();
     let ssd = match edge.storage.ssd_state() {
         SsdState::NotConfigured => json!(null),
@@ -128,8 +129,24 @@ pub fn status(edge: &Edge) -> Value {
         "verdict_sets": have.verdict_sets,
         // Since the edge started (#153 §7).
         "activations": edge.bundles.counts(),
+        // Attempts on the current targets the edge didn't live through, and the last kill for
+        // memory it found (#56).
+        "killed": state.killed,
+        "oom_kill": state.oom_kill,
         "memory": {
             "rss": sysinfo::rss(None),
+            // Beside RSS: what the bundle budget accounts for, of it the replaced parts held past
+            // their deadline, and the budget (#56).
+            "accounted": accounted,
+            "lingering": lingering,
+            "budget": active
+                .config
+                .as_ref()
+                .map(|c| u64::from(c.memory.bundle_budget_mib).saturating_mul(1 << 20)),
+            // The unit's cgroup's memory events and memory pressure (PSI), where the kernel has
+            // them.
+            "events": sysinfo::memory_events(),
+            "pressure": sysinfo::memory_pressure(),
             "mem_total": mem_total,
             "mem_available": mem_available,
             "cgroup": sysinfo::cgroup_memory(),

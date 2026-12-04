@@ -133,6 +133,13 @@ pub enum Cmd {
         #[command(subcommand)]
         action: Option<AllowsCmd>,
     },
+    /// Records how the service's run ended, from systemd's environment: the unit's
+    /// `ExecStopPost`. The next start reads it (#56).
+    #[command(hide = true)]
+    NoteExit {
+        #[command(flatten)]
+        common: Common,
+    },
     /// The key core seals this edge's secrets to.
     SecretsKey {
         #[command(flatten)]
@@ -184,6 +191,13 @@ pub fn main_with_modules(modules: picket_lookup::Registry) -> ExitCode {
             let code = rt.block_on(service::run_with_modules(common.options(), modules));
             u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
         }
+        // Never fails the unit's stop: a note it can't write is said on stderr (the journal).
+        Cmd::NoteExit { common } => {
+            if let Err(e) = note_exit(&common) {
+                eprintln!("picket-edge note-exit: {}", diag::cap_chain(&e));
+            }
+            ExitCode::SUCCESS
+        }
         other => {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
@@ -206,9 +220,19 @@ pub fn main_with_modules(modules: picket_lookup::Registry) -> ExitCode {
     }
 }
 
+/// `note-exit`: `exit.json` in the data directory (`--data-dir`, else edge.json's).
+fn note_exit(common: &Common) -> Result<()> {
+    let data_dir = match &common.data_dir {
+        Some(d) => d.clone(),
+        None => service::resolve(&common.options(), HostPlatform::detect()?)?.2,
+    };
+    crate::oom::write_exit_note(&DataLayout::new(&data_dir), &crate::oom::ExitNote::from_env())
+        .with_context(|| format!("writing {}", DataLayout::new(&data_dir).exit_note().display()))
+}
+
 async fn dispatch(cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Run { .. } => unreachable_run(),
+        Cmd::Run { .. } | Cmd::NoteExit { .. } => unreachable_run(),
         Cmd::Setup {
             common,
             core,
@@ -515,11 +539,32 @@ async fn status(common: &Common, raw: bool) -> Result<()> {
         .map_or(0, |m| m.len());
     println!("bundles {bundles}");
     println!(
-        "memory rss {}  available {}  unit {}",
+        "memory rss {}  accounted {} of {}  available {}  unit {}",
         fmt_bytes(n("/memory/rss")),
+        fmt_bytes(n("/memory/accounted")),
+        fmt_bytes(n("/memory/budget")),
         fmt_bytes(n("/memory/mem_available")),
         fmt_bytes(n("/memory/cgroup"))
     );
+    if let Some(at) = v.pointer("/oom_kill/at").and_then(Value::as_str) {
+        println!(
+            "killed for want of memory: found {at} ({})",
+            v.pointer("/oom_kill/source")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+        );
+    }
+    if let Some(k) = v.pointer("/killed").filter(|k| !k.is_null()) {
+        println!(
+            "activation attempts not lived through: {} on config {} (last: {})",
+            k.get("kills").map(Value::to_string).unwrap_or_default(),
+            k.get("config")
+                .and_then(Value::as_str)
+                .map(picket_api::ids::short_id)
+                .unwrap_or("-"),
+            k.get("cause").and_then(Value::as_str).unwrap_or("-")
+        );
+    }
     println!("{}", fmt_swap(&v));
     println!(
         "logs to {}  spool {} ({} segments, {} buffered)  dropped {}",

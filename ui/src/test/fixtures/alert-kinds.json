@@ -941,6 +941,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_oom_killed",
+  "title": "Edge killed for lack of memory",
+  "description": "The kernel killed an edge's picket-edge process because memory ran out (its service's limit, or the whole gateway's), so the edge stopped filtering until it restarted. The edge reports it once it is running again, with the configuration it was activating if any. An edge killed during the activation of the same configuration and bundle versions three times stops trying them until core sends different ones; its rollout status shows it.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "oom_killed",
+   "when": "Resolved when the edge has run for an hour since the kill, or reports without the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "release_invalid",
   "title": "Bundled edge release invalid",
   "description": "The edge release bundled with core failed verification, so no edge is offered it.",

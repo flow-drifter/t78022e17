@@ -383,14 +383,15 @@ function Traffic({ edge }: { edge: EdgeView }) {
         />
         <MetricPanel
           title="Memory"
-          description="The memory of Picket's unit on the edge, of the edge process and of its firewall helper."
-          series={["cgroup_mem.unit", "rss", "cgroup_mem.helper_rss"]}
+          description="The memory of Picket's unit on the edge, of the edge process and of its firewall helper, and what the edge's bundle budget accounts for of the edge process's."
+          series={["cgroup_mem.unit", "rss", "bundle_mem", "cgroup_mem.helper_rss"]}
           investigation={inv}
           format={formatBytes}
           boundaries={memory}
           specs={[
             { match: (l) => l.name === "cgroup_mem.unit", label: "unit" },
             { match: (l) => l.name === "rss", label: "edge process" },
+            { match: (l) => l.name === "bundle_mem", label: "bundles (accounted)" },
             { match: (l) => l.name === "cgroup_mem.helper_rss", label: "firewall helper" },
           ]}
         />

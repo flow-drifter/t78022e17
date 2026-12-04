@@ -151,7 +151,7 @@
           },
           "stage": {
             "default": "",
-            "description": "`fetch`, `verify`, `load`, `budget`, `store`, `build`, `firewall` or `parse`.",
+            "description": "`fetch`, `verify`, `load`, `budget`, `store`, `build`, `firewall`, `parse`, or `killed`:\nthe edge didn't live through attempts on this object's config and heads (#56), so it\nwaits before the next (`retrying`) or, after three, refuses them until core sends others\n(`blocked`).",
             "type": "string"
           }
         },
@@ -9940,6 +9940,7 @@
           "spool.oldest_ts",
           "logs.dropped",
           "rss",
+          "bundle_mem",
           "mem_available",
           "cpu_ms.edge",
           "cpu_ms.helper",
@@ -10202,6 +10203,13 @@
               "edge",
               "result",
               "reason"
+            ]
+          },
+          "bundle_mem": {
+            "family": "picket_bundle_mem",
+            "kind": "gauge",
+            "labels": [
+              "edge"
             ]
           },
           "by_decision.allow": {
@@ -19814,6 +19822,7 @@
                 "edge_firmware_unsupported",
                 "edge_firmware_check_failed",
                 "edge_secrets_unavailable",
+                "edge_oom_killed",
                 "release_invalid",
                 "feed_provider_down",
                 "feed_down",

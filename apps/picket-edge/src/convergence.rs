@@ -597,6 +597,9 @@ pub struct Timings {
     pub every: Duration,
     pub retry_min: Duration,
     pub retry_max: Duration,
+    /// The wait, per attempt the edge didn't live through, before the next attempt on the same
+    /// targets after a restart (#56, [`crate::oom`]).
+    pub killed_wait: Duration,
 }
 
 impl Default for Timings {
@@ -605,6 +608,7 @@ impl Default for Timings {
             every: Duration::from_secs(60),
             retry_min: Duration::from_secs(1),
             retry_max: Duration::from_secs(300),
+            killed_wait: Duration::from_secs(300),
         }
     }
 }
@@ -666,6 +670,7 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
             config_changed: true,
             from_disk: true,
             attempt_id: None,
+            cautious: false,
         };
         match edge.hooks.activator().activate(edge, &target).await {
             Activation::Active => {
@@ -709,6 +714,8 @@ pub struct Convergence {
     /// Core's newest object was refused at fetch: `latest` is an older one, and its being
     /// converged says nothing about the target.
     rejected: bool,
+    /// The targets of a killed attempt this run waits on, and until when (#56).
+    killed_until: Option<(String, Instant)>,
 }
 
 impl Convergence {
@@ -737,6 +744,7 @@ impl Convergence {
             forbidden_logged: false,
             status,
             rejected: false,
+            killed_until: None,
         }
     }
 
@@ -1260,6 +1268,15 @@ impl Convergence {
             st.in_progress = Some(f.id.clone());
             edge.convergence.store(Arc::new(st));
         }
+        // Attempts on these targets the edge didn't live through (#56): it waits, then runs the
+        // next step by step, and refuses them after `KILLED_REFUSE_AFTER`.
+        let key = crate::oom::target_key(&f.hash, &config);
+        let killed = edge.state.get().killed.clone().filter(|k| k.target == key);
+        if let Some(k) = &killed
+            && self.hold_killed(f, k)
+        {
+            return;
+        }
         let attempt_id = picket_api::ids::new_id64();
         let target = ActivationTarget {
             object_id: f.id.clone(),
@@ -1269,8 +1286,12 @@ impl Convergence {
             config_changed,
             from_disk: false,
             attempt_id: Some(attempt_id.clone()),
+            cautious: killed.is_some(),
         };
-        match edge.hooks.activator().activate(&edge, &target).await {
+        crate::oom::begin(&edge, crate::oom::AttemptMark::now(&key, &f.id, &f.hash)).await;
+        let outcome = edge.hooks.activator().activate(&edge, &target).await;
+        let done = matches!(outcome, Activation::Active);
+        match outcome {
             Activation::Active => {
                 if config_changed {
                     if let Err(e) = self.persist(f, &config_version).await {
@@ -1310,15 +1331,71 @@ impl Convergence {
                 self.fail(f, Some(&attempt_id), *at, &stage, &reason, true)
             }
         }
+        // After the status: its write (an fsync) mustn't delay what the attempt's own events
+        // already told.
+        crate::oom::end(&edge, &key, done).await;
+    }
+
+    /// Holds back an attempt on targets the edge didn't live through `k.kills` times (#56): after
+    /// [`crate::oom::KILLED_REFUSE_AFTER`] it refuses them until core sends others; before, it
+    /// waits `killed_wait` per kill from the run's first round on them. True when this round
+    /// attempts nothing.
+    fn hold_killed(&mut self, f: &Fetched, k: &crate::oom::KilledAttempts) -> bool {
+        use crate::oom::{KILLED_REFUSE_AFTER, STAGE_KILLED, cause};
+        let how = match k.cause.as_str() {
+            cause::OOM_KILL => "killed for want of memory",
+            cause::WATCHDOG => "stopped by its watchdog",
+            cause::REBOOT => "cut short by a reboot",
+            _ => "killed",
+        };
+        let retry = if k.kills >= KILLED_REFUSE_AFTER {
+            None
+        } else {
+            // From this run's first round on them; another object with the same targets (a flush
+            // request, a release offer) doesn't start it again or cut it short.
+            let until = match &self.killed_until {
+                Some((t, u)) if *t == k.target => *u,
+                _ => {
+                    let u = Instant::now() + self.timings.killed_wait.saturating_mul(k.kills);
+                    self.killed_until = Some((k.target.clone(), u));
+                    u
+                }
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            Some(left)
+        };
+        let reason = match retry {
+            None => format!(
+                "picket-edge was {how} during {} attempts on these targets; refused until core sends others",
+                k.kills
+            ),
+            Some(_) => format!(
+                "picket-edge was {how} during an attempt on these targets ({} of {KILLED_REFUSE_AFTER}); \
+                 the next runs step by step",
+                k.kills
+            ),
+        };
+        self.fail_with(f, None, Component::config(), STAGE_KILLED, &reason, retry);
+        // Counted across restarts, which the status's own count (this run's) can't see.
+        if let Some(fl) = self.status.failure.as_mut()
+            && fl.stage == STAGE_KILLED
+        {
+            fl.attempts = k.kills;
+            self.publish_status();
+        }
+        true
     }
 
     /// Logs `activation_failed` once per (attempt, object, stage, reason) and schedules the retry
-    /// (or none, for an object that can't be built).
+    /// on the backoff (or none, for an object that can't be built).
     fn fail(
         &mut self,
         f: &Fetched,
         attempt_id: Option<&str>,
-        mut at: Component,
+        at: Component,
         stage: &str,
         reason: &str,
         permanent: bool,
@@ -1326,7 +1403,24 @@ impl Convergence {
         // While a revert is pending the edge serves a leftover, and only an attempt tries the
         // revert again (#153 §3.7): a failure for good is retried on the backoff all the same, so
         // the revert goes on (and raises `recovery_unavailable` when it can't).
-        let permanent = permanent && !self.edge.bundles.has_pending_revert();
+        let retry = (!permanent || self.edge.bundles.has_pending_revert()).then(|| {
+            let b = self.backoff;
+            self.backoff = (b * 2).min(self.timings.retry_max);
+            b
+        });
+        self.fail_with(f, attempt_id, at, stage, reason, retry);
+    }
+
+    /// [`Self::fail`], retried after `retry` (`None`: refused until core sends another object).
+    fn fail_with(
+        &mut self,
+        f: &Fetched,
+        attempt_id: Option<&str>,
+        mut at: Component,
+        stage: &str,
+        reason: &str,
+        retry: Option<Duration>,
+    ) {
         // A failure of the config itself is one of this config, whatever object carries it.
         if at.head.is_none() && at.id.is_none() {
             at.head = Some(f.hash.clone());
@@ -1378,22 +1472,24 @@ impl Convergence {
             }
             self.last_failure = Some(key);
         }
-        if permanent {
-            self.failed = Some(f.id.clone());
-            self.retry_at = None;
-            let mut st = ConvergenceStatus::clone(&self.edge.convergence.load());
-            st.in_progress = None;
-            self.edge.convergence.store(Arc::new(st));
-            // As above: the refusal of core's newest object stays the status.
-            if !self.rejected {
-                self.note_failure(Some(&f.id), at, stage, reason, None);
+        match retry {
+            None => {
+                self.failed = Some(f.id.clone());
+                self.retry_at = None;
+                let mut st = ConvergenceStatus::clone(&self.edge.convergence.load());
+                st.in_progress = None;
+                self.edge.convergence.store(Arc::new(st));
+                // As above: the refusal of core's newest object stays the status.
+                if !self.rejected {
+                    self.note_failure(Some(&f.id), at, stage, reason, None);
+                }
             }
-        } else {
-            self.retry_at = Some(Instant::now() + self.backoff);
-            if !self.rejected {
-                self.note_failure(Some(&f.id), at, stage, reason, Some(self.backoff));
+            Some(wait) => {
+                self.retry_at = Some(Instant::now() + wait);
+                if !self.rejected {
+                    self.note_failure(Some(&f.id), at, stage, reason, Some(wait));
+                }
             }
-            self.backoff = (self.backoff * 2).min(self.timings.retry_max);
         }
     }
 

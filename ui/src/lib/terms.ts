@@ -574,6 +574,7 @@ export const ALERT_KIND: Record<string, string> = {
   edge_redirect_missing: "An edge's port 53 redirect is missing",
   edge_spool_evicting: "Edge is dropping query records",
   edge_secrets_unavailable: "An edge cannot use its secrets",
+  edge_oom_killed: "An edge ran out of memory",
   edge_ssd_unavailable: "An edge's disk is unavailable",
   edge_cold_unchecked: "An edge let names through unchecked",
   edge_tls_version_refused: "Device's TLS handshake refused",
