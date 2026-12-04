@@ -2271,7 +2271,7 @@ async fn add_by_url(
 ) -> ApiResult<Json<AddedUrl>> {
     let actor = actor(peer);
     // The providers and their feeds (a URL whose feed exists changes nothing).
-    let model = s.config.model_of(crate::config::EntityKind::Feed).await?;
+    let (model, generations) = super::feed_config(&s).await?;
     let template = body
         .feed
         .clone()
@@ -2344,7 +2344,10 @@ async fn add_by_url(
                     .provider_http(
                         &s,
                         &candidate.id,
-                        super::proxy::Selection::Check(candidate.proxy.clone()),
+                        super::proxy::Selection::Check {
+                            proxy: candidate.proxy.clone(),
+                            revision: generations.get(&candidate.id).copied().unwrap_or_default().route,
+                        },
                     )
                     .await?;
                 Some(

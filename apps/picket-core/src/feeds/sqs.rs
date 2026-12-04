@@ -99,6 +99,7 @@ pub enum PausePoint {
     TaskEnding,
     TaskExited,
     BeforeDelete,
+    BeforeCheckRoute,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,
@@ -126,6 +127,7 @@ pub(super) struct PollOwner {
     provider: String,
     trigger: Trigger,
     creation_gen: Option<i64>,
+    trigger_gen: i64,
 }
 
 impl PollOwner {
@@ -134,8 +136,8 @@ impl PollOwner {
             .query_row(
                 "SELECT f.trigger_json FROM feed_providers f
                  LEFT JOIN feed_provider_state s ON s.provider_id = f.id
-                 WHERE f.id = ?1 AND f.enabled AND s.creation_gen IS ?2",
-                rusqlite::params![self.provider, self.creation_gen],
+                 WHERE f.id = ?1 AND f.enabled AND s.creation_gen IS ?2 AND coalesce(s.trigger_gen, 0) = ?3",
+                rusqlite::params![self.provider, self.creation_gen, self.trigger_gen],
                 |row| row.get(0),
             )
             .optional()?;
@@ -251,9 +253,10 @@ pub async fn sync(state: &SharedState) {
                                 owner: Arc::new(PollOwner {
                                     provider: id.clone(),
                                     trigger: d.trigger.clone(),
-                                    creation_gen: p.creation_gen,
+                                    creation_gen: p.generations.route.creation_gen,
+                                    trigger_gen: p.generations.trigger,
                                 }),
-                                proxy_revision: d.proxy.as_ref().map(|_| p.proxy_gen),
+                                proxy_revision: d.proxy.as_ref().map(|_| p.generations.route.proxy_gen),
                             },
                         )
                     })

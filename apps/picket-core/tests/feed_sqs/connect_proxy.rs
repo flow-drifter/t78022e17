@@ -57,7 +57,12 @@ impl Proxy {
                     }
                 });
             }
-            connections.shutdown().await;
+            connections.abort_all();
+            while let Some(result) = connections.join_next().await {
+                if let Err(error) = result && error.is_panic() {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+            }
         });
         Self {
             addr,
@@ -289,12 +294,24 @@ async fn https_proxy_without_a_server_name_verifies_its_ipv4_or_ipv6_address() {
     }
 }
 
+/// Poll the fixture and the client together. A missing connection or stalled handshake
+/// fails the test within the deadline and drops both futures and the listener.
+async fn expect_refused_handshake(http: Http, exchange: impl Future<Output = ()>, scenario: &str) {
+    let request = Req::get(format!("https://{LISTS}/list").parse().unwrap());
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(http.send(request), exchange)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out during {scenario}"));
+    assert!(result.is_err(), "client accepted {scenario}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_http_proxy_cannot_downgrade_an_https_proxy_connection() {
     let server = TestServer::start(&[LISTS], |_| Reply::ok("ok")).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let proxy = tokio::spawn(async move {
+    let exchange = async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut prefix = [0u8; 3];
         stream.read_exact(&mut prefix).await.unwrap();
@@ -303,17 +320,12 @@ async fn a_plain_http_proxy_cannot_downgrade_an_https_proxy_connection() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
-    });
+    };
     let mut opts = server.http_options();
     opts.proxy = Some(
         HttpRoute::connect_proxy(address, true, None, Some(("reader".into(), PASSWORD.into()))).unwrap(),
     );
-    let result = Http::new(opts)
-        .unwrap()
-        .send(Req::get(format!("https://{LISTS}/list").parse().unwrap()))
-        .await;
-    assert!(result.is_err());
-    proxy.await.unwrap();
+    expect_refused_handshake(Http::new(opts).unwrap(), exchange, "plaintext reply to TLS").await;
     assert!(server.seen().is_empty());
 }
 
@@ -470,7 +482,7 @@ async fn a_refused_or_dropped_connect_never_reaches_the_direct_destination() {
     for reply in ["403 Forbidden", "502 Bad Gateway", ""] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let proxy = tokio::spawn(async move {
+        let exchange = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let mut request = String::new();
@@ -482,16 +494,10 @@ async fn a_refused_or_dropped_connect_never_reaches_the_direct_destination() {
                     .await
                     .unwrap();
             }
-        });
+        };
         let mut opts = direct.http_options();
         opts.proxy = Some(HttpRoute::connect_proxy(address, false, None, None).unwrap());
-        let http = Http::new(opts).unwrap();
-        assert!(
-            http.send(Req::get(format!("https://{LISTS}/list").parse().unwrap()))
-                .await
-                .is_err()
-        );
-        proxy.await.unwrap();
+        expect_refused_handshake(Http::new(opts).unwrap(), exchange, "rejected or dropped CONNECT").await;
         assert!(direct.seen().is_empty());
     }
 }

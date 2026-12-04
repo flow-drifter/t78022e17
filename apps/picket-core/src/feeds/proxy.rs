@@ -15,7 +15,10 @@ use crate::state::SharedState;
 /// still owns the persisted provider and trigger.
 #[derive(Clone)]
 pub(super) enum Selection {
-    Check(Option<String>),
+    Check {
+        proxy: Option<String>,
+        revision: RouteRevision,
+    },
     Sqs(Arc<PollOwner>),
 }
 
@@ -25,10 +28,10 @@ struct RouteSnapshot {
     revision: RouteRevision,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct RouteRevision {
-    creation_gen: Option<i64>,
-    proxy_gen: i64,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RouteRevision {
+    pub(super) creation_gen: Option<i64>,
+    pub(super) proxy_gen: i64,
 }
 
 async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) -> Result<RouteSnapshot> {
@@ -61,21 +64,26 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                 )
                 .optional()?
                 .context("feed provider no longer exists")?;
-            if let Selection::Check(expected) = selection {
-                ensure!(expected == selected, "provider route changed during the check");
+            let revision = RouteRevision {
+                creation_gen,
+                proxy_gen,
+            };
+            if let Selection::Check {
+                proxy,
+                revision: expected,
+            } = selection
+            {
+                ensure!(
+                    proxy == selected && expected == revision,
+                    "provider route changed during the check"
+                );
             }
             let definition = match (selected, body) {
                 (None, _) => None,
                 (Some(_), Some(body)) => Some(serde_json::from_str(&body)?),
                 (Some(_), None) => bail!("selected proxy does not exist"),
             };
-            Ok(RouteSnapshot {
-                definition,
-                revision: RouteRevision {
-                    creation_gen,
-                    proxy_gen,
-                },
-            })
+            Ok(RouteSnapshot { definition, revision })
         })
         .await
 }
@@ -116,7 +124,7 @@ impl ProviderRoute {
         };
         let owner = match selection {
             Selection::Sqs(owner) => Some(owner),
-            Selection::Check(_) => None,
+            Selection::Check { .. } => None,
         };
         Ok(Self {
             snapshot: stored,

@@ -2879,11 +2879,61 @@ async fn cut_over_during_secret_read(paused_name: &'static str) {
     stop.await;
 }
 
+/// Suspend the first check between observing its inputs and acquiring its HTTP client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_cannot_adopt_a_replacement_route_with_the_same_proxy_id() {
+    for recreate in [false, true] {
+        let (routed, _, _) = servers().await;
+        let direct = TestServer::start(&[LISTS], |_| Reply::status(503)).await;
+        let (old_address, stop_old) = socks_fixture(routed.addr, None).await;
+        let (new_address, stop_new) = socks_fixture(routed.addr, None).await;
+        let mut feed_http = direct.http_options();
+        feed_http.extra_roots.push(routed.root_der.clone());
+        let c = common::start_core_with(
+            Some(json!({"web":{"tls":"off"}})),
+            picket_core::run::StartOptions { feed_http, ..Default::default() },
+        ).await;
+        let mut proxy = json!({"id":"relay","name":"Relay","address":old_address});
+        save_config(&c, Method::POST, "/proxies", &proxy).await;
+        let mut def = provider("1m", "1h");
+        // Excluding the child feed allows deletion through the public API.
+        def["exclude"] = json!(["response"]);
+        def["trigger"] = json!({"kind":"dynamic"});
+        def["proxy"] = json!("relay");
+        let (observed, resume) = pause_once(&c, PausePoint::BeforeCheckRoute);
+        save_config(&c, Method::POST, "/feed-providers", &def).await;
+        observed.await;
+        reloaded(&c).await;
+        let (read, publish) = pause_once(&c, PausePoint::ReloadRead);
+        if recreate {
+            save_config(&c, Method::DELETE, "/feed-providers/q", &json!({})).await;
+            read.await;
+            save_config(&c, Method::POST, "/feed-providers", &def).await;
+        } else {
+            proxy["address"] = json!(new_address);
+            save_config(&c, Method::PUT, "/proxies/relay", &proxy).await;
+            read.await;
+        }
+        resume.send(()).unwrap();
+        wait_until("retired check finished", || async { !c.state.feeds.is_checking("q") }).await;
+        assert!(routed.seen().is_empty(), "retired check used the replacement route");
+        assert!(direct.seen().is_empty());
+        publish.send(()).unwrap();
+        wait_until("replacement check uses its proxy", || async {
+            routed.seen().iter().any(|request| request.host == LISTS)
+        }).await;
+        assert!(direct.seen().is_empty());
+        c.stop.cancel();
+        stop_old.await;
+        stop_new.await;
+    }
+}
+
 /// Suspend a delete before its transport call. Commit a direct route that belongs to a
 /// replacement, then let the old poller finish before reload can cancel it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_sqs_delete_cannot_adopt_a_replacement_providers_route() {
-    for recreate in [false, true] {
+    for replacement_queue in [None, Some(OTHER), Some(QUEUE)] {
         let (routed, queue, _) = servers().await;
         let direct = TestServer::start(&[SQS, LISTS], |_| Reply::status(503)).await;
         let (proxy, stop) = socks_fixture(routed.addr, None).await;
@@ -2917,14 +2967,19 @@ async fn an_old_sqs_delete_cannot_adopt_a_replacement_providers_route() {
         reloaded(&c).await;
         let (read, publish) = pause_once(&c, PausePoint::ReloadRead);
         def["proxy"] = Value::Null;
-        if recreate {
-            save_config(&c, Method::DELETE, "/feed-providers/q", &json!({})).await;
-            read.await;
-            save_config(&c, Method::POST, "/feed-providers", &def).await;
-        } else {
+        if let Some(queue) = replacement_queue {
             def["trigger"]["queue_url"] = json!(OTHER);
             save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
             read.await;
+            if queue == QUEUE {
+                // Restore identical trigger settings while reload still holds the intermediate snapshot.
+                def["trigger"]["queue_url"] = json!(QUEUE);
+                save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
+            }
+        } else {
+            save_config(&c, Method::DELETE, "/feed-providers/q", &json!({})).await;
+            read.await;
+            save_config(&c, Method::POST, "/feed-providers", &def).await;
         }
         let (exited, release) = pause_once(&c, PausePoint::TaskExited);
         resume.send(()).unwrap();

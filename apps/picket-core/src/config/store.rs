@@ -1716,7 +1716,16 @@ fn persist_provider(tx: &Transaction<'_>, before: &Model, after: &Model, id: &st
             }
         }
     }
-    if old.is_some_and(|o| o.trigger != p.trigger) {
+    let trigger_changed = old.is_some_and(|o| o.trigger != p.trigger);
+    if trigger_changed || old.is_some_and(|o| o.enabled != p.enabled) {
+        // A poller must lose its receipts even if two edits restore identical settings
+        // before the next runtime reload. A route-only edit keeps the same owner.
+        tx.execute(
+            "UPDATE feed_provider_state SET trigger_gen = trigger_gen + 1 WHERE provider_id = ?1",
+            [id],
+        )?;
+    }
+    if trigger_changed {
         // Mark the provider's schedule dirty atomically with the trigger edit so a restart before
         // `trigger_edited` persists its re-derived asks and `next_check_at` recovers on startup.
         tx.execute(
