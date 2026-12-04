@@ -253,10 +253,20 @@ test("feed collection filters survive reload and Back, and clearing restores the
   ]) {
     await page.goto(path);
     const input = page.getByRole("textbox", { name });
+    await page.evaluate(() => {
+      window.filterWrites = 0;
+      const replace = history.replaceState.bind(history);
+      history.replaceState = (...args) => { window.filterWrites++; return replace(...args); };
+    });
     await input.pressSequentially("hagezi");
     await page.waitForURL(url => url.searchParams.get("q") === "hagezi");
+    assert.equal(await page.evaluate(() => window.filterWrites), 1);
+    const resultCount = page.getByRole("search").getByRole("status");
+    const count = await resultCount.innerText();
+    assert.match(count, /of/);
     await page.reload();
     assert.equal(await input.inputValue(), "hagezi");
+    await resultCount.getByText(count, { exact: true }).waitFor();
     const link = page.getByRole("table").locator(`td a[href^="${path}/"]`).first();
     await link.click();
     await page.waitForURL(url => url.pathname.startsWith(path + "/"));
@@ -272,12 +282,37 @@ test("feed collection filters survive reload and Back, and clearing restores the
     await input.fill(" ");
     await page.waitForURL(url => !url.searchParams.has("q"));
   }
-  await page.goto("/feeds?show=manual");
+  await page.goto("/feeds");
+  const feedText = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
+  await feedText.fill("manual");
   const show = page.getByRole("combobox", { name: "Which feeds to show" });
+  await show.click();
+  await page.getByRole("option", { name: "Manual lists" }).click();
+  await page.waitForURL(url => url.searchParams.get("q") === "manual" && url.searchParams.get("show") === "manual");
+  await page.reload();
   assert.equal(await show.innerText(), "Manual lists");
+  assert.equal(await feedText.inputValue(), "manual");
   await show.click();
   await page.getByRole("option", { name: "All feeds" }).click();
   await page.waitForURL(url => !url.searchParams.has("show"));
+  await page.close();
+});
+
+test("feed filters wait for IME composition to finish", async () => {
+  const page = await browser.newPage({ baseURL });
+  await page.goto("/feeds");
+  const input = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
+  await input.focus();
+  const ime = await page.context().newCDPSession(page);
+  for (const text of ["に", "にほ"]) {
+    await ime.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+  }
+  // Keep the composition open beyond the URL debounce interval.
+  await page.waitForTimeout(300);
+  assert.equal(new URL(page.url()).searchParams.has("q"), false);
+  await ime.send("Input.insertText", { text: "日本" });
+  await page.waitForURL(url => url.searchParams.get("q") === "日本");
+  assert.equal(await input.inputValue(), "日本");
   await page.close();
 });
 
@@ -343,7 +378,12 @@ test("linked Settings tabs stay visible and the source-address choice labels bot
   assert.ok(await addresses.evaluate(el => document.activeElement === el));
   assert.equal(await addresses.getAttribute("aria-invalid"), "true");
   assert.equal(await mode.getAttribute("aria-invalid"), null);
+  assert.ok(await addresses.getAttribute("aria-describedby"));
   await addresses.fill("192.0.2.10");
+  await addresses.press("Enter");
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await page.getByRole("button", { name: "Remove 192.0.2.10", exact: true }).waitFor();
+  assert.equal(await addresses.getAttribute("aria-invalid"), null);
   await page.close();
 });
 

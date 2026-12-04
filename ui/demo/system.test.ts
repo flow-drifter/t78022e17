@@ -42,7 +42,7 @@ describe("the demo Secrets endpoint", () => {
 describe("the demo Queues endpoints", () => {
   it("lists queues and returns the same window and counts when opening a queue", () => {
     const state = seed({ ...wave5, ...core });
-    const get = (path: string, window: string) => handle(state, "GET", path, new URLSearchParams({ window }), undefined, state.startedAt);
+    const get = (path: string, window?: string) => handle(state, "GET", path, new URLSearchParams(window ? { window } : {}), undefined, state.startedAt);
     for (const [window, seconds] of [["1h", 3600], ["6h", 21600], ["24h", 86400], ["72h", 259200]] as const) {
       const list = get("/queues", window);
       expect(list.status).toBe(200);
@@ -57,6 +57,11 @@ describe("the demo Queues endpoints", () => {
     const { heavy } = get("/queues/heavy", "24h").body as { heavy: { running: { kind: string; target: string } } };
     expect(jobs.heavy_running).toBe(`${heavy.running.kind}:${heavy.running.target}`);
     expect(get(`/queues/${heavy.running.kind}`, "24h").body).toMatchObject({ heavy });
+    expect(get("/queues").body).toEqual(get("/queues", "24h").body);
+    expect(get("/queues/lookup").body).toMatchObject({ heavy: null, retries: 0, wait_ms: null, dropped: { window_s: 86400 } });
+    expect(get("/queues/bundle_build").body).toMatchObject({ status: { state: "idle" }, heavy: { running: null, waiting: [] } });
+    expect(get("/queues/heavy", "2h").status).toBe(400);
+    expect(get("/queues/unregistered", "2h").status).toBe(404);
     expect(get("/queues/unregistered", "24h").status).toBe(404);
     expect(get("/queues", "2h").status).toBe(400);
   });

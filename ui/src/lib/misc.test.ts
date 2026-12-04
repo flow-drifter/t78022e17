@@ -7,7 +7,13 @@ import { isHyperVMac, isPrivateMac, normalizeMac } from "@/features/devices/mac"
 import { ruleFor, ruleSafe } from "@/features/bundles/append-rule";
 import { importBody, inspectFile, inspectImport, readHeader, topLevelKeys } from "./import-file";
 import { profileEndpoints } from "@/features/profiles/model";
-import { parseBundleSearch, parseFeedProviderSearch, parseFeedSearch, parseLookupProviderSearch } from "@/features/lists/search";
+import { parseFeedListSearch, parseListFilterSearch, parseBundleSearch, parseFeedProviderSearch, parseFeedSearch, parseLookupProviderSearch } from "@/features/lists/search";
+
+it("reads bounded feed and provider filters from linked URLs", () => {
+  expect(parseFeedListSearch({ q: "hagezi", show: "provider" })).toEqual({ q: "hagezi", show: "provider" });
+  expect(parseFeedListSearch({ q: "   ", show: "__proto__" })).toEqual({ q: undefined, show: undefined });
+  expect(parseListFilterSearch({ q: "x".repeat(513) }).q).toBeUndefined();
+});
 
 describe("DNSSEC coverage shares (core.md §12)", () => {
   it("adds up to 100 % with queued and not-logged answers", () => {

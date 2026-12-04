@@ -250,7 +250,7 @@
 }
 
 @layer components {
-  .collection-frame td a:not([data-slot="button"]) {
+  .collection-frame td a:not([data-slot="button"], [data-slot="pair-badge"]) {
     text-decoration-line: underline;
     text-underline-offset: 2px;
   }
