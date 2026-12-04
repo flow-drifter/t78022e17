@@ -156,7 +156,7 @@ function EvidenceGaps({ details }: { details: Record<string, unknown> }) {
 }
 
 /** An open alert can acquire a reason to flush after the confirming test was recorded. */
-function FlushVerdicts({ alert, provider, onRun }: { alert: Alert; provider: string; onRun: ReturnType<typeof useOutcome>["run"] }) {
+function FlushVerdicts({ alert, provider, onRun }: Readonly<{ alert: Alert; provider: string; onRun: ReturnType<typeof useOutcome>["run"] }>) {
   const recorded = Boolean(detailsOf(alert).flush);
   const checkLatest = alert.state === "open" && !recorded;
   const status = useLookupStatus(provider, checkLatest);
