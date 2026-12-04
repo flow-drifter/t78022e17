@@ -51,6 +51,10 @@ jobs:
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.select.outputs.rust }}
+      x86_benchmark: >-
+        ${{ github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.head_ref == 'ci/measure-x86-build-scheduling' && !github.event.pull_request.draft }}
       rust_files: ${{ steps.filter.outputs.rust_files }}
       full: ${{ steps.select.outputs.full }}
       edge: ${{ steps.select.outputs.edge }}
@@ -560,9 +564,9 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        trial: ${{ fromJSON(github.head_ref == 'ci/measure-x86-build-scheduling' && '[1,2,3]' || '[1]') }}
+        trial: ${{ fromJSON(needs.changes.outputs.x86_benchmark == 'true' && '[1,2,3]' || '[1]') }}
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
-        order: ${{ fromJSON(github.head_ref == 'ci/measure-x86-build-scheduling' && '["default","long-first"]' || '["default"]') }}
+        order: ${{ fromJSON(needs.changes.outputs.x86_benchmark == 'true' && '["default","long-first"]' || '["default"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

@@ -19,7 +19,9 @@ jobs:
     name: Seed Core compiler state before the edit
     outputs:
       state-id: ${{ steps.store-state.outputs.artifact-id }}
-    if: github.head_ref == 'ci/measure-x86-build-scheduling' && !github.event.pull_request.draft
+    if: &benchmark-pr >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'ci/measure-x86-build-scheduling' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -80,17 +82,18 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build:
-    name: Core edit (trial ${{ matrix.trial }}, ${{ matrix.mode }})
-    needs: seed
+  control:
+    name: Core edit (trial ${{ matrix.trial }}, control)
+    if: *benchmark-pr
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
+    strategy: &trials
       fail-fast: false
       matrix:
         trial: [1, 2, 3]
-        mode: [control, incremental]
-    steps:
+    env:
+      MODE: control
+    steps: &build-edited-suite
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -111,22 +114,20 @@ jobs:
         run: scripts/install-ci-tool.sh cargo-nextest
 
       - name: Download Core incremental state
-        if: matrix.mode == 'incremental'
+        if: env.MODE == 'incremental'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.seed.outputs.state-id }}
+          artifact-ids: ${{ env.SEED_ARTIFACT_ID }}
           path: ${{ runner.temp }}/core-state
 
       - name: Restore Core incremental state
-        if: matrix.mode == 'incremental'
+        if: env.MODE == 'incremental'
         run: |
           mkdir -p target/ci/incremental
           tar -I zstd -xf "$RUNNER_TEMP/core-state/core-state.tar.zst" -C target/ci/incremental
           rm "$RUNNER_TEMP/core-state/core-state.tar.zst"
 
       - name: Compile and archive the edited suite
-        env:
-          MODE: ${{ matrix.mode }}
         run: |
           args=()
           if [[ $MODE != control ]]; then
@@ -146,14 +147,25 @@ jobs:
         if: matrix.trial == 1
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: cargo-timings-${{ matrix.mode }}-${{ github.run_attempt }}
+          name: cargo-timings-${{ env.MODE }}-${{ github.run_attempt }}
           path: target/cargo-timings/cargo-timing*.html
           retention-days: 1
           if-no-files-found: warn
 
       - name: Run the full suite from an incrementally built archive
-        if: matrix.mode == 'incremental' && matrix.trial == 1
+        if: env.MODE == 'incremental' && matrix.trial == 1
         run: |
           mkdir -p "$RUNNER_TEMP/verify"
           cargo-nextest nextest run --profile ci --workspace-remap "$GITHUB_WORKSPACE" --archive-file "$RUNNER_TEMP/tests.tar.zst" \
             --extract-to "$RUNNER_TEMP/verify"
+
+  incremental:
+    name: Core edit (trial ${{ matrix.trial }}, incremental)
+    needs: seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy: *trials
+    env:
+      MODE: incremental
+      SEED_ARTIFACT_ID: ${{ needs.seed.outputs.state-id }}
+    steps: *build-edited-suite
