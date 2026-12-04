@@ -218,6 +218,7 @@
      high and an icon-only one as wide. With a mouse the compact sizes stay (28 px and up). */
   @media (pointer: coarse) {
     button:not([role="checkbox"], [role="switch"], .cm-editor *),
+    a[data-slot="button"],
     input:not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"]),
     [role="combobox"],
     [role="tab"],

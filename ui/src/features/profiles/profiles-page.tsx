@@ -31,6 +31,8 @@ function BundleIds({ ids, none }: { ids: string[]; none: React.ReactNode }) {
   );
 }
 
+const profileBadge = "max-sm:max-w-full max-sm:gap-0.5 max-sm:px-1 max-sm:whitespace-normal";
+
 function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultProfile: string | null } | null): Column<ProfileDef>[] {
   return [
     {
@@ -44,8 +46,8 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
             <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} className="font-medium underline underline-offset-2">
               <SafeText>{p.name || p.id}</SafeText>
             </Link>
-            {known?.defaultProfile === p.id && <StatusBadge tone="info" className="max-sm:max-w-full max-sm:whitespace-normal">Default profile</StatusBadge>}
-            {p.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
+            {known?.defaultProfile === p.id && <StatusBadge tone="info" className={profileBadge}>Default profile</StatusBadge>}
+            {p.system && <StatusBadge className={profileBadge} title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
         </span>
