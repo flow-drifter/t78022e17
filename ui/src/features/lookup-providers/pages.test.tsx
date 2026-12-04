@@ -107,14 +107,27 @@ describe("a lookup provider's overview (status, Test now, Flush)", () => {
     const provider = within(table).getByRole("link", { name: String(PROVIDER.name) });
     const row = within(provider.closest("tr")!);
     expect(row.getByText("Error").closest("[data-tone]")).toHaveAttribute("data-tone", "critical");
-    expect(row.getByText(last.why)).toBeInTheDocument();
+    expect(row.getByText(last.why)).toHaveAttribute("title", last.why);
     await user.click(provider);
     const callout = (await screen.findByText("The last self-test failed", undefined, T)).closest('[role="status"]');
+    expect(callout).toHaveAttribute("data-tone", "critical");
     expect(callout).toHaveTextContent(last.why);
     expect(callout).toHaveTextContent(`The five-minute confirmation is due ${formatTime(last.next_at)}. Use Test now to check sooner.`);
     expect(await screen.findByText("One failed test. A second failure raises an alert.", undefined, T)).toBeInTheDocument();
     expect(screen.getByText("Error")).toHaveAttribute("data-tone", "critical");
+    expect(screen.getByText("Why the call failed")).toBeInTheDocument();
     expect(screen.getByText(last.why)).toBeInTheDocument();
+  });
+
+  it("shows no verdict when the provider rate-limits a self-test", async () => {
+    const last = { result: "inconclusive", state: "ok", why: "rate-limited by the provider" };
+    core([{ method: "GET", path: "/lookup-providers/q9/status", body: { ...STATUS, last_self_test: last } }]);
+    renderApp("/lookup-providers/q9");
+    const callout = (await screen.findByText("The last self-test got no verdict", undefined, T)).closest('[role="status"]');
+    expect(callout).toHaveAttribute("data-tone", "attention");
+    expect(callout).toHaveTextContent(last.why);
+    expect(screen.getByText("No verdict")).toHaveAttribute("data-tone", "attention");
+    expect(screen.getByText("Why there was none")).toBeInTheDocument();
   });
 
   it("shows core's status in words: calls, failures, latency, verdicts, the published set and the last self-test", async () => {

@@ -60,9 +60,9 @@ function columns(modules: LookupModule[], profiles: ProfileDef[] | null): Column
         const v = selfTestOf(p.last_self_test);
         if (!v) return <span className="text-muted-foreground">Not run yet</span>;
         return (
-          <span className="flex flex-col gap-0.5">
+          <span className="flex min-w-0 flex-col gap-0.5">
             <StatusText tone={SELF_TEST_TONE[v.result ?? ""] ?? "neutral"}>{label(SELF_TEST_RESULT, v.result)}</StatusText>
-            {v.result === "error" && v.why && <SafeText className="text-caption">{v.why}</SafeText>}
+            {v.result === "error" && v.why && <SafeText title className="line-clamp-2 wrap-anywhere text-caption">{v.why}</SafeText>}
             <TimeAgo value={v.at} className="text-caption text-muted-foreground" />
           </span>
         );

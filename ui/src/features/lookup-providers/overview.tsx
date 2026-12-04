@@ -35,9 +35,13 @@ export function selfTestWords(v: Partial<SelfTestView>): string {
   if (v.result === "wrong") return `The self-test${name} got a wrong verdict: ${v.verdict ?? "none"} where ${v.expect ?? "another"} was expected.`;
   // A wrong verdict earlier, since the last pass, may be cached although this test's call failed (core's `wrong_since_pass`).
   const earlier = v.wrong_since_pass ? " A test since the last pass got a wrong verdict, which may be cached: Flush cached verdicts has every name asked again." : "";
-  const why = v.why && escapeControl(v.why);
-  if (v.result === "error") return `The self-test${name} failed${why ? ` (${why})` : ""}.${earlier}`;
-  return `The self-test${name} got no verdict${why ? `: ${why}` : ""}.${earlier}`;
+  const failed = v.result === "error";
+  let outcome = failed ? "failed" : "got no verdict";
+  if (v.why) {
+    const why = escapeControl(v.why);
+    outcome += failed ? ` (${why})` : `: ${why}`;
+  }
+  return `The self-test${name} ${outcome}.${earlier}`;
 }
 
 function selfTestNext(v: Partial<SelfTestView>): string | undefined {
@@ -45,7 +49,7 @@ function selfTestNext(v: Partial<SelfTestView>): string | undefined {
     if (v.next_at) return `The five-minute confirmation is due ${formatTime(v.next_at)}. Use Test now to check sooner.`;
     return "Use Test now to check again.";
   }
-  if (v.state === "failing") return STATE_WORDS.failing;
+  if (v.state === "failing") return v.next_at ? `${STATE_WORDS.failing} The next test is due ${formatTime(v.next_at)}.` : STATE_WORDS.failing;
   if (v.result === "pass") return "A pass clears any self-test alert for this provider.";
   return v.next_at ? "It is tested again on its schedule." : undefined;
 }
@@ -98,7 +102,7 @@ function SelfTest({ value, module }: { value: unknown; module: unknown }) {
             ["Name tested", <SafeText mono>{v.name}</SafeText>],
             ["Expected verdict", escapeControl(v.expect ?? "Not stated")],
             ["Verdict got", v.verdict ? escapeControl(v.verdict) : "None"],
-            ...(v.why ? ([[v.result === "error" ? "Why the call failed" : "Why there was none", <SafeText>{v.why}</SafeText>]] as [string, React.ReactNode][]) : []),
+            ...(v.why ? ([[v.result === "error" ? "Why the call failed" : "Why there was none", <SafeText key="why">{v.why}</SafeText>]] as [string, React.ReactNode][]) : []),
             ...(v.reason ? ([["The provider's reason", <SafeText>{v.reason}</SafeText>]] as [string, React.ReactNode][]) : []),
             ...(v.detail !== undefined && v.detail !== null ? ([["The answer in detail", <JsonBlock value={v.detail} className="max-h-32" />]] as [string, React.ReactNode][]) : []),
             ["Started by", escapeControl(TRIGGER[v.trigger ?? ""] ?? v.trigger ?? "Not stated")],
