@@ -60,6 +60,11 @@ pub struct IngestParams {
     /// partial merge. Carried by the accepted run until a full listing reconciles it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) mixed_hostname_policies: bool,
+    /// The stored view can still contain entries from another format or effective
+    /// `domains_as` setting after a partial merge. Carried by the accepted run until
+    /// a full listing reconciles it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) mixed_format_settings: bool,
     /// Oldest source run eligible for rebuild after a full listing replaced all entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replay_from: Option<u64>,
@@ -77,6 +82,7 @@ impl IngestParams {
         Self {
             strict_hostnames: f.format_options.strict_hostnames,
             mixed_hostname_policies: false,
+            mixed_format_settings: false,
             replay_from: None,
             format: f.format,
             domains_as: f.format_options.effective(f.format).domains_as,
@@ -97,6 +103,16 @@ impl IngestParams {
         let opts = |p: &IngestParams| FormatOptions {
             domains_as: p.domains_as,
             strict_hostnames: p.strict_hostnames,
+        };
+        !FormatOptions::reads_alike(self.format, &opts(self), other.format, &opts(other))
+    }
+
+    /// True when `other` reads a file in another format or with another effective `domains_as`
+    /// option (ignoring `strict_hostnames`, which is tracked separately for export).
+    pub(super) fn format_or_domains_changed(&self, other: &IngestParams) -> bool {
+        let opts = |p: &IngestParams| FormatOptions {
+            domains_as: p.domains_as,
+            strict_hostnames: false,
         };
         !FormatOptions::reads_alike(self.format, &opts(self), other.format, &opts(other))
     }

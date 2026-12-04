@@ -3355,7 +3355,8 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
 }
 
 /// Rebuilding an import-only plain feed replays each accepted import with the `domains_as`
-/// option it was accepted under, rather than broadening earlier exact rules to subdomains.
+/// option it was accepted under and preserves its `first_seen_at`, `last_seen_run`, and
+/// `last_seen_at` timestamps across both partial and full segment loss.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebuild_preserves_each_imports_domains_as_flags() {
     use picket_core::feeds::testkit;
@@ -3403,8 +3404,102 @@ async fn a_rebuild_preserves_each_imports_domains_as_flags() {
             .await;
         }
     };
-    let open_rules = || {
-        let mut got: Vec<(String, u16)> = common::feeds::stored(&c, "ag-dom")
+    let open_snapshot = || {
+        let mut got: Vec<(String, u16, String, u64, String)> = common::feeds::stored(&c, "ag-dom")
+            .into_iter()
+            .filter(|r| r.is_open())
+            .map(|r| (r.key, r.flags, r.first_seen_at, r.last_seen_run, r.last_seen_at))
+            .collect();
+        got.sort_unstable();
+        got
+    };
+
+    import("one.example\n", 1).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // Re-importing the identical blob advances `last_seen_*` while keeping the earlier `first_seen_at`.
+    import("one.example\n", 2).await;
+    let one_last_run = newest_run(&c, "ag-dom").await["id"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    def["format_options"] = json!({"domains_as": "subdomains"});
+    update_feed(&c, "ag-dom", def).await;
+    let gen_after = *c.state.config.subscribe().borrow();
+    wait_until("the domains_as edit", || async {
+        c.state.feeds.config_seen().get() >= gen_after
+    })
+    .await;
+    import("two.example\n", 3).await;
+    let two_last_run = newest_run(&c, "ag-dom").await["id"].as_u64().unwrap();
+
+    let before = open_snapshot();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].0, "example.one");
+    assert_eq!(before[0].1, Flags::B_EXACT.bits());
+    assert_eq!(before[0].3, one_last_run);
+    assert!(
+        before[0].2 < before[0].4,
+        "repeated import should keep first_seen_at earlier than last_seen_at: {:?}",
+        before[0]
+    );
+    assert_eq!(before[1].0, "example.two");
+    assert_eq!(before[1].1, (Flags::B_EXACT | Flags::B_SUBS).bits());
+    assert_eq!(before[1].3, two_last_run);
+    assert_eq!(before[1].2, before[1].4);
+
+    // Partial rebuild (both segments intact, forced rebuild) preserves flags and timestamps.
+    rebuild(4).await;
+    assert_eq!(open_snapshot(), before);
+
+    // Full segment loss replays each import with its own `domains_as` flags and exact timestamps,
+    // even after an earlier `rebuild` run row exists in `feed_runs`.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let view = testkit::view(&c.state, "ag-dom").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild(5).await;
+    assert_eq!(open_snapshot(), before);
+}
+
+/// Imports spanning different `format` or `domains_as` settings mark the accepted view as mixed
+/// so the next full download or re-ingest replaces all entries and advances `replay_from`.
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest() {
+    use picket_core::feeds::testkit;
+    use picket_rules::flags::Flags;
+
+    let dl_body: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let dl_body_srv = dl_body.clone();
+    let srv = TestServer::start(&[HOST], move |req: &Seen| match req.path.as_str() {
+        "/mix.txt" => match dl_body_srv.lock().unwrap().clone() {
+            Some(body) => Reply::ok(body),
+            None => Reply::status(404),
+        },
+        "/re.txt" => Reply::ok("||a.example^\n"),
+        _ => Reply::status(404),
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+
+    let import = |feed: &'static str, text: &'static str, want_runs: i64| {
+        let c = &c;
+        async move {
+            let r = ui(c, Method::POST, &format!("/feeds/{feed}/import?mode=merge"))
+                .header("content-type", "text/plain")
+                .body(text)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            wait_until("the import", || async {
+                runs(c, feed).await == want_runs && !c.state.feeds.is_busy(feed)
+            })
+            .await;
+        }
+    };
+    let open_rules = |feed: &str| {
+        let mut got: Vec<(String, u16)> = common::feeds::stored(&c, feed)
             .into_iter()
             .filter(|r| r.is_open())
             .map(|r| (r.key, r.flags))
@@ -3413,32 +3508,166 @@ async fn a_rebuild_preserves_each_imports_domains_as_flags() {
         got
     };
 
-    import("one.example\n", 1).await;
-    def["format_options"] = json!({"domains_as": "subdomains"});
-    update_feed(&c, "ag-dom", def).await;
+    // Part A: mixed `domains_as` on an import-only feed is reconciled by the next full download.
+    let mut def = json!({
+        "id": "ag-mix-dl",
+        "name": "AG Mixed Download",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/mix.txt")},
+        "format": "plain",
+        "format_options": {"domains_as": "exact", "strict_hostnames": true},
+        "modes": {"dns": {"mode": "aggregate"}}
+    });
+    create_feed(&c, def.clone()).await;
+
+    import("ag-mix-dl", "one.example\nshared.example\n", 1).await;
+    def["format_options"] = json!({"domains_as": "subdomains", "strict_hostnames": true});
+    update_feed(&c, "ag-mix-dl", def).await;
     let gen_after = *c.state.config.subscribe().borrow();
     wait_until("the domains_as edit", || async {
         c.state.feeds.config_seen().get() >= gen_after
     })
     .await;
-    import("two.example\n", 2).await;
+    import("ag-mix-dl", "two.example\nshared.example\n", 2).await;
 
-    let want = vec![
-        ("example.one".to_string(), Flags::B_EXACT.bits()),
-        ("example.two".to_string(), (Flags::B_EXACT | Flags::B_SUBS).bits()),
+    let exact = Flags::B_EXACT.bits();
+    let subs = (Flags::B_EXACT | Flags::B_SUBS).bits();
+    assert_eq!(
+        open_rules("ag-mix-dl"),
+        vec![
+            ("example.one".to_string(), exact),
+            ("example.shared".to_string(), exact),
+            ("example.shared".to_string(), subs),
+            ("example.two".to_string(), subs),
+        ]
+    );
+    // Mixing only `domains_as` must not clear `strict_hostnames` on export.
+    let (_, export, _, _) = visible(&c, "ag-mix-dl").await;
+    assert_eq!(export["feed"]["format_options"]["strict_hostnames"], true);
+
+    // Another import under the new setting and a rebuild must preserve the mixed marker.
+    import("ag-mix-dl", "three.example\n", 3).await;
+    let dir = testkit::view(&c.state, "ag-mix-dl").unwrap().dir;
+    assert!(c.state.entries.registry().mark_damaged(dir, "test mixed rebuild"));
+    wait_until("the mixed rebuild", || async {
+        runs(&c, "ag-mix-dl").await == 4
+            && newest_run(&c, "ag-mix-dl").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("ag-mix-dl")
+    })
+    .await;
+
+    *dl_body.lock().unwrap() = Some("two.example\nshared.example\n".into());
+    check_now(&c, "ag-mix-dl").await;
+    wait_until("the reconciling download", || async {
+        runs(&c, "ag-mix-dl").await == 5 && !c.state.feeds.is_busy("ag-mix-dl")
+    })
+    .await;
+    let reconciled = vec![
+        ("example.shared".to_string(), subs),
+        ("example.two".to_string(), subs),
     ];
-    assert_eq!(open_rules(), want);
+    assert_eq!(
+        open_rules("ag-mix-dl"),
+        reconciled,
+        "full download must replace earlier exact-mode imports"
+    );
 
-    // Partial rebuild (both segments intact, forced rebuild) must not broaden `one.example`.
-    rebuild(3).await;
-    assert_eq!(open_rules(), want);
+    // Losing only the replacement delta (salvaging older exact segments) must still close them
+    // via `replayed_replacement`, and a full-loss rebuild must not resurrect pre-replacement
+    // imports either.
+    *dl_body.lock().unwrap() = None;
+    let view = testkit::view(&c.state, "ag-mix-dl").unwrap();
+    assert!(view.segs.len() > 1);
+    std::fs::remove_file(view.segs.last().unwrap().path()).unwrap();
+    let dir = view.dir;
+    drop(view);
+    assert!(c.state.entries.registry().mark_damaged(dir, "test replacement delta loss"));
+    wait_until("the partial post-reconcile rebuild", || async {
+        runs(&c, "ag-mix-dl").await == 6
+            && newest_run(&c, "ag-mix-dl").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("ag-mix-dl")
+    })
+    .await;
+    assert_eq!(open_rules("ag-mix-dl"), reconciled);
 
-    // Full segment loss must replay each import with its own `domains_as` flags.
-    let view = testkit::view(&c.state, "ag-dom").unwrap();
+    let view = testkit::view(&c.state, "ag-mix-dl").unwrap();
     for seg in &view.segs {
         std::fs::remove_file(seg.path()).unwrap();
     }
+    let dir = view.dir;
     drop(view);
-    rebuild(4).await;
-    assert_eq!(open_rules(), want);
+    assert!(c.state.entries.registry().mark_damaged(dir, "test full post-reconcile rebuild"));
+    wait_until("the full post-reconcile rebuild", || async {
+        runs(&c, "ag-mix-dl").await == 7
+            && newest_run(&c, "ag-mix-dl").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("ag-mix-dl")
+    })
+    .await;
+    assert_eq!(open_rules("ag-mix-dl"), reconciled);
+
+    // Once reconciled, subsequent same-setting imports aggregate normally across downloads.
+    import("ag-mix-dl", "keep.example\n", 8).await;
+    *dl_body.lock().unwrap() = Some("two.example\nshared.example\nnext.example\n".into());
+    check_now(&c, "ag-mix-dl").await;
+    wait_until("the post-reconcile aggregate download", || async {
+        runs(&c, "ag-mix-dl").await == 9 && !c.state.feeds.is_busy("ag-mix-dl")
+    })
+    .await;
+    assert_eq!(
+        open_rules("ag-mix-dl"),
+        vec![
+            ("example.keep".to_string(), subs),
+            ("example.next".to_string(), subs),
+            ("example.shared".to_string(), subs),
+            ("example.two".to_string(), subs),
+        ]
+    );
+
+    // Part B: editing back to the source blob's format after a mixed-format import still triggers
+    // `blob_to_reingest` and replaces the mismatched imported entries.
+    let mut re_def = json!({
+        "id": "ag-mix-re",
+        "name": "AG Mixed Reingest",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/re.txt")},
+        "format": "adblock",
+        "format_options": {},
+        "modes": {"dns": {"mode": "aggregate"}},
+        "update_gates": {"max_parse_error_ratio": 0.0}
+    });
+    create_feed(&c, re_def.clone()).await;
+    first_run(&c, "ag-mix-re").await;
+    assert_eq!(open_rules("ag-mix-re"), vec![("example.a".to_string(), subs)]);
+
+    re_def["format"] = json!("plain");
+    re_def["format_options"] = json!({"domains_as": "exact"});
+    update_feed(&c, "ag-mix-re", re_def.clone()).await;
+    wait_until("the rejected plain reingest", || async {
+        runs(&c, "ag-mix-re").await == 2
+            && newest_run(&c, "ag-mix-re").await["gate"] == "parse_errors"
+            && !c.state.feeds.is_busy("ag-mix-re")
+    })
+    .await;
+
+    import("ag-mix-re", "b.example\n", 3).await;
+    assert_eq!(
+        open_rules("ag-mix-re"),
+        vec![("example.a".to_string(), subs), ("example.b".to_string(), exact)]
+    );
+
+    re_def["format"] = json!("adblock");
+    re_def["format_options"] = json!({});
+    update_feed(&c, "ag-mix-re", re_def).await;
+    wait_until("the reconciling reingest", || async {
+        runs(&c, "ag-mix-re").await == 4
+            && newest_run(&c, "ag-mix-re").await["kind"] == "reingest"
+            && newest_run(&c, "ag-mix-re").await["status"] == "accepted"
+            && !c.state.feeds.is_busy("ag-mix-re")
+    })
+    .await;
+    assert_eq!(
+        open_rules("ag-mix-re"),
+        vec![("example.a".to_string(), subs)],
+        "reverting format must re-ingest the source blob and close the mismatched plain import"
+    );
 }

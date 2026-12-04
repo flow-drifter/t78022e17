@@ -759,6 +759,18 @@ impl RunRow {
                 p.mixed_hostname_policies || p.strict_hostnames != strict
             })
     }
+
+    pub(super) fn retains_other_format_settings(&self, want: &IngestParams) -> bool {
+        self.total.total() > 0
+            && self
+                .params
+                .as_ref()
+                .is_some_and(|p| p.mixed_format_settings || p.format_or_domains_changed(want))
+    }
+
+    pub(super) fn retains_other_parse_settings(&self, want: &IngestParams) -> bool {
+        self.retains_other_hostname_policy(want.strict_hostnames) || self.retains_other_format_settings(want)
+    }
 }
 
 /// How a held or rejected run was resolved (#126).
@@ -914,7 +926,7 @@ pub fn latest_applied_blob(c: &Connection, feed: &str) -> rusqlite::Result<Optio
 }
 
 /// A full source file to re-read after an edit. A later import can leave the stored
-/// view with mixed policies even when the source itself was read with the saved one.
+/// view with mixed parse settings even when the source itself was read with the saved ones.
 pub(super) fn blob_to_reingest(
     c: &Connection,
     feed: &str,
@@ -924,9 +936,7 @@ pub(super) fn blob_to_reingest(
         return Ok(None);
     };
     let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
-    if changed
-        || latest_applied(c, feed)?.is_some_and(|r| r.retains_other_hostname_policy(want.strict_hostnames))
-    {
+    if changed || latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)) {
         Ok(source.blob)
     } else {
         Ok(None)
