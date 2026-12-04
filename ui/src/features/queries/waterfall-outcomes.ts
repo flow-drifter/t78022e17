@@ -5,29 +5,34 @@ type Trace = NonNullable<LogDetail["trace"]>;
 export type Span = Trace["spans"][number];
 export const words = (s: string) => escapeControl(s.replaceAll("_", " "));
 
-function stoppedAtAnswer(attempt: Span, winner: Span) {
+export type ResolverRace = { winner: Span; stopped: Span };
+
+function resolverRace(attempts: Span[]): ResolverRace | undefined {
+  const [winner, otherAnswer] = attempts.filter(s => s.outcome === "answer");
+  const [stopped, otherCancellation] = attempts.filter(s => s.outcome === "cancelled");
+  if (!winner || otherAnswer || !stopped || otherCancellation) return;
+  const roles = [winner.role, stopped.role];
+  if (!roles.includes("hedge") || !(roles.includes("primary") || roles.includes("retry"))) return;
   const answered = winner.start_us + winner.duration_us;
   // An open span can be retained with the recorder's initial zero duration and "cancelled" outcome.
-  return attempt.outcome === "cancelled" && attempt.duration_us > 0
-    && (attempt.role === "hedge" || winner.role === "hedge")
-    && attempt.start_us <= answered && answered <= attempt.start_us + attempt.duration_us;
+  if (stopped.duration_us > 0 && stopped.start_us <= answered && answered <= stopped.start_us + stopped.duration_us) {
+    return { winner, stopped };
+  }
 }
 
 /** Link both rows of an observed race to the resolver that answered it. */
-export function raceWinners(trace: Trace, children: ReadonlyMap<number | null, Span[]>) {
-  const winners = new Map<number, Span>();
-  if (trace.truncated) return winners;
+export function resolverRaces(trace: Trace, children: ReadonlyMap<number | null, Span[]>) {
+  const races = new Map<number, ResolverRace>();
+  if (trace.truncated) return races;
   for (const parent of trace.spans) {
     if (parent.operation !== "resolution" || parent.outcome !== "answer") continue;
     const attempts = (children.get(parent.id) ?? []).filter(s => s.operation === "upstream_attempt");
-    const [winner, otherAnswer] = attempts.filter(s => s.outcome === "answer");
-    if (!winner || otherAnswer) continue;
-    for (const attempt of attempts.filter(s => stoppedAtAnswer(s, winner))) {
-      winners.set(winner.id, winner);
-      winners.set(attempt.id, winner);
-    }
+    const race = resolverRace(attempts);
+    if (!race) continue;
+    races.set(race.winner.id, race);
+    races.set(race.stopped.id, race);
   }
-  return winners;
+  return races;
 }
 
 function recordedOutcome(s: Span) {
@@ -38,8 +43,8 @@ function recordedOutcome(s: Span) {
   return [...parts, words(s.outcome)].join(" · ");
 }
 
-export function rowOutcome(s: Span, winner?: Span) {
-  if (winner) return winner.id === s.id ? "Answered first" : "Stopped";
+export function rowOutcome(s: Span, race?: ResolverRace) {
+  if (race) return race.winner.id === s.id ? "Answered first" : "Stopped";
   if (s.operation !== "provider") return recordedOutcome(s);
   switch (s.outcome) {
     case "timeout": return s.role === "blocking" ? "Timed out · Blocking" : "Timed out";

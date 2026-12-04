@@ -61,6 +61,9 @@
   padding-right: .55rem;
 }
 .waterfall-label > .waterfall-meta { margin-inline-start: .45rem; }
+.waterfall-label[data-source-first] { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: .45rem; }
+.waterfall-label[data-source-first] > span { min-width: 0; max-width: 100%; }
+.waterfall-label[data-source-first] > .waterfall-meta { margin-inline-start: 0; }
 .waterfall-meta[data-timeout] { color: var(--attention-foreground); font-weight: 600; }
 .waterfall-value {
   text-align: right;

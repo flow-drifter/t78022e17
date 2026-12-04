@@ -454,13 +454,15 @@ describe("a record (GET logs/{id})", () => {
     expect(waterfall.queryByRole("button", { name: /compact timeline/i })).toBeNull();
     await user.click(waterfall.getByRole("button", { name: /Expand Query filter/ }));
     expect(waterfall.queryByRole("button", { name: /Upstream attempt/ })).toBeNull();
-    const row = waterfall.getByRole("button", { name: /Lookup provider.*am Timed out/ });
+    const row = waterfall.getByRole("button", { name: "Lookup provider · am Timed out · 25 µs" });
+    expect(within(row).getByText("Timed out")).toHaveAttribute("data-timeout");
     row.focus();
     await user.keyboard("{Enter}");
     expect(waterfall.getByText("Start 5 µs · Finish 30 µs · Elapsed 25 µs")).toBeInTheDocument();
     expect(waterfall.getByText(/failure policy lets the query continue/)).toBeInTheDocument();
     const trigger = waterfall.getByRole("button", { name: "View details" });
-    trigger.focus();
+    await user.tab();
+    expect(trigger).toHaveFocus();
     await user.keyboard("{Enter}");
     const viewer = await screen.findByRole("dialog", { name: "Lookup provider details" });
     const copy = within(viewer).getByRole("button", { name: "Copy JSON" });
@@ -490,7 +492,7 @@ describe("a record (GET logs/{id})", () => {
     const winnerRow = await screen.findByRole("button", { name: /west Answered first/ }, T);
     expect(winnerRow).toHaveAccessibleName(new RegExp(winningRole));
     await userEvent.click(winnerRow);
-    expect(screen.getByText("This resolver supplied the group’s answer.")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Selected operation details" })).toHaveTextContent("This resolver supplied the group’s answer. The Edge stopped waiting on east.");
     expect(screen.getByRole("button", { name: /category Clean/ })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /east Stopped/ }));
     expect(screen.getByText(/The Edge stopped waiting when/)).toHaveTextContent("The Edge stopped waiting when west answered.");
@@ -512,6 +514,27 @@ describe("a record (GET logs/{id})", () => {
     expect(screen.getByText(/failure policy blocks the query/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /west hedge · answer/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /east primary · cancelled/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["missing primary role", null, "hedge", []],
+    ["unrecognized role", "other", "hedge", []],
+    ["duplicate hedge roles", "hedge", "hedge", []],
+    ["no hedge", "primary", "retry", []],
+    ["multiple cancellations", "retry", "hedge", ["cancelled"]],
+    ["multiple answers", "primary", "hedge", ["answer"]],
+  ] as const)("keeps the recorded attempt labels for %s", async (_, stoppedRole, winningRole, otherOutcomes) => {
+    const d = detailOf(3);
+    d.trace = { truncated: false, spans: [
+      { id: 0, operation: "resolution", start_us: 0, duration_us: 30, outcome: "answer" },
+      { id: 1, parent: 0, operation: "upstream_attempt", source: "east", role: stoppedRole, start_us: 5, duration_us: 21, outcome: "cancelled" },
+      { id: 2, parent: 0, operation: "upstream_attempt", source: "west", role: winningRole, start_us: 10, duration_us: 15, outcome: "answer" },
+      ...otherOutcomes.map(outcome => ({ id: 3, parent: 0, operation: "upstream_attempt", source: "north", role: "primary", start_us: 1, duration_us: 3, outcome })),
+    ] };
+    mockApi([{ path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp(`/queries/${recordId(3)}`);
+    expect(await screen.findByRole("button", { name: /west .* · answer ·/ }, T)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /east .*cancelled ·/ })).toBeInTheDocument();
   });
 
   it.each([
