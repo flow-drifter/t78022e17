@@ -754,11 +754,10 @@ report asks nothing), and a page reads an edge's status again when core would st
 current, which core sends no event for. A saved listener says, per edge, core's check of it
 (`EdgeStatusView.listeners[].fit`) beside what the edge reports, and the edge page lists the
 interfaces the edge reports under how current that is, with an unavailable edge's last read.
-Each reported interface says what uses it (the listeners on that edge that accept queries from
-it, the destination firewall, the port-53 redirect check), and under the table are the names
-those settings use that a current, whole report does not list, which core checks for a listener
-but not for them (API-NEEDS A-13). What the edge found and what the configuration asks for stay
-apart: a name only the settings have is never a row among the reported interfaces.
+Each reported interface lists the listeners assigned to the edge that bind an IP it holds or
+accept queries from it. It also lists the destination firewall and port-53 redirect settings
+that use it. Below the table, core identifies names in those settings that are missing from a
+current, complete report (API-NEEDS A-13).
 A wildcard or loopback address that names no interface needs nothing of the report, so nothing
 about it is "Not known". For one address the form offers the addresses the chosen edges report;
 choosing one sets the address only, never the networks it accepts queries from.

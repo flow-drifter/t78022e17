@@ -22,6 +22,7 @@ import { FW_MODE, PLATFORM, label, options } from "@/lib/terms";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Choice } from "@/features/network/choice";
+import { SettingsInterfaceCheck } from "@/features/network/interface-inventory";
 import { InterfacePicker, type InterfaceSource } from "@/features/network/interface-picker";
 import { inventoryOf, isInterfaceName } from "@/features/network/inventory";
 import { UnitInput, rangeText, wholeNumber } from "@/features/network/unit-input";
@@ -285,6 +286,8 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
   const v = form.values;
   const unifi = v.platform === "unifi";
   const fw = v["firewall.interfaces"];
+  const firewallNames = fw.map((i) => i.name);
+  const checkNames = (names: string[]) => <SettingsInterfaceCheck id={id} names={names} status={status} />;
   const source: InterfaceSource[] = [{ edge: id, name: edge.name || id, inventory: inventoryOf(status), loading: statusLoading, online: status ? status.online : (edge.status?.online ?? null) }];
   // Names the configuration already uses on this edge: offered while typing, not a report.
   const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
@@ -370,7 +373,7 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
             help="The interfaces of those networks on the edge, for example br0. Each has its own mode below."
             {...form.field("firewall.interfaces")}
           >
-            {(control) => <InterfacePicker value={fw.map((i) => i.name)} onChange={setFw} sources={source} suggestions={known} control={control} />}
+            {(control) => <InterfacePicker selectionCheck={checkNames(firewallNames)} value={firewallNames} onChange={setFw} sources={source} suggestions={known} control={control} />}
           </Field>
           {fw.length > 0 && (
             <fieldset className="grid gap-1.5">
@@ -430,7 +433,7 @@ export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: 
                 help="The interfaces whose port-53 traffic the gateway redirects. One plain-DNS listener on this edge must accept queries from all of them."
                 {...form.field("unifi.redirect.interfaces")}
               >
-                {(control) => <InterfacePicker value={v["unifi.redirect.interfaces"]} onChange={(x) => form.set("unifi.redirect.interfaces", x)} sources={source} suggestions={known} control={control} />}
+                {(control) => <InterfacePicker selectionCheck={checkNames(v["unifi.redirect.interfaces"])} value={v["unifi.redirect.interfaces"]} onChange={(x) => form.set("unifi.redirect.interfaces", x)} sources={source} suggestions={known} control={control} />}
               </Field>
               <div className="flex items-start gap-2.5">
                 <Checkbox id={`${form.field("unifi.redirect").id}-ipv6`} checked={v.redirect_ipv6} onCheckedChange={(c) => form.set("redirect_ipv6", c === true)} aria-describedby={`${form.field("unifi.redirect").id}-ipv6-help`} className="mt-0.5" />

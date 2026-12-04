@@ -25,6 +25,7 @@
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 
+use crate::config::store::edge_exists;
 use crate::error::{CoreError, CoreResult};
 use crate::state::AppState;
 
@@ -90,13 +91,6 @@ fn upsert(
         params![edge, kind, provider, id, version, blake3, crate::util::now_ts()],
     )?;
     Ok(id)
-}
-
-fn edge_exists(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<bool> {
-    Ok(tx
-        .query_row("SELECT 1 FROM edges WHERE id = ?1", [edge], |_| Ok(()))
-        .optional()?
-        .is_some())
 }
 
 /// Requests a flush of `edge`'s DNS cache (`provider: None`) or of one lookup provider's RAM

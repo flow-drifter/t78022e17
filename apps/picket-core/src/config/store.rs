@@ -52,6 +52,14 @@ fn to_json<T: Serialize>(v: &T) -> Result<String> {
 // ---------------------------------------------------------------------------------------------
 // Loading
 
+/// Whether the edge id is registered, without loading its settings.
+pub(crate) fn edge_exists(conn: &Connection, edge: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM edges WHERE id = ?1", [edge], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
 /// Loads the whole model (settings included).
 pub fn load_model(conn: &Connection) -> Result<Model> {
     load_parts(conn, None)

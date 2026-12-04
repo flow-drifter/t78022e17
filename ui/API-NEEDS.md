@@ -690,14 +690,14 @@ leaves some interfaces or addresses out. `features/network/inventory.ts` reads i
   "not known", never flagged as missing, and a report cut short flags nothing. Where several
   edges are chosen a row says which current edges do not report it, and that the names apply on
   every edge. Why nothing is offered is said before anything is typed.
-- **The listener's one address.** The addresses the chosen edges report are offered as choices;
-  choosing one sets only the address, never the interfaces.
+- **Listener IP addresses.** The chosen edges supply choices for the bind address and the IP
+  addresses devices use. Each field can also take a manually entered address.
 - **The edge page** (`features/network/interface-inventory.tsx`): the report itself, each
   interface's link, kind, addresses and hardware address, under how current it is (`reported_at`,
   `since`), an unavailable edge's last read, and "None reported" for addresses a report cut short.
   Beside each interface, what the configuration uses it for (the listeners on this edge that
-  accept queries from it, the destination firewall, the port-53 redirect check), worked out in
-  the UI as A-6's fallback is. The report as core sends it is on the Advanced tab, under the
+  accept queries from it or bind one of its IP addresses, the destination firewall, the port-53
+  redirect check), worked out in the UI as A-6's fallback is. The report as core sends it is on the Advanced tab, under the
   edge's own reports: core keeps it out of the stored heartbeat, so it is named there separately.
 
 The listener form asks `POST /listener-checks` for the draft (its `bind`, `interfaces` and
@@ -715,18 +715,11 @@ form read the status again then. A draft's check is read again when a session of
 starts or ends (`api/events.ts`) and when a chosen edge's report changes within a session (a
 heartbeat carries it); a heartbeat with the same report asks nothing.
 
-**Still wanted: the same check for the names an edge's own settings use** (#7; coordinate with
-#11, which owns how shared settings relate to per-edge values). Only a listener is checked
-against the report. An edge's own settings name interfaces too — the networks its destination
-firewall covers (`firewall.interfaces`) and the ones its port-53 redirect check covers
-(`unifi.redirect.interfaces`) — and core checks neither, so the edge page compares them with the
-report itself and lists the names a current, whole report does not have ("Named but not
-reported"), and the pickers flag unreported names client-side against the report rather than from
-a core check. Wanted: core's own answer for those fields, as a check per name in `EdgeStatusView`
-or an endpoint that takes an `EdgeDef`, so the page states core's judgement rather than its own.
-Until then the comparison is the UI's, it is made only against a current, whole report (a stale
-one, or one cut short, proves nothing absent), and the names a listener uses are left to core's
-check.
+**Edge settings.** The overview and settings form send the names used by `firewall.interfaces`
+and `unifi.redirect.interfaces` to `POST /edges/{id}/interface-checks`. Core returns the
+inventory state and a result per requested name. A current report can confirm a name even if
+truncated. Only a current, complete report can establish that a name is missing. This check is
+advisory and applies to the selected edge's own settings.
 
 **Still wanted: when an unavailable report was last read.** With `state: "unavailable"`,
 `reported_at` is when core last heard from the edge and `since` is the only time tied to the rows
