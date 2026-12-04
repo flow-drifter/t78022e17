@@ -484,8 +484,7 @@ fn code_be_cmp(a: &[u8], b: &[u8]) -> Ordering {
 enum NumericBuildPhase {
     Scanning {
         merge: Merge,
-        buf: Vec<u32>,
-        sorted_at_cap: bool,
+        buf: BTreeSet<u32>,
         sorter: Option<Sorter>,
     },
     Merging(Box<SorterMerge>),
@@ -521,14 +520,18 @@ impl NumericBuilder {
             in_mem_cap,
             phase: NumericBuildPhase::Scanning {
                 merge,
-                buf: Vec::new(),
-                sorted_at_cap: false,
+                buf: BTreeSet::new(),
                 sorter: None,
             },
         })
     }
 
-    fn spill_buf_to_sorter(reg: &Registry, view: &FeedView, buf: &mut Vec<u32>, code: u32) -> Result<Sorter> {
+    fn spill_buf_to_sorter(
+        reg: &Registry,
+        view: &FeedView,
+        buf: &mut BTreeSet<u32>,
+        code: u32,
+    ) -> Result<Sorter> {
         let mut sr = Sorter::new(
             reg.fs(),
             &reg.staging(),
@@ -536,11 +539,9 @@ impl NumericBuilder {
             NUMERIC_SPILL_BYTES,
             code_be_cmp,
         );
-        for &c in buf.iter() {
+        for c in std::mem::take(buf) {
             sr.push(&c.to_be_bytes()).map_err(|e| staging_err(view, e))?;
         }
-        buf.clear();
-        buf.shrink_to_fit();
         sr.push(&code.to_be_bytes()).map_err(|e| staging_err(view, e))?;
         Ok(sr)
     }
@@ -549,42 +550,32 @@ impl NumericBuilder {
         reg: &Registry,
         view: &FeedView,
         in_mem_cap: usize,
-        buf: &mut Vec<u32>,
-        sorted_at_cap: &mut bool,
+        buf: &mut BTreeSet<u32>,
         sorter: &mut Option<Sorter>,
         code: u32,
     ) -> Result<()> {
         if let Some(sr) = sorter.as_mut() {
             return sr.push(&code.to_be_bytes()).map_err(|e| staging_err(view, e));
         }
-        if *sorted_at_cap {
-            if buf.binary_search(&code).is_ok() {
-                return Ok(());
-            }
-            *sorted_at_cap = false;
-            *sorter = Some(Self::spill_buf_to_sorter(reg, view, buf, code)?);
+        if buf.contains(&code) {
             return Ok(());
         }
         if buf.len() >= in_mem_cap {
-            buf.sort_unstable();
-            buf.dedup();
-            if buf.len() >= in_mem_cap {
-                if buf.binary_search(&code).is_ok() {
-                    *sorted_at_cap = true;
-                    return Ok(());
-                }
-                *sorter = Some(Self::spill_buf_to_sorter(reg, view, buf, code)?);
-                return Ok(());
-            }
+            *sorter = Some(Self::spill_buf_to_sorter(reg, view, buf, code)?);
+            return Ok(());
         }
-        buf.push(code);
+        buf.insert(code);
         Ok(())
     }
 
-    fn spill_sorted_codes(reg: &Registry, view: &FeedView, codes: &[u32]) -> Result<NumericAddrEntry> {
+    fn spill_sorted_codes(
+        reg: &Registry,
+        view: &FeedView,
+        codes: impl IntoIterator<Item = u32>,
+    ) -> Result<NumericAddrEntry> {
         let mut writer =
             SpilledNumericWriter::create(reg.fs(), &reg.staging()).map_err(|e| staging_err(view, e))?;
-        for &code in codes {
+        for code in codes {
             writer.push_code(code).map_err(|e| staging_err(view, e))?;
         }
         let spilled = writer.finish().map_err(|e| staging_err(view, e))?;
@@ -597,13 +588,7 @@ impl NumericBuilder {
         report_damage: bool,
         budget: usize,
     ) -> Result<(usize, Option<NumericAddrEntry>)> {
-        let NumericBuildPhase::Scanning {
-            merge,
-            buf,
-            sorted_at_cap,
-            sorter,
-        } = &mut self.phase
-        else {
+        let NumericBuildPhase::Scanning { merge, buf, sorter } = &mut self.phase else {
             return Ok((0, None));
         };
         let mut work = 0usize;
@@ -630,15 +615,7 @@ impl NumericBuilder {
             let Ok(ip) = r.key.parse::<std::net::Ipv4Addr>() else {
                 continue;
             };
-            Self::push_code(
-                reg,
-                &self.view,
-                self.in_mem_cap,
-                buf,
-                sorted_at_cap,
-                sorter,
-                encode_rev_ipv4(ip),
-            )?;
+            Self::push_code(reg, &self.view, self.in_mem_cap, buf, sorter, encode_rev_ipv4(ip))?;
         }
         if !done {
             return Ok((work, None));
@@ -648,13 +625,12 @@ impl NumericBuilder {
             self.phase = NumericBuildPhase::Merging(Box::new(sm));
             return Ok((work, None));
         }
-        let mut codes = std::mem::take(buf);
-        codes.sort_unstable();
-        codes.dedup();
-        if codes.len() > self.in_mem_cap {
-            return Ok((work, Some(Self::spill_sorted_codes(reg, &self.view, &codes)?)));
+        let distinct = std::mem::take(buf);
+        if distinct.len() > self.in_mem_cap {
+            return Ok((work, Some(Self::spill_sorted_codes(reg, &self.view, distinct)?)));
         }
-        Ok((work, Some(NumericAddrEntry::Cached(codes.into_boxed_slice()))))
+        let codes: Box<[u32]> = distinct.into_iter().collect();
+        Ok((work, Some(NumericAddrEntry::Cached(codes))))
     }
 
     fn step_writing(&mut self, budget: usize) -> Result<(usize, Option<NumericAddrEntry>)> {
@@ -668,8 +644,7 @@ impl NumericBuilder {
                     &mut self.phase,
                     NumericBuildPhase::Scanning {
                         merge: Merge::streaming(&[], Sect::Addr),
-                        buf: Vec::new(),
-                        sorted_at_cap: false,
+                        buf: BTreeSet::new(),
                         sorter: None,
                     },
                 ) else {

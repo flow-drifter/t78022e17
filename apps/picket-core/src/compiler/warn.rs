@@ -1691,11 +1691,13 @@ impl RecheckJob {
             let Some((k, f)) = matcher.keyed_after(&after) else {
                 return Ok((ops, None, ordered));
             };
-            let ord = match ordered.as_mut() {
-                Some(o) => o,
-                None => ordered.insert(view.open_ordered()?),
-            };
-            check_key_one_ordered(c, ord, view, block, matcher, warn, k, &mut ops)?;
+            if matcher.matches_key(k).is_some() {
+                let ord = match ordered.as_mut() {
+                    Some(o) => o,
+                    None => ordered.insert(view.open_ordered()?),
+                };
+                check_key_one_ordered(c, ord, view, block, matcher, warn, k, &mut ops)?;
+            }
             checked += 1;
             after = k.clone();
             if !f.subs().is_empty() {
@@ -2289,7 +2291,10 @@ fn holds(
         return Ok(true);
     };
     Ok(match IpRange::from_text(&o.value) {
-        Some(r) => m.matches_ip(&r).is_some(),
+        Some(r) => {
+            m.matches_ip(&r).is_some()
+                || (r.v4 && r.first == r.last && m.matches_key(&reverse_dotted(&o.value)).is_some())
+        }
         None => picket_rules::RuleName::parse(&o.value)
             .ok()
             .is_some_and(|n| m.matches_key(&n.reversed()).is_some()),

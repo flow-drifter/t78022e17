@@ -865,6 +865,9 @@ impl<'a> ProdRunner<'a> {
         pre_full_digest: Option<&CanonicalDigest>,
         outcomes: Vec<BuildRecord>,
     ) -> Result<()> {
+        for (bid, head_id, _, _) in &outcomes {
+            self.latest_heads.insert(bid.clone(), head_id.clone());
+        }
         for (bid, head_id, mode, delta_keys) in outcomes {
             if is_full && let Some(inc) = pre_full_digest {
                 let dig = canonical_digest(self.state, &bid, &head_id, self.opts.run_deadline)?;
@@ -877,7 +880,6 @@ impl<'a> ProdRunner<'a> {
                 }
                 self.full_parity = Some(payload);
             }
-            self.latest_heads.insert(bid, head_id);
         }
         Ok(())
     }
