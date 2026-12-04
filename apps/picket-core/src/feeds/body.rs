@@ -42,7 +42,7 @@ pub enum BodyError {
     /// Past a size cap (413).
     #[error("the body is too large")]
     TooLarge,
-    #[error("cannot read the feed body: {0}")]
+    #[error("cannot read the body: {0}")]
     Io(io::Error),
 }
 
@@ -314,7 +314,9 @@ impl<R: Read> Bytes<R> {
         self.skip_ws()?;
         match self.next()? {
             None => Ok(()),
-            Some(_) => Err(BodyError::Syntax("data after the JSON object".into())),
+            Some(_) => Err(BodyError::Syntax(
+                "unexpected data after the feed JSON object".into(),
+            )),
         }
     }
 

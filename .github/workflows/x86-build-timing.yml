@@ -51,7 +51,7 @@ jobs:
             --config 'profile.ci.package.picket-core.incremental=true' \
             --config 'profile.ci.package.picket-core.codegen-units=16' \
             --archive-file "$RUNNER_TEMP/tests.tar.zst"
-          grep -aFq 'cannot read the body' target/ci/picket-core
+          grep -aFq 'data after the JSON object' target/ci/picket-core
 
       - name: Package only the Core incremental state
         shell: bash
@@ -140,7 +140,7 @@ jobs:
             --archive-file "$RUNNER_TEMP/tests.tar.zst"
 
       - name: Verify that the binary includes the edit
-        run: grep -aFq 'cannot read the feed body' target/ci/picket-core
+        run: grep -aFq 'unexpected data after the feed JSON object' target/ci/picket-core
 
       - name: Retain Cargo compile timings
         if: matrix.trial == 1
