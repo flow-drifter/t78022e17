@@ -943,8 +943,17 @@ pub(super) fn blob_to_reingest(
         return Ok(None);
     };
     let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
+    if changed {
+        return Ok(source.blob);
+    }
+    // When reconciling solely due to mixed settings, only re-ingest the newest accepted
+    // source run; if its blob is missing, wait for the next source download rather than
+    // replacing entries from an older source blob.
+    let is_newest_source = latest_applied_source(c, feed)?.is_some_and(|s| s.id == source.id);
     let has_open = open_totals(c, feed)?.total() > 0;
-    if changed || (has_open && latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)))
+    if is_newest_source
+        && has_open
+        && latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want))
     {
         Ok(source.blob)
     } else {

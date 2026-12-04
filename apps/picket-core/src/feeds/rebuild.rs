@@ -365,12 +365,20 @@ fn kept_replays(
             as_listing,
         )
     };
+    let has_closing_between = |lo: u64, hi: u64, parse: &ParseKey| {
+        closing_runs
+            .iter()
+            .any(|(cid, removed)| *cid > lo && *cid < hi && parse.any_type_removed(removed))
+    };
     let mut pinned_ids = HashSet::new();
-    let mut covered_keys: HashSet<(String, ParseKey)> = HashSet::new();
+    let mut covered_min_id: HashMap<(String, ParseKey), u64> = HashMap::new();
     for r in &rows {
         if from == Some(r.id) || listing_id == Some(r.id) {
             pinned_ids.insert(r.id);
-            covered_keys.insert((r.blob.clone(), parse_of(r, false)));
+            covered_min_id
+                .entry((r.blob.clone(), parse_of(r, false)))
+                .and_modify(|id| *id = (*id).min(r.id))
+                .or_insert(r.id);
         }
     }
     let mut post_by_key: HashMap<(String, ParseKey), PostEntry> = HashMap::new();
@@ -400,7 +408,12 @@ fn kept_replays(
             pre_by_key
                 .entry(key)
                 .and_modify(|(first_at, latest)| {
-                    *first_at = (*first_at).min(r.at);
+                    let prev_id = rows[*latest].id;
+                    if has_closing_between(prev_id, r.id, &parse) {
+                        *first_at = r.at;
+                    } else {
+                        *first_at = (*first_at).min(r.at);
+                    }
                     *latest = idx;
                 })
                 .or_insert((r.at, idx));
@@ -425,19 +438,18 @@ fn kept_replays(
         );
     }
     for (key, (first_at, idx)) in pre_by_key {
-        if covered_keys.contains(&key) {
+        let pre_id = rows[idx].id;
+        // Skip only when an earlier pinned run already covers `(blob, parse)`, or when a later
+        // pinned listing / post-listing import is separated from `pre_id` by a closing run.
+        if let Some(&pin_id) = covered_min_id.get(&key)
+            && (pin_id <= pre_id || has_closing_between(pre_id, pin_id, &key.1))
+        {
             continue;
         }
-        if let Some(post) = post_by_key.get(&key) {
-            // Keep pre-listing evidence for the original `first_seen_at` unless an intervening
-            // expiry sweep or replacement closed entries of a type covered by `key`.
-            let pre_id = rows[idx].id;
-            let closed_between = closing_runs.iter().any(|(cid, removed)| {
-                *cid > pre_id && *cid < post.first_id && key.1.any_type_removed(removed)
-            });
-            if closed_between {
-                continue;
-            }
+        if let Some(post) = post_by_key.get(&key)
+            && has_closing_between(pre_id, post.first_id, &key.1)
+        {
+            continue;
         }
         chosen.push(idx);
         pre_parse_at.insert(idx, first_at);

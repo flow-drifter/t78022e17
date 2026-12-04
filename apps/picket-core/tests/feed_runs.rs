@@ -4108,4 +4108,200 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     import("exp-empty", "fresh.example\n", 5).await;
     let (_, export, _, _) = visible(&c, "exp-empty").await;
     assert!(export["feed"].get("mixed_format_settings").is_none());
+
+    // 5a. A no-op Plain import after a rejected MISP -> Plain edit preserves the MISP list type.
+    set_body(
+        "/misp-noop.json",
+        Some(r#"{"name":"cidr","type":"cidr","list":["203.0.113.0/24"]}"#),
+    );
+    let mut misp_def = json!({
+        "id": "misp-noop",
+        "name": "MISP Noop",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/misp-noop.json")},
+        "format": "misp-warninglist",
+        "modes": {"ip": {"mode": "aggregate"}},
+        "update_gates": {"max_parse_error_ratio": 0.0}
+    });
+    create_feed(&c, misp_def.clone()).await;
+    first_run(&c, "misp-noop").await;
+    misp_def["format"] = json!("plain");
+    misp_def["format_options"] = json!({"domains_as": "exact"});
+    update_feed(&c, "misp-noop", misp_def).await;
+    wait_until("rejected plain reingest of MISP blob", || async {
+        runs(&c, "misp-noop").await == 2
+            && newest_run(&c, "misp-noop").await["gate"] == "parse_errors"
+            && !c.state.feeds.is_busy("misp-noop")
+    })
+    .await;
+    import("misp-noop", "", 3).await;
+    let (_, export, _, _) = visible(&c, "misp-noop").await;
+    assert_eq!(export["feed"]["format"], "misp-warninglist");
+    assert_eq!(export["feed"]["misp_type"], "cidr");
+
+    // 5b. Missing newest source blob must prevent mixed-settings-only `blob_to_reingest` from
+    // replacing D2's entries with an older D1 blob.
+    set_body("/old-src.txt", Some("||d1.example^\n"));
+    let mut old_src_def = json!({
+        "id": "mix-old-src",
+        "name": "Mix Old Source",
+        "provider": "http",
+        "provider_config": {"url": format!("https://{HOST}/old-src.txt")},
+        "format": "adblock",
+        "format_options": {},
+        "modes": {"dns": {"mode": "aggregate"}},
+        "update_gates": {"max_parse_error_ratio": 0.0}
+    });
+    create_feed(&c, old_src_def.clone()).await;
+    first_run(&c, "mix-old-src").await;
+    set_body("/old-src.txt", Some("||d1.example^\n||d2.example^\n"));
+    check_now(&c, "mix-old-src").await;
+    wait_until("D2 accepted", || async {
+        runs(&c, "mix-old-src").await == 2 && !c.state.feeds.is_busy("mix-old-src")
+    })
+    .await;
+    let d2_id = newest_run(&c, "mix-old-src").await["id"].as_i64().unwrap();
+    set_body("/old-src.txt", None);
+    // Clear D2's blob so `latest_applied_blob` falls back to D1.
+    c.state
+        .db
+        .write(move |db| {
+            db.execute("UPDATE feed_runs SET blob = NULL WHERE id = ?1", [d2_id])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    old_src_def["format"] = json!("plain");
+    old_src_def["format_options"] = json!({"domains_as": "exact"});
+    update_feed(&c, "mix-old-src", old_src_def.clone()).await;
+    wait_until("rejected plain reingest of D1", || async {
+        runs(&c, "mix-old-src").await == 3
+            && newest_run(&c, "mix-old-src").await["gate"] == "parse_errors"
+            && !c.state.feeds.is_busy("mix-old-src")
+    })
+    .await;
+    import("mix-old-src", "imp.example\n", 4).await;
+    // Return to `adblock`: D1's params match `want`, D2's blob is missing, so mixed-only
+    // reingest must NOT run D1 and wipe `d2.example`.
+    old_src_def["format"] = json!("adblock");
+    old_src_def["format_options"] = json!({});
+    update_feed(&c, "mix-old-src", old_src_def).await;
+    let gen_after = *c.state.config.subscribe().borrow();
+    wait_until("reverted to adblock", || async {
+        c.state.feeds.config_seen().get() >= gen_after && !c.state.feeds.is_busy("mix-old-src")
+    })
+    .await;
+    assert_eq!(runs(&c, "mix-old-src").await, 4);
+    assert!(
+        open_snapshot("mix-old-src").iter().any(|r| r.0 == "example.d2"),
+        "D2 entry must not be wiped by older D1 blob"
+    );
+
+    // 5c. Pre-listing `first_seen_at` survives when the listing repeats an import's identical blob,
+    // and resets when an expiry closed an earlier lifetime of the same blob.
+    create_feed(
+        &c,
+        json!({
+            "id": "life-same-blob",
+            "name": "Life Same Blob",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/same-blob.txt")},
+            "format": "plain",
+            "format_options": {"domains_as": "exact"},
+            "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}}
+        }),
+    )
+    .await;
+    import("life-same-blob", "x.example\n", 1).await;
+    let t1_first = open_snapshot("life-same-blob")[0].2.clone();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    set_body("/same-blob.txt", Some("x.example\n"));
+    check_now(&c, "life-same-blob").await;
+    wait_until("identical listing", || async {
+        runs(&c, "life-same-blob").await == 2 && !c.state.feeds.is_busy("life-same-blob")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    import("life-same-blob", "x.example\n", 3).await;
+    let before_same = open_snapshot("life-same-blob");
+    assert_eq!(before_same[0].2, t1_first);
+    set_body("/same-blob.txt", None);
+    let view = testkit::view(&c.state, "life-same-blob").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild("life-same-blob", 4).await;
+    assert_eq!(
+        open_snapshot("life-same-blob"),
+        before_same,
+        "listing repeating an earlier import blob must still preserve the first import's first_seen_at"
+    );
+
+    // Pre-listing expiry resets `first_seen_at` even when the same blob is re-imported before
+    // a later listing and refreshed after it.
+    create_feed(
+        &c,
+        json!({
+            "id": "life-pre-exp",
+            "name": "Life Pre Expire",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/pre-exp.txt")},
+            "format": "plain",
+            "format_options": {"domains_as": "exact"},
+            "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}}
+        }),
+    )
+    .await;
+    import("life-pre-exp", "x.example\n", 1).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    set_body("/pre-exp.txt", Some("y1.example\n"));
+    check_now(&c, "life-pre-exp").await;
+    wait_until("first listing drops x", || async {
+        runs(&c, "life-pre-exp").await == 2 && !c.state.feeds.is_busy("life-pre-exp")
+    })
+    .await;
+    common::feeds::age_dropped(&c, "life-pre-exp", "2020-01-01T00:00:00.000000Z").await;
+    picket_core::feeds::sweep_expired(&c.state);
+    wait_until("expiry closes first lifetime of x", || async {
+        runs(&c, "life-pre-exp").await == 3 && !c.state.feeds.is_busy("life-pre-exp")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    import("life-pre-exp", "x.example\n", 4).await;
+    let t4_first = open_snapshot("life-pre-exp")
+        .into_iter()
+        .find(|r| r.0 == "example.x")
+        .unwrap()
+        .2;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    set_body("/pre-exp.txt", Some("y2.example\n"));
+    check_now(&c, "life-pre-exp").await;
+    wait_until("second listing drops x", || async {
+        runs(&c, "life-pre-exp").await == 5 && !c.state.feeds.is_busy("life-pre-exp")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    import("life-pre-exp", "x.example\n", 6).await;
+    let x_before_pre_exp = open_snapshot("life-pre-exp")
+        .into_iter()
+        .find(|r| r.0 == "example.x")
+        .unwrap();
+    assert_eq!(x_before_pre_exp.2, t4_first);
+    assert!(x_before_pre_exp.2 < x_before_pre_exp.4);
+    set_body("/pre-exp.txt", None);
+    let view = testkit::view(&c.state, "life-pre-exp").unwrap();
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    rebuild("life-pre-exp", 7).await;
+    let x_after_pre_exp = open_snapshot("life-pre-exp")
+        .into_iter()
+        .find(|r| r.0 == "example.x")
+        .unwrap();
+    assert_eq!(
+        x_after_pre_exp, x_before_pre_exp,
+        "pre-listing expiry must reset first_seen_at to the surviving lifetime's import"
+    );
 }

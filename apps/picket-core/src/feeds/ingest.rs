@@ -690,6 +690,9 @@ struct Run {
     /// Parameters of the previous accepted run, kept so a no-op import does not overwrite
     /// the stored view's format/mixed metadata.
     prev_params: Option<IngestParams>,
+    /// MISP list type of the previous accepted run, preserved alongside `prev_params` on a
+    /// no-op import.
+    prev_misp_type: Option<String>,
 }
 
 enum Phase {
@@ -969,6 +972,7 @@ impl IngestJob {
             new_held_since: None,
             live_open_before: 0,
             prev_params: None,
+            prev_misp_type: None,
         });
         Ok(true)
     }
@@ -1340,6 +1344,10 @@ impl IngestJob {
             .await?;
         run.live_open_before = live_open;
         run.prev_params = latest.as_ref().and_then(|r| r.params.clone());
+        run.prev_misp_type = latest
+            .as_ref()
+            .and_then(|r| r.parse.as_ref())
+            .and_then(|p| p.misp_type.clone());
         run.params.replay_from = latest.as_ref().and_then(RunRow::replay_from);
         if matches!(self.work, Work::Import { .. }) {
             if live_open > 0 {
@@ -1472,8 +1480,13 @@ impl IngestJob {
             saved_at: event_saved_at,
             source_run: run.existing.as_ref().filter(|_| applied).map(|r| r.id),
         };
+        let mut parse = run.parse.clone();
+        if matches!(self.work, Work::Import { .. }) {
+            parse.import_skipped = Some(counts_of(changes.import_skipped));
+        }
         // An empty or wholly skipped import changes no stored entries, so preserve the
-        // existing open view's format and mixed-setting metadata instead of marking it mixed.
+        // existing open view's format, MISP list type, and mixed-setting metadata instead of
+        // marking it mixed.
         if applied
             && matches!(self.work, Work::Import { .. })
             && changes.records == 0
@@ -1485,12 +1498,11 @@ impl IngestJob {
             run.params.strict_hostnames = prev.strict_hostnames;
             run.params.mixed_hostname_policies = prev.mixed_hostname_policies;
             run.params.mixed_format_settings = prev.mixed_format_settings;
+            if parse.misp_type.is_none() {
+                parse.misp_type = run.prev_misp_type.clone();
+            }
         }
         let params_json = serde_json::to_string(&run.params)?;
-        let mut parse = run.parse.clone();
-        if matches!(self.work, Work::Import { .. }) {
-            parse.import_skipped = Some(counts_of(changes.import_skipped));
-        }
         let parse_json = serde_json::to_string(&parse)?;
         let policy_json = serde_json::to_string(&run.policy_counts)?;
         let blob = run.blob.clone();
