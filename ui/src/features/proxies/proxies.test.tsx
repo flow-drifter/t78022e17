@@ -13,10 +13,19 @@ it("creates, edits and removes an unused proxy through the management page", asy
   await user.click(await screen.findByRole("button", { name: "New proxy" }));
   const dialog = within(screen.getByRole("dialog"));
   await user.type(dialog.getByLabelText(/^Name/), "Feed relay");
+  await user.click(dialog.getByRole("combobox", { name: "Protocol" }));
+  await user.click(await screen.findByRole("option", { name: "HTTPS" }));
+  await user.type(dialog.getByLabelText("TLS server name"), "proxy.example.com");
   await user.type(dialog.getByLabelText(/^Proxy address/), "192.0.2.18:1080");
+  await user.click(dialog.getByRole("switch", { name: "Proxy authentication" }));
+  await user.type(dialog.getByRole("textbox", { name: /^Username/ }), "a:b");
+  expect(dialog.getByText(/cannot contain colons/)).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Create proxy" })).toBeDisabled();
+  await user.click(dialog.getByRole("switch", { name: "Proxy authentication" }));
   await user.click(dialog.getByRole("button", { name: "Create proxy" }));
   expect(await screen.findByText("192.0.2.18:1080")).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Edit" }));
+  expect(screen.getByLabelText("TLS server name")).toHaveValue("proxy.example.com");
   const address = within(screen.getByRole("dialog")).getByLabelText(/^Proxy address/);
   await user.clear(address);
   await user.type(address, "192.0.2.19:1080");
@@ -32,21 +41,21 @@ it("searches routes and creates one without submitting the provider form", async
   const routes = entityStore("proxies", [{ id: "west", name: "West egress", address: "192.0.2.12:1080" }]);
   const { calls } = mockApi(routes.routes);
   renderApp("/new/feed-provider?start=module");
-  await user.click(await screen.findByRole("button", { name: "Outbound SOCKS5 proxy" }));
+  await user.click(await screen.findByRole("button", { name: "Proxy" }));
   const picker = within(screen.getByRole("dialog"));
   await user.type(picker.getByLabelText("Search proxies"), "direct");
   expect(picker.getByRole("button", { name: "Direct connection (no proxy)" })).toBeVisible();
   await user.clear(picker.getByLabelText("Search proxies"));
   await user.type(picker.getByLabelText("Search proxies"), "west");
   await user.click(picker.getByRole("button", { name: /West egress/ }));
-  expect(screen.getByRole("button", { name: "Outbound SOCKS5 proxy" })).toHaveTextContent("West egress");
-  await user.click(screen.getByRole("button", { name: "Outbound SOCKS5 proxy" }));
+  expect(screen.getByRole("button", { name: "Proxy" })).toHaveTextContent("West egress");
+  await user.click(screen.getByRole("button", { name: "Proxy" }));
   await user.click(screen.getByRole("button", { name: "New proxy" }));
   const editor = within(screen.getByRole("dialog"));
   await user.type(editor.getByLabelText(/^Name/), "New route");
   await user.type(editor.getByLabelText(/^Proxy address/), "192.0.2.21:1080");
   await user.click(editor.getByRole("button", { name: "Create proxy" }));
-  await waitFor(() => expect(screen.getByRole("button", { name: "Outbound SOCKS5 proxy" })).toHaveTextContent("New route"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Proxy" })).toHaveTextContent("New route"));
   expect(calls.some((c) => c.method === "POST" && c.path === "/feed-providers")).toBe(false);
 });
 
@@ -65,16 +74,16 @@ it("switches an existing proxy between a literal username and a global secret", 
   renderApp("/proxies");
 
   await user.click(await screen.findByRole("button", { name: "Edit" }));
-  expect(screen.getByRole("radio", { name: "Global secret" })).toBeChecked();
-  await user.click(screen.getByRole("radio", { name: "Plain text" }));
+  expect(screen.getByRole("combobox", { name: "Username" })).toHaveTextContent("feed-user");
+  await user.click(screen.getByRole("button", { name: "Enter as text" }));
   await user.type(screen.getByRole("textbox", { name: /^Username/ }), "feed-reader");
   await user.click(screen.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(store.list()[0]?.authentication).toEqual({ username: "feed-reader", password_secret: globalAuth.password_secret }));
 
   await user.click(screen.getByRole("button", { name: "Edit" }));
   expect(screen.getByRole("textbox", { name: /^Username/ })).toHaveValue("feed-reader");
-  await user.click(screen.getByRole("radio", { name: "Global secret" }));
-  await user.click(screen.getByRole("combobox", { name: /^Username secret/ }));
+  await user.click(screen.getByRole("button", { name: "Use a secret" }));
+  await user.click(screen.getByRole("combobox", { name: "Username" }));
   await user.click(await screen.findByRole("option", { name: "feed-user" }));
   await user.click(screen.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(store.list()[0]?.authentication).toEqual(globalAuth));
@@ -87,5 +96,6 @@ it("disables inline creation when the list of global secrets cannot be read", as
   renderApp("/proxies");
   await user.click(await screen.findByRole("button", { name: "Edit" }));
   expect(await screen.findByText("Secrets unavailable")).toBeVisible();
-  for (const button of screen.getAllByRole("button", { name: "New secret" })) expect(button).toBeDisabled();
+  expect(screen.getByRole("combobox", { name: "Username" })).toBeDisabled();
+  expect(screen.getByRole("combobox", { name: "Password secret" })).toBeDisabled();
 });

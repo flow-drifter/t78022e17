@@ -1889,29 +1889,19 @@ fn proxy_rules(m: &Model, o: &mut Out) {
                 "Use a unicast proxy IP and a nonzero TCP port.".into(),
             );
         }
+        if let Some(name) = &p.tls_server_name
+            && (p.protocol != ProxyProtocol::Https || !picket_download::client::valid_tls_name(name))
+        {
+            o.err(
+                "proxy",
+                id,
+                Some("tls_server_name"),
+                "bad_tls_server_name",
+                "Enter a DNS certificate name for an HTTPS proxy, or omit the name.".into(),
+            );
+        }
         if let Some(auth) = &p.authentication {
-            if let ProxyAuth::PlainUsername { username, .. } = auth
-                && !(1..=255).contains(&username.len())
-            {
-                o.err(
-                    "proxy",
-                    id,
-                    Some("authentication.username"),
-                    "bad_username",
-                    "A SOCKS5 username must contain 1–255 UTF-8 bytes.".into(),
-                );
-            }
-            for (field, name) in auth.secret_fields() {
-                if !m.secrets.get(name).is_some_and(|secret| secret.has_value) {
-                    o.warn(
-                        "proxy",
-                        id,
-                        Some(field),
-                        "secret_missing",
-                        format!("Proxy secret {name:?} has no local value. A secret source must supply it before the proxy can be used."),
-                    );
-                }
-            }
+            check_proxy_auth(m, o, id, p.protocol, auth);
         }
     }
     for (id, p) in &m.feed_providers {
@@ -1924,7 +1914,38 @@ fn proxy_rules(m: &Model, o: &mut Out) {
                 id,
                 Some("proxy"),
                 "unknown_proxy",
-                "The selected SOCKS5 proxy does not exist.".into(),
+                "The selected proxy does not exist.".into(),
+            );
+        }
+    }
+}
+
+fn check_proxy_auth(m: &Model, o: &mut Out, id: &str, protocol: ProxyProtocol, auth: &ProxyAuth) {
+    if let ProxyAuth::PlainUsername { username, .. } = auth {
+        let error = if !(1..=255).contains(&username.len()) {
+            Some("A proxy username must contain 1–255 UTF-8 bytes.")
+        } else if protocol != ProxyProtocol::Socks5
+            && (username.contains(':') || username.chars().any(char::is_control))
+        {
+            Some("Basic proxy authentication forbids colons and control characters in the username.")
+        } else {
+            None
+        };
+        if let Some(message) = error {
+            o.err(
+                "proxy",
+                id,
+                Some("authentication.username"),
+                "bad_username",
+                message.into(),
+            );
+        }
+    }
+    for (field, name) in auth.secret_fields() {
+        if !m.secrets.get(name).is_some_and(|secret| secret.has_value) {
+            o.warn(
+                "proxy", id, Some(field), "secret_missing",
+                format!("Proxy secret {name:?} has no local value. A secret source must supply it before the proxy can be used."),
             );
         }
     }

@@ -33,7 +33,7 @@ export const PROVIDER_LABELS: Record<string, string> = {
   module: "Download module",
   config: "The module's settings",
   trigger: "When it is checked",
-  proxy: "Outbound SOCKS5 proxy",
+  proxy: "Proxy",
   files: "Files taken",
   exclude: "Files excluded",
 };
@@ -134,7 +134,7 @@ export function ProviderBasics({ api }: { api: ProviderForm }) {
       ) : (
         <Setting api={api} spec={{ path: "name", label: "Name", own: true, help: "What people call the provider. Its id never changes.", control: { kind: "text" } }} />
       )}
-      <Field {...api.field("proxy")} label="Outbound SOCKS5 proxy" help="The proxy handles feed downloads and SQS requests and resolves their destination names.">
+      <Field {...api.field("proxy")} label="Proxy" help="The proxy handles feed downloads and SQS requests and resolves their destination names.">
         {(control) => <ProxyPicker {...control} value={api.v.proxy} onChange={(proxy) => api.set("proxy", proxy)} />}
       </Field>
       <Setting

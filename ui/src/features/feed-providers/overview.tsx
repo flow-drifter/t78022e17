@@ -232,7 +232,7 @@ function Body({ provider, st, oneFile, listsFiles }: { provider: FeedProviderDef
           <Facts
             items={[
               ["Module", <Mono>{provider.module}</Mono>],
-              ["Outbound SOCKS5 proxy", provider.proxy ? <Link to="/proxies" className="underline underline-offset-2">SOCKS5 · <SafeText mono>{provider.proxy}</SafeText></Link> : "Direct connection (no proxy)"],
+              ["Proxy", provider.proxy ? <Link to="/proxies" className="underline underline-offset-2"><SafeText mono>{provider.proxy}</SafeText></Link> : "Direct connection (no proxy)"],
               ...(url ? [["URL", <SafeText mono>{url}</SafeText>] as [React.ReactNode, React.ReactNode]] : []),
               ...(oneFile
                 ? [

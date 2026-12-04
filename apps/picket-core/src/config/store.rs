@@ -1534,11 +1534,12 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
         EntityKind::Proxy => {
             let proxy = &after.proxies[id];
             write_proxy(tx, proxy)?;
-            if before
-                .proxies
-                .get(id)
-                .is_some_and(|old| old.address != proxy.address || old.authentication != proxy.authentication)
-            {
+            if before.proxies.get(id).is_some_and(|old| {
+                old.address != proxy.address
+                    || old.authentication != proxy.authentication
+                    || old.protocol != proxy.protocol
+                    || old.tls_server_name != proxy.tls_server_name
+            }) {
                 invalidate_proxy_consumers(tx, id)?;
             }
         }

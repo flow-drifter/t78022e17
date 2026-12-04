@@ -5937,7 +5937,7 @@
             "type": "string"
           },
           "proxy": {
-            "description": "Shared SOCKS5 route for downloads and SQS operations. Omit for direct HTTPS.",
+            "description": "Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.",
             "type": [
               "string",
               "null"
@@ -13480,7 +13480,7 @@
       },
       "ProxyDef": {
         "additionalProperties": false,
-        "description": "A named SOCKS5 CONNECT route. A literal address bootstraps without DNS.",
+        "description": "A named outbound proxy. A literal address bootstraps without DNS.",
         "properties": {
           "address": {
             "description": "Numeric IPv4 or bracketed IPv6 address and TCP port.",
@@ -13495,13 +13495,24 @@
                 "type": "null"
               }
             ],
-            "description": "Omit for an unauthenticated SOCKS5 server."
+            "description": "Omit for an unauthenticated proxy."
           },
           "id": {
             "type": "string"
           },
           "name": {
             "type": "string"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/ProxyProtocol",
+            "default": "socks5"
+          },
+          "tls_server_name": {
+            "description": "DNS identity on the HTTPS proxy certificate. Omit to verify the address IP.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -13533,6 +13544,15 @@
           "next_cursor"
         ],
         "type": "object"
+      },
+      "ProxyProtocol": {
+        "description": "Protocol spoken to the proxy. Existing objects use SOCKS5.",
+        "enum": [
+          "socks5",
+          "http",
+          "https"
+        ],
+        "type": "string"
       },
       "PublicSuffixRule": {
         "description": "One rule behind a public-suffix block: its text and source line, as the feed lists it now.",

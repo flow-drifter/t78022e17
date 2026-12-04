@@ -22,7 +22,8 @@ interface ProxyActions {
 function proxyColumns({ consumers, usageUnavailable, edit, remove, deleting }: ProxyActions): Column<ProxyDef>[] {
   return [
     { id: "name", header: "Name", priority: "primary", cell: (p) => <button className="font-medium hover:underline" onClick={() => edit(p)}><SafeText>{p.name}</SafeText></button>, sort: (a, b) => a.name.localeCompare(b.name) },
-    { id: "address", header: "SOCKS5 address", priority: "detail", cell: (p) => <code>{p.address}</code> },
+    { id: "protocol", header: "Protocol", priority: "detail", cell: (p) => (p.protocol ?? "socks5").toUpperCase() },
+    { id: "address", header: "Address", priority: "detail", cell: (p) => <code>{p.address}</code> },
     { id: "auth", header: "Authentication", priority: "detail", cell: (p) => p.authentication ? "Username and password" : "None" },
     { id: "users", header: "Used by", priority: "detail", cell: (p) => {
       const users = consumers(p.id);
@@ -52,7 +53,7 @@ export function ProxiesPage() {
   });
   return (
     <>
-      <PageHeader title="Proxies" description="Manage shared SOCKS5 proxies for feed downloads and SQS requests." actions={<Button onClick={() => setEditor("new")}><PlusIcon /> New proxy</Button>} />
+      <PageHeader title="Proxies" description="Manage shared proxies for feed downloads and SQS requests." actions={<Button onClick={() => setEditor("new")}><PlusIcon /> New proxy</Button>} />
       {remove.error && <ErrorState error={remove.error} />}
       {feeds.error && <ErrorState error={feeds.error} onRetry={() => void feeds.refetch()} />}
       {proxies.error && <ErrorState error={proxies.error} onRetry={() => void proxies.refetch()} />}

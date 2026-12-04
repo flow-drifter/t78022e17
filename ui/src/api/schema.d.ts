@@ -4839,7 +4839,7 @@ export interface components {
             module?: string;
             /** @default  */
             name?: string;
-            /** @description Shared SOCKS5 route for downloads and SQS operations. Omit for direct HTTPS. */
+            /** @description Shared proxy route for downloads and SQS operations. Omit for direct HTTPS. */
             proxy?: string | null;
             /**
              * @description System providers can be edited but not deleted (read-only).
@@ -7427,14 +7427,18 @@ export interface components {
             /** @description Literal proxy username, visible in configuration and portable exports. */
             username: string;
         };
-        /** @description A named SOCKS5 CONNECT route. A literal address bootstraps without DNS. */
+        /** @description A named outbound proxy. A literal address bootstraps without DNS. */
         ProxyDef: {
             /** @description Numeric IPv4 or bracketed IPv6 address and TCP port. */
             address: string;
-            /** @description Omit for an unauthenticated SOCKS5 server. */
+            /** @description Omit for an unauthenticated proxy. */
             authentication?: components["schemas"]["ProxyAuth"] | null;
             id: string;
             name: string;
+            /** @default socks5 */
+            protocol?: components["schemas"]["ProxyProtocol"];
+            /** @description DNS identity on the HTTPS proxy certificate. Omit to verify the address IP. */
+            tls_server_name?: string | null;
         };
         /** @description A page of ProxyDef items (cursor pagination). */
         ProxyDefPage: {
@@ -7442,6 +7446,11 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
+        /**
+         * @description Protocol spoken to the proxy. Existing objects use SOCKS5.
+         * @enum {string}
+         */
+        ProxyProtocol: "socks5" | "http" | "https";
         /** @description One rule behind a public-suffix block: its text and source line, as the feed lists it now. */
         PublicSuffixRule: {
             /** Format: int64 */

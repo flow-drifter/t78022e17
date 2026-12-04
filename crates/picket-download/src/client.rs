@@ -22,11 +22,38 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use url::Url;
 
-pub use picket_proxy::Socks5;
+pub use picket_proxy::{
+    Socks5,
+    http::{HttpRoute, valid_tls_name},
+};
+
+/// Host admission check shared by every clone of a provider's connection pool.
+#[derive(Clone)]
+pub struct RouteGuard(Arc<dyn Fn() -> BoxFuture<'static, Result<(), HttpError>> + Send + Sync>);
+
+impl RouteGuard {
+    pub fn new<F, Fut>(check: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), HttpError>> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(check())))
+    }
+
+    fn check(&self) -> BoxFuture<'static, Result<(), HttpError>> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for RouteGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouteGuard")
+    }
+}
 
 /// Client settings. Tests add a root and map host names to a local server; production uses
 /// the defaults.
@@ -47,8 +74,10 @@ pub struct HttpOptions {
     /// Port paired with IPs returned by the configured DNS server in loopback integration tests.
     #[cfg(feature = "testkit")]
     pub test_dns_port: u16,
-    /// Explicit SOCKS5 route, with destination names resolved by the proxy.
-    pub proxy: Option<Socks5>,
+    /// Explicit outbound proxy, with destination names resolved by the proxy.
+    pub proxy: Option<HttpRoute>,
+    /// Revalidate this pool at each request, redirect and fresh connection attempt.
+    pub route_guard: Option<RouteGuard>,
     /// Core's resolver: `None` for the host's.
     pub resolver: Option<crate::client::resolver::ResolverUpstream>,
 }
@@ -69,6 +98,7 @@ impl Default for HttpOptions {
             #[cfg(feature = "testkit")]
             test_dns_port: 0,
             proxy: None,
+            route_guard: None,
             resolver: None,
         }
     }
@@ -383,6 +413,14 @@ impl Http {
             .connect_timeout(opts.connect_timeout)
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(4);
+        if let Some(guard) = opts.route_guard.clone() {
+            // Hyper can reconnect internally, including after an idle socket fails.
+            // Check at the connector as well as at the HTTP request boundary.
+            b = b.connector_layer(tower::filter::AsyncFilterLayer::new(move |destination| {
+                let check = guard.check();
+                async move { check.await.map(|()| destination) }
+            }));
+        }
         if let Some(route) = &opts.proxy {
             b = route.configure_http(b)?;
         } else {
@@ -449,10 +487,15 @@ impl Http {
             if let Some(b) = &body {
                 rb = rb.body(b.clone());
             }
-            let resp = tokio::time::timeout(self.opts.response_timeout, rb.send())
+            let exchange = async {
+                if let Some(guard) = &self.opts.route_guard {
+                    guard.check().await?;
+                }
+                rb.send().await.map_err(HttpError::from_reqwest)
+            };
+            let resp = tokio::time::timeout(self.opts.response_timeout, exchange)
                 .await
-                .map_err(|_| HttpError::Timeout("waiting for the response"))?
-                .map_err(HttpError::from_reqwest)?;
+                .map_err(|_| HttpError::Timeout("waiting for the response"))??;
             let status = resp.status();
             if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
                 if max_redirects == 0 {
@@ -679,6 +722,70 @@ mod tests {
             Req::get(Url::parse("https://example.org/").unwrap())
                 .header("bad name", "x")
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_connection_checks_the_route_after_request_admission() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server =
+            crate::testkit::TestServer::start(&["feed.example"], |_| crate::testkit::Reply::ok("ok")).await;
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let calls = admitted.clone();
+        let mut opts = server.http_options();
+        opts.route_guard = Some(RouteGuard::new(move || {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    Ok(())
+                } else {
+                    Err(HttpError::Refused("route retired".into()))
+                }
+            }
+        }));
+        let http = Http::new(opts).unwrap();
+        let result = http
+            .send(Req::get("https://feed.example/list".parse().unwrap()))
+            .await;
+        assert!(result.is_err());
+        assert!(admitted.load(Ordering::SeqCst) >= 2);
+        assert!(server.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_rechecks_the_route_before_the_next_hop_even_on_a_pooled_connection() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let current = Arc::new(AtomicBool::new(true));
+        let cutover = current.clone();
+        let server = crate::testkit::TestServer::start(&["feed.example"], move |r| {
+            if r.path == "/first" {
+                cutover.store(false, Ordering::SeqCst);
+                crate::testkit::Reply::status(302).header("location", "/second")
+            } else {
+                crate::testkit::Reply::ok("ok")
+            }
+        })
+        .await;
+        let mut opts = server.http_options();
+        opts.route_guard = Some(RouteGuard::new(move || {
+            let valid = current.load(Ordering::SeqCst);
+            async move {
+                if valid {
+                    Ok(())
+                } else {
+                    Err(HttpError::Refused("route retired".into()))
+                }
+            }
+        }));
+        let http = Http::new(opts).unwrap();
+        assert!(matches!(
+            http.send(Req::get("https://feed.example/first".parse().unwrap()))
+                .await,
+            Err(HttpError::Refused(_))
+        ));
+        assert_eq!(
+            server.seen().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["/first"]
         );
     }
 

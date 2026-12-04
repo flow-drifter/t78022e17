@@ -448,7 +448,7 @@ pub struct Feeds {
     http_opts: HttpOptions,
     transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
     http: Mutex<Option<(Option<ResolverUpstream>, Http)>>,
-    proxied_http: Mutex<HashMap<String, (crate::modules::download::client::Socks5, Http)>>,
+    provider_pools: Mutex<HashMap<String, proxy::ProviderPools>>,
     inner: Mutex<Inner>,
     pub(crate) claims: Arc<crate::queues::Claims<String>>,
     checked: Notify,
@@ -514,7 +514,7 @@ impl Feeds {
             http_opts,
             transport,
             http: Mutex::new(None),
-            proxied_http: Mutex::default(),
+            provider_pools: Mutex::default(),
             inner: Mutex::new(Inner::default()),
             claims: Default::default(),
             checked: Notify::new(),
@@ -2008,13 +2008,8 @@ impl Feeds {
         };
         #[cfg(feature = "testkit")]
         self.sqs.checkpoint(sqs::PausePoint::ReloadRead).await;
-        if let Ok(mut pool) = self.proxied_http.lock() {
-            pool.retain(|id, _| {
-                model
-                    .feed_providers
-                    .get(id)
-                    .is_some_and(|p| p.enabled && p.proxy.is_some())
-            });
+        if let Ok(mut pool) = self.provider_pools.lock() {
+            pool.retain(|id, _| model.feed_providers.get(id).is_some_and(|p| p.enabled));
         }
         // Deleted feeds' data to retire (written with each deletion): the feed id is taken for
         // the purge in the same step that loads a feed created again with that id, so the new
@@ -2089,7 +2084,7 @@ impl Feeds {
                 let p = i.providers.entry(id.clone()).or_default();
                 let (creation, sgen, proxy_gen) = gens.get(id).copied().unwrap_or_default();
                 if p.proxy_gen != proxy_gen
-                    && let Ok(mut pool) = self.proxied_http.lock()
+                    && let Ok(mut pool) = self.provider_pools.lock()
                 {
                     pool.remove(id);
                 }

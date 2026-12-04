@@ -29,7 +29,7 @@ export function ProxyPicker({ value, onChange, ...control }: Readonly<ControlPro
       </Button>
       {mode === "pick" && <Dialog open onOpenChange={(open) => !open && setMode(null)}>
         <DialogContent>
-          <DialogHeader><DialogTitle>Choose a SOCKS5 proxy</DialogTitle><DialogDescription>Use a saved proxy for this provider’s downloads and SQS requests, or connect directly.</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>Choose a proxy</DialogTitle><DialogDescription>Use a saved proxy for this provider’s downloads and SQS requests, or connect directly.</DialogDescription></DialogHeader>
           <Input autoFocus aria-label="Search proxies" placeholder="Search by name, ID or address" value={query} onChange={(e) => setQuery(e.target.value)} />
           <div className="max-h-64 space-y-1 overflow-y-auto">
             {showDirect && <Button type="button" variant="ghost" className="w-full justify-between" onClick={() => choose(null)}>{directLabel} {!value && <CheckIcon />}</Button>}

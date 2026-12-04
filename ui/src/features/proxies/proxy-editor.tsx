@@ -6,12 +6,13 @@ import { Field } from "@/components/patterns/field";
 import { IdSelect } from "@/components/patterns/select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { IdField, useDerivedId } from "@/features/lists/id-field";
 import { NewSecretDialog, secretReference } from "@/features/secrets/secret-picker";
 import { ErrorState } from "@/components/patterns/states";
 
-const usernameSources = [["plain", "Plain text"], ["secret", "Global secret"]] as const;
+const NEW_SECRET = "new-secret";
 
 export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: ProxyDef; onSaved: (proxy: ProxyDef) => void; onClose: () => void }>) {
   const save = useSaveEntity("proxies");
@@ -19,6 +20,8 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
   const [name, setName] = React.useState(saved?.name ?? "");
   const id = useDerivedId("proxy", name, saved?.id);
   const [newSecret, setNewSecret] = React.useState<"username" | "password" | null>(null);
+  const [protocol, setProtocol] = React.useState<NonNullable<ProxyDef["protocol"]>>(saved?.protocol ?? "socks5");
+  const [tlsName, setTlsName] = React.useState(saved?.tls_server_name ?? "");
   const [address, setAddress] = React.useState(saved?.address ?? "");
   const [authenticated, setAuthenticated] = React.useState(Boolean(saved?.authentication));
   const auth = saved?.authentication;
@@ -26,13 +29,27 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
   const [usernameSecret, setUsernameSecret] = React.useState(auth && "username_secret" in auth ? auth.username_secret : "");
   const [plainUsername, setPlainUsername] = React.useState(auth && "username" in auth ? auth.username : "");
   const usernameBytes = new TextEncoder().encode(plainUsername).length;
-  const validUsername = usernameSource === "plain" ? usernameBytes > 0 && usernameBytes <= 255 : Boolean(usernameSecret);
+  let usernameError: string | undefined;
+  if (usernameBytes > 255) usernameError = "Use at most 255 UTF-8 bytes.";
+  else if (protocol !== "socks5" && /[:\p{Cc}]/u.test(plainUsername)) {
+    usernameError = "HTTP and HTTPS proxy usernames cannot contain colons or control characters.";
+  }
+  const validUsername = usernameSource === "plain" ? usernameBytes > 0 && !usernameError : Boolean(usernameSecret);
   const [password, setPassword] = React.useState(saved?.authentication?.password_secret ?? "");
   const options = (secrets.data ?? []).map((secret) => ({ value: secret.reference, label: secret.has_value ? secret.name : secret.name + " (no value)" }));
+  options.push({ value: NEW_SECRET, label: "New secret…" });
+  function chooseSecret(field: "username" | "password", value: string | null) {
+    if (value === NEW_SECRET) {
+      if (secrets.isSuccess) setNewSecret(field);
+    } else {
+      (field === "username" ? setUsernameSecret : setPassword)(value ?? "");
+    }
+  }
   const submit = async (event: React.SubmitEvent) => {
     event.preventDefault();
     event.stopPropagation();
-    const body: ProxyDef = { name: name.trim(), id: id.id, address: address.trim() };
+    const body: ProxyDef = { name: name.trim(), id: id.id, address: address.trim(), protocol };
+    if (protocol === "https" && tlsName.trim()) body.tls_server_name = tlsName.trim();
     if (authenticated) {
       if (!validUsername || !password) return;
       body.authentication = usernameSource === "plain"
@@ -47,7 +64,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{saved ? "Edit proxy" : "New proxy"}</DialogTitle>
-          <DialogDescription>Connect to a SOCKS5 server by IP. The proxy resolves HTTPS destination names.</DialogDescription>
+          <DialogDescription>The proxy connects to HTTPS destinations on behalf of its providers.</DialogDescription>
         </DialogHeader>
         <form className="space-y-3" onSubmit={(e) => void submit(e).catch(() => {})}>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -56,31 +73,40 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
               ? <Field label="ID">{(control) => <Input {...control} className="font-mono" disabled value={saved.id} />}</Field>
               : <IdField label="ID" state={id} />}
           </div>
-          <Field label="Proxy address" required help="IPv4 or bracketed IPv6 with a TCP port. Core must be able to reach this address.">
-            {(c) => <Input {...c} className="font-mono" required placeholder="192.0.2.10:1080" value={address} onChange={(e) => setAddress(e.target.value)} />}
-          </Field>
-          <Field label="Authentication">{(c) => <IdSelect {...c} value={authenticated ? "password" : "none"} options={[{ value: "none", label: "None" }, { value: "password", label: "Username and password" }]} onChange={(v) => setAuthenticated(v === "password")} />}</Field>
+          <div className="grid gap-3 sm:grid-cols-[8rem_1fr]">
+            <Field label="Protocol">{(c) => <IdSelect {...c} value={protocol}
+              options={[{ value: "socks5", label: "SOCKS5" }, { value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }]}
+              onChange={(v) => { if (v === "socks5" || v === "http" || v === "https") setProtocol(v); }} />}</Field>
+            <Field label="Proxy address" required>
+              {(c) => <Input {...c} className="font-mono" required placeholder="192.0.2.10:1080" value={address} onChange={(e) => setAddress(e.target.value)} />}
+            </Field>
+          </div>
+          {protocol === "https" &&
+            <Field label="TLS server name" help="Must match the proxy certificate. Leave blank to verify the IP address.">
+              {(c) => <Input {...c} placeholder="proxy.example.com" autoComplete="off" spellCheck={false} value={tlsName} onChange={(e) => setTlsName(e.target.value)} />}
+            </Field>}
+          <label className="flex items-center gap-2 text-body font-medium">
+            <Switch checked={authenticated} onCheckedChange={setAuthenticated} />
+            Proxy authentication
+          </label>
           {authenticated && <>
-            <p className="text-small text-muted-foreground">SOCKS5 sends these credentials over the connection to the proxy. Use a trusted network. HTTPS keeps its destination certificate checks.</p>
-            <fieldset className="space-y-1.5">
-              <legend className="text-small font-medium">Username source</legend>
-              <div className="flex gap-5">
-                {usernameSources.map(([source, label]) => (
-                  <label key={source} className="flex items-center gap-2 text-body">
-                    <input type="radio" name="proxy-username-source" checked={usernameSource === source} onChange={() => setUsernameSource(source)} />
-                    {label}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-            {usernameSource === "plain"
-              ? <Field label="Username" required help="Visible in configuration and exports." error={usernameBytes > 255 ? "Use at most 255 UTF-8 bytes." : undefined}>
-                  {(control) => <Input {...control} required autoComplete="off" spellCheck={false} value={plainUsername} onChange={(e) => setPlainUsername(e.target.value)} />}
-                </Field>
-              : <Field label="Username secret" required aside={<Button type="button" size="sm" variant="link" disabled={!secrets.isSuccess} onClick={() => setNewSecret("username")}>New secret</Button>}>
-                  {(control) => <IdSelect {...control} value={usernameSecret || null} options={options} onChange={(v) => setUsernameSecret(v ?? "")} />}
-                </Field>}
-            <Field label="Password secret" required help="Stored in global Secrets." aside={<Button type="button" size="sm" variant="link" disabled={!secrets.isSuccess} onClick={() => setNewSecret("password")}>New secret</Button>}>{(c) => <IdSelect {...c} value={password || null} options={options} onChange={(v) => setPassword(v ?? "")} />}</Field>
+            <Field label="Username" required
+              help={usernameSource === "plain" ? "Visible in configuration and exports." : undefined}
+              error={usernameSource === "plain" ? usernameError : undefined}
+              aside={<Button variant="link" size="sm" className="h-auto px-0 py-0.5"
+                onClick={() => setUsernameSource(usernameSource === "plain" ? "secret" : "plain")}>
+                {usernameSource === "plain" ? "Use a secret" : "Enter as text"}
+              </Button>}>
+              {(control) => usernameSource === "plain"
+                ? <Input {...control} required autoComplete="off" spellCheck={false} value={plainUsername} onChange={(e) => setPlainUsername(e.target.value)} />
+                : <IdSelect {...control} nullable noneLabel="Choose a global secret…" disabled={!secrets.isSuccess}
+                    value={usernameSecret || null} options={options} onChange={(v) => chooseSecret("username", v)} />}
+            </Field>
+            <Field label="Password secret" required>
+              {(control) => <IdSelect {...control} nullable noneLabel="Choose a global secret…" disabled={!secrets.isSuccess}
+                  value={password || null} options={options} onChange={(v) => chooseSecret("password", v)} />}
+            </Field>
+            {protocol !== "https" && <p className="text-small text-muted-foreground">This protocol sends credentials unencrypted to the proxy. Use a trusted network.</p>}
             {secrets.error && <ErrorState error={secrets.error} onRetry={() => void secrets.refetch()} />}
           </>}
           {save.error && <p role="alert" className="text-small text-critical-foreground">{errorMessage(save.error)}</p>}

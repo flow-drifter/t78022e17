@@ -1236,6 +1236,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tower",
  "tracing",
  "url",
  "webpki-roots",
@@ -1280,9 +1281,12 @@ name = "picket-proxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "percent-encoding",
  "reqwest",
+ "rustls-pki-types",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2098,8 +2102,10 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]

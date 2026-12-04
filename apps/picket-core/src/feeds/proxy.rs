@@ -5,8 +5,10 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
 
 use super::{Feeds, sqs::PollOwner};
-use crate::config::model::{ProxyAuth, ProxyDef};
-use crate::modules::download::client::{Http, HttpOptions, Socks5};
+use crate::config::ConfigStore;
+use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
+use crate::modules::download::client::{Http, HttpError, HttpOptions, HttpRoute, RouteGuard, Socks5};
+use crate::settings::{Resolver, ResolverUpstream};
 use crate::state::SharedState;
 
 /// A check keeps its selected route. A live queue task may adopt route edits while it
@@ -18,20 +20,21 @@ pub(super) enum Selection {
 }
 
 #[derive(PartialEq)]
-struct ProxySnapshot {
-    definition: ProxyDef,
+struct RouteSnapshot {
+    definition: Option<ProxyDef>,
+    revision: RouteRevision,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RouteRevision {
     creation_gen: Option<i64>,
     proxy_gen: i64,
 }
 
-async fn snapshot(
-    state: &SharedState,
-    provider: &str,
-    selection: Selection,
-) -> Result<Option<ProxySnapshot>> {
+async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) -> Result<RouteSnapshot> {
     let id = provider.to_owned();
-    state
-        .db
+    config
+        .db()
         .read(move |db| {
             // Both ownership and route must refer to the same committed configuration.
             let tx = db.unchecked_transaction()?;
@@ -61,17 +64,143 @@ async fn snapshot(
             if let Selection::Check(expected) = selection {
                 ensure!(expected == selected, "provider route changed during the check");
             }
-            match (selected, body) {
-                (None, _) => Ok(None),
-                (Some(_), Some(body)) => Ok(Some(ProxySnapshot {
-                    definition: serde_json::from_str(&body)?,
+            let definition = match (selected, body) {
+                (None, _) => None,
+                (Some(_), Some(body)) => Some(serde_json::from_str(&body)?),
+                (Some(_), None) => bail!("selected proxy does not exist"),
+            };
+            Ok(RouteSnapshot {
+                definition,
+                revision: RouteRevision {
                     creation_gen,
                     proxy_gen,
-                })),
-                (Some(_), None) => bail!("selected SOCKS5 proxy does not exist"),
-            }
+                },
+            })
         })
         .await
+}
+
+/// The effective route a concrete client is allowed to use. Keep its provider generation
+/// even when successive proxy definitions happen to have the same address and credentials.
+#[derive(PartialEq)]
+struct ProviderRoute {
+    snapshot: RouteSnapshot,
+    proxy: Option<HttpRoute>,
+    resolver: Option<ResolverUpstream>,
+    owner: Option<Arc<PollOwner>>,
+}
+
+impl ProviderRoute {
+    async fn load(config: &ConfigStore, provider: &str, selection: Selection) -> Result<Self> {
+        let stored = snapshot(config, provider, selection.clone()).await?;
+        let (proxy, resolver) = match &stored.definition {
+            Some(def) => {
+                let route = resolve_proxy(config, def).await?;
+                if def.authentication.is_some() {
+                    // An external source can finish after a route edit has committed.
+                    ensure!(
+                        snapshot(config, provider, selection.clone()).await? == stored,
+                        "provider proxy changed while resolving its credentials"
+                    );
+                }
+                (Some(route), None)
+            }
+            None => {
+                let resolver = match &config.settings().resolver {
+                    Resolver::Named(_) => None,
+                    Resolver::Upstream(upstream) => Some(upstream.clone()),
+                };
+                (None, resolver)
+            }
+        };
+        let owner = match selection {
+            Selection::Sqs(owner) => Some(owner),
+            Selection::Check(_) => None,
+        };
+        Ok(Self {
+            snapshot: stored,
+            proxy,
+            resolver,
+            owner,
+        })
+    }
+
+    fn guard(&self, config: ConfigStore, provider: String) -> RouteGuard {
+        let expected = self.snapshot.revision;
+        let selected = self.snapshot.definition.as_ref().map(|p| p.id.clone());
+        let owner = self.owner.clone();
+        RouteGuard::new(move || {
+            let db = config.db().clone();
+            let (id, selected, owner) = (provider.clone(), selected.clone(), owner.clone());
+            async move {
+                // Local secret rotation advances proxy_gen in the same transaction.
+                // Admission reads only route metadata. External credentials were resolved
+                // once for this operation before it took a pool.
+                let current = db
+                    .read(move |db| -> Result<bool> {
+                        let tx = db.unchecked_transaction()?;
+                        if let Some(owner) = owner
+                            && !owner.is_current(&tx)?
+                        {
+                            return Ok(false);
+                        }
+                        Ok(tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM feed_providers f
+                         LEFT JOIN feed_provider_state s ON s.provider_id = f.id
+                         WHERE f.id = ?1 AND f.proxy_id IS ?2 AND s.creation_gen IS ?3
+                         AND coalesce(s.proxy_gen, 0) = ?4)",
+                            rusqlite::params![id, selected, expected.creation_gen, expected.proxy_gen],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .await;
+                if matches!(current, Ok(true)) {
+                    Ok(())
+                } else {
+                    Err(HttpError::Refused(
+                        "provider route changed or is unavailable".into(),
+                    ))
+                }
+            }
+        })
+    }
+}
+
+async fn resolve_proxy(config: &ConfigStore, proxy: &ProxyDef) -> Result<HttpRoute> {
+    let credentials = if let Some(auth) = &proxy.authentication {
+        let values = config
+            .secret_values(auth.secret_fields().map(|(_, name)| name.clone()).collect())
+            .await?;
+        picket_lookup::secrets::remember_values(&values);
+        let username = match auth {
+            ProxyAuth::PlainUsername { username, .. } => username,
+            ProxyAuth::SecretUsername { username_secret, .. } => values
+                .get(username_secret)
+                .context("Proxy username secret is unavailable")?,
+        };
+        let password = values
+            .get(auth.password_secret())
+            .context("Proxy password secret is unavailable")?;
+        Some((username.clone(), password.clone()))
+    } else {
+        None
+    };
+    match proxy.protocol {
+        ProxyProtocol::Socks5 => Ok(HttpRoute::Socks5(Socks5::new(proxy.address, credentials)?)),
+        ProxyProtocol::Http | ProxyProtocol::Https => HttpRoute::connect_proxy(
+            proxy.address,
+            proxy.protocol == ProxyProtocol::Https,
+            proxy.tls_server_name.as_deref(),
+            credentials,
+        ),
+    }
+}
+
+/// Poll ownership is checked on each SQS connection. A download does not own that trigger.
+#[derive(Default)]
+pub(super) struct ProviderPools {
+    downloads: Option<(Arc<ProviderRoute>, Http)>,
+    sqs: Option<(Arc<ProviderRoute>, Http)>,
 }
 
 impl Feeds {
@@ -81,54 +210,37 @@ impl Feeds {
         provider: &str,
         selection: Selection,
     ) -> Result<Http> {
-        let Some(route) = snapshot(state, provider, selection.clone()).await? else {
-            return self.http(&state.settings().resolver);
-        };
-        let credentials = if let Some(auth) = &route.definition.authentication {
-            let values = state
-                .config
-                .secret_values(auth.secret_fields().map(|(_, name)| name.clone()).collect())
-                .await?;
-            picket_lookup::secrets::remember_values(&values);
-            let username = match auth {
-                ProxyAuth::PlainUsername { username, .. } => username,
-                ProxyAuth::SecretUsername { username_secret, .. } => values
-                    .get(username_secret)
-                    .context("SOCKS5 username secret is unavailable")?,
-            };
-            let password = values
-                .get(auth.password_secret())
-                .context("SOCKS5 password secret is unavailable")?;
-            // Secret sources can be asynchronous and external. Discard their answer if
-            // a cutover committed while we were reading it, before it can reach a socket.
-            ensure!(
-                snapshot(state, provider, selection).await?.as_ref() == Some(&route),
-                "provider proxy changed while resolving its credentials"
-            );
-            Some((username.clone(), password.clone()))
-        } else {
-            None
-        };
-        let route = Socks5::new(route.definition.address, credentials)?;
+        let route = Arc::new(ProviderRoute::load(&state.config, provider, selection).await?);
         let mut pool = self
-            .proxied_http
+            .provider_pools
             .lock()
             .map_err(|_| anyhow::anyhow!("provider HTTP pool unavailable"))?;
-        if let Some((previous, http)) = pool.get(provider)
-            && previous == &route
-        {
-            return Ok(http.clone());
+        let pools = pool.entry(provider.to_owned()).or_default();
+        let slot = if route.owner.is_some() {
+            &mut pools.sqs
+        } else {
+            &mut pools.downloads
+        };
+        if let Some((previous, http)) = slot {
+            if previous == &route {
+                return Ok(http.clone());
+            }
+            ensure!(
+                previous.snapshot.revision <= route.snapshot.revision,
+                "provider route has been superseded"
+            );
         }
         let opts = HttpOptions {
-            proxy: Some(route.clone()),
-            resolver: None,
+            proxy: route.proxy.clone(),
+            resolver: route.resolver.clone(),
+            route_guard: Some(route.guard(state.config.clone(), provider.to_owned())),
             ..self.http_opts.clone()
         };
         let http = match &self.transport {
             Some(factory) => factory.build(opts)?,
             None => Http::new(opts)?,
         };
-        pool.insert(provider.to_owned(), (route, http.clone()));
+        *slot = Some((route, http.clone()));
         Ok(http)
     }
 }

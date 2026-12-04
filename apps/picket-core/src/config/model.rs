@@ -230,23 +230,38 @@ impl<'de> Deserialize<'de> for DirectConnection {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if Option::<serde::de::IgnoredAny>::deserialize(deserializer)?.is_some() {
             return Err(serde::de::Error::custom(
-                "this consumer does not yet support a proxy; only feed providers support SOCKS5",
+                "this consumer does not yet support a proxy; only feed providers support outbound proxies",
             ));
         }
         Ok(Self)
     }
 }
 
-/// A named SOCKS5 CONNECT route. A literal address bootstraps without DNS.
+/// Protocol spoken to the proxy. Existing objects use SOCKS5.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocol {
+    #[default]
+    Socks5,
+    Http,
+    Https,
+}
+
+/// A named outbound proxy. A literal address bootstraps without DNS.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyDef {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub protocol: ProxyProtocol,
+    /// DNS identity on the HTTPS proxy certificate. Omit to verify the address IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
     /// Numeric IPv4 or bracketed IPv6 address and TCP port.
     #[serde(deserialize_with = "proxy_address")]
     pub address: std::net::SocketAddr,
-    /// Omit for an unauthenticated SOCKS5 server.
+    /// Omit for an unauthenticated proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<ProxyAuth>,
 }
@@ -635,7 +650,7 @@ impl FileSelect {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FeedProviderDef {
-    /// Shared SOCKS5 route for downloads and SQS operations. Omit for direct HTTPS.
+    /// Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     pub id: String,

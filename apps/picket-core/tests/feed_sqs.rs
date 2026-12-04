@@ -7,6 +7,9 @@
 
 use crate::common;
 
+#[path = "feed_sqs/connect_proxy.rs"]
+mod connect_proxy;
+
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
@@ -2738,6 +2741,16 @@ async fn save_config(c: &Core, method: Method, path: &str, body: &Value) {
 /// A successful retry must use the new endpoint; even a TCP connection to the old one fails the test.
 #[tokio::test(flavor = "multi_thread")]
 async fn proxy_cutover_during_a_secret_read_discards_the_superseded_route() {
+    cut_over_during_secret_read("proxy-password").await;
+}
+
+/// The check has already obtained its client when it asks for a destination credential.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_download_cannot_open_a_connection_to_its_retired_proxy() {
+    cut_over_during_secret_read("module-token").await;
+}
+
+async fn cut_over_during_secret_read(paused_name: &'static str) {
     use picket_core::config::sources::{Read, SecretEntry, SecretSource, testing::ReadOnly};
     use picket_core::error::CoreResult;
     use std::collections::BTreeMap;
@@ -2745,6 +2758,7 @@ async fn proxy_cutover_during_a_secret_read_discards_the_superseded_route() {
 
     struct PausedSource {
         source: ReadOnly,
+        paused_name: &'static str,
         first_read: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     }
 
@@ -2760,7 +2774,7 @@ async fn proxy_cutover_during_a_secret_read_discards_the_superseded_route() {
             self.source.list().await
         }
         async fn read(&self, names: &[String]) -> CoreResult<BTreeMap<String, Read>> {
-            if names.iter().any(|name| name == "proxy-password") {
+            if names.iter().any(|name| name == self.paused_name) {
                 let pause = self.first_read.lock().unwrap().take();
                 if let Some((reached, resume)) = pause {
                     reached.send(()).unwrap();
@@ -2788,6 +2802,7 @@ async fn proxy_cutover_during_a_secret_read_discards_the_superseded_route() {
     let (entered, reading) = oneshot::channel();
     let (resume, release) = oneshot::channel();
     let source = Arc::new(PausedSource {
+        paused_name,
         source: ReadOnly {
             id: "test-vault".into(),
             ..Default::default()
@@ -2802,6 +2817,7 @@ async fn proxy_cutover_during_a_secret_read_discards_the_superseded_route() {
             .unwrap()
             .insert("proxy-password".into(), (value.into(), rev.into()));
     };
+    source.source.values.lock().unwrap().insert("module-token".into(), ("test-token".into(), "1".into()));
     rotate("old-password", "1");
     c.state.config.secret_sources().add(source.clone());
     let mut proxy = json!({"id":"cutover", "name":"cutover", "address":retired.local_addr().unwrap(),
@@ -2811,8 +2827,9 @@ async fn proxy_cutover_during_a_secret_read_discards_the_superseded_route() {
     let mut def = provider("1m", "1h");
     def["trigger"] = json!({"kind":"dynamic"});
     def["proxy"] = json!("cutover");
+    def["config"]["headers"] = json!({"Authorization":"${secret:module-token}"});
     save_config(&c, Method::POST, "/feed-providers", &def).await;
-    wait_signal("download reading the proxy password", reading).await;
+    wait_signal(format!("download reading {paused_name}"), reading).await;
     proxy["address"] = json!(replacement);
     save_config(&c, Method::PUT, "/proxies/cutover", &proxy).await;
     rotate("new-password", "2");

@@ -368,7 +368,7 @@ async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
     let (srv, _) = server().await;
     let c = core_with(&srv).await;
     let (_, mut doc) = export(&c).await;
-    let proxy = json!({"id":"relay","name":"Relay","address":"192.0.2.10:1080","authentication":{
+    let mut proxy = json!({"id":"relay","name":"Relay","address":"192.0.2.10:1080","authentication":{
         "username_secret":"${secret:relay-user}","password_secret":"${secret:relay-pass}"}});
     doc["configuration"]["proxies"] = json!([proxy]);
     doc["configuration"]["feed_providers"] = json!([{"id":"news","name":"News","module":"http","enabled":false,
@@ -379,6 +379,8 @@ async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
     assert_eq!(status["missing_secrets"], json!(["relay-pass", "relay-user"]));
     let (_, exported) = export(&c).await;
     assert_eq!(exported["format_version"], 2, "older cores must reject route-bearing exports");
+    proxy["protocol"] = json!("socks5"); // An omitted protocol imports as SOCKS5.
+    doc["configuration"]["proxies"][0] = proxy.clone();
     assert_eq!(exported["configuration"]["proxies"], json!([proxy]));
     assert_eq!(exported["configuration"]["feed_providers"][0]["proxy"], "relay");
     for (path, invalid) in [
@@ -418,6 +420,34 @@ async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
         literal["configuration"]["proxies"][0]["authentication"] = invalid;
         assert!(restore(&c, &literal).await.status().is_client_error());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_proxies_roundtrip_and_reject_invalid_tls_or_basic_auth_settings() {
+    let (srv, _) = server().await;
+    let c = core_with(&srv).await;
+    let (_, mut doc) = export(&c).await;
+    let proxies = json!([
+        {"id":"a", "name":"A", "protocol":"http", "address":"192.0.2.1:8080"},
+        {"id":"b", "name":"B", "protocol":"https", "address":"[2001:db8::1]:443",
+         "tls_server_name":"proxy.example", "authentication":{
+            "username":"reader", "password_secret":"${secret:relay-password}"}}
+    ]);
+    doc["configuration"]["proxies"] = proxies.clone();
+    assert_eq!(restore(&c, &doc).await.status(), StatusCode::OK);
+    assert_eq!(export(&c).await.1["configuration"]["proxies"], proxies);
+    for (index, field, value) in [
+        (0, "tls_server_name", json!("unexpected.example")),
+        (1, "tls_server_name", json!("https://proxy.example")),
+        (1, "tls_server_name", json!("127.0.0.1")),
+        (1, "protocol", json!("unknown")),
+        (1, "authentication", json!({"username":"name:with-colon", "password_secret":"${secret:p}"})),
+    ] {
+        let mut invalid = doc.clone();
+        invalid["configuration"]["proxies"][index][field] = value;
+        assert!(restore(&c, &invalid).await.status().is_client_error(), "{field}");
+    }
+    assert_eq!(export(&c).await.1["configuration"]["proxies"], proxies);
 }
 
 /// A restored core keeps naming, and keeps the files of, the heads each edge runs until the

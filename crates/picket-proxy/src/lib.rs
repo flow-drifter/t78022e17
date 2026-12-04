@@ -1,6 +1,9 @@
 //! Resolved SOCKS5 CONNECT settings, shared by HTTP and DNS stream transports.
 //! The proxy has a numeric address so reaching it never requires the consumer's resolver.
 
+#[cfg(feature = "http-client")]
+pub mod http;
+
 use std::{fmt, net::SocketAddr};
 
 use anyhow::{Context, Result, ensure};
