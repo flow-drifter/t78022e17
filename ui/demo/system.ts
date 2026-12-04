@@ -22,19 +22,20 @@ const page = <T>(items: T[]) => ({ items, next_cursor: null });
 
 const QUEUE_WINDOWS = new Map([["1h", 3600], ["6h", 21600], ["24h", 86400], ["72h", 259200]]);
 
+const QUEUE_ROWS: Omit<components["schemas"]["QueueRow"], "dropped">[] = [
+  { id: "lookup", name: "Async lookups", lane: "light", ready: 0, delayed: 0, in_flight: 0, oldest_ready_s: null, status: { state: "idle", waiting_reason: null } },
+  { id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1, oldest_ready_s: null, status: { state: "running", waiting_reason: null } },
+];
+
 function queues(window: string, id?: string): Answer {
+  const row = QUEUE_ROWS.find(queue => queue.id === id);
+  if (id !== undefined && !row) return refuse(404, "not_found", "unknown queue");
   const seconds = QUEUE_WINDOWS.get(window);
   if (seconds === undefined) return refuse(400, "bad_request", "window is 1h, 6h, 24h or 72h");
   const dropped = { window_s: seconds, by_reason: {} };
-  const rows: components["schemas"]["QueueRow"][] = [
-    { id: "lookup", name: "Async lookups", lane: "light", ready: 0, delayed: 0, in_flight: 0, oldest_ready_s: null, status: { state: "idle" }, dropped },
-    { id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1, oldest_ready_s: null, status: { state: "running" }, dropped },
-  ];
-  if (id === undefined) return ok(rows);
-  const row = rows.find(queue => queue.id === id);
-  if (!row) return refuse(404, "not_found", "no such queue");
+  if (!row) return ok(QUEUE_ROWS.map(queue => ({ ...queue, dropped })));
   const detail: components["schemas"]["QueueDetail"] = {
-    ...row, retries: 0, next_retry: null, wait_ms: 5, run_ms: 30,
+    ...row, dropped, retries: 0, next_retry: null, wait_ms: 5, run_ms: 30,
     heavy: id === "heavy" ? {
       running: { kind: "bundle_build", name: "Bundle builds and compaction", target: "block-common", priority: 1, base_priority: 1, phase: "Build bundle", completed_steps: 2, wait_ms: 5 },
       waiting: [], waiting_total: 0,

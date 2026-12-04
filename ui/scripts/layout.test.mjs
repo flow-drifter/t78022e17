@@ -326,7 +326,7 @@ test("phone actions, badges and provider timestamps stay in their own table cell
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const [path, name, selector] of [
-      ["/edges?tab=waiting", "Keys waiting for approval", "td a"],
+      ["/edges?tab=waiting", "Keys waiting for approval", "td a, td code, td button"],
       ["/profiles", "Profiles", 'td [data-tone], td a[aria-label^="Duplicate"]'],
       ["/feed-providers/hagezi?tab=activity", "Provider checks", "td:first-child > span"],
     ]) {
@@ -342,5 +342,18 @@ test("phone actions, badges and provider timestamps stay in their own table cell
       assert.deepEqual(overflow, [], name + " at " + width);
     }
   }
+  await page.close();
+});
+
+test("the Queues demo opens a queue detail using the selected drop window", async () => {
+  const page = await browser.newPage({ baseURL });
+  await page.goto("/system/queues?window=6h");
+  const table = page.getByRole("table", { name: "Background queues" });
+  await table.getByRole("link", { name: "Heavy lane" }).click();
+  const detail = page.getByRole("dialog", { name: "Heavy lane" });
+  await detail.getByRole("heading", { name: "Heavy jobs" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("window"), "6h");
+  await page.keyboard.press("Escape");
+  await detail.waitFor({ state: "hidden" });
   await page.close();
 });
