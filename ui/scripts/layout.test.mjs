@@ -336,23 +336,56 @@ test("linked Settings tabs stay visible and the source-address choice labels bot
 });
 
 test("phone actions, badges and provider timestamps stay in their own table cells", async () => {
-  const page = await browser.newPage({ baseURL });
+  const page = await browser.newPage({ baseURL, hasTouch: true });
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const [path, name, selector] of [
       ["/edges?tab=waiting", "Keys waiting for approval", "td a, td code, td button"],
       ["/profiles", "Profiles", 'td [data-tone], td a[aria-label^="Duplicate"]'],
-      ["/feed-providers/hagezi?tab=activity", "Provider checks", "td:first-child > span"],
+      ["/feed-providers/hagezi?tab=activity", "Provider checks", "td:first-child > span, td [data-tone], td button, tr[data-slot=row-detail] dd"],
     ]) {
       await page.goto(path);
-      const targets = page.getByRole("table", { name, exact: true }).locator(selector);
+      const table = page.getByRole("table", { name, exact: true });
+      const targets = table.locator(selector);
       await targets.first().waitFor();
-      const overflow = await targets.evaluateAll(els => els.filter(el => {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const cell = el.closest("td").getBoundingClientRect();
-        return [...range.getClientRects(), ...el.getClientRects()].some(r => r.width > 1 && (r.left < cell.left - 1 || r.right > cell.right + 1));
-      }).map(el => el.textContent));
+      if (name === "Keys waiting for approval") {
+        const action = table.getByRole("link", { name: /^Review and approve key / }).first();
+        const lines = await action.evaluate(el => {
+          const text = document.createRange();
+          text.selectNodeContents(el);
+          return text.getClientRects().length;
+        });
+        assert.ok(lines <= 2, "Approval action wraps to " + lines + " lines at " + width);
+      }
+      if (name === "Profiles") {
+        const duplicate = table.getByRole("link", { name: "Duplicate Default", exact: true });
+        assert.ok((await duplicate.boundingBox()).height >= 36);
+      }
+      if (name === "Provider checks") {
+        const failed = table.getByRole("row").filter({ has: page.getByText("Failed", { exact: true }) }).first();
+        const more = failed.getByRole("button", { name: /^More about / });
+        await more.focus();
+        await page.keyboard.press("Enter");
+        await table.locator('tr[data-slot="row-detail"]').waitFor();
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width, path);
+      const overflow = await targets.evaluateAll(els => {
+        const bounds = (el) => {
+          const box = el.getBoundingClientRect(), css = getComputedStyle(el);
+          return [box.left + parseFloat(css.paddingLeft) + parseFloat(css.borderLeftWidth),
+            box.right - parseFloat(css.paddingRight) - parseFloat(css.borderRightWidth)];
+        };
+        const outside = (rect, [left, right]) => rect.width > 1 && (rect.left < left - 0.5 || rect.right > right + 0.5);
+        return els.filter(el => {
+          if (!el.getClientRects().length) return false;
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const content = [...range.getClientRects()];
+          const cell = bounds(el.closest("td"));
+          if ([...content, ...el.getClientRects()].some(r => outside(r, cell))) return true;
+          return el.matches('[data-tone], a[data-slot="button"]') && content.some(r => outside(r, bounds(el)));
+        }).map(el => el.getAttribute("aria-label") ?? el.textContent);
+      });
       assert.deepEqual(overflow, [], name + " at " + width);
     }
   }
