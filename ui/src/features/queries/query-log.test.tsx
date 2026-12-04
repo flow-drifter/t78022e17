@@ -486,6 +486,7 @@ describe("a record (GET logs/{id})", () => {
     mockApi([{ path: `/logs/${recordId(3)}`, body: d }]);
     renderApp(`/queries/${recordId(3)}`);
     const marker = await screen.findByRole("button", { name: new RegExp(label) }, T);
+    expect(marker).toHaveAccessibleName(/Elapsed 42 µs · Finished \+84 µs/);
     expect(marker).toHaveTextContent("42 µs");
     expect(marker).toHaveTextContent("+84 µs");
   });
@@ -502,7 +503,7 @@ describe("a record (GET logs/{id})", () => {
       const reads = gets(calls, path).length;
       d.trace = { truncated: false, spans: [], delivery: { start_us: 42, end_us: 84, outcome: "sent" } };
       await act(() => vi.advanceTimersByTimeAsync(5100));
-      expect(await screen.findByRole("button", { name: "Answer sent by Edge · UDP socket accepted · 84 µs" }, T)).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: "Answer sent by Edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs" }, T)).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Async lookup waterfall" })).not.toBeInTheDocument();
       const provider = { provider: "reputation", queued_us: 0, shared: false, prior_failures: 0 };
       d.async_waterfall = { truncated: false, spans: [{ ...provider, outcome: "unavailable", start_us: null, end_us: null }] };
@@ -548,9 +549,9 @@ describe("a record (GET logs/{id})", () => {
     ] };
     mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
     renderApp(`/queries/${recordId(3)}`);
-    expect(await screen.findByRole("button", {name: "Answer sent by Edge · UDP socket accepted · 84 µs"}, T)).toBeInTheDocument();
+    expect(await screen.findByRole("button", {name: "Answer sent by Edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs"}, T)).toBeInTheDocument();
     expect(screen.getByText("Since Edge request start")).toBeInTheDocument();
-    expect(screen.getByRole("button", {name: "Answer sent by Edge · UDP socket accepted · 84 µs"})).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", {name: "Answer sent by Edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs"})).toHaveAttribute("aria-pressed", "true");
     const core = within(screen.getByRole("heading", {name: "Async lookup waterfall"}).closest("section")!);
     expect(core.getByRole("button", {name: /reputation.*shared lookup.*24 ms before lookup.*65 ms provider lookup.*89 ms/})).toBeInTheDocument();
     expect(core.getByRole("button", {name: /category.*Awaiting completion/})).toBeInTheDocument();

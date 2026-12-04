@@ -59,13 +59,13 @@ function SpanRow({ span: s, nested, hasChildren, collapsed, selected, onToggle, 
       {collapsed ? <ChevronRightIcon size={14} /> : <ChevronDownIcon size={14} />}
     </button>}
     <button type="button" aria-pressed={selected} onClick={onSelect} className="waterfall-row waterfall-grid">
-      <span className={`waterfall-label ${nested || hasChildren ? "pl-5" : ""}`}>
+      <span className={`waterfall-label ${nested ? "pl-8" : hasChildren ? "pl-5" : ""}`}>
         {sourceFirst ? <><span className="sr-only">{label(s)} · </span><SafeText>{s.source}</SafeText></> :
           <>{label(s)}{s.source && <> · <SafeText>{s.source}</SafeText></>}</>}
         <span className="waterfall-meta">{s.cached && "Cached · "}{s.operation === "provider" && s.cached === false && "Live · "}{s.role && `${words(s.role)} · `}{words(s.outcome)}</span>
       </span>
       <span aria-hidden="true" className="waterfall-lane">
-        <i className={`waterfall-bar ${s.operation === "provider" ? "text-observing" : "text-info"} ${s.outcome === "cancelled" ? "waterfall-hatch" : ""}`}
+        <i className={`waterfall-bar ${s.operation === "provider" ? "text-observing" : "text-info"} ${s.outcome === "cancelled" ? "waterfall-cancelled" : ""}`}
           style={segment(s.start_us, s.start_us + s.duration_us, scale)} />
         {marker && <i className="waterfall-finish" style={marker} />}
       </span>
@@ -124,7 +124,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
   const deliveryText = delivery && deliveryDescription(record.proto, delivery.outcome);
   const answer = record.decision === "allow" && record.rcode === "NOERROR" && record.answers[0];
   return <>
-    <Panel title="Request waterfall">
+    <Panel title="Request waterfall" description="Upstream DNS and inline checks share the Edge request clock.">
       <div className="waterfall" data-delivery={delivery?.outcome}>
         <div className={`mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md px-3 py-2 ${deliveryTone}`}>
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -152,7 +152,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
                 onToggle={() => toggle(s.id)} onSelect={() => select(s.id)} scale={scale} marker={marker} />;
             })}
             {showDelivery && <button type="button" aria-pressed={deliverySelected} onClick={() => select(-1)}
-              aria-label={`${deliveryTitle} · ${deliveryText} · ${time(showDelivery.end_us)}`} className="waterfall-row">
+              aria-label={`${deliveryTitle} · ${deliveryText} · Elapsed ${time(showDelivery.end_us - showDelivery.start_us)} · Finished +${time(showDelivery.end_us)}`} className="waterfall-row">
               <span className="waterfall-grid">
                 <span className="waterfall-label">{deliveryText}</span>
                 <span aria-hidden="true" className="waterfall-lane"><i className="waterfall-bar text-info" style={segment(showDelivery.start_us, showDelivery.end_us, scale)} /><i className="waterfall-finish" style={marker} /></span>
