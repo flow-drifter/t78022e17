@@ -510,7 +510,9 @@ all 58 kinds it listed; #160's `lanca_listener_other_root` is `health`.
 - `from_query_records`: raised from the query records edges send (`q` records, and `check`
   records, A-52), so what profiles log changes what it sees: `dnssec_bogus`,
   `upstream_disagrees`, `category_answered`, `category_blocked`, `attribution_mismatch`,
-  `attribution_unavailable`, `wire_mismatch`, `bundle_cold_share`. False for kinds raised from
+  `attribution_unavailable`, `wire_mismatch`, `bundle_cold_share`; and `transition_false_block`
+  and `transition_false_allow`, which see every query of an activation whatever profiles log
+  (`transition` records, decision record 0043). False for kinds raised from
   heartbeats, events an edge reports (activation, panic, refetch, TLS refusal, firewall
   repairs), core's own checks, builds, feeds or sign-ins.
 - `keeps_evidence`: its alerts keep copies of the records they concern (`GET

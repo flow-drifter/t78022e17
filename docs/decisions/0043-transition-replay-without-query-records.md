@@ -56,7 +56,9 @@ it only for the check.
   writer, and cleared once every partition is done; a failure or a restart leaves it for the next
   turn. It skips once a config restore has begun or committed since (the restore deletes the
   windows and the partitions). Only rows up to the cursor go: a late record past it re-opens the
-  window and goes in turn. Rows of a window that never becomes checked and final (open,
+  window and goes in turn. A leftover reclassification after the delete (a late predecessor naming
+  a leftover revision, which only updates `mixed_state`) re-reads only the kept records. Rows of a
+  window that never becomes checked and final (open,
   `unavailable`, its start never seen, an edge's first attempt with no previous revision) go with
   their partition under `query_logs` retention.
 - **Bound.** A window keeps at most 100,000 transition-only records
@@ -72,7 +74,7 @@ it only for the check.
   core.db then fails and the edge sends the batch again, those records are duplicates and are
   never counted, so a window can keep one such batch more than the bound.
 - **Flags.** `allow_coverage_zero`, `allow_coverage_zero_profiles` and `logging_off_profiles` are
-  gone from `activation_windows` (core.db schema 22), the alert details and the UI, with the "no
+  gone from `activation_windows` (core.db schema 24), the alert details and the UI, with the "no
   allow-side coverage" wording.
 - **Help.** The field's help ends: "Checks always receive what they need, including every query
   during a rule update. Anything the log doesn't keep is dropped once checked." The

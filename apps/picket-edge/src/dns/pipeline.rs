@@ -750,7 +750,7 @@ fn finish(
                 start_us: total,
             }));
         }
-    } else if log.records() {
+    } else if log.active.attempt_id.is_some() {
         // Served during an activation attempt: the record goes, as a `transition` record, for
         // core's transition replay only (decision record 0043), with no waterfall (nothing shows
         // it).

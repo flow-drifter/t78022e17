@@ -479,7 +479,7 @@ fn insert_transition_row(
     room: &mut HashMap<String, i64>,
 ) -> rusqlite::Result<RowOutcome> {
     use super::partition::TRANSITION_ONLY;
-    if !o.part.has_table(TRANSITION_ONLY) {
+    if !o.part.has_table(TRANSITION_ONLY) || !o.part.has_table("transition_only_seen") {
         return Ok(RowOutcome::NotKept);
     }
     // Keyed in `transition_only_seen`, which keeps the key when the row goes once its window is

@@ -1737,8 +1737,9 @@ fn batch_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> 
 
 /// Stores the non-query records of a batch in one transaction with their alert effects; a
 /// failure that isn't the system's is retried record by record (core.md §6), each record with
-/// its own effects. Runs on the writer: the alert cache and the edge's live update record follow
-/// each commit.
+/// its own effects, and the batch's own effects ([`batch_effects_in`]) once after them: they add
+/// the batch's transition-only counts to its windows (decision record 0043), so once only. Runs
+/// on the writer: the alert cache and the edge's live update record follow each commit.
 fn store_others(
     c: &mut rusqlite::Connection,
     ctx: &OthersCtx,
@@ -1784,7 +1785,6 @@ fn store_others(
                         Stored::OverShare => f.failed += 1,
                         Stored::Old => {}
                     }
-                    batch_effects_in(&tx, ctx, &mut f)?;
                     tx.commit()?;
                     Ok(Some(f))
                 })();
@@ -1796,6 +1796,35 @@ fn store_others(
                     }
                     Err(e) if super::writer::is_system_error(&e) => return Err(e.into()),
                     Err(_) => fx.failed += 1,
+                }
+            }
+            // The batch's own effects, once, after the records (whose events open the windows
+            // its queries dirty).
+            let last = (|| -> rusqlite::Result<Option<Effects>> {
+                let tx = c.transaction()?;
+                if !crate::edges::status::key_holds(&tx, &ctx.edge, &ctx.key)? {
+                    return Ok(None);
+                }
+                let mut f = Effects {
+                    repairs: fx.repairs,
+                    ..Default::default()
+                };
+                batch_effects_in(&tx, ctx, &mut f)?;
+                tx.commit()?;
+                // Counted with the records already.
+                f.repairs = 0;
+                Ok(Some(f))
+            })();
+            match last {
+                Ok(None) => return Ok(None),
+                Ok(Some(f)) => {
+                    committed(ctx, &f);
+                    fx.merge(f);
+                }
+                Err(e) if super::writer::is_system_error(&e) => return Err(e.into()),
+                // Not the records' fault, and the records are stored: a retry would fail the same.
+                Err(e) => {
+                    tracing::warn!(edge = %ctx.edge, error = %e, "a log batch's window and repair effects failed")
                 }
             }
             fx

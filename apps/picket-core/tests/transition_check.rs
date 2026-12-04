@@ -1595,6 +1595,43 @@ async fn a_pending_drop_is_retried_on_a_later_turn() {
     assert_eq!(pending, None);
 }
 
+/// #32: when a batch's other records are stored one by one (one of them fails), the batch's
+/// transition-only counts still reach its window once, not once per record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_stored_record_by_record_counts_its_transition_only_records_once() {
+    let s = Setup::new(None).await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER fail_one BEFORE INSERT ON edge_events WHEN NEW.seq = 79
+                 BEGIN SELECT RAISE(ABORT, 'a record of its own that fails'); END;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let aid = "7777777777777777";
+    let [start, end] = window_events("boot-1", 70, 78, t0, aid, &obj_o, &obj_t);
+    s.post(vec![
+        start,
+        t_only(&s, "boot-1", 71, t0, "p-none", "ads.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 72, t0, "p-none", "fine.example", "allow", Value::Null, aid),
+        ev("boot-1", 79, t0, "page_file_refetched", json!({})),
+        end,
+    ])
+    .await;
+    let n: i64 = s.scalar_core("SELECT count(*) FROM edge_events WHERE seq IN (70, 78)").await;
+    assert_eq!(n, 2, "the other records are stored one by one");
+    s.drain().await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["transition_only"], 2, "{w}");
+    assert_eq!(w["status"], "checked", "{w}");
+    assert_eq!(w["false_allows"], 1, "{w}");
+}
+
 /// 12. When a client's profile assignment changes between `O` and `T`, each endpoint replays the
 /// query under the profile `O` or `T` actually selects for that client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
