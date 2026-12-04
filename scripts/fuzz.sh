@@ -119,6 +119,12 @@ build_workspace() (
     if [ "${FUZZ_INCREMENTAL_CORE:-0}" = 1 ] && [ "$ws" = core ]; then
         # Keep the release CGU count while allowing rustc to reuse Core's code generation.
         unset CARGO_INCREMENTAL
+        if [ "${CI:-}" = true ]; then
+            # Cargo 1.100 forces incremental off in CI, overriding the per-package profile.
+            # Let Cargo use the profile and keep CI=true for rustc and build scripts.
+            unset CI
+            set -- --config 'env.CI="true"' "$@"
+        fi
         set -- --config 'profile.release.package.picket-core.incremental=true' \
             --config 'profile.release.package.picket-core.codegen-units=16' "$@"
     fi

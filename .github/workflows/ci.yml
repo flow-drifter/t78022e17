@@ -1011,6 +1011,12 @@ jobs:
         run: |
           # shellcheck disable=SC2086 # one word per workspace
           scripts/fuzz.sh build $WORKSPACES
+          if [[ $FUZZ_INCREMENTAL_CORE == 1 ]]; then
+            incremental="$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/incremental"
+            graph=$(find "$incremental" -type f -path '*/picket_core-*/*/dep-graph.bin' -size +0c -print -quit)
+            test -n "$graph" || { echo "Missing incremental dependency graph for picket-core" >&2; exit 1; }
+            du -sh "$incremental"/picket_core-*
+          fi
 
       - name: Compiler cache statistics
         if: matrix.group == 'core' && steps.affected.outputs.workspaces != ''
