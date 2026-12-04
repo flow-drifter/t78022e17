@@ -1,16 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState, type InputHTMLAttributes } from "react";
-import { useNavigate, useRouter, useSearch } from "@tanstack/react-router";
+import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
+import { parseListFilterSearch } from "./search";
 
 /** The input filters rows immediately. The URL records a pause in typing or a completed edit. */
 export function useListFilter(from: "/feeds" | "/feed-providers") {
-  const search = useSearch({ from });
+  const { href, search, state } = useLocation();
   const navigate = useNavigate({ from });
   const router = useRouter();
-  const query = search.q ?? "";
+  const query = parseListFilterSearch(search).q ?? "";
   const [text, setText] = useState(query);
   const timer = useRef<number | undefined>(undefined);
   const composing = useRef(false);
-  const written = useRef<string | null>(null);
+  const written = useRef<{ query: string; index: number } | null>(null);
 
   function cancel() {
     window.clearTimeout(timer.current);
@@ -20,27 +21,28 @@ export function useListFilter(from: "/feeds" | "/feed-providers") {
   useLayoutEffect(() => {
     // Back and shared links replace the draft. An acknowledgement of our own write can arrive
     // after the next keystroke and must leave that newer edit and its timer intact.
-    if (written.current !== query) {
+    if (written.current?.query !== query || written.current.index !== state.__TSR_index) {
       cancel();
       setText(query);
     }
     written.current = null;
-  }, [query]);
+  }, [query, href, state.__TSR_index, state.__TSR_key]);
 
   function commit(value: string) {
     cancel();
     const next = value.trim() ? value : "";
     if (next === query || router.latestLocation.pathname !== from) return;
-    written.current = next;
+    written.current = { query: next, index: state.__TSR_index };
     void navigate({ search: prev => ({ ...prev, q: next || undefined }), replace: true, resetScroll: false });
   }
   function edit(value: string) {
     setText(value);
     cancel();
     if (!composing.current) {
-      const href = router.latestLocation.href;
+      const entry = router.latestLocation;
       timer.current = window.setTimeout(() => {
-        if (router.latestLocation.href === href) commit(value);
+        const current = router.latestLocation;
+        if (current.href === entry.href && current.state.__TSR_key === entry.state.__TSR_key) commit(value);
       }, 180);
     }
   }
