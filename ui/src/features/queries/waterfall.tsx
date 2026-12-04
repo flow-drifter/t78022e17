@@ -1,7 +1,7 @@
 import * as React from "react";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { AsyncWaterfall } from "./async-waterfall";
-import { raceWinners, rowOutcome, words, type Span } from "./waterfall-outcomes";
+import { resolverRaces, rowOutcome, words, type ResolverRace, type Span } from "./waterfall-outcomes";
 import { Axis, axisLimit, markerPosition, segment, time, TimingJson } from "./timing-axis";
 import { Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
@@ -42,9 +42,25 @@ function deliveryDescription(proto: string, outcome: string) {
   return "Send completed";
 }
 
-function SpanRow({ span: s, winner, depth, hasChildren, collapsed, selected, onToggle, onSelect, scale, marker }: {
+function SpanDetails({ span, race }: { readonly span: Span; readonly race?: ResolverRace }) {
+  return <section aria-label="Selected operation details" className="waterfall-detail">
+    <div><strong>{label(span)}{span.source && <> · <SafeText>{span.source}</SafeText></>}</strong>
+      <p>Start {time(span.start_us)} · Finish {time(span.start_us + span.duration_us)} · Elapsed {time(span.duration_us)}</p>
+      <p>Outcome {words(span.outcome)}{span.role && ` · ${words(span.role)}`}{span.cached && " · cached"}{span.operation === "provider" && span.cached === false && " · uncached"}{span.fail_mode && ` · fail ${span.fail_mode}`}</p>
+      {race && <p>{span.id === race.winner.id ?
+        <>This resolver supplied the group’s answer. The Edge stopped waiting on <SafeText>{race.stopped.source || "the other resolver"}</SafeText>.</> :
+        <>The Edge stopped waiting when <SafeText>{race.winner.source || "another resolver"}</SafeText> answered.</>}</p>}
+      {span.role === "shared_wait" && <p>This query joined an existing resolution. The bar covers its own wait.</p>}
+      {span.fail_mode && ["timeout", "error", "unknown", "rejected"].includes(span.outcome) &&
+        <p>{span.fail_mode === "closed" ? "The provider’s failure policy blocks the query on this result." : "The provider’s failure policy lets the query continue on this result."}</p>}
+    </div>
+    <TimingJson title={label(span)} value={span} />
+  </section>;
+}
+
+function SpanRow({ span: s, race, depth, hasChildren, collapsed, selected, onToggle, onSelect, scale, marker }: {
   readonly span: Span;
-  readonly winner?: Span;
+  readonly race?: ResolverRace;
   readonly depth: number;
   readonly hasChildren: boolean;
   readonly collapsed: boolean;
@@ -55,27 +71,34 @@ function SpanRow({ span: s, winner, depth, hasChildren, collapsed, selected, onT
   readonly marker?: React.CSSProperties;
 }) {
   const sourceFirst = s.source && ["upstream_attempt", "provider"].includes(s.operation);
-  return <div className="waterfall-operation" data-parent={hasChildren || undefined} data-nested={depth > 0 || undefined}
-    style={{ "--waterfall-indent": `${Math.min(depth, 3) * 0.8}rem` } as React.CSSProperties}>
-    {hasChildren && <button type="button" aria-label={toggleLabel(s, collapsed)}
-      aria-expanded={!collapsed} onClick={onToggle} className="waterfall-toggle">
-      {collapsed ? <ChevronRightIcon size={14} /> : <ChevronDownIcon size={14} />}
-    </button>}
-    <button type="button" aria-pressed={selected} onClick={onSelect} className="waterfall-row waterfall-grid">
-      <span className="waterfall-label">
-        {sourceFirst ? <><span className="sr-only">{label(s)} · </span><SafeText>{s.source}</SafeText></> :
-          <>{label(s)}{s.source && <> · <SafeText>{s.source}</SafeText></>}</>}
-        {" "}<span className="waterfall-meta" data-timeout={s.operation === "provider" && s.outcome === "timeout" || undefined}>{rowOutcome(s, winner)}</span>
-        {winner && s.role && <span className="sr-only"> · {words(s.role)}</span>}
-      </span>
-      <span aria-hidden="true" className="waterfall-lane">
-        <i className={`waterfall-bar ${s.operation === "provider" ? "text-observing" : "text-info"} ${s.outcome === "cancelled" ? "waterfall-cancelled" : ""}`}
-          style={segment(s.start_us, s.start_us + s.duration_us, scale)} />
-        {marker && <i className="waterfall-finish" style={marker} />}
-      </span>
-      <span className="waterfall-value">{time(s.duration_us)}</span>
-    </button>
-  </div>;
+  const detailId = React.useId();
+  const outcome = rowOutcome(s, race);
+  const name = s.source ? `${label(s)} · ${escapeControl(s.source)}` : label(s);
+  const role = race && s.role ? ` · ${words(s.role)}` : "";
+  return <>
+    <div className="waterfall-operation" data-parent={hasChildren || undefined} data-nested={depth > 0 || undefined}
+      style={{ "--waterfall-indent": `${Math.min(depth, 3) * 0.8}rem` } as React.CSSProperties}>
+      {hasChildren && <button type="button" aria-label={toggleLabel(s, collapsed)}
+        aria-expanded={!collapsed} onClick={onToggle} className="waterfall-toggle">
+        {collapsed ? <ChevronRightIcon size={14} /> : <ChevronDownIcon size={14} />}
+      </button>}
+      <button type="button" aria-pressed={selected} aria-controls={detailId}
+        aria-label={`${name} ${outcome}${role} · ${time(s.duration_us)}`} onClick={onSelect} className="waterfall-row waterfall-grid">
+        <span className="waterfall-label" data-source-first={sourceFirst || undefined}>
+          {sourceFirst ? <SafeText>{s.source}</SafeText> :
+            <>{label(s)}{s.source && <> · <SafeText>{s.source}</SafeText></>}</>}
+          {" "}<span className="waterfall-meta" data-timeout={s.operation === "provider" && s.outcome === "timeout" || undefined}>{outcome}</span>
+        </span>
+        <span aria-hidden="true" className="waterfall-lane">
+          <i className={`waterfall-bar ${s.operation === "provider" ? "text-observing" : "text-info"} ${s.outcome === "cancelled" ? "waterfall-cancelled" : ""}`}
+            style={segment(s.start_us, s.start_us + s.duration_us, scale)} />
+          {marker && <i className="waterfall-finish" style={marker} />}
+        </span>
+        <span className="waterfall-value">{time(s.duration_us)}</span>
+      </button>
+    </div>
+    <div id={detailId} aria-live="polite">{selected && <SpanDetails span={s} race={race} />}</div>
+  </>;
 }
 
 export function Waterfall({ record }: { readonly record: LogDetail }) {
@@ -107,9 +130,8 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
     }
   }
   addChildren(null, 0);
-  const winners = raceWinners(trace, children);
+  const races = resolverRaces(trace, children);
   const selected = [...sections.values()].flat().find(row => row.span.id === selectedId)?.span;
-  const selectedWinner = selected && winners.get(selected.id);
   const toggle = (id: number) => collapse((old) => {
     const next = new Set(old);
     if (next.has(id)) next.delete(id);
@@ -152,7 +174,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
               {heading === "Inline lookup providers" && <span className="waterfall-meta font-normal">Edge waits for these checks</span>}
             </div>
             {spans.map(({ span, depth }) =>
-              <SpanRow key={span.id} span={span} winner={winners.get(span.id)} depth={depth}
+              <SpanRow key={span.id} span={span} race={races.get(span.id)} depth={depth}
                 hasChildren={children.has(span.id)} collapsed={collapsed.has(span.id)} selected={selected?.id === span.id}
                 onToggle={() => toggle(span.id)} onSelect={() => select(selectedId === span.id ? undefined : span.id)} scale={scale} marker={marker} />)}
             {showDelivery && <button type="button" aria-pressed={deliverySelected} onClick={() => select(deliverySelected ? undefined : -1)}
@@ -175,18 +197,6 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
           {delivery && deliverySelected && <div className="waterfall-detail">
             <div><strong>{deliveryText}</strong><p>Start {time(delivery.start_us)} · Finish {time(delivery.end_us)} · Elapsed {time(delivery.end_us - delivery.start_us)}</p></div>
             <TimingJson title={deliveryTitle} value={delivery} />
-          </div>}
-          {selected && <div className="waterfall-detail">
-            <div><strong>{label(selected)}{selected.source && <> · <SafeText>{selected.source}</SafeText></>}</strong>
-              <p>Start {time(selected.start_us)} · Finish {time(selected.start_us + selected.duration_us)} · Elapsed {time(selected.duration_us)}</p>
-              <p>Outcome {words(selected.outcome)}{selected.role && ` · ${words(selected.role)}`}{selected.cached && " · cached"}{selected.operation === "provider" && selected.cached === false && " · live"}{selected.fail_mode && ` · fail ${selected.fail_mode}`}</p>
-              {selectedWinner && <p>{selectedWinner.id === selected.id ? "This resolver supplied the group’s answer." :
-                <>The Edge stopped waiting when <SafeText>{selectedWinner.source || "another resolver"}</SafeText> answered.</>}</p>}
-              {selected.role === "shared_wait" && <p>This query joined an existing resolution. The bar covers its own wait.</p>}
-              {selected.fail_mode && ["timeout", "error", "unknown", "rejected"].includes(selected.outcome) &&
-                <p>{selected.fail_mode === "closed" ? "The provider’s failure policy blocks the query on this result." : "The provider’s failure policy lets the query continue on this result."}</p>}
-            </div>
-            <TimingJson title={label(selected)} value={selected} />
           </div>}
         </div>
       </div>
