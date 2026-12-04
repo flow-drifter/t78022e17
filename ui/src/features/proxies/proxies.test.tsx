@@ -86,7 +86,7 @@ it("switches an existing proxy between a literal username and a global secret", 
 
   await user.click(screen.getByRole("button", { name: "Edit" }));
   expect(screen.getByRole("textbox", { name: /^Username/ })).toHaveValue("feed-reader");
-  await user.click(screen.getByRole("button", { name: "Use a secret" }));
+  await user.click(screen.getByRole("button", { name: "Use a stored secret" }));
   await user.click(screen.getByRole("combobox", { name: "Username" }));
   await user.click(await screen.findByRole("option", { name: "feed-user" }));
   await user.click(screen.getByRole("button", { name: "Save proxy" }));

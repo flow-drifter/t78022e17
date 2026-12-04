@@ -106,9 +106,9 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
             <Field label="Username" required
               help={isPlain ? "Visible in configuration and exports." : undefined}
               error={usernameError}
-              aside={<Button variant="link" size="sm" className="h-auto px-0 py-0.5"
+              aside={<Button variant="link" size="sm" className="h-auto px-0 py-0.5 font-sans text-small font-medium"
                 onClick={() => setUsernameSource(isPlain ? "secret" : "plain")}>
-                {isPlain ? "Use a secret" : "Enter as text"}
+                {isPlain ? "Use a stored secret" : "Enter as text"}
               </Button>}>
               {(control) => isPlain
                 ? <Input {...control} required autoComplete="off" spellCheck={false} value={plainUsername} onChange={(e) => setPlainUsername(e.target.value)} />
