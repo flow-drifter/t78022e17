@@ -1304,8 +1304,8 @@ pub async fn import(
     if made.settings.as_ref().is_some_and(|s| s.mixed_format_settings) {
         return Err(invalid(
             "this export contains entries accepted under mixed format or format_options.domains_as settings \
-             and cannot be imported as a single format; review the exported lines and import them as a \
-             plain file or remove mixed_format_settings after confirming how they should be read",
+             and cannot be imported as a single format; review the exported lines and import a reviewed, \
+             export-header-free file or remove mixed_format_settings after confirming how they should be read",
         ));
     }
     match (target, existing) {

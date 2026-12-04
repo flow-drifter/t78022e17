@@ -251,6 +251,98 @@ struct Replay {
     parse_at: i64,
 }
 
+struct ReplayRow {
+    id: u64,
+    blob: String,
+    source: bool,
+    params: Option<IngestParams>,
+    noop_import: bool,
+    at: i64,
+}
+
+fn load_closing_runs(
+    c: &rusqlite::Connection,
+    feed: &str,
+    from_id: u64,
+) -> rusqlite::Result<Vec<(u64, TypeCounts)>> {
+    let mut st = c.prepare(
+        "SELECT id, status, removed_json
+         FROM feed_runs
+         WHERE feed_id = ?1 AND id >= ?2
+           AND (status = 'entries_expired'
+                OR (status = 'accepted' AND coalesce(kind, 'download') <> 'import'))
+         ORDER BY id",
+    )?;
+    st.query_map(params![feed, from_id], |r| {
+        let id: u64 = r.get(0)?;
+        let status: String = r.get(1)?;
+        let removed: TypeCounts = r
+            .get::<_, Option<String>>(2)?
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        Ok((id, status, removed))
+    })?
+    .filter_map(|res| match res {
+        Ok((id, status, removed)) if status == "entries_expired" || removed.total() > 0 => {
+            Some(Ok((id, removed)))
+        }
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
+    })
+    .collect()
+}
+
+fn load_replay_rows(
+    c: &rusqlite::Connection,
+    feed: &str,
+    from_id: u64,
+    fallback_at: i64,
+) -> rusqlite::Result<Vec<ReplayRow>> {
+    let mut st = c.prepare(&format!(
+        "SELECT id, blob, {SOURCE_KINDS_SQL}, params_json, parse_json,
+                coalesce(confirmed_at, downloaded_at, updated_at)
+         FROM feed_runs
+         WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
+           AND EXISTS (SELECT 1 FROM blobs b WHERE b.blake3 = feed_runs.blob)
+         ORDER BY id"
+    ))?;
+    st.query_map(params![feed, from_id], |r| {
+        let source: bool = r.get(2)?;
+        let params_json: Option<String> = r.get(3)?;
+        let parse_json: Option<String> = r.get(4)?;
+        let at_text: Option<String> = r.get(5)?;
+        let params = params_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<IngestParams>(j).ok());
+        let noop_import = !source
+            && parse_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<ParseSummary>(j).ok())
+                .is_some_and(|p| p.kept <= p.import_skipped.map_or(0, |s| s.total()));
+        let at = at_text
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .map(jiff::Timestamp::as_microsecond)
+            .unwrap_or(fallback_at);
+        Ok(ReplayRow {
+            id: r.get(0)?,
+            blob: r.get(1)?,
+            source,
+            params,
+            noop_import,
+            at,
+        })
+    })?
+    .collect()
+}
+
+fn has_closing_between(closing_runs: &[(u64, TypeCounts)], lo: u64, hi: u64, parse: &ParseKey) -> bool {
+    closing_runs
+        .iter()
+        .any(|(cid, removed)| *cid > lo && *cid < hi && parse.any_type_removed(removed))
+}
+
 /// Replay the last replacement and the newest accepted source listing (when its blob is present)
 /// at their original positions. Other retained files since the replacement are needed once per
 /// effective parse configuration; imports with no newer source listing are kept with their run
@@ -262,14 +354,6 @@ fn kept_replays(
     fallback: &IngestParams,
     fallback_at: i64,
 ) -> rusqlite::Result<VecDeque<Replay>> {
-    struct Row {
-        id: u64,
-        blob: String,
-        source: bool,
-        params: Option<IngestParams>,
-        noop_import: bool,
-        at: i64,
-    }
     struct PostEntry {
         first_id: u64,
         first_at: i64,
@@ -284,71 +368,8 @@ fn kept_replays(
         params![feed, from_id],
         |r| r.get(0),
     )?;
-    let closing_runs: Vec<(u64, TypeCounts)> = {
-        let mut st = c.prepare(
-            "SELECT id, status, removed_json
-             FROM feed_runs
-             WHERE feed_id = ?1 AND id >= ?2
-               AND (status = 'entries_expired'
-                    OR (status = 'accepted' AND coalesce(kind, 'download') <> 'import'))
-             ORDER BY id",
-        )?;
-        st.query_map(params![feed, from_id], |r| {
-            let id: u64 = r.get(0)?;
-            let status: String = r.get(1)?;
-            let removed: TypeCounts = r
-                .get::<_, Option<String>>(2)?
-                .as_deref()
-                .and_then(|j| serde_json::from_str(j).ok())
-                .unwrap_or_default();
-            Ok((id, status, removed))
-        })?
-        .filter_map(|res| match res {
-            Ok((id, status, removed)) if status == "entries_expired" || removed.total() > 0 => {
-                Some(Ok((id, removed)))
-            }
-            Ok(_) => None,
-            Err(e) => Some(Err(e)),
-        })
-        .collect::<rusqlite::Result<_>>()?
-    };
-    let mut st = c.prepare(&format!(
-        "SELECT id, blob, {SOURCE_KINDS_SQL}, params_json, parse_json,
-                coalesce(confirmed_at, downloaded_at, updated_at)
-         FROM feed_runs
-         WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
-           AND EXISTS (SELECT 1 FROM blobs b WHERE b.blake3 = feed_runs.blob)
-         ORDER BY id"
-    ))?;
-    let rows: Vec<Row> = st
-        .query_map(params![feed, from_id], |r| {
-            let source: bool = r.get(2)?;
-            let params_json: Option<String> = r.get(3)?;
-            let parse_json: Option<String> = r.get(4)?;
-            let at_text: Option<String> = r.get(5)?;
-            let params = params_json
-                .as_deref()
-                .and_then(|j| serde_json::from_str::<IngestParams>(j).ok());
-            let noop_import = !source
-                && parse_json
-                    .as_deref()
-                    .and_then(|j| serde_json::from_str::<ParseSummary>(j).ok())
-                    .is_some_and(|p| p.kept <= p.import_skipped.map_or(0, |s| s.total()));
-            let at = at_text
-                .as_deref()
-                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-                .map(jiff::Timestamp::as_microsecond)
-                .unwrap_or(fallback_at);
-            Ok(Row {
-                id: r.get(0)?,
-                blob: r.get(1)?,
-                source,
-                params,
-                noop_import,
-                at,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let closing_runs = load_closing_runs(c, feed, from_id)?;
+    let rows = load_replay_rows(c, feed, from_id, fallback_at)?;
     // Only the newest accepted source run may replay as `Listing::Full`. If its blob was
     // lost, an older source blob replays as `Listing::Recover` so salvaged state stays intact.
     let listing_id = rows
@@ -357,18 +378,13 @@ fn kept_replays(
         .find(|r| r.source)
         .map(|r| r.id)
         .filter(|&id| Some(id) == latest_source_id);
-    let parse_of = |r: &Row, as_listing: bool| {
+    let parse_of = |r: &ReplayRow, as_listing: bool| {
         ParseKey::for_row(
             r.params.as_ref().unwrap_or(fallback),
             fallback,
             r.source,
             as_listing,
         )
-    };
-    let has_closing_between = |lo: u64, hi: u64, parse: &ParseKey| {
-        closing_runs
-            .iter()
-            .any(|(cid, removed)| *cid > lo && *cid < hi && parse.any_type_removed(removed))
     };
     let mut pinned_ids = HashSet::new();
     let mut covered_min_id: HashMap<(String, ParseKey), u64> = HashMap::new();
@@ -384,11 +400,8 @@ fn kept_replays(
     let mut post_by_key: HashMap<(String, ParseKey), PostEntry> = HashMap::new();
     let mut pre_by_key: HashMap<(String, ParseKey), (i64, usize)> = HashMap::new();
     for (idx, r) in rows.iter().enumerate() {
-        if pinned_ids.contains(&r.id) {
-            continue;
-        }
         let parse = parse_of(r, false);
-        if r.noop_import || parse.all_dropped() {
+        if pinned_ids.contains(&r.id) || r.noop_import || parse.all_dropped() {
             continue;
         }
         let key = (r.blob.clone(), parse);
@@ -408,12 +421,11 @@ fn kept_replays(
             pre_by_key
                 .entry(key)
                 .and_modify(|(first_at, latest)| {
-                    let prev_id = rows[*latest].id;
-                    if has_closing_between(prev_id, r.id, &parse) {
-                        *first_at = r.at;
+                    *first_at = if has_closing_between(&closing_runs, rows[*latest].id, r.id, &parse) {
+                        r.at
                     } else {
-                        *first_at = (*first_at).min(r.at);
-                    }
+                        (*first_at).min(r.at)
+                    };
                     *latest = idx;
                 })
                 .or_insert((r.at, idx));
@@ -439,16 +451,13 @@ fn kept_replays(
     }
     for (key, (first_at, idx)) in pre_by_key {
         let pre_id = rows[idx].id;
-        // Skip only when an earlier pinned run already covers `(blob, parse)`, or when a later
-        // pinned listing / post-listing import is separated from `pre_id` by a closing run.
-        if let Some(&pin_id) = covered_min_id.get(&key)
-            && (pin_id <= pre_id || has_closing_between(pre_id, pin_id, &key.1))
-        {
-            continue;
-        }
-        if let Some(post) = post_by_key.get(&key)
-            && has_closing_between(pre_id, post.first_id, &key.1)
-        {
+        let suppressed_by_pin = covered_min_id.get(&key).is_some_and(|&pin_id| {
+            pin_id <= pre_id || has_closing_between(&closing_runs, pre_id, pin_id, &key.1)
+        });
+        let suppressed_by_post = post_by_key
+            .get(&key)
+            .is_some_and(|post| has_closing_between(&closing_runs, pre_id, post.first_id, &key.1));
+        if suppressed_by_pin || suppressed_by_post {
             continue;
         }
         chosen.push(idx);
