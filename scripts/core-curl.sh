@@ -28,7 +28,7 @@ die() {
 tls_name() {
 	ext=$(openssl x509 -in "$dir/web.crt" -noout -ext subjectAltName) || die "can't read the subjectAltName of $dir/web.crt"
 	# One entry per line: "DNS:name" or "IP Address:addr".
-	all=$(printf '%s\n' "$ext" | sed '1d' | tr ',' '\n' | sed 's/^[[:space:]]*//')
+	all=$(printf '%s\n' "$ext" | sed '1d' | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 	name=$(printf '%s\n' "$all" | sed -n 's/^DNS:\([^*].*\)$/\1/p' | head -n 1)
 	[ -n "$name" ] || name=$(printf '%s\n' "$all" | sed -n 's/^IP Address:\([0-9.]*\)$/\1/p' | head -n 1)
 	[ -n "$name" ] || name=$(printf '%s\n' "$all" | sed -n 's/^IP Address:\([0-9A-Fa-f:]*:[0-9A-Fa-f:]*\)$/\1/p' | head -n 1)
@@ -37,6 +37,7 @@ tls_name() {
 }
 
 [ -r "$dir/ca.crt" ] || die "can't read core's LAN CA root $dir/ca.crt"
+[ -r "$dir/web.crt" ] || die "can't read core's web certificate $dir/web.crt"
 name=$(tls_name)
 if [ "${1:-}" = --tls-name ]; then
 	printf '%s\n' "$name"

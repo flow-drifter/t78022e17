@@ -433,7 +433,7 @@ contents() {
 	base="https://127.0.0.1:$web_port"
 	check "core answers on its web port" wait_http "$base/" 60
 	# The UI's files are public; the API needs a session (decision 0009).
-	check "the API refuses a request without a session" test "$(core_curl -s -o /dev/null -w '%{http_code}' "$base/api/ui/v1/session")" = 401
+	check "the API refuses a request without a session" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$base/api/ui/v1/session")" = 401
 	check "sign in as admin (POST /api/ui/v1/session)" sign_in "$base" "$data/initial-password"
 	check "packaged download modules" check_modules download-modules "${PICKET_DOWNLOAD_IDS:-alphamountain_threat_1000 github http}"
 	check "packaged lookup modules" check_modules lookup-modules "${PICKET_LOOKUP_IDS:-dns http_json}"
@@ -442,7 +442,7 @@ contents() {
 	asset=$(cd "$ui" && find assets -type f -name '*.js' | LC_ALL=C sort | head -n 1)
 	[ -n "$asset" ] || die "no hashed script in ui/dist/assets"
 	check "GET /$asset is the built asset" same_body "$base/$asset" "$ui/$asset"
-	check "a missing asset is 404, not HTML" test "$(core_curl -s -o /dev/null -w '%{http_code}' "$base/assets/missing-0000.js")" = 404
+	check "a missing asset is 404, not HTML" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$base/assets/missing-0000.js")" = 404
 	check "the UI API document is served to the session" api_document "$base"
 	kill "$core_pid"
 	wait "$core_pid" 2>/dev/null || true
@@ -450,7 +450,7 @@ contents() {
 }
 
 check_modules() {
-	core_curl -sf -b "$work/cookies" "$base/api/ui/v1/$1" -o "$work/modules.json" || return 1
+	core_curl -sSf -b "$work/cookies" "$base/api/ui/v1/$1" -o "$work/modules.json" || return 1
 	python3 -c 'import json, sys; ids=sorted(m["id"] for m in json.load(open(sys.argv[1]))); print(ids); sys.exit(ids != sorted(sys.argv[2].split()))' "$work/modules.json" "$2"
 }
 
@@ -478,11 +478,11 @@ wait_http() { # url, seconds
 }
 
 same_body() { # url, file
-	core_curl -sf --max-time 20 "$1" -o "$work/body" && cmp -s "$work/body" "$2"
+	core_curl -sSf --max-time 20 "$1" -o "$work/body" && cmp -s "$work/body" "$2"
 }
 
 api_document() { # base URL
-	core_curl -sf -b "$work/cookies" "$1/api/ui/v1/openapi.json" -o "$work/openapi.json" &&
+	core_curl -sSf -b "$work/cookies" "$1/api/ui/v1/openapi.json" -o "$work/openapi.json" &&
 		grep -q '"openapi"' "$work/openapi.json"
 }
 
@@ -498,8 +498,11 @@ core_tls() {
 	for f in ca.crt web.crt; do
 		if [ -r "$core_data/lanca/$f" ]; then
 			cat "$core_data/lanca/$f"
-		else
+		elif [ -e "$core_data/lanca/$f" ] || [ ! -x "$core_data/lanca" ]; then
 			as_root cat "$core_data/lanca/$f"
+		else
+			say "no $core_data/lanca/$f yet"
+			return 1
 		fi > "$work/core-tls/$f.tmp" || return 1
 		mv "$work/core-tls/$f.tmp" "$work/core-tls/$f" || return 1
 	done
@@ -525,11 +528,11 @@ sign_in() { # base URL, password file
 	umask 077
 	as_root head -n 1 "$2" | python3 -c 'import json, sys; print(json.dumps({"user": "admin", "password": sys.stdin.read().strip()}))' > "$work/sign-in.json"
 	umask 022
-	core_curl -sf --max-time 20 -c "$work/cookies" -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' \
+	core_curl -sSf --max-time 20 -c "$work/cookies" -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' \
 		--data-binary @"$work/sign-in.json" -o /dev/null "$1/api/ui/v1/session" || return 1
 	rm -f "$work/sign-in.json"
 	grep -q 'picket-session' "$work/cookies" &&
-		[ "$(core_curl -s -b "$work/cookies" -o /dev/null -w '%{http_code}' "$1/api/ui/v1/session")" = 200 ]
+		[ "$(core_curl -sS -b "$work/cookies" -o /dev/null -w '%{http_code}' "$1/api/ui/v1/session")" = 200 ]
 }
 
 # --- C: core lifecycle ---------------------------------------------------------------------------
@@ -944,9 +947,9 @@ e2_upstream() {
 }
 
 # The known allowed and blocked names, asked at the edge's listener (<when> names the moment).
-e2_answers() { # when
-	check "$1: a known allowed name is answered" e2 expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
-	check "$1: a known blocked name is blocked" e2 expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
+e2_answers() { # when (DNS only: no core API call, so no core certificate)
+	check "$1: a known allowed name is answered" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
+	check "$1: a known blocked name is blocked" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
 }
 
 never_forwarded_blocked() {
@@ -1341,12 +1344,12 @@ guest_sign_in() {
 		umask 077
 		head -n 1 /var/lib/picket-core/initial-password |
 			python3 -c "import json, sys; print(json.dumps({\"user\": \"admin\", \"password\": sys.stdin.read().strip()}))" > /run/picket-sign-in.json
-		/root/picket-check/core-curl.sh -sf --max-time 20 -c /run/picket-cookies -H "X-Picket-UI: 1" -H "Content-Type: application/json" \
+		/root/picket-check/core-curl.sh -sSf --max-time 20 -c /run/picket-cookies -H "X-Picket-UI: 1" -H "Content-Type: application/json" \
 			--data-binary @/run/picket-sign-in.json -o /dev/null https://127.0.0.1:8443/api/ui/v1/session
 		rm -f /run/picket-sign-in.json
 		umask 022
 		grep -q "picket-session" /run/picket-cookies &&
-			[ "$(/root/picket-check/core-curl.sh -s -b /run/picket-cookies -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 200 ]
+			[ "$(/root/picket-check/core-curl.sh -sS -b /run/picket-cookies -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 200 ]
 	'
 }
 
@@ -1503,7 +1506,7 @@ prepare_reboot_rootfs() {
 		# fails to verify the Release file and the bootstrap fails closed: install a newer keyring.
 		if as_root env DEBIAN_FRONTEND=noninteractive setsid -w mmdebstrap --variant=minbase --components=main \
 			--keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-			--include=apt,systemd,systemd-sysv,dbus,adduser,ca-certificates,curl,python3,iproute2,iptables,ipset,util-linux,mount \
+			--include=apt,systemd,systemd-sysv,dbus,adduser,ca-certificates,curl,openssl,python3,iproute2,iptables,ipset,util-linux,mount \
 			trixie "$rootfs" https://deb.debian.org/debian < /dev/null > "$work/mmdebstrap.log" 2>&1; then
 			bs_ok=1
 			break
@@ -1857,16 +1860,16 @@ core_reboot() {
 		[ \"\$(sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)\" = '$pw_sum' ]"
 	# shellcheck disable=SC2016 # expanded inside the guest shell
 	check "boot 2: API refuses unauthenticated request" guest_run /bin/sh -c '
-		[ "$(/root/picket-check/core-curl.sh -s -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 401 ]'
+		[ "$(/root/picket-check/core-curl.sh -sS -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/ui/v1/session)" = 401 ]'
 	check "boot 2: sign in with initial password" guest_sign_in
 	asset=$(cd "$out/ui/dist" && find assets -type f -name '*.js' | LC_ALL=C sort | head -n 1)
 	[ -n "$asset" ] || die "no hashed script in $out/ui/dist/assets"
 	check "boot 2: core serves assembled UI and API after reboot" guest_run /bin/sh -c "
 		set -eu
-		$guest_curl -sf --max-time 20 https://127.0.0.1:8443/ | cmp -s - /root/picket-check/ui-dist/index.html
-		$guest_curl -sf --max-time 20 'https://127.0.0.1:8443/$asset' | cmp -s - '/root/picket-check/ui-dist/$asset'
-		[ \"\$($guest_curl -s -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/assets/missing-0000.js)\" = 404 ]
-		$guest_curl -sf -b /run/picket-cookies https://127.0.0.1:8443/api/ui/v1/openapi.json | grep -q '\"openapi\"'"
+		$guest_curl -sSf --max-time 20 https://127.0.0.1:8443/ | cmp -s - /root/picket-check/ui-dist/index.html
+		$guest_curl -sSf --max-time 20 'https://127.0.0.1:8443/$asset' | cmp -s - '/root/picket-check/ui-dist/$asset'
+		[ \"\$($guest_curl -sS -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/assets/missing-0000.js)\" = 404 ]
+		$guest_curl -sSf -b /run/picket-cookies https://127.0.0.1:8443/api/ui/v1/openapi.json | grep -q '\"openapi\"'"
 	check "boot 2: edge reports ready_version $v after reboot" guest_wait_edge_ready "$v" 60
 	check "boot 2: edge answers known allowed and blocked queries after reboot" guest_run /bin/sh -c "
 		set -eu
