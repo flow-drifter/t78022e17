@@ -5,7 +5,7 @@
 // asks first; a feed leaves its bundles when deleted; importing into a new list is a page.
 // The editor's own behaviour stays covered where it was (pages/core-followups, review-fixes*).
 import { afterEach, describe, expect, it } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { clearFollows } from "@/features/rollout/follow";
 import { contractViolations } from "@/test/contract";
@@ -74,6 +74,37 @@ const PENDING = {
 } as NonNullable<FeedStatus["pending_update"]>;
 
 describe("the feed collection", () => {
+  it("saves an edit made as the previous filter reaches the router", async () => {
+    core();
+    const { router } = renderApp("/feeds");
+    const input = await screen.findByRole("textbox", { name: "Filter feeds by name, id or provider" });
+    const stop = router.subscribe("onBeforeNavigate", ({ toLocation }) => {
+      if (toLocation.href !== "/feeds?q=ha") return;
+      stop();
+      // The URL now has "ha", while the mounted input can still have the preceding render's handler.
+      fireEvent.change(input, { target: { value: "" } });
+    });
+    fireEvent.change(input, { target: { value: "ha" } });
+    await waitFor(() => expect(input).toHaveValue(""));
+    await waitFor(() => expect(router.latestLocation.search.q).toBeUndefined());
+    expect(await screen.findByRole("link", { name: "HaGeZi PRO" })).toBeInTheDocument();
+  });
+
+  it("ignores blur from an abandoned filter when Back restores another view", async () => {
+    core();
+    const { router } = renderApp("/feeds");
+    const input = await screen.findByRole("textbox", { name: "Filter feeds by name, id or provider" });
+    await act(() => router.navigate({ to: "/feeds", search: { show: "manual" } }));
+    fireEvent.change(input, { target: { value: "ha" } });
+    const stop = router.subscribe("onBeforeNavigate", () => {
+      stop();
+      fireEvent.blur(input);
+    });
+    await act(async () => { router.history.back(); });
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(router.latestLocation.href).toBe("/feeds");
+  });
+
   it("says where each feed comes from, its state and which bundles use it; an unused feed says so", async () => {
     core({ status: { failures: 3, failing_since: "2026-11-23T09:00:00Z" } });
     renderApp("/feeds");

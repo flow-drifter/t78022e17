@@ -9,13 +9,13 @@ export function useListFilter(from: "/feeds" | "/feed-providers") {
   const router = useRouter();
   const query = parseListFilterSearch(search).q ?? "";
   const [text, setText] = useState(query);
-  const timer = useRef<number | undefined>(undefined);
+  const pending = useRef<{ timer: number; flush: () => void } | null>(null);
   const composing = useRef(false);
   const written = useRef<{ query: string; index: number } | null>(null);
 
   function cancel() {
-    window.clearTimeout(timer.current);
-    timer.current = undefined;
+    window.clearTimeout(pending.current?.timer);
+    pending.current = null;
   }
   useEffect(() => cancel, []);
   useLayoutEffect(() => {
@@ -28,29 +28,29 @@ export function useListFilter(from: "/feeds" | "/feed-providers") {
     written.current = null;
   }, [query, href, state.__TSR_index, state.__TSR_key]);
 
-  function commit(value: string) {
+  function commit(value: string, entry: typeof router.latestLocation) {
     cancel();
+    const current = router.latestLocation;
+    if (current.pathname !== from || current.href !== entry.href || current.state.__TSR_key !== entry.state.__TSR_key) return;
+
     const next = value.trim() ? value : "";
-    if (next === query || router.latestLocation.pathname !== from) return;
-    written.current = { query: next, index: state.__TSR_index };
+    if (next === (parseListFilterSearch(current.search).q ?? "")) return;
+    written.current = { query: next, index: current.state.__TSR_index };
     void navigate({ search: prev => ({ ...prev, q: next || undefined }), replace: true, resetScroll: false });
   }
   function edit(value: string) {
     setText(value);
     cancel();
-    if (!composing.current) {
-      const entry = router.latestLocation;
-      timer.current = window.setTimeout(() => {
-        const current = router.latestLocation;
-        if (current.href === entry.href && current.state.__TSR_key === entry.state.__TSR_key) commit(value);
-      }, 180);
-    }
+    if (composing.current) return;
+    const entry = router.latestLocation;
+    const flush = () => commit(value, entry);
+    pending.current = { timer: window.setTimeout(flush, 180), flush };
   }
   const inputProps: InputHTMLAttributes<HTMLInputElement> = {
     value: text,
     maxLength: 512,
     onChange: e => edit(e.currentTarget.value),
-    onBlur: e => { if (timer.current !== undefined && !composing.current) commit(e.currentTarget.value); },
+    onBlur: () => pending.current?.flush(),
     onCompositionStart: () => { composing.current = true; cancel(); },
     onCompositionEnd: e => { composing.current = false; edit(e.currentTarget.value); },
   };
