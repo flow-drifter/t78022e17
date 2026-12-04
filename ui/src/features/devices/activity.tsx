@@ -41,7 +41,7 @@ function TopNames({ title, items, search }: { title: string; items: QuerySummary
         <ol className="space-y-1 text-body">
           {items.map((it) => (
             <li key={it.key} className="flex items-center justify-between gap-2">
-              <Link to="/queries" search={{ ...search, name: it.key, match: "exact" }} className="min-w-0 truncate font-mono text-small hover:underline">
+              <Link to="/queries" search={{ ...search, name: it.key, match: "exact" }} className="min-w-0 truncate font-mono text-small underline underline-offset-2">
                 <SafeText>{it.key}</SafeText>
               </Link>
               <span className="shrink-0 text-small text-muted-foreground">

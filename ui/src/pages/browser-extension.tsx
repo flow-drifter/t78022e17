@@ -1,5 +1,5 @@
 import { DownloadIcon } from "lucide-react";
-import { Section } from "@/components/common/page";
+import { Panel } from "@/components/patterns/page";
 import { PageHeader } from "@/components/patterns/page";
 import { QueryView } from "@/components/common/states";
 import { CopyField } from "@/components/common/copy-button";
@@ -56,7 +56,7 @@ export function BrowserExtensionPage() {
             {d.items.map((b) => {
               const href = safePath(b.path, b.file);
               return (
-                <Section key={b.path} title={<span className="capitalize">{b.browser}</span>} description={`Version ${b.version}, ${formatBytes(b.size)}`}>
+                <Panel key={b.path} title={<span className="capitalize">{b.browser}</span>} description={`Version ${b.version}, ${formatBytes(b.size)}`}>
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-center gap-2 text-body">
                       <SafeText mono>{b.file}</SafeText>
@@ -72,7 +72,7 @@ export function BrowserExtensionPage() {
                       SHA-256 <CopyField value={b.sha256} label="Copy the SHA-256" />
                     </div>
                   </div>
-                </Section>
+                </Panel>
               );
             })}
           </div>
@@ -80,14 +80,14 @@ export function BrowserExtensionPage() {
       </QueryView>
       <div className="grid gap-4 lg:grid-cols-2">
         {Object.entries(STEPS).map(([browser, steps]) => (
-          <Section key={browser} title={<span>Install in <span className="capitalize">{browser}</span></span>}>
+          <Panel key={browser} title={<span>Install in <span className="capitalize">{browser}</span></span>}>
             <ol className="list-decimal space-y-1 pl-5 text-body">
               {steps.map((s) => (
                 <li key={s}>{s}</li>
               ))}
             </ol>
             {browser === "firefox" && <p className="mt-2 text-caption text-muted-foreground">Accepted risk: {FIREFOX_RISK}</p>}
-          </Section>
+          </Panel>
         ))}
       </div>
       <p className="text-caption text-muted-foreground">

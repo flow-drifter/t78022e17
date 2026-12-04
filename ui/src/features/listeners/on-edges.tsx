@@ -64,7 +64,7 @@ export function ListenerOnEdges({ rows, label = "This listener on each edge", no
       {rows.map((r) => (
         <li key={r.edge} data-edge={r.edge} data-state={r.state} className="space-y-0.5 px-3 py-2">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-            <Link to="/edges/$edgeId" params={{ edgeId: r.edge }} className="font-medium hover:underline">
+            <Link to="/edges/$edgeId" params={{ edgeId: r.edge }} className="font-medium underline underline-offset-2">
               <SafeText>{r.name}</SafeText>
             </Link>
             <StatusText tone={stateOf(r).tone}>{stateOf(r).word}</StatusText>

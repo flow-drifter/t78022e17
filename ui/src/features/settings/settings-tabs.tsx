@@ -341,11 +341,12 @@ export function AuditsTab({ api }: { api: SettingsFormApi }) {
               />
             )}
           </Setting>
-          <Setting api={api} k="dnssec.source_ips" effective={source === null ? "Core's own addresses." : undefined}>
+          <Setting api={api} k="dnssec.source_ips" controlId={`${api.field("dnssec.source_ips").id}-mode`} effective={source === null ? "Core's own addresses." : undefined}>
             {(control) => (
               <div className="space-y-2">
                 <Choice
                   {...control}
+                  aria-invalid={undefined}
                   value={source === null ? "own" : "listed"}
                   onChange={(m) => api.set("dnssec.source_ips", m === "own" ? null : [])}
                   options={[
@@ -354,7 +355,7 @@ export function AuditsTab({ api }: { api: SettingsFormApi }) {
                   ]}
                 />
                 {source !== null && (
-                  <Field label="Source addresses" id={`${control.id}-addresses`}>
+                  <Field label="Source addresses" id={api.field("dnssec.source_ips").id}>
                     {addresses => <AddressListInput {...control} {...addresses} value={source} onChange={x => api.set("dnssec.source_ips", x)} placeholder="192.168.1.10" />}
                   </Field>
                 )}

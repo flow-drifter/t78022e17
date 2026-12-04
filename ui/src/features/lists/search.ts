@@ -52,7 +52,8 @@ export function feedListView(value: unknown) {
 }
 
 export function parseListFilterSearch(s: Record<string, unknown>): { q?: string } {
-  return { q: str(s.q) };
+  const q = str(s.q);
+  return { q: q?.trim() ? q : undefined };
 }
 
 export function parseFeedListSearch(s: Record<string, unknown>): { q?: string; show?: (typeof FEED_LIST_VIEWS)[number]["value"] } {

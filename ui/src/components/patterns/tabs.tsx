@@ -104,7 +104,7 @@ export function ObjectTabs<T extends string>({
       onKeyDown={onKeyDown}
       // The rule under the tabs is drawn inside the strip, so the open tab's own rule sits on it
       // without reaching outside a box that scrolls.
-      className={cn("flex gap-1 shadow-[inset_0_-1px_0_var(--color-border)] max-sm:overflow-x-auto max-sm:[scrollbar-width:none] sm:flex-wrap", className)}
+      className={cn("flex gap-1 shadow-[inset_0_-1px_0_var(--color-border)] overflow-x-auto max-sm:[scrollbar-width:none] sm:flex-wrap", className)}
       data-slot="object-tabs"
     >
       {tabs.map((t, i) => {
@@ -120,9 +120,9 @@ export function ObjectTabs<T extends string>({
             aria-controls={selected ? `tabpanel-${t.id}` : undefined}
             tabIndex={selected ? 0 : -1}
             className={cn(
-              "inline-flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 py-1.5 text-body whitespace-nowrap transition-colors max-sm:px-2.5",
+              "inline-flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 py-1.5 text-body whitespace-nowrap transition-colors focus-visible:-outline-offset-2 max-sm:px-2.5",
               selected ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
-              t.groupStart && "ms-2 border-s border-s-border ps-4",
+              t.groupStart && "relative before:absolute before:inset-y-2 before:-start-0.5 before:border-s",
             )}
           >
             {t.label}

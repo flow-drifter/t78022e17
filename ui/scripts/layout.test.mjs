@@ -109,8 +109,8 @@ test("chart headings, technical text and standalone status messages use the shar
   });
 
   await page.goto("/lookup-providers/q9?tab=activity");
-  for (const name of ["On the edges", "Calls, timeouts and errors"]) {
-    assert.deepEqual(await typography(page.getByRole("heading", { name, exact: true })), ["15px", "22px", "600"], name);
+  for (const [name, level] of [["On the edges", 2], ["Calls, timeouts and errors", 3]]) {
+    assert.deepEqual(await typography(page.getByRole("heading", { name, level, exact: true })), ["15px", "22px", "600"], name);
   }
   const tick = page.locator(".recharts-cartesian-axis-tick-value").first();
   assert.equal((await typography(tick))[0], "12px", "chart caption");
@@ -263,7 +263,13 @@ test("feed collection filters survive reload and Back, and clearing restores the
     await page.goBack();
     await page.waitForURL(url => url.pathname === path && url.searchParams.get("q") === "hagezi");
     assert.equal(await input.inputValue(), "hagezi");
-    await input.fill("");
+    await input.focus();
+    await input.evaluate(el => el.setSelectionRange(2, 2));
+    await input.pressSequentially("12");
+    assert.equal(await input.inputValue(), "ha12gezi");
+    await page.waitForURL(url => url.searchParams.get("q") === "ha12gezi");
+    assert.equal(await input.evaluate(el => el.selectionStart), 4);
+    await input.fill(" ");
     await page.waitForURL(url => !url.searchParams.has("q"));
   }
   await page.goto("/feeds?show=manual");
@@ -295,7 +301,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
     ["/profiles/default/trials/block-social-trial", "Would have blocked over time"],
   ]) {
     await page.goto(path);
-    const heading = page.getByRole("heading", { name: title, exact: true });
+    const heading = page.getByRole("heading", { name: title, level: 2, exact: true });
     assert.deepEqual(await heading.evaluate(el => {
       const frame = el.closest("section"), header = el.getBoundingClientRect(), panel = frame.getBoundingClientRect();
       const css = getComputedStyle(frame);
@@ -331,7 +337,13 @@ test("linked Settings tabs stay visible and the source-address choice labels bot
   assert.ok(await mode.getAttribute("aria-describedby"));
   await mode.click();
   await page.getByRole("option", { name: "These addresses", exact: true }).click();
-  await page.getByRole("textbox", { name: "Source addresses", exact: true }).fill("192.0.2.10");
+  const addresses = page.getByRole("textbox", { name: "Source addresses", exact: true });
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await page.getByRole("link", { name: "Addresses core's lookups come from", exact: true }).click();
+  assert.ok(await addresses.evaluate(el => document.activeElement === el));
+  assert.equal(await addresses.getAttribute("aria-invalid"), "true");
+  assert.equal(await mode.getAttribute("aria-invalid"), null);
+  await addresses.fill("192.0.2.10");
   await page.close();
 });
 
@@ -396,6 +408,12 @@ test("the Queues demo opens a queue detail using the selected drop window", asyn
   const page = await browser.newPage({ baseURL });
   await page.goto("/system/queues?window=6h");
   const table = page.getByRole("table", { name: "Background queues" });
+  const ready = table.getByRole("columnheader", { name: "Ready", exact: true });
+  assert.deepEqual(await ready.evaluate(el => {
+    const cell = el.closest("table").tBodies[0].rows[0].cells[el.cellIndex];
+    const style = getComputedStyle(cell);
+    return [style.textAlign, style.fontVariantNumeric];
+  }), ["right", "tabular-nums"]);
   await table.getByRole("link", { name: "Heavy lane" }).click();
   const detail = page.getByRole("dialog", { name: "Heavy lane" });
   await detail.getByRole("heading", { name: "Heavy jobs" }).waitFor();

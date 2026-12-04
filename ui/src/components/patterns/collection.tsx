@@ -220,7 +220,7 @@ export function CollectionTable<R>({
                       c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
                       c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
                       c.priority === "action" && "max-sm:w-24",
-                      c.align === "right" && "text-right",
+                      c.align === "right" && "text-right tabular-nums",
                       c.className,
                     )}
                   >
@@ -263,7 +263,7 @@ export function CollectionTable<R>({
                           c.priority !== "action" && "max-sm:break-words",
                           c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
                           c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
-                          c.align === "right" && "text-right",
+                          c.align === "right" && "text-right tabular-nums",
                           c.className,
                         )}
                         onClick={c.priority === "action" ? (e) => e.stopPropagation() : undefined}

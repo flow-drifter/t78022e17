@@ -1,12 +1,7 @@
 import * as React from "react";
-import { Panel } from "@/components/patterns/page";
 import { cn } from "@/lib/utils";
 
 export { PageHeader } from "@/components/patterns/page";
-
-export function Section(props: Readonly<React.ComponentProps<typeof Panel>>) {
-  return <Panel headingLevel={3} {...props} />;
-}
 
 /** A definition list for detail panels. */
 export function KeyValue({ items, className }: { items: [React.ReactNode, React.ReactNode][]; className?: string }) {
