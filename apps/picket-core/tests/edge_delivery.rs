@@ -164,7 +164,22 @@ async fn a_flush_that_cant_apply_is_refused_or_retired_never_pending() {
     let r = request(&c, &a.id, "flush_lookups", Some("q9")).await.unwrap();
     assert_eq!(r.retired_reason.as_deref(), Some("provider_not_on_edge"));
     assert!(!r.pending && r.retired_at.is_some());
-    assert!(a.manifest(None).await.2["requests"]["flush_lookups"]["q9"].is_null());
+    // Retirement is committed before publication. Inspect the requests in the same
+    // manifest that delivers the config without q9.
+    assert!(
+        eventually(|| async {
+            let (status, _, config) = a.config(None).await;
+            assert_eq!(status, 200);
+            let providers = config["lookup_providers"].as_object().expect("published lookup providers");
+            if providers.contains_key("q9") {
+                return false;
+            }
+            assert!(config["requests"]["flush_lookups"]["q9"].is_null(), "detached provider still has a flush");
+            true
+        })
+        .await,
+        "the detached provider's config was never published"
+    );
 
     // Asked again once it runs there: pending again. Then the provider is deleted: retired.
     apply(&c, EntityKind::Profile, Op::Update("kids".into(), profile(&[("q9", "before_answer")]))).await;
