@@ -26,7 +26,7 @@ interface Check {
 }
 
 const COLUMNS: Column<Check>[] = [
-  { id: "t", header: "When", priority: "primary", cell: (c) => <span className="whitespace-nowrap tabular-nums">{formatTime(c.t)}</span> },
+  { id: "t", header: "When", priority: "primary", cell: (c) => <span className="tabular-nums sm:whitespace-nowrap">{formatTime(c.t)}</span> },
   { id: "result", header: "Result", priority: "status", cell: (c) => (c.ok ? <StatusText tone="ok">Worked</StatusText> : <StatusText tone="critical">Failed</StatusText>) },
   { id: "cause", header: "Why it ran", priority: "detail", from: "sm", cell: (c) => CHECK_CAUSE[c.cause] ?? c.cause },
   { id: "took", header: "Took", priority: "detail", from: "md", align: "right", cell: (c) => (c.duration_ms === null || c.duration_ms === undefined ? <span className="text-muted-foreground">Not recorded</span> : formatSeconds(c.duration_ms / 1000)) },

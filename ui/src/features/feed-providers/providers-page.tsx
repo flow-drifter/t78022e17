@@ -1,7 +1,7 @@
 // Feed providers (DESIGN §5, journey 9): where downloaded lists come from, whether each source
 // is being checked, and which of them found new feeds that wait for a review.
 import * as React from "react";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { LinkIcon, PackagePlusIcon, PlusIcon } from "lucide-react";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
@@ -104,7 +104,9 @@ export function FeedProvidersPage() {
   const statuses = useProviderStatuses();
   const feeds = useEntities("feeds");
   const bundles = useEntities("bundles");
-  const [text, setText] = React.useState("");
+  const search = useSearch({ from: "/feed-providers" });
+  const navigate = useNavigate({ from: "/feed-providers" });
+  const text = search.q ?? "";
   const byId = React.useMemo(() => new Map((statuses.data ?? []).map((s) => [s.provider, s])), [statuses.data]);
   const pending = React.useMemo(() => (feeds.data && bundles.data ? pendingByProvider(feeds.data, bundles.data) : null), [feeds.data, bundles.data]);
   const rows: Row[] = (providers.data ?? []).map((p) => {
@@ -172,7 +174,10 @@ export function FeedProvidersPage() {
         <div className="flex flex-wrap items-end gap-2 pb-3" role="search" aria-label="Filter feed providers">
           <label className="flex min-w-0 flex-col gap-1 text-small text-muted-foreground">
             Name, id, module or URL
-            <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter providers by name, id, module or URL" />
+            <Input value={text} maxLength={512} onChange={(e) => {
+              const q = e.target.value || undefined;
+              void navigate({ search: prev => ({ ...prev, q }), replace: true, resetScroll: false });
+            }} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter providers by name, id, module or URL" />
           </label>
           <span className="pb-2 text-small text-muted-foreground" role="status">
             {providers.data ? (shown.length === rows.length ? `${formatNumber(rows.length)} providers` : `${formatNumber(shown.length)} of ${formatNumber(rows.length)} providers`) : ""}

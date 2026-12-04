@@ -99,6 +99,8 @@ export function Panel({
   children,
   className,
   id,
+  headingLevel = 2,
+  contentClassName,
 }: {
   title?: React.ReactNode;
   description?: React.ReactNode;
@@ -106,24 +108,27 @@ export function Panel({
   children: React.ReactNode;
   className?: string;
   id?: string;
+  headingLevel?: 2 | 3;
+  contentClassName?: string;
 }) {
+  const Heading = headingLevel === 3 ? "h3" : "h2";
   const headingId = React.useId();
   return (
     <section id={id} aria-labelledby={title ? headingId : undefined} className={cn("min-w-0 rounded-lg border bg-card", className)}>
-      {(title || actions) && (
+      {(title || actions || description) && (
         <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 px-4 pt-3.5 pb-2">
           <div className="min-w-0 space-y-0.5">
             {title && (
-              <h2 id={headingId} className="text-section font-semibold">
+              <Heading id={headingId} className="text-section font-semibold">
                 {title}
-              </h2>
+              </Heading>
             )}
             {description && <p className="max-w-3xl text-small text-muted-foreground">{description}</p>}
           </div>
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </div>
       )}
-      <div className="panel-body min-w-0">{children}</div>
+      <div className={cn("panel-body min-w-0", contentClassName)}>{children}</div>
     </section>
   );
 }

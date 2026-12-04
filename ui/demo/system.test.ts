@@ -38,3 +38,22 @@ describe("the demo Secrets endpoint", () => {
     expect((list.body as { items: unknown[] }).items).toEqual([summary("github_token", true), summary("new_key", true), summary("missing_key", false)]);
   });
 });
+
+describe("the demo Queues endpoints", () => {
+  it("lists queues and returns the same window and counts when opening a queue", () => {
+    const state = seed({ ...wave5, ...core });
+    const get = (path: string, window: string) => handle(state, "GET", path, new URLSearchParams({ window }), undefined);
+    for (const [window, seconds] of [["1h", 3600], ["6h", 21600], ["24h", 86400], ["72h", 259200]] as const) {
+      const list = get("/queues", window);
+      expect(list.status).toBe(200);
+      expect(list.body).toEqual(expect.arrayContaining([expect.objectContaining({ id: "lookup" }), expect.objectContaining({ id: "heavy" })]));
+      for (const row of list.body as { id: string }[]) {
+        const detail = get(`/queues/${row.id}`, window);
+        expect(detail.status).toBe(200);
+        expect(detail.body).toMatchObject({ ...row, dropped: { window_s: seconds } });
+      }
+    }
+    expect(get("/queues/unregistered", "24h").status).toBe(404);
+    expect(get("/queues", "2h").status).toBe(400);
+  });
+});

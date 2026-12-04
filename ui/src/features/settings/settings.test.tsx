@@ -407,10 +407,12 @@ describe("the tabs", () => {
     renderApp("/settings?tab=web");
     const tls = await screen.findByLabelText("HTTPS certificate", undefined, T);
     expect(screen.queryByLabelText("Certificate file")).toBeNull();
-    await user.selectOptions(tls, "file");
+    await user.click(tls);
+    await user.click(screen.getByRole("option", { name: "Certificate from files" }));
     expect(screen.getByLabelText("Certificate file")).toBeInTheDocument();
     expect(screen.getByLabelText("Private key file")).toBeInTheDocument();
-    await user.selectOptions(tls, "off");
+    await user.click(tls);
+    await user.click(screen.getByRole("option", { name: "No encryption (HTTP)" }));
     expect(screen.queryByLabelText("Certificate file")).toBeNull();
     expect(screen.getByText("Without encryption, anyone on the network path can read the admin password")).toBeInTheDocument();
   });
@@ -481,7 +483,7 @@ describe("the tabs", () => {
     mockApi([{ method: "GET", path: "/settings", body: withSettings({ resolver }) }]);
     renderApp("/settings?tab=feeds");
     const choice = await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T);
-    expect(choice).toHaveValue("upstream");
+    expect(choice).toHaveTextContent("An encrypted resolver, by address");
     expect(screen.getByLabelText("IP address")).toHaveValue(resolver.ip);
   });
 

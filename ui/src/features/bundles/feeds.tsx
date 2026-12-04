@@ -137,7 +137,7 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
       cell: ({ feed: f, state }) =>
         state === "added" ? <StatusText tone="info">Will be added</StatusText> : state === "removed" ? <StatusText tone="attention">Will be removed</StatusText> : <BuiltState feed={f.feed ?? ""} status={statusOf.get(f.feed ?? "")} d={d} />,
     },
-    { id: "entries", header: "Entries", priority: "detail", from: "sm", className: "tabular-nums", cell: ({ feed: f }) => entries(statusOf.get(f.feed ?? "")) },
+    { id: "entries", header: "Entries", priority: "detail", from: "sm", align: "right", className: "tabular-nums", cell: ({ feed: f }) => entries(statusOf.get(f.feed ?? "")) },
     {
       id: "types",
       header: "Rule types",
@@ -194,6 +194,7 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
       id: "state",
       header: "Entries",
       priority: "status",
+      align: "right",
       className: "tabular-nums",
       cell: (f) => (
         <>

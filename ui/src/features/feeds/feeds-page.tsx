@@ -2,7 +2,7 @@
 // whether it is up to date, and which bundles use it. A feed that no bundle takes is said to be
 // unused, since that is the one thing its row cannot show by a number.
 import * as React from "react";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { FilePlusIcon, UploadIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Empty, PageHeader, Panel } from "@/components/patterns/page";
@@ -18,6 +18,7 @@ import type { BundleDef, FeedDef, FeedStatus } from "@/api/types";
 import { formatNumber } from "@/lib/format";
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { FEED_LIST_VIEWS } from "@/features/lists/search";
 import { FEED_STATE, bundlesOf, feedState, sum, type FeedState } from "./data";
 
 type Row = FeedDef & { st?: FeedStatus; state: FeedState | null; bundles: BundleDef[] | null };
@@ -138,8 +139,10 @@ export function FeedsPage() {
   const feeds = useEntities("feeds");
   const statuses = useFeedStatuses();
   const bundles = useEntities("bundles");
-  const [text, setText] = React.useState("");
-  const [filter, setFilter] = React.useState("all");
+  const search = useSearch({ from: "/feeds" });
+  const navigate = useNavigate({ from: "/feeds" });
+  const text = search.q ?? "";
+  const filter = search.show ?? "all";
   const byId = React.useMemo(() => new Map((statuses.data ?? []).map((s) => [s.feed, s])), [statuses.data]);
   const rows: Row[] = (feeds.data ?? []).map((f) => {
     const st = byId.get(f.id ?? "");
@@ -187,11 +190,17 @@ export function FeedsPage() {
         <div className="flex flex-wrap items-end gap-2 pb-3" role="search" aria-label="Filter feeds">
           <label className="flex min-w-0 flex-col gap-1 text-small text-muted-foreground">
             Name, id or provider
-            <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
+            <Input value={text} maxLength={512} onChange={(e) => {
+              const q = e.target.value || undefined;
+              void navigate({ search: prev => ({ ...prev, q }), replace: true, resetScroll: false });
+            }} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
           </label>
           <label className="flex flex-col gap-1 text-small text-muted-foreground">
             Show
-            <IdSelect aria-label="Which feeds to show" value={filter} onChange={(v) => setFilter(v ?? "all")} options={FILTERS} className="h-9 w-52" />
+            <IdSelect aria-label="Which feeds to show" value={filter} onChange={v => void navigate({
+              search: prev => ({ ...prev, show: FEED_LIST_VIEWS.find(view => view === v) }),
+              resetScroll: false,
+            })} options={FILTERS} className="h-9 w-52" />
           </label>
           <span className="pb-2 text-small text-muted-foreground" role="status">
             {feeds.data ? (shown.length === rows.length ? `${formatNumber(rows.length)} feeds` : `${formatNumber(shown.length)} of ${formatNumber(rows.length)} feeds`) : ""}
