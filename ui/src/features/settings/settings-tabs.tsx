@@ -356,7 +356,7 @@ export function AuditsTab({ api }: { api: SettingsFormApi }) {
                 />
                 {source !== null && (
                   <Field label="Source addresses" id={api.field("dnssec.source_ips").id}>
-                    {addresses => <AddressListInput {...control} {...addresses} value={source} onChange={x => api.set("dnssec.source_ips", x)} placeholder="192.168.1.10" />}
+                    {addresses => <AddressListInput {...control} {...addresses} value={source} onChange={x => api.set("dnssec.source_ips", x)} />}
                   </Field>
                 )}
               </div>

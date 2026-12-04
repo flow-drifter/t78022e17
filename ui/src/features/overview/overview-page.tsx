@@ -343,7 +343,7 @@ function TopPanel({ kind, title, inv }: { kind: "blocked" | "allowed" | "clients
     refetchInterval: inv.refetchInterval || undefined,
   });
   return (
-    <Panel headingLevel={3} title={title} description={kind === "clients" ? "Devices with the most recorded queries." : `Names with the most recorded queries that were ${kind === "blocked" ? "blocked" : "allowed"}.`}>
+    <Panel headingLevel={3} title={title} description={kind === "clients" ? "Devices with the most recorded queries." : `Names with the most recorded queries that were ${kind}.`}>
       {q.data === undefined ? (
         q.isPending ? (
           <Skeleton className="h-32 w-full" aria-label="Loading" />

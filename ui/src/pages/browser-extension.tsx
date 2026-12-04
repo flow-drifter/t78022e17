@@ -1,6 +1,5 @@
 import { DownloadIcon } from "lucide-react";
-import { Panel } from "@/components/patterns/page";
-import { PageHeader } from "@/components/patterns/page";
+import { PageHeader, Panel } from "@/components/patterns/page";
 import { QueryView } from "@/components/common/states";
 import { CopyField } from "@/components/common/copy-button";
 import { Mono, SafeText } from "@/components/common/text";

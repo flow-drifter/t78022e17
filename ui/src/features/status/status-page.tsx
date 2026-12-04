@@ -504,7 +504,7 @@ export function StatusPage() {
             { match: (l) => l.name === "log_answer_missing", label: withEdge("stored without the answer") },
           ]}
         />
-        <MetricPanel headingLevel={3} title="Answers that differ from the rules" description="Core checks each recorded answer against what the rules should have given. By what differed." series={["wire_mismatch"]} investigation={perEdge} specs={[{ match: () => true, label: (l) => `${l.labels.kind ?? "unknown"}${l.edge ? ` · ${l.edge}` : ""}` }]} />
+        <MetricPanel headingLevel={3} title="Answers that differ from the rules" description="Core checks each recorded answer against what the rules should have given. By what differed." series={["wire_mismatch"]} investigation={perEdge} specs={[{ match: () => true, label: (l) => withEdge(l.labels.kind ?? "unknown")(l) }]} />
         <MetricPanel
           headingLevel={3}
           title="Attribution self-checks"
