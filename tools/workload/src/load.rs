@@ -1,7 +1,7 @@
 //! The DNS load: an open-loop generator at a fixed rate (queries go out on schedule whether or
 //! not earlier ones were answered, so a slow edge shows up as latency rather than as fewer
 //! queries: no coordinated omission), a closed-loop generator that keeps a fixed number of
-//! queries outstanding (the throughput ceiling), and single probes.
+//! queries outstanding (the throughput ceiling), and individual probes.
 //!
 //! Latency runs from the moment a query is handed to the socket to the moment `recv` returns
 //! its reply. The generators run on plain threads, not on the async runtime: the sender sleeps
