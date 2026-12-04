@@ -12,18 +12,50 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use picket_core::store::stats::StoreStats;
 use picket_rules::formats::DomainsAs;
 use picket_rules::name::reverse_dotted;
 use serde_json::{Value, json};
 
-use crate::measure::{self, Dist, Phase, TxnLog, dist};
+use crate::measure::{self, Dist, Phase, PhaseControl, TxnLog, dist};
 use crate::model::{BuildMode, BundleSpec, parse_source};
 use crate::store::{Browse, Store};
 use crate::workload::{Workload, rev_path};
 use crate::{Args, StoreMode};
+
+struct RunOpts {
+    probe: bool,
+    phase_timeout: Option<Duration>,
+    run_deadline: Option<Instant>,
+    progress_every: Option<Duration>,
+    allow_partial: bool,
+}
+
+impl Default for RunOpts {
+    fn default() -> Self {
+        Self {
+            probe: true,
+            phase_timeout: None,
+            run_deadline: None,
+            progress_every: None,
+            allow_partial: false,
+        }
+    }
+}
+
+impl RunOpts {
+    fn control(&self) -> PhaseControl {
+        PhaseControl {
+            probe: self.probe,
+            phase_deadline: self.phase_timeout.map(|d| Instant::now() + d),
+            run_deadline: self.run_deadline,
+            progress_every: self.progress_every,
+        }
+    }
+}
 
 struct Ctx {
     root: PathBuf,
@@ -32,14 +64,17 @@ struct Ctx {
     store: Box<dyn Store>,
     probe: PathBuf,
     txns: TxnLog,
+    opts: RunOpts,
     phases: Vec<Phase>,
+    completed_phases: Vec<String>,
+    timed_out_phase: Option<String>,
     heads: BTreeMap<String, Vec<String>>,
     ingests: Vec<Value>,
     builds: Vec<Value>,
 }
 
 impl Ctx {
-    fn open(layout: &str, root: &Path, wdir: &Path, mode: StoreMode) -> Result<Ctx> {
+    fn open(layout: &str, root: &Path, wdir: &Path, mode: StoreMode, opts: RunOpts) -> Result<Ctx> {
         let w = Workload::load(wdir)?;
         let store = crate::open_store(layout, root, mode)?;
         Ok(Ctx {
@@ -47,29 +82,45 @@ impl Ctx {
             wdir: wdir.to_path_buf(),
             probe: store.probe_db(),
             txns: store.txns(),
+            opts,
             w,
             store,
             phases: Vec::new(),
+            completed_phases: Vec::new(),
+            timed_out_phase: None,
             heads: BTreeMap::new(),
             ingests: Vec::new(),
             builds: Vec::new(),
         })
     }
 
-    /// Ingests revision `rev` of every feed that has one.
-    fn ingest_rev(&mut self, rev: usize, name: &str) -> Result<()> {
+    fn record_phase(&mut self, name: &str, phase: Phase, timed_out: bool) {
+        if timed_out {
+            self.timed_out_phase = Some(name.to_string());
+        } else {
+            self.completed_phases.push(name.to_string());
+        }
+        self.phases.push(phase);
+    }
+
+    /// Ingests revision `rev` of every feed that has one. Returns `Ok(true)` if completed,
+    /// `Ok(false)` if timed out.
+    fn ingest_rev(&mut self, rev: usize, name: &str) -> Result<bool> {
         let feeds: Vec<_> = self
             .w
             .feeds
             .iter()
             .filter_map(|f| rev_path(&self.wdir, f, rev).map(|p| (f.spec.clone(), p)))
             .collect();
+        let ctrl = self.opts.control();
         let store = &mut self.store;
-        let (outs, ph) = measure::phase(&self.root, Some(&self.probe), &self.txns, name, || {
+        let res = measure::phase_controlled(&self.root, Some(&self.probe), &self.txns, name, ctrl, || {
             let mut outs = Vec::new();
             let mut slowest = (0u128, String::new());
             let (mut staged, mut added, mut removed) = (0u64, 0u64, 0u64);
             for (spec, path) in &feeds {
+                crate::progress::set_stage(format!("feed={}", spec.id), "feeds");
+                crate::progress::checkpoint()?;
                 let t = Instant::now();
                 let o = store
                     .ingest(spec, path)
@@ -81,7 +132,8 @@ impl Ctx {
                 staged += o.staged;
                 added += o.added;
                 removed += o.removed;
-                outs.push(json!({ "feed": spec.id, "out": o }));
+                crate::progress::add_units(1);
+                outs.push(json!({ "feed": spec.id, "elapsed_ms": ms as u64, "out": o }));
             }
             let detail = json!({
                 "feeds": feeds.len(), "staged": staged, "added": added, "removed": removed,
@@ -89,13 +141,15 @@ impl Ctx {
             });
             Ok((outs, detail))
         })?;
-        self.ingests.extend(outs);
-        self.phases.push(ph);
-        Ok(())
+        if let Some(outs) = res.value {
+            self.ingests.extend(outs);
+        }
+        self.record_phase(name, res.phase, res.timed_out);
+        Ok(!res.timed_out)
     }
 
     /// Builds the bundles a revision touched (all of them for `rev` 0).
-    fn build_rev(&mut self, rev: usize, mode: BuildMode, name: &str) -> Result<()> {
+    fn build_rev(&mut self, rev: usize, mode: BuildMode, name: &str) -> Result<bool> {
         let bundles: Vec<BundleSpec> = self
             .w
             .bundles
@@ -113,41 +167,64 @@ impl Ctx {
         self.build(&bundles, mode, name)
     }
 
-    fn build(&mut self, bundles: &[BundleSpec], mode: BuildMode, name: &str) -> Result<()> {
+    fn build(&mut self, bundles: &[BundleSpec], mode: BuildMode, name: &str) -> Result<bool> {
+        let ctrl = self.opts.control();
         let store = &mut self.store;
-        let (outs, ph) = measure::phase(&self.root, Some(&self.probe), &self.txns, name, || {
+        let res = measure::phase_controlled(&self.root, Some(&self.probe), &self.txns, name, ctrl, || {
             let mut outs = Vec::new();
+            let mut per_bundle = Vec::new();
             let (mut keys, mut changed, mut recomputed) = (0u64, 0u64, 0u64);
             crate::compile::take_special_us();
             for b in bundles {
+                crate::progress::set_stage(format!("bundle={}", b.id), "keys");
+                crate::progress::checkpoint()?;
+                let s0 = StoreStats::snapshot();
+                let t = Instant::now();
                 let o = store.build(b, mode).with_context(|| format!("build {}", b.id))?;
+                let elapsed_ms = t.elapsed().as_millis() as u64;
+                let s_delta = StoreStats::snapshot().since(s0);
                 keys += o.keys;
                 changed += o.changed;
                 recomputed += o.recomputed;
-                outs.push((b.id.clone(), o));
+                per_bundle.push(json!({
+                    "bundle": b.id,
+                    "elapsed_ms": elapsed_ms,
+                    "keys": o.keys,
+                    "changed": o.changed,
+                    "recomputed": o.recomputed,
+                    "pruned": o.pruned,
+                    "store_stats": s_delta,
+                }));
+                outs.push((b.id.clone(), elapsed_ms, o));
             }
             let special_ms = crate::compile::take_special_us() / 1000;
             let detail = json!({
                 "bundles": bundles.len(), "keys": keys, "changed": changed, "recomputed": recomputed,
-                "special_ms": special_ms,
+                "special_ms": special_ms, "per_bundle": per_bundle,
             });
             Ok((outs, detail))
         })?;
-        for (b, o) in outs {
-            self.heads.entry(b.clone()).or_default().push(o.head_id.clone());
-            self.builds.push(json!({ "bundle": b, "phase": name, "out": o }));
+        if let Some(outs) = res.value {
+            for (b, elapsed_ms, o) in outs {
+                self.heads.entry(b.clone()).or_default().push(o.head_id.clone());
+                self.builds
+                    .push(json!({ "bundle": b, "phase": name, "elapsed_ms": elapsed_ms, "out": o }));
+            }
         }
-        self.phases.push(ph);
-        Ok(())
+        self.record_phase(name, res.phase, res.timed_out);
+        Ok(!res.timed_out)
     }
 
-    fn simple(&mut self, name: &str, f: impl FnOnce(&mut dyn Store) -> Result<Value>) -> Result<()> {
+    fn simple(&mut self, name: &str, f: impl FnOnce(&mut dyn Store) -> Result<Value>) -> Result<bool> {
+        let ctrl = self.opts.control();
         let store = &mut self.store;
-        let ((), ph) = measure::phase(&self.root, Some(&self.probe), &self.txns, name, || {
+        let res = measure::phase_controlled(&self.root, Some(&self.probe), &self.txns, name, ctrl, || {
+            crate::progress::set_stage(name, "items");
+            crate::progress::checkpoint()?;
             Ok(((), f(store.as_mut())?))
         })?;
-        self.phases.push(ph);
-        Ok(())
+        self.record_phase(name, res.phase, res.timed_out);
+        Ok(!res.timed_out)
     }
 
     fn digests(&mut self) -> Result<Value> {
@@ -278,6 +355,7 @@ fn queries(ctx: &mut Ctx) -> Result<(BTreeMap<String, Dist>, Value)> {
     // Explanations: at the newest version, then at the first (history), each pass twice.
     for (label, pick_first) in [("head", false), ("history", true)] {
         for pass in ["first", "again"] {
+            crate::progress::set_stage(format!("explain_{label}_{pass}"), "queries");
             let (mut names, mut ips) = (Vec::new(), Vec::new());
             let (mut rows, mut unavailable) = (0u64, 0u64);
             for b in &bundles {
@@ -287,7 +365,9 @@ fn queries(ctx: &mut Ctx) -> Result<(BTreeMap<String, Dist>, Value)> {
                 let head = if pick_first { heads.first() } else { heads.last() };
                 let Some(head) = head.cloned() else { continue };
                 for n in &q.names {
+                    crate::progress::checkpoint()?;
                     let a = timed(&mut names, || ctx.store.attribute_name(b, &head, n))?;
+                    crate::progress::add_units(1);
                     rows += a.rows.len() as u64;
                     unavailable += u64::from(!a.available);
                     let enc = serde_json::to_string(&a)?;
@@ -295,7 +375,9 @@ fn queries(ctx: &mut Ctx) -> Result<(BTreeMap<String, Dist>, Value)> {
                     h_non_search.update(enc.as_bytes());
                 }
                 for ip in &q.ips {
+                    crate::progress::checkpoint()?;
                     let a = timed(&mut ips, || ctx.store.attribute_ip(b, &head, *ip))?;
+                    crate::progress::add_units(1);
                     rows += a.rows.len() as u64;
                     let enc = serde_json::to_string(&a)?;
                     h.update(enc.as_bytes());
@@ -312,9 +394,12 @@ fn queries(ctx: &mut Ctx) -> Result<(BTreeMap<String, Dist>, Value)> {
     let (mut pages, mut searches, mut exports) = (Vec::new(), Vec::new(), Vec::new());
     let mut export_detail = Vec::new();
     for f in &q.feeds {
+        crate::progress::set_stage(format!("browse={f}"), "ops");
         let mut after = 0u64;
         for _ in 0..10 {
+            crate::progress::checkpoint()?;
             let rows = timed(&mut pages, || ctx.store.browse(f, Browse::After(after), 100))?;
+            crate::progress::add_units(1);
             let enc = serde_json::to_string(&rows)?;
             h.update(enc.as_bytes());
             h_non_search.update(enc.as_bytes());
@@ -324,7 +409,9 @@ fn queries(ctx: &mut Ctx) -> Result<(BTreeMap<String, Dist>, Value)> {
             }
         }
         for term in &q.terms {
+            crate::progress::checkpoint()?;
             let rows = timed(&mut searches, || ctx.store.browse(f, Browse::Search(term), 100))?;
+            crate::progress::add_units(1);
             let needle = term.to_ascii_lowercase();
             let mut seen_ids = std::collections::HashSet::with_capacity(rows.len());
             if rows.len() > 100 {
@@ -353,7 +440,9 @@ fn queries(ctx: &mut Ctx) -> Result<(BTreeMap<String, Dist>, Value)> {
             h: blake3::Hasher::new(),
             n: 0,
         };
+        crate::progress::checkpoint()?;
         let n = timed(&mut exports, || ctx.store.export(f, &mut hw))?;
+        crate::progress::add_units(1);
         let id = hw.h.finalize().to_hex().to_string();
         h.update(id.as_bytes());
         h_non_search.update(id.as_bytes());
@@ -386,7 +475,37 @@ fn queries(ctx: &mut Ctx) -> Result<(BTreeMap<String, Dist>, Value)> {
     Ok((lat, Value::Object(detail)))
 }
 
-fn write_result(ctx: &mut Ctx, layout: &str, out: &Path, extra: Value) -> Result<()> {
+fn planned_phases(revs: usize, stop_after: Option<&str>) -> Result<Vec<String>> {
+    let mut planned = vec![
+        "import".to_string(),
+        "build-fresh".to_string(),
+        "settle".to_string(),
+    ];
+    for rev in 1..=revs {
+        planned.push(format!("update-{rev}"));
+        planned.push(format!("build-{rev}"));
+    }
+    planned.push("queries".to_string());
+    planned.push("build-full".to_string());
+    planned.push("retain".to_string());
+    planned.push("maintain".to_string());
+    if let Some(stop) = stop_after {
+        let Some(pos) = planned.iter().position(|p| p == stop) else {
+            bail!("unknown --stop-after phase {stop:?} (expected one of {planned:?})");
+        };
+        planned.truncate(pos + 1);
+    }
+    Ok(planned)
+}
+
+fn write_result(
+    ctx: &mut Ctx,
+    layout: &str,
+    out: &Path,
+    status: &str,
+    omitted_phases: &[String],
+    extra: Value,
+) -> Result<()> {
     let stats = ctx.store.stats()?;
     let v = json!({
         "layout": layout,
@@ -394,6 +513,10 @@ fn write_result(ctx: &mut Ctx, layout: &str, out: &Path, extra: Value) -> Result
         "workload_description": ctx.w.description,
         "source_bytes": ctx.w.source_bytes,
         "revisions": ctx.w.revisions,
+        "status": status,
+        "completed_phases": ctx.completed_phases,
+        "timed_out_phase": ctx.timed_out_phase,
+        "omitted_phases": omitted_phases,
         "host": measure::host(&ctx.root),
         "phases": ctx.phases,
         "heads": ctx.heads,
@@ -415,7 +538,32 @@ pub fn run(args: &Args) -> Result<()> {
     let root = args.path("dir")?;
     let out = args.path("out")?;
     let stop = args.opt("stop-after").map(str::to_string);
-    let mut ctx = Ctx::open(&layout, &root, &wdir, StoreMode::Fresh)?;
+    let phase_timeout = args
+        .opt("phase-timeout-secs")
+        .map(|v| v.parse::<u64>().context("--phase-timeout-secs"))
+        .transpose()?
+        .map(Duration::from_secs);
+    let run_deadline = args
+        .opt("timeout-secs")
+        .map(|v| v.parse::<u64>().context("--timeout-secs"))
+        .transpose()?
+        .map(|s| Instant::now() + Duration::from_secs(s));
+    let progress_every = args
+        .opt("progress-secs")
+        .map(|v| v.parse::<u64>().context("--progress-secs"))
+        .transpose()?
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs);
+    let opts = RunOpts {
+        probe: !args.flag("no-probe"),
+        phase_timeout,
+        run_deadline,
+        progress_every,
+        allow_partial: args.flag("allow-partial"),
+    };
+    let mut ctx = Ctx::open(&layout, &root, &wdir, StoreMode::Fresh, opts)?;
+    let revs = ctx.w.revisions.len();
+    let planned = planned_phases(revs, stop.as_deref())?;
     eprintln!("{layout} on {} ({})", ctx.w.name, root.display());
     let total = Instant::now();
     let mut extra = serde_json::Map::new();
@@ -436,40 +584,119 @@ pub fn run(args: &Args) -> Result<()> {
         ),
     );
     extra.insert("sql_chunk_rows".into(), json!(crate::control::chunk_rows()));
-    let stop_here = |name: &str| stop.as_deref() == Some(name);
-    let revs = ctx.w.revisions.len();
+    extra.insert("probe_enabled".into(), json!(ctx.opts.probe));
 
-    ctx.ingest_rev(0, "import")?;
-    if !stop_here("import") {
-        ctx.build_rev(0, BuildMode::Fresh, "build-fresh")?;
-    }
-    if !stop_here("import") && !stop_here("build-fresh") {
-        ctx.simple("settle", |s| s.maintain())?;
-        extra.insert("feeds_after_import".into(), ctx.digests()?);
-    }
-    if stop.is_none() {
-        for rev in 1..=revs {
-            ctx.ingest_rev(rev, &format!("update-{rev}"))?;
-            ctx.build_rev(rev, BuildMode::Incremental, &format!("build-{rev}"))?;
+    let mut aborted = false;
+    for ph_name in &planned {
+        let ok = match ph_name.as_str() {
+            "import" => ctx.ingest_rev(0, "import")?,
+            "build-fresh" => ctx.build_rev(0, BuildMode::Fresh, "build-fresh")?,
+            "settle" => {
+                let ok = ctx.simple("settle", |s| s.maintain())?;
+                if ok {
+                    extra.insert("feeds_after_import".into(), ctx.digests()?);
+                }
+                ok
+            }
+            "queries" => {
+                extra.insert("feeds_final".into(), ctx.digests()?);
+                let ctrl = ctx.opts.control();
+                let _scope = crate::progress::enter(
+                    "queries",
+                    ctrl.phase_deadline,
+                    ctrl.run_deadline,
+                    ctrl.progress_every,
+                );
+                let r = queries(&mut ctx);
+                drop(_scope);
+                match r {
+                    Ok((lat, detail)) => {
+                        if let Err(err) =
+                            crate::progress::check_deadlines(ctrl.phase_deadline, ctrl.run_deadline)
+                        {
+                            extra.insert("queries_timeout".into(), json!(err.to_string()));
+                            ctx.timed_out_phase = Some("queries".to_string());
+                            false
+                        } else {
+                            extra.insert("latency".into(), serde_json::to_value(&lat)?);
+                            extra.insert("queries".into(), detail);
+                            ctx.completed_phases.push("queries".to_string());
+                            true
+                        }
+                    }
+                    Err(err) if crate::progress::is_timeout(&err) => {
+                        extra.insert("queries_timeout".into(), json!(err.to_string()));
+                        ctx.timed_out_phase = Some("queries".to_string());
+                        false
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            "build-full" => {
+                let first: Vec<BundleSpec> = ctx.w.bundles.iter().take(1).cloned().collect();
+                ctx.build(&first, BuildMode::Full, "build-full")?
+            }
+            "retain" => {
+                let bundles = ctx.w.bundles.clone();
+                ctx.simple("retain", |s| s.retain(&bundles, 2))?
+            }
+            "maintain" => {
+                let ok = ctx.simple("maintain", |s| s.maintain())?;
+                if ok {
+                    extra.insert("feeds_after_retention".into(), ctx.digests()?);
+                }
+                ok
+            }
+            other => {
+                if let Some(n) = other.strip_prefix("update-") {
+                    let rev: usize = n.parse()?;
+                    ctx.ingest_rev(rev, other)?
+                } else if let Some(n) = other.strip_prefix("build-") {
+                    let rev: usize = n.parse()?;
+                    ctx.build_rev(rev, BuildMode::Incremental, other)?
+                } else {
+                    bail!("unexpected phase {other:?}");
+                }
+            }
+        };
+        if !ok {
+            aborted = true;
+            break;
         }
-        extra.insert("feeds_final".into(), ctx.digests()?);
-        let (lat, detail) = queries(&mut ctx)?;
-        extra.insert("latency".into(), serde_json::to_value(&lat)?);
-        extra.insert("queries".into(), detail);
-        let first: Vec<BundleSpec> = ctx.w.bundles.iter().take(1).cloned().collect();
-        ctx.build(&first, BuildMode::Full, "build-full")?;
-        let bundles = ctx.w.bundles.clone();
-        ctx.simple("retain", |s| s.retain(&bundles, 2))?;
-        ctx.simple("maintain", |s| s.maintain())?;
-        extra.insert("feeds_after_retention".into(), ctx.digests()?);
     }
+
+    let omitted_phases: Vec<String> = if let Some(to) = &ctx.timed_out_phase {
+        planned.iter().skip_while(|p| *p != to).skip(1).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let status = if aborted {
+        "timed_out"
+    } else if stop.is_some() {
+        "stopped_early"
+    } else {
+        "completed"
+    };
     extra.insert("total_ms".into(), json!(total.elapsed().as_millis() as u64));
-    write_result(&mut ctx, &layout, &out, Value::Object(extra))?;
+    write_result(
+        &mut ctx,
+        &layout,
+        &out,
+        status,
+        &omitted_phases,
+        Value::Object(extra),
+    )?;
     eprintln!(
-        "{layout}: done in {:.1}s → {}",
+        "{layout}: {status} in {:.1}s → {}",
         total.elapsed().as_secs_f64(),
         out.display()
     );
+    if aborted && !ctx.opts.allow_partial {
+        bail!(
+            "{layout} timed out in phase {}",
+            ctx.timed_out_phase.as_deref().unwrap_or("?")
+        );
+    }
     Ok(())
 }
 
@@ -502,12 +729,16 @@ pub fn step(args: &Args) -> Result<()> {
     } else {
         StoreMode::Existing
     };
-    let mut ctx = Ctx::open(&layout, &root, &wdir, mode)?;
+    let mut ctx = Ctx::open(&layout, &root, &wdir, mode, RunOpts::default())?;
     let t = Instant::now();
     let mut out = serde_json::Map::new();
     match what {
-        "ingest" => ctx.ingest_rev(rev, "ingest")?,
-        "build" => ctx.build_rev(rev, BuildMode::Incremental, "build")?,
+        "ingest" => {
+            ctx.ingest_rev(rev, "ingest")?;
+        }
+        "build" => {
+            ctx.build_rev(rev, BuildMode::Incremental, "build")?;
+        }
         "recover" => {
             let r = ctx.store.recover()?;
             out.insert("recover".into(), r);

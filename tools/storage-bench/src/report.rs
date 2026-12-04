@@ -122,9 +122,53 @@ fn answers(r: &Value) -> serde_json::Map<String, Value> {
     ] {
         obj.insert(field.into(), queries[field].clone());
     }
-    obj.insert("ingests".into(), r["ingests"].clone());
+    let ingests: Vec<Value> = r["ingests"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|i| serde_json::json!([i["feed"], i["out"]]))
+                .collect()
+        })
+        .unwrap_or_default();
+    obj.insert("ingests".into(), Value::Array(ingests));
     obj.insert("builds".into(), Value::Array(builds));
     obj
+}
+
+/// Completion status of a run report (legacy reports without `status` default to `"completed"`).
+fn report_status(r: &Value) -> &str {
+    r.get("status").and_then(Value::as_str).unwrap_or("completed")
+}
+
+/// Reports that did not complete every phase (timed out, stopped early, or contain a non-completed
+/// phase).
+fn incomplete_reports(runs: &[&Value]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for &run in runs {
+        let layout = run["layout"].as_str().unwrap_or("?").to_string();
+        let st = report_status(run);
+        if st != "completed" {
+            let phase_note = run
+                .get("timed_out_phase")
+                .and_then(Value::as_str)
+                .map(|p| format!(" (timed_out_phase={p})"))
+                .unwrap_or_default();
+            out.push((layout, format!("status={st}{phase_note}")));
+            continue;
+        }
+        if let Some(phases) = run["phases"].as_array()
+            && let Some(bad) = phases.iter().find(|p| {
+                p.get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s != "completed")
+            })
+        {
+            let pname = bad["name"].as_str().unwrap_or("?");
+            let pst = bad["status"].as_str().unwrap_or("?");
+            out.push((layout, format!("phase {pname} has status={pst}")));
+        }
+    }
+    out
 }
 
 /// Compare each measure with the first compatible result that supplies it.
@@ -173,18 +217,26 @@ pub fn compare(files: &[String]) -> Result<()> {
             "Sources of the first revision: {src:.2} MiB. Results: {}.\n",
             rs.len()
         );
-        // 1. The layouts must agree.
+        // 1. Every input report must be complete, and the layouts must agree.
+        let incomplete = incomplete_reports(rs);
+        for (layout, reason) in &incomplete {
+            failed = true;
+            println!("**INCOMPLETE** report for `{layout}`: {reason}");
+        }
         let differences = mismatches(rs);
-        if differences.is_empty() {
+        if differences.is_empty() && incomplete.is_empty() {
             println!(
                 "Verified heads, feed digests, ingest and build counts, exports and explanation counts across {} results. Ordered query digests agree within each search order. Reports with split digests also agree on explanations, unfiltered browse, search counts and complete search results.\n",
                 rs.len()
             );
         } else {
-            failed = true;
-            for (field, layout, first) in differences {
-                println!("**MISMATCH** in `{field}`: {layout} differs from {first}");
+            if !differences.is_empty() {
+                failed = true;
+                for (field, layout, first) in differences {
+                    println!("**MISMATCH** in `{field}`: {layout} differs from {first}");
+                }
             }
+            println!();
         }
         let layouts: Vec<&str> = LAYOUTS
             .iter()
@@ -523,5 +575,49 @@ mod tests {
         let mut second_core = core.clone();
         second_core["extra"]["queries"]["answers_blake3"] = json!("wrong");
         assert_eq!(mismatches(&[&legacy, &core, &by_id, &second_core]).len(), 1);
+    }
+
+    #[test]
+    fn compare_rejects_partial_reports_and_strips_ingest_elapsed_ms() {
+        let legacy = json!({
+            "layout": "segments-z",
+            "ingests": [{"feed": "f0", "out": {"run": 1, "staged": 10, "added": 10, "removed": 0, "dropped": 0, "open": 10}}],
+            "phases": [{"name": "import", "elapsed_ms": 10}],
+            "extra": {"queries": {"answers_blake3": "x"}}
+        });
+        let modern = json!({
+            "layout": "core",
+            "status": "completed",
+            "ingests": [{"feed": "f0", "elapsed_ms": 999, "out": {"run": 1, "staged": 10, "added": 10, "removed": 0, "dropped": 0, "open": 10}}],
+            "phases": [{"name": "import", "status": "completed", "elapsed_ms": 10}],
+            "extra": {"queries": {"answers_blake3": "x"}}
+        });
+        assert!(incomplete_reports(&[&legacy, &modern]).is_empty());
+        assert!(mismatches(&[&legacy, &modern]).is_empty());
+
+        let timed_out = json!({
+            "layout": "core",
+            "status": "timed_out",
+            "timed_out_phase": "build-2",
+            "phases": [{"name": "build-2", "status": "timed_out"}],
+            "extra": {"queries": {"answers_blake3": "x"}}
+        });
+        assert_eq!(incomplete_reports(&[&modern, &timed_out]).len(), 1);
+
+        let stopped = json!({
+            "layout": "core",
+            "status": "stopped_early",
+            "phases": [{"name": "import", "status": "completed"}],
+            "extra": {"queries": {"answers_blake3": "x"}}
+        });
+        assert_eq!(incomplete_reports(&[&modern, &stopped]).len(), 1);
+
+        let phase_bad = json!({
+            "layout": "core",
+            "status": "completed",
+            "phases": [{"name": "build-2", "status": "timed_out"}],
+            "extra": {"queries": {"answers_blake3": "x"}}
+        });
+        assert_eq!(incomplete_reports(&[&phase_bad]).len(), 1);
     }
 }

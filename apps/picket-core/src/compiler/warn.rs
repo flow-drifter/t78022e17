@@ -64,6 +64,7 @@ use super::source::View;
 use super::spec::{self, Runs, Spec};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::{BundlePurpose, Model};
+use crate::entries::seg::OrderedEntries;
 use crate::entries::{self, Entries, EntrySource, KeyCursor, KeyFilter};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
 use crate::state::SharedState;
@@ -605,6 +606,7 @@ pub struct WarnCheck {
     ip_too: bool,
     ip_at: IpAt,
     model: Arc<Model>,
+    ordered: Option<OrderedEntries>,
 }
 
 impl WarnCheck {
@@ -633,6 +635,7 @@ impl WarnCheck {
             ip_too: ctx.touched.ip || ctx.mode != super::build::Mode::Incremental,
             ip_at: IpAt::START,
             model: Arc::new(model),
+            ordered: None,
         }))
     }
 }
@@ -687,7 +690,8 @@ pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Res
         let cursor = w.cursor.clone();
         let keyset = state.keys.clone();
         let fresh = ctx.mode == super::build::Mode::Fresh;
-        let (ops, last) = state
+        let ordered_in = w.ordered.take();
+        let (ops, last, ordered_back) = state
             .db
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
@@ -695,20 +699,32 @@ pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Res
                     .build(c, &bundle, fresh)
                     .changed_after(&cursor, KEYS_PER_STEP)?;
                 let mut ops = Vec::new();
-                let src = entries.open(c);
-                for k in &keys {
-                    check_key(c, &src, &view, &matchers, &warn, k, &mut ops)?;
+                let mut ordered = ordered_in;
+                if !keys.is_empty() {
+                    let ord = match &mut ordered {
+                        Some(o) => o,
+                        None => ordered.insert(view.open_ordered()?),
+                    };
+                    for k in &keys {
+                        check_key_ordered(c, ord, &view, &matchers, &warn, k, &mut ops)?;
+                    }
                 }
                 let last = (keys.len() >= KEYS_PER_STEP)
                     .then(|| keys.last().cloned())
                     .flatten();
-                Ok::<_, anyhow::Error>((ops, last))
+                Ok::<_, anyhow::Error>((ops, last, ordered))
             })
             .await?;
         apply_ops_at(state, ops, Some(ctx.generation)).await?;
         match last {
-            Some(k) => w.cursor = k,
-            None => w.keys_done = true,
+            Some(k) => {
+                w.cursor = k;
+                w.ordered = ordered_back;
+            }
+            None => {
+                w.keys_done = true;
+                w.ordered = None;
+            }
         }
         let done = w.keys_done && (!w.ip_too || no_ips);
         if done {
@@ -1009,10 +1025,10 @@ async fn apply_ops_at(state: &SharedState, ops: Vec<WarnOp>, generation: Option<
     Ok(())
 }
 
-/// One block key against the matchers.
-fn check_key(
+/// One block key against the matchers, using a persistent [`OrderedEntries`] reader.
+fn check_key_ordered(
     c: &Connection,
-    src: &impl crate::entries::EntrySource,
+    src: &mut OrderedEntries,
     view: &View<'_>,
     matchers: &BTreeMap<String, Option<Matcher>>,
     warn: &BTreeMap<String, BTreeSet<String>>,
@@ -1020,7 +1036,7 @@ fn check_key(
     ops: &mut Vec<WarnOp>,
 ) -> Result<()> {
     let mut bad = 0u64;
-    let rows = view.key_rules_from(src, key, &mut bad)?;
+    let rows = view.key_rules_ordered(src, key, &mut bad)?;
     // Feeds listing the key with a block (not an exception).
     let mut listing: BTreeMap<String, &super::source::Row> = BTreeMap::new();
     for r in &rows {
@@ -1530,6 +1546,8 @@ pub struct RecheckJob {
     outcome: Option<Checked>,
     /// The block bundle being checked: its spec and snapshot.
     block: Option<(Spec, entries::Snapshot)>,
+    /// Persistent ordered reader reused across `RStage::Keyed` steps for the active block bundle.
+    keyed_src: Option<OrderedEntries>,
 }
 
 impl RecheckJob {
@@ -1550,6 +1568,7 @@ impl RecheckJob {
             matcher: None,
             outcome: None,
             block: None,
+            keyed_src: None,
         }
     }
 
@@ -1584,6 +1603,7 @@ impl RecheckJob {
     /// The stage after block bundle `b` of matcher `m`.
     fn next_block(&mut self, m: usize, b: usize) -> RStage {
         self.block = None;
+        self.keyed_src = None;
         if self.ids.get(m).is_some_and(|(_, bs)| b + 1 < bs.len()) {
             RStage::Keyed {
                 m,
@@ -1688,39 +1708,62 @@ impl RecheckJob {
                 let matcher = self.matcher.clone().ok_or_else(|| anyhow!("no matcher"))?;
                 let model = self.model()?;
                 let entries = self.state.entries.clone();
-                let (ops, next) = self
+                let ordered_in = self.keyed_src.take();
+                let (ops, next, ordered_back) = self
                     .state
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
+                        let mut ordered = match ordered_in {
+                            Some(o) => o,
+                            None => view.open_ordered()?,
+                        };
                         let (warn, _) = concerned(&model, &block);
                         let mut ops = Vec::new();
                         let mut checked = 0usize;
                         let (mut after, mut below) = (after, below);
                         loop {
                             if checked >= KEYS_PER_STEP {
-                                return Ok::<_, anyhow::Error>((ops, Some((after, below))));
+                                return Ok::<_, anyhow::Error>((ops, Some((after, below)), ordered));
                             }
                             if let Some(cursor) = below.take() {
                                 // Every descendant of a subdomain rule, a page at a time (CP9).
-                                let (page, next) = super::source::descendants_page(
-                                    c,
+                                let (page, next) = super::source::descendants_page_ordered(
+                                    &mut ordered,
                                     &view,
                                     &after,
                                     &cursor,
                                     KEYS_PER_STEP,
                                 )?;
                                 for d in &page {
-                                    check_key_one(c, &view, &block, &matcher, &warn, d, &mut ops)?;
+                                    check_key_one_ordered(
+                                        c,
+                                        &mut ordered,
+                                        &view,
+                                        &block,
+                                        &matcher,
+                                        &warn,
+                                        d,
+                                        &mut ops,
+                                    )?;
                                 }
                                 checked += page.len();
                                 below = next;
                                 continue;
                             }
                             let Some((k, f)) = matcher.keyed_after(&after) else {
-                                return Ok((ops, None));
+                                return Ok((ops, None, ordered));
                             };
-                            check_key_one(c, &view, &block, &matcher, &warn, k, &mut ops)?;
+                            check_key_one_ordered(
+                                c,
+                                &mut ordered,
+                                &view,
+                                &block,
+                                &matcher,
+                                &warn,
+                                k,
+                                &mut ops,
+                            )?;
                             checked += 1;
                             after = k.clone();
                             if !f.subs().is_empty() {
@@ -1737,7 +1780,10 @@ impl RecheckJob {
                 )
                 .await?;
                 match next {
-                    Some((after, below)) => RStage::Keyed { m, b, after, below },
+                    Some((after, below)) => {
+                        self.keyed_src = Some(ordered_back);
+                        RStage::Keyed { m, b, after, below }
+                    }
                     None if matcher_has_patterns(&self.matcher) => RStage::Patterns {
                         m,
                         b,
@@ -1950,6 +1996,7 @@ impl RecheckJob {
         self.matcher = None;
         self.outcome = None;
         self.block = None;
+        self.keyed_src = None;
         if m + 1 < self.ids.len() {
             RStage::Load { m: m + 1 }
         } else {
@@ -2207,7 +2254,50 @@ fn holds(
     })
 }
 
-/// [`check_key`] against one matcher (holds only).
+/// [`check_key_ordered`] against one matcher (holds only), using a persistent [`OrderedEntries`]
+/// reader.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "re-check step's connection, persistent reader, view, bundle, matcher and ops"
+)]
+fn check_key_one_ordered(
+    c: &Connection,
+    src: &mut OrderedEntries,
+    view: &View<'_>,
+    bundle: &str,
+    m: &Matcher,
+    warn: &BTreeMap<String, BTreeSet<String>>,
+    key: &str,
+    ops: &mut Vec<WarnOp>,
+) -> Result<()> {
+    let hit = m.matches_key(key);
+    let Some(by_feed) = hit else { return Ok(()) };
+    let mut bad = 0u64;
+    let rows = view.key_rules_ordered(src, key, &mut bad)?;
+    let value = reverse_dotted(key);
+    let mut seen = BTreeSet::new();
+    for r in &rows {
+        if r.rule.is_badfilter() || r.rule.is_exception() || !seen.insert(r.feed.clone()) {
+            continue;
+        }
+        if m.kind == "warn" && !warn.get(&m.bundle).is_some_and(|fs| fs.contains(&r.feed)) {
+            continue;
+        }
+        let raw = view.raw_of(c, r)?.map(|x| x.0).unwrap_or_default();
+        ops.push(WarnOp::Hold {
+            kind: m.kind,
+            by_bundle: m.bundle.clone(),
+            by_feed: by_feed.clone(),
+            value: value.clone(),
+            feed: r.feed.clone(),
+            raw,
+            bundle: bundle.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// [`check_key_ordered`] against one matcher (holds only).
 fn check_key_one(
     c: &Connection,
     view: &View<'_>,

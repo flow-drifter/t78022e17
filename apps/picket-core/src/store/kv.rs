@@ -24,6 +24,7 @@
 //! footer and block index in memory, its filter loaded on first use, a few decoded blocks kept
 //! for point reads, everything else read on demand.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,7 +33,33 @@ use super::codec::{self, Reader, put_bytes, put_var};
 use super::filter::{self, Filter};
 use super::fs::{self, FileRead, FileWrite, FsRef};
 use super::sort::{SpoolWriter, temp_name};
+use super::stats;
 use super::{Result, StoreError, corrupt, misuse};
+
+const KV_RAW_SCRATCH_RETAIN_CAP: usize = 256 << 10;
+
+thread_local! {
+    /// Reusable compressed-read buffer for single-`pread` key-set block reads.
+    static KV_RAW_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_raw_scratch<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    KV_RAW_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            let out = f(&mut buf);
+            if buf.capacity() > KV_RAW_SCRATCH_RETAIN_CAP {
+                *buf = Vec::new();
+            } else {
+                buf.clear();
+            }
+            out
+        }
+        Err(_) => {
+            let mut buf = Vec::new();
+            f(&mut buf)
+        }
+    })
+}
 
 const MAGIC: &[u8; 8] = b"PKKV0001";
 /// Record bytes a block holds before it is cut.
@@ -679,6 +706,11 @@ impl KvFile {
         &self.meta
     }
 
+    #[cfg(test)]
+    pub(crate) fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -722,25 +754,33 @@ impl KvFile {
                 let hit = c.remove(i);
                 let block = hit.1.clone();
                 c.push(hit);
+                stats::inc_kv_block_cache_hit();
                 return Ok(block);
             }
         }
+        stats::inc_kv_block_cache_miss();
         let Some(b) = self.index.get(n) else {
             return corrupt("block past the index");
         };
-        let mut head = [0u8; 4];
-        self.file.read_at(b.off, &mut head)?;
-        if u32::from_le_bytes(head) != b.len {
-            return corrupt("unit length differs from the index");
+        let Ok(len_usize) = usize::try_from(b.len) else {
+            return corrupt("part length out of range");
+        };
+        if len_usize > codec::MAX_PART {
+            return corrupt("part length out of range");
         }
-        let (mut raw, mut payload) = (Vec::new(), Vec::new());
-        read_part(
-            self.file.as_ref(),
-            b.off + UNIT_HEAD,
-            u64::from(b.len),
-            &mut raw,
-            &mut payload,
-        )?;
+        let Some(total) = len_usize.checked_add(4) else {
+            return corrupt("part length out of range");
+        };
+        let mut payload = Vec::new();
+        with_raw_scratch(|raw| -> Result<()> {
+            fs::read_exact_at(self.file.as_ref(), b.off, total, raw)?;
+            let head = <[u8; 4]>::try_from(&raw[..4]).or_else(|_| corrupt("short unit header"))?;
+            if u32::from_le_bytes(head) != b.len {
+                return corrupt("unit length differs from the index");
+            }
+            codec::unpack(&raw[4..], &mut payload)
+        })?;
+        stats::inc_kv_block_read();
         let mut r = Reader::new(&payload);
         if r.u8()? != UNIT_BLOCK || r.var()? != u64::from(b.records) {
             return corrupt("block differs from the index");
@@ -770,12 +810,17 @@ impl KvFile {
         self.index.partition_point(|b| &*b.first <= key).checked_sub(1)
     }
 
-    /// What the file says of `key`: `None` when it has no record of it, `Some(None)` for a
-    /// tombstone, else its value.
-    pub fn get(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
-        if self.meta.records == 0 || !self.filter()?.may_contain(filter::key_hash(key)) {
+    /// What the file says of `key` with precomputed filter hash `hash`: `None` when it has no
+    /// record of it, `Some(None)` for a tombstone, else its value.
+    pub fn get_hashed(&self, key: &[u8], hash: u64) -> Result<Option<Option<Vec<u8>>>> {
+        if self.meta.records == 0 {
             return Ok(None);
         }
+        stats::inc_filter_probe();
+        if !self.filter()?.may_contain(hash) {
+            return Ok(None);
+        }
+        stats::inc_filter_hit();
         let Some(n) = self.block_of(key) else {
             return Ok(None);
         };
@@ -785,6 +830,17 @@ impl KvFile {
             return Ok(Some(b.value(i).map(<[u8]>::to_vec)));
         }
         Ok(None)
+    }
+
+    /// What the file says of `key`: `None` when it has no record of it, `Some(None)` for a
+    /// tombstone, else its value.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+        self.get_hashed(key, filter::key_hash(key))
+    }
+
+    /// The file's key filter (alias for [`Self::filter`]).
+    pub fn key_filter(&self) -> Result<Arc<Filter>> {
+        self.filter()
     }
 
     /// A cursor before the first record.

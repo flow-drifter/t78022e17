@@ -1,0 +1,936 @@
+//! Production compiler benchmark driver (`storage-bench prod-build`): drives the real
+//! `picket_core::run::open_headless`, `IngestJob`, and `BuildJob` step-by-step against any
+//! generated or HaGeZi workload, recording per-subphase timings, `StoreStats` deltas, memory/disk,
+//! and full canonical key/tier/run + `answers_digest` parity verification between incremental and
+//! full builds.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use picket_bundle::Head;
+use picket_bundle::head::RICH;
+use picket_bundle::rich::RichSegment;
+use picket_bundle::value::Value as BundleValue;
+use picket_core::blobs;
+use picket_core::compiler::build::BuildJob;
+use picket_core::config::Actor;
+use picket_core::config::model::EntityKind;
+use picket_core::config::store::Op;
+use picket_core::feeds::JobGuard;
+use picket_core::feeds::ingest::{DownloadInput, IngestJob, Work};
+use picket_core::instance::{self, InitOptions};
+use picket_core::run::{StartOptions, open_headless};
+use picket_core::scheduler::{HeavyJob, Step};
+use picket_core::state::SharedState;
+use picket_core::store::stats::StoreStats;
+use picket_rules::compile::Part;
+use rusqlite::OptionalExtension;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::Args;
+use crate::measure::{self, Phase, PhaseControl, TxnLog};
+use crate::model::{BundleSpec, FeedFormat, run_time_us};
+use crate::workload::{Workload, rev_path};
+
+/// Zero-byte sentinel file created inside a `prod-build` scratch directory so we never wipe a
+/// live Core instance or an unrelated non-empty directory.
+pub const PROD_SENTINEL: &str = ".picket-storage-bench";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CanonicalDigest {
+    pub head_id: String,
+    pub answers_digest: String,
+    pub keys_count: u64,
+    pub keys_digest: String,
+    pub runs_count: u64,
+    pub runs_digest: String,
+}
+
+/// Validates and prepares `root` for a fresh `prod-build` run.
+///
+/// Refuses to modify any non-empty directory that does not contain [`PROD_SENTINEL`] (and
+/// specifically refuses live Core instance directories carrying `.picket-core-instance` or
+/// `.picket-core-init` without the sentinel).
+pub fn prepare_prod_dir(root: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("stat {}", root.display())),
+        Ok(md) => {
+            if !md.is_dir() {
+                bail!("{} exists and is not a directory", root.display());
+            }
+            let entries = std::fs::read_dir(root)
+                .with_context(|| format!("read {}", root.display()))?
+                .collect::<std::io::Result<Vec<_>>>()?;
+            if !entries.is_empty() {
+                let sentinel = entries.iter().find(|e| e.file_name() == PROD_SENTINEL);
+                let sentinel_ok = sentinel
+                    .map(|e| std::fs::symlink_metadata(e.path()))
+                    .transpose()?
+                    .is_some_and(|m| m.is_file() && m.len() == 0);
+                if !sentinel_ok {
+                    if entries
+                        .iter()
+                        .any(|e| e.file_name() == instance::MARKER || e.file_name() == instance::INIT_FILE)
+                    {
+                        bail!(
+                            "refusing to overwrite live Core instance at {}; choose a dedicated scratch directory",
+                            root.display()
+                        );
+                    }
+                    bail!(
+                        "refusing to wipe non-empty directory {} without {PROD_SENTINEL} sentinel",
+                        root.display()
+                    );
+                }
+                for entry in entries {
+                    let p = entry.path();
+                    if entry.file_type()?.is_dir() {
+                        std::fs::remove_dir_all(&p).with_context(|| format!("remove dir {}", p.display()))?;
+                    } else {
+                        std::fs::remove_file(&p).with_context(|| format!("remove file {}", p.display()))?;
+                    }
+                }
+            }
+        }
+    }
+
+    let init_res = instance::init(&InitOptions {
+        data_dir: root.to_path_buf(),
+        web_port: None,
+        web_addresses: None,
+        edge_port: None,
+        lanca_zones: None,
+    });
+    if let Err(err) = init_res {
+        // Restore sentinel if directory is now partially initialized so subsequent retries can clean it.
+        let _ = std::fs::File::create(root.join(PROD_SENTINEL));
+        return Err(anyhow!("instance::init failed: {err}"));
+    }
+    std::fs::File::create_new(root.join(PROD_SENTINEL))
+        .with_context(|| format!("write {PROD_SENTINEL} in {}", root.display()))?;
+    Ok(())
+}
+
+/// Planned phase list for `prod-build`, truncated at `stop_after` when provided.
+pub fn planned_phases(revs: usize, stop_after: Option<&str>) -> Result<Vec<String>> {
+    let mut planned = vec!["import".to_string(), "build-fresh".to_string()];
+    for rev in 1..=revs {
+        planned.push(format!("update-{rev}"));
+        planned.push(format!("build-{rev}"));
+    }
+    planned.push("build-full".to_string());
+    if let Some(stop) = stop_after {
+        let Some(pos) = planned.iter().position(|p| p == stop) else {
+            bail!("unknown --stop-after phase {stop:?} (expected one of {planned:?})");
+        };
+        planned.truncate(pos + 1);
+    }
+    Ok(planned)
+}
+
+fn select_bundles(w: &Workload, filter: Option<&str>) -> Result<Vec<BundleSpec>> {
+    let Some(raw) = filter else {
+        return Ok(w.bundles.clone());
+    };
+    let mut selected = Vec::new();
+    for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(spec) = w.bundles.iter().find(|b| b.id == name) else {
+            let known: Vec<&str> = w.bundles.iter().map(|b| b.id.as_str()).collect();
+            bail!("unknown bundle {name:?} in --bundles (available: {known:?})");
+        };
+        if !selected.iter().any(|b: &BundleSpec| b.id == spec.id) {
+            selected.push(spec.clone());
+        }
+    }
+    if selected.is_empty() {
+        bail!("--bundles must name at least one bundle");
+    }
+    Ok(selected)
+}
+
+fn hash_and_gzip_source(src: &Path, dst: &Path) -> Result<(String, u64)> {
+    use std::io::Write;
+    let mut input = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let out = std::io::BufWriter::with_capacity(
+        64 * 1024,
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .with_context(|| format!("create {}", dst.display()))?,
+    );
+    let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    let res = (|| -> Result<()> {
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            enc.write_all(&buf[..n])?;
+            size += u64::try_from(n)?;
+        }
+        let out = enc.finish()?;
+        let f = out
+            .into_inner()
+            .map_err(|e| anyhow!("gzip flush: {}", e.into_error()))?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok((hasher.finalize().to_hex().to_string(), size))
+}
+
+fn canonical_rich_set(rich: &RichSegment, cache: &mut HashMap<u32, String>, idx: u32) -> Result<String> {
+    if let Some(s) = cache.get(&idx) {
+        return Ok(s.clone());
+    }
+    let rules: Vec<_> = rich.set(idx).iter().filter_map(|&rid| rich.rule(rid)).collect();
+    let encoded = serde_json::to_string(&rules)?;
+    cache.insert(idx, encoded.clone());
+    Ok(encoded)
+}
+
+/// Computes the full canonical digest of `bundle`'s committed head: every `(key, part, flags,
+/// resolved rich set, tier)` from `KeySetView::walk("")`, every `(shard, first, last, flags,
+/// resolved rich set)` from `KeySetView::all_runs()`, plus the head's `answers_digest`.
+fn canonical_digest(state: &SharedState, bundle: &str, head_id: &str) -> Result<CanonicalDigest> {
+    let head_path = blobs::path(&state.data_dir, head_id)?;
+    let head_bytes =
+        std::fs::read(&head_path).with_context(|| format!("read head blob {head_id} for {bundle}"))?;
+    let head = Head::from_bytes(&head_bytes).map_err(|e| anyhow!("parse head {head_id}: {e}"))?;
+    let rich_id = head
+        .segment(RICH)
+        .ok_or_else(|| anyhow!("head {head_id} missing rich.json"))?;
+    let rich_bytes = std::fs::read(blobs::path(&state.data_dir, rich_id)?)
+        .with_context(|| format!("read rich blob {rich_id}"))?;
+    let rich = RichSegment::from_bytes(&rich_bytes).map_err(|e| anyhow!("parse rich.json {rich_id}: {e}"))?;
+    let mut rich_cache: HashMap<u32, String> = HashMap::new();
+
+    let view = state.keys.registry().view(bundle);
+    let mut kw = view
+        .walk("")
+        .map_err(|e| anyhow!("walk keyset for {bundle}: {e}"))?;
+    let mut kh = blake3::Hasher::new();
+    let mut keys_count = 0u64;
+    while let Some((key, rec)) = kw.pull().map_err(|e| anyhow!("pull keyset for {bundle}: {e}"))? {
+        keys_count += 1;
+        kh.update(&(key.len() as u32).to_le_bytes());
+        kh.update(key.as_bytes());
+        let part_byte = match rec.part {
+            Part::Hot => 0u8,
+            Part::Cold => 1u8,
+        };
+        kh.update(&[part_byte]);
+        let val = BundleValue::from_stored(rec.value);
+        kh.update(&val.flags().bits().to_le_bytes());
+        if let Some(ridx) = val.rich_idx() {
+            let rs = canonical_rich_set(&rich, &mut rich_cache, ridx)?;
+            kh.update(&[1]);
+            kh.update(&(rs.len() as u32).to_le_bytes());
+            kh.update(rs.as_bytes());
+        } else {
+            kh.update(&[0]);
+        }
+        match &rec.tier {
+            Some(t) => {
+                kh.update(&[1]);
+                kh.update(&(t.len() as u32).to_le_bytes());
+                kh.update(t.as_bytes());
+            }
+            None => {
+                kh.update(&[0]);
+            }
+        }
+    }
+
+    let mut rw = view
+        .all_runs()
+        .map_err(|e| anyhow!("walk ip runs for {bundle}: {e}"))?;
+    let mut rh = blake3::Hasher::new();
+    let mut runs_count = 0u64;
+    while let Some((shard, run)) = rw.pull().map_err(|e| anyhow!("pull ip run for {bundle}: {e}"))? {
+        runs_count += 1;
+        rh.update(&shard.code().to_le_bytes());
+        rh.update(&run.first.to_be_bytes());
+        rh.update(&run.last.to_be_bytes());
+        rh.update(&run.value.flags().bits().to_le_bytes());
+        if let Some(ridx) = run.value.rich_idx() {
+            let rs = canonical_rich_set(&rich, &mut rich_cache, ridx)?;
+            rh.update(&[1]);
+            rh.update(&(rs.len() as u32).to_le_bytes());
+            rh.update(rs.as_bytes());
+        } else {
+            rh.update(&[0]);
+        }
+    }
+
+    Ok(CanonicalDigest {
+        head_id: head_id.to_string(),
+        answers_digest: head.answers_digest,
+        keys_count,
+        keys_digest: kh.finalize().to_hex().to_string(),
+        runs_count,
+        runs_digest: rh.finalize().to_hex().to_string(),
+    })
+}
+
+async fn setup_entities(state: &SharedState, w: &Workload, bundles: &[BundleSpec]) -> Result<()> {
+    for f in &w.feeds {
+        let fmt = match f.spec.format {
+            FeedFormat::Adblock => "adblock",
+            FeedFormat::Hosts => "hosts",
+            FeedFormat::Plain => "plain",
+        };
+        let mode = if f.spec.aggregate {
+            json!({ "mode": "aggregate", "expire_after": "30d" })
+        } else {
+            json!({ "mode": "replace" })
+        };
+        let body = json!({
+            "id": f.spec.id,
+            "name": f.spec.id,
+            "format": fmt,
+            "modes": {
+                "dns": mode,
+                "ip": mode,
+                "browser": { "mode": "drop" },
+            },
+            "update_gates": {
+                "min_entries": null,
+                "max_entries": null,
+                "max_change_ratio": 1.0,
+                "min_change_allowance": 1000000,
+                "max_parse_error_ratio": 1.0,
+                "reject_drop_ratio": null,
+                "reject_drop_min_entries": 100000000,
+            }
+        });
+        state
+            .config
+            .apply(EntityKind::Feed, Op::Create(body), Actor::cli(), None)
+            .await
+            .map_err(|e| anyhow!("create feed {}: {e}", f.spec.id))?;
+    }
+    for b in bundles {
+        let feeds: Vec<Value> = b.feeds.iter().map(|f| json!({ "feed": f })).collect();
+        let body = json!({
+            "id": b.id,
+            "name": b.id,
+            "purpose": "block",
+            "feeds": feeds,
+            "max_shard_keys": b.max_shard_keys,
+        });
+        state
+            .config
+            .apply(EntityKind::Bundle, Op::Create(body), Actor::cli(), None)
+            .await
+            .map_err(|e| anyhow!("create bundle {}: {e}", b.id))?;
+    }
+    Ok(())
+}
+
+async fn ingest_one(
+    state: &SharedState,
+    feed_id: &str,
+    path: &Path,
+    rev: usize,
+    run_seq: i64,
+) -> Result<Value> {
+    let staging = state.data_dir.join("staging");
+    std::fs::create_dir_all(&staging)?;
+    let tmp = staging.join(format!("prod-dl-{feed_id}-r{rev}-{run_seq}.gz"));
+    let src = path.to_path_buf();
+    let tmp_for_task = tmp.clone();
+    let (b3, size) = tokio::task::spawn_blocking(move || hash_and_gzip_source(&src, &tmp_for_task))
+        .await
+        .map_err(|e| anyhow!("gzip task join: {e}"))??;
+    if !blobs::has_text(&state.data_dir, &b3) {
+        blobs::place_text(&state.data_dir, &b3, &tmp)?;
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let b3_reg = b3.clone();
+    let feed_gen = feed_id.to_string();
+    let source_gen: Option<i64> = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            blobs::register(&tx, &b3_reg, blobs::kind::DOWNLOAD, size)?;
+            let sgen: Option<i64> = tx
+                .query_row(
+                    "SELECT source_gen FROM feed_state WHERE feed_id = ?1",
+                    [&feed_gen],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(sgen)
+        })
+        .await?;
+
+    let ts = jiff::Timestamp::from_microsecond(run_time_us(run_seq))?;
+    let input = DownloadInput {
+        blob: b3,
+        version: format!("r{rev}"),
+        updated_at: ts,
+        downloaded_at: ts,
+        state: Value::Null,
+        source_gen,
+        trigger_cron: false,
+    };
+    let mut job = IngestJob::new(
+        state.clone(),
+        feed_id,
+        Work::Download(input),
+        JobGuard::new(state.clone(), feed_id),
+    );
+    let t = Instant::now();
+    let mut steps = 0u64;
+    while job.step().await? == Step::More {
+        steps += 1;
+        crate::progress::add_units(1);
+        crate::progress::checkpoint()?;
+    }
+    let elapsed_ms = t.elapsed().as_millis() as u64;
+    let feed = feed_id.to_string();
+    let run_status: Option<(i64, String)> = state
+        .db
+        .read(move |c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, status FROM feed_runs WHERE feed_id = ?1 ORDER BY id DESC LIMIT 1",
+            )?;
+            let row = st.query_row([&feed], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            Ok::<_, anyhow::Error>(row)
+        })
+        .await?;
+    let (run_id, status) = run_status.ok_or_else(|| anyhow!("ingest {feed_id}: no feed_runs row"))?;
+    if status != "applied" && status != "accepted" {
+        bail!("ingest {feed_id} r{rev} ended with status {status:?} (run {run_id})");
+    }
+    Ok(json!({
+        "feed": feed_id,
+        "rev": rev,
+        "run_id": run_id,
+        "status": status,
+        "steps": steps,
+        "elapsed_ms": elapsed_ms,
+    }))
+}
+
+async fn build_one(state: &SharedState, bundle_id: &str) -> Result<(Value, CanonicalDigest)> {
+    let s0 = StoreStats::snapshot();
+    let t_total = Instant::now();
+    let mut job = BuildJob::new(state.clone(), bundle_id);
+    let mut mode: Option<&'static str> = None;
+    let mut subphases_us: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut subphase_steps: BTreeMap<&'static str, u64> = BTreeMap::new();
+    loop {
+        let ph = job.phase_name();
+        let t = Instant::now();
+        let step = job.step().await?;
+        let us = t.elapsed().as_micros() as u64;
+        *subphases_us.entry(ph).or_insert(0) += us;
+        *subphase_steps.entry(ph).or_insert(0) += 1;
+        if mode.is_none() {
+            mode = job.mode_name();
+        }
+        crate::progress::add_units(1);
+        crate::progress::checkpoint()?;
+        if step == Step::Done {
+            break;
+        }
+    }
+    let elapsed_ms = t_total.elapsed().as_millis() as u64;
+    let stats_delta = StoreStats::snapshot().since(s0);
+    let b = bundle_id.to_string();
+    let row = state
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(picket_core::compiler::store::build_row(c, &b)?))
+        .await?
+        .ok_or_else(|| anyhow!("build {bundle_id}: missing bundle_builds row"))?;
+    if row.status != "ok" {
+        bail!("build {bundle_id} failed with status {:?}", row.status);
+    }
+    let head_id = row
+        .head_id
+        .ok_or_else(|| anyhow!("build {bundle_id}: missing head_id"))?;
+    let digest = canonical_digest(state, bundle_id, &head_id)?;
+    let subphases_ms: BTreeMap<&'static str, u64> =
+        subphases_us.into_iter().map(|(k, us)| (k, us / 1000)).collect();
+    let out = json!({
+        "bundle": bundle_id,
+        "mode": mode.unwrap_or("unknown"),
+        "elapsed_ms": elapsed_ms,
+        "head_id": digest.head_id,
+        "answers_digest": digest.answers_digest,
+        "keys_count": digest.keys_count,
+        "keys_digest": digest.keys_digest,
+        "runs_count": digest.runs_count,
+        "runs_digest": digest.runs_digest,
+        "subphases_ms": subphases_ms,
+        "subphase_steps": subphase_steps,
+        "build_stats": row.stats,
+        "store_stats": stats_delta,
+    });
+    Ok((out, digest))
+}
+
+/// Contention probe routed through Core's own serialized `Db` writer channel so it measures real
+/// write-queue latency without opening an unsupported second SQLite writer connection against
+/// Core's `BEGIN DEFERRED` transactions.
+struct DbProbe {
+    stop: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<u64>>>,
+    failed: Arc<AtomicU64>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DbProbe {
+    fn start(rt: &tokio::runtime::Runtime, state: SharedState, every: Duration) -> DbProbe {
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let failed = Arc::new(AtomicU64::new(0));
+        let (s, v, f) = (stop.clone(), samples.clone(), failed.clone());
+        let handle = rt.spawn(async move {
+            let mut n = 0i64;
+            while !s.load(Ordering::Relaxed) {
+                tokio::time::sleep(every).await;
+                if s.load(Ordering::Relaxed) {
+                    break;
+                }
+                n += 1;
+                let t = Instant::now();
+                let val = n;
+                match state
+                    .db
+                    .write(move |c| {
+                        c.execute("INSERT INTO probe(n) VALUES (?1)", [val])
+                            .map_err(anyhow::Error::from)
+                    })
+                    .await
+                {
+                    Ok(_) => v.lock().unwrap().push(t.elapsed().as_micros() as u64),
+                    Err(_) => {
+                        f.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        DbProbe {
+            stop,
+            samples,
+            failed,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self, rt: &tokio::runtime::Runtime) -> (measure::Dist, u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = rt.block_on(h);
+        }
+        let mut v = std::mem::take(&mut *self.samples.lock().unwrap());
+        (measure::dist(&mut v), self.failed.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for DbProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+pub fn run(args: &Args) -> Result<()> {
+    // 1. Validate workload, bundle selection, and flags BEFORE touching `--dir`.
+    let wdir = args.path("workload")?;
+    let root = args.path("dir")?;
+    let out = args.path("out")?;
+    let w = Workload::load(&wdir)?;
+    let selected_bundles = select_bundles(&w, args.opt("bundles"))?;
+    let stop = args.opt("stop-after").map(str::to_string);
+    let planned = planned_phases(w.revisions.len(), stop.as_deref())?;
+    let phase_timeout = args
+        .opt("phase-timeout-secs")
+        .map(|v| v.parse::<u64>().context("--phase-timeout-secs"))
+        .transpose()?
+        .map(Duration::from_secs);
+    let run_deadline = args
+        .opt("timeout-secs")
+        .map(|v| v.parse::<u64>().context("--timeout-secs"))
+        .transpose()?
+        .map(|s| Instant::now() + Duration::from_secs(s));
+    let progress_every = args
+        .opt("progress-secs")
+        .map(|v| v.parse::<u64>().context("--progress-secs"))
+        .transpose()?
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs);
+    let probe_enabled = !args.flag("no-probe");
+    let allow_partial = args.flag("allow-partial");
+
+    // 2. Safely prepare the Core data directory.
+    prepare_prod_dir(&root)?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let shutdown = CancellationToken::new();
+    let state = rt
+        .block_on(open_headless(
+            &root,
+            shutdown.clone(),
+            StartOptions {
+                disk_watch: false,
+                clock_synced: Some(true),
+                ..StartOptions::default()
+            },
+        ))
+        .map_err(|e| anyhow!("open_headless: {e}"))?;
+    if probe_enabled {
+        rt.block_on(state.db.write(|c| {
+            c.execute_batch("CREATE TABLE IF NOT EXISTS probe (n INTEGER) STRICT;")?;
+            Ok::<_, anyhow::Error>(())
+        }))?;
+    }
+    state
+        .compiler
+        .set_fixed_time(Some("2026-11-21T00:00:00.000000Z".into()));
+    rt.block_on(setup_entities(&state, &w, &selected_bundles))?;
+
+    let txns = TxnLog::default();
+    let total = Instant::now();
+    let mut phases: Vec<Phase> = Vec::new();
+    let mut completed_phases: Vec<String> = Vec::new();
+    let mut timed_out_phase: Option<String> = None;
+    let mut latest_digests: BTreeMap<String, CanonicalDigest> = BTreeMap::new();
+    let mut full_parity: Option<Value> = None;
+    let mut parity_failed = false;
+    let mut run_seq = 0i64;
+    let mut aborted = false;
+
+    let make_ctrl = || PhaseControl {
+        probe: false,
+        phase_deadline: phase_timeout.map(|d| Instant::now() + d),
+        run_deadline,
+        progress_every,
+    };
+
+    eprintln!(
+        "prod-build on {} ({} bundles, {})",
+        w.name,
+        selected_bundles.len(),
+        root.display()
+    );
+
+    for ph_name in &planned {
+        let ctrl = make_ctrl();
+        if ph_name == "import" || ph_name.starts_with("update-") {
+            let rev: usize = if ph_name == "import" {
+                0
+            } else {
+                ph_name
+                    .strip_prefix("update-")
+                    .ok_or_else(|| anyhow!("bad update phase {ph_name}"))?
+                    .parse()?
+            };
+            let feeds: Vec<_> = w
+                .feeds
+                .iter()
+                .filter_map(|f| rev_path(&wdir, f, rev).map(|p| (f.spec.id.clone(), p)))
+                .collect();
+            let db_probe =
+                probe_enabled.then(|| DbProbe::start(&rt, state.clone(), Duration::from_millis(20)));
+            let mut res = measure::phase_controlled(&root, None, &txns, ph_name, ctrl, || {
+                rt.block_on(async {
+                    let mut items = Vec::new();
+                    for (fid, path) in &feeds {
+                        run_seq += 1;
+                        crate::progress::set_stage(format!("feed={fid}"), "steps");
+                        crate::progress::checkpoint()?;
+                        items.push(ingest_one(&state, fid, path, rev, run_seq).await?);
+                    }
+                    Ok(((), json!({ "feeds": feeds.len(), "ingests": items })))
+                })
+            })?;
+            if let Some(p) = db_probe {
+                let (dist, failed) = p.finish(&rt);
+                res.phase.probe = dist;
+                res.phase.probe_failed = failed;
+            }
+            if res.timed_out {
+                timed_out_phase = Some(ph_name.clone());
+                phases.push(res.phase);
+                aborted = true;
+                break;
+            }
+            completed_phases.push(ph_name.clone());
+            phases.push(res.phase);
+        } else if ph_name == "build-fresh" || ph_name.starts_with("build-") {
+            let is_full = ph_name == "build-full";
+            let target_bundles: Vec<BundleSpec> = if ph_name == "build-fresh" {
+                selected_bundles.clone()
+            } else if is_full {
+                selected_bundles.iter().take(1).cloned().collect()
+            } else {
+                let rev: usize = ph_name
+                    .strip_prefix("build-")
+                    .ok_or_else(|| anyhow!("bad build phase {ph_name}"))?
+                    .parse()?;
+                selected_bundles
+                    .iter()
+                    .filter(|b| {
+                        w.feeds
+                            .iter()
+                            .any(|f| b.feeds.contains(&f.spec.id) && rev_path(&wdir, f, rev).is_some())
+                    })
+                    .cloned()
+                    .collect()
+            };
+
+            let pre_full_digest = if is_full {
+                target_bundles
+                    .first()
+                    .and_then(|b| latest_digests.get(&b.id).cloned())
+            } else {
+                None
+            };
+            if is_full && let Some(b) = target_bundles.first() {
+                // Force `Mode::Full` by clearing the stored definition hash on `bundle_builds`.
+                let bid = b.id.clone();
+                rt.block_on(state.db.write(move |c| {
+                    c.execute(
+                        "UPDATE bundle_builds SET definition_hash = '' WHERE bundle_id = ?1",
+                        [&bid],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                }))?;
+            }
+
+            let db_probe =
+                probe_enabled.then(|| DbProbe::start(&rt, state.clone(), Duration::from_millis(20)));
+            let mut res = measure::phase_controlled(&root, None, &txns, ph_name, ctrl, || {
+                rt.block_on(async {
+                    let mut per_bundle = Vec::new();
+                    let mut digests = Vec::new();
+                    for b in &target_bundles {
+                        crate::progress::set_stage(format!("bundle={}", b.id), "steps");
+                        crate::progress::checkpoint()?;
+                        let (info, dig) = build_one(&state, &b.id).await?;
+                        per_bundle.push(info);
+                        digests.push((b.id.clone(), dig));
+                    }
+                    Ok((
+                        digests,
+                        json!({ "bundles": target_bundles.len(), "per_bundle": per_bundle }),
+                    ))
+                })
+            })?;
+            if let Some(p) = db_probe {
+                let (dist, failed) = p.finish(&rt);
+                res.phase.probe = dist;
+                res.phase.probe_failed = failed;
+            }
+            if let Some(digests) = res.value {
+                for (bid, dig) in digests {
+                    if is_full && let Some(inc) = pre_full_digest.as_ref() {
+                        let matches = inc.keys_count == dig.keys_count
+                            && inc.keys_digest == dig.keys_digest
+                            && inc.runs_count == dig.runs_count
+                            && inc.runs_digest == dig.runs_digest
+                            && inc.answers_digest == dig.answers_digest;
+                        if !matches {
+                            parity_failed = true;
+                            eprintln!(
+                                "  [PARITY MISMATCH] bundle={bid}: incremental != full (inc={inc:?}, full={dig:?})"
+                            );
+                        }
+                        full_parity = Some(json!({
+                            "bundle": bid,
+                            "matches": matches,
+                            "incremental": inc,
+                            "full": dig,
+                        }));
+                    }
+                    latest_digests.insert(bid, dig);
+                }
+            }
+            if res.timed_out {
+                timed_out_phase = Some(ph_name.clone());
+                phases.push(res.phase);
+                aborted = true;
+                break;
+            }
+            completed_phases.push(ph_name.clone());
+            phases.push(res.phase);
+        }
+    }
+
+    let omitted_phases: Vec<String> = if let Some(to) = &timed_out_phase {
+        planned.iter().skip_while(|p| *p != to).skip(1).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let status = if aborted {
+        "timed_out"
+    } else if stop.is_some() {
+        "stopped_early"
+    } else {
+        "completed"
+    };
+    let report = json!({
+        "kind": "prod-build",
+        "workload": w.name,
+        "workload_description": w.description,
+        "source_bytes": w.source_bytes,
+        "bundles": selected_bundles.iter().map(|b| &b.id).collect::<Vec<_>>(),
+        "status": status,
+        "completed_phases": completed_phases,
+        "timed_out_phase": timed_out_phase,
+        "omitted_phases": omitted_phases,
+        "probe_enabled": probe_enabled,
+        "host": measure::host(&root),
+        "total_ms": total.elapsed().as_millis() as u64,
+        "phases": phases,
+        "digests": latest_digests,
+        "full_parity": full_parity,
+    });
+    if let Some(d) = out.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&out, serde_json::to_vec_pretty(&report)?)?;
+    eprintln!(
+        "prod-build: {status} in {:.1}s → {}",
+        total.elapsed().as_secs_f64(),
+        out.display()
+    );
+    shutdown.cancel();
+    drop(state);
+    drop(rt);
+
+    if parity_failed {
+        bail!("prod-build canonical parity check failed (incremental != full)");
+    }
+    if aborted && !allow_partial {
+        bail!(
+            "prod-build timed out in phase {}",
+            timed_out_phase.as_deref().unwrap_or("?")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_prod_dir_protects_live_core_and_non_sentinel_dirs() {
+        // 1. Non-empty directory without sentinel is refused and left intact.
+        let non_empty = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-non-empty"));
+        std::fs::create_dir_all(&non_empty).unwrap();
+        let keep = non_empty.join("important.txt");
+        std::fs::write(&keep, b"do-not-delete").unwrap();
+        let err = prepare_prod_dir(&non_empty).unwrap_err();
+        assert!(err.to_string().contains(PROD_SENTINEL), "{err}");
+        assert_eq!(std::fs::read(&keep).unwrap(), b"do-not-delete");
+
+        // 2. Live Core instance marker without sentinel is explicitly refused.
+        std::fs::write(non_empty.join(instance::MARKER), b"{}").unwrap();
+        let err = prepare_prod_dir(&non_empty).unwrap_err();
+        assert!(err.to_string().contains("live Core instance"), "{err}");
+        assert_eq!(std::fs::read(&keep).unwrap(), b"do-not-delete");
+        std::fs::remove_dir_all(&non_empty).unwrap();
+
+        // 3. Non-existent directory succeeds, creates sentinel, and can be safely re-prepared.
+        let fresh = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-fresh"));
+        prepare_prod_dir(&fresh).unwrap();
+        assert!(
+            std::fs::symlink_metadata(fresh.join(PROD_SENTINEL))
+                .unwrap()
+                .is_file()
+        );
+        assert!(
+            std::fs::symlink_metadata(fresh.join(instance::MARKER))
+                .unwrap()
+                .is_file()
+        );
+        prepare_prod_dir(&fresh).unwrap();
+        assert!(
+            std::fs::symlink_metadata(fresh.join(PROD_SENTINEL))
+                .unwrap()
+                .is_file()
+        );
+        std::fs::remove_dir_all(&fresh).unwrap();
+    }
+
+    #[test]
+    fn planned_phases_truncates_at_stop_after() {
+        let full = planned_phases(3, None).unwrap();
+        assert_eq!(
+            full,
+            vec![
+                "import",
+                "build-fresh",
+                "update-1",
+                "build-1",
+                "update-2",
+                "build-2",
+                "update-3",
+                "build-3",
+                "build-full"
+            ]
+        );
+        let stopped = planned_phases(3, Some("build-1")).unwrap();
+        assert_eq!(stopped, vec!["import", "build-fresh", "update-1", "build-1"]);
+        assert!(planned_phases(3, Some("no-such-phase")).is_err());
+    }
+
+    #[test]
+    fn prod_build_smoke_verifies_full_parity() {
+        let base = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-smoke"));
+        let wl = base.join("workload");
+        let dir = base.join("store");
+        let out = base.join("report.json");
+        crate::workload::generate(&wl, 4, 149, 1000).unwrap();
+
+        let mut opts = HashMap::new();
+        opts.insert("workload".into(), wl.display().to_string());
+        opts.insert("dir".into(), dir.display().to_string());
+        opts.insert("out".into(), out.display().to_string());
+        opts.insert("bundles".into(), "all".into());
+        let args = Args {
+            cmd: "prod-build".into(),
+            opts,
+            flags: std::collections::HashSet::new(),
+            rest: Vec::new(),
+        };
+        run(&args).unwrap();
+
+        let report: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(report["status"], "completed");
+        assert_eq!(report["full_parity"]["matches"], true);
+        for ph in report["phases"].as_array().unwrap() {
+            assert_eq!(ph["probe_failed"], 0, "probe should never hit SQLITE_BUSY: {ph}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

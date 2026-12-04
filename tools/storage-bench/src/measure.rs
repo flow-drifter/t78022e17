@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use picket_core::store::stats::StoreStats;
 use serde::Serialize;
 
 /// What a file under the bench directory counts as.
@@ -265,6 +266,7 @@ impl Probe {
 #[derive(Clone, Debug, Serialize)]
 pub struct Phase {
     pub name: String,
+    pub status: String,
     pub elapsed_ms: u64,
     /// Bytes sent to the storage layer during the phase.
     pub written_bytes: u64,
@@ -280,34 +282,108 @@ pub struct Phase {
     /// The probe writer's commit latency during the phase.
     pub probe: Dist,
     pub probe_failed: u64,
-    /// What the phase reported (counts, checksums).
+    /// What the phase reported (counts, checksums, store counters).
     pub detail: serde_json::Value,
 }
 
-/// Runs `f` as a measured phase.
-pub fn phase<T>(
+/// Runtime controls for [`phase_controlled`].
+#[derive(Clone, Copy, Debug)]
+pub struct PhaseControl {
+    pub probe: bool,
+    pub phase_deadline: Option<Instant>,
+    pub run_deadline: Option<Instant>,
+    pub progress_every: Option<Duration>,
+}
+
+impl Default for PhaseControl {
+    fn default() -> Self {
+        Self {
+            probe: true,
+            phase_deadline: None,
+            run_deadline: None,
+            progress_every: None,
+        }
+    }
+}
+
+/// Outcome of [`phase_controlled`].
+pub struct ControlledOut<T> {
+    pub value: Option<T>,
+    pub phase: Phase,
+    pub timed_out: bool,
+}
+
+/// Runs `f` as a measured phase with deadline, probe, and progress controls.
+///
+/// Deadlines are enforced both cooperatively (via `progress::checkpoint()` inside `f`) and on
+/// `Ok` return so an overrun phase never reports `"completed"`.
+pub fn phase_controlled<T>(
     root: &Path,
     probe_db: Option<&Path>,
     txns: &TxnLog,
     name: &str,
+    ctrl: PhaseControl,
     f: impl FnOnce() -> anyhow::Result<(T, serde_json::Value)>,
-) -> anyhow::Result<(T, Phase)> {
+) -> anyhow::Result<ControlledOut<T>> {
     let _ = txns.take();
     reset_peak_rss();
+    let stats_before = StoreStats::snapshot();
     let (w0, c0) = io_counters();
     let sampler = PeakSampler::start(root, Duration::from_millis(100));
-    let probe = probe_db.map(|p| Probe::start(p.to_path_buf(), Duration::from_millis(20)));
+    let probe = if ctrl.probe {
+        probe_db.map(|p| Probe::start(p.to_path_buf(), Duration::from_millis(20)))
+    } else {
+        None
+    };
+    let _scope = crate::progress::enter(name, ctrl.phase_deadline, ctrl.run_deadline, ctrl.progress_every);
     let t = Instant::now();
     let r = f();
     let elapsed = t.elapsed();
+    drop(_scope);
     let (probe, probe_failed) = probe.map(Probe::finish).unwrap_or_default();
     let disk_peak = sampler.finish(root);
     let (w1, c1) = io_counters();
-    let (value, detail) = r?;
+    let stats_delta = StoreStats::snapshot().since(stats_before);
+    let stats_val = serde_json::to_value(stats_delta).unwrap_or(serde_json::Value::Null);
+
+    let (value, mut detail, timed_out) = match r {
+        Ok((val, mut detail)) => {
+            if let Some(obj) = detail.as_object_mut() {
+                obj.entry("store_stats".to_string()).or_insert(stats_val);
+            }
+            match crate::progress::check_deadlines(ctrl.phase_deadline, ctrl.run_deadline) {
+                Ok(()) => (Some(val), detail, false),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if let Some(obj) = detail.as_object_mut() {
+                        obj.insert("overrun".to_string(), serde_json::json!(true));
+                        obj.insert("timeout_reason".to_string(), serde_json::json!(&msg));
+                    }
+                    (Some(val), detail, true)
+                }
+            }
+        }
+        Err(err) if crate::progress::is_timeout(&err) => {
+            let msg = err.to_string();
+            let detail = serde_json::json!({
+                "timeout_reason": &msg,
+                "store_stats": stats_val,
+            });
+            (None, detail, true)
+        }
+        Err(err) => return Err(err),
+    };
+
+    let status = if timed_out { "timed_out" } else { "completed" }.to_string();
+    if let Some(obj) = detail.as_object_mut() {
+        obj.entry("probe_enabled".to_string())
+            .or_insert(serde_json::json!(ctrl.probe && probe_db.is_some()));
+    }
     let disk_after = disk(root);
     let mut tx = txns.take();
     let ph = Phase {
         name: name.to_string(),
+        status,
         elapsed_ms: elapsed.as_millis() as u64,
         written_bytes: w1.saturating_sub(w0),
         wchar_bytes: c1.saturating_sub(c0),
@@ -321,8 +397,9 @@ pub fn phase<T>(
         probe_failed,
         detail,
     };
+    let tag = if timed_out { " TIMED_OUT" } else { "" };
     eprintln!(
-        "  [{name}] {:.2}s written={:.1}MiB rss_peak={:.1}MiB disk={:.1}MiB peak={:.1}MiB txn_max={:.0}ms probe_p99={:.1}ms",
+        "  [{name}{tag}] {:.2}s written={:.1}MiB rss_peak={:.1}MiB disk={:.1}MiB peak={:.1}MiB txn_max={:.0}ms probe_p99={:.1}ms",
         ph.elapsed_ms as f64 / 1000.0,
         mib(ph.written_bytes),
         mib(ph.peak_rss_bytes),
@@ -331,7 +408,11 @@ pub fn phase<T>(
         ph.txn.max_us as f64 / 1000.0,
         ph.probe.p99_us as f64 / 1000.0,
     );
-    Ok((value, ph))
+    Ok(ControlledOut {
+        value,
+        phase: ph,
+        timed_out,
+    })
 }
 
 pub fn mib(b: u64) -> f64 {
@@ -379,5 +460,39 @@ pub fn host(root: &Path) -> Host {
             .trim()
             .to_string(),
         fs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_controlled_marks_overrun_ok_as_timed_out() {
+        let dir = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-measure-overrun"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let txns = TxnLog::default();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let out = phase_controlled(
+            &dir,
+            None,
+            &txns,
+            "overrun-phase",
+            PhaseControl {
+                probe: false,
+                phase_deadline: Some(expired),
+                run_deadline: None,
+                progress_every: None,
+            },
+            || Ok((42u64, serde_json::json!({"ok": true}))),
+        )
+        .unwrap();
+        assert!(out.timed_out);
+        assert_eq!(out.value, Some(42));
+        assert_eq!(out.phase.status, "timed_out");
+        assert_eq!(out.phase.detail["overrun"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

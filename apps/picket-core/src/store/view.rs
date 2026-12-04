@@ -9,15 +9,16 @@
 
 use std::cmp::Ordering;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use picket_rules::ip::IpRange;
 
 use super::Result;
-use super::filter;
+use super::filter::{self, Filter};
 use super::fs::FsRef;
 use super::record::{Rec, Sect};
 use super::segment::{Cursor, SeekCache, SegMeta, SegWriter, Segment};
+use super::stats;
 
 /// One section of several segments as one stream, newest record of each entry.
 pub struct Merge {
@@ -44,6 +45,25 @@ impl Merge {
                 .iter()
                 .filter(|s| s.meta().by_sect[sect.index()] > 0)
                 .map(|s| s.cursor_for(sect, features))
+                .collect(),
+            started: false,
+        }
+    }
+
+    /// A streaming merge over `segs` (oldest first): hits warm cached blocks without churning
+    /// the shared block cache on misses.
+    pub fn streaming(segs: &[Arc<Segment>], sect: Sect) -> Merge {
+        Merge::streaming_with_features(segs, sect, 0)
+    }
+
+    /// Like [`Self::with_features`], using streaming cursors that do not insert misses into the
+    /// shared block cache.
+    pub fn streaming_with_features(segs: &[Arc<Segment>], sect: Sect, features: u8) -> Merge {
+        Merge {
+            cursors: segs
+                .iter()
+                .filter(|s| s.meta().by_sect[sect.index()] > 0)
+                .map(|s| s.cursor_streaming(sect, features))
                 .collect(),
             started: false,
         }
@@ -145,7 +165,7 @@ fn collect_at(
     key: Option<&[u8]>,
     out: &mut Vec<Rec>,
 ) -> Result<()> {
-    if seg.meta().by_sect[sect.index()] == 0 {
+    if seg.meta().by_sect[sect.index()] == 0 || !seg.may_hold_lead(sect, lead) {
         return Ok(());
     }
     let mut c = seg.cursor(sect);
@@ -170,7 +190,22 @@ fn collect_at(
 
 /// The first address of the range `key` spells, when it spells one: where an address rule with
 /// that key is stored (its address is what its key parses to).
-fn key_address(key: &[u8]) -> Option<[u8; 16]> {
+pub(crate) fn key_address(key: &[u8]) -> Option<[u8; 16]> {
+    if key.is_empty() || key.len() > 68 {
+        return None;
+    }
+    let first = key[0];
+    if !first.is_ascii_hexdigit() && first != b':' {
+        return None;
+    }
+    // Plain reversed DNS keys fail immediately here without calling `IpRange::parse`.
+    if !key.contains(&b':')
+        && !key
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(*b, b'.' | b'/'))
+    {
+        return None;
+    }
     let text = std::str::from_utf8(key).ok()?;
     IpRange::parse(text).map(|r| r.first_bytes())
 }
@@ -191,23 +226,64 @@ pub(crate) fn at_key_cached(
 ) -> Result<()> {
     let hash = filter::key_hash(key);
     let addr = key_address(key).map(|first| (first, filter::key_hash(&first)));
+    at_key_hashed(cache, segs, key, hash, addr, None, out)
+}
+
+/// [`at_key_cached`] with precomputed key/address hashes and optional per-segment `Weak<Filter>`
+/// cache slots (ordered to match `segs`, oldest first) so hot point reads stay lock-free without
+/// pinning filters outside [`super::segment::Gate`]'s memory cap.
+pub(crate) fn at_key_hashed(
+    cache: &mut SeekCache,
+    segs: &[Arc<Segment>],
+    key: &[u8],
+    hash: u64,
+    addr: Option<([u8; 16], u64)>,
+    mut filters: Option<&mut [Option<Weak<Filter>>]>,
+    out: &mut Vec<Rec>,
+) -> Result<()> {
     let mut found: Vec<Rec> = Vec::new();
-    for seg in segs.iter().rev() {
+    for (idx, seg) in segs.iter().enumerate().rev() {
         let m = seg.meta();
-        let keyed = m.by_sect[Sect::Plain.index()] + m.by_sect[Sect::Other.index()] > 0;
-        let addressed = addr.filter(|_| m.by_sect[Sect::Addr.index()] > 0);
+        let plain = m.by_sect[Sect::Plain.index()] > 0 && seg.may_hold_lead(Sect::Plain, key);
+        let other = m.by_sect[Sect::Other.index()] > 0 && seg.may_hold_lead(Sect::Other, key);
+        let keyed = plain || other;
+        let addressed = addr
+            .filter(|(first, _)| m.by_sect[Sect::Addr.index()] > 0 && seg.may_hold_lead(Sect::Addr, first));
         if !keyed && addressed.is_none() {
             continue;
         }
-        let f = seg.filter()?;
-        if keyed && f.may_contain(hash) {
-            collect_at(cache, seg, Sect::Plain, key, None, &mut found)?;
-            collect_at(cache, seg, Sect::Other, key, None, &mut found)?;
+        let f = match filters.as_deref_mut().and_then(|slots| slots.get_mut(idx)) {
+            Some(slot) => match slot.as_ref().and_then(Weak::upgrade) {
+                Some(f) => {
+                    seg.touch_used();
+                    f
+                }
+                None => {
+                    let f = seg.filter()?;
+                    *slot = Some(Arc::downgrade(&f));
+                    f
+                }
+            },
+            None => seg.filter()?,
+        };
+        if keyed {
+            stats::inc_filter_probe();
+            if f.may_contain(hash) {
+                stats::inc_filter_hit();
+                if plain {
+                    collect_at(cache, seg, Sect::Plain, key, None, &mut found)?;
+                }
+                if other {
+                    collect_at(cache, seg, Sect::Other, key, None, &mut found)?;
+                }
+            }
         }
-        if let Some((first, first_hash)) = addressed
-            && f.may_contain(first_hash)
-        {
-            collect_at(cache, seg, Sect::Addr, &first, Some(key), &mut found)?;
+        if let Some((first, first_hash)) = addressed {
+            stats::inc_filter_probe();
+            if f.may_contain(first_hash) {
+                stats::inc_filter_hit();
+                collect_at(cache, seg, Sect::Addr, &first, Some(key), &mut found)?;
+            }
         }
     }
     out.append(&mut found);
@@ -268,7 +344,9 @@ impl Rewrite {
     pub fn step(&mut self, max: usize, keep: &mut dyn FnMut(&Rec) -> bool) -> Result<Option<SegMeta>> {
         let mut left = max;
         while let Some(sect) = Sect::ALL.get(self.sect).copied() {
-            let merge = self.merge.get_or_insert_with(|| Merge::new(&self.segs, sect));
+            let merge = self
+                .merge
+                .get_or_insert_with(|| Merge::streaming(&self.segs, sect));
             loop {
                 if left == 0 {
                     return Ok(None);

@@ -164,6 +164,8 @@ pub struct Compiler {
     /// Rows (or work) per step of the IP pass, the re-rank, the bundle-wide inputs and the
     /// pattern admission, when not the defaults (tests: many steps on a small bundle).
     step_rows: Mutex<Option<usize>>,
+    /// Cap on `Phase::Keys`'s ancestor cache, when not the default (tests of cache clear parity).
+    ancestor_cache_cap: Mutex<Option<usize>>,
     /// The last `safety_check_against` / profile pairing digest seen ([`warn::pairing_digest`]).
     pairing: Mutex<Option<String>>,
     /// Per bundle: the digest of its pattern rules and the reference's admission of them, so a
@@ -196,6 +198,20 @@ impl Compiler {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(bundle.to_string(), error.to_string());
+    }
+
+    /// Sets the `Phase::Keys` ancestor-cache entry cap (tests of cache eviction parity).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn set_ancestor_cache_cap(&self, cap: Option<usize>) {
+        *self.ancestor_cache_cap.lock().unwrap_or_else(|p| p.into_inner()) = cap;
+    }
+
+    pub(crate) fn ancestor_cache_cap(&self) -> usize {
+        self.ancestor_cache_cap
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or(build::ANCESTOR_CACHE_CAP)
     }
 
     pub(crate) fn take_injected_failure(&self, bundle: &str) -> Option<String> {

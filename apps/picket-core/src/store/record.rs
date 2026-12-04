@@ -474,6 +474,15 @@ impl Prev {
         self.key.clear();
         self.first = [0; 16];
     }
+
+    pub(crate) fn shrink(&mut self) {
+        self.key = Vec::new();
+        self.first = [0; 16];
+    }
+
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.key.capacity()
+    }
 }
 
 fn shared_len(a: &[u8], b: &[u8]) -> usize {
@@ -576,6 +585,21 @@ fn run_at(runs: &[RunRef], r: &mut Reader<'_>) -> Result<RunRef> {
 
 /// Reads the next record of a block of section `sect`.
 pub fn decode(r: &mut Reader<'_>, sect: Sect, prev: &mut Prev, runs: &[RunRef]) -> Result<Rec> {
+    decode_if_ge(r, sect, prev, runs, &[])?
+        .ok_or_else(|| super::StoreError::Corrupt("record lead compared below empty target".into()))
+}
+
+/// Reads the next record of a block of section `sect`, returning `Ok(None)` without heap
+/// allocations when its lead (first address for `Sect::Addr`, else key) is strictly below
+/// `target`. Full framing, run-index, template-code, and UTF-8 validation still run on skipped
+/// records.
+pub fn decode_if_ge(
+    r: &mut Reader<'_>,
+    sect: Sect,
+    prev: &mut Prev,
+    runs: &[RunRef],
+    target: &[u8],
+) -> Result<Option<Rec>> {
     let addr = if sect == Sect::Addr {
         let shared = usize::from(r.u8()?);
         if shared > 16 {
@@ -603,7 +627,11 @@ pub fn decode(r: &mut Reader<'_>, sect: Sect, prev: &mut Prev, runs: &[RunRef]) 
     let suffix = r.len_bytes()?;
     prev.key.truncate(shared);
     prev.key.extend_from_slice(suffix);
-    let key = text(&prev.key)?;
+    let key_str = std::str::from_utf8(&prev.key).or_else(|_| corrupt("record text is not UTF-8"))?;
+    let keep = match (&addr, sect) {
+        (Some((first, _)), Sect::Addr) => first.as_slice() >= target,
+        _ => prev.key.as_slice() >= target,
+    };
 
     let tk = r.u8()?;
     let (Some(rule_type), Some(kind)) = (type_of(tk >> 6), kind_of(tk & 0x3f)) else {
@@ -638,7 +666,27 @@ pub fn decode(r: &mut Reader<'_>, sect: Sect, prev: &mut Prev, runs: &[RunRef]) 
         2 => Seen::Run(run_at(runs, r)?),
         _ => return corrupt("unknown last-seen mode"),
     };
-    let raw = match r.u8()? {
+    let raw_t = r.u8()?;
+    if !keep {
+        if raw_t == VERBATIM {
+            if std::str::from_utf8(r.len_bytes()?).is_err() {
+                return corrupt("record text is not UTF-8");
+            }
+        } else if raw_t != TEMPLATE_KEY && template_frame(raw_t).is_none() {
+            return corrupt("unknown raw template");
+        }
+        let val_t = r.u8()?;
+        if val_t == VERBATIM {
+            if std::str::from_utf8(r.len_bytes()?).is_err() {
+                return corrupt("record text is not UTF-8");
+            }
+        } else if !matches!(val_t, VALUE_EMPTY | VALUE_PATTERN) {
+            return corrupt("unknown value template");
+        }
+        return Ok(None);
+    }
+    let key = key_str.to_owned();
+    let raw = match raw_t {
         VERBATIM => text(r.len_bytes()?)?,
         t => render_raw(t, kind, &key).map_or_else(|| corrupt("unknown raw template"), Ok)?,
     };
@@ -646,7 +694,7 @@ pub fn decode(r: &mut Reader<'_>, sect: Sect, prev: &mut Prev, runs: &[RunRef]) 
         VERBATIM => text(r.len_bytes()?)?,
         t => render_value(t, &raw).map_or_else(|| corrupt("unknown value template"), Ok)?,
     };
-    Ok(Rec {
+    Ok(Some(Rec {
         id,
         rule_type,
         kind,
@@ -661,7 +709,7 @@ pub fn decode(r: &mut Reader<'_>, sect: Sect, prev: &mut Prev, runs: &[RunRef]) 
         seen,
         dropped,
         addr,
-    })
+    }))
 }
 
 // --- spool encoding ------------------------------------------------------------------------------
@@ -1091,5 +1139,96 @@ pub(crate) mod tests {
         let mut prev = Prev::default();
         assert!(decode(&mut Reader::new(&out), Sect::Plain, &mut prev, &runs[..1]).is_err());
         assert!(RunTable::decode(&[200, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn decode_if_ge_rejects_corrupt_framing_and_utf8_in_skipped_records() {
+        let mut table = RunTable::default();
+        let mut raw_rec = name(1, "a.example", 4);
+        // Verbatim raw & verbatim value_json so we can corrupt UTF-8 and template codes directly.
+        raw_rec.raw = "||A.EXAMPLE^ # comment".to_string();
+        raw_rec.value_json = "{\"note\":\"ok\"}".to_string();
+        let target_rec = name(2, "z.example", 4);
+
+        let mut encoded = Vec::new();
+        let mut prev = Prev::default();
+        encode(&raw_rec, Sect::Plain, &mut prev, &mut table, &mut encoded);
+        let first_len = encoded.len();
+        encode(&target_rec, Sect::Plain, &mut prev, &mut table, &mut encoded);
+        let runs = table.runs().to_vec();
+
+        // Sanity: valid buffer skips first record and decodes second.
+        {
+            let mut r = Reader::new(&encoded);
+            let mut p = Prev::default();
+            assert!(
+                decode_if_ge(&mut r, Sect::Plain, &mut p, &runs, b"example.z")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(r.pos(), first_len);
+            let second = decode_if_ge(&mut r, Sect::Plain, &mut p, &runs, b"example.z")
+                .unwrap()
+                .unwrap();
+            assert_eq!(second, target_rec);
+        }
+
+        // 1. Corrupt UTF-8 inside the skipped record's verbatim raw text.
+        {
+            let mut bad = encoded.clone();
+            let pos = bad[..first_len].windows(7).position(|w| w == b"comment").unwrap();
+            bad[pos] = 0xFF;
+            let mut r = Reader::new(&bad);
+            let mut p = Prev::default();
+            let err = decode_if_ge(&mut r, Sect::Plain, &mut p, &runs, b"example.z").unwrap_err();
+            assert!(err.is_corrupt(), "{err}");
+        }
+
+        // 2. Corrupt UTF-8 inside the skipped record's verbatim value_json.
+        {
+            let mut bad = encoded.clone();
+            let pos = bad[..first_len].windows(4).position(|w| w == b"note").unwrap();
+            bad[pos] = 0xFF;
+            let mut r = Reader::new(&bad);
+            let mut p = Prev::default();
+            let err = decode_if_ge(&mut r, Sect::Plain, &mut p, &runs, b"example.z").unwrap_err();
+            assert!(err.is_corrupt(), "{err}");
+        }
+
+        // 3. Unknown value template code on the skipped record (last byte of a template-encoded value).
+        {
+            let mut t2 = RunTable::default();
+            let mut enc2 = Vec::new();
+            let mut p2 = Prev::default();
+            encode(&name(1, "a.example", 4), Sect::Plain, &mut p2, &mut t2, &mut enc2);
+            let r2 = t2.runs().to_vec();
+            let last = enc2.len() - 1;
+            enc2[last] = 250; // unknown value template
+            let mut r = Reader::new(&enc2);
+            let mut p = Prev::default();
+            let err = decode_if_ge(&mut r, Sect::Plain, &mut p, &r2, b"example.z").unwrap_err();
+            assert!(err.is_corrupt(), "{err}");
+
+            // Unknown raw template code (one byte before value template for templated plain record).
+            let mut enc3 = Vec::new();
+            let mut p3 = Prev::default();
+            encode(&name(1, "a.example", 4), Sect::Plain, &mut p3, &mut t2, &mut enc3);
+            let raw_t_pos = enc3.len() - 2;
+            enc3[raw_t_pos] = 250;
+            let mut r = Reader::new(&enc3);
+            let mut p = Prev::default();
+            let err = decode_if_ge(&mut r, Sect::Plain, &mut p, &r2, b"example.z").unwrap_err();
+            assert!(err.is_corrupt(), "{err}");
+        }
+
+        // 4. Truncated framing in skipped record.
+        for cut in 0..first_len {
+            let mut r = Reader::new(&encoded[..cut]);
+            let mut p = Prev::default();
+            assert!(
+                decode_if_ge(&mut r, Sect::Plain, &mut p, &runs, b"example.z").is_err(),
+                "cut at {cut}"
+            );
+        }
     }
 }

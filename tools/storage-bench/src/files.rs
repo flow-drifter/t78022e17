@@ -703,7 +703,13 @@ impl FileStore {
         let mut rows: Vec<KeyRow> = Vec::new();
         let mut key = String::new();
         let mut keys = 0u64;
+        let mut seen = 0u64;
         while let Some(k) = src.peek() {
+            seen += 1;
+            if seen.is_multiple_of(2048) {
+                crate::progress::add_units(2048);
+                crate::progress::checkpoint()?;
+            }
             key.clear();
             key.push_str(k);
             rows.clear();
@@ -868,6 +874,10 @@ impl FileStore {
             };
             if key.is_empty() {
                 break;
+            }
+            if pass.recomputed.is_multiple_of(1024) && pass.recomputed > 0 {
+                crate::progress::add_units(1024);
+                crate::progress::checkpoint()?;
             }
             if next_changed.is_none() {
                 next_changed = changed.next()?.map(|b| String::from_utf8_lossy(b).into_owned());
@@ -1610,6 +1620,7 @@ impl Store for FileStore {
         self.forget();
         let mut folded = Vec::new();
         for (_, name) in control::feed_names(&self.c)? {
+            crate::progress::checkpoint()?;
             if let Some(v) = self.compact(&name, true)? {
                 folded.push(v);
             }
@@ -1619,6 +1630,7 @@ impl Store for FileStore {
         let (mut scrubbed, mut scrub_bytes) = (0u64, 0u64);
         let t = Instant::now();
         for (id, name) in control::feed_names(&self.c)? {
+            crate::progress::checkpoint()?;
             let f = control::feed(&self.c, &name)?;
             let man: Manifest = serde_json::from_str(&f.manifest).unwrap_or_default();
             let dir = self.feed_dir(id);
@@ -1646,6 +1658,7 @@ impl Store for FileStore {
         // Everything the control store refers to; any other file is an unfinished write.
         let mut keep: HashSet<PathBuf> = HashSet::new();
         for (id, name) in control::feed_names(&self.c)? {
+            crate::progress::checkpoint()?;
             let f = control::feed(&self.c, &name)?;
             let man: Manifest = serde_json::from_str(&f.manifest).unwrap_or_default();
             for s in &man.segs {

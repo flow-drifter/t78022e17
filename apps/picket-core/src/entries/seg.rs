@@ -10,11 +10,13 @@
 //! fails every read; a part that fails its checksum marks the store damaged on the way out.
 
 use std::cell::RefCell;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use picket_rules::RuleType;
+use picket_rules::name::reverse_dotted;
+use picket_rules::{Kind, RuleType};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{
@@ -23,14 +25,43 @@ use super::{
 };
 use crate::store::codec::{Reader, put_bytes, put_var};
 use crate::store::feed::{FeedView, Registry};
-use crate::store::record::{self, Addr, Rec, Sect, feature, kind_code, type_code};
+use crate::store::filter::{self, Filter};
+use crate::store::record::{self, Addr, Rec, Sect, feature, kind_code, kind_of, type_code, type_of};
 use crate::store::segment::{SeekCache, Segment};
+use crate::store::sort::{Sorted, Sorter};
+use crate::store::stats;
 use crate::store::view::{self, Merge};
 use crate::store::{self, StoreError};
 
 /// A by-id lookup costs about this many records of a sequential read: below that share of a
 /// segment, the entries of a run are fetched by their ids instead of by a pass.
 const BY_ID_COST: u64 = 16;
+/// Memory budget of [`OrderStream`]'s external merge sort under `staging/`.
+pub const ORDER_SORT_BYTES: usize = 16 << 20;
+/// Maximum segment records (live or closed) [`OrderStream::step`] pulls per scanning step.
+pub const ORDER_SCAN_PER_STEP: usize = 200_000;
+/// First 12 bytes of an IPv4-mapped IPv6 address (`::ffff:0.0.0.0`).
+const IPV4_MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+const IPV4_MAPPED_START: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
+
+/// 1-entry timestamp formatting cache: consecutive entries of a run almost always share `first_seen_us`.
+#[derive(Default)]
+struct TsCache {
+    last: Option<(i64, String)>,
+}
+
+impl TsCache {
+    fn format(&mut self, us: i64) -> String {
+        if let Some((last_us, text)) = &self.last
+            && *last_us == us
+        {
+            return text.clone();
+        }
+        let text = ts_us(us);
+        self.last = Some((us, text.clone()));
+        text
+    }
+}
 
 /// [`EntrySource`] over the registry of feed views. The connection answers one question only:
 /// which ids a run reserved (`feed_runs`).
@@ -38,6 +69,7 @@ pub struct SegEntries<'c> {
     c: &'c Connection,
     reg: Arc<Registry>,
     seeks: RefCell<SeekCache>,
+    ts: RefCell<TsCache>,
     report_damage: bool,
 }
 
@@ -47,6 +79,7 @@ impl<'c> SegEntries<'c> {
             c,
             reg,
             seeks: RefCell::default(),
+            ts: RefCell::default(),
             report_damage: true,
         }
     }
@@ -59,10 +92,7 @@ impl<'c> SegEntries<'c> {
     /// A store failure as the seam's error; a lost or damaged file that is still the store's
     /// marks the store for its rebuild.
     fn fail(&self, v: &FeedView, e: StoreError) -> Error {
-        if self.report_damage && e.is_damage() && self.reg.found_damage(v, &e.to_string()) {
-            tracing::error!(feed = %v.feed_id, error = %e, "a feed store file is damaged; the feed is rebuilt");
-        }
-        Error::Store(anyhow::Error::new(e).context(format!("the store of feed {}", v.feed_id)))
+        fail_view(&self.reg, self.report_damage, v, e)
     }
 
     fn st<T>(&self, v: &FeedView, r: store::Result<T>) -> Result<T> {
@@ -71,35 +101,13 @@ impl<'c> SegEntries<'c> {
 
     /// The store that answers for `feed` at `run`; `None` when none does (nothing is live).
     fn view(&self, feed: &str, run: i64) -> Result<Option<Arc<FeedView>>> {
-        let Some(v) = self.reg.resolve(feed, run) else {
-            return Ok(None);
-        };
-        self.usable(&v, feed, run)?;
-        if !v.readable(run) {
-            return Err(Error::Unavailable {
-                feed: feed.to_string(),
-                run,
-            });
-        }
-        Ok(Some(v))
+        resolve_view(&self.reg, feed, run)
     }
 
     /// Fails for a damaged store. A live feed's waits for its rebuild. A deleted feed's is not
     /// rebuilt (`feeds::rebuild`): what it held at `run` can no longer be read.
     fn usable(&self, v: &FeedView, feed: &str, run: i64) -> Result<()> {
-        if self.reg.is_damaged(v.dir) {
-            if v.closed_run.is_some() {
-                return Err(Error::Unavailable {
-                    feed: feed.to_string(),
-                    run,
-                });
-            }
-            return Err(Error::Store(anyhow::anyhow!(
-                "the store of feed {} waits for its rebuild",
-                v.feed_id
-            )));
-        }
-        Ok(())
+        check_usable(&self.reg, v, feed, run)
     }
 
     /// The ids run `run` reserved for its new entries, when its row still says.
@@ -125,6 +133,156 @@ pub(crate) fn ts_us(us: i64) -> String {
     jiff::Timestamp::from_microsecond(us)
         .map(|t| crate::util::ts(&t))
         .unwrap_or_default()
+}
+
+fn fail_view(reg: &Registry, report_damage: bool, v: &FeedView, e: StoreError) -> Error {
+    if report_damage && e.is_damage() && reg.found_damage(v, &e.to_string()) {
+        tracing::error!(feed = %v.feed_id, error = %e, "a feed store file is damaged; the feed is rebuilt");
+    }
+    Error::Store(anyhow::Error::new(e).context(format!("the store of feed {}", v.feed_id)))
+}
+
+/// Scratch/staging failure during an external sort: never marks the feed store damaged.
+fn staging_err(v: &FeedView, e: impl Into<anyhow::Error>) -> Error {
+    Error::Store(e.into().context(format!("staging sort for feed {}", v.feed_id)))
+}
+
+fn check_usable(reg: &Registry, v: &FeedView, feed: &str, run: i64) -> Result<()> {
+    if reg.is_damaged(v.dir) {
+        if v.closed_run.is_some() {
+            return Err(Error::Unavailable {
+                feed: feed.to_string(),
+                run,
+            });
+        }
+        return Err(Error::Store(anyhow::anyhow!(
+            "the store of feed {} waits for its rebuild",
+            v.feed_id
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_view(reg: &Registry, feed: &str, run: i64) -> Result<Option<Arc<FeedView>>> {
+    let Some(v) = reg.resolve(feed, run) else {
+        return Ok(None);
+    };
+    check_usable(reg, &v, feed, run)?;
+    if !v.readable(run) {
+        return Err(Error::Unavailable {
+            feed: feed.to_string(),
+            run,
+        });
+    }
+    Ok(Some(v))
+}
+
+/// True when `hi` is a reversed-name subtree upper bound (`"<prefix>/"`) whose prefix is 1 to 3
+/// canonical decimal IPv4 octets — the only subtree bounds that can strictly contain reversed
+/// 4-octet IPv4 literals stored in `Sect::Addr` (e.g. `"4.3/"` covering `"4.3.2.1"`).
+///
+/// A 4-octet key like `"0.0.0.10/"` can never have an IPv4 literal descendant because every IPv4
+/// literal has exactly four octets.
+fn is_numeric_subtree_hi(hi: &str) -> bool {
+    let Some(prefix) = hi.strip_suffix('/') else {
+        return false;
+    };
+    let mut octets = 0usize;
+    for part in prefix.split('.') {
+        octets += 1;
+        if octets > 3 {
+            return false;
+        }
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || part.parse::<u8>().is_err()
+        {
+            return false;
+        }
+    }
+    octets >= 1
+}
+
+/// Scans `Sect::Addr` of `v` at `run` once and returns all distinct live reversed IPv4 literal
+/// domain keys (including `$badfilter` entries targeting an IPv4 literal), sorted ascending.
+fn scan_numeric_addr_keys(
+    reg: &Registry,
+    report_damage: bool,
+    v: &FeedView,
+    run: i64,
+) -> Result<Vec<String>> {
+    if v.segs.iter().all(|s| s.meta().by_sect[Sect::Addr.index()] == 0) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut m = Merge::streaming_with_features(&v.segs, Sect::Addr, feature::IP);
+    m.seek(&IPV4_MAPPED_START)
+        .map_err(|e| fail_view(reg, report_damage, v, e))?;
+    while let Some(r) = m.pull().map_err(|e| fail_view(reg, report_damage, v, e))? {
+        let Some((first, _)) = r.addr else {
+            continue;
+        };
+        if first[..12] != IPV4_MAPPED_PREFIX {
+            break;
+        }
+        if r.rule_type != RuleType::Ip || !v.live(&r, run) {
+            continue;
+        }
+        let is_ip_literal = r.kind == Kind::IpLiteral
+            || (r.kind == Kind::Badfilter && r.value_json.contains("\"ip_literal\""));
+        if !is_ip_literal || r.key.parse::<std::net::Ipv4Addr>().is_err() {
+            continue;
+        }
+        out.push(reverse_dotted(&r.key));
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Collects reversed domain keys of live IPv4 literal entries (and `$badfilter` entries targeting
+/// an IPv4 literal) in `Sect::Addr` whose reversed key lies strictly in `(after, hi)`.
+fn collect_numeric_addr_descendants<'a>(
+    reg: &Registry,
+    report_damage: bool,
+    views: impl IntoIterator<Item = (&'a FeedView, i64)>,
+    after: &str,
+    hi: &str,
+    limit: usize,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let mut seen: HashMap<(u64, i64), ()> = HashMap::new();
+    for (v, run) in views {
+        if seen.insert((v.dir, run), ()).is_some() {
+            continue;
+        }
+        let keys = scan_numeric_addr_keys(reg, report_damage, v, run)?;
+        let start = keys.partition_point(|k| k.as_str() <= after);
+        for k in keys[start..].iter().take_while(|k| k.as_str() < hi).take(limit) {
+            out.push(k.clone());
+        }
+    }
+    Ok(())
+}
+
+/// A record of `v` as the seam's entry, borrowing `r` and formatting `first_seen_at` via `ts`.
+fn entry_ref(v: &FeedView, r: &Rec, with_raw: bool, ts: &mut TsCache) -> Entry {
+    Entry {
+        id: signed(r.id),
+        feed: v.origin_id.clone(),
+        rule_type: r.rule_type,
+        kind: r.kind,
+        flags: r.flags,
+        line_no: r.line_no.map(signed),
+        first_seen_at: ts.format(r.first_seen_us()),
+        first_run: signed(r.first_run.id),
+        removed_run: r.removed.map(|x| x.id).or(v.closed_run).map(signed),
+        ip: r.addr,
+        raw: with_raw.then(|| r.raw.clone()),
+        key: r.key.clone(),
+        value_json: r.value_json.clone(),
+    }
 }
 
 /// A record of `v` as the seam's entry. An entry of a deleted feed's store that was open when
@@ -341,24 +499,39 @@ impl EntrySource for SegEntries<'_> {
         with_raw: bool,
         f: &mut dyn FnMut(usize, Entry) -> ControlFlow<()>,
     ) -> Result<()> {
-        // Several pairs may name one store (a feed at two runs): it is read once.
-        let mut read: Vec<(u64, Vec<Rec>)> = Vec::new();
+        stats::inc_at_key_call();
+        let kb = key.as_bytes();
+        let hash = filter::key_hash(kb);
+        let addr = view::key_address(kb).map(|first| (first, filter::key_hash(&first)));
+        // Several pairs may name one store (a feed at two runs): it is read once in O(1).
+        let mut read: HashMap<u64, Vec<Rec>> = HashMap::new();
         for (i, (feed, run)) in feeds.iter().enumerate() {
             let Some(v) = self.view(feed, *run)? else {
                 continue;
             };
-            if !read.iter().any(|(dir, _)| *dir == v.dir) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = read.entry(v.dir) {
                 let mut recs = Vec::new();
-                self.st(
-                    &v,
-                    view::at_key_cached(&mut self.seeks.borrow_mut(), &v.segs, key.as_bytes(), &mut recs),
-                )?;
-                read.push((v.dir, recs));
+                // Release `seeks` borrow immediately after reading so re-entrant callbacks never panic.
+                let res = {
+                    let mut seeks = self.seeks.borrow_mut();
+                    view::at_key_hashed(&mut seeks, &v.segs, kb, hash, addr, None, &mut recs)
+                };
+                self.st(&v, res)?;
+                slot.insert(recs);
             }
-            let recs = read.iter().find(|(dir, _)| *dir == v.dir).map(|(_, r)| r);
-            for r in recs.into_iter().flatten() {
-                if v.live(r, *run) && f(i, entry(&v, r.clone(), with_raw)).is_break() {
-                    return Ok(());
+            if let Some(recs) = read.get(&v.dir) {
+                for r in recs {
+                    if !v.live(r, *run) {
+                        continue;
+                    }
+                    // Release `ts` borrow before invoking `f` so re-entrant callbacks never panic.
+                    let e = {
+                        let mut ts = self.ts.borrow_mut();
+                        entry_ref(&v, r, with_raw, &mut ts)
+                    };
+                    if f(i, e).is_break() {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -537,42 +710,47 @@ impl EntrySource for SegEntries<'_> {
         hi: &str,
         limit: usize,
     ) -> Result<Vec<String>> {
-        let mut all: Vec<String> = Vec::new();
-        let mut group = Vec::new();
+        stats::inc_keys_between_call();
+        if limit == 0 || after >= hi {
+            return Ok(Vec::new());
+        }
+        let mut resolved: Vec<(Arc<FeedView>, i64)> = Vec::with_capacity(feeds.len());
         for (feed, run) in feeds {
-            let Some(v) = self.view(feed, *run)? else {
-                continue;
-            };
-            let mut walk = Keyed::new(&v.segs, RuleType::Dns);
-            let mut cache = self.seeks.borrow_mut();
-            for m in &mut walk.merges {
-                self.st(&v, m.seek_cached(&mut cache, after.as_bytes()))?;
-            }
-            let mut through = after.to_owned();
-            let mut found = 0usize;
-            while found < limit
-                && let Some(key) = self.st(&v, walk.next_key(&mut group, Some(hi)))?
-            {
-                through.clone_from(&key);
-                if key.as_str() <= after {
-                    continue;
-                }
-                if group
-                    .iter()
-                    .any(|r| r.rule_type == RuleType::Dns && v.live(r, *run))
-                {
-                    all.push(key);
-                    found += 1;
-                }
-            }
-            for m in walk.merges {
-                m.save(&mut cache, through.as_bytes());
+            if let Some(v) = self.view(feed, *run)? {
+                resolved.push((v, *run));
             }
         }
-        all.sort();
-        all.dedup();
-        all.truncate(limit);
-        Ok(all)
+        let mut out = {
+            let mut cache = self.seeks.borrow_mut();
+            keys_between_heap(
+                &self.reg,
+                self.report_damage,
+                &mut cache,
+                &resolved,
+                after,
+                hi,
+                limit,
+            )?
+        };
+        if is_numeric_subtree_hi(hi) {
+            let mut extra = Vec::new();
+            collect_numeric_addr_descendants(
+                &self.reg,
+                self.report_damage,
+                resolved.iter().map(|(v, r)| (v.as_ref(), *r)),
+                after,
+                hi,
+                limit,
+                &mut extra,
+            )?;
+            if !extra.is_empty() {
+                out.extend(extra);
+                out.sort();
+                out.dedup();
+                out.truncate(limit);
+            }
+        }
+        Ok(out)
     }
 
     fn special(
@@ -666,6 +844,7 @@ impl EntrySource for SegEntries<'_> {
         cursor: Option<&OrderCursor>,
         limit: usize,
     ) -> Result<Page<OrderCursor>> {
+        stats::inc_order_page_call();
         let Some(v) = self.view(feed, run)? else {
             return Ok(empty());
         };
@@ -895,7 +1074,11 @@ impl EntrySource for SegEntries<'_> {
             return Ok(None);
         }
         let mut recs = Vec::new();
-        self.st(&v, view::at_key(&v.segs, ident.key.as_bytes(), &mut recs))?;
+        let res = {
+            let mut seeks = self.seeks.borrow_mut();
+            view::at_key_cached(&mut seeks, &v.segs, ident.key.as_bytes(), &mut recs)
+        };
+        self.st(&v, res)?;
         Ok(recs.into_iter().find(|r| is(r)).map(line))
     }
 
@@ -913,6 +1096,878 @@ impl EntrySource for SegEntries<'_> {
         Ok(None)
     }
 }
+
+/// Globally limited min-heap merge for `keys_between` over `resolved` `(view, run)` pairs.
+fn keys_between_heap(
+    reg: &Registry,
+    report_damage: bool,
+    cache: &mut SeekCache,
+    resolved: &[(Arc<FeedView>, i64)],
+    after: &str,
+    hi: &str,
+    limit: usize,
+) -> Result<Vec<String>> {
+    struct FeedWalk {
+        view: Arc<FeedView>,
+        run: i64,
+        walk: Keyed,
+        through: String,
+    }
+
+    let mut group = Vec::new();
+    let mut walks: Vec<FeedWalk> = Vec::with_capacity(resolved.len());
+    let mut heap: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::new();
+
+    for (v, run) in resolved {
+        let mut walk = Keyed::new(&v.segs, RuleType::Dns);
+        for m in &mut walk.merges {
+            m.seek_cached(cache, after.as_bytes())
+                .map_err(|e| fail_view(reg, report_damage, v, e))?;
+        }
+        let mut through = after.to_owned();
+        let mut first_key: Option<String> = None;
+        while let Some(key) = walk
+            .next_key(&mut group, Some(hi))
+            .map_err(|e| fail_view(reg, report_damage, v, e))?
+        {
+            through.clone_from(&key);
+            if key.as_str() <= after {
+                continue;
+            }
+            if group
+                .iter()
+                .any(|r| r.rule_type == RuleType::Dns && v.live(r, *run))
+            {
+                first_key = Some(key);
+                break;
+            }
+        }
+        let idx = walks.len();
+        walks.push(FeedWalk {
+            view: v.clone(),
+            run: *run,
+            walk,
+            through,
+        });
+        if let Some(k) = first_key {
+            heap.push(Reverse((k, idx)));
+        }
+    }
+
+    let mut out = Vec::new();
+    while out.len() < limit {
+        let Some(Reverse((key, _))) = heap.peek() else {
+            break;
+        };
+        let key = key.clone();
+        out.push(key.clone());
+        let need_more = out.len() < limit;
+        while heap.peek().is_some_and(|Reverse((k, _))| k == &key) {
+            let Some(Reverse((_, idx))) = heap.pop() else {
+                break;
+            };
+            if !need_more {
+                continue;
+            }
+            let fw = &mut walks[idx];
+            while let Some(next_key) = fw
+                .walk
+                .next_key(&mut group, Some(hi))
+                .map_err(|e| fail_view(reg, report_damage, &fw.view, e))?
+            {
+                fw.through.clone_from(&next_key);
+                if group
+                    .iter()
+                    .any(|r| r.rule_type == RuleType::Dns && fw.view.live(r, fw.run))
+                {
+                    heap.push(Reverse((next_key, idx)));
+                    break;
+                }
+            }
+        }
+    }
+
+    // Save cursors back only after the whole call succeeds.
+    for fw in walks {
+        for m in fw.walk.merges {
+            m.save(cache, fw.through.as_bytes());
+        }
+    }
+    Ok(out)
+}
+
+// --- OrderedEntries ------------------------------------------------------------------------------
+
+struct ResolvedFeed {
+    view: Arc<FeedView>,
+    /// Weak filter cache slots matching `view.segs` (oldest first); pins zero bytes outside Gate.
+    filters: Vec<Option<Weak<Filter>>>,
+}
+
+struct FeedSlot {
+    feed: String,
+    run: i64,
+    resolved: Option<usize>,
+}
+
+struct RangeStream {
+    view: Arc<FeedView>,
+    run: i64,
+    keyed: Keyed,
+    cur_key: Option<String>,
+    ended: bool,
+}
+
+impl RangeStream {
+    fn new(view: Arc<FeedView>, run: i64) -> RangeStream {
+        let keyed = Keyed::new(&view.segs, RuleType::Dns);
+        RangeStream {
+            view,
+            run,
+            keyed,
+            cur_key: None,
+            ended: false,
+        }
+    }
+
+    /// Advances to the first live `dns` key strictly greater than `target`.
+    fn advance_after(&mut self, target: &[u8], group: &mut Vec<Rec>) -> store::Result<Option<String>> {
+        if self.ended {
+            return Ok(None);
+        }
+        if self.cur_key.as_deref().is_some_and(|k| k.as_bytes() > target) {
+            return Ok(self.cur_key.clone());
+        }
+        self.keyed.seek(target)?;
+        while let Some(key) = self.keyed.next_key(group, None)? {
+            if key.as_bytes() <= target {
+                continue;
+            }
+            if group
+                .iter()
+                .any(|r| r.rule_type == RuleType::Dns && self.view.live(r, self.run))
+            {
+                self.cur_key = Some(key.clone());
+                return Ok(Some(key));
+            }
+        }
+        self.cur_key = None;
+        self.ended = true;
+        Ok(None)
+    }
+
+    /// Advances past the current key to the next live `dns` key.
+    fn advance_next(&mut self, group: &mut Vec<Rec>) -> store::Result<Option<String>> {
+        if self.ended {
+            return Ok(None);
+        }
+        while let Some(key) = self.keyed.next_key(group, None)? {
+            if group
+                .iter()
+                .any(|r| r.rule_type == RuleType::Dns && self.view.live(r, self.run))
+            {
+                self.cur_key = Some(key.clone());
+                return Ok(Some(key));
+            }
+        }
+        self.cur_key = None;
+        self.ended = true;
+        Ok(None)
+    }
+}
+
+/// Persistent lazy k-way min-heap for ascending `keys_between` subtree probes.
+struct RangeHeap {
+    mask: Vec<bool>,
+    streams: Vec<RangeStream>,
+    heap: BinaryHeap<Reverse<(String, usize)>>,
+    /// Every stream holds its first live DNS key strictly greater than `high_water` (or `ended`).
+    high_water: String,
+    initialized: bool,
+    group: Vec<Rec>,
+}
+
+impl RangeHeap {
+    fn new(slots: &[FeedSlot], views: &[ResolvedFeed], mask: Vec<bool>) -> RangeHeap {
+        let mut streams = Vec::new();
+        let mut seen: HashMap<(u64, i64), ()> = HashMap::new();
+        for (i, slot) in slots.iter().enumerate() {
+            if !mask.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(vidx) = slot.resolved else {
+                continue;
+            };
+            let view = views[vidx].view.clone();
+            if seen.insert((view.dir, slot.run), ()).is_some() {
+                continue;
+            }
+            streams.push(RangeStream::new(view, slot.run));
+        }
+        RangeHeap {
+            mask,
+            streams,
+            heap: BinaryHeap::new(),
+            high_water: String::new(),
+            initialized: false,
+            group: Vec::new(),
+        }
+    }
+
+    fn query(
+        &mut self,
+        reg: &Registry,
+        report_damage: bool,
+        after: &str,
+        hi: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if !self.initialized {
+            for (idx, s) in self.streams.iter_mut().enumerate() {
+                let k = s
+                    .advance_after(after.as_bytes(), &mut self.group)
+                    .map_err(|e| fail_view(reg, report_damage, &s.view, e))?;
+                if let Some(k) = k {
+                    self.heap.push(Reverse((k, idx)));
+                }
+            }
+            self.high_water = after.to_owned();
+            self.initialized = true;
+        }
+
+        // O(1) empty-subtree fast path: no stream has any key in (high_water, min_key).
+        let Some(Reverse((min_key, _))) = self.heap.peek() else {
+            return Ok(Vec::new());
+        };
+        if min_key.as_str() >= hi {
+            return Ok(Vec::new());
+        }
+
+        while self
+            .heap
+            .peek()
+            .is_some_and(|Reverse((k, _))| k.as_str() <= after)
+        {
+            if self.high_water.as_str() < after {
+                self.high_water = after.to_owned();
+            }
+            let Some(Reverse((_, idx))) = self.heap.pop() else {
+                break;
+            };
+            let s = &mut self.streams[idx];
+            let next = s
+                .advance_after(after.as_bytes(), &mut self.group)
+                .map_err(|e| fail_view(reg, report_damage, &s.view, e))?;
+            if let Some(k) = next {
+                self.heap.push(Reverse((k, idx)));
+            }
+        }
+
+        let Some(Reverse((min_key, _))) = self.heap.peek() else {
+            return Ok(Vec::new());
+        };
+        if min_key.as_str() >= hi {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(Reverse((next_key, _))) = self.heap.peek() else {
+                break;
+            };
+            if next_key.as_str() >= hi {
+                break;
+            }
+            let key = next_key.clone();
+            self.high_water.clone_from(&key);
+            out.push(key.clone());
+            while self.heap.peek().is_some_and(|Reverse((k, _))| k == &key) {
+                let Some(Reverse((_, idx))) = self.heap.pop() else {
+                    break;
+                };
+                let s = &mut self.streams[idx];
+                let k2 = s
+                    .advance_next(&mut self.group)
+                    .map_err(|e| fail_view(reg, report_damage, &s.view, e))?;
+                if let Some(k2) = k2 {
+                    self.heap.push(Reverse((k2, idx)));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Persistent `Send + 'static` reader for ordered point (`at_key`) and subtree (`keys_between`)
+/// reads over a fixed snapshot of feeds.
+///
+/// Deduplicates resolved views by `(dir, Arc::as_ptr)`, caches `Weak<Filter>` handles so hot
+/// lookups stay lock-free without pinning filters outside `Gate::FILTER_CAP`, maintains an O(1)
+/// CLOCK `SeekCache`, and uses a lazy `RangeHeap` for O(1) empty-subtree probes with
+/// non-destructive fallbacks for hyphenated-sibling and numeric IPv4-literal prefixes.
+pub struct OrderedEntries {
+    reg: Arc<Registry>,
+    report_damage: bool,
+    slots: Vec<FeedSlot>,
+    views: Vec<ResolvedFeed>,
+    unique_views: bool,
+    seeks: SeekCache,
+    range: Option<RangeHeap>,
+    /// Lazily populated sorted reversed IPv4 literal keys per `(view.dir, run)`.
+    /// Stays empty unless a 1..=3-octet numeric subtree query is issued.
+    numeric_addr: HashMap<(u64, i64), Vec<String>>,
+    ts: TsCache,
+    scratch_recs: Vec<Rec>,
+}
+
+impl OrderedEntries {
+    pub fn open(reg: Arc<Registry>, feeds: &[FeedRun<'_>], report_damage: bool) -> Result<OrderedEntries> {
+        let mut views: Vec<ResolvedFeed> = Vec::new();
+        let mut by_view: HashMap<(u64, *const FeedView), usize> = HashMap::new();
+        let mut slots: Vec<FeedSlot> = Vec::with_capacity(feeds.len());
+        let mut unique_views = true;
+
+        for &(feed, run) in feeds {
+            let resolved = match resolve_view(&reg, feed, run)? {
+                Some(v) => {
+                    let key = (v.dir, Arc::as_ptr(&v));
+                    let idx = match by_view.get(&key) {
+                        Some(&existing) => {
+                            unique_views = false;
+                            existing
+                        }
+                        None => {
+                            let idx = views.len();
+                            let filters = vec![None; v.segs.len()];
+                            views.push(ResolvedFeed { view: v, filters });
+                            by_view.insert(key, idx);
+                            idx
+                        }
+                    };
+                    Some(idx)
+                }
+                None => None,
+            };
+            slots.push(FeedSlot {
+                feed: feed.to_string(),
+                run,
+                resolved,
+            });
+        }
+
+        Ok(OrderedEntries {
+            reg,
+            report_damage,
+            slots,
+            views,
+            unique_views,
+            seeks: SeekCache::default(),
+            range: None,
+            numeric_addr: HashMap::new(),
+            ts: TsCache::default(),
+            scratch_recs: Vec::new(),
+        })
+    }
+
+    /// Re-verifies that no feed store held by this reader was marked damaged since `open`.
+    pub fn check_health(&self) -> Result<()> {
+        for slot in &self.slots {
+            if let Some(idx) = slot.resolved {
+                check_usable(&self.reg, &self.views[idx].view, &slot.feed, slot.run)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Point lookup at `key` across the snapshot feeds, yielding `(slot_index, Entry)` to `f`.
+    pub fn at_key(
+        &mut self,
+        key: &str,
+        with_raw: bool,
+        f: &mut dyn FnMut(usize, Entry) -> ControlFlow<()>,
+    ) -> Result<()> {
+        self.check_health()?;
+        stats::inc_at_key_call();
+        let kb = key.as_bytes();
+        let hash = filter::key_hash(kb);
+        let addr = view::key_address(kb).map(|first| (first, filter::key_hash(&first)));
+
+        if self.unique_views {
+            for (slot_idx, slot) in self.slots.iter().enumerate() {
+                let Some(vidx) = slot.resolved else {
+                    continue;
+                };
+                self.scratch_recs.clear();
+                let rf = &mut self.views[vidx];
+                view::at_key_hashed(
+                    &mut self.seeks,
+                    &rf.view.segs,
+                    kb,
+                    hash,
+                    addr,
+                    Some(&mut rf.filters),
+                    &mut self.scratch_recs,
+                )
+                .map_err(|e| fail_view(&self.reg, self.report_damage, &rf.view, e))?;
+                for r in &self.scratch_recs {
+                    if rf.view.live(r, slot.run)
+                        && f(slot_idx, entry_ref(&rf.view, r, with_raw, &mut self.ts)).is_break()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let mut cached: Vec<Option<Vec<Rec>>> = vec![None; self.views.len()];
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            let Some(vidx) = slot.resolved else {
+                continue;
+            };
+            if cached[vidx].is_none() {
+                let mut recs = Vec::new();
+                let rf = &mut self.views[vidx];
+                view::at_key_hashed(
+                    &mut self.seeks,
+                    &rf.view.segs,
+                    kb,
+                    hash,
+                    addr,
+                    Some(&mut rf.filters),
+                    &mut recs,
+                )
+                .map_err(|e| fail_view(&self.reg, self.report_damage, &rf.view, e))?;
+                cached[vidx] = Some(recs);
+            }
+            let view = &self.views[vidx].view;
+            if let Some(recs) = cached[vidx].as_deref() {
+                for r in recs {
+                    if view.live(r, slot.run)
+                        && f(slot_idx, entry_ref(view, r, with_raw, &mut self.ts)).is_break()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Distinct keys strictly in `(after, hi)` across all feeds in this reader, ascending, at most `limit`.
+    pub fn keys_between(&mut self, after: &str, hi: &str, limit: usize) -> Result<Vec<String>> {
+        self.keys_between_masked(None, None, after, hi, limit)
+    }
+
+    /// Like [`Self::keys_between`], restricting `Plain`/`Other` DNS scans to slots where
+    /// `dns_mask[slot]` is true and numeric-prefix `Sect::Addr` IPv4-literal scans to slots where
+    /// `ip_mask` (if given, else `dns_mask`) is true.
+    pub fn keys_between_filtered(
+        &mut self,
+        dns_mask: &[bool],
+        ip_mask: Option<&[bool]>,
+        after: &str,
+        hi: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.keys_between_masked(Some(dns_mask), ip_mask, after, hi, limit)
+    }
+
+    fn resolved_for_mask(&self, mask: &[bool]) -> Vec<(Arc<FeedView>, i64)> {
+        let mut out = Vec::new();
+        let mut seen: HashMap<(u64, i64), ()> = HashMap::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            if !mask.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(vidx) = slot.resolved else {
+                continue;
+            };
+            let v = &self.views[vidx].view;
+            if seen.insert((v.dir, slot.run), ()).is_none() {
+                out.push((v.clone(), slot.run));
+            }
+        }
+        out
+    }
+
+    fn keys_between_masked(
+        &mut self,
+        dns_mask: Option<&[bool]>,
+        ip_mask: Option<&[bool]>,
+        after: &str,
+        hi: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.check_health()?;
+        stats::inc_keys_between_call();
+        if limit == 0 || after >= hi {
+            return Ok(Vec::new());
+        }
+        let dns_bits: Vec<bool> = match dns_mask {
+            Some(m) => m.to_vec(),
+            None => vec![true; self.slots.len()],
+        };
+
+        // Numeric subtree prefixes (e.g. `4.3/` covering reversed IPv4 literal `4.3.2.1`) use a
+        // non-destructive fallback so `RangeHeap::high_water` never advances past a truncated `limit`.
+        if is_numeric_subtree_hi(hi) {
+            let dns_resolved = self.resolved_for_mask(&dns_bits);
+            let mut out = keys_between_heap(
+                &self.reg,
+                self.report_damage,
+                &mut self.seeks,
+                &dns_resolved,
+                after,
+                hi,
+                limit,
+            )?;
+            let ip_bits: Vec<bool> = match ip_mask {
+                Some(m) => m.to_vec(),
+                None => vec![true; self.slots.len()],
+            };
+            let ip_resolved = self.resolved_for_mask(&ip_bits);
+            let mut extra = Vec::new();
+            for (v, run) in &ip_resolved {
+                let cache_key = (v.dir, *run);
+                if !self.numeric_addr.contains_key(&cache_key) {
+                    let keys = scan_numeric_addr_keys(&self.reg, self.report_damage, v, *run)?;
+                    self.numeric_addr.insert(cache_key, keys);
+                }
+                if let Some(keys) = self.numeric_addr.get(&cache_key) {
+                    let start = keys.partition_point(|k| k.as_str() <= after);
+                    for k in keys[start..].iter().take_while(|k| k.as_str() < hi).take(limit) {
+                        extra.push(k.clone());
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                out.extend(extra);
+                out.sort();
+                out.dedup();
+                out.truncate(limit);
+            }
+            return Ok(out);
+        }
+
+        // If the persistent heap exists for a different mask or is already past `after` (e.g. a
+        // hyphenated sibling `com.ads-click.` queried after `com.ads.`), answer non-destructively.
+        let use_heap = match &self.range {
+            None => true,
+            Some(rh) => rh.mask == dns_bits && (!rh.initialized || after >= rh.high_water.as_str()),
+        };
+        if !use_heap {
+            let dns_resolved = self.resolved_for_mask(&dns_bits);
+            return keys_between_heap(
+                &self.reg,
+                self.report_damage,
+                &mut self.seeks,
+                &dns_resolved,
+                after,
+                hi,
+                limit,
+            );
+        }
+
+        // Take ownership of the heap before mutating so any mid-call error drops it cleanly.
+        let mut rh = match self.range.take() {
+            Some(rh) => rh,
+            None => RangeHeap::new(&self.slots, &self.views, dns_bits),
+        };
+        let keys = rh.query(&self.reg, self.report_damage, after, hi, limit)?;
+        self.range = Some(rh);
+        Ok(keys)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_weak_filters(&self) -> usize {
+        self.views
+            .iter()
+            .flat_map(|rf| rf.filters.iter())
+            .filter(|w| w.as_ref().and_then(Weak::upgrade).is_some())
+            .count()
+    }
+}
+
+// --- OrderStream ---------------------------------------------------------------------------------
+
+/// Result of one bounded [`OrderStream::step`].
+pub enum OrderStep {
+    /// Still scanning the feed's segments into the external sorter.
+    Scanning,
+    /// Draining sorted entries in exact [`EntrySource::order_page`] order.
+    Rows { entries: Vec<Entry>, done: bool },
+}
+
+enum OrderState {
+    Scanning {
+        sect: usize,
+        merge: Option<Merge>,
+        sorter: Option<Sorter>,
+    },
+    Draining {
+        sorted: Sorted,
+    },
+    Done,
+}
+
+/// Fixed header length of an [`OrderStream`] sort record:
+/// `line_no_sort(8) + rule_type(1) + kind(1) + flags(2) + id(8) + key_len(4) + val_len(4)`.
+const ORDER_REC_HEAD: usize = 28;
+
+fn encode_order_rec(v: &FeedView, r: &Rec, out: &mut Vec<u8>) -> store::Result<()> {
+    out.clear();
+    let line_no_sort = r.line_no.map(signed).unwrap_or(0);
+    let key_b = r.key.as_bytes();
+    let val_b = r.value_json.as_bytes();
+    let key_len = u32::try_from(key_b.len()).or_else(|_| store::misuse("order key too large"))?;
+    let val_len = u32::try_from(val_b.len()).or_else(|_| store::misuse("order value too large"))?;
+    out.extend_from_slice(&line_no_sort.to_le_bytes());
+    out.push(type_code(r.rule_type));
+    out.push(kind_code(r.kind));
+    out.extend_from_slice(&r.flags.to_le_bytes());
+    out.extend_from_slice(&signed(r.id).to_le_bytes());
+    out.extend_from_slice(&key_len.to_le_bytes());
+    out.extend_from_slice(&val_len.to_le_bytes());
+    out.extend_from_slice(key_b);
+    out.extend_from_slice(val_b);
+    out.push(u8::from(r.line_no.is_some()));
+    out.extend_from_slice(&r.first_seen_us().to_le_bytes());
+    out.extend_from_slice(&signed(r.first_run.id).to_le_bytes());
+    match r.removed.map(|x| x.id).or(v.closed_run).map(signed) {
+        Some(rem) => {
+            out.push(1);
+            out.extend_from_slice(&rem.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+    match r.addr {
+        Some((first, last)) => {
+            out.push(1);
+            out.extend_from_slice(&first);
+            out.extend_from_slice(&last);
+        }
+        None => out.push(0),
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "matches the 7-tuple order_key layout verbatim"
+)]
+fn parse_order_key(buf: &[u8]) -> Option<(i64, &'static str, &'static str, &[u8], u16, &[u8], i64)> {
+    if buf.len() < ORDER_REC_HEAD {
+        return None;
+    }
+    let line_no = i64::from_le_bytes(buf[0..8].try_into().ok()?);
+    let rt = type_of(buf[8])?.as_str();
+    let kind = kind_of(buf[9])?.as_str();
+    let flags = u16::from_le_bytes(buf[10..12].try_into().ok()?);
+    let id = i64::from_le_bytes(buf[12..20].try_into().ok()?);
+    let key_len = usize::try_from(u32::from_le_bytes(buf[20..24].try_into().ok()?)).ok()?;
+    let val_len = usize::try_from(u32::from_le_bytes(buf[24..28].try_into().ok()?)).ok()?;
+    let key_end = ORDER_REC_HEAD.checked_add(key_len)?;
+    let val_end = key_end.checked_add(val_len)?;
+    let key = buf.get(ORDER_REC_HEAD..key_end)?;
+    let val = buf.get(key_end..val_end)?;
+    Some((line_no, rt, kind, key, flags, val, id))
+}
+
+/// Exact 7-tuple [`order_key`] comparator on records produced by [`encode_order_rec`].
+fn order_rec_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    match (parse_order_key(a), parse_order_key(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.cmp(b),
+    }
+}
+
+fn decode_order_rec(buf: &[u8], v: &FeedView, ts: &mut TsCache) -> store::Result<Entry> {
+    let mut r = Reader::new(buf);
+    let line_no_val = r.i64_le()?;
+    let rule_type = type_of(r.u8()?).ok_or_else(|| StoreError::Corrupt("order record rule type".into()))?;
+    let kind = kind_of(r.u8()?).ok_or_else(|| StoreError::Corrupt("order record kind".into()))?;
+    let flags = u16::from_le_bytes(r.array()?);
+    let id = r.i64_le()?;
+    let key_len = usize::try_from(r.u32_le()?).or_else(|_| store::corrupt("order key length"))?;
+    let val_len = usize::try_from(r.u32_le()?).or_else(|_| store::corrupt("order value length"))?;
+    let key = std::str::from_utf8(r.bytes(key_len)?)
+        .or_else(|_| store::corrupt("order record key utf-8"))?
+        .to_owned();
+    let value_json = std::str::from_utf8(r.bytes(val_len)?)
+        .or_else(|_| store::corrupt("order record value utf-8"))?
+        .to_owned();
+    let has_line = r.u8()? != 0;
+    let first_seen_us = r.i64_le()?;
+    let first_run = r.i64_le()?;
+    let removed_run = match r.u8()? {
+        0 => None,
+        1 => Some(r.i64_le()?),
+        _ => return store::corrupt("order record removed flag"),
+    };
+    let ip = match r.u8()? {
+        0 => None,
+        1 => Some((r.array::<16>()?, r.array::<16>()?)),
+        _ => return store::corrupt("order record ip flag"),
+    };
+    if !r.is_empty() {
+        return store::corrupt("order record has trailing bytes");
+    }
+    Ok(Entry {
+        id,
+        feed: v.origin_id.clone(),
+        rule_type,
+        kind,
+        key,
+        flags,
+        value_json,
+        line_no: has_line.then_some(line_no_val),
+        first_seen_at: ts.format(first_seen_us),
+        first_run,
+        removed_run,
+        ip,
+        raw: None,
+    })
+}
+
+/// Single-pass bounded-RAM stream yielding every live entry of one feed in exact
+/// [`EntrySource::order_page`] order without quadratic full-feed rescans.
+///
+/// Segment read failures route through [`fail_view`] (marking the feed store damaged when
+/// appropriate); scratch spool/sorter/decode failures route through [`staging_err`] and never
+/// mark the feed store damaged.
+pub struct OrderStream {
+    reg: Arc<Registry>,
+    report_damage: bool,
+    feed: String,
+    run: i64,
+    view: Arc<FeedView>,
+    state: OrderState,
+    buf: Vec<u8>,
+    ts: TsCache,
+}
+
+impl OrderStream {
+    /// Opens an [`OrderStream`] with the default [`ORDER_SORT_BYTES`] (16 MiB) sort budget.
+    pub fn open(
+        reg: Arc<Registry>,
+        feed: &str,
+        run: i64,
+        report_damage: bool,
+    ) -> Result<Option<OrderStream>> {
+        OrderStream::open_with_budget(reg, feed, run, ORDER_SORT_BYTES, report_damage)
+    }
+
+    /// Opens an [`OrderStream`] with an explicit external-sort memory budget (tests).
+    pub fn open_with_budget(
+        reg: Arc<Registry>,
+        feed: &str,
+        run: i64,
+        budget: usize,
+        report_damage: bool,
+    ) -> Result<Option<OrderStream>> {
+        let Some(view) = resolve_view(&reg, feed, run)? else {
+            return Ok(None);
+        };
+        let sorter = Sorter::new(reg.fs(), &reg.staging(), "order", budget, order_rec_cmp);
+        Ok(Some(OrderStream {
+            reg,
+            report_damage,
+            feed: feed.to_string(),
+            run,
+            view,
+            state: OrderState::Scanning {
+                sect: 0,
+                merge: None,
+                sorter: Some(sorter),
+            },
+            buf: Vec::new(),
+            ts: TsCache::default(),
+        }))
+    }
+
+    /// Performs one bounded step: either scans up to `scan_budget` segment records (live or closed)
+    /// into the external sorter, or drains up to `row_limit` sorted entries.
+    pub fn step(&mut self, scan_budget: usize, row_limit: usize) -> Result<OrderStep> {
+        let scan_budget = scan_budget.max(1);
+        let row_limit = row_limit.max(1);
+        match &mut self.state {
+            OrderState::Scanning { sect, merge, sorter } => {
+                check_usable(&self.reg, &self.view, &self.feed, self.run)?;
+                let mut scanned = 0usize;
+                while scanned < scan_budget && *sect < Sect::ALL.len() {
+                    let s = Sect::ALL[*sect];
+                    let m = merge.get_or_insert_with(|| Merge::streaming(&self.view.segs, s));
+                    match m
+                        .pull()
+                        .map_err(|e| fail_view(&self.reg, self.report_damage, &self.view, e))?
+                    {
+                        Some(r) => {
+                            scanned += 1;
+                            if self.view.live(&r, self.run) {
+                                encode_order_rec(&self.view, &r, &mut self.buf)
+                                    .map_err(|e| staging_err(&self.view, e))?;
+                                if let Some(sr) = sorter.as_mut() {
+                                    sr.push(&self.buf).map_err(|e| staging_err(&self.view, e))?;
+                                }
+                            }
+                        }
+                        None => {
+                            *merge = None;
+                            *sect += 1;
+                        }
+                    }
+                }
+                if *sect >= Sect::ALL.len() {
+                    let sr = sorter
+                        .take()
+                        .ok_or_else(|| staging_err(&self.view, anyhow::anyhow!("order sorter missing")))?;
+                    let sorted = sr.finish().map_err(|e| staging_err(&self.view, e))?;
+                    self.state = OrderState::Draining { sorted };
+                    if scanned == 0 {
+                        // Empty feed: finish immediately without an extra empty step.
+                        return self.step(scan_budget, row_limit);
+                    }
+                }
+                Ok(OrderStep::Scanning)
+            }
+            OrderState::Draining { sorted } => {
+                let mut entries = Vec::with_capacity(row_limit.min(4096));
+                let mut done = false;
+                while entries.len() < row_limit {
+                    match sorted.pull().map_err(|e| staging_err(&self.view, e))? {
+                        Some(rec) => {
+                            let e = decode_order_rec(rec, &self.view, &mut self.ts)
+                                .map_err(|e| staging_err(&self.view, e))?;
+                            entries.push(e);
+                        }
+                        None => {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                if done {
+                    self.state = OrderState::Done;
+                }
+                Ok(OrderStep::Rows { entries, done })
+            }
+            OrderState::Done => Ok(OrderStep::Rows {
+                entries: Vec::new(),
+                done: true,
+            }),
+        }
+    }
+}
+
+const _: () = {
+    fn assert_send_static<T: Send + 'static>() {}
+    fn check() {
+        assert_send_static::<OrderedEntries>();
+        assert_send_static::<OrderStream>();
+    }
+    let _ = check;
+};
 
 #[cfg(test)]
 mod tests {
@@ -1594,5 +2649,480 @@ mod tests {
             Err(Error::Store(_))
         ));
         assert!(matches!(s.raw_of(("a", HEAD), 1), Err(Error::Store(_))));
+    }
+
+    #[test]
+    fn ordered_entries_24_feeds_scaling_and_edge_keys() {
+        use crate::store::fs::Op;
+        use crate::store::record::tests::{cidr, name};
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, mem) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+
+        // 24 feeds × 2 segments each (48 segments > old 16-slot FIFO SeekCache).
+        let mut feed_names = Vec::new();
+        let mut all_keys = Vec::new();
+        let mut next_id = 1u64;
+        for f in 0..24usize {
+            let fname = format!("f{f:02}");
+            let mut segs = Vec::new();
+            for s in 0..2usize {
+                let mut recs = Vec::new();
+                for k in 0..80usize {
+                    let host = format!("h{k:03}.f{f:02}s{s}.example");
+                    let r = name(next_id, &host, (s + 1) as u64);
+                    all_keys.push(r.key.clone());
+                    recs.push(r);
+                    next_id += 1;
+                }
+                if f == 0 && s == 0 {
+                    for host in ["ads.com", "sub.ads.com", "ads-click.com", "sub.ads-click.com"] {
+                        let r = name(next_id, host, 1);
+                        all_keys.push(r.key.clone());
+                        recs.push(r);
+                        next_id += 1;
+                    }
+                }
+                if f == 1 && s == 1 {
+                    let mut lit = cidr(next_id, "1.2.3.4", 2);
+                    lit.kind = Kind::IpLiteral;
+                    lit.raw = "||1.2.3.4^".to_string();
+                    lit.value_json = "{\"pattern\":\"||1.2.3.4^\"}".to_string();
+                    recs.push(lit);
+                    next_id += 1;
+                }
+                let p = format!("/d/staging/{fname}-s{s}.seg");
+                write(&fs, &p, recs);
+                let seg = Segment::open(&fs, Path::new(&p), None).unwrap();
+                seg.filter().unwrap();
+                segs.push(seg);
+            }
+            let row = control::ensure_store(&w.c, &fname).unwrap();
+            reg.install(row.view(segs));
+            feed_names.push(fname);
+        }
+
+        all_keys.sort();
+        all_keys.dedup();
+        let pairs: Vec<(&str, i64)> = feed_names.iter().map(|f| (f.as_str(), HEAD)).collect();
+        let mut ordered = OrderedEntries::open(reg.clone(), &pairs, true).unwrap();
+
+        mem.count_only(&[Op::Read]);
+        let stats_before = stats::StoreStats::snapshot();
+        let reads_before = mem.calls();
+        for key in &all_keys {
+            let mut hits = 0usize;
+            ordered
+                .at_key(key, false, &mut |_, e| {
+                    assert_eq!(e.key, *key);
+                    hits += 1;
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(hits, 1, "expected 1 hit for {key}");
+        }
+        let reads = mem.calls() - reads_before;
+        let delta = stats::StoreStats::snapshot().since(stats_before);
+        // With 48 segments cached in CLOCK SeekCache, ascending lookups across all keys should
+        // read far fewer blocks than key count and achieve high seek-cache hit ratio.
+        assert!(
+            reads < (all_keys.len() / 2) as u64,
+            "expected bounded reads across 48 segments, got {reads} for {} keys",
+            all_keys.len()
+        );
+        assert!(
+            delta.seek_cache_hits > delta.seek_cache_misses,
+            "expected seek cache hits ({}) > misses ({})",
+            delta.seek_cache_hits,
+            delta.seek_cache_misses
+        );
+
+        // Hyphenated sibling query order: querying `com.ads.` then `com.ads-click.` (`'-' < '.'`)
+        // must answer non-destructively without corrupting subsequent queries.
+        let sub_ads = ordered.keys_between("com.ads.", "com.ads/", 10).unwrap();
+        assert_eq!(sub_ads, vec!["com.ads.sub".to_string()]);
+        let sub_hyphen = ordered
+            .keys_between("com.ads-click.", "com.ads-click/", 10)
+            .unwrap();
+        assert_eq!(sub_hyphen, vec!["com.ads-click.sub".to_string()]);
+        let sub_f00 = ordered
+            .keys_between("example.f00s0.", "example.f00s0/", 5)
+            .unwrap();
+        assert_eq!(sub_f00.len(), 5);
+
+        // Numeric wildcard prefix discovers IPv4 literal `1.2.3.4` as reversed `"4.3.2.1"`.
+        let num_desc = ordered.keys_between("4.3.", "4.3/", 10).unwrap();
+        assert_eq!(num_desc, vec!["4.3.2.1".to_string()]);
+    }
+
+    #[test]
+    fn order_stream_matches_sql_oracle_and_handles_spill_cancel_and_corrupt_staging() {
+        let mut rng = Rng(99);
+        let mut w = World::new();
+        for n in 0..6u64 {
+            w.run(&mut rng, "a", 45, n % 2 == 0);
+        }
+        let sql = SqlEntries::new(&w.c);
+
+        // 1. Exact parity against SQL oracle across small spill budget (forces real disk spills
+        //    under `staging/`) and small scan/row budgets.
+        let mut oracle = Vec::new();
+        let mut cur = None;
+        loop {
+            let p = sql.order_page(("a", HEAD), cur.as_ref(), 17).unwrap();
+            oracle.extend(p.entries);
+            match p.next {
+                Some(n) => cur = Some(n),
+                None => break,
+            }
+        }
+        assert!(oracle.len() > 50);
+
+        let mut stream = OrderStream::open_with_budget(w.reg.clone(), "a", HEAD, 512, true)
+            .unwrap()
+            .unwrap();
+        let mut got = Vec::new();
+        let mut saw_scanning = false;
+        loop {
+            match stream.step(20, 11).unwrap() {
+                OrderStep::Scanning => saw_scanning = true,
+                OrderStep::Rows { entries, done } => {
+                    got.extend(entries);
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_scanning, "expected bounded scanning steps");
+        assert_eq!(got, oracle);
+        drop(stream);
+        assert!(
+            w.reg.fs().list(&w.reg.staging()).unwrap().is_empty(),
+            "staging directory must be clean after OrderStream completes"
+        );
+
+        // 2. Mid-spill drop/cancel and corrupt staging test: write enough entries (> 64 KiB
+        //    Sorter::FRAME) so `OrderStream` genuinely spills multiple runs into `staging/`.
+        let (fs2, _mem2) = mem();
+        let reg2 = Registry::new(fs2.clone(), Path::new("/d"));
+        let spill_recs: Vec<Rec> = (0..1800u64)
+            .map(|i| {
+                let mut r = crate::store::record::tests::name(
+                    i + 1,
+                    &format!("spill-{i:04}-padding-hostname-for-sorter-frame.example"),
+                    1,
+                );
+                r.line_no = Some(1800 - i);
+                r
+            })
+            .collect();
+        crate::store::segment::tests::write(&fs2, "/d/staging/spill.seg", spill_recs);
+        let seg2 = Segment::open(&fs2, Path::new("/d/staging/spill.seg"), None).unwrap();
+        let row2 = control::ensure_store(&w.c, "spill_feed").unwrap();
+        let dir2 = row2.dir;
+        reg2.install(row2.view(vec![seg2]));
+
+        let mut cancelled = OrderStream::open_with_budget(reg2.clone(), "spill_feed", HEAD, 1, true)
+            .unwrap()
+            .unwrap();
+        // Step until at least one spill file exists under staging/ (other than spill.seg).
+        let mut saw_spill = false;
+        for _ in 0..200 {
+            let step = cancelled.step(50, 10).unwrap();
+            let spills: Vec<String> = reg2
+                .fs()
+                .list(&reg2.staging())
+                .unwrap()
+                .into_iter()
+                .filter(|f| f != "spill.seg")
+                .collect();
+            if !spills.is_empty() {
+                saw_spill = true;
+                break;
+            }
+            if matches!(step, OrderStep::Rows { done: true, .. }) {
+                break;
+            }
+        }
+        assert!(saw_spill, "tiny sort budget should spill files into staging/");
+        drop(cancelled);
+        let remaining: Vec<String> = reg2
+            .fs()
+            .list(&reg2.staging())
+            .unwrap()
+            .into_iter()
+            .filter(|f| f != "spill.seg")
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "dropping OrderStream mid-spill must clean staging files: {remaining:?}"
+        );
+
+        // 3. Corrupt/missing spill file returns Err WITHOUT marking the feed store damaged.
+        let mut broken = OrderStream::open_with_budget(reg2.clone(), "spill_feed", HEAD, 1, true)
+            .unwrap()
+            .unwrap();
+        let mut corrupted = false;
+        let mut err_seen = None;
+        for _ in 0..400 {
+            if !corrupted {
+                let spills: Vec<String> = reg2
+                    .fs()
+                    .list(&reg2.staging())
+                    .unwrap()
+                    .into_iter()
+                    .filter(|f| f != "spill.seg")
+                    .collect();
+                if let Some(name) = spills.first() {
+                    let path = reg2.staging().join(name);
+                    reg2.fs().unlink(&path).unwrap();
+                    corrupted = true;
+                }
+            }
+            match broken.step(50, 10) {
+                Ok(OrderStep::Rows { done: true, .. }) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    err_seen = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(corrupted, "expected to unlink a spill file");
+        assert!(err_seen.is_some(), "missing spill file must fail OrderStream");
+        assert!(
+            !reg2.is_damaged(dir2),
+            "staging/spill failure must NEVER mark the feed store damaged"
+        );
+        drop(broken);
+        let leftover: Vec<String> = reg2
+            .fs()
+            .list(&reg2.staging())
+            .unwrap()
+            .into_iter()
+            .filter(|f| f != "spill.seg")
+            .collect();
+        assert!(leftover.is_empty(), "leftover spill files: {leftover:?}");
+    }
+
+    #[test]
+    fn seg_entries_at_key_allows_reentrant_callback() {
+        use crate::store::record::tests::name;
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let r1 = name(1, "alpha.example", 1);
+        let r2 = name(2, "beta.example", 1);
+        write(&fs, "/d/staging/re.seg", vec![r1.clone(), r2.clone()]);
+        let seg = Segment::open(&fs, Path::new("/d/staging/re.seg"), None).unwrap();
+        let row = control::ensure_store(&w.c, "f").unwrap();
+        reg.install(row.view(vec![seg]));
+
+        let src = SegEntries::new(&w.c, reg);
+        let mut inner_hits = 0usize;
+        let mut outer_hits = 0usize;
+        src.at_key(&[("f", HEAD)], &r1.key, false, &mut |_, e| {
+            outer_hits += 1;
+            assert_eq!(e.key, r1.key);
+            // Re-enter `at_key` while inside the callback: must not panic on RefCell borrows.
+            src.at_key(&[("f", HEAD)], &r2.key, false, &mut |_, inner| {
+                inner_hits += 1;
+                assert_eq!(inner.key, r2.key);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(outer_hits, 1);
+        assert_eq!(inner_hits, 1);
+    }
+
+    #[test]
+    fn ordered_entries_weak_filters_release_under_gate_make_room() {
+        use crate::store::record::tests::name;
+        use crate::store::segment::Gate;
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, _m) = mem();
+        // Tiny filter cap forces `Gate::make_room` to drop earlier segments' filters as soon as
+        // another segment loads its filter.
+        let gate = Gate::new(1, 64);
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+
+        let r1 = name(1, "one.example", 1);
+        let r2 = name(2, "two.example", 1);
+        write(&fs, "/d/staging/wf1.seg", vec![r1.clone()]);
+        write(&fs, "/d/staging/wf2.seg", vec![r2.clone()]);
+        let seg1 = Segment::open_with(&fs, Path::new("/d/staging/wf1.seg"), None, Some(&gate)).unwrap();
+        let seg2 = Segment::open_with(&fs, Path::new("/d/staging/wf2.seg"), None, Some(&gate)).unwrap();
+        let row1 = control::ensure_store(&w.c, "f1").unwrap();
+        reg.install(row1.view(vec![seg1]));
+
+        let mut ordered = OrderedEntries::open(reg, &[("f1", HEAD)], true).unwrap();
+        // Trigger filter load and Weak<Filter> caching inside `ordered`.
+        let mut hits = 0usize;
+        ordered
+            .at_key(&r1.key, false, &mut |_, _| {
+                hits += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(hits, 1);
+        assert_eq!(ordered.live_weak_filters(), 1);
+
+        // Loading `seg2`'s filter under the same `Gate` (filter_cap = 1) triggers `make_room`,
+        // dropping `seg1`'s filter; because `OrderedEntries` only holds `Weak<Filter>`, it pins
+        // zero bytes and `live_weak_filters()` drops to 0.
+        seg2.filter().unwrap();
+        assert_eq!(
+            ordered.live_weak_filters(),
+            0,
+            "OrderedEntries must not strongly pin evicted filters"
+        );
+
+        // Subsequent lookups still succeed cleanly by reloading on demand.
+        let mut hits2 = 0usize;
+        ordered
+            .at_key(&r1.key, false, &mut |_, _| {
+                hits2 += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(hits2, 1);
+    }
+
+    #[test]
+    fn range_heap_recovers_after_mid_call_io_error() {
+        use crate::store::fs::{Fault, Op};
+        use crate::store::record::tests::name;
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, mem) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let recs: Vec<Rec> = (0..3000u64)
+            .map(|i| name(i + 1, &format!("k{i:04}-padding-host.sub.example"), 1))
+            .collect();
+        write(&fs, "/d/staging/rh.seg", recs);
+        let seg = Segment::open(&fs, Path::new("/d/staging/rh.seg"), None).unwrap();
+        let row = control::ensure_store(&w.c, "f").unwrap();
+        reg.install(row.view(vec![seg]));
+
+        let mut ordered = OrderedEntries::open(reg, &[("f", HEAD)], true).unwrap();
+        // First query initializes the RangeHeap and reads the first 5 keys (in block 0).
+        let first = ordered.keys_between("example.sub.", "example.sub/", 5).unwrap();
+        assert_eq!(first.len(), 5);
+
+        // Inject a transient I/O error when seeking into a later unread block.
+        mem.count_only(&[Op::Read]);
+        mem.fail_at(0, Fault::Error);
+        let err = ordered.keys_between("example.sub.k2000-padding-host", "example.sub/", 200);
+        mem.heal();
+        assert!(err.is_err(), "expected injected transient read error");
+
+        // After healing, `OrderedEntries` must have discarded the half-mutated RangeHeap and
+        // return exact complete results on retry.
+        let retry = ordered
+            .keys_between("example.sub.k2000-padding-host", "example.sub/", 200)
+            .unwrap();
+        assert_eq!(retry.len(), 200);
+        assert_eq!(retry[0], "example.sub.k2001-padding-host");
+        assert_eq!(retry[199], "example.sub.k2200-padding-host");
+    }
+
+    #[test]
+    fn numeric_subtree_hi_and_lazy_addr_cache() {
+        use crate::store::fs::{Fault, Op};
+        use crate::store::record::tests::name;
+        use crate::store::segment::tests::write;
+
+        for ok in ["0/", "4/", "4.3/", "4.3.2/", "255.0.1/", "10.0/"] {
+            assert!(is_numeric_subtree_hi(ok), "expected numeric prefix: {ok}");
+        }
+        for bad in [
+            "",
+            "/",
+            "4.3",
+            "0.0.0.10/",
+            "4.3.2.1/",
+            "04.3/",
+            "256.3/",
+            "+4/",
+            "4./",
+            ".4/",
+            "4..3/",
+            "com.example/",
+        ] {
+            assert!(!is_numeric_subtree_hi(bad), "expected non-numeric prefix: {bad}");
+        }
+
+        let w = World::new();
+        let (fs, mem) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+
+        let mut recs1 = Vec::new();
+        let mut recs2 = Vec::new();
+        for i in 0..200u64 {
+            let ip = format!("10.0.{}.{}", i / 50, i % 50);
+            let mut lit = name(i + 1, &ip, 1);
+            lit.key = ip.clone();
+            lit.rule_type = RuleType::Ip;
+            lit.kind = Kind::IpLiteral;
+            lit.addr = picket_rules::ip::IpRange::parse(&ip).map(|r| (r.first_bytes(), r.last_bytes()));
+            if i % 2 == 0 {
+                recs1.push(lit);
+            } else {
+                recs2.push(lit);
+            }
+        }
+        write(&fs, "/d/staging/num1.seg", recs1);
+        write(&fs, "/d/staging/num2.seg", recs2);
+        let seg1 = Segment::open(&fs, Path::new("/d/staging/num1.seg"), None).unwrap();
+        let seg2 = Segment::open(&fs, Path::new("/d/staging/num2.seg"), None).unwrap();
+        let row1 = control::ensure_store(&w.c, "f1").unwrap();
+        let row2 = control::ensure_store(&w.c, "f2").unwrap();
+        reg.install(row1.view(vec![seg1]));
+        reg.install(row2.view(vec![seg2]));
+
+        let mut ordered = OrderedEntries::open(reg, &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
+
+        // 4-octet queries must NOT populate `numeric_addr` or scan `Sect::Addr`.
+        assert!(
+            ordered
+                .keys_between("0.0.0.10.", "0.0.0.10/", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(ordered.numeric_addr.is_empty());
+
+        // Transient I/O error during the first 1..=3-octet scan must not poison the cache.
+        mem.count_only(&[Op::Read]);
+        mem.fail_at(0, Fault::Error);
+        assert!(ordered.keys_between("0.0.10.", "0.0.10/", 5).is_err());
+        mem.heal();
+        assert!(ordered.numeric_addr.is_empty());
+
+        // First successful 1..=3-octet query populates `numeric_addr` across both feeds and
+        // merges top-`limit` keys cleanly across feeds.
+        let q1 = ordered.keys_between("1.", "1/", 3).unwrap();
+        assert_eq!(q1, vec!["1.0.0.10", "1.1.0.10", "1.2.0.10"]);
+        assert_eq!(ordered.numeric_addr.len(), 2);
+
+        // Subsequent 1..=3-octet queries hit the lazy cache with zero `Sect::Addr` disk reads
+        // (verified by failing every read while querying cached numeric subtrees).
+        mem.count_only(&[Op::Read]);
+        mem.fail_at(0, Fault::Error);
+        let q2 = ordered.keys_between("2.", "2/", 2).unwrap();
+        let q3 = ordered.keys_between("2.1.0.10", "2/", 10).unwrap();
+        mem.heal();
+        assert_eq!(q2, vec!["2.0.0.10", "2.1.0.10"]);
+        assert_eq!(q3, vec!["2.2.0.10", "2.3.0.10"]);
     }
 }

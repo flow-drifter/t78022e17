@@ -98,12 +98,13 @@ pub async fn start(
     start_with(data_dir, shutdown, StartOptions::default()).await
 }
 
-/// [`start`] with other options (tests: a test release and its key).
-pub async fn start_with(
+/// Opens a Core data directory and builds [`SharedState`] without starting background schedulers,
+/// periodic watches, or network listeners (used by [`start_with`] and headless benchmarks/tools).
+pub async fn open_headless(
     data_dir: &Path,
     shutdown: CancellationToken,
     opts: StartOptions,
-) -> Result<(SharedState, RunInfo), ExitError> {
+) -> Result<SharedState, ExitError> {
     let marker = instance::require_marker(data_dir)?;
     // Before anything changes: another process (an older core still running, a CLI) may use
     // the directory.
@@ -210,7 +211,7 @@ pub async fn start_with(
         tracing::error!(bundle = %d.bundle, why = %d.why, "a bundle's key set is damaged; the bundle builds in full");
     }
     let entries = crate::entries::Entries::new(stores);
-    let state: SharedState = Arc::new(AppState {
+    Ok(Arc::new(AppState {
         data_dir: data_dir.to_path_buf(),
         marker,
         config: ConfigStore::with_modules(
@@ -253,10 +254,19 @@ pub async fn start_with(
             opts.browser_extension_dir.clone(),
         )),
         restore: Arc::default(),
-        shutdown: shutdown.clone(),
+        shutdown,
         metrics_db,
         db,
-    });
+    }))
+}
+
+/// [`start`] with other options (tests: a test release and its key).
+pub async fn start_with(
+    data_dir: &Path,
+    shutdown: CancellationToken,
+    opts: StartOptions,
+) -> Result<(SharedState, RunInfo), ExitError> {
+    let state = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
 
     // `job` UI events from the first job on, and the coalesced ones (api.md §7).
     crate::web::events::forward_jobs(&state);
