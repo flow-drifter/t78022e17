@@ -167,13 +167,7 @@ pub fn init_with_hook(
     init_inner(opts, None, hook)
 }
 
-fn init_inner(
-    opts: &InitOptions,
-    held_lock: Option<&DataDirLock>,
-    hook: &mut dyn FnMut(InitStep) -> Result<()>,
-) -> Result<InitOutcome, ExitError> {
-    let dir = &opts.data_dir;
-    // Arguments first, so a bad one changes nothing.
+fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Settings, ExitError> {
     let mut settings = crate::settings::Settings::default();
     if let Some(p) = opts.web_port {
         settings.web.port = p;
@@ -192,31 +186,36 @@ fn init_inner(
     if let Some((k, m)) = issues.first() {
         return Err(fail(format!("{k}: {m}")));
     }
+    Ok(settings)
+}
 
+fn ensure_init_dir(dir: &Path) -> Result<(), ExitError> {
     match fs::metadata(dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err(fail(format!("{} is not a directory", dir.display()))),
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(fail(format!("{} is not a directory", dir.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(dir).map_err(|e| fail(format!("cannot create {}: {e}", dir.display())))?;
             // 0750, whatever the umask (storage.md §2); an existing directory keeps its mode.
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o750))
                 .map_err(|e| fail(format!("cannot set the mode of {}: {e}", dir.display())))?;
+            Ok(())
         }
-        Err(e) => return Err(fail(format!("cannot inspect {}: {e}", dir.display()))),
+        Err(e) => Err(fail(format!("cannot inspect {}: {e}", dir.display()))),
     }
-    let _owned_lock = match held_lock {
-        Some(lock) => {
-            verify_held_lock(lock, dir)?;
-            None
-        }
-        None => Some(lock_data_dir(dir)?),
-    };
+}
 
+struct PreparedInitDir {
+    interrupted: bool,
+    preplaced: bool,
+    id_dir: PathBuf,
+}
+
+fn prepare_init_contents(dir: &Path) -> Result<PreparedInitDir, ExitError> {
     // What's there?
     let mut entries: Vec<String> = fs::read_dir(dir)
         .map_err(|e| fail(format!("cannot read {}: {e}", dir.display())))?
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     entries.sort();
@@ -234,21 +233,21 @@ fn init_inner(
     } else {
         None
     };
-    let mut refused = Vec::new();
     let is_dir = |name: &str| {
         fs::symlink_metadata(dir.join(name))
             .map(|m| m.is_dir())
             .unwrap_or(false)
     };
-    for e in &entries {
-        let allowed = (e == "lost+found" && is_dir(e))
-            || (e == identity::IDENTITY_DIR && is_dir(e))
-            || e == INIT_FILE
-            || (interrupted && (INIT_CREATES.contains(&e.as_str()) || is_init_temp(e)));
-        if !allowed {
-            refused.push(e.clone());
-        }
-    }
+    let refused: Vec<&String> = entries
+        .iter()
+        .filter(|e| {
+            let allowed = (e.as_str() == "lost+found" && is_dir(e))
+                || (e.as_str() == identity::IDENTITY_DIR && is_dir(e))
+                || e.as_str() == INIT_FILE
+                || (interrupted && (INIT_CREATES.contains(&e.as_str()) || is_init_temp(e)));
+            !allowed
+        })
+        .collect();
     if !refused.is_empty() {
         return Err(fail(format!(
             "{} is not empty: it holds {}; init accepts only an empty directory (or lost+found, a pre-placed \
@@ -302,6 +301,34 @@ fn init_inner(
         #[expect(clippy::let_underscore_must_use, reason = "best-effort directory fsync")]
         let _ = crate::util::fsync_dir(dir);
     }
+    Ok(PreparedInitDir {
+        interrupted,
+        preplaced,
+        id_dir,
+    })
+}
+
+fn init_inner(
+    opts: &InitOptions,
+    held_lock: Option<&DataDirLock>,
+    hook: &mut dyn FnMut(InitStep) -> Result<()>,
+) -> Result<InitOutcome, ExitError> {
+    let dir = &opts.data_dir;
+    // Arguments first, so a bad one changes nothing.
+    let settings = validate_init_settings(opts)?;
+    ensure_init_dir(dir)?;
+    let _owned_lock = match held_lock {
+        Some(lock) => {
+            verify_held_lock(lock, dir)?;
+            None
+        }
+        None => Some(lock_data_dir(dir)?),
+    };
+    let PreparedInitDir {
+        interrupted,
+        preplaced,
+        id_dir,
+    } = prepare_init_contents(dir)?;
 
     let step = |hook: &mut dyn FnMut(InitStep) -> Result<()>, s: InitStep| -> Result<(), ExitError> {
         hook(s).map_err(|e| fail(format!("init stopped after {s:?}: {e:#}")))
