@@ -473,11 +473,12 @@ describe("a record (GET logs/{id})", () => {
     expect(row).toHaveAttribute("aria-pressed", "true");
   });
 
-  it.each(["primary", "hedge"])("labels an overlapping resolver race won by the %s", async (winningRole) => {
+  it.each([
+    ["primary", "hedge"], ["hedge", "primary"], ["retry", "hedge"], ["hedge", "retry"],
+  ])("labels a %s that answered before the %s", async (winningRole, stoppedRole) => {
     const d = detailOf(3);
     const winnerStart = winningRole === "hedge" ? 12 : 1;
     const stoppedStart = winningRole === "hedge" ? 1 : 12;
-    const stoppedRole = winningRole === "hedge" ? "primary" : "hedge";
     d.trace = { truncated: false, spans: [
       { id: 0, operation: "resolution", start_us: 0, duration_us: 32, outcome: "answer" },
       { id: 1, parent: 0, operation: "upstream_attempt", source: "east", role: stoppedRole, start_us: stoppedStart, duration_us: 31 - stoppedStart, outcome: "cancelled" },
@@ -486,11 +487,31 @@ describe("a record (GET logs/{id})", () => {
     ] };
     mockApi([{ path: `/logs/${recordId(3)}`, body: d }]);
     renderApp(`/queries/${recordId(3)}`);
-    expect(await screen.findByRole("button", { name: /west Answered first/ }, T)).toBeInTheDocument();
+    const winnerRow = await screen.findByRole("button", { name: /west Answered first/ }, T);
+    expect(winnerRow).toHaveAccessibleName(new RegExp(winningRole));
+    await userEvent.click(winnerRow);
+    expect(screen.getByText("This resolver supplied the group’s answer.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /category Clean/ })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /east Stopped/ }));
     expect(screen.getByText(/The Edge stopped waiting when/)).toHaveTextContent("The Edge stopped waiting when west answered.");
     expect(screen.getByText(`Outcome cancelled · ${stoppedRole}`)).toBeInTheDocument();
+  });
+
+  it("keeps blocking timeouts visible and separates attempts from different resolutions", async () => {
+    const d = detailOf(3);
+    d.trace = { truncated: false, spans: [
+      { id: 0, operation: "resolution", start_us: 0, duration_us: 25, outcome: "answer" },
+      { id: 1, parent: 0, operation: "upstream_attempt", source: "west", role: "hedge", start_us: 10, duration_us: 15, outcome: "answer" },
+      { id: 2, operation: "resolution", start_us: 0, duration_us: 30, outcome: "cancelled" },
+      { id: 3, parent: 2, operation: "upstream_attempt", source: "east", role: "primary", start_us: 1, duration_us: 29, outcome: "cancelled" },
+      { id: 4, operation: "provider", source: "reputation", role: "blocking", fail_mode: "closed", start_us: 0, duration_us: 30, outcome: "timeout" },
+    ] };
+    mockApi([{ path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp(`/queries/${recordId(3)}`);
+    await userEvent.click(await screen.findByRole("button", { name: /reputation Timed out · Blocking/ }, T));
+    expect(screen.getByText(/failure policy blocks the query/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /west hedge · answer/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /east primary · cancelled/ })).toBeInTheDocument();
   });
 
   it.each([

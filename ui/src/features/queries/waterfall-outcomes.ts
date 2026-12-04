@@ -7,6 +7,7 @@ export const words = (s: string) => escapeControl(s.replaceAll("_", " "));
 
 function stoppedAtAnswer(attempt: Span, winner: Span) {
   const answered = winner.start_us + winner.duration_us;
+  // An open span can be retained with the recorder's initial zero duration and "cancelled" outcome.
   return attempt.outcome === "cancelled" && attempt.duration_us > 0
     && (attempt.role === "hedge" || winner.role === "hedge")
     && attempt.start_us <= answered && answered <= attempt.start_us + attempt.duration_us;
@@ -32,7 +33,7 @@ export function raceWinners(trace: Trace, children: ReadonlyMap<number | null, S
 export function rowOutcome(s: Span, winner?: Span) {
   if (winner) return winner.id === s.id ? "Answered first" : "Stopped";
   if (s.operation === "provider") {
-    if (s.outcome === "timeout") return "Timed out";
+    if (s.outcome === "timeout") return s.role === "blocking" ? "Timed out · Blocking" : "Timed out";
     if (s.outcome === "clean") return s.cached ? "Cached · Clean" : "Clean";
   }
   const parts = [];
