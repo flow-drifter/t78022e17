@@ -6,11 +6,12 @@ import { StaleEntity } from "../errors";
 import type { Outcome } from "../types";
 import { qk } from "./keys";
 
-export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boolean } = {}) {
+export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boolean; refetchInterval?: number } = {}) {
   return useQuery({
     queryKey: qk.config(kind),
     queryFn: ({ signal }) => listEntities(kind, signal),
     enabled: opts.enabled ?? true,
+    refetchInterval: opts.refetchInterval,
   });
 }
 

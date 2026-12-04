@@ -4,7 +4,7 @@
 // form across tabs, and says why a provider cannot be deleted while a profile asks it. Creating
 // one is a page. Ported from pages/wave5-ops, review-fixes (UI8), ui-c58 (P4) and
 // review-fixes-e9a (X5).
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { clearFollows } from "@/features/rollout/follow";
@@ -13,6 +13,7 @@ import { W5, captured } from "@/test/core-w5";
 import { T, entityStore, tab, type Rec } from "@/test/helpers";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
+import { formatTime } from "@/lib/format";
 import { bundleUses, lookupProviderUses } from "@/features/lists/delete";
 import { scopeRefusal } from "./settings";
 import { forProvider } from "./data";
@@ -69,6 +70,21 @@ describe("the lookup provider collection", () => {
     renderApp("/lookup-providers");
     expect(await screen.findByText("No profile: checks no query", undefined, T)).toBeInTheDocument();
   });
+
+  it("picks up a scheduled error while the provider list stays open", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const { providers } = core();
+      renderApp("/lookup-providers");
+      const table = within(await screen.findByRole("table", { name: "Lookup providers" }, T));
+      expect(table.getByText("Not run yet")).toBeInTheDocument();
+      providers.elsewhere("q9", (p) => ({ ...p, last_self_test: { result: "error", why: "timed out" } }));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(await table.findByText("Error", undefined, T)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("a lookup provider's overview (status, Test now, Flush)", () => {
@@ -95,7 +111,7 @@ describe("a lookup provider's overview (status, Test now, Flush)", () => {
     await user.click(provider);
     const callout = (await screen.findByText("The last self-test failed", undefined, T)).closest('[role="status"]');
     expect(callout).toHaveTextContent(last.why);
-    expect(callout).toHaveTextContent("five minutes after this test. Use Test now to check sooner.");
+    expect(callout).toHaveTextContent(`The five-minute confirmation is due ${formatTime(last.next_at)}. Use Test now to check sooner.`);
     expect(await screen.findByText("One failed test. A second failure raises an alert.", undefined, T)).toBeInTheDocument();
     expect(screen.getByText("Error")).toHaveAttribute("data-tone", "critical");
     expect(screen.getByText(last.why)).toBeInTheDocument();
@@ -129,26 +145,40 @@ describe("a lookup provider's overview (status, Test now, Flush)", () => {
 
   it("runs Test now and keeps the result on the page; shows core's refusal when the module has no self-test", async () => {
     const user = userEvent.setup();
-    let refuse = false;
     const passed = captured("POST /lookup-providers/q9/test").body as Rec;
     expect(passed.result).toBe("pass");
-    const answers = [passed, { ...passed, result: "error", verdict: null, reason: null, detail: null, why: "timed out", state: "suspect", next_at: "2026-11-25T01:24:12.259313Z" }];
+    const error = { ...passed, result: "error", verdict: null, reason: null, detail: null, why: "timed out", state: "suspect", next_at: "2026-11-25T01:24:12.259313Z" };
+    const confirmed = { ...error, at: "2026-11-25T01:20:00Z", state: "failing", next_at: "2026-11-25T02:00:00Z" };
+    const answers = [error, confirmed, { ...passed, at: "2026-11-25T01:21:00Z" }];
+    let latest = passed;
     const { calls } = core([
+      { method: "GET", path: "/lookup-providers/q9/status", body: () => ({ ...STATUS, last_self_test: latest }) },
       {
         method: "POST",
         path: "/lookup-providers/q9/test",
         refuses: true,
-        body: () => (refuse ? coreError(422, "invalid", "this provider's module names no self-test for its config") : answers.shift()),
+        body: () => {
+          const answer = answers.shift();
+          if (!answer) return coreError(422, "invalid", "this provider's module names no self-test for its config");
+          latest = answer;
+          return latest;
+        },
       },
     ]);
     renderApp("/lookup-providers/q9");
-    await user.click(await screen.findByRole("button", { name: /Test now/ }, T));
-    expect(await screen.findByText(/The self-test of isitblocked\.org passed/, undefined, T)).toBeInTheDocument();
+    const actions = within((await screen.findByRole("heading", { name: "Actions" }, T)).closest("section")!);
+    const testNow = actions.getByRole("button", { name: /Test now/ });
+    await user.click(testNow);
+    const result = await actions.findByText(/The self-test of isitblocked\.org failed \(timed out\)/, undefined, T);
+    expect(result.closest("[data-tone]")).toHaveAttribute("data-tone", "critical");
+    expect(result).toHaveTextContent(`The five-minute confirmation is due ${formatTime(error.next_at)}.`);
     expect(mutations(calls).find((c) => c.path === "/lookup-providers/q9/test")!.body).toEqual({});
-    await user.click(screen.getByRole("button", { name: /Test now/ }));
-    expect((await screen.findByText("The self-test of isitblocked.org failed (timed out).", undefined, T)).closest("[data-tone]")).toHaveAttribute("data-tone", "critical");
-    refuse = true;
-    await user.click(screen.getByRole("button", { name: /Test now/ }));
+    await user.click(testNow);
+    expect(await actions.findByText(/The failure was confirmed/, undefined, T)).toHaveTextContent("A passing self-test clears the alert.");
+    await user.click(testNow);
+    expect(await actions.findByText(/The self-test of isitblocked\.org passed/, undefined, T)).toHaveTextContent("A pass clears any self-test alert");
+    await waitFor(() => expect(screen.queryByText("The last self-test failed")).toBeNull(), T);
+    await user.click(testNow);
     expect(await screen.findByText(/this provider's module names no self-test for its config/, undefined, T)).toBeInTheDocument();
   });
 

@@ -204,7 +204,7 @@ export function AlertDetailPage() {
   const origin = originOf(a);
   const effect = alertEffect(a.kind, area);
   const domain = text(details.domain) ?? text(details.name);
-  const provider = text(details.provider);
+  const flushProvider = a.kind === "lookup_self_test_failed" && details.flush ? text(details.provider) : null;
   return (
     <div className="space-y-4">
       {q.error && <RefetchError error={q.error} onRetry={() => void q.refetch()} />}
@@ -236,7 +236,7 @@ export function AlertDetailPage() {
                 }}
               />
             )}
-            {a.kind === "lookup_self_test_failed" && provider && <FlushVerdicts provider={provider} onRun={run} />}
+            {flushProvider && <FlushVerdicts provider={flushProvider} onRun={run} />}
             {a.state === "open" && (
               <Button
                 variant="outline"
