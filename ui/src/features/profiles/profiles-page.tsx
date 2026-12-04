@@ -101,7 +101,7 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
       cell: (p) => (
         <Button asChild variant="ghost" size="sm">
           <Link to="/new/profile" search={{ from: p.id ?? "" }} aria-label={`Duplicate ${escapeControl(p.name || p.id || "")}`}>
-            <CopyIcon /> <span className="max-sm:sr-only">Duplicate</span>
+            <CopyIcon /> <span className="hidden sm:inline">Duplicate</span>
           </Link>
         </Button>
       ),
