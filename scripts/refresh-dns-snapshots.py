@@ -17,9 +17,10 @@ def validate(filename, text):
     lines = text.splitlines()
     if filename == "tlds-alpha-by-domain.txt":
         labels = lines[1:]
-        if (not lines or not re.fullmatch(r"# Version \d{10}, Last Updated .+ UTC", lines[0], re.ASCII)
+        if (not text.endswith("\n")
+                or not lines or not re.fullmatch(r"# Version \d{10}, Last Updated .+ UTC", lines[0], re.ASCII)
                 or len(labels) < 1000 or labels != sorted(set(labels))
-                or not {"COM", "ORG", "ARPA"}.issubset(labels)
+                or not {"COM", "ORG", "ARPA", "ZW"}.issubset(labels)
                 or not any(label.startswith("XN--") for label in labels)
                 or not all(re.fullmatch(r"[A-Z0-9-]{1,63}", label) for label in labels)):
             raise ValueError("Incomplete IANA root data")

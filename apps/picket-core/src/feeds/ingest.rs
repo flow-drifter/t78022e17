@@ -615,7 +615,7 @@ pub(super) fn policy_drops_of(params: &IngestParams) -> run::PolicyDrops {
 }
 
 /// A full listing replaces the open entries in every mode when the format, format options,
-/// or MISP list type changed, or when imports retained entries from another hostname policy.
+/// or MISP list type changed, or when imports retained entries from other parse settings.
 fn replaces(prev: Option<&RunRow>, params: &IngestParams, misp_type: Option<&str>) -> bool {
     let Some(prev) = prev else { return false };
     let format_changed = prev.params.as_ref().is_some_and(|p| p.format_changed(params));
@@ -627,7 +627,7 @@ fn replaces(prev: Option<&RunRow>, params: &IngestParams, misp_type: Option<&str
             (Some(a), Some(b)) => a != b,
             _ => false,
         };
-    format_changed || type_changed || prev.retains_other_hostname_policy(params.strict_hostnames)
+    format_changed || type_changed || prev.retains_other_parse_settings(params)
 }
 
 /// What an applied run publishes, ready for its final transaction.
@@ -1316,7 +1316,7 @@ impl IngestJob {
         Ok(())
     }
 
-    /// Only a full listing can replace the old set. An import keeps the policy of the
+    /// Only a full listing can replace the old set. An import keeps the parse settings of the
     /// surviving entries alongside its own, including across later imports and restarts.
     async fn listing(&mut self, run: &mut Run) -> Result<Listing> {
         if matches!(self.work, Work::Expire) {
@@ -1332,8 +1332,12 @@ impl IngestJob {
             .await?;
         run.params.replay_from = latest.as_ref().and_then(RunRow::replay_from);
         if matches!(self.work, Work::Import { .. }) {
-            run.params.mixed_hostname_policies =
-                latest.is_some_and(|r| r.retains_other_hostname_policy(run.params.strict_hostnames));
+            run.params.mixed_hostname_policies = latest
+                .as_ref()
+                .is_some_and(|r| r.retains_other_hostname_policy(run.params.strict_hostnames));
+            run.params.mixed_format_settings = latest
+                .as_ref()
+                .is_some_and(|r| r.retains_other_format_settings(&run.params));
             return Ok(Listing::Import);
         }
         let replace_all = replaces(latest.as_ref(), &run.params, run.parse.misp_type.as_deref());

@@ -1822,7 +1822,9 @@ mod tests {
                 let listing = match rng.below(10) {
                     0 => Listing::Import,
                     3 => Listing::Recover,
-                    4 => Listing::RecoverImport { seen: run },
+                    4 => Listing::RecoverImport {
+                        seen: at_run(100 + 1 + rng.below(n * 2)),
+                    },
                     1 => Listing::Expire {
                         cutoffs: modes.map(|m| {
                             (m == Mode::Aggregate)

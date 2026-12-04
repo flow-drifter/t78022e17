@@ -136,6 +136,16 @@ impl ParseKey {
     }
 }
 
+/// An accepted import with no newer source listing, replayed with its own run metadata.
+#[derive(Clone, Copy)]
+struct ImportReplay {
+    /// The newest run carrying this `(blob, parse)` after the listing boundary.
+    seen: RunRef,
+    /// Earliest post-listing run timestamp for this `(blob, parse)`, used as the default
+    /// `first_seen` for lines without an explicit `picket-first-seen` directive.
+    first_at: i64,
+}
+
 /// A kept download to apply again.
 struct Replay {
     source_run: u64,
@@ -143,14 +153,15 @@ struct Replay {
     parse: ParseKey,
     /// The feed's newest download: its listing.
     listing: bool,
-    /// An accepted import recorded after the feed's newest listing, with its run reference.
-    after_listing: Option<RunRef>,
+    /// An accepted import with no newer source listing (either after the newest listing, or in
+    /// an import-only feed).
+    import: Option<ImportReplay>,
 }
 
 /// Replay the last replacement and the newest listing at their original positions. Other
 /// retained files since the replacement are needed once per effective parse configuration;
-/// imports recorded after the newest listing are kept after it with their run metadata so
-/// recovery preserves both their undropped state and their last-seen timestamp.
+/// imports with no newer source listing are kept with their run metadata so recovery preserves
+/// both their undropped state and their timestamps.
 fn kept_replays(
     c: &rusqlite::Connection,
     feed: &str,
@@ -166,8 +177,15 @@ fn kept_replays(
         at: i64,
     }
     let fallback_key = ParseKey::of(fallback);
+    let latest_source_id: Option<u64> = c.query_row(
+        "SELECT max(id) FROM feed_runs
+         WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2
+           AND coalesce(kind, 'download') IN ('download', 'save', 'reingest')",
+        params![feed, from.unwrap_or(0)],
+        |r| r.get(0),
+    )?;
     let mut st = c.prepare(
-        "SELECT id, blob, coalesce(kind, 'download') <> 'import', params_json,
+        "SELECT id, blob, coalesce(kind, 'download') IN ('download', 'save', 'reingest'), params_json,
                 coalesce(confirmed_at, downloaded_at, updated_at)
          FROM feed_runs
          WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
@@ -206,15 +224,21 @@ fn kept_replays(
             covered_keys.insert((r.blob.clone(), r.parse));
         }
     }
-    let mut post_by_key: HashMap<(String, ParseKey), usize> = HashMap::new();
+    let mut post_by_key: HashMap<(String, ParseKey), (i64, usize)> = HashMap::new();
     let mut pre_by_key: HashMap<(String, ParseKey), usize> = HashMap::new();
     for (idx, r) in rows.iter().enumerate() {
         if pinned_ids.contains(&r.id) {
             continue;
         }
         let key = (r.blob.clone(), r.parse);
-        if listing_id.is_some_and(|l| r.id > l) {
-            post_by_key.insert(key, idx);
+        if !r.source && latest_source_id.is_none_or(|l| r.id > l) {
+            post_by_key
+                .entry(key)
+                .and_modify(|(first_at, latest)| {
+                    *first_at = (*first_at).min(r.at);
+                    *latest = idx;
+                })
+                .or_insert((r.at, idx));
         } else {
             pre_by_key.insert(key, idx);
         }
@@ -224,8 +248,10 @@ fn kept_replays(
         .enumerate()
         .filter_map(|(i, r)| pinned_ids.contains(&r.id).then_some(i))
         .collect();
-    for idx in post_by_key.values() {
-        chosen.push(*idx);
+    let mut post_first_at: HashMap<usize, i64> = HashMap::new();
+    for &(first_at, idx) in post_by_key.values() {
+        chosen.push(idx);
+        post_first_at.insert(idx, first_at);
     }
     for (key, idx) in pre_by_key {
         if !covered_keys.contains(&key) && !post_by_key.contains_key(&key) {
@@ -238,15 +264,16 @@ fn kept_replays(
         .map(|i| {
             let r = &rows[i];
             let listing = listing_id == Some(r.id);
-            let after_listing = listing_id
-                .is_some_and(|l| r.id > l)
-                .then_some(RunRef { id: r.id, at: r.at });
+            let import = post_first_at.get(&i).map(|&first_at| ImportReplay {
+                seen: RunRef { id: r.id, at: r.at },
+                first_at,
+            });
             Replay {
                 source_run: r.id,
                 blob: r.blob.clone(),
                 parse: r.parse,
                 listing,
-                after_listing,
+                import,
             }
         })
         .collect())
@@ -382,7 +409,7 @@ impl RebuildJob {
                 let segs = control::segments(&tx, row.dir)?;
                 let prev = store::latest_applied(&tx, &feed)?;
                 // A settings edit can still be pending or rejected. Restore the accepted view,
-                // including its mixed-policy marker and replacement boundary.
+                // including its mixed-setting markers and replacement boundary.
                 let params = prev
                     .as_ref()
                     .and_then(|r| r.params.clone())
@@ -492,7 +519,7 @@ impl RebuildJob {
                         .map(|r| r.at)
                         .max()
                         .unwrap_or(run.run.at),
-                    false => replay.after_listing.map_or(run.run.at, |r| r.at),
+                    false => replay.import.map_or(run.run.at, |imp| imp.first_at),
                 })?,
             );
             run.replaying = Some(replay);
@@ -518,8 +545,8 @@ impl RebuildJob {
             run.parse.errors = run.parse.errors.saturating_add(set.bad_dates);
             run.parse.kept = counts_of(set.by_type).total();
             Listing::Full { replace_all: false }
-        } else if let Some(seen) = replay.after_listing {
-            Listing::RecoverImport { seen }
+        } else if let Some(imp) = replay.import {
+            Listing::RecoverImport { seen: imp.seen }
         } else {
             Listing::Recover
         };
