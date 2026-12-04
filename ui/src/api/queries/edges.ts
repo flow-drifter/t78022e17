@@ -28,7 +28,7 @@ export function useEdgeStatus(id: string | undefined, refetchInterval?: number) 
 
 /** Recheck committed names when this edge's inventory changes, including when it goes stale. */
 export function useEdgeInterfaceCheck(id: string, selection: string[], report: string, enabled = true) {
-  const names = [...new Set(selection)].sort();
+  const names = [...new Set(selection)].sort((a, b) => a.localeCompare(b));
   return useQuery({
     queryKey: qk.edgeInterfaceCheck(id, names, report),
     queryFn: ({ signal }) => unwrap(client.POST("/api/ui/v1/edges/{id}/interface-checks", { params: { path: { id } }, body: { names }, signal })),
