@@ -14,6 +14,21 @@ import { ErrorState } from "@/components/patterns/states";
 
 const NEW_SECRET = "new-secret";
 
+function initialUsername(auth: ProxyDef["authentication"]) {
+  if (auth && "username_secret" in auth) {
+    return { source: "secret", secret: auth.username_secret, text: "" };
+  }
+  return { source: "plain", secret: "", text: auth?.username ?? "" };
+}
+
+function validatePlainUsername(username: string, protocol: NonNullable<ProxyDef["protocol"]>) {
+  if (new TextEncoder().encode(username).length > 255) return "Use at most 255 UTF-8 bytes.";
+  if (protocol !== "socks5" && /[:\p{Cc}]/u.test(username)) {
+    return "HTTP and HTTPS proxy usernames cannot contain colons or control characters.";
+  }
+  return undefined;
+}
+
 export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: ProxyDef; onSaved: (proxy: ProxyDef) => void; onClose: () => void }>) {
   const save = useSaveEntity("proxies");
   const secrets = useSecrets();
@@ -24,17 +39,13 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
   const [tlsName, setTlsName] = React.useState(saved?.tls_server_name ?? "");
   const [address, setAddress] = React.useState(saved?.address ?? "");
   const [authenticated, setAuthenticated] = React.useState(Boolean(saved?.authentication));
-  const auth = saved?.authentication;
-  const [usernameSource, setUsernameSource] = React.useState(auth && "username_secret" in auth ? "secret" : "plain");
-  const [usernameSecret, setUsernameSecret] = React.useState(auth && "username_secret" in auth ? auth.username_secret : "");
-  const [plainUsername, setPlainUsername] = React.useState(auth && "username" in auth ? auth.username : "");
-  const usernameBytes = new TextEncoder().encode(plainUsername).length;
-  let usernameError: string | undefined;
-  if (usernameBytes > 255) usernameError = "Use at most 255 UTF-8 bytes.";
-  else if (protocol !== "socks5" && /[:\p{Cc}]/u.test(plainUsername)) {
-    usernameError = "HTTP and HTTPS proxy usernames cannot contain colons or control characters.";
-  }
-  const validUsername = usernameSource === "plain" ? usernameBytes > 0 && !usernameError : Boolean(usernameSecret);
+  const initial = initialUsername(saved?.authentication);
+  const [usernameSource, setUsernameSource] = React.useState(initial.source);
+  const [usernameSecret, setUsernameSecret] = React.useState(initial.secret);
+  const [plainUsername, setPlainUsername] = React.useState(initial.text);
+  const isPlain = usernameSource === "plain";
+  const usernameError = isPlain ? validatePlainUsername(plainUsername, protocol) : undefined;
+  const validUsername = isPlain ? Boolean(plainUsername) && !usernameError : Boolean(usernameSecret);
   const [password, setPassword] = React.useState(saved?.authentication?.password_secret ?? "");
   const options = (secrets.data ?? []).map((secret) => ({ value: secret.reference, label: secret.has_value ? secret.name : secret.name + " (no value)" }));
   options.push({ value: NEW_SECRET, label: "New secret…" });
@@ -53,7 +64,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
     if (protocol === "https" && tlsName.trim()) body.tls_server_name = tlsName.trim();
     if (authenticated) {
       if (!validUsername || !password) return;
-      body.authentication = usernameSource === "plain"
+      body.authentication = isPlain
         ? { username: plainUsername, password_secret: password }
         : { username_secret: usernameSecret, password_secret: password };
     }
@@ -93,13 +104,13 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
           </label>
           {authenticated && <>
             <Field label="Username" required
-              help={usernameSource === "plain" ? "Visible in configuration and exports." : undefined}
-              error={usernameSource === "plain" ? usernameError : undefined}
+              help={isPlain ? "Visible in configuration and exports." : undefined}
+              error={usernameError}
               aside={<Button variant="link" size="sm" className="h-auto px-0 py-0.5"
-                onClick={() => setUsernameSource(usernameSource === "plain" ? "secret" : "plain")}>
-                {usernameSource === "plain" ? "Use a secret" : "Enter as text"}
+                onClick={() => setUsernameSource(isPlain ? "secret" : "plain")}>
+                {isPlain ? "Use a secret" : "Enter as text"}
               </Button>}>
-              {(control) => usernameSource === "plain"
+              {(control) => isPlain
                 ? <Input {...control} required autoComplete="off" spellCheck={false} value={plainUsername} onChange={(e) => setPlainUsername(e.target.value)} />
                 : <IdSelect {...control} placeholder="Choose a global secret…" optionsReady={secrets.isSuccess} disabled={!secrets.isSuccess}
                     value={usernameSecret || null} options={options} onChange={(v) => chooseSecret("username", v)} />}
