@@ -11,8 +11,8 @@ function resolverRace(attempts: Span[]): ResolverRace | undefined {
   const [winner, otherAnswer] = attempts.filter(s => s.outcome === "answer");
   const [stopped, otherCancellation] = attempts.filter(s => s.outcome === "cancelled");
   if (!winner || otherAnswer || !stopped || otherCancellation) return;
-  const roles = [winner.role, stopped.role];
-  if (!roles.includes("hedge") || !(roles.includes("primary") || roles.includes("retry"))) return;
+  const roles = new Set([winner.role, stopped.role]);
+  if (!roles.has("hedge") || !(roles.has("primary") || roles.has("retry"))) return;
   const answered = winner.start_us + winner.duration_us;
   // An open span can be retained with the recorder's initial zero duration and "cancelled" outcome.
   if (stopped.duration_us > 0 && stopped.start_us <= answered && answered <= stopped.start_us + stopped.duration_us) {
