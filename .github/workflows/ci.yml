@@ -517,7 +517,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/compiler-objects
-          key: ci-build-trial-v1-x86-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+          key: ci-build-trial-split-v1-x86-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+          restore-keys: ci-build-trial-v1-x86-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
 
       - name: Configure the Rust compiler cache
         if: needs.changes.outputs.rust == 'true'
@@ -968,7 +969,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/compiler-objects
-          key: ci-build-trial-v1-core-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+          key: ci-build-trial-split-v1-core-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+          restore-keys: ci-build-trial-v1-core-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
 
       - name: Configure the Rust compiler cache
         if: matrix.group == 'core' && steps.affected.outputs.canary == 'true'

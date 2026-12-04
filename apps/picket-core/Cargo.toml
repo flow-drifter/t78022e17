@@ -15,6 +15,8 @@ workspace = true
 path = "src/lib.rs"
 
 [features]
+default = ["cli"]
+cli = ["dep:picket-core-args"]
 # The download modules' test server (`modules::download::testkit`) for the integration tests:
 # compiled only with this feature (the tests turn it on through the dev-dependency on this
 # crate), so the shipped binary doesn't carry it.
@@ -23,12 +25,14 @@ testkit = ["picket-download/testkit"]
 [[bin]]
 name = "picket-core"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [[test]]
 name = "integration"
 path = "tests/main.rs"
 
 [dependencies]
+picket-core-args = { path = "../../crates/picket-core-args", optional = true }
 picket-download-alphamountain.workspace = true
 picket-download.workspace = true
 picket-api = { workspace = true, features = ["envelope"] }

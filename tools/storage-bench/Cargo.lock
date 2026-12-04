@@ -2151,6 +2151,7 @@ dependencies = [
  "percent-encoding",
  "picket-api",
  "picket-bundle",
+ "picket-core-args",
  "picket-download",
  "picket-download-alphamountain",
  "picket-lookup",
@@ -2183,6 +2184,16 @@ dependencies = [
  "url",
  "webpki-roots",
  "x509-parser",
+]
+
+[[package]]
+name = "picket-core-args"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "picket-api",
+ "picket-rules",
+ "serde_json",
 ]
 
 [[package]]

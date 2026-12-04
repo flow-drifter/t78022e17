@@ -13,6 +13,7 @@ members = [
     "apps/picket-edge-helper",
     "apps/picket-edge-update",
     "apps/picket-core",
+    "crates/picket-core-args",
 ]
 
 [workspace.package]

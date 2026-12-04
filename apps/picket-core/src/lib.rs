@@ -27,7 +27,7 @@
 //! | [`instance`] | the data directory: `init`, the marker, `run`'s start checks (core.md §13) |
 //! | [`identity`] | core's Ed25519 identity (api.md §1) |
 //! | [`psl`] | registrable domains from the bundled public suffix list (core.md §8, §9) |
-//! | [`cli`] | the command line (core.md §13) |
+//! | `cli` | the command line (core.md §13) |
 
 #![cfg_attr(
     test,
@@ -42,6 +42,7 @@
 
 pub mod alerts;
 pub mod blobs;
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod clock;
 pub mod compiler;
