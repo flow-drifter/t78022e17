@@ -8,6 +8,7 @@ import { useNow } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { formatRelative, formatTime } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { canonicalIp, isWildcardOrLoopback } from "./addresses";
 import { addressOnly, hasInventory, linkWords, type EdgeInterface, type Inventory } from "./inventory";
 
@@ -102,6 +103,100 @@ function SeenOn({ seen, named }: Readonly<{ seen: Seen; named: boolean }>) {
   );
 }
 
+/** Groups every interface the reporting edges list by interface name. */
+function collectReported(reporting: InterfaceSource[]): Map<string, Seen[]> {
+  const reported = new Map<string, Seen[]>();
+  for (const s of reporting) {
+    if (!hasInventory(s.inventory)) continue;
+    for (const item of s.inventory.items) reported.set(item.name, [...(reported.get(item.name) ?? []), { source: s, item, stale: s.inventory.state === "stale" }]);
+  }
+  return reported;
+}
+
+/**
+ * The unlisted-interface control: a deliberate reveal button while reported names are offered, or
+ * the TagInput itself. Open from the start for a saved unlisted name, stays open once opened or
+ * edited while reported names are shown, and stays mounted while focused so a status arriving
+ * mid-edit never drops an uncommitted draft.
+ */
+function UnlistedInterfaces({
+  hasReported,
+  hasTyped,
+  unlistedId,
+  control,
+  value,
+  onChange,
+  suggestions,
+  placeholder,
+}: Readonly<{
+  hasReported: boolean;
+  hasTyped: boolean;
+  unlistedId: string;
+  control: ControlProps;
+  value: string[];
+  onChange: (next: string[]) => void;
+  suggestions: string[];
+  placeholder: string;
+}>) {
+  const [keepOpen, setKeepOpen] = React.useState(false);
+  const [focused, setFocused] = React.useState(false);
+  const shouldFocus = React.useRef(false);
+  const planned = !hasReported || keepOpen || focused || hasTyped;
+  const inputId = hasReported ? unlistedId : control.id;
+  React.useEffect(() => {
+    if (!planned || !shouldFocus.current) return;
+    shouldFocus.current = false;
+    document.getElementById(inputId)?.focus();
+  }, [planned, inputId]);
+  if (!planned) {
+    return (
+      <div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            shouldFocus.current = true;
+            setKeepOpen(true);
+          }}
+        >
+          <PlusIcon /> Add a planned or unlisted interface
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <div
+      onFocus={() => {
+        setFocused(true);
+        if (hasReported) setKeepOpen(true);
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setFocused(false);
+      }}
+      className={hasReported ? "space-y-1" : undefined}
+    >
+      {hasReported && (
+        <label htmlFor={inputId} className="block text-small text-muted-foreground">
+          Planned or unlisted interfaces
+        </label>
+      )}
+      <TagInput
+        id={inputId}
+        aria-describedby={control["aria-describedby"]}
+        invalid={control["aria-invalid"]}
+        value={value}
+        onChange={(next) => {
+          if (hasReported) setKeepOpen(true);
+          onChange(next);
+        }}
+        suggestions={suggestions}
+        placeholder={hasReported ? "A planned or unlisted name" : placeholder}
+      />
+    </div>
+  );
+}
+
 /**
  * Chooses network interfaces by name, for a listener's accepted networks, an edge's firewall
  * networks and its port-53 redirect. Where an edge reports its interfaces they are offered to
@@ -131,11 +226,7 @@ export function InterfacePicker({
 }>) {
   const now = useNow();
   const reporting = sources.filter((s) => hasInventory(s.inventory));
-  const reported = new Map<string, Seen[]>();
-  for (const s of reporting) {
-    if (!hasInventory(s.inventory)) continue;
-    for (const item of s.inventory.items) reported.set(item.name, [...(reported.get(item.name) ?? []), { source: s, item, stale: s.inventory.state === "stale" }]);
-  }
+  const reported = collectReported(reporting);
   const rows = [...reported.entries()].sort(([a], [b]) => a.localeCompare(b));
   // Edges whose current, whole report shows a name is not there: said on its row before it is chosen.
   const lacking = (name: string) => reporting.filter((s) => s.inventory.state === "ok" && !s.inventory.truncated && !s.inventory.items.some((it) => it.name === name)).map((s) => s.name);
@@ -148,17 +239,19 @@ export function InterfacePicker({
   const when = reporting.map((s) => ({ edge: s.edge, words: reportWords(s, now) }));
   const named = sources.length > 1;
   const group = React.useId();
-  // Typing a name where the edges offer interfaces to choose from: a deliberate step behind a
-  // button, so free text is not the way names are normally chosen (#7). It is open from the start
-  // for a chosen name no report lists (a planned interface saved earlier), and stays open after.
-  const [adding, setAdding] = React.useState(false);
-  const planned = reported.size === 0 || adding || typed.length > 0;
-  const plannedId = group + "-planned";
-  React.useEffect(() => {
-    if (adding) document.getElementById(control.id)?.focus();
-  }, [adding, control.id]);
+  const hasReported = reported.size > 0;
+  const groupProps = hasReported
+    ? {
+        id: control.id,
+        role: "group" as const,
+        tabIndex: -1,
+        "aria-labelledby": `${control.id}-label`,
+        "aria-describedby": control["aria-describedby"],
+        "aria-invalid": control["aria-invalid"],
+      }
+    : {};
   return (
-    <div className="space-y-2">
+    <div {...groupProps} className={cn("space-y-2", hasReported && "rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50", hasReported && control["aria-invalid"] && "ring-1 ring-critical")}>
       {reporting.length > 0 && (
         <ul aria-label="When the edges reported their interfaces" className="space-y-0.5">
           {when.map(
@@ -203,18 +296,16 @@ export function InterfacePicker({
             })}
         </ul>
       )}
-      {planned ? (
-        <div id={plannedId}>
-          <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={reported.size > 0 ? typed : value} onChange={(next) => onChange(reported.size > 0 ? [...new Set([...value.filter((v) => reported.has(v)), ...next])] : next)} suggestions={suggestions.filter((s) => !value.includes(s))} placeholder={reported.size > 0 ? "A planned or unlisted name" : placeholder} />
-        </div>
-      ) : (
-        /* The field's label points at whichever of the two is the control (`control.id`); the button carries its own name, so the label does not rename it. */
-        <div>
-          <Button type="button" variant="outline" size="sm" id={control.id} aria-label="Add a planned or unlisted interface" aria-describedby={control["aria-describedby"]} aria-expanded={false} aria-controls={plannedId} onClick={() => setAdding(true)}>
-            <PlusIcon /> Add a planned or unlisted interface
-          </Button>
-        </div>
-      )}
+      <UnlistedInterfaces
+        hasReported={hasReported}
+        hasTyped={typed.length > 0}
+        unlistedId={group + "-unlisted"}
+        control={control}
+        value={hasReported ? typed : value}
+        onChange={(next) => onChange(hasReported ? [...new Set([...value.filter((v) => reported.has(v)), ...next])] : next)}
+        suggestions={suggestions.filter((s) => !value.includes(s) && !reported.has(s))}
+        placeholder={placeholder}
+      />
       {missing.length > 0 && (
         <ul className="space-y-0.5" aria-label="Interfaces an edge does not report">
           {missing.map((m) => (

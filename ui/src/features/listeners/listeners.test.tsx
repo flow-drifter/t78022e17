@@ -381,8 +381,9 @@ describe("a listener's page", () => {
     expect(within(when).getByText(/^gw <img src=x onerror=alert\(1\)> reports these now \(last heard from .+\), unchanged since .+\.$/)).toBeInTheDocument();
     expect(within(when).getByText(/^Office is offline: this is its last report, from .+, and it may no longer hold\.$/)).toBeInTheDocument();
     // A typed name neither lists: missing from gw's current report, not known on the offline Office.
-    // Typing opens the field behind "Add a planned or unlisted interface", which the field's label points at.
-    await user.type(within(form).getByLabelText(/^Networks it accepts queries from/), "br7{Enter}");
+    const picker = within(form).getByRole("group", { name: /^Networks it accepts queries from/ });
+    await user.click(within(picker).getByRole("button", { name: "Add a planned or unlisted interface" }));
+    await user.type(within(picker).getByLabelText("Planned or unlisted interfaces"), "br7{Enter}");
     const flagged = within(form).getByRole("list", { name: "Interfaces an edge does not report" });
     const [onGw, onOffice] = within(flagged).getAllByRole("listitem");
     expect(onGw).toHaveTextContent("br7 is not among the interfaces gw <img src=x onerror=alert(1)> reports.");
@@ -420,30 +421,62 @@ describe("a listener's page", () => {
     await waitFor(() => expect(asked()).toBe(3), T);
   });
 
-  it("asks before a name is typed by hand where interfaces are offered, and shows only an interface's first addresses (#7)", async () => {
+  it("asks before a name is typed by hand where interfaces are offered, excludes reported names from datalist suggestions, and shows only an interface's first addresses (#7)", async () => {
     const user = userEvent.setup();
     const many = {
       ...INTERFACES,
       items: [{ name: "br0", index: 3, up: true, carrier: true, kind: "bridge", mac: null, addresses: ["192.168.1.1/24", "192.168.2.1/24", "192.168.3.1/24", "192.168.4.1/24", "192.168.5.1/24", "fd00::1/64"] }],
     };
-    networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: many }) } });
+    const edge = {
+      ...EDGE,
+      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br0", mode: "monitor" }, { name: "br50", mode: "monitor" }] },
+    };
+    networkCore({ edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces: many }) } });
     renderApp("/listeners/doh-lan");
     const form = await screen.findByRole("form", { name: "Edit listener" }, T);
-    const offered = await within(form).findByRole("list", { name: "Interfaces the edges report" }, T);
+    const picker = await within(form).findByRole("group", { name: /^Networks it accepts queries from/ }, T);
+    const offered = within(picker).getByRole("list", { name: "Interfaces the edges report" });
     expect(within(offered).getByRole("checkbox", { name: /^br0/ }).closest("li")).toHaveTextContent("192.168.1.1/24, 192.168.2.1/24, 192.168.3.1/24, 192.168.4.1/24 and 2 more");
-    // Free text is a deliberate step: the field is not there until it is asked for, and the
-    // field's label points at the button meanwhile, which keeps its own name.
-    const ask = within(form).getByLabelText(/^Networks it accepts queries from/);
-    expect(ask).toHaveAccessibleName("Add a planned or unlisted interface");
-    expect(within(form).queryByPlaceholderText("A planned or unlisted name")).toBeNull();
+    // Free text is a deliberate step behind a button inside the named group.
+    const ask = within(picker).getByRole("button", { name: "Add a planned or unlisted interface" });
+    expect(ask).not.toHaveAttribute("aria-controls");
+    expect(ask).not.toHaveAttribute("aria-expanded");
+    expect(within(picker).queryByPlaceholderText("A planned or unlisted name")).toBeNull();
     await user.click(ask);
-    const typing = await waitFor(() => within(form).getByPlaceholderText("A planned or unlisted name"), T);
+    const typing = await waitFor(() => within(picker).getByLabelText("Planned or unlisted interfaces"), T);
     expect(typing).toHaveFocus();
-    expect(typing).toHaveAccessibleName(/^Networks it accepts queries from/);
+    // Datalist suggests unlisted config names (br50) without repeating names already offered as checkboxes (br0).
+    const listId = typing.getAttribute("list");
+    const options = listId ? Array.from(document.getElementById(listId)?.querySelectorAll("option") ?? [], (o) => o.getAttribute("value")) : [];
+    expect(options).toEqual(["br50"]);
     await user.keyboard("br7{Enter}");
-    expect(within(form).getByRole("list", { name: "Interfaces an edge does not report" })).toHaveTextContent("br7 is not among the interfaces gw <img src=x onerror=alert(1)> reports.");
-    // A name already typed keeps the field open: it is the only way to take it back.
-    expect(within(form).queryByRole("button", { name: "Add a planned or unlisted interface" })).toBeNull();
+    expect(within(picker).getByRole("list", { name: "Interfaces an edge does not report" })).toHaveTextContent("br7 is not among the interfaces gw <img src=x onerror=alert(1)> reports.");
+    // Removing the typed name keeps the field open so another name can be typed.
+    await user.click(within(picker).getByRole("button", { name: "Remove br7" }));
+    expect(within(picker).getByPlaceholderText("A planned or unlisted name")).toBeInTheDocument();
+    expect(within(picker).queryByRole("button", { name: "Add a planned or unlisted interface" })).toBeNull();
+  });
+
+  it("does not stick the unlisted input open when switching edges makes a chosen name temporarily unlisted (#7)", async () => {
+    const user = userEvent.setup();
+    const office = { ...INTERFACES, items: [{ name: "eth0", index: 4, up: true, carrier: true, kind: "ethernet", mac: null, addresses: ["10.0.0.1/24"] }] };
+    networkCore({
+      edges: [EDGE, EDGE_B],
+      listeners: [{ ...LISTENER, interfaces: ["br0"], edges: [EDGE_ID] }],
+      statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES }), "e-b": edgeStatus({ interfaces: office }, { edge: "e-b", name: "Office" }) },
+    });
+    renderApp("/listeners/doh-lan");
+    const form = await screen.findByRole("form", { name: "Edit listener" }, T);
+    const picker = await within(form).findByRole("group", { name: /^Networks it accepts queries from/ }, T);
+    expect(within(picker).getByRole("button", { name: "Add a planned or unlisted interface" })).toBeInTheDocument();
+    // Switch from gw (reports br0) to Office (reports eth0 only): br0 shows as unlisted while on Office.
+    await user.click(within(form).getByRole("checkbox", { name: "Office" }));
+    await user.click(within(form).getByRole("checkbox", { name: "gw <img src=x onerror=alert(1)>" }));
+    expect(within(picker).getByLabelText("Planned or unlisted interfaces")).toBeInTheDocument();
+    // Switch back to gw without touching the unlisted input: collapses cleanly back to the button.
+    await user.click(within(form).getByRole("checkbox", { name: "gw <img src=x onerror=alert(1)>" }));
+    await user.click(within(form).getByRole("checkbox", { name: "Office" }));
+    expect(within(picker).getByRole("button", { name: "Add a planned or unlisted interface" })).toBeInTheDocument();
   });
 
   it("with edges whose names differ, says which edge lacks each name, keeps each name once, and offers the addresses they report (#7)", async () => {
@@ -470,8 +503,10 @@ describe("a listener's page", () => {
     const gwBox = within(form).getByRole("checkbox", { name: "gw <img src=x onerror=alert(1)>" });
     await waitFor(() => expect(document.getElementById(gwBox.getAttribute("aria-describedby") ?? "")).toHaveAttribute("data-check", "partial"), T);
     expect(within(form).getByText("Some of its networks are not here")).toBeInTheDocument();
-    // A name typed that is already ticked is kept once (the field is already open: br0 is chosen).
-    await user.type(within(form).getByLabelText(/^Networks it accepts queries from/), "br0{Enter}");
+    // A name typed that is already ticked is kept once.
+    const picker = within(form).getByRole("group", { name: /^Networks it accepts queries from/ });
+    await user.click(within(picker).getByRole("button", { name: "Add a planned or unlisted interface" }));
+    await user.type(within(picker).getByLabelText("Planned or unlisted interfaces"), "br0{Enter}");
     // The addresses the chosen edges report, link-local left out; choosing one sets the address only.
     const addresses = within(form).getByRole("list", { name: "Addresses the chosen edges report" });
     expect(within(addresses).queryByText("fe80::1")).toBeNull();

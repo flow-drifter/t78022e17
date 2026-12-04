@@ -251,7 +251,7 @@ const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form
  * limits. Sections for UniFi are shown on UniFi only. Saving is followed to the edge with the
  * shared rollout chain; deleting says which listeners lose this edge.
  */
-export function EdgeSettings({ edge, status, guard, onDeleted }: { edge: EdgeView; status: EdgeStatusView | undefined; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }) {
+export function EdgeSettings({ edge, status, statusLoading, guard, onDeleted }: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; statusLoading?: boolean; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
   const id = edge.id ?? "";
   const listeners = useEntities("listeners");
   const profiles = useEntities("profiles");
@@ -285,7 +285,7 @@ export function EdgeSettings({ edge, status, guard, onDeleted }: { edge: EdgeVie
   const v = form.values;
   const unifi = v.platform === "unifi";
   const fw = v["firewall.interfaces"];
-  const source: InterfaceSource[] = [{ edge: id, name: edge.name || id, inventory: inventoryOf(status), online: status ? status.online : (edge.status?.online ?? null) }];
+  const source: InterfaceSource[] = [{ edge: id, name: edge.name || id, inventory: inventoryOf(status), loading: statusLoading, online: status ? status.online : (edge.status?.online ?? null) }];
   // Names the configuration already uses on this edge: offered while typing, not a report.
   const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
   const known = [...new Set([...mine.flatMap((l) => l.interfaces ?? []), ...fw.map((i) => i.name)])];
