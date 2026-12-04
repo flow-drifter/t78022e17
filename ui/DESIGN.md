@@ -743,8 +743,10 @@ interfaces, it is offline, its report is cut short, or core could not be asked).
 configuration knows is added (another listener on the address). The check never stops a save:
 an interface may be planned. The interface pickers offer what the edges report
 (`EdgeStatusView.interfaces`) with each interface's link, kind and addresses per edge and when
-each edge reported, and flag a chosen name an edge's current report does not have, unless the
-report is cut short; against a stale report such a name is "not known" (and "offline" is said
+each edge reported; where they offer names, typing one by hand is behind **Add a planned or
+unlisted interface**, so free text is a deliberate step and not how a name is normally chosen (it
+is open from the start for a chosen name no report lists). They flag a chosen name an edge's
+current report does not have, unless the report is cut short; against a stale report such a name is "not known" (and "offline" is said
 only when the edge's status says so). The names chosen apply on every edge the listener is on:
 an edge that has some of them is "Some of its networks are not here", not broken. Core is asked
 again when a chosen edge's report changes while the form is open (a heartbeat with the same
@@ -752,6 +754,11 @@ report asks nothing), and a page reads an edge's status again when core would st
 current, which core sends no event for. A saved listener says, per edge, core's check of it
 (`EdgeStatusView.listeners[].fit`) beside what the edge reports, and the edge page lists the
 interfaces the edge reports under how current that is, with an unavailable edge's last read.
+Each reported interface says what uses it (the listeners on that edge that accept queries from
+it, the destination firewall, the port-53 redirect check), and under the table are the names
+those settings use that a current, whole report does not list, which core checks for a listener
+but not for them (API-NEEDS A-13). What the edge found and what the configuration asks for stay
+apart: a name only the settings have is never a row among the reported interfaces.
 A wildcard or loopback address that names no interface needs nothing of the report, so nothing
 about it is "Not known". For one address the form offers the addresses the chosen edges report;
 choosing one sets the address only, never the networks it accepts queries from.

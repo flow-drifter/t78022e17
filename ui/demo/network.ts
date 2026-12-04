@@ -59,6 +59,9 @@ function network(s: DemoState): Network {
   n = {
     listeners: [
       listener(t, { id: "lan-dns", name: "DNS for the LAN", proto: "dns", bind: "0.0.0.0:53", interfaces: ["br0", "br20"], tls: null, api: false, edges: ["e-home", "e-cabin"] }),
+      // Names an interface the edge does not report (a planned guest network): the listener serves
+      // the other network it names, and core's check says so on both pages.
+      listener(t, { id: "guest-dns", name: "DNS for the guest network", proto: "dns", bind: "0.0.0.0:5353", interfaces: ["br20", "br50"], tls: null, api: false, edges: ["e-home"] }),
       listener(t, { id: "home-dot", name: "DNS over TLS at home", proto: "dot", bind: "192.168.1.1:853", interfaces: [], tls: { managed: "dns.home.arpa" } as ListenerDef["tls"], api: false, edges: ["e-home"] }),
       listener(t, { id: "home-doh", name: "DNS over HTTPS at home", proto: "doh", bind: "192.168.1.1:443", interfaces: [], tls: { managed: "doh.home.arpa" } as ListenerDef["tls"], api: true, edges: ["e-home"] }),
       listener(t, { id: "office-dns", name: "Office DNS", proto: "dns", bind: "10.20.0.2:53", interfaces: [], tls: null, api: false, edges: ["e-office"] }),
@@ -102,26 +105,39 @@ function releaseState(id: string, autoUpdate: boolean): Rec {
   return { core_version: OFFERED, offered: OFFERED, running, relation, next };
 }
 
-/** The interfaces each demo edge reports (`EdgeStatusView.interfaces`, #125). */
-const INTERFACES: Record<string, { name: string; kind: string; mac: string; addresses: string[] }[]> = {
+/**
+ * The interfaces each demo edge reports (`EdgeStatusView.interfaces`, #125): Home's list carries
+ * every link state a report can hold (up with a carrier, up without one, administratively down).
+ */
+const INTERFACES: Record<string, { name: string; kind: string; mac: string | null; up?: boolean; carrier?: boolean; addresses: string[] }[]> = {
   "e-home": [
     { name: "eth8", kind: "ethernet", mac: "74:ac:b9:00:10:08", addresses: ["203.0.113.24/24"] },
     { name: "br0", kind: "bridge", mac: "74:ac:b9:00:10:01", addresses: ["192.168.1.1/24", "fd3a:1c2b::1/64"] },
     { name: "br20", kind: "bridge", mac: "74:ac:b9:00:10:02", addresses: ["192.168.20.1/24"] },
+    { name: "eth9", kind: "ethernet", mac: "74:ac:b9:00:10:09", up: false, carrier: false, addresses: [] },
+    { name: "wg0", kind: "wireguard", mac: null, carrier: false, addresses: ["10.6.0.1/24"] },
   ],
   "e-office": [{ name: "eth0", kind: "ethernet", mac: "52:54:00:20:00:02", addresses: ["10.20.0.2/24"] }],
   "e-cabin": [{ name: "br0", kind: "bridge", mac: "74:ac:b9:00:88:01", addresses: ["192.168.88.1/24"] }],
 };
 
+/**
+ * Reports that are not a whole, current list: Office cannot read its interfaces now (core keeps
+ * its last read, and checks nothing against it) and that read was cut short, so a name it does
+ * not list may still be there.
+ */
+const REPORT: Record<string, { unavailable?: boolean; truncated?: boolean }> = { "e-office": { unavailable: true, truncated: true } };
+
 function interfacesOf(id: string, online: boolean, lastSeen: unknown, now: number): Rec {
   const items = INTERFACES[id];
   if (!items) return { state: "never", reported_at: null, since: null, items: [], truncated: false };
+  const how = REPORT[id] ?? {};
   return {
-    state: online ? "ok" : "stale",
+    state: how.unavailable ? "unavailable" : online ? "ok" : "stale",
     reported_at: online ? iso(now - 20_000) : (lastSeen ?? null),
     since: iso(now - 9 * 24 * HOUR),
-    truncated: false,
-    items: items.map((i, n) => ({ ...i, index: n + 2, up: true, carrier: true })),
+    truncated: how.truncated === true,
+    items: items.map((i, n) => ({ ...i, index: n + 2, up: i.up ?? true, carrier: i.carrier ?? true })),
   };
 }
 

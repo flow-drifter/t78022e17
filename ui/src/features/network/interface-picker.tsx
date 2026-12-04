@@ -1,4 +1,5 @@
 import * as React from "react";
+import { PlusIcon } from "lucide-react";
 import type { ControlProps } from "@/components/patterns/field";
 import { StatusText } from "@/components/patterns/status";
 import { TagInput } from "@/components/patterns/tag-input";
@@ -147,6 +148,15 @@ export function InterfacePicker({
   const when = reporting.map((s) => ({ edge: s.edge, words: reportWords(s, now) }));
   const named = sources.length > 1;
   const group = React.useId();
+  // Typing a name where the edges offer interfaces to choose from: a deliberate step behind a
+  // button, so free text is not the way names are normally chosen (#7). It is open from the start
+  // for a chosen name no report lists (a planned interface saved earlier), and stays open after.
+  const [adding, setAdding] = React.useState(false);
+  const planned = reported.size === 0 || adding || typed.length > 0;
+  const plannedId = group + "-planned";
+  React.useEffect(() => {
+    if (adding) document.getElementById(control.id)?.focus();
+  }, [adding, control.id]);
   return (
     <div className="space-y-2">
       {reporting.length > 0 && (
@@ -193,7 +203,18 @@ export function InterfacePicker({
             })}
         </ul>
       )}
-      <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={reported.size > 0 ? typed : value} onChange={(next) => onChange(reported.size > 0 ? [...new Set([...value.filter((v) => reported.has(v)), ...next])] : next)} suggestions={suggestions.filter((s) => !value.includes(s))} placeholder={reported.size > 0 ? "A planned or unlisted name" : placeholder} />
+      {planned ? (
+        <div id={plannedId}>
+          <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={reported.size > 0 ? typed : value} onChange={(next) => onChange(reported.size > 0 ? [...new Set([...value.filter((v) => reported.has(v)), ...next])] : next)} suggestions={suggestions.filter((s) => !value.includes(s))} placeholder={reported.size > 0 ? "A planned or unlisted name" : placeholder} />
+        </div>
+      ) : (
+        /* The field's label points at whichever of the two is the control (`control.id`); the button carries its own name, so the label does not rename it. */
+        <div>
+          <Button type="button" variant="outline" size="sm" id={control.id} aria-label="Add a planned or unlisted interface" aria-describedby={control["aria-describedby"]} aria-expanded={false} aria-controls={plannedId} onClick={() => setAdding(true)}>
+            <PlusIcon /> Add a planned or unlisted interface
+          </Button>
+        </div>
+      )}
       {missing.length > 0 && (
         <ul className="space-y-0.5" aria-label="Interfaces an edge does not report">
           {missing.map((m) => (

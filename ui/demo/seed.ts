@@ -97,12 +97,20 @@ const ALLOWED_NAMES = [
   "photos.example.cloud",
 ];
 
-function edge(template: EdgeView, id: string, name: string, platform: "unifi" | "debian", online: boolean, lastSeen: number): DemoEdge {
+function edge(template: EdgeView, id: string, name: string, platform: "unifi" | "debian", online: boolean, lastSeen: number, over: Partial<EdgeView> = {}): DemoEdge {
   return {
-    def: { ...template, id, name, platform, listeners: ["doh-lan"], status: { conditions: [], edge: id, last_seen: iso(lastSeen), online } } as EdgeView,
+    def: { ...template, id, name, platform, listeners: ["doh-lan"], ...over, status: { conditions: [], edge: id, last_seen: iso(lastSeen), online } } as EdgeView,
     online,
     lastSeen,
   };
+}
+
+/** What an edge's own settings cover, by interface name: the destination firewall and, on UniFi, the port-53 redirect. */
+function covers(fw: [string, "enforce" | "monitor" | "off"][], redirect: string[] | null): Partial<EdgeView> {
+  return {
+    firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: fw.map(([name, mode]) => ({ name, mode })) },
+    unifi: { redirect: redirect ? { interfaces: redirect, ipv6: true } : null },
+  } as Partial<EdgeView>;
 }
 
 function profile(template: ProfileDef, over: Partial<ProfileDef>): ProfileDef {
@@ -121,9 +129,11 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [
-    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000),
-    edge(edgeT, "e-office", "Office", "debian", true, now - 35_000),
-    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN),
+    // Home's firewall covers a network it no longer reports (br40): the edge page says so under
+    // its interfaces, where nothing in core checks these names (API-NEEDS A-13).
+    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, covers([["br0", "enforce"], ["br20", "monitor"], ["br40", "monitor"]], ["br0", "br20"])),
+    edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, covers([["eth0", "monitor"]], null)),
+    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, covers([["br0", "enforce"]], ["br0"])),
   ];
 
   const profiles = [
