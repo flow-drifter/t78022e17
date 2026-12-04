@@ -259,6 +259,22 @@ pub async fn start_with(
     });
 
     // `job` UI events from the first job on, and the coalesced ones (api.md §7).
+    // Live defaults (#12): lookup providers' effective definitions as this release resolves them,
+    // in their rows before anything reads those.
+    let modules = state.config.modules.clone();
+    let refreshed = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let changed = crate::config::store::refresh_effective(&tx, &modules)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(changed)
+        })
+        .await
+        .map_err(|e| failed(format!("cannot refresh the lookup providers' definitions: {e:#}")))?;
+    if !refreshed.is_empty() {
+        tracing::info!(providers = ?refreshed, "lookup providers follow this release's defaults and presets");
+    }
     // The shared references (core's resolver, the cross-check's group) before anything that
     // connects out starts.
     state

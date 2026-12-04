@@ -5,6 +5,8 @@ pub mod applies;
 pub mod credentials;
 pub mod export;
 pub mod journal;
+pub mod layers;
+pub mod live;
 pub mod model;
 pub mod refs;
 pub mod secrets;

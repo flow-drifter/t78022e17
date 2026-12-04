@@ -160,6 +160,12 @@ pub struct Configuration {
     pub bundles: Vec<BundleDef>,
     #[serde(default)]
     pub lookup_providers: Vec<LookupProviderDef>,
+    /// Each lookup provider's stored intent, by id (#12, `config::live`): the overrides it
+    /// stores, without what it inherits from the code defaults and its preset. `lookup_providers`
+    /// keeps the effective definitions (what a release without live defaults reads). A provider
+    /// left out (a document from before #12) stores every field its definition holds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lookup_provider_intents: BTreeMap<String, Value>,
     /// Secrets by name only. On restore a name may carry a `value`; one without keeps the stored
     /// value of that secret.
     #[serde(default)]
@@ -1059,6 +1065,17 @@ pub fn write_export_checked<W: std::io::Write>(
             .values()
             .map(|p| masked(EntityKind::LookupProvider, p))
             .collect::<Result<_>>()?,
+        lookup_provider_intents: m
+            .lookup_providers
+            .iter()
+            .map(|(id, p)| {
+                let mut intent = super::live::stored_of(p);
+                if let Some(c) = intent.get_mut("config") {
+                    *c = super::credentials::mask(c);
+                }
+                (id.clone(), intent)
+            })
+            .collect(),
         secrets: m
             .secrets
             .keys()
@@ -1422,6 +1439,23 @@ fn check_head_with(
         |e| e.id.clone(),
         &mut m.lookup_providers,
     )?;
+    // Live defaults (#12): a provider's intent, where the document keeps one, is what it stores,
+    // resolved with this release's defaults and presets; one without (a document from before
+    // #12) stores every field it holds, so nothing it set is replaced by a default.
+    for (id, p) in m.lookup_providers.iter_mut() {
+        let stored = cfg
+            .lookup_provider_intents
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| super::live::stored_of(p));
+        *p = super::live::refreshed(
+            modules,
+            LookupProviderDef {
+                stored: Some(stored),
+                ..p.clone()
+            },
+        );
+    }
     let mut clients = BTreeMap::new();
     unique("client", &cfg.clients, |c| c.name.clone(), &mut clients)?;
     m.clients = cfg.clients.clone();

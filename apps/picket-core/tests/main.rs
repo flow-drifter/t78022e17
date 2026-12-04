@@ -45,6 +45,7 @@ test_modules!(
     feeds,
     lanca_rotation,
     lists,
+    live_defaults,
     logs_analysis,
     logs_attribution,
     logs_evidence,

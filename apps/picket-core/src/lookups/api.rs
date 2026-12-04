@@ -7,6 +7,8 @@
 //! | `POST lookup-providers/{id}/flush` | flush on every edge and core: a new `cache_generation` |
 //! | `POST lookup-providers/{id}/test` | **Test now**: one self-test on core, in the light lane |
 //! | `GET lookup-providers/{id}/status` | breaker, pause, error rate, latency, queue, verdicts, verdict set, last self-test |
+//! | `GET lookup-providers/{id}/resolved` | its intent, what it inherits, what it runs with, each field's source (#12, A-11) |
+//! | `POST lookup-providers/resolve` | the same for a draft (a new provider, a preset being chosen); changes nothing |
 //! | `GET temp-allows` | active and recent temporary allows across edges, with their revoke state |
 //! | `GET profiles/{id}/lookup-scopes` | each attachment's scope as core and the edge combine it (A-27) |
 
@@ -764,6 +766,40 @@ async fn temp_allows(
     }))
 }
 
+/// `GET lookup-providers/{id}/resolved` (#12, A-11): the definition as core.db holds it.
+async fn resolved(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<crate::config::live::View>> {
+    let m = s.config.model_of(crate::config::EntityKind::LookupProvider).await?;
+    let p = m
+        .lookup_providers
+        .get(&id)
+        .ok_or_else(|| ApiError::not_found("no such lookup provider"))?;
+    let stored = crate::config::live::stored_of(p);
+    Ok(Json(crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored)))
+}
+
+/// `POST lookup-providers/resolve` (#12, A-11): a draft's view, for a form that is creating a
+/// provider or choosing a preset. Changes nothing.
+async fn resolve_draft(
+    State(s): State<SharedState>,
+    ApiJson(body): ApiJson<Value>,
+) -> ApiResult<Json<crate::config::live::View>> {
+    if !body.is_object() || body.to_string().len() > 256 * 1024 {
+        return Err(ApiError::unprocessable("a lookup provider draft is a JSON object of at most 256 KiB"));
+    }
+    let (managed, stored) = crate::config::live::split(&body);
+    Ok(Json(crate::config::live::view(&s.config.modules, &managed, &stored)))
+}
+
+/// `LookupProviderDraft`: what [`resolve_draft`] reads.
+fn provider_draft(c: &mut Components) -> Value {
+    c.define("LookupProviderDraft", |_| {
+        serde_json::json!({"type": "object", "description": "A lookup provider as a save would send it: its managed fields (id, name, module, preset) and its overrides only."})
+    })
+}
+
 /// The lookup routes beside the generic lookup provider CRUD, with their operations
 /// (`web::openapi`).
 pub fn routes() -> Routes {
@@ -820,6 +856,27 @@ pub fn routes() -> Routes {
             )
             .ok::<LookupProviderStatus>(),
             status,
+        )
+        .route(
+            Op::get(
+                "/lookup-providers/{id}/resolved",
+                "getLookupProviderResolved",
+                "The provider's stored intent (managed fields and overrides), what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers with their revisions (#12)",
+                "lookups",
+            )
+            .ok::<crate::config::live::View>(),
+            resolved,
+        )
+        .route(
+            Op::post(
+                "/lookup-providers/resolve",
+                "resolveLookupProviderDraft",
+                "The same view for a draft provider (managed fields and overrides only); changes nothing",
+                "lookups",
+            )
+            .body_with(provider_draft)
+            .ok::<crate::config::live::View>(),
+            resolve_draft,
         )
         .route(
             Op::get(

@@ -2768,6 +2768,10 @@ fn provider_rules(m: &Model, o: &mut Out) {
             );
         }
         provider_credential_rules(o, id, p);
+        // The preset it inherits from (#12): one this release builds from its parameters.
+        if known && let Err(why) = super::live::preset_layer(&m.modules, &p.module, p.preset.as_ref()) {
+            o.err(e, id, Some("preset"), "bad_preset", why);
+        }
         // A `dns` provider's shared upstream group (#11): it exists, and its members can serve
         // as the provider's servers; the config is then checked as it runs, with them.
         let runs = match super::shared::lookup_group(p) {

@@ -841,10 +841,18 @@ pub struct LookupProviderDef {
     /// The verdict cache generation, a random 64-bit id (read-only; moves on with a flush or a
     /// save with **Clear cached verdicts on save**).
     pub cache_generation: String,
-    /// The preset id and parameters the config was built from, if any.
+    /// The preset the provider inherits from, `{"id", "params"}` (#12): its module config and
+    /// suggested category apply wherever the provider doesn't set its own, as this release builds
+    /// them; null for none.
     pub preset: Option<Value>,
     /// The last self-test's time, result and detail (read-only).
     pub last_self_test: Option<Value>,
+    /// What the provider stores (#12, `config::live`): the settings and module config the admin
+    /// set, without what it inherits. Not part of the entity's JSON (`GET
+    /// lookup-providers/{id}/resolved` serves it).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<Value>,
 }
 
 impl Default for LookupProviderDef {
@@ -859,6 +867,7 @@ impl Default for LookupProviderDef {
             cache_generation: String::new(),
             preset: None,
             last_self_test: None,
+            stored: None,
         }
     }
 }

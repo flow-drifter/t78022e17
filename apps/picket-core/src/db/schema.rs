@@ -60,9 +60,11 @@ pub struct Schema {
 /// Version 19 adds `activation_windows` for core's transition replay check (#153 step 6b).
 /// Version 20 adds `feed_provider_state.schedule_dirty` so pending trigger-edit schedule updates
 /// survive a restart if persistence fails. Version 21 retains Core-clock async lookup waterfalls.
+/// Version 22 stores a lookup provider's intent (`lookup_providers.intent_json`): its typed
+/// columns hold the effective definition, refreshed at each start (#12, decision record 0220).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 21,
+    version: 22,
     sql: CORE_SQL,
 };
 
@@ -334,7 +336,12 @@ CREATE TABLE lookup_providers (
     category TEXT NOT NULL,
     cache_generation TEXT NOT NULL,
     preset_json TEXT,
-    last_self_test_json TEXT
+    last_self_test_json TEXT,
+    -- What the provider stores (#12): the settings and module config the admin set, without what
+    -- it inherits from the code defaults and its preset. The columns above hold the effective
+    -- definition those resolve to (what SQL readers such as verdict retention use), written with
+    -- every save and refreshed at each start, so a release's new defaults reach them.
+    intent_json TEXT NOT NULL DEFAULT '{}'
 ) STRICT;
 
 -- value_enc: XChaCha20-Poly1305 when secrets.key exists, else the plain value with a marker

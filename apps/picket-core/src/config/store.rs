@@ -78,7 +78,32 @@ pub fn load_selected(
 ) -> Result<Model> {
     let mut m = load_parts(conn, only)?;
     m.modules = modules.clone();
+    // Live defaults (#12): each lookup provider resolved again from its intent, with this
+    // release's code defaults and presets.
+    let providers = std::mem::take(&mut m.lookup_providers);
+    m.lookup_providers = providers
+        .into_iter()
+        .map(|(id, p)| (id, super::live::refreshed(modules, p)))
+        .collect();
     Ok(m)
+}
+
+/// Writes each lookup provider's effective definition into its typed columns where it no longer
+/// matches what they hold (#12): a release with other defaults or presets changes the
+/// definitions of providers that inherit them, and SQL readers of those columns (verdict
+/// retention's `cache_json`) see the change too. Run at start, before the runtime reads them.
+/// Returns the providers whose definition changed.
+pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalogues) -> Result<Vec<String>> {
+    let raw = load_parts(tx, Some(EntityKind::LookupProvider))?;
+    let mut changed = Vec::new();
+    for (id, p) in raw.lookup_providers {
+        let now = super::live::refreshed(modules, p.clone());
+        if now != p {
+            write_provider(tx, &now)?;
+            changed.push(id);
+        }
+    }
+    Ok(changed)
 }
 
 fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
@@ -353,7 +378,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         let mut st = conn.prepare(
             "SELECT id, name, module, config_json, before_answer_timeout_ms, after_answer_timeout_ms, fail_mode, retries,
                     recheck_json, scope_json, cache_json, limits_json, breaker_json, after_answer_max_attempts,
-                    category, cache_generation, preset_json, last_self_test_json FROM lookup_providers",
+                    category, cache_generation, preset_json, last_self_test_json, intent_json FROM lookup_providers",
         )?;
         let rows = st.query_map([], |r| {
             let mut settings = picket_api::edge_config::LookupSettings {
@@ -383,6 +408,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 last_self_test: r
                     .get::<_, Option<String>>(17)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
+                stored: serde_json::from_str(&r.get::<_, String>(18)?).ok(),
             })
         })?;
         for p in rows {
@@ -625,15 +651,16 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
     tx.execute(
         "INSERT INTO lookup_providers(id, name, module, config_json, before_answer_timeout_ms, after_answer_timeout_ms, fail_mode,
             retries, recheck_json, scope_json, cache_json, limits_json, breaker_json, after_answer_max_attempts, category,
-            cache_generation, preset_json, last_self_test_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            cache_generation, preset_json, last_self_test_json, intent_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, module = excluded.module,
             config_json = excluded.config_json, before_answer_timeout_ms = excluded.before_answer_timeout_ms,
             after_answer_timeout_ms = excluded.after_answer_timeout_ms, fail_mode = excluded.fail_mode, retries = excluded.retries,
             recheck_json = excluded.recheck_json, scope_json = excluded.scope_json, cache_json = excluded.cache_json,
             limits_json = excluded.limits_json, breaker_json = excluded.breaker_json,
             after_answer_max_attempts = excluded.after_answer_max_attempts, category = excluded.category,
-            cache_generation = excluded.cache_generation, preset_json = excluded.preset_json",
+            cache_generation = excluded.cache_generation, preset_json = excluded.preset_json,
+            intent_json = excluded.intent_json",
         params![
             p.id,
             p.name,
@@ -652,7 +679,8 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
             p.category.as_str(),
             p.cache_generation,
             p.preset.as_ref().map(to_json).transpose()?,
-            p.last_self_test.as_ref().map(to_json).transpose()?
+            p.last_self_test.as_ref().map(to_json).transpose()?,
+            to_json(&super::live::stored_of(p))?
         ],
     )?;
     Ok(())
@@ -1439,7 +1467,17 @@ fn insert(
             id
         }
         EntityKind::LookupProvider => {
-            let mut p: LookupProviderDef = parse(kind, body)?;
+            // Live defaults (#12): the body is the provider's intent. What it sends is stored
+            // as overrides (a field it leaves out inherits; a full object overrides every
+            // field); the definition is resolved from the code defaults, the preset it names and
+            // those overrides.
+            let (managed, stored) = super::live::split(&body);
+            if !body.is_object() {
+                return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
+            }
+            let mut p = super::live::resolve(&m.modules, &managed, &stored)
+                .map_err(|e| invalid(crate::util::sanitize_for_message(&e, 400)))?
+                .0;
             let id = resolve_id!(p, id);
             match m.lookup_providers.get(&id) {
                 None => p.cache_generation = picket_api::ids::new_id64(),
