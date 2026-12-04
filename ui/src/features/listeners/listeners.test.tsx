@@ -517,6 +517,57 @@ describe("a listener's page", () => {
     expect(mutations(calls)[0]!.body).toMatchObject({ bind: "10.0.0.1:443", interfaces: ["br0", "lan0"] });
   });
 
+  it("toggles reported device IPs alongside typed IPs and explains their use for the chosen protocol", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({
+      listeners: [{ ...LISTENER, bind: "[::]:443", interfaces: ["br0"], ips: ["fd00:0:0:0:0:0:0:1"] }],
+      statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES }) },
+    });
+    renderApp("/listeners/doh-lan");
+    const form = await screen.findByRole("form", { name: "Edit listener" }, T);
+    await user.click(within(form).getByRole("button", { name: /^Advanced/ }));
+    const ips = within(form).getByRole("textbox", { name: "IP addresses devices reach it at" });
+    expect(ips).toHaveAccessibleDescription(/LAN CA.*Certificate → TLS name/);
+    const choices = await within(form).findByRole("list", { name: "Reported IP addresses for devices" }, T);
+    const v6 = within(choices).getByRole("button", { name: /^fd00::1/ });
+    expect(v6).toHaveAttribute("aria-pressed", "true");
+    await user.click(v6);
+    expect(v6).toHaveAttribute("aria-pressed", "false");
+    await user.click(within(choices).getByRole("button", { name: /^192\.168\.1\.1/ }));
+    await user.type(ips, "fd00:0::1{Enter}fd00::1{Enter}");
+    expect(within(form).getAllByRole("button", { name: /^Remove fd00:/ })).toHaveLength(1);
+    await user.click(v6);
+    await user.type(ips, "dns.example{Enter}");
+    expect(ips).toHaveAttribute("aria-invalid", "true");
+    expect(ips).toHaveAccessibleDescription(/Check dns.example/);
+    await user.click(within(form).getByRole("button", { name: "Remove dns.example" }));
+    await user.type(ips, "198.51.100.9{Enter}");
+    await user.click(within(form).getByRole("radio", { name: "DNS (UDP and TCP)" }));
+    expect(ips).toHaveAccessibleDescription(/first IP address is shown as the DNS server/);
+    expect(ips).not.toHaveAccessibleDescription(/certificate/i);
+    await user.click(within(form).getByRole("button", { name: "Save listener" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ bind: "[::]:53", interfaces: ["br0"], ips: ["192.168.1.1", "198.51.100.9"], tls: null });
+  });
+
+  it("copies a usable HTTPS URL for a file-backed listener reached at a reported IPv6 address", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({
+      listeners: [{ ...LISTENER, tls: { cert_file: "/cert.pem", key_file: "/key.pem" }, ips: [] }],
+      statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES }) },
+    });
+    renderApp("/listeners/doh-lan");
+    const form = await screen.findByRole("form", { name: "Edit listener" }, T);
+    await user.click(within(form).getByRole("button", { name: /^Advanced/ }));
+    const ips = within(form).getByRole("textbox", { name: "IP addresses devices reach it at" });
+    expect(ips).toHaveAccessibleDescription(/certificate files/);
+    const choices = await within(form).findByRole("list", { name: "Reported IP addresses for devices" }, T);
+    await user.click(within(choices).getByRole("button", { name: /^fd00::1/ }));
+    await user.click(within(form).getByRole("button", { name: "Save listener" }));
+    expect(await screen.findByText("https://[fd00::1]/dns-query", {}, T)).toBeInTheDocument();
+    expect(mutations(calls)[0]?.body).toMatchObject({ bind: LISTENER.bind, ips: ["fd00::1"] });
+  });
+
   it("shows a listener the edge's own configuration refuses as refused, and offers the edge's addresses in the form", async () => {
     const user = userEvent.setup();
     networkCore({ statuses: { [EDGE_ID]: edgeStatus({}, { binds: ["192.168.1.1:8443"] }) } });

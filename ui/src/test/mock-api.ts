@@ -184,7 +184,7 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
   };
 }
 
-/** The calls that change something: every call but a GET and core's read-only POSTs (a listener draft's check). */
+/** The calls that change something: exclude GETs and the read-only listener and interface checks. */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && c.path === "/listener-checks"));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
 }

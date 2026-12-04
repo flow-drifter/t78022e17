@@ -440,22 +440,28 @@ describe("an edge's page", () => {
       firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br0", mode: "enforce" }, { name: "br40", mode: "monitor" }] },
       unifi: { redirect: { interfaces: ["br0", "br41"], ipv6: true } },
     };
-    networkCore({ edges: [edge], listeners: [{ ...LISTENER, interfaces: ["br0"] }], statuses: { [EDGE_ID]: edgeStatus({ interfaces }) } });
+    const bound = { ...LISTENER, id: "by-ip", name: "Bound DNS", bind: "[2001:0db8::2]:53", interfaces: [] };
+    interfaces.items[1]!.addresses.push("2001:db8::2/64");
+    networkCore({ edges: [edge], listeners: [
+      { ...LISTENER, interfaces: ["br0"] }, bound, { ...bound, id: "other", name: "Other edge", edges: ["elsewhere"] },
+      { ...bound, id: "wild", name: "Wildcard", bind: "[::]:53" },
+    ], statuses: { [EDGE_ID]: edgeStatus({ interfaces }) } });
     renderApp(`/edges/${EDGE_ID}`);
     const table = await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
     const br0 = within(table).getByText("br0").closest("tr") as HTMLElement;
     const uses = within(br0).getByRole("list", { name: "What uses br0" });
     expect(within(uses).getByRole("link", { name: "DoH LAN" })).toHaveAttribute("href", "/listeners/doh-lan");
-    expect(uses).toHaveTextContent(/Listener\s*DoH LAN\s*accepts queries from it/);
+    expect(uses).toHaveTextContent(/Listener\s*DoH LAN\s*listens on 192\.168\.1\.1:443 and accepts queries from it/);
     expect(uses).toHaveTextContent(/Setting\s*Destination firewall\s*lets devices on it connect only to addresses a DNS answer gave them/);
     expect(uses).toHaveTextContent(/Setting\s*Port-53 redirect check/);
-    // Nothing in the configuration names the WAN port: said as nothing, not left blank-looking.
+    // A specific-IP listener counts even when its accepted interface list is empty.
     const eth8 = within(table).getByText("eth8").closest("tr") as HTMLElement;
-    expect(within(eth8).queryByRole("list", { name: "What uses eth8" })).toBeNull();
-    expect(within(eth8).getAllByRole("cell")[4]).toHaveTextContent("—");
+    const boundUses = within(eth8).getByRole("list", { name: "What uses eth8" });
+    expect(within(boundUses).getAllByRole("listitem")).toHaveLength(1);
+    expect(boundUses).toHaveTextContent("listens on [2001:0db8::2]:53");
     // A name only the settings have is not a row here: discovered and configured stay apart.
     expect(within(table).queryByText("br40")).toBeNull();
-    const missingLine = screen.getByText(/^This edge's own settings name interfaces its current report does not list, so those settings do nothing for them on this edge\./);
+    const missingLine = await screen.findByText(/^This edge's own settings name interfaces its current report does not list, so those settings do nothing for them on this edge\./);
     expect(missingLine).toHaveTextContent(/Check the names in Settings, or whether those networks are still there\.$/);
     expect(within(missingLine).getByRole("link", { name: "Settings" })).toHaveAttribute("href", `/edges/${EDGE_ID}?tab=settings`);
     const named = screen.getByRole("list", { name: "Interfaces the edge's settings name that it does not report" });
@@ -488,7 +494,7 @@ describe("an edge's page", () => {
     expect(within(br0).getAllByRole("cell")[4]).toHaveTextContent(/Destination firewall.*names it, with the firewall turned off on it/);
     expect(within(br0).getAllByRole("cell")[4]).toHaveTextContent("Checking whether any listener uses it…");
     expect(within(eth8).getAllByRole("cell")[4]).toHaveTextContent("Checking what uses it…");
-    const singular = screen.getByText(/^This edge's own settings name an interface its current report does not list, so those settings do nothing for it on this edge\./);
+    const singular = await screen.findByText(/^This edge's own settings name an interface its current report does not list, so those settings do nothing for it on this edge\./);
     expect(singular).toHaveTextContent(/Check the name in Settings, or whether the network is still there\.$/);
     resolveListeners(page([]));
     await waitFor(() => expect(within(eth8).getAllByRole("cell")[4]).toHaveTextContent("—"), T);
@@ -521,6 +527,7 @@ describe("an edge's page", () => {
     networkCore({ edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces: cut }) } });
     const view = renderApp(`/edges/${EDGE_ID}`);
     await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
+    expect(await screen.findByText(/The report was cut short. Core could not verify/, {}, T)).toHaveTextContent("br40");
     expect(screen.queryByRole("list", { name: "Interfaces the edge's settings name that it does not report" })).toBeNull();
     view.unmount();
     networkCore({ edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ online: false, interfaces: { ...INTERFACES_OK, state: "stale" } }) } });
@@ -555,6 +562,39 @@ describe("an edge's page", () => {
     expect(within(redirectPicker).getByRole("button", { name: "Add a planned or unlisted interface" })).toBeInTheDocument();
     await user.click(within(form).getByRole("button", { name: "Save settings" }));
     expect(redirectPicker).toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("uses core's answer for each draft field even when the displayed report differs", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } }, [{
+      method: "POST", path: `/edges/${EDGE_ID}/interface-checks`,
+      body: { inventory: "ok", names: { br0: "problem" } },
+    }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.click(within(form).getByRole("checkbox", { name: /Check that the gateway redirects port 53/ }));
+    for (const name of [/^Networks the destination firewall covers/, /^Networks the redirect covers/]) {
+      const picker = await within(form).findByRole("group", { name }, T);
+      await user.click(within(picker).getByRole("checkbox", { name: "br0" }));
+      await waitFor(() => expect(picker).toHaveTextContent("Named but not reported: br0"), T);
+    }
+    expect(calls.some((c) => c.path.endsWith("/interface-checks") && JSON.stringify(c.body) === JSON.stringify({ names: ["br0"] }))).toBe(true);
+  });
+
+  it("updates its check of a draft firewall name when the report changes", async () => {
+    const user = userEvent.setup();
+    const { state } = networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } });
+    const { queryClient } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    const picker = await within(form).findByRole("group", { name: /^Networks the destination firewall covers/ }, T);
+    await user.click(within(picker).getByRole("checkbox", { name: "br0" }));
+    state.statuses[EDGE_ID] = edgeStatus({ interfaces: { ...INTERFACES_OK, items: [] } });
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.edgeStatus(EDGE_ID) }));
+    expect(await within(form).findByText(/Named but not reported/, {}, T)).toHaveTextContent("br0");
+    state.statuses[EDGE_ID] = edgeStatus({ interfaces: { ...INTERFACES_OK, items: [], truncated: true } });
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.edgeStatus(EDGE_ID) }));
+    expect(await within(form).findByText(/The report was cut short. Core could not verify/, {}, T)).toHaveTextContent("br0");
+    expect(within(form).queryByText(/Named but not reported/)).toBeNull();
   });
 
   it("says status is being read on Edge settings while status is loading, keeps the unlisted input open after removing a saved planned interface, and preserves an in-progress draft when status lands (#7)", async () => {

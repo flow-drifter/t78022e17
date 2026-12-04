@@ -129,8 +129,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [
-    // Home's firewall covers a network it no longer reports (br40): the edge page says so under
-    // its interfaces, where nothing in core checks these names (API-NEEDS A-13).
+    // Home's firewall covers a network it no longer reports (br40).
     edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, covers([["br0", "enforce"], ["br20", "monitor"], ["br40", "monitor"]], ["br0", "br20"])),
     edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, covers([["eth0", "monitor"]], null)),
     edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, covers([["br0", "enforce"]], ["br0"])),

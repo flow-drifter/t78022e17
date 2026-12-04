@@ -31,6 +31,7 @@ use crate::config::model::{self, EdgeDef, EntityKind, PendingEdge, SecretMeta};
 use crate::config::validate::Issue;
 use crate::config::{Actor, Op as Change, Outcome, store};
 use crate::edges::StatusSummary;
+use crate::edges::interfaces::{self, FitState, InventoryState};
 use crate::state::SharedState;
 
 /// One generically handled entity collection.
@@ -713,6 +714,57 @@ async fn edge_status(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<crate::edges::status::EdgeStatusView>> {
     Ok(Json(crate::edges::status::view(&s, &id).await?))
+}
+
+const MAX_EDGE_INTERFACE_NAMES: usize = 2 * picket_api::edge_limits::FIREWALL_INTERFACES;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EdgeInterfaceNames {
+    /// Names from this edge's firewall and port-53 redirect settings.
+    #[schemars(length(max = MAX_EDGE_INTERFACE_NAMES))]
+    pub names: Vec<String>,
+}
+
+/// Advisory check of the interface names used by an edge's firewall and UniFi redirect settings.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EdgeInterfaceCheck {
+    pub inventory: InventoryState,
+    /// One result per requested name. Only a current, complete report can establish absence.
+    pub names: BTreeMap<String, FitState>,
+}
+
+async fn check_edge_interfaces(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(draft): ApiJson<EdgeInterfaceNames>,
+) -> ApiResult<Json<EdgeInterfaceCheck>> {
+    if draft.names.len() > MAX_EDGE_INTERFACE_NAMES {
+        return Err(ApiError::bad_request(format!(
+            "at most {MAX_EDGE_INTERFACE_NAMES} interface names"
+        )));
+    }
+    let edge = id.clone();
+    if !s
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(store::edge_exists(c, &edge)?))
+        .await?
+    {
+        return Err(ApiError::not_found(format!("no edge {id:?}")));
+    }
+    let live = s.edges.hub.live(&id);
+    let inv = interfaces::view(&live, interfaces::current(&live));
+    let names = draft
+        .names
+        .into_iter()
+        .map(|name| {
+            let fit = inv.check_name(&name);
+            (name, fit)
+        })
+        .collect();
+    Ok(Json(EdgeInterfaceCheck {
+        inventory: inv.state,
+        names,
+    }))
 }
 
 /// What one store holds now (A-1 `GET coverage`).
@@ -1849,6 +1901,19 @@ pub fn routes() -> Routes {
             )
             .ok::<crate::edges::status::EdgeStatusView>(),
             edge_status,
+        )
+        .route(
+            Op::post(
+                "/edges/{id}/interface-checks",
+                "checkEdgeInterfaces",
+                "Check the firewall and redirect interface names in saved or draft settings against this edge's report",
+                "edges",
+            )
+            .body::<EdgeInterfaceNames>()
+            .ok::<EdgeInterfaceCheck>()
+            .err("400", "Too many interface names")
+            .err("404", "No edge with this id"),
+            check_edge_interfaces,
         )
         .route(
             Op::post(

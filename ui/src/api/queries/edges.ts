@@ -26,6 +26,19 @@ export function useEdgeStatus(id: string | undefined, refetchInterval?: number) 
   });
 }
 
+/** Recheck committed names when this edge's inventory changes, including when it goes stale. */
+export function useEdgeInterfaceCheck(id: string, selection: string[], report: string) {
+  const names = [...new Set(selection)].sort();
+  return useQuery({
+    queryKey: qk.edgeInterfaceCheck(id, names, report),
+    queryFn: ({ signal }) => unwrap(client.POST("/api/ui/v1/edges/{id}/interface-checks", { params: { path: { id } }, body: { names }, signal })),
+    enabled: !!id && names.length > 0,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
+}
+
 /**
  * Core's check of a listener draft against what each of its edges permits and reports
  * (`POST /listener-checks`, #125). It changes nothing, so it is read like a GET: keyed by what the

@@ -798,6 +798,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/edges/{id}/interface-checks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check the firewall and redirect interface names in saved or draft settings against this edge's report */
+        post: operations["checkEdgeInterfaces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/edges/{id}/status": {
         parameters: {
             query?: never;
@@ -3969,6 +3986,18 @@ export interface components {
              * @default 16
              */
             verdict_budget_mib?: number;
+        };
+        /** @description Advisory check of the interface names used by an edge's firewall and UniFi redirect settings. */
+        EdgeInterfaceCheck: {
+            inventory: components["schemas"]["InventoryState"];
+            /** @description One result per requested name. Only a current, complete report can establish absence. */
+            names: {
+                [key: string]: components["schemas"]["FitState"];
+            };
+        };
+        EdgeInterfaceNames: {
+            /** @description Names from this edge's firewall and port-53 redirect settings. */
+            names: string[];
         };
         /** @description One edge in the fleet view (`GET /rollout`). */
         EdgeRollout: {
@@ -11922,6 +11951,62 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    checkEdgeInterfaces: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EdgeInterfaceNames"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeInterfaceCheck"];
+                };
+            };
+            /** @description Too many interface names */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description No edge with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
