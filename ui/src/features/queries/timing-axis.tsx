@@ -19,7 +19,7 @@ export function axisLimit(end: number) {
   return 4 * step * magnitude;
 }
 
-export function Axis({ scale, origin, column }: { scale: number; origin: string; column: string }) {
+export function Axis({ scale, origin, column }: { readonly scale: number; readonly origin: string; readonly column: string }) {
   return <div className="waterfall-grid waterfall-axis">
     <span>{origin}</span>
     <span className="waterfall-ticks">
