@@ -25,7 +25,7 @@
 //! not rebuilt: nothing reads its head, and a rebuild would end what its versions can still be
 //! asked about.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,60 +105,151 @@ pub(super) fn submit(state: &SharedState, feed: &str) {
     }
 }
 
+/// The format settings a kept file was accepted with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParseKey {
+    format: crate::config::model::FeedFormat,
+    domains_as: Option<crate::config::model::DomainsAs>,
+    strict_hostnames: bool,
+}
+
+impl std::hash::Hash for ParseKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(&self.format).hash(state);
+        self.domains_as.map(|d| std::mem::discriminant(&d)).hash(state);
+        self.strict_hostnames.hash(state);
+    }
+}
+
+impl ParseKey {
+    fn of(p: &IngestParams) -> Self {
+        let opts = crate::config::model::FormatOptions {
+            domains_as: p.domains_as,
+            strict_hostnames: p.strict_hostnames,
+        }
+        .effective(p.format);
+        Self {
+            format: p.format,
+            domains_as: opts.domains_as,
+            strict_hostnames: opts.strict_hostnames,
+        }
+    }
+}
+
 /// A kept download to apply again.
 struct Replay {
     source_run: u64,
     blob: String,
-    strict_hostnames: bool,
+    parse: ParseKey,
     /// The feed's newest download: its listing.
     listing: bool,
-    /// An accepted import recorded after the feed's newest listing.
-    after_listing: bool,
+    /// An accepted import recorded after the feed's newest listing, with its run reference.
+    after_listing: Option<RunRef>,
 }
 
 /// Replay the last replacement and the newest listing at their original positions. Other
-/// retained files since the replacement are needed once per accepted hostname policy; an
-/// import recorded after the newest listing is kept after it even if its bytes match an
-/// earlier replacement.
+/// retained files since the replacement are needed once per effective parse configuration;
+/// imports recorded after the newest listing are kept after it with their run metadata so
+/// recovery preserves both their undropped state and their last-seen timestamp.
 fn kept_replays(
     c: &rusqlite::Connection,
     feed: &str,
     from: Option<u64>,
+    fallback: &IngestParams,
+    fallback_at: i64,
 ) -> rusqlite::Result<VecDeque<Replay>> {
+    struct Row {
+        id: u64,
+        blob: String,
+        source: bool,
+        parse: ParseKey,
+        at: i64,
+    }
+    let fallback_key = ParseKey::of(fallback);
     let mut st = c.prepare(
-        "WITH kept AS (
-             SELECT id, blob, coalesce(kind, 'download') <> 'import' AS source,
-                    coalesce(CASE WHEN json_valid(params_json) THEN json_extract(params_json, '$.strict_hostnames') END, 0) AS strict
-             FROM feed_runs
-             WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
-               AND EXISTS (SELECT 1 FROM blobs b WHERE b.blake3 = feed_runs.blob)
-         ), listing AS (SELECT max(id) AS id FROM kept WHERE source),
-         full_sources AS (
-             SELECT kept.id, kept.blob, kept.strict, kept.id = listing.id AS latest FROM kept, listing
-             WHERE kept.id = ?2 OR kept.id = listing.id
-         )
-         SELECT id, blob, strict, latest, 0 FROM full_sources
-         UNION ALL
-         SELECT max(kept.id), kept.blob, kept.strict, 0,
-                CASE WHEN listing.id IS NOT NULL AND max(kept.id) > listing.id THEN 1 ELSE 0 END
-         FROM kept, listing
-         WHERE kept.id <> coalesce(listing.id, -1) AND kept.id <> ?2
-           AND (kept.blob, kept.strict) NOT IN (SELECT blob, strict FROM full_sources WHERE latest)
-         GROUP BY kept.blob, kept.strict, listing.id
-         HAVING (listing.id IS NOT NULL AND max(kept.id) > listing.id)
-             OR (kept.blob, kept.strict) NOT IN (SELECT blob, strict FROM full_sources)
-         ORDER BY 1",
+        "SELECT id, blob, coalesce(kind, 'download') <> 'import', params_json,
+                coalesce(confirmed_at, downloaded_at, updated_at)
+         FROM feed_runs
+         WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
+           AND EXISTS (SELECT 1 FROM blobs b WHERE b.blake3 = feed_runs.blob)
+         ORDER BY id",
     )?;
-    st.query_map(params![feed, from.unwrap_or(0)], |r| {
-        Ok(Replay {
-            source_run: r.get(0)?,
-            blob: r.get(1)?,
-            strict_hostnames: r.get(2)?,
-            listing: r.get(3)?,
-            after_listing: r.get(4)?,
+    let rows: Vec<Row> = st
+        .query_map(params![feed, from.unwrap_or(0)], |r| {
+            let params_json: Option<String> = r.get(3)?;
+            let at_text: Option<String> = r.get(4)?;
+            let parse = params_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<IngestParams>(j).ok())
+                .map(|p| ParseKey::of(&p))
+                .unwrap_or(fallback_key);
+            let at = at_text
+                .as_deref()
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                .map(jiff::Timestamp::as_microsecond)
+                .unwrap_or(fallback_at);
+            Ok(Row {
+                id: r.get(0)?,
+                blob: r.get(1)?,
+                source: r.get(2)?,
+                parse,
+                at,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let listing_id = rows.iter().rev().find(|r| r.source).map(|r| r.id);
+    let mut pinned_ids = HashSet::new();
+    let mut covered_keys: HashSet<(String, ParseKey)> = HashSet::new();
+    for r in &rows {
+        if from == Some(r.id) || listing_id == Some(r.id) {
+            pinned_ids.insert(r.id);
+            covered_keys.insert((r.blob.clone(), r.parse));
+        }
+    }
+    let mut post_by_key: HashMap<(String, ParseKey), usize> = HashMap::new();
+    let mut pre_by_key: HashMap<(String, ParseKey), usize> = HashMap::new();
+    for (idx, r) in rows.iter().enumerate() {
+        if pinned_ids.contains(&r.id) {
+            continue;
+        }
+        let key = (r.blob.clone(), r.parse);
+        if listing_id.is_some_and(|l| r.id > l) {
+            post_by_key.insert(key, idx);
+        } else {
+            pre_by_key.insert(key, idx);
+        }
+    }
+    let mut chosen: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| pinned_ids.contains(&r.id).then_some(i))
+        .collect();
+    for idx in post_by_key.values() {
+        chosen.push(*idx);
+    }
+    for (key, idx) in pre_by_key {
+        if !covered_keys.contains(&key) && !post_by_key.contains_key(&key) {
+            chosen.push(idx);
+        }
+    }
+    chosen.sort_unstable();
+    Ok(chosen
+        .into_iter()
+        .map(|i| {
+            let r = &rows[i];
+            let listing = listing_id == Some(r.id);
+            let after_listing = listing_id
+                .is_some_and(|l| r.id > l)
+                .then_some(RunRef { id: r.id, at: r.at });
+            Replay {
+                source_run: r.id,
+                blob: r.blob.clone(),
+                parse: r.parse,
+                listing,
+                after_listing,
+            }
         })
-    })?
-    .collect()
+        .collect())
 }
 
 /// A segment under `staging/`: the salvaged entries, or what one replay changed.
@@ -260,6 +351,7 @@ impl RebuildJob {
         let feed = self.feed.clone();
         let now = crate::util::now();
         let reg2 = reg.clone();
+        let def_for_db = def.clone();
         let found = self
             .state
             .db
@@ -289,7 +381,22 @@ impl RebuildJob {
                 )?;
                 let segs = control::segments(&tx, row.dir)?;
                 let prev = store::latest_applied(&tx, &feed)?;
-                let replays = kept_replays(&tx, &feed, prev.as_ref().and_then(RunRow::replay_from))?;
+                // A settings edit can still be pending or rejected. Restore the accepted view,
+                // including its mixed-policy marker and replacement boundary.
+                let params = prev
+                    .as_ref()
+                    .and_then(|r| r.params.clone())
+                    .unwrap_or_else(|| IngestParams {
+                        strict_hostnames: false,
+                        ..IngestParams::of(&def_for_db)
+                    });
+                let replays = kept_replays(
+                    &tx,
+                    &feed,
+                    prev.as_ref().and_then(RunRow::replay_from),
+                    &params,
+                    now.as_microsecond(),
+                )?;
                 let version = store::latest_change(&tx, &feed)?
                     .map(|r| (r.version, r.updated_at))
                     .unwrap_or((None, None));
@@ -297,21 +404,12 @@ impl RebuildJob {
                 // From here on the store's rows are the rebuild's to read: a merge or a fold
                 // that finishes now drops its result (`maintain::publish`).
                 reg.mark_damaged(row.dir, &why);
-                Ok::<_, anyhow::Error>(Some((row, why, id, segs, replays, prev, version)))
+                Ok::<_, anyhow::Error>(Some((row, why, id, segs, replays, prev, params, version)))
             })
             .await?;
-        let Some((row, why, run_id, segs, replays, prev, version)) = found else {
+        let Some((row, why, run_id, segs, replays, prev, params, version)) = found else {
             return Ok(false);
         };
-        // A settings edit can still be pending or rejected. Restore the accepted view,
-        // including its mixed-policy marker and replacement boundary.
-        let params = prev
-            .as_ref()
-            .and_then(|r| r.params.clone())
-            .unwrap_or_else(|| IngestParams {
-                strict_hostnames: false,
-                ..IngestParams::of(&def)
-            });
         self.guard.set_run(run_id);
         self.state.feeds.maintain.forget_dir(row.dir);
         tracing::warn!(feed = %self.feed, run = run_id, why = %why, segments = segs.len(), downloads = replays.len(),
@@ -380,10 +478,12 @@ impl RebuildJob {
                 self.state.data_dir.clone(),
                 replay.blob.clone(),
                 IngestParams {
-                    strict_hostnames: replay.strict_hostnames,
+                    format: replay.parse.format,
+                    domains_as: replay.parse.domains_as,
+                    strict_hostnames: replay.parse.strict_hostnames,
                     ..run.params.clone()
                 },
-                // What the listing gives back was seen when its source was last read, not now.
+                // What the listing or a later import gives back was seen when that run read it.
                 jiff::Timestamp::from_microsecond(match replay.listing {
                     true => run
                         .listed_before
@@ -392,7 +492,7 @@ impl RebuildJob {
                         .map(|r| r.at)
                         .max()
                         .unwrap_or(run.run.at),
-                    false => run.run.at,
+                    false => replay.after_listing.map_or(run.run.at, |r| r.at),
                 })?,
             );
             run.replaying = Some(replay);
@@ -418,8 +518,8 @@ impl RebuildJob {
             run.parse.errors = run.parse.errors.saturating_add(set.bad_dates);
             run.parse.kept = counts_of(set.by_type).total();
             Listing::Full { replace_all: false }
-        } else if replay.after_listing {
-            Listing::RecoverImport
+        } else if let Some(seen) = replay.after_listing {
+            Listing::RecoverImport { seen }
         } else {
             Listing::Recover
         };

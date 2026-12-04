@@ -324,9 +324,18 @@ pub(crate) fn parse_denyallow_with(
     }
     let mut out = Vec::new();
     let mut entities: Vec<String> = Vec::new();
+    let mut invalid = false;
     for part in value.split('|') {
-        if part.starts_with('~') {
-            return Err(DenyallowError::Invalid);
+        if let Some(neg) = part.strip_prefix('~') {
+            let target = neg.strip_suffix(".*").unwrap_or(neg);
+            if crate::name::literal_shape(target)
+                && RuleName::parse_with(target, strict)
+                    .is_err_and(|e| crate::name::hostname_error(target, &e))
+            {
+                return Err(DenyallowError::BadName);
+            }
+            invalid = true;
+            continue;
         }
         if let Some(prefix) = part.strip_suffix(".*") {
             let p = match RuleName::parse_with(prefix, strict) {
@@ -341,19 +350,24 @@ pub(crate) fn parse_denyallow_with(
             }
             continue;
         }
-        let name = RuleName::parse_with(part, strict).map_err(|e| {
-            if crate::name::hostname_error(part, &e) {
-                DenyallowError::BadName
-            } else {
-                DenyallowError::Invalid
+        let name = match RuleName::parse_with(part, strict) {
+            Ok(n) => n,
+            Err(e) if crate::name::hostname_error(part, &e) => return Err(DenyallowError::BadName),
+            Err(_) => {
+                invalid = true;
+                continue;
             }
-        })?;
+        };
         if part.ends_with('.') || !is_adguard_host_name(name.as_str()) {
-            return Err(DenyallowError::Invalid);
+            invalid = true;
+            continue;
         }
         if !out.contains(&name) {
             out.push(name);
         }
+    }
+    if invalid {
+        return Err(DenyallowError::Invalid);
     }
     out.sort();
     entities.sort();

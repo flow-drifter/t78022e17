@@ -295,6 +295,7 @@ mod tests {
             for strict in [false, true] {
                 for line in [
                     name.clone(),
+                    format!(".{name}"),
                     format!("||{name}^"),
                     format!("||site.com^$denyallow={name}"),
                     format!("||site.com^$dnsrewrite=NOERROR;CNAME;{name}"),
@@ -312,11 +313,20 @@ mod tests {
     #[test]
     fn malformed_rewrite_fields_remain_modifier_warnings() {
         for strict in [false, true] {
-            let corrupt = "||site.com^$dnsrewrite=NOERROR;CNAME;xn--a.com.";
-            assert_eq!(
-                item(Format::Adblock, corrupt, strict),
-                Item::Error(ErrorReason::BadName)
-            );
+            for corrupt in [
+                "xn--a.com.",
+                "aא.com.",
+                "a\u{200d}b.com.",
+                "1a.xn--4db.com.",
+                "a.\u{00ad}.com.",
+            ] {
+                let line = format!("||site.com^$dnsrewrite=NOERROR;CNAME;{corrupt}");
+                assert_eq!(
+                    item(Format::Adblock, &line, strict),
+                    Item::Error(ErrorReason::BadName),
+                    "{line} ({strict})"
+                );
+            }
             for target in ["bad..name", "example.com.", "xn--n3h.com."] {
                 let line = format!("||site.com^$dnsrewrite=NOERROR;CNAME;{target}");
                 assert!(
@@ -398,6 +408,8 @@ mod tests {
                 (".xn--p1ai", Kind::Pattern),
                 ("||.example.com^", Kind::Pattern),
                 ("||.bücher.com^", Kind::Pattern),
+                ("||.xn--bcher-kva.com^", Kind::Pattern),
+                ("||..^$dnstype=A", Kind::Pattern),
                 (".example.com$image", Kind::Network),
                 (".bücher.com$image", Kind::Network),
                 (".xn--bcher-kva.com$image", Kind::Network),
@@ -423,7 +435,8 @@ mod tests {
                     "{line} ({strict})"
                 );
             }
-            // Corrupt A-labels and normalization-dropped labels remain BadName even with empty labels.
+            // Corrupt A-labels and normalization-dropped labels remain BadName even with empty labels
+            // or earlier syntax-invalid $denyallow operands.
             for line in [
                 ".xn--a.com",
                 ".xn--a.com$image",
@@ -431,6 +444,11 @@ mod tests {
                 "a.\u{00ad}.com",
                 "\u{00ad}.com",
                 "||site.com^$denyallow=a..xn--a.*",
+                "||site.com^$denyallow=bad..name|xn--a.com,image",
+                "||site.com^$denyallow=xn--a.com|bad..name,image",
+                "||site.com^$denyallow=~ok.com|xn--a.com,image",
+                "||site.com^$denyallow=~xn--a.com,image",
+                "||site.com^$denyallow=1.2.3.4|xn--a.com",
             ] {
                 assert_eq!(
                     item(Format::Adblock, line, strict),

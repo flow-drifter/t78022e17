@@ -136,12 +136,12 @@ fn check_rule_name(name: &str) -> Result<(), NameError> {
     if name.len() > MAX_NAME_LEN {
         return Err(NameError::TooLong);
     }
+    if name.split('.').any(|label| label.len() > MAX_LABEL_LEN) {
+        return Err(NameError::LabelTooLong);
+    }
     for label in name.split('.') {
         if label.is_empty() {
             return Err(NameError::EmptyLabel);
-        }
-        if label.len() > MAX_LABEL_LEN {
-            return Err(NameError::LabelTooLong);
         }
         if let Some(&b) = label.as_bytes().iter().find(|&&b| !is_key_byte(b)) {
             return Err(NameError::BadByte(b));
@@ -231,9 +231,7 @@ pub(crate) fn validate_rewrite_host_with(name: &str, strict: bool) -> Result<Opt
     // Rewrite fields require a non-absolute hostname. PTR and the root target of SRV/SVCB
     // handle their trailing dots in the RR-specific parser.
     if name.split('.').any(str::is_empty) {
-        for label in name.split('.').filter(|l| crate::hostname::ace(l)) {
-            crate::hostname::ascii(label, false)?;
-        }
+        crate::hostname::ascii(name, false)?;
         return Ok(None);
     }
     let normalized = crate::hostname::ascii(name, strict)?;

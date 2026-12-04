@@ -3279,6 +3279,10 @@ fn replay_endpoint(
         return Ok(EndpointOutcome::IndeterminateEarly("bad_qname"));
     };
     let qn = qwire.as_name();
+    let special = picket_wire::special::SpecialName::of(qn);
+    if special.fixed().is_some() {
+        return Ok(EndpointOutcome::IndeterminateEarly("local_zone"));
+    }
     if is_managed_listener_name(&rev.config, qn) {
         return Ok(EndpointOutcome::IndeterminateEarly("managed_name"));
     }
@@ -3286,11 +3290,18 @@ fn replay_endpoint(
     if covered_by_zone {
         return Ok(EndpointOutcome::IndeterminateEarly("forward_zone"));
     }
-    if is_local_zone(qn) {
-        return Ok(EndpointOutcome::IndeterminateEarly("local_zone"));
-    }
-    if profile.private_reverse == PrivateReverse::Nxdomain && picket_wire::reverse::is_private_reverse(qn) {
-        return Ok(EndpointOutcome::IndeterminateEarly("private_reverse"));
+    if special.private_route(
+        qn,
+        picket_wire::types::class::IN,
+        profile.private_reverse == PrivateReverse::Nxdomain,
+    ) {
+        return Ok(EndpointOutcome::IndeterminateEarly(
+            if picket_wire::reverse::is_private_reverse(qn) {
+                "private_reverse"
+            } else {
+                "local_zone"
+            },
+        ));
     }
 
     // Build client context for rich rules ($client, $ctag) strictly from this revision's matched
@@ -4177,27 +4188,6 @@ fn build_client_ctx(ip: IpAddr, client: Option<&Client>) -> ClientCtx {
         names,
         tags,
     }
-}
-
-fn is_local_zone(n: picket_wire::name::NameRef<'_>) -> bool {
-    const HOME_ARPA: &[u8] = b"\x04home\x04arpa\x00";
-    const LOCAL: &[u8] = b"\x05local\x00";
-    let w = n.wire();
-    let at_or_below = |zone: &[u8]| {
-        w.len() >= zone.len() && {
-            let mut cur = n;
-            loop {
-                if cur.wire() == zone {
-                    break true;
-                }
-                match cur.parent() {
-                    Some(p) if p.wire().len() >= zone.len() => cur = p,
-                    _ => break false,
-                }
-            }
-        }
-    };
-    at_or_below(HOME_ARPA) || at_or_below(LOCAL)
 }
 
 fn is_managed_listener_name(cfg: &PublishedConfig, name: picket_wire::name::NameRef<'_>) -> bool {

@@ -688,8 +688,8 @@ pub enum Listing {
     /// the store has.
     Recover,
     /// An accepted import a rebuild replays after the feed's newest listing: adds missing
-    /// aggregate entries and clears any dropped mark on entries it lists.
-    RecoverImport,
+    /// aggregate entries and restores `seen` / clears `dropped` for entries it lists.
+    RecoverImport { seen: RunRef },
     /// No listing: the sweep that closes aggregate entries dropped at or before the cut-off
     /// of their type (microseconds).
     Expire { cutoffs: PerType<Option<i64>> },
@@ -906,6 +906,20 @@ impl Join {
         self.write(&rec, None)
     }
 
+    /// True when `rec` was salvaged from a run strictly after the historical listing being
+    /// replayed (and before this rebuild run), so replaying that earlier listing must neither
+    /// mark it dropped nor overwrite its newer `seen` run.
+    fn seen_after_listing(&self, rec: &Rec) -> bool {
+        self.plan.replayed_listing.is_some_and(|id| {
+            let last = match rec.seen {
+                Seen::Run(r) => r.id,
+                Seen::First => rec.first_run.id,
+                Seen::Every => return false,
+            };
+            last > id && last < self.plan.run.id
+        })
+    }
+
     /// An open entry the stage does not hold.
     fn missing(&mut self, rec: Rec) -> Result<()> {
         if self
@@ -917,7 +931,7 @@ impl Join {
         }
         let t = type_index(rec.rule_type);
         match self.plan.listing {
-            Listing::Import | Listing::Recover | Listing::RecoverImport => {
+            Listing::Import | Listing::Recover | Listing::RecoverImport { .. } => {
                 self.stays(&rec);
                 Ok(())
             }
@@ -936,14 +950,7 @@ impl Join {
                     self.close(rec)
                 }
                 Mode::Aggregate if !(self.plan.policy_drops)(&rec) => {
-                    let seen_after_listing = self.plan.replayed_listing.is_some_and(|id| {
-                        let last = match rec.seen {
-                            Seen::Run(r) => rec.first_run.id.max(r.id),
-                            Seen::First | Seen::Every => rec.first_run.id,
-                        };
-                        last > id && last < self.plan.run.id
-                    });
-                    if rec.dropped.is_none() && !seen_after_listing {
+                    if rec.dropped.is_none() && !self.seen_after_listing(&rec) {
                         let mut marked = rec;
                         marked.seen = self.pinned_seen(&marked);
                         marked.dropped = Some(self.plan.run);
@@ -971,8 +978,9 @@ impl Join {
             }
             // No listing stages anything.
             Listing::Expire { .. } => return Ok(()),
-            Listing::Recover | Listing::RecoverImport if mode != Mode::Aggregate => return Ok(()),
-            Listing::Import | Listing::Recover | Listing::RecoverImport => Seen::First,
+            Listing::Recover | Listing::RecoverImport { .. } if mode != Mode::Aggregate => return Ok(()),
+            Listing::RecoverImport { seen } => Seen::Run(seen),
+            Listing::Import | Listing::Recover => Seen::First,
             // Listed by this run, which becomes the type's listing run.
             Listing::Full { .. } if mode == Mode::Aggregate => Seen::Every,
             Listing::Full { .. } => Seen::First,
@@ -1021,10 +1029,17 @@ impl Join {
         let mut next = rec.clone();
         match self.plan.listing {
             Listing::Expire { .. } | Listing::Recover => {}
-            Listing::RecoverImport if mode != Mode::Aggregate => {}
-            Listing::RecoverImport => {
-                if next.dropped.is_some() {
-                    next.seen = Seen::Run(self.plan.run);
+            Listing::RecoverImport { .. } if mode != Mode::Aggregate => {}
+            Listing::RecoverImport { seen } => {
+                let older = match next.seen {
+                    Seen::Every => {
+                        self.view.listed[t].is_none_or(|r| r.id < seen.id || r.id == self.plan.run.id)
+                    }
+                    Seen::Run(r) => r.id < seen.id,
+                    Seen::First => next.first_run.id < seen.id || next.first_run.id == self.plan.run.id,
+                };
+                if next.dropped.is_some() || older {
+                    next.seen = Seen::Run(seen);
                     next.dropped = None;
                 }
             }
@@ -1035,7 +1050,9 @@ impl Join {
             }
             Listing::Full { .. } => match mode {
                 Mode::Aggregate => {
-                    next.seen = Seen::Every;
+                    if !self.seen_after_listing(&next) {
+                        next.seen = Seen::Every;
+                    }
                     next.dropped = None;
                 }
                 Mode::Replace => {}
@@ -1043,7 +1060,7 @@ impl Join {
             },
         }
         let touches = !matches!(self.plan.listing, Listing::Expire { .. } | Listing::Recover)
-            && !(matches!(self.plan.listing, Listing::Import | Listing::RecoverImport)
+            && !(matches!(self.plan.listing, Listing::Import | Listing::RecoverImport { .. })
                 && mode != Mode::Aggregate);
         // The earliest first-seen time wins, in every mode that takes the entry.
         if touches && s.first_seen < next.first_seen_us() {
@@ -1412,8 +1429,8 @@ mod tests {
                         continue;
                     }
                     // A replayed earlier download gives back only what an aggregated type lost.
-                    Listing::Recover | Listing::RecoverImport if mode != Mode::Aggregate => continue,
-                    Listing::Import | Listing::Recover | Listing::RecoverImport => None,
+                    Listing::Recover | Listing::RecoverImport { .. } if mode != Mode::Aggregate => continue,
+                    Listing::Import | Listing::Recover | Listing::RecoverImport { .. } => None,
                     Listing::Full { replace_all } => Some(replace_all),
                 };
                 if mode != Mode::Drop {
@@ -1421,9 +1438,11 @@ mod tests {
                         let ident = key_of(s);
                         match self.rows.iter_mut().find(|r| r.open() && r.ident == ident) {
                             Some(_) if spec.listing == Listing::Recover => {}
-                            Some(r) if spec.listing == Listing::RecoverImport => {
-                                if r.dropped_at.is_some() {
-                                    r.last_seen = run;
+                            Some(r) if matches!(spec.listing, Listing::RecoverImport { .. }) => {
+                                if let Listing::RecoverImport { seen } = spec.listing
+                                    && (r.dropped_at.is_some() || r.last_seen.id < seen.id)
+                                {
+                                    r.last_seen = seen;
                                     r.dropped_at = None;
                                 }
                                 r.first_seen_at = r.first_seen_at.min(s.first_seen);
@@ -1436,13 +1455,17 @@ mod tests {
                                 r.first_seen_at = r.first_seen_at.min(s.first_seen);
                             }
                             None => {
+                                let last_seen = match spec.listing {
+                                    Listing::RecoverImport { seen } => seen,
+                                    _ => run,
+                                };
                                 self.rows.push(Row {
                                     id: self.next_id,
                                     ident,
                                     raw: s.raw.clone(),
                                     line_no: s.line_no,
                                     first_run: run.id,
-                                    last_seen: run,
+                                    last_seen,
                                     removed_run: None,
                                     first_seen_at: s.first_seen,
                                     dropped_at: None,
@@ -1799,7 +1822,7 @@ mod tests {
                 let listing = match rng.below(10) {
                     0 => Listing::Import,
                     3 => Listing::Recover,
-                    4 => Listing::RecoverImport,
+                    4 => Listing::RecoverImport { seen: run },
                     1 => Listing::Expire {
                         cutoffs: modes.map(|m| {
                             (m == Mode::Aggregate)
@@ -2013,5 +2036,156 @@ mod tests {
                 assert!(get_staged(&buf[..cut]).is_err(), "cut at {cut}");
             }
         }
+    }
+
+    #[test]
+    fn replayed_listing_and_recover_import_preserve_post_listing_state() {
+        let mut store = Store::new();
+        let mut rng = Rng(17);
+        let modes = [Mode::Aggregate, Mode::Replace, Mode::Drop];
+        // Run 2 (listing): listed.example, gone.example, refreshed.example.
+        let r2 = at_run(2);
+        let set2 = staged_set(
+            &store.fs,
+            &Input {
+                lines: vec![
+                    host("listed.example", r2.at),
+                    host("gone.example", r2.at),
+                    host("refreshed.example", r2.at),
+                ],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let j2 = store.join(
+            Some(&set2),
+            &Spec {
+                run: r2,
+                modes,
+                listing: Listing::Full { replace_all: false },
+                policy: 99,
+            },
+            &mut rng,
+        );
+        store.publish(j2, r2, &mut rng);
+
+        // Run 3 (post-listing import): adds later.example (Seen::First at 3), refreshes
+        // listed.example and refreshed.example (Seen::Run(3)).
+        let r3 = at_run(3);
+        let set3 = staged_set(
+            &store.fs,
+            &Input {
+                lines: vec![
+                    host("later.example", r3.at),
+                    host("listed.example", r3.at),
+                    host("refreshed.example", r3.at),
+                ],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let j3 = store.join(
+            Some(&set3),
+            &Spec {
+                run: r3,
+                modes,
+                listing: Listing::Import,
+                policy: 99,
+            },
+            &mut rng,
+        );
+        store.publish(j3, r3, &mut rng);
+
+        // Rebuild run 4 replays a pre-listing recovery entry (`recreated.example`, first_run = 4),
+        // then replays historical listing Run 2 with `replayed_listing: Some(2)` (only `listed.example`).
+        let r4 = at_run(4);
+        let pre_set = staged_set(
+            &store.fs,
+            &Input {
+                lines: vec![host("recreated.example", r4.at)],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let j_pre = store.join(
+            Some(&pre_set),
+            &Spec {
+                run: r4,
+                modes,
+                listing: Listing::Recover,
+                policy: 99,
+            },
+            &mut rng,
+        );
+        store.publish(j_pre, r4, &mut rng);
+
+        let listing_set = staged_set(
+            &store.fs,
+            &Input {
+                lines: vec![host("listed.example", r2.at)],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let plan = Plan {
+            run: r4,
+            modes,
+            listing: Listing::Full { replace_all: false },
+            replayed_replacement: None,
+            replayed_listing: Some(2),
+            policy_drops: Box::new(|_| false),
+        };
+        let mut join = Join::start(
+            &store.fs,
+            Path::new(STAGING),
+            store.view.clone(),
+            Some(&listing_set),
+            plan,
+        )
+        .unwrap();
+        let done = loop {
+            if let Some(d) = join.step(16).unwrap() {
+                break d;
+            }
+        };
+        store.publish(done, r4, &mut rng);
+        let by_key: BTreeMap<String, Rec> = store.records().into_iter().map(|r| (r.key.clone(), r)).collect();
+        // Post-listing salvaged entries keep their newer `seen` and stay undropped.
+        assert_eq!(by_key["example.listed"].seen, Seen::Run(r3));
+        assert_eq!(by_key["example.listed"].dropped, None);
+        assert_eq!(by_key["example.refreshed"].seen, Seen::Run(r3));
+        assert_eq!(by_key["example.refreshed"].dropped, None);
+        assert_eq!(by_key["example.later"].seen, Seen::First);
+        assert_eq!(by_key["example.later"].dropped, None);
+        // Pre-listing salvaged (`gone`, Seen::Every) and recreated (`recreated`, first_run == 4) ARE dropped.
+        assert_eq!(by_key["example.gone"].dropped, Some(r4));
+        assert_eq!(by_key["example.recreated"].dropped, Some(r4));
+
+        // Replaying Run 3 as `RecoverImport { seen: r3 }` restores `gone.example` if listed there,
+        // without downgrading already-intact entries.
+        let post_set = staged_set(
+            &store.fs,
+            &Input {
+                lines: vec![host("gone.example", r3.at), host("listed.example", r3.at)],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let j_post = store.join(
+            Some(&post_set),
+            &Spec {
+                run: r4,
+                modes,
+                listing: Listing::RecoverImport { seen: r3 },
+                policy: 99,
+            },
+            &mut rng,
+        );
+        assert_eq!(j_post.changes.records, 1, "only gone.example changes");
+        store.publish(j_post, r4, &mut rng);
+        let by_key: BTreeMap<String, Rec> = store.records().into_iter().map(|r| (r.key.clone(), r)).collect();
+        assert_eq!(by_key["example.gone"].dropped, None);
+        assert_eq!(by_key["example.gone"].seen, Seen::Run(r3));
+        assert_eq!(by_key["example.listed"].seen, Seen::Run(r3));
     }
 }
