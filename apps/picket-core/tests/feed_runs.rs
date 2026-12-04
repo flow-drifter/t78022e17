@@ -3218,17 +3218,20 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
         "salvaged refreshed entry must not be marked dropped"
     );
     assert_eq!(
-        (entry("keep.example").last_seen_run, entry("keep.example").last_seen_at),
-        (before_keep.last_seen_run, before_keep.last_seen_at),
+        (entry("keep.example").last_seen_run, entry("keep.example").last_seen_at.as_str()),
+        (before_keep.last_seen_run, before_keep.last_seen_at.as_str()),
         "intact post-listing import must keep its last-seen metadata"
     );
     assert_eq!(
-        (entry("later.example").last_seen_run, entry("later.example").last_seen_at),
-        (before_later.last_seen_run, before_later.last_seen_at)
+        (entry("later.example").last_seen_run, entry("later.example").last_seen_at.as_str()),
+        (before_later.last_seen_run, before_later.last_seen_at.as_str())
     );
     assert_eq!(
-        (entry("refreshed.example").last_seen_run, entry("refreshed.example").last_seen_at),
-        (before_refreshed.last_seen_run, before_refreshed.last_seen_at)
+        (
+            entry("refreshed.example").last_seen_run,
+            entry("refreshed.example").last_seen_at.as_str()
+        ),
+        (before_refreshed.last_seen_run, before_refreshed.last_seen_at.as_str())
     );
 
     // Case B: full segment loss (salvage empty; recovery relies on replayed blobs), followed by a
@@ -3249,9 +3252,17 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
         dropped("refreshed.example").is_none(),
         "post-listing import must clear dropped on replay"
     );
-    for name in ["keep.example", "later.example", "refreshed.example"] {
+    for (name, before) in [
+        ("keep.example", &before_keep),
+        ("later.example", &before_later),
+        ("refreshed.example", &before_refreshed),
+    ] {
         let r = entry(name);
-        assert_eq!(r.last_seen_run, import3_id, "{name} last_seen_run");
+        assert_eq!(
+            (r.last_seen_run, &r.last_seen_at),
+            (before.last_seen_run, &before.last_seen_at),
+            "{name} full-loss last_seen"
+        );
         assert!(r.first_seen_at <= r.last_seen_at, "{name} timestamps");
     }
     let after_full_later = entry("later.example");
@@ -3305,8 +3316,8 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     drop(view);
     rebuild(14).await;
     assert_eq!(
-        (entry("same.example").last_seen_run, entry("same.example").last_seen_at),
-        (before_same.last_seen_run, before_same.last_seen_at),
+        (entry("same.example").last_seen_run, entry("same.example").last_seen_at.as_str()),
+        (before_same.last_seen_run, before_same.last_seen_at.as_str()),
         "identical-blob post-listing import must keep its last-seen metadata on partial rebuild"
     );
     let view = testkit::view(&c.state, "ag-imp").unwrap();
@@ -3316,9 +3327,9 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     drop(view);
     rebuild(15).await;
     assert_eq!(
-        entry("same.example").last_seen_run,
-        same_import_id,
-        "identical-blob post-listing import must restore its last-seen run on full rebuild"
+        (entry("same.example").last_seen_run, entry("same.example").last_seen_at.as_str()),
+        (before_same.last_seen_run, before_same.last_seen_at.as_str()),
+        "identical-blob post-listing import must restore its exact last-seen metadata on full rebuild"
     );
 
     // Case E: salvaged post-listing import survives rebuild undropped even after its blob is pruned.
