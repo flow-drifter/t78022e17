@@ -1,0 +1,133 @@
+name: Native ARM shard timing
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUST_BACKTRACE: '1'
+  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
+
+jobs:
+  edge-arm64:
+    name: ARM baseline and archive (trial ${{ matrix.trial }})
+    if: github.head_ref == 'ci/measure-native-arm-shards' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo cache (dependencies and their build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: 'false'
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Compile the native Edge test binaries
+        id: edge-build
+        run: |
+          packages=()
+          for package in $EDGE_PACKAGES; do packages+=(--package "$package"); done
+          cargo nextest list --list-type binaries-only --message-format json --profile ci --cargo-profile ci \
+            --locked "${packages[@]}" > "$RUNNER_TEMP/edge-binaries.json"
+
+      - name: Edge-side tests on aarch64
+        run: cargo nextest run --profile ci --binaries-metadata "$RUNNER_TEMP/edge-binaries.json"
+
+      - name: Check waterfall allocations on arm64 (unoptimized CI timings)
+        if: ${{ !cancelled() && steps.edge-build.outcome == 'success' }}
+        run: >-
+          cargo nextest run --profile ci --binaries-metadata "$RUNNER_TEMP/edge-binaries.json"
+          --run-ignored only --no-tests fail --no-capture
+          -E 'binary_id(=picket-edge::alloc) & test(=waterfall_capture_cost)'
+
+      - name: Helper real-kernel tests (legacy and nft iptables)
+        run: |
+          HELPER_KERNEL_TEST_BIN=$(jq -er '.["rust-binaries"]["picket-edge-helper::kernel"]["binary-path"]' "$RUNNER_TEMP/edge-binaries.json")
+          export HELPER_KERNEL_TEST_BIN
+          scripts/helper-kernel-tests.sh legacy nft
+
+      - name: Package the already compiled Edge tests
+        run: |
+          packages=()
+          for package in $EDGE_PACKAGES; do packages+=(--package "$package"); done
+          cargo nextest archive --profile ci --cargo-profile ci --locked "${packages[@]}" \
+            --archive-file "$RUNNER_TEMP/edge-tests.tar.zst"
+
+      - name: Upload the shared Edge archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: edge-tests-${{ matrix.trial }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/edge-tests.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  arm-shards:
+    name: ARM tests (trial ${{ matrix.trial }}, shard ${{ matrix.partition }})
+    needs: edge-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        trial: [1, 2, 3]
+        partition:
+          - '1/8'
+          - '1/4'
+          - '2/8'
+          - '1/2'
+          - '3/8'
+          - '2/4'
+          - '4/8'
+          - '5/8'
+          - '3/4'
+          - '6/8'
+          - '2/2'
+          - '7/8'
+          - '4/4'
+          - '8/8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Download the shared Edge archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: edge-tests-${{ matrix.trial }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arm-suite
+
+      - name: Run the archived native Edge tests
+        env:
+          PARTITION: slice:${{ matrix.partition }}
+        run: >-
+          cargo-nextest nextest run --profile ci --partition "$PARTITION"
+          --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst"
+          --extract-to "$GITHUB_WORKSPACE"
