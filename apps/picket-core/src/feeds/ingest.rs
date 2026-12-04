@@ -1418,7 +1418,9 @@ impl IngestJob {
             Work::Confirm { at, .. } => (None, None, None, Some(ts(at)), None),
             Work::Regate { .. } | Work::Accept { .. } => (None, None, None, None, None),
             // An import is never the provider's `last` nor confirmed (feeds.md §4).
-            Work::Import { .. } => (None, None, Some(ts(&now)), None, None),
+            // Record `run.run_time` (the `RunRef.at` stamped onto its entries) so full-loss
+            // recovery restores the exact `last_seen_at`.
+            Work::Import { .. } => (None, None, Some(ts(&run.run_time)), None, None),
             Work::Reingest | Work::Expire => {
                 let v = self.reingest_source_version(&run).await?;
                 (v.0, v.1, Some(ts(&now)), Some(ts(&now)), None)
