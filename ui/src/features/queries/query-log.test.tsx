@@ -454,10 +454,11 @@ describe("a record (GET logs/{id})", () => {
     expect(waterfall.queryByRole("button", { name: /compact timeline/i })).toBeNull();
     await user.click(waterfall.getByRole("button", { name: /Expand Query filter/ }));
     expect(waterfall.queryByRole("button", { name: /Upstream attempt/ })).toBeNull();
-    const row = waterfall.getByRole("button", { name: /Lookup provider/ });
+    const row = waterfall.getByRole("button", { name: /Lookup provider.*am Timed out/ });
     row.focus();
     await user.keyboard("{Enter}");
     expect(waterfall.getByText("Start 5 µs · Finish 30 µs · Elapsed 25 µs")).toBeInTheDocument();
+    expect(waterfall.getByText(/failure policy lets the query continue/)).toBeInTheDocument();
     const trigger = waterfall.getByRole("button", { name: "View details" });
     trigger.focus();
     await user.keyboard("{Enter}");
@@ -470,6 +471,45 @@ describe("a record (GET logs/{id})", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(trigger).toHaveFocus());
     expect(row).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it.each(["primary", "hedge"])("labels an overlapping resolver race won by the %s", async (winningRole) => {
+    const d = detailOf(3);
+    const winnerStart = winningRole === "hedge" ? 12 : 1;
+    const stoppedStart = winningRole === "hedge" ? 1 : 12;
+    const stoppedRole = winningRole === "hedge" ? "primary" : "hedge";
+    d.trace = { truncated: false, spans: [
+      { id: 0, operation: "resolution", start_us: 0, duration_us: 32, outcome: "answer" },
+      { id: 1, parent: 0, operation: "upstream_attempt", source: "east", role: stoppedRole, start_us: stoppedStart, duration_us: 31 - stoppedStart, outcome: "cancelled" },
+      { id: 2, parent: 0, operation: "upstream_attempt", source: "west", role: winningRole, start_us: winnerStart, duration_us: 30 - winnerStart, outcome: "answer" },
+      { id: 3, operation: "provider", source: "category", start_us: 0, duration_us: 10, outcome: "clean", role: "nonblocking", cached: false },
+    ] };
+    mockApi([{ path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp(`/queries/${recordId(3)}`);
+    expect(await screen.findByRole("button", { name: /west Answered first/ }, T)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /category Clean/ })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /east Stopped/ }));
+    expect(screen.getByText(/The Edge stopped waiting when/)).toHaveTextContent("The Edge stopped waiting when west answered.");
+    expect(screen.getByText(`Outcome cancelled · ${stoppedRole}`)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["partial trace", true, "cancelled", 25],
+    ["attempt timed out", false, "timeout", 25],
+    ["resolution budget expired", false, "budget_timeout", 25],
+    ["unfinished observation", false, "cancelled", 0],
+    ["earlier cancellation", false, "cancelled", 5],
+  ] as const)("keeps the recorded outcome for a %s", async (_, truncated, outcome, duration) => {
+    const d = detailOf(3);
+    d.trace = { truncated, spans: [
+      { id: 0, operation: "resolution", start_us: 0, duration_us: 30, outcome: "answer" },
+      { id: 1, parent: 0, operation: "upstream_attempt", source: "east", role: "primary", start_us: 1, duration_us: duration, outcome },
+      { id: 2, parent: 0, operation: "upstream_attempt", source: "west", role: "hedge", start_us: 10, duration_us: 15, outcome: "answer" },
+    ] };
+    mockApi([{ path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp(`/queries/${recordId(3)}`);
+    expect(await screen.findByRole("button", { name: /west hedge · answer/ }, T)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Upstream attempt.*east/ })).toHaveTextContent(`primary · ${outcome.replaceAll("_", " ")}`);
   });
 
   it.each([
