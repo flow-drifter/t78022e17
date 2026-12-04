@@ -62,6 +62,7 @@ function columns(modules: LookupModule[], profiles: ProfileDef[] | null): Column
         return (
           <span className="flex flex-col gap-0.5">
             <StatusText tone={SELF_TEST_TONE[v.result ?? ""] ?? "neutral"}>{label(SELF_TEST_RESULT, v.result)}</StatusText>
+            {v.result === "error" && v.why && <SafeText className="text-caption">{v.why}</SafeText>}
             <TimeAgo value={v.at} className="text-caption text-muted-foreground" />
           </span>
         );
