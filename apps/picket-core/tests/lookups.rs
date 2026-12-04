@@ -1202,14 +1202,14 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
         .await;
     assert_eq!(r.status(), 200);
     let h = picket_bundle::verdict::VerdictHead::from_bytes(&r.bytes().await.unwrap()).unwrap();
-    assert_eq!(h.deltas.len(), 2);
+    assert!(h.seq > set.seq(), "the second batch must extend the delta chain");
     for d in &h.deltas {
         assert_eq!(
             s.edge.get(&format!("/objects/blobs/{}", d.blake3)).await.status(),
             200
         );
     }
-    // Compact the two-delta chain into pages and recheck the extreme and colliding names.
+    // Compact the delta chain into pages and recheck the extreme and colliding names.
     picket_core::lookups::verdict_sets::rebuild_base(&s.c.state, "q9").await.unwrap();
     let compacted: String = q(&s.c, "SELECT head_id FROM verdict_set_state").await;
     let (base, pages) = load_set(&s.c, &compacted);
@@ -1230,28 +1230,43 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
         0,
         "verdicts and tombstones go"
     );
-    wait_for("a new base for the new generation", 20, || async {
-        q::<String>(&s.c, "SELECT generation FROM verdict_set_state").await == g
-    })
-    .await;
-    let head3: String = q(&s.c, "SELECT head_id FROM verdict_set_state").await;
-    let (set3, pages3) = load_set(&s.c, &head3);
-    assert_eq!(set3.lookup("bad4.example.org", &pages3).unwrap(), None);
-    assert_eq!(*set3.generation, *g);
-    wait_for("the config naming the new head", 10, || async {
+    wait_for("the edge to serve the flushed generation's current head", 20, || async {
         let (_, _, cfg) = s.edge.config(None).await;
-        cfg["verdict_sets"]["q9"] == json!(head3)
-            && cfg["lookup_providers"]["q9"]["cache_generation"] == json!(g)
+        if cfg["lookup_providers"]["q9"]["cache_generation"] != g {
+            return false;
+        }
+        let current: String = q(&s.c, "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'").await;
+        if cfg["verdict_sets"]["q9"] != current {
+            return false;
+        }
+        let (set, pages) = load_set(&s.c, &current);
+        assert_eq!(*set.generation, *g);
+        assert_eq!(set.seq(), 0);
+        assert_eq!(set.lookup("bad4.example.org", &pages).unwrap(), None);
+        true
     })
     .await;
-    assert_eq!(
-        q::<i64>(
-            &s.c,
-            "SELECT count(*) FROM verdict_sets WHERE superseded_at IS NOT NULL"
-        )
-        .await,
-        4
-    );
+
+    // The background publisher may produce intermediate heads. Every observed old head
+    // must be retained and superseded, and only the provider's current head can be live.
+    let (current, mut versions) = s.c.state.db.read(|db| {
+        let tx = db.unchecked_transaction()?;
+        let current: String = tx.query_row(
+            "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'", [], |row| row.get(0),
+        )?;
+        let mut statement = tx.prepare(
+            "SELECT head_id, superseded_at IS NOT NULL FROM verdict_sets WHERE provider_id = 'q9'",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?;
+        Ok::<_, anyhow::Error>((current, rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?))
+    }).await.unwrap();
+    assert_eq!(versions.remove(&current), Some(false), "the current head must be live");
+    for old in [first, head, head2, compacted] {
+        assert!(versions.contains_key(&old), "missing previously published head {old}");
+    }
+    for (old, superseded) in versions {
+        assert!(superseded, "previously published head {old} must be superseded");
+    }
 }
 
 /// Verdict-set retention (storage.md §4): versions out of use past the window go with their
