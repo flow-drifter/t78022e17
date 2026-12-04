@@ -1,0 +1,18 @@
+# Start previously long-running Core integration tests first on the x86 runners.
+[[profile.ci.overrides]]
+filter = """
+binary_id(=picket-core::integration) & (
+  test(=bundles::allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warning) |
+  test(=bundles::fresh_builds_continue_the_shard_numbering) |
+  test(=bundles::parity_corpus_end_to_end) |
+  test(=compiler::ip_overlays_count_against_the_overlay_budget) |
+  test(=config_export::a_build_in_flight_commits_nothing_after_a_restore) |
+  test(=lists::lists_follow_their_triggers) |
+  test(=logs_attribution::capped_replays_are_incomplete_and_skip_the_self_check) |
+  test(=store_crash::a_feed_run_interrupted_anywhere_is_whole_or_absent) |
+  test(=store_crash::a_full_build_of_a_damaged_key_set_interrupted_anywhere_is_whole_or_absent) |
+  test(=store_crash::a_rebuild_interrupted_anywhere_ends_at_the_same_feed) |
+  test(=store_crash::a_routine_bundle_build_interrupted_anywhere_is_whole_or_absent)
+)
+"""
+priority = 10

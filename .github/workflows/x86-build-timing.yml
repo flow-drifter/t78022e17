@@ -1,0 +1,156 @@
+name: x86 build timing
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUST_BACKTRACE: '1'
+  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
+
+jobs:
+  seed:
+    name: Seed Core compiler state before the edit
+    if: github.head_ref == 'ci/measure-x86-build-scheduling' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Restore the production Rust test dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: 'false'
+
+      - name: Install pinned cargo-nextest
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Build the base revision with per-crate incremental compilation
+        run: |
+          unset CI CARGO_INCREMENTAL
+          scripts/ci-rust-tests.sh archive --exclude picket-schedule --timings \
+            --config 'env.CI="true"' \
+            --config 'profile.ci.package.picket-core.incremental=true' \
+            --config 'profile.ci.package.picket-core.codegen-units=16' \
+            --archive-file "$RUNNER_TEMP/tests.tar.zst"
+          grep -aFq 'cannot read the body' target/ci/picket-core
+
+      - name: Package only the Core incremental state
+        shell: bash
+        run: |
+          rm "$RUNNER_TEMP/tests.tar.zst"
+          cd target/ci/incremental
+          shopt -s nullglob
+          core=(picket_core-*)
+          integration=(integration-*)
+          (( ${#core[@]} && ${#integration[@]} ))
+          for directory in "${core[@]}" "${integration[@]}"; do
+            graph=$(find "$directory" -name dep-graph.bin -type f -size +0c -print -quit)
+            test -n "$graph"
+          done
+          du -sh "${core[@]}" "${integration[@]}"
+          tar -I 'zstd -T2 -3' -cf "$RUNNER_TEMP/core-state.tar.zst" "${core[@]}" "${integration[@]}"
+          du -h "$RUNNER_TEMP/core-state.tar.zst"
+
+      - name: Transfer the seed for this run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-state-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-state.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Core edit (trial ${{ matrix.trial }}, ${{ matrix.mode }})
+    needs: seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+        mode: [control, incremental]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Restore the production Rust test dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: 'false'
+
+      - name: Install pinned cargo-nextest
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Download Core incremental state
+        if: matrix.mode == 'incremental'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: core-state-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-state
+
+      - name: Restore Core incremental state
+        if: matrix.mode == 'incremental'
+        run: |
+          mkdir -p target/ci/incremental
+          tar -I zstd -xf "$RUNNER_TEMP/core-state/core-state.tar.zst" -C target/ci/incremental
+          rm "$RUNNER_TEMP/core-state/core-state.tar.zst"
+
+      - name: Compile and archive the edited suite
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          args=()
+          if [[ $MODE != control ]]; then
+            # Honor Cargo's per-package override, preserving CI=true for build scripts.
+            unset CI CARGO_INCREMENTAL
+            args+=(--config 'env.CI="true"'
+                   --config 'profile.ci.package.picket-core.incremental=true'
+                   --config 'profile.ci.package.picket-core.codegen-units=16')
+          fi
+          scripts/ci-rust-tests.sh archive --exclude picket-schedule --timings "${args[@]}" \
+            --archive-file "$RUNNER_TEMP/tests.tar.zst"
+
+      - name: Verify that the binary includes the edit
+        run: grep -aFq 'cannot read the feed body' target/ci/picket-core
+
+      - name: Retain Cargo compile timings
+        if: matrix.trial == 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cargo-timings-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: target/cargo-timings/cargo-timing*.html
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Run the full suite from an incrementally built archive
+        if: matrix.mode == 'incremental' && matrix.trial == 1
+        run: |
+          mkdir -p "$RUNNER_TEMP/verify"
+          cargo-nextest nextest run --profile ci --workspace-remap "$GITHUB_WORKSPACE" --archive-file "$RUNNER_TEMP/tests.tar.zst" \
+            --extract-to "$RUNNER_TEMP/verify"
