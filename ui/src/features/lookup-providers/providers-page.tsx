@@ -76,7 +76,8 @@ function columns(modules: LookupModule[], profiles: ProfileDef[] | null): Column
 }
 
 export function LookupProvidersPage() {
-  const providers = useEntities("lookup-providers");
+  // Scheduled self-tests update the list without a configuration event.
+  const providers = useEntities("lookup-providers", { refetchInterval: 30_000 });
   const modules = useLookupModules();
   const profiles = useEntities("profiles");
   const create = (
