@@ -66,6 +66,7 @@ function SpanRow({ span: s, winner, depth, hasChildren, collapsed, selected, onT
         {sourceFirst ? <><span className="sr-only">{label(s)} · </span><SafeText>{s.source}</SafeText></> :
           <>{label(s)}{s.source && <> · <SafeText>{s.source}</SafeText></>}</>}
         {" "}<span className="waterfall-meta" data-timeout={s.operation === "provider" && s.outcome === "timeout" || undefined}>{rowOutcome(s, winner)}</span>
+        {winner && s.role && <span className="sr-only"> · {words(s.role)}</span>}
       </span>
       <span aria-hidden="true" className="waterfall-lane">
         <i className={`waterfall-bar ${s.operation === "provider" ? "text-observing" : "text-info"} ${s.outcome === "cancelled" ? "waterfall-cancelled" : ""}`}
@@ -170,21 +171,24 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
           </React.Fragment>;
         })}
         {!selected && !deliverySelected && (trace.spans.length > 0 || delivery) && <p className="waterfall-hint">Select an operation to inspect its timing and recorded JSON.</p>}
-        {delivery && deliverySelected && <div className="waterfall-detail">
-          <div><strong>{deliveryText}</strong><p>Start {time(delivery.start_us)} · Finish {time(delivery.end_us)} · Elapsed {time(delivery.end_us - delivery.start_us)}</p></div>
-          <TimingJson title={deliveryTitle} value={delivery} />
-        </div>}
-        {selected && <div className="waterfall-detail">
-          <div><strong>{label(selected)}{selected.source && <> · <SafeText>{selected.source}</SafeText></>}</strong>
-            <p>Start {time(selected.start_us)} · Finish {time(selected.start_us + selected.duration_us)} · Elapsed {time(selected.duration_us)}</p>
-            <p>Outcome {words(selected.outcome)}{selected.role && ` · ${words(selected.role)}`}{selected.cached && " · cached"}{selected.operation === "provider" && selected.cached === false && " · live"}{selected.fail_mode && ` · fail ${selected.fail_mode}`}</p>
-            {selectedWinner && selectedWinner.id !== selected.id && <p>The Edge stopped waiting when {selectedWinner.source ? <SafeText>{selectedWinner.source}</SafeText> : "another resolver"} answered.</p>}
-            {selected.role === "shared_wait" && <p>This query joined an existing resolution. The bar covers its own wait.</p>}
-            {selected.fail_mode && ["timeout", "error", "unknown", "rejected"].includes(selected.outcome) &&
-              <p>{selected.fail_mode === "closed" ? "The provider’s failure policy blocks the query on this result." : "The provider’s failure policy lets the query continue on this result."}</p>}
-          </div>
-          <TimingJson title={label(selected)} value={selected} />
-        </div>}
+        <div aria-live="polite">
+          {delivery && deliverySelected && <div className="waterfall-detail">
+            <div><strong>{deliveryText}</strong><p>Start {time(delivery.start_us)} · Finish {time(delivery.end_us)} · Elapsed {time(delivery.end_us - delivery.start_us)}</p></div>
+            <TimingJson title={deliveryTitle} value={delivery} />
+          </div>}
+          {selected && <div className="waterfall-detail">
+            <div><strong>{label(selected)}{selected.source && <> · <SafeText>{selected.source}</SafeText></>}</strong>
+              <p>Start {time(selected.start_us)} · Finish {time(selected.start_us + selected.duration_us)} · Elapsed {time(selected.duration_us)}</p>
+              <p>Outcome {words(selected.outcome)}{selected.role && ` · ${words(selected.role)}`}{selected.cached && " · cached"}{selected.operation === "provider" && selected.cached === false && " · live"}{selected.fail_mode && ` · fail ${selected.fail_mode}`}</p>
+              {selectedWinner && <p>{selectedWinner.id === selected.id ? "This resolver supplied the group’s answer." :
+                <>The Edge stopped waiting when <SafeText>{selectedWinner.source || "another resolver"}</SafeText> answered.</>}</p>}
+              {selected.role === "shared_wait" && <p>This query joined an existing resolution. The bar covers its own wait.</p>}
+              {selected.fail_mode && ["timeout", "error", "unknown", "rejected"].includes(selected.outcome) &&
+                <p>{selected.fail_mode === "closed" ? "The provider’s failure policy blocks the query on this result." : "The provider’s failure policy lets the query continue on this result."}</p>}
+            </div>
+            <TimingJson title={label(selected)} value={selected} />
+          </div>}
+        </div>
       </div>
     </Panel>
     {record.async_waterfall && <AsyncWaterfall trace={record.async_waterfall} />}
