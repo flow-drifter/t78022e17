@@ -327,7 +327,7 @@ jobs:
         if: steps.select.outputs.fuzz == 'true'
         id: fuzz-cache-key
         env:
-          PREFIX: fuzz-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/fuzz.sh', 'fuzz/*/Cargo.lock') }}
+          PREFIX: fuzz-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/fuzz.sh', 'Cargo.toml', 'apps/*/Cargo.toml', 'crates/*/Cargo.toml', 'fuzz/*/Cargo.toml', 'fuzz/*/Cargo.lock') }}
         run: echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
 
       # A cold main run builds all selected workspaces together to seed one shared cache.
@@ -434,7 +434,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [doctests, storage-bench, provider]
+        check: [doctests, schedule, storage-bench, provider]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -450,10 +450,18 @@ jobs:
       - name: Cargo cache (dependencies and their build output)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Doctests reuse the test build. The bench checks the same CI profile as Clippy.
+          # Doctests and schedule tests reuse the test build cache. The bench checks the same CI profile as Clippy.
           # The downstream fixture builds its own workspace in the default debug profile.
-          shared-key: ${{ matrix.check == 'doctests' && 'rust' || matrix.check == 'storage-bench' && 'rust-checks' || 'rust-provider' }}
+          shared-key: ${{ (matrix.check == 'doctests' || matrix.check == 'schedule') && 'rust' || matrix.check == 'storage-bench' && 'rust-checks' || 'rust-provider' }}
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.check == 'provider' }}
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        if: matrix.check == 'schedule'
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Run schedule tests
+        if: matrix.check == 'schedule'
+        run: cargo nextest run --profile ci --cargo-profile ci --locked -p picket-schedule
 
       - name: Doctests
         if: matrix.check == 'doctests'
@@ -507,7 +515,7 @@ jobs:
       - name: Compile and archive the x86_64 test suite
         id: build-tests
         if: needs.changes.outputs.rust == 'true'
-        run: scripts/ci-rust-tests.sh archive --archive-file "$RUNNER_TEMP/rust-tests.tar.zst"
+        run: scripts/ci-rust-tests.sh archive --exclude picket-schedule --archive-file "$RUNNER_TEMP/rust-tests.tar.zst"
 
       - name: Upload the test archive
         if: needs.changes.outputs.rust == 'true'
@@ -550,7 +558,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -608,29 +616,32 @@ jobs:
         if: needs.changes.outputs.edge == 'true'
         run: scripts/install-ci-tool.sh cargo-nextest
 
-      - name: Edge-side tests on aarch64
-        id: edge-tests
+      - name: Compile the native Edge test binaries
+        id: edge-build
         if: needs.changes.outputs.edge == 'true'
         run: |
-          set -f
-          packages=""
-          for package in $EDGE_PACKAGES; do packages="$packages --package $package"; done
-          # shellcheck disable=SC2086 # one word per flag
-          cargo nextest run --profile ci --cargo-profile ci --locked $packages
+          packages=()
+          for package in $EDGE_PACKAGES; do packages+=(--package "$package"); done
+          cargo nextest list --list-type binaries-only --message-format json --profile ci --cargo-profile ci \
+            --locked "${packages[@]}" > "$RUNNER_TEMP/edge-binaries.json"
 
-      # Reuse the test build to check allocations on paths excluded by reporting and publish
-      # the on/off timings in the ARM job log. Shared-runner timings have no pass threshold.
+      - name: Edge-side tests on aarch64
+        if: needs.changes.outputs.edge == 'true'
+        run: cargo nextest run --profile ci --binaries-metadata "$RUNNER_TEMP/edge-binaries.json"
+
       - name: Check waterfall allocations on arm64 (unoptimized CI timings)
-        if: ${{ !cancelled() && steps.edge-tests.outcome != 'skipped' }}
-        run: cargo test --profile ci --locked -p picket-edge --test alloc waterfall_capture_cost -- --ignored --nocapture
+        if: ${{ !cancelled() && steps.edge-build.outcome == 'success' }}
+        run: >-
+          cargo nextest run --profile ci --binaries-metadata "$RUNNER_TEMP/edge-binaries.json"
+          --run-ignored only --no-tests fail --no-capture
+          -E 'binary_id(=picket-edge::alloc) & test(=waterfall_capture_cost)'
 
-      # The run above skips the helper's real-kernel test (opt-in). This runs it against the
-      # runner's kernel once per iptables backend and fails unless each run completed (#199).
       - name: Helper real-kernel tests (legacy and nft iptables)
         if: needs.changes.outputs.edge == 'true'
-        env:
-          CARGO_PROFILE: ci
-        run: scripts/helper-kernel-tests.sh legacy nft
+        run: |
+          HELPER_KERNEL_TEST_BIN=$(jq -er '.["rust-binaries"]["picket-edge-helper::kernel"]["binary-path"]' "$RUNNER_TEMP/edge-binaries.json")
+          export HELPER_KERNEL_TEST_BIN
+          scripts/helper-kernel-tests.sh legacy nft
 
   edge-aarch64:
     name: Edge aarch64 cross-build
@@ -994,12 +1005,10 @@ jobs:
 
   workload:
     name: Workload harness
-    needs: [changes, rust-test-build]
-    # Workload edits outside the smoke test can skip the core build.
-    if: >-
-      !cancelled() && needs.changes.result == 'success' &&
-      (needs.changes.outputs.workload == 'true' ||
-      (needs.changes.outputs.workload_smoke == 'true' && needs.changes.outputs.full == 'true'))
+    needs: changes
+    if: needs.changes.outputs.workload == 'true' || needs.changes.outputs.workload_smoke == 'true'
+    outputs:
+      smoke-test: ${{ steps.harness.outputs.artifact-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -1017,16 +1026,25 @@ jobs:
           command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
           rustup show active-toolchain || rustup toolchain install --no-self-update
 
-      - name: rustfmt
-        if: needs.changes.outputs.workload == 'true'
-        run: cargo fmt --check
-
       - name: Cargo cache (dependencies and their build output)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/workload
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' && needs.changes.outputs.workload == 'true' }}
+
+      - name: Prepare the workload test executable for the smoke job
+        id: build-harness
+        if: needs.changes.outputs.workload_smoke == 'true'
+        run: |
+          cargo test --profile ci --locked --bin picket-workload --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/workload-build.jsonl"
+          executable=$(jq -ers 'map(select(.reason == "compiler-artifact" and .profile.test and .target.name == "picket-workload"))
+            | if length == 1 then .[0].executable else error("expected one workload test executable") end' "$RUNNER_TEMP/workload-build.jsonl")
+          cp -- "$executable" "$RUNNER_TEMP/workload-tests"
+
+      - name: rustfmt
+        if: needs.changes.outputs.workload == 'true'
+        run: cargo fmt --check
 
       - name: cargo clippy
         if: needs.changes.outputs.workload == 'true'
@@ -1041,24 +1059,48 @@ jobs:
         if: needs.changes.outputs.workload == 'true'
         run: cargo build --release --locked
 
-      - name: Download core for the workload smoke test
-        id: fetch-core
-        if: >-
-          !cancelled() && needs.changes.outputs.workload_smoke == 'true' &&
-          (needs.rust-test-build.result == 'success' || needs.rust-test-build.outputs.core != '')
+      - name: Upload the workload test executable
+        if: ${{ !cancelled() && steps.build-harness.outcome == 'success' }}
+        id: harness
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workload-tests-x86_64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workload-tests
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 30
+
+  workload-smoke:
+    name: Workload Core API smoke
+    needs: [changes, rust-test-build, workload]
+    if: ${{ !cancelled() && needs.changes.outputs.workload_smoke == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Require both compiled executables
+        env:
+          CORE_ID: ${{ needs.rust-test-build.outputs.core }}
+          HARNESS_ID: ${{ needs.workload.outputs.smoke-test }}
+        run: test -n "$CORE_ID" && test -n "$HARNESS_ID"
+
+      - name: Download the Core and workload test executables
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.rust-test-build.outputs.core }}
-          path: ${{ runner.temp }}/workload-core
+          artifact-ids: ${{ needs.rust-test-build.outputs.core }},${{ needs.workload.outputs.smoke-test }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/workload-smoke
 
       - name: Workload harness core API smoke test
-        if: ${{ !cancelled() && steps.fetch-core.outcome == 'success' }}
         env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/tools/workload/target
-          PICKET_CORE_BIN: ${{ runner.temp }}/workload-core/picket-core
+          PICKET_CORE_BIN: ${{ runner.temp }}/workload-smoke/picket-core
+          PICKET_WORKLOAD_TEST_BIN: ${{ runner.temp }}/workload-smoke/workload-tests
         run: |
-          chmod +x "$PICKET_CORE_BIN"
-          ../../scripts/check-workload-smoke.sh
+          chmod +x "$PICKET_CORE_BIN" "$PICKET_WORKLOAD_TEST_BIN"
+          scripts/check-workload-smoke.sh
 
   ui:
     name: UI
@@ -1288,6 +1330,7 @@ jobs:
       - deny
       - fuzz
       - workload
+      - workload-smoke
       - ui
       - browser-extension
       - container

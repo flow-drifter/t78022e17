@@ -8,6 +8,7 @@
 #
 # Root steps go through sudo unless already root; cargo runs as the invoking user.
 #   CARGO_PROFILE                 cargo profile to build the test with (default: dev)
+#   HELPER_KERNEL_TEST_BIN        already-built kernel test executable (optional)
 #   HELPER_KERNEL_EVIDENCE_DIR    where each backend's evidence goes (default: target/helper-kernel)
 # With GITHUB_STEP_SUMMARY set, a table of the runs is appended to it.
 #
@@ -39,6 +40,14 @@ nft_modules="nf_tables nft_compat nft_reject nft_reject_inet"
 
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+run_kernel_test() {
+    if [ -n "${HELPER_KERNEL_TEST_BIN:-}" ]; then
+        "$HELPER_KERNEL_TEST_BIN" --exact kernel --nocapture
+    else
+        cargo test --profile "$profile" --locked -p picket-edge-helper --test kernel -- --exact kernel --nocapture
+    fi
 }
 
 # A module is present when it loads or is built into the running kernel.
@@ -144,7 +153,7 @@ for backend in $backends; do
     if use_backend "$backend" \
         && PICKET_HELPER_KERNEL_TESTS=1 PICKET_HELPER_KERNEL_BACKEND="$backend" \
             PICKET_HELPER_KERNEL_EVIDENCE="$evidence" \
-            cargo test --profile "$profile" --locked -p picket-edge-helper --test kernel -- --exact kernel --nocapture; then
+            run_kernel_test; then
         if [ -f "$evidence" ] && grep -q '"completed":true' "$evidence" \
             && grep -q "\"backend\":\"$backend\"" "$evidence"; then
             result=completed
