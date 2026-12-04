@@ -77,6 +77,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use picket_api::edge_config::UpstreamProtocol;
 use serde_json::{Map, Value, json};
 
 use super::model::{
@@ -1232,6 +1233,71 @@ impl From<Refused> for CoreError {
             Refused::Issues(i) => CoreError::Validation(i),
         }
     }
+}
+
+/// Documents written before #11 name core's resolver (`resolver`) and the cross-check's resolver
+/// (`crosscheck.resolver`) as inline servers. Each becomes a shared upstream and a one-member
+/// `failover` group of its own, which the setting then names (decision record 0220), so such a
+/// document restores to the same servers, trust store and operator. The new ids avoid every id
+/// the document already uses. Returns what was converted, for the restore's notes.
+pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
+    let mut notes = Vec::new();
+    let take = |cfg: &mut Configuration, base: &str, name: &str, ep: &Map<String, Value>, operator: Option<String>| -> Option<String> {
+        let protocol: UpstreamProtocol = serde_json::from_value(ep.get("protocol")?.clone()).ok()?;
+        let ip = serde_json::from_value(ep.get("ip")?.clone()).ok()?;
+        let tls_host = ep.get("tls_host")?.as_str()?.to_string();
+        let unique = |used: &dyn Fn(&str) -> bool| {
+            (0..1000)
+                .map(|n| if n == 0 { base.to_string() } else { format!("{base}-{n}") })
+                .find(|id| !used(id))
+        };
+        let up_id = unique(&|id| cfg.upstreams.iter().any(|u| u.id == id))?;
+        let group_id = unique(&|id| cfg.upstream_groups.iter().any(|g| g.id == id))?;
+        let operator = operator
+            .filter(|o| super::validate::is_operator(o))
+            .or_else(|| super::validate::registrable_domain(&tls_host))
+            .unwrap_or_else(|| base.to_string());
+        cfg.upstreams.push(UpstreamDef {
+            id: up_id.clone(),
+            name: name.to_string(),
+            protocol,
+            ip,
+            port: ep.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or(match protocol {
+                UpstreamProtocol::Doh => 443,
+                _ => 853,
+            }),
+            tls_host: Some(tls_host),
+            path: ep.get("path").and_then(Value::as_str).map(str::to_string),
+            trust_store: ep.get("trust_store").and_then(Value::as_str).map(str::to_string),
+            operator: Some(operator),
+        });
+        cfg.upstream_groups.push(UpstreamGroupDef {
+            id: group_id.clone(),
+            name: name.to_string(),
+            upstreams: vec![up_id],
+            strategy: picket_api::edge_config::GroupStrategy::Failover,
+            optimistic: true,
+        });
+        Some(group_id)
+    };
+    if let Some(Value::Object(ep)) = cfg.settings.get("resolver").cloned()
+        && !ep.contains_key("group")
+        && let Some(g) = take(cfg, "core-resolver", "Core resolver", &ep, None)
+    {
+        cfg.settings.insert("resolver".into(), serde_json::json!({"group": g}));
+        notes.push(format!("core's inline resolver became upstream group {g:?}"));
+    }
+    if let Some(Value::Object(mut cc)) = cfg.settings.get("crosscheck").cloned()
+        && let Some(Value::Object(ep)) = cc.remove("resolver")
+    {
+        let operator = ep.get("operator").and_then(Value::as_str).map(str::to_string);
+        if let Some(g) = take(cfg, "crosscheck", "Cross-check", &ep, operator) {
+            cc.insert("group".into(), Value::String(g.clone()));
+            notes.push(format!("the cross-check's inline resolver became upstream group {g:?}"));
+        }
+        cfg.settings.insert("crosscheck".into(), Value::Object(cc));
+    }
+    notes
 }
 
 /// The settings a document's rows make.
@@ -2956,6 +3022,36 @@ fn too_large_body() -> crate::web::error::ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #11: a document whose resolver and cross-check name inline servers restores them as
+    /// shared upstreams and groups, with their trust store and operator.
+    #[test]
+    fn inline_endpoints_become_shared_groups() {
+        let mut cfg = Configuration::default();
+        cfg.upstreams.push(UpstreamDef {
+            id: "core-resolver".into(),
+            ..Default::default()
+        });
+        cfg.settings.insert(
+            "resolver".into(),
+            json!({"protocol": "doh", "ip": "9.9.9.9", "port": 443, "tls_host": "dns.quad9.net", "path": "/dns-query", "trust_store": "PEM"}),
+        );
+        cfg.settings.insert(
+            "crosscheck".into(),
+            json!({"enabled": true, "resolver": {"protocol": "dot", "ip": "9.9.9.10", "tls_host": "dns10.quad9.net", "operator": "quad9"}, "max_per_minute": 30}),
+        );
+        let notes = upgrade_inline_endpoints(&mut cfg);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(cfg.settings["resolver"], json!({"group": "core-resolver"}));
+        let up = cfg.upstreams.iter().find(|u| u.id == "core-resolver-1").unwrap();
+        assert_eq!((up.port, up.trust_store.as_deref(), up.operator.as_deref()), (443, Some("PEM"), Some("quad9.net")));
+        assert_eq!(cfg.upstream_groups[0].upstreams, ["core-resolver-1"]);
+        assert_eq!(cfg.settings["crosscheck"], json!({"enabled": true, "group": "crosscheck", "max_per_minute": 30}));
+        let cc = cfg.upstreams.iter().find(|u| u.id == "crosscheck").unwrap();
+        assert_eq!((cc.port, cc.operator.as_deref()), (853, Some("quad9")));
+        // The new forms are left as they are.
+        assert!(upgrade_inline_endpoints(&mut cfg).is_empty());
+    }
 
     #[test]
     fn every_table_has_a_fate() {
