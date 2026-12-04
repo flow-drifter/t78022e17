@@ -934,26 +934,21 @@ pub fn latest_applied_blob(c: &Connection, feed: &str) -> rusqlite::Result<Optio
 
 /// A full source file to re-read after an edit. A later import can leave the stored
 /// view with mixed parse settings even when the source itself was read with the saved ones.
+/// Never falls back to an older source blob when the newest accepted source run's blob is gone.
 pub(super) fn blob_to_reingest(
     c: &Connection,
     feed: &str,
     want: &IngestParams,
 ) -> anyhow::Result<Option<String>> {
-    let Some(source) = latest_applied_blob(c, feed)? else {
+    let Some(source) = latest_applied_source(c, feed)? else {
         return Ok(None);
     };
-    let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
-    if changed {
-        return Ok(source.blob);
+    if source.blob.is_none() {
+        return Ok(None);
     }
-    // When reconciling solely due to mixed settings, only re-ingest the newest accepted
-    // source run; if its blob is missing, wait for the next source download rather than
-    // replacing entries from an older source blob.
-    let is_newest_source = latest_applied_source(c, feed)?.is_some_and(|s| s.id == source.id);
+    let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
     let has_open = open_totals(c, feed)?.total() > 0;
-    if is_newest_source
-        && has_open
-        && latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want))
+    if changed || (has_open && latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)))
     {
         Ok(source.blob)
     } else {

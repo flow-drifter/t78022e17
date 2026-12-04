@@ -4139,8 +4139,8 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     assert_eq!(export["feed"]["format"], "misp-warninglist");
     assert_eq!(export["feed"]["misp_type"], "cidr");
 
-    // 5b. Missing newest source blob must prevent mixed-settings-only `blob_to_reingest` from
-    // replacing D2's entries with an older D1 blob.
+    // 5b. Missing newest source blob must prevent `blob_to_reingest` from falling back to an
+    // older D1 blob (whether for a settings change or mixed-settings reconciliation).
     set_body("/old-src.txt", Some("||d1.example^\n"));
     let mut old_src_def = json!({
         "id": "mix-old-src",
@@ -4162,7 +4162,7 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     .await;
     let d2_id = newest_run(&c, "mix-old-src").await["id"].as_i64().unwrap();
     set_body("/old-src.txt", None);
-    // Clear D2's blob so `latest_applied_blob` falls back to D1.
+    // Clear D2's blob so only D1 still has a stored blob.
     c.state
         .db
         .write(move |db| {
@@ -4174,24 +4174,24 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     old_src_def["format"] = json!("plain");
     old_src_def["format_options"] = json!({"domains_as": "exact"});
     update_feed(&c, "mix-old-src", old_src_def.clone()).await;
-    wait_until("rejected plain reingest of D1", || async {
-        runs(&c, "mix-old-src").await == 3
-            && newest_run(&c, "mix-old-src").await["gate"] == "parse_errors"
-            && !c.state.feeds.is_busy("mix-old-src")
+    let gen_after = *c.state.config.subscribe().borrow();
+    wait_until("edited to plain without falling back to D1", || async {
+        c.state.feeds.config_seen().get() >= gen_after && !c.state.feeds.is_busy("mix-old-src")
     })
     .await;
-    import("mix-old-src", "imp.example\n", 4).await;
-    // Return to `adblock`: D1's params match `want`, D2's blob is missing, so mixed-only
-    // reingest must NOT run D1 and wipe `d2.example`.
+    assert_eq!(runs(&c, "mix-old-src").await, 2);
+    import("mix-old-src", "imp.example\n", 3).await;
+    // Return to `adblock` with `strict_hostnames: true` (differing from D1's params too):
+    // D2's blob is missing, so re-ingest must still not fall back to D1 and wipe `d2.example`.
     old_src_def["format"] = json!("adblock");
-    old_src_def["format_options"] = json!({});
+    old_src_def["format_options"] = json!({"strict_hostnames": true});
     update_feed(&c, "mix-old-src", old_src_def).await;
     let gen_after = *c.state.config.subscribe().borrow();
     wait_until("reverted to adblock", || async {
         c.state.feeds.config_seen().get() >= gen_after && !c.state.feeds.is_busy("mix-old-src")
     })
     .await;
-    assert_eq!(runs(&c, "mix-old-src").await, 4);
+    assert_eq!(runs(&c, "mix-old-src").await, 3);
     assert!(
         open_snapshot("mix-old-src").iter().any(|r| r.0 == "example.d2"),
         "D2 entry must not be wiped by older D1 blob"
