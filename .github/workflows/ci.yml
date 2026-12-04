@@ -512,10 +512,25 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: scripts/install-ci-tool.sh cargo-nextest
 
+      - name: Restore compiler objects
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/compiler-objects
+          key: ci-build-trial-v1-x86-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+
+      - name: Configure the Rust compiler cache
+        if: needs.changes.outputs.rust == 'true'
+        run: scripts/ci-compiler-cache.sh
+
       - name: Compile and archive the x86_64 test suite
         id: build-tests
         if: needs.changes.outputs.rust == 'true'
         run: scripts/ci-rust-tests.sh archive --exclude picket-schedule --archive-file "$RUNNER_TEMP/rust-tests.tar.zst"
+
+      - name: Compiler cache statistics
+        if: steps.build-tests.outcome == 'success'
+        run: '"$RUSTC_WRAPPER" --show-stats'
 
       - name: Upload the test archive
         if: needs.changes.outputs.rust == 'true'
@@ -843,6 +858,7 @@ jobs:
     env:
       # One target directory: the workspaces share most of their crates.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/fuzz
+      FUZZ_SINGLE_WORKSPACE: ${{ matrix.group }}
     # bash with pipefail: a failing script piped into tee or tr fails its step.
     defaults:
       run:
@@ -947,6 +963,17 @@ jobs:
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
 
+      - name: Restore compiler objects
+        if: matrix.group == 'core' && steps.affected.outputs.canary == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/compiler-objects
+          key: ci-build-trial-v1-core-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/ci-compiler-cache.sh') }}
+
+      - name: Configure the Rust compiler cache
+        if: matrix.group == 'core' && steps.affected.outputs.canary == 'true'
+        run: scripts/ci-compiler-cache.sh
+
       - name: Canary (the planted crash must be found)
         if: steps.affected.outputs.canary == 'true'
         run: scripts/fuzz.sh canary
@@ -958,6 +985,10 @@ jobs:
         run: |
           # shellcheck disable=SC2086 # one word per workspace
           scripts/fuzz.sh build $WORKSPACES
+
+      - name: Compiler cache statistics
+        if: matrix.group == 'core' && steps.affected.outputs.workspaces != ''
+        run: '"$RUSTC_WRAPPER" --show-stats'
 
       - name: Replay the corpora and run each target briefly
         if: steps.affected.outputs.workspaces != ''

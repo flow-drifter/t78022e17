@@ -122,7 +122,14 @@ build() {
             mkdir -p "$out/bin/$ws"
             # Workspaces share target names (dns_config…), so each copies its own out at once.
             for t in $(targets "$ws"); do
-                cp "$CARGO_TARGET_DIR/$triple/release/$t" "$out/bin/$ws/$t"
+                src="$CARGO_TARGET_DIR/$triple/release/$t"
+                dst="$out/bin/$ws/$t"
+                # A dedicated runner builds just this workspace, then exercises its binaries.
+                if [ "${FUZZ_SINGLE_WORKSPACE:-}" = "$ws" ] && [ "$#" -eq 1 ]; then
+                    ln -f "$src" "$dst" || cp "$src" "$dst"
+                else
+                    cp "$src" "$dst"
+                fi
             done
         else
             status=1
