@@ -640,6 +640,8 @@ describe("an alert's page", () => {
     mockApi([{ method: "GET", path: `/alerts/${id}`, body: { alert, history: [] } }]);
     renderApp(`/alerts/${id}`);
     await screen.findByRole("heading", { name: alert.title }, T);
+    expect(screen.getByRole("link", { name: "lookup provider q9" })).toHaveAttribute("href", "/lookup-providers/q9");
+    expect(screen.getByText("A passing self-test clears the alert.")).toBeInTheDocument();
     expect(screen.queryAllByRole("button", { name: "Flush cached verdicts" })).toHaveLength(flush ? 1 : 0);
   });
 

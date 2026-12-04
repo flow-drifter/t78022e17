@@ -2,13 +2,14 @@ import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { SafeText } from "@/components/patterns/text";
 import type { Alert } from "@/api/types";
-import { seenOnSeveralEdges, useKindCatalogue } from "./kinds";
+import { detailsOf, seenOnSeveralEdges, text, useKindCatalogue } from "./kinds";
 
-/** What an alert is about: its edge (or "several edges"), feed provider, feed and bundle, each a link. */
+/** Links to the edge, provider, feed or bundle an alert concerns. */
 export function AlertSubjects({ alert: a }: { alert: Alert }) {
   const kinds = useKindCatalogue();
   const parts: React.ReactNode[] = [];
   const link = "underline underline-offset-2";
+  const lookupProvider = a.kind === "lookup_self_test_failed" ? text(detailsOf(a).provider) : null;
   if (a.edge)
     parts.push(
       <Link key="e" to="/edges/$edgeId" params={{ edgeId: a.edge }} className={link}>
@@ -31,6 +32,12 @@ export function AlertSubjects({ alert: a }: { alert: Alert }) {
     parts.push(
       <Link key="f" to="/feeds/$feedId" params={{ feedId: a.feed }} className={link}>
         feed <SafeText>{a.feed}</SafeText>
+      </Link>,
+    );
+  if (lookupProvider)
+    parts.push(
+      <Link key="lookup-provider" to="/lookup-providers/$providerId" params={{ providerId: lookupProvider }} className={link}>
+        lookup provider <SafeText>{lookupProvider}</SafeText>
       </Link>,
     );
   if (a.bundle)

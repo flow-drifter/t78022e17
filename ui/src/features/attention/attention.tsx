@@ -65,7 +65,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_crash_loop: { effect: "The edge service keeps restarting. Filtering is interrupted while it is down." },
   edge_key_mismatch: { effect: "An edge connected with a key core does not expect. It is not trusted and gets no configuration." },
   lookup_provider_down: { effect: "Queries are answered without this provider's verdicts." },
-  lookup_self_test_failed: { effect: "The provider's self-test failed; its verdicts may be wrong or missing." },
+  lookup_self_test_failed: { effect: "The provider's self-test failed. Its verdicts may be wrong or missing.", next: "A passing self-test clears the alert." },
   dnssec_unavailable: { effect: "DNSSEC audit is not progressing. Answers are still delivered; they are not being audited." },
   dnssec_bogus: { effect: "An answer a device received failed DNSSEC validation in core's audit. The device already got the answer." },
   upstream_disagrees: { effect: "An answer a device received differs from what independent resolvers give." },
