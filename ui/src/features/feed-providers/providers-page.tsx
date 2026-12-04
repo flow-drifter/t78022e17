@@ -168,8 +168,8 @@ export function FeedProvidersPage() {
             </Button>
           </div>
         ))}
-      <Panel flush>
-        <div className="flex flex-wrap items-end gap-2 px-4 py-3" role="search" aria-label="Filter feed providers">
+      <Panel>
+        <div className="flex flex-wrap items-end gap-2 pb-3" role="search" aria-label="Filter feed providers">
           <label className="flex min-w-0 flex-col gap-1 text-small text-muted-foreground">
             Name, id, module or URL
             <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter providers by name, id, module or URL" />
@@ -188,11 +188,11 @@ export function FeedProvidersPage() {
               rowLabel={(p) => p.name || p.id || ""}
               empty={
                 rows.length === 0 ? (
-                  <Empty title="No feed providers yet." action={create} className="m-4">
+                  <Empty title="No feed providers yet." action={create}>
                     Install a preset for a well-known list, paste the URL of a list, or set up a provider for a repository.
                   </Empty>
                 ) : (
-                  <Empty title="No provider matches." className="m-4">
+                  <Empty title="No provider matches.">
                     Change the text.
                   </Empty>
                 )

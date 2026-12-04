@@ -72,7 +72,7 @@ export function FindingsList({ q, label: name, none }: { q: ReturnType<typeof us
         rows={items}
         rowKey={(x) => String(x.id)}
         rowLabel={(x) => x.value}
-        empty={<div className="p-4 text-body text-muted-foreground">{none}</div>}
+        empty={<div className="text-body text-muted-foreground">{none}</div>}
         more={{ hasMore: q.hasNextPage, loading: q.isFetching, onMore: () => void q.fetchNextPage(), label: "Load more findings" }}
       />
       <PagedListError query={q} placement="bottom" what="More findings" />
@@ -206,7 +206,7 @@ export function BundleFindings({ bundle }: { bundle: BundleDef }) {
                 </ul>
               )}
             </Panel>
-            <Panel title={w.title} description={w.description} flush>
+            <Panel title={w.title} description={w.description}>
               {purpose === "block" && <KindFilter counts={data.pages[0]?.counts} kind={kind} onKind={setKind} />}
               <FindingsList q={q} label={w.title} none={w.none} />
             </Panel>

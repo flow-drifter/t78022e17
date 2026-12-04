@@ -98,7 +98,6 @@ export function Panel({
   actions,
   children,
   className,
-  flush,
   id,
 }: {
   title?: React.ReactNode;
@@ -106,8 +105,6 @@ export function Panel({
   actions?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
-  /** The content reaches the card's edges (a table). */
-  flush?: boolean;
   id?: string;
 }) {
   const headingId = React.useId();
@@ -126,7 +123,7 @@ export function Panel({
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </div>
       )}
-      <div className={cn("panel-body min-w-0", flush ? "panel-body-flush" : "pb-4", !title && !actions && !flush && "pt-4")}>{children}</div>
+      <div className="panel-body min-w-0">{children}</div>
     </section>
   );
 }

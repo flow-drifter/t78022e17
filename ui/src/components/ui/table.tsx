@@ -1,10 +1,10 @@
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
-export function Table({ className, ...props }: React.ComponentProps<"table">) {
+export function Table({ className, framed, ...props }: React.ComponentProps<"table"> & { framed?: boolean }) {
   return (
-    <div data-slot="table-container" className="relative w-full overflow-x-auto">
-      <table data-slot="table" className={cn("w-full caption-bottom text-sm", className)} {...props} />
+    <div data-slot="table-container" className={cn("relative overflow-x-auto", framed ? "collection-frame" : "w-full")}>
+      <table data-slot="table" className={cn("w-full caption-bottom text-sm", framed && "[&_tr>:first-child]:ps-4 [&_tr>:last-child]:pe-4", className)} {...props} />
     </div>
   );
 }

@@ -392,7 +392,6 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
   return (
     <div className="space-y-4">
       <Panel
-        flush
         title={review ? `Feeds to review${feeds.data && bundles.data ? ` (${formatNumber(rows.length)})` : ""}` : `Feeds of this provider${feeds.data ? ` (${formatNumber(rows.length)})` : ""}`}
         description={
           review
@@ -401,17 +400,17 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
         }
       >
         {locked && (
-          <div className="mx-4 mb-3">
+          <div className="mb-3">
             <LockNote locked={locked} what="deleting a feed changes which files this provider takes" />
           </div>
         )}
-        <p ref={note} tabIndex={-1} role={said?.tone === "failed" ? "alert" : "status"} data-slot="review-note" className={said ? (said.tone === "failed" ? "mx-4 mb-3 rounded-md border border-critical/40 bg-critical-surface p-2 text-body text-critical-foreground outline-none" : "mx-4 mb-3 rounded-md border bg-muted/40 p-2 text-body outline-none") : "sr-only"}>
+        <p ref={note} tabIndex={-1} role={said?.tone === "failed" ? "alert" : "status"} data-slot="review-note" className={said ? (said.tone === "failed" ? "mb-3 rounded-md border border-critical/40 bg-critical-surface p-2 text-body text-critical-foreground outline-none" : "mb-3 rounded-md border bg-muted/40 p-2 text-body outline-none") : "sr-only"}>
           {said?.text ?? ""}
         </p>
         <QueryView query={feeds} what="The feeds" rows={4}>
           {() =>
             review && bundles.data === undefined ? (
-              <p className="px-4 pb-4 text-body text-muted-foreground">{bundles.error ? "Which feeds are in a bundle could not be read, so what waits for a review is not known." : "Reading which feeds are in a bundle…"}</p>
+              <p className="text-body text-muted-foreground">{bundles.error ? "Which feeds are in a bundle could not be read, so what waits for a review is not known." : "Reading which feeds are in a bundle…"}</p>
             ) : (
               <CollectionTable
                 label={review ? "Feeds to review" : "Feeds of this provider"}
@@ -439,14 +438,14 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
                 }}
                 empty={
                   review ? (
-                    <Empty title="No feed waits for a review." className="m-4">
+                    <Empty title="No feed waits for a review.">
                       {mine.length === 0
                         ? "This provider has no feeds yet."
                         : `Of this provider's ${many(mine.length)}, ${formatNumber(inBundles)} ${inBundles === 1 ? "is" : "are"} in a bundle and ${formatNumber(off)} ${off === 1 ? "is" : "are"} off.`}
                       {skipped.length > 0 ? " Files that got no feed are listed below." : ""}
                     </Empty>
                   ) : (
-                    <Empty title="No feeds yet." className="m-4">
+                    <Empty title="No feeds yet.">
                       A feed is made for each file the provider takes. Choose files under “Every file listed”, or patterns in Settings.
                     </Empty>
                   )

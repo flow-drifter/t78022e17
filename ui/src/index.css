@@ -251,23 +251,34 @@
   }
   .panel-body {
     --panel-gutter: calc(var(--spacing) * 4);
-    padding-inline: var(--panel-gutter);
+    padding: 0 var(--panel-gutter) var(--panel-gutter);
   }
-  .panel-body-flush {
-    --panel-gutter: 0px;
+  .panel-body:first-child {
+    padding-top: var(--panel-gutter);
   }
-  /* Only the table reaches the panel edges. Filters, empty states and pagination keep their
-     padding. A full-width group inside a panel can host tables alongside its other content. */
-  :is(.panel-body, .panel-body .panel-table-group) > [data-slot="collection"] > .collection-frame {
-    margin-inline: calc(-1 * var(--panel-gutter, 0px));
-    border-inline-width: 0;
-    border-radius: 0;
-    background-color: transparent;
+
+  /* Groups opt into the panel's full width. A grid, sub-card or other wrapper starts a
+     separate layout, so a table inside it keeps its own frame. */
+  @scope (.panel-body) to (:not(.panel-table-group, [data-slot="collection"], .collection-frame)) {
+    .collection-frame {
+      margin-inline: calc(-1 * var(--panel-gutter));
+      border-inline-width: 0;
+      border-radius: 0;
+      background-color: transparent;
+    }
   }
-  .panel-body-flush:first-child > [data-slot="collection"]:first-child > .collection-frame:first-child {
-    border-top-width: 0;
+  /* Remove the shared edge only when the table meets it. A filter, empty state, bulk bar or
+     pagination button still receives the normal panel padding. */
+  @scope (.panel-body:first-child) to (:not(:first-child:is(.panel-table-group, [data-slot="collection"], .collection-frame))) {
+    .collection-frame {
+      margin-top: calc(-1 * var(--panel-gutter));
+      border-top-width: 0;
+    }
   }
-  .panel-body-flush:last-child > [data-slot="collection"]:last-child > .collection-frame:last-child {
-    border-bottom-width: 0;
+  @scope (.panel-body) to (:not(:last-child:is(.panel-table-group, [data-slot="collection"], .collection-frame))) {
+    .collection-frame {
+      margin-bottom: calc(-1 * var(--panel-gutter));
+      border-bottom-width: 0;
+    }
   }
 }

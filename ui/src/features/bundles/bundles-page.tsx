@@ -118,7 +118,7 @@ export function BundlesPage() {
         description="A bundle is a named set of entries built from chosen feeds. Its purpose says what the entries do: block, allow, limit what a lookup provider is asked, or serve as a reference for safety checks. A bundle reaches devices through the profiles that use it."
         actions={create}
       />
-      <Panel flush>
+      <Panel>
         <QueryView query={bundles} what="Bundles" rows={5}>
           {(list) => (
             <CollectionTable
@@ -128,7 +128,7 @@ export function BundlesPage() {
               rowKey={(b) => b.id ?? ""}
               rowLabel={(b) => b.name || b.id || ""}
               empty={
-                <Empty title="No bundles yet." action={create} className="m-4">
+                <Empty title="No bundles yet." action={create}>
                   Without a bundle a profile has nothing to block or allow with. Create one, add feeds to it, then use it in a profile.
                 </Empty>
               }

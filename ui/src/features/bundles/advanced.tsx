@@ -177,11 +177,11 @@ export function BundleAdvanced({ bundle, d, inv }: { bundle: BundleDef; d: Bundl
       </Panel>
       {d.dry_run && <DryRun run={d.dry_run} />}
       {(bundle.purpose ?? "block") === "block" && <OnDisk id={id} inv={inv} />}
-      <Panel title="Shards" description="The bundle is cut into shards so a small change sends a small file. Per shard: its entries, how far it is from its base, and its size." flush>
-        <CollectionTable label="Shards" columns={SHARD_COLUMNS} rows={d.shards} rowKey={(s) => `${s.part}-${s.shard}`} rowLabel={(s) => `${s.part} ${s.shard}`} empty={<p className="p-4 text-body text-muted-foreground">No shards: the bundle holds no names.</p>} />
+      <Panel title="Shards" description="The bundle is cut into shards so a small change sends a small file. Per shard: its entries, how far it is from its base, and its size.">
+        <CollectionTable label="Shards" columns={SHARD_COLUMNS} rows={d.shards} rowKey={(s) => `${s.part}-${s.shard}`} rowLabel={(s) => `${s.part} ${s.shard}`} empty={<p className="text-body text-muted-foreground">No shards: the bundle holds no names.</p>} />
       </Panel>
-      <Panel title="IP shards" description="Address ranges: IPv4 by first octet, IPv6 as one." flush>
-        <CollectionTable label="IP shards" columns={IP_COLUMNS} rows={d.ip_shards} rowKey={(s) => s.ip_shard} rowLabel={(s) => s.ip_shard} empty={<p className="p-4 text-body text-muted-foreground">No IP shards: the bundle holds no addresses.</p>} />
+      <Panel title="IP shards" description="Address ranges: IPv4 by first octet, IPv6 as one.">
+        <CollectionTable label="IP shards" columns={IP_COLUMNS} rows={d.ip_shards} rowKey={(s) => s.ip_shard} rowLabel={(s) => s.ip_shard} empty={<p className="text-body text-muted-foreground">No IP shards: the bundle holds no addresses.</p>} />
       </Panel>
       <Versions id={id} />
     </div>

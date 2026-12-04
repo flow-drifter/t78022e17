@@ -194,7 +194,7 @@ function EvidenceBody({ ev, alertId }: { ev: Evidence; alertId: number }) {
     { id: "edge", header: "Edge", priority: "detail", from: "lg", className: "text-small", cell: ({ it }) => <SafeText>{it.edge}</SafeText> },
   ];
   return (
-    <div className="space-y-4">
+    <div className="panel-table-group space-y-4">
       {ev.rule ? <p className="text-body">Copies {ruleText(ev.rule)}.</p> : <p className="text-body text-muted-foreground">This alert copies no further records.</p>}
       {ev.incomplete && <StatusText tone="attention">Breakdown incomplete: further clients or names are counted as others</StatusText>}
       {Object.keys(ev.counts).length > 0 && (
@@ -307,7 +307,7 @@ export function EvidencePanel({ alert: a, evidence, note }: { alert: Alert; evid
       {note}
       <QueryView query={view} what="Alert evidence" rows={4}>
         {(ev) => (
-          <div className="space-y-3">
+          <div className="panel-table-group space-y-3">
             <EvidenceBody ev={ev} alertId={a.id} />
             <PagedListError query={pages} placement="bottom" what="older copies" />
             {pages.hasNextPage && (

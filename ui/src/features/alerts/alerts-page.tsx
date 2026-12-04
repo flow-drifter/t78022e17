@@ -42,7 +42,7 @@ const plural = (n: number) => `${formatNumber(n)} ${n === 1 ? "alert" : "alerts"
 
 function Filter({ label, value, options, any, onChange }: { label: string; value: string | undefined; options: { value: string; label: string }[]; any: string; onChange: (v: string | undefined) => void }) {
   return (
-    <label className="flex flex-col gap-1 text-small text-muted-foreground">
+    <label className="flex max-w-full min-w-0 flex-col gap-1 text-small text-muted-foreground">
       {label}
       <Select value={value ?? ANY} onValueChange={(v) => onChange(v === ANY ? undefined : v)}>
         <SelectTrigger size="sm" aria-label={label} className="min-w-36 text-foreground">

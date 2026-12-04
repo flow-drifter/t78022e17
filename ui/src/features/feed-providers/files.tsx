@@ -320,7 +320,7 @@ export function FileBrowser({
         )
       ) : (
         // Once rows show, a failed refresh or "Load more" keeps them (PagedListError).
-        <div className="space-y-2">
+        <div className="panel-table-group space-y-2">
           <PagedListError query={view} placement="top" what={searching ? "more matches" : "more files"} />
           {listing && !listing.whole && <Explain>The module limited the listing to what files can select</Explain>}
           {waiting.some(noRoom) && (
@@ -354,7 +354,7 @@ export function FileBrowser({
               )}
             </p>
           ) : searching ? (
-            <Table aria-label="Matching files">
+            <Table framed aria-label="Matching files">
               <TableHeader>
                 <TableRow>
                   <TableHead>File</TableHead>
@@ -379,7 +379,7 @@ export function FileBrowser({
               </TableBody>
             </Table>
           ) : (
-            <Table aria-label="Provider files">
+            <Table framed aria-label="Provider files">
               <TableHeader>
                 <TableRow>
                   <TableHead aria-sort={desc ? "descending" : "ascending"}>

@@ -93,12 +93,12 @@ function CheckHistory({ feedId }: { feedId: string }) {
     { id: "ms", header: "Took", priority: "detail", from: "lg", align: "right", cell: (c) => (c.duration_ms != null ? `${formatNumber(c.duration_ms)} ms` : "Not stated") },
   ];
   return (
-    <Panel title="Check history" description="Each time this feed's file was asked for. Kept for 60 days." flush>
+    <Panel title="Check history" description="Each time this feed's file was asked for. Kept for 60 days.">
       <PagedListError query={q} placement="top" what="The checks" />
       {q.isPending ? (
-        <LoadingState rows={6} className="m-4" />
+        <LoadingState rows={6} />
       ) : q.error && items.length === 0 ? (
-        <ErrorState error={q.error} onRetry={() => void q.refetch()} className="m-4" />
+        <ErrorState error={q.error} onRetry={() => void q.refetch()} />
       ) : (
         <CollectionTable
           label="Feed checks"
@@ -106,7 +106,7 @@ function CheckHistory({ feedId }: { feedId: string }) {
           rows={items}
           rowKey={(c) => String(c.id)}
           rowLabel={(c) => `the check of ${formatTime(c.t)}`}
-          empty={<Empty title="No checks yet." className="m-4" />}
+          empty={<Empty title="No checks yet." />}
           more={{ hasMore: q.hasNextPage, loading: q.isFetching, onMore: () => void q.fetchNextPage(), label: "Load more checks" }}
         />
       )}

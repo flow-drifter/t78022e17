@@ -74,7 +74,7 @@ function Reference({ w, open }: { w: ReferenceSafetyFindings; open: boolean }) {
         </span>
       }
     >
-      <div className="space-y-3">
+      <div className="panel-table-group space-y-3">
         <div className="space-y-1">
           <h3 className="text-small font-medium">The reference lists in it</h3>
           {w.feeds.length === 0 ? <p className="text-body text-muted-foreground">It has no feeds, so there is nothing to compare with.</p> : <FeedLinks ids={w.feeds} k="Reference list" />}

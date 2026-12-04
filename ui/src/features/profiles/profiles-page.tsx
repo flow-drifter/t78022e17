@@ -129,7 +129,7 @@ export function ProfilesPage() {
         actions={create}
       />
       <ConfigRollout followKey={PROFILES_FOLLOW} title="The profile list's way to the edges" />
-      <Panel flush>
+      <Panel>
         <QueryView query={profiles} what="Profiles" rows={4}>
           {(list) => (
             <CollectionTable
@@ -139,7 +139,7 @@ export function ProfilesPage() {
               rowKey={(p) => p.id ?? ""}
               rowLabel={(p) => p.name || p.id || ""}
               empty={
-                <Empty title="No profiles yet." action={create} className="m-4">
+                <Empty title="No profiles yet." action={create}>
                   Without a profile no query is answered. Create one, then make it the default or assign it to a client.
                 </Empty>
               }
