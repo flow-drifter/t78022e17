@@ -1364,6 +1364,7 @@ impl Store for CoreStore {
             modes: [mode; 3],
             listing: Listing::Full { replace_all: false },
             replayed_replacement: None,
+            replayed_listing: None,
             policy_drops: Box::new(|_| false),
         };
         let mut join = Join::start(
