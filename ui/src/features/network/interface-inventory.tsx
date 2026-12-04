@@ -1,11 +1,14 @@
 import { CollectionTable, type Column } from "@/components/patterns/collection";
+import type { Consumers } from "@/components/patterns/impact";
 import { Panel } from "@/components/patterns/page";
 import { StatusText, type Tone } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { useNow } from "@/components/patterns/time";
-import type { EdgeStatusView } from "@/api/types";
+import type { EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
 import { formatRelative, formatTime } from "@/lib/format";
 import { inventoryOf, linkWords, type EdgeInterface, type Inventory } from "./inventory";
+import { edgeInterfaceNames, edgeInterfaceUses, interfaceUses } from "./references";
+import { UsedBy } from "./used-by";
 
 export interface InventoryLine {
   tone: Tone;
@@ -81,9 +84,10 @@ function NameAndAddresses({ it, none }: Readonly<{ it: EdgeInterface; none: stri
 
 /**
  * The inventory's columns. `current`: the report is what the edge sees now (else its link is as
- * last reported, without a tone). `none`: what an empty address list says.
+ * last reported, without a tone). `none`: what an empty address list says. `uses`: what the
+ * configuration names the interface for, which is not part of the report.
  */
-function inventoryColumns(current: boolean, none: string): Column<EdgeInterface>[] {
+function inventoryColumns(current: boolean, none: string, uses: (name: string) => Consumers): Column<EdgeInterface>[] {
   const linkCell = (it: EdgeInterface) => {
     const link = linkWords(it);
     return <StatusText tone={current ? link.tone : "neutral"}>{link.word}</StatusText>;
@@ -93,15 +97,59 @@ function inventoryColumns(current: boolean, none: string): Column<EdgeInterface>
     { id: "link", header: current ? "Link" : "Link when last reported", priority: "status", cell: linkCell },
     { id: "kind", header: "Kind", priority: "detail", from: "sm", cell: (it) => <SafeText>{it.kind}</SafeText> },
     { id: "mac", header: "Hardware address", priority: "detail", from: "md", cell: (it) => <SafeText mono>{it.mac}</SafeText> },
+    { id: "used", header: "Used by", priority: "detail", from: "lg", cell: (it) => <UsedBy consumers={uses(it.name)} none="—" label={"What uses " + it.name} /> },
   ];
 }
 
 /**
- * An edge's network interfaces as it reports them (`EdgeStatusView.interfaces`, #7): each with its
- * addresses, link state, kind and hardware address, under how current the report is. It is what
- * the edge found, never what a configuration asks for: nothing here changes a listener.
+ * Interface names the edge's own settings use that its report does not list: the networks its
+ * destination firewall covers and the ones its port-53 redirect check covers. Core checks a
+ * listener's names against the same report and the Listeners panel says what it found, so
+ * listeners are not repeated here; these settings have no such check (API-NEEDS A-13). Only a
+ * current, whole report shows a name absent: a stale one, or one cut short, proves nothing.
  */
-export function InterfaceInventory({ status }: Readonly<{ status: EdgeStatusView }>) {
+function NamedNotReported({ edge, inv }: Readonly<{ edge: EdgeView; inv: Inventory }>) {
+  if (inv.state !== "ok" || inv.truncated) return null;
+  const missing = edgeInterfaceNames(edge).filter((n) => !inv.items.some((it) => it.name === n));
+  if (missing.length === 0) return null;
+  const one = missing.length === 1;
+  return (
+    <div className="space-y-1">
+      <p className="text-small">
+        <StatusText tone="attention">Named but not reported</StatusText>{" "}
+        <span className="text-muted-foreground">
+          This edge's own settings name {one ? "an interface" : "interfaces"} its current report does not list, so {one ? "it covers" : "they cover"} nothing on it. Check the name, or whether the network is still
+          there.
+        </span>
+      </p>
+      <ul aria-label="Interfaces the edge's settings name that it does not report" className="space-y-0.5 text-small">
+        {missing.map((n) => (
+          <li key={n}>
+            <SafeText mono>{n}</SafeText>
+            <span className="text-muted-foreground">
+              {" — "}
+              {edgeInterfaceUses(n, edge)
+                .map((c) => c.label)
+                .join(", ")}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * An edge's network interfaces as it reports them (`EdgeStatusView.interfaces`, #7): each with its
+ * addresses, link state, kind and hardware address, under how current the report is, and beside
+ * each what the configuration uses it for. It is what the edge found, never what a configuration
+ * asks for: a name only the configuration has is said under the table, never as a row here, and
+ * nothing here changes a listener.
+ *
+ * `listeners`: every listener core has, or undefined while they are still being read ("Used by"
+ * then says it is being worked out rather than that nothing uses the interface).
+ */
+export function InterfaceInventory({ status, edge, listeners }: Readonly<{ status: EdgeStatusView; edge: EdgeView; listeners: ListenerDef[] | undefined }>) {
   const now = useNow();
   const inv = inventoryOf(status);
   const lines = inventoryWords(inv, status.online, now);
@@ -109,6 +157,7 @@ export function InterfaceInventory({ status }: Readonly<{ status: EdgeStatusView
   const items = listed ? (inv.items ?? []) : [];
   // A report cut short may leave an interface's addresses out: an empty list then proves nothing.
   const none = listed && inv.truncated ? "None reported" : "None";
+  const uses = (name: string): Consumers => (listeners === undefined ? { state: "loading" } : { state: "known", items: interfaceUses(name, edge, listeners) });
   return (
     <Panel title="Network interfaces" description="The interfaces the edge reports and the addresses each holds: the names to choose for a listener's networks or the firewall.">
       <div className="space-y-3">
@@ -119,7 +168,8 @@ export function InterfaceInventory({ status }: Readonly<{ status: EdgeStatusView
             </li>
           ))}
         </ul>
-        {items.length > 0 && <CollectionTable label="Interfaces the edge reports" columns={inventoryColumns(inv.state === "ok", none)} rows={items} rowKey={(it) => it.name} rowLabel={(it) => it.name} />}
+        {items.length > 0 && <CollectionTable label="Interfaces the edge reports" columns={inventoryColumns(inv.state === "ok", none, uses)} rows={items} rowKey={(it) => it.name} rowLabel={(it) => it.name} />}
+        <NamedNotReported edge={edge} inv={inv} />
       </div>
     </Panel>
   );

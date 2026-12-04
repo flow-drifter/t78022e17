@@ -695,6 +695,10 @@ leaves some interfaces or addresses out. `features/network/inventory.ts` reads i
 - **The edge page** (`features/network/interface-inventory.tsx`): the report itself, each
   interface's link, kind, addresses and hardware address, under how current it is (`reported_at`,
   `since`), an unavailable edge's last read, and "None reported" for addresses a report cut short.
+  Beside each interface, what the configuration uses it for (the listeners on this edge that
+  accept queries from it, the destination firewall, the port-53 redirect check), worked out in
+  the UI as A-6's fallback is. The report as core sends it is on the Advanced tab, under the
+  edge's own reports: core keeps it out of the stored heartbeat, so it is named there separately.
 
 The listener form asks `POST /listener-checks` for the draft (its `bind`, `interfaces` and
 `edges`; debounced, read like a GET) and words core's answer per edge
@@ -710,6 +714,23 @@ Core sends no event when an edge stops counting as current, so the edge page and
 form read the status again then. A draft's check is read again when a session of one of its edges
 starts or ends (`api/events.ts`) and when a chosen edge's report changes within a session (a
 heartbeat carries it); a heartbeat with the same report asks nothing.
+
+**Still wanted: the same check for the names an edge's own settings use** (#7; coordinate with
+#11, which owns how shared settings relate to per-edge values). Only a listener is checked
+against the report. An edge's own settings name interfaces too — the networks its destination
+firewall covers (`firewall.interfaces`) and the ones its port-53 redirect check covers
+(`unifi.redirect.interfaces`) — and core checks neither, so the edge page compares them with the
+report itself and lists the names a current, whole report does not have ("Named but not
+reported"), while the pickers flag nothing there. Wanted: core's own answer for those fields, as
+a check per name in `EdgeStatusView` or an endpoint that takes an `EdgeDef`, so the page states
+core's judgement rather than its own. Until then the comparison is the UI's, it is made only
+against a current, whole report (a stale one, or one cut short, proves nothing absent), and the
+names a listener uses are left to core's check.
+
+**Still wanted: when an unavailable report was last read.** With `state: "unavailable"`,
+`reported_at` is when core last heard from the edge and `since` is the only time tied to the rows
+core kept, so the page can say the interfaces are "as they had been since …" but not when the
+list itself was last true. A field for the last successful read would let it.
 
 Two ids are reserved for the API's own paths (`reserved_id`, a `422` issue on `id` or `name`):
 the edge id `pending` and the client name `order`. The UI never sends an edge id (core makes

@@ -72,6 +72,45 @@ export function listenerUsers(l: ListenerDef, listeners: ListenerDef[], edges: E
   return out;
 }
 
+/** What the destination firewall does on a network it covers, by its mode (`FwMode`). */
+const FIREWALL_EFFECT: Record<string, string> = {
+  enforce: "lets devices on it connect only to addresses a DNS answer gave them",
+  monitor: "watches connections on it without blocking any",
+  off: "covers it with the firewall doing nothing on it",
+};
+
+/**
+ * What an edge's own settings use an interface for: the networks its destination firewall covers
+ * (`firewall.interfaces`) and the ones its port-53 redirect check covers
+ * (`unifi.redirect.interfaces`). Configuration only: whether the edge reports an interface of that
+ * name is a separate question, and neither of these has a check in core (API-NEEDS A-13).
+ */
+export function edgeInterfaceUses(name: string, edge: Pick<EdgeView, "firewall" | "unifi">): Consumer[] {
+  const out: Consumer[] = [];
+  const fw = (edge.firewall?.interfaces ?? []).find((i) => (i.name ?? "") === name);
+  if (fw) out.push({ kind: "Setting", label: "Destination firewall", effect: FIREWALL_EFFECT[fw.mode ?? "monitor"] });
+  if ((edge.unifi?.redirect?.interfaces ?? []).includes(name)) out.push({ kind: "Setting", label: "Port-53 redirect check", effect: "expects the gateway to send its port-53 traffic to this edge" });
+  return out;
+}
+
+/** The interface names an edge's own settings use, each once. */
+export function edgeInterfaceNames(edge: Pick<EdgeView, "firewall" | "unifi">): string[] {
+  return [...new Set([...(edge.firewall?.interfaces ?? []).map((i) => i.name ?? ""), ...(edge.unifi?.redirect?.interfaces ?? [])])].filter((n) => n !== "").sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Everything in the configuration that names an interface on one edge: the listeners assigned to
+ * the edge that accept queries from it, and the edge's own settings. The edge page shows it beside
+ * each interface the edge reports, so a reported name can be told from one nothing uses.
+ */
+export function interfaceUses(name: string, edge: Pick<EdgeView, "id" | "firewall" | "unifi">, listeners: ListenerDef[]): Consumer[] {
+  const id = edge.id ?? "";
+  const mine = listeners
+    .filter((l) => (l.edges ?? []).includes(id) && (l.interfaces ?? []).includes(name))
+    .map((l) => ({ kind: "Listener", label: l.name || l.id || "", to: "/listeners/$listenerId" as const, params: { listenerId: l.id ?? "" }, effect: "accepts queries from it" }));
+  return [...mine, ...edgeInterfaceUses(name, edge)];
+}
+
 const PLAIN = new Set(["udp", "tcp"]);
 
 /** Whether an upstream is reached without encryption (plain DNS over UDP or TCP). */

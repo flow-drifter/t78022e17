@@ -153,6 +153,10 @@ describe("what is known about a draft listener on an edge", () => {
     expect(fitLine(named, shut)?.text).toBe("The edge reports no interface named br7, so this listener accepts nothing from it there.");
     // Every name it gives is missing: nothing is said of other networks.
     expect(fitLine({ ...named, interfaces: ["br7"] }, missing)?.text).toBe("The edge reports no interface named br7, so this listener accepts nothing from it there.");
+    // Several missing names are said as such ("them"), with the one it still serves.
+    const two = { ...named, interfaces: ["br0", "br7", "br8"] };
+    const pair = savedFit(two, fit("problem", "ok", [{ code: "interface_missing", detail: "br7" }, { code: "interface_missing", detail: "br8" }]));
+    expect(fitLine(two, pair)?.text).toBe("The edge reports no interface named br7, br8, so this listener accepts nothing from them there, only from the other networks it names.");
     // A missing name the listener as held here does not name is from a check of another version of it (same bind): not said.
     expect(fitLine({ ...named, interfaces: ["br0"] }, missing)).toBeNull();
     const both = savedFit({ ...named, bind: "10.9.9.9:53" }, edgeStatus({ listeners: [{ id: listener.id, bind: "10.9.9.9:53", allowed: true, fit: { state: "problem", inventory: "ok", problems: [{ code: "interface_missing", detail: "br7" }, { code: "address_missing", detail: "10.9.9.9" }] } }] }));
@@ -377,6 +381,7 @@ describe("a listener's page", () => {
     expect(within(when).getByText(/^gw <img src=x onerror=alert\(1\)> reports these now \(last heard from .+\), unchanged since .+\.$/)).toBeInTheDocument();
     expect(within(when).getByText(/^Office is offline: this is its last report, from .+, and it may no longer hold\.$/)).toBeInTheDocument();
     // A typed name neither lists: missing from gw's current report, not known on the offline Office.
+    // Typing opens the field behind "Add a planned or unlisted interface", which the field's label points at.
     await user.type(within(form).getByLabelText(/^Networks it accepts queries from/), "br7{Enter}");
     const flagged = within(form).getByRole("list", { name: "Interfaces an edge does not report" });
     const [onGw, onOffice] = within(flagged).getAllByRole("listitem");
@@ -415,6 +420,32 @@ describe("a listener's page", () => {
     await waitFor(() => expect(asked()).toBe(3), T);
   });
 
+  it("asks before a name is typed by hand where interfaces are offered, and shows only an interface's first addresses (#7)", async () => {
+    const user = userEvent.setup();
+    const many = {
+      ...INTERFACES,
+      items: [{ name: "br0", index: 3, up: true, carrier: true, kind: "bridge", mac: null, addresses: ["192.168.1.1/24", "192.168.2.1/24", "192.168.3.1/24", "192.168.4.1/24", "192.168.5.1/24", "fd00::1/64"] }],
+    };
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: many }) } });
+    renderApp("/listeners/doh-lan");
+    const form = await screen.findByRole("form", { name: "Edit listener" }, T);
+    const offered = await within(form).findByRole("list", { name: "Interfaces the edges report" }, T);
+    expect(within(offered).getByRole("checkbox", { name: /^br0/ }).closest("li")).toHaveTextContent("192.168.1.1/24, 192.168.2.1/24, 192.168.3.1/24, 192.168.4.1/24 and 2 more");
+    // Free text is a deliberate step: the field is not there until it is asked for, and the
+    // field's label points at the button meanwhile, which keeps its own name.
+    const ask = within(form).getByLabelText(/^Networks it accepts queries from/);
+    expect(ask).toHaveAccessibleName("Add a planned or unlisted interface");
+    expect(within(form).queryByPlaceholderText("A planned or unlisted name")).toBeNull();
+    await user.click(ask);
+    const typing = await waitFor(() => within(form).getByPlaceholderText("A planned or unlisted name"), T);
+    expect(typing).toHaveFocus();
+    expect(typing).toHaveAccessibleName(/^Networks it accepts queries from/);
+    await user.keyboard("br7{Enter}");
+    expect(within(form).getByRole("list", { name: "Interfaces an edge does not report" })).toHaveTextContent("br7 is not among the interfaces gw <img src=x onerror=alert(1)> reports.");
+    // A name already typed keeps the field open: it is the only way to take it back.
+    expect(within(form).queryByRole("button", { name: "Add a planned or unlisted interface" })).toBeNull();
+  });
+
   it("with edges whose names differ, says which edge lacks each name, keeps each name once, and offers the addresses they report (#7)", async () => {
     const user = userEvent.setup();
     const office = { ...INTERFACES, items: [{ name: "lan0", index: 4, up: true, carrier: true, kind: "bridge", mac: null, addresses: ["10.0.0.1/24", "fe80::1/64"] }] };
@@ -439,7 +470,7 @@ describe("a listener's page", () => {
     const gwBox = within(form).getByRole("checkbox", { name: "gw <img src=x onerror=alert(1)>" });
     await waitFor(() => expect(document.getElementById(gwBox.getAttribute("aria-describedby") ?? "")).toHaveAttribute("data-check", "partial"), T);
     expect(within(form).getByText("Some of its networks are not here")).toBeInTheDocument();
-    // A name typed that is already ticked is kept once.
+    // A name typed that is already ticked is kept once (the field is already open: br0 is chosen).
     await user.type(within(form).getByLabelText(/^Networks it accepts queries from/), "br0{Enter}");
     // The addresses the chosen edges report, link-local left out; choosing one sets the address only.
     const addresses = within(form).getByRole("list", { name: "Addresses the chosen edges report" });

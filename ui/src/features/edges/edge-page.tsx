@@ -230,7 +230,7 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   );
 }
 
-function Overview({ edge, status: s, listeners }: { edge: EdgeView; status: EdgeStatusView; listeners: ListenerDef[] }) {
+function Overview({ edge, status: s, listeners }: { edge: EdgeView; status: EdgeStatusView; listeners: ListenerDef[] | undefined }) {
   const release = releaseOf(s);
   const { offered, running } = release;
   const releaseNext = releaseNextWords(release);
@@ -312,8 +312,8 @@ function Overview({ edge, status: s, listeners }: { edge: EdgeView; status: Edge
           />
         </Panel>
       </div>
-      <Listeners edge={edge} status={s} listeners={listeners} />
-      <InterfaceInventory status={s} />
+      <Listeners edge={edge} status={s} listeners={listeners ?? []} />
+      <InterfaceInventory status={s} edge={edge} listeners={listeners} />
       <Panel title="Published and applied" description="Each version core published to this edge, and whether the edge reports running it.">
         <EdgeRolloutList edges={versions} label="Versions core published to this edge" empty="Core has not published anything to this edge yet." />
       </Panel>
@@ -642,8 +642,9 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
         </QueryView>
       </Panel>
       {status && (
-        <Panel title="The edge's reports as received" description="Its last heartbeat and what it says it holds, unprocessed.">
-          <JsonBlock value={{ heartbeat: status.heartbeat, have: status.have, versions: status.versions, hello: status.hello }} className="max-h-[60vh]" />
+        <Panel title="The edge's reports as received" description="Its last heartbeat, its interface report and what it says it holds, unprocessed.">
+          {/* Core keeps the interface report apart from the stored heartbeat, so it is named here (#7). */}
+          <JsonBlock value={{ heartbeat: status.heartbeat, interfaces: status.interfaces, have: status.have, versions: status.versions, hello: status.hello }} className="max-h-[60vh]" />
         </Panel>
       )}
     </div>
@@ -724,7 +725,7 @@ export function EdgePage() {
       {tab === "overview" && (
         <div {...tabPanelProps("overview")} className="outline-none">
           <QueryView query={status} what="The edge's status" rows={6}>
-            {(st) => <Overview edge={edge} status={st} listeners={listeners.data ?? []} />}
+            {(st) => <Overview edge={edge} status={st} listeners={listeners.data} />}
           </QueryView>
         </div>
       )}
