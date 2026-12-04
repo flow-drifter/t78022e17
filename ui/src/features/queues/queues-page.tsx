@@ -77,12 +77,12 @@ export function QueuesPage() {
   const columns: Column<Row>[] = [
     { id: "queue", header: "Queue", priority: "primary", cell: (r) => <Link to="/system/queues" search={{ ...search, record: r.id }} data-queue={r.id} onClick={(e) => e.stopPropagation()} className="font-medium underline-offset-2 hover:underline">{r.name}</Link> },
     { id: "lane", header: "Lane", priority: "detail", cell: (r) => r.lane === "heavy" ? "Heavy" : "Light" },
-    { id: "ready", header: "Ready", priority: "detail", cell: (r) => depth(r, r.ready), sort: (a, b) => a.ready - b.ready },
-    { id: "delayed", header: "Delayed", priority: "detail", cell: (r) => depth(r, r.delayed) },
-    { id: "in_flight", header: "In flight", priority: "detail", cell: (r) => depth(r, r.in_flight) },
-    { id: "oldest", header: "Oldest ready", priority: "detail", from: "lg", cell: (r) => formatSeconds(r.oldest_ready_s) },
+    { id: "ready", align: "right", header: "Ready", priority: "detail", cell: (r) => depth(r, r.ready), sort: (a, b) => a.ready - b.ready },
+    { id: "delayed", align: "right", header: "Delayed", priority: "detail", cell: (r) => depth(r, r.delayed) },
+    { id: "in_flight", align: "right", header: "In flight", priority: "detail", cell: (r) => depth(r, r.in_flight) },
+    { id: "oldest", align: "right", header: "Oldest ready", priority: "detail", from: "lg", cell: (r) => formatSeconds(r.oldest_ready_s) },
     { id: "status", header: "Status", priority: "status", cell: status },
-    { id: "drops", header: "Dropped", priority: "detail", cell: (r) => r.dropped.unavailable ? "—" : formatNumber(Object.values(r.dropped.by_reason).reduce((sum, n) => sum + n, 0)) },
+    { id: "drops", align: "right", header: "Dropped", priority: "detail", cell: (r) => r.dropped.unavailable ? "—" : formatNumber(Object.values(r.dropped.by_reason).reduce((sum, n) => sum + n, 0)) },
   ];
   return (
     <div className="space-y-4">

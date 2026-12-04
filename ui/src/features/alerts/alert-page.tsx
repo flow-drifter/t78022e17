@@ -159,7 +159,6 @@ function FlushVerdicts({ provider, onRun }: Readonly<{ provider: string; onRun: 
   return (
     <Button
       variant="outline"
-      size="sm"
       onClick={() =>
         void onRun(
           {
@@ -227,6 +226,7 @@ export function AlertDetailPage() {
           <>
             {a.kind === "category_answered" && domain && (
               <NameRuleButton
+                size="default"
                 action="block"
                 name={domain}
                 label="Add to manual block feed"
@@ -240,7 +240,6 @@ export function AlertDetailPage() {
             {a.state === "open" && (
               <Button
                 variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() =>
                   void run({ doing: "Resolving the alert…", done: "Resolved. An alert about a condition that still holds is raised again.", failed: "The alert was not resolved" }, () => resolve.mutateAsync(undefined))
@@ -263,7 +262,7 @@ export function AlertDetailPage() {
                 })
               }
             >
-              <Button variant="outline" size="sm" className="text-critical-foreground" disabled={busy}>
+              <Button variant="outline" className="text-critical-foreground" disabled={busy}>
                 <Trash2Icon /> Delete
               </Button>
             </Confirm>

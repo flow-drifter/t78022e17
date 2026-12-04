@@ -147,12 +147,14 @@ export function NumberInput({ value, onChange, unit, min, max, placeholder, ...c
 export function Setting({
   api,
   k,
+  controlId,
   children,
   effective,
   help,
 }: {
   api: SettingsFormApi;
   k: string;
+  controlId?: string;
   children?: (control: ControlProps) => React.ReactNode;
   effective?: React.ReactNode;
   /** Words after the registry's help: what the value in front of the user means here. */
@@ -160,6 +162,7 @@ export function Setting({
 }) {
   const def = SETTING[k];
   if (!def) return null;
+  const field = api.field(k);
   const c = def.control;
   const value = api.v[k];
   const set = (x: unknown) => api.set(k, x);
@@ -173,7 +176,8 @@ export function Setting({
           {def.applies ? <> {APPLIES_TEXT[def.applies]}</> : null}
         </>
       }
-      {...api.field(k)}
+      id={controlId ?? field.id}
+      error={field.error}
       provenance={api.prov(k)}
       onReset={() => api.reset(k)}
       effective={effective}

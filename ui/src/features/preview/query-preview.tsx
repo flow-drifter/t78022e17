@@ -7,6 +7,7 @@ import { DetailSheet } from "@/components/patterns/detail-sheet";
 import { Field } from "@/components/patterns/field";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
 import { Explain, Panel } from "@/components/patterns/page";
+import { IdSelect } from "@/components/patterns/select";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -106,11 +107,21 @@ export function QueryPreview({ device = "", edge = "", address = "", profile, pr
     <DetailSheet open={open} onClose={() => setOpen(false)} title="Preview a query" description={profile ? `Through profile ${profile}'s listener endpoint. Source admission still applies.` : "Using the profile chosen for a plain request from the device."}>
       <FormShell form={form} purpose="preview" label="Preview a query" labels={{ edge: "Edge", device: "Device", name: "Name", qtype: "Query type", head: "Bundle version", sample: "Sample answer" }} saveLabel="Preview query" savingLabel="Evaluating…">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field {...form.field("edge")} label="Edge">{(control) => <select {...control} className="h-9 rounded-md border bg-background px-2" value={v.edge} onChange={(e) => { form.set("edge", e.target.value); setResult(); }}><option value="">Choose an edge</option>{(edges.data ?? []).map((e) => <option key={e.id} value={e.id}>{e.name || e.id}</option>)}</select>}</Field>
+          <Field {...form.field("edge")} label="Edge">
+            {control => <IdSelect {...control} nullable noneLabel="Choose an edge" value={v.edge || null}
+              options={(edges.data ?? []).flatMap(e => e.id ? [{ value: e.id, label: e.name || e.id }] : [])}
+              onChange={edgeId => { form.set("edge", edgeId ?? ""); setResult(); }} />}
+          </Field>
           {field("device", "Device", "Client name, MAC or source IP address.")}
           {field("address", "Source address", "Optional when the device is an IP address; otherwise use its address on this edge.")}
           {field("name", "Name")}{field("qtype", "Query type")}
-          <Field label="Compare with">{(control) => <select {...control} className="h-9 rounded-md border bg-background px-2" value={compareOf(v)} onChange={(e) => { form.set("compare", e.target.value); setResult(); }}><option value="none">Serving policy only</option>{proposedChange && <option value="proposed">Pending change</option>}<option value="historical">Retained bundle version</option></select>}</Field>
+          <Field label="Compare with">
+            {control => <IdSelect {...control} value={compareOf(v)} options={[
+              { value: "none", label: "Serving policy only" },
+              ...(proposedChange ? [{ value: "proposed", label: "Pending change" }] : []),
+              { value: "historical", label: "Retained bundle version" },
+            ]} onChange={value => { form.set("compare", value ?? "none"); setResult(); }} />}
+          </Field>
           {compareOf(v) === "historical" && field("head", "Bundle version", "Other bundles and profile assignments remain those of the serving configuration.")}
         </div>
         <Field {...form.field("sample")} label="Sample answer (optional)" help="One record per line: example.org A 192.0.2.1 60. Up to 64 A, AAAA or CNAME records.">{(control) => <Textarea {...control} rows={3} value={v.sample} onChange={(e) => { form.set("sample", e.target.value); setResult(); }} />}</Field>

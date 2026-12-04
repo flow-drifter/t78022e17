@@ -12,6 +12,7 @@ import { StatusBadge, StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
+import { useListFilter } from "@/features/lists/use-list-filter";
 import { Input } from "@/components/ui/input";
 import { useEntities, useFeedStatuses } from "@/api/queries";
 import type { BundleDef, FeedDef, FeedStatus } from "@/api/types";
@@ -135,12 +136,7 @@ export function FeedsPage() {
   const bundles = useEntities("bundles");
   const search = useSearch({ from: "/feeds" });
   const navigate = useNavigate({ from: "/feeds" });
-  const text = search.q ?? "";
-  const setText = (value: string) => void navigate({
-    search: prev => ({ ...prev, q: value || undefined }),
-    replace: true,
-    resetScroll: false,
-  });
+  const { text, changeText } = useListFilter("/feeds");
   const filter = search.show ?? "all";
   const setFilter = (value: string | null) => void navigate({
     search: prev => ({ ...prev, show: feedListView(value) }),
@@ -193,7 +189,7 @@ export function FeedsPage() {
         <div className="flex flex-wrap items-end gap-2 pb-3" role="search" aria-label="Filter feeds">
           <label className="flex min-w-0 flex-col gap-1 text-small text-muted-foreground">
             Name, id or provider
-            <Input value={text} maxLength={512} onChange={e => setText(e.target.value)} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
+            <Input value={text} maxLength={512} onChange={e => changeText(e.target.value)} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
           </label>
           <label className="flex flex-col gap-1 text-small text-muted-foreground">
             Show

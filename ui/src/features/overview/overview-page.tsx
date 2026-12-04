@@ -325,6 +325,7 @@ function UpstreamHealth({ inv }: { inv: Investigation }) {
   }
   return (
     <Panel
+      headingLevel={3}
       title="Upstream health"
       description="Per upstream: its share of queries, second attempts sent to another upstream because the first was slow, errors, answers refused as invalid, and records removed from valid answers, with the response time below."
       className="xl:col-span-2"
@@ -342,7 +343,7 @@ function TopPanel({ kind, title, inv }: { kind: "blocked" | "allowed" | "clients
     refetchInterval: inv.refetchInterval || undefined,
   });
   return (
-    <Panel title={title} description={kind === "clients" ? "Devices with the most recorded queries." : `Names with the most recorded queries that were ${kind === "blocked" ? "blocked" : "allowed"}.`}>
+    <Panel headingLevel={3} title={title} description={kind === "clients" ? "Devices with the most recorded queries." : `Names with the most recorded queries that were ${kind === "blocked" ? "blocked" : "allowed"}.`}>
       {q.data === undefined ? (
         q.isPending ? (
           <Skeleton className="h-32 w-full" aria-label="Loading" />
@@ -356,11 +357,11 @@ function TopPanel({ kind, title, inv }: { kind: "blocked" | "allowed" | "clients
           {q.data.items.map((it) => (
             <li key={it.key} className="flex items-center justify-between gap-2">
               {kind === "clients" ? (
-                <Link to="/devices/$deviceKey" params={{ deviceKey: it.key }} search={inv.linkSearch() as never} className="min-w-0 truncate font-mono text-small underline-offset-2 hover:underline">
+                <Link to="/devices/$deviceKey" params={{ deviceKey: it.key }} search={inv.linkSearch() as never} className="min-w-0 truncate font-mono text-small underline underline-offset-2">
                   <SafeText>{it.key}</SafeText>
                 </Link>
               ) : (
-                <Link to="/queries" search={{ ...inv.linkSearch(), name: it.key, match: "exact", decision: kind === "blocked" ? "block" : "allow" } as never} className="min-w-0 truncate font-mono text-small underline-offset-2 hover:underline">
+                <Link to="/queries" search={{ ...inv.linkSearch(), name: it.key, match: "exact", decision: kind === "blocked" ? "block" : "allow" } as never} className="min-w-0 truncate font-mono text-small underline underline-offset-2">
                   <SafeText>{it.key}</SafeText>
                 </Link>
               )}
@@ -389,6 +390,7 @@ function Traffic() {
       <Totals inv={inv} />
       <div className="grid gap-4 xl:grid-cols-2">
         <MetricPanel
+          headingLevel={3}
           title="Queries by decision"
           description="What the edges did with each query."
           series={DECISIONS.map((d) => `by_decision.${d}`)}
@@ -397,6 +399,7 @@ function Traffic() {
           specs={DECISIONS.map((d) => ({ match: (l: ChartLine) => l.name === `by_decision.${d}`, label: d === "servfail" ? "failed" : d === "allow" ? "allowed" : d === "block" ? "blocked" : d === "rewrite" ? "rewritten" : d, color: DECISION_COLOR[d] }))}
         />
         <MetricPanel
+          headingLevel={3}
           title="Queries by how they arrived"
           description="Plain DNS, DNS over TLS and DNS over HTTPS."
           series={["queries_by_transport"]}
@@ -406,6 +409,7 @@ function Traffic() {
           note="Only logged queries count here: a profile whose query log keeps only blocked and problem queries adds only those, and one that keeps none adds none."
         />
         <MetricPanel
+          headingLevel={3}
           title="Time to answer"
           description="How long the edge took to answer: the median, and the slowest 1%."
           series={["latency_us.p50", "latency_us.p99"]}

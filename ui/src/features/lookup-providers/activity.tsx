@@ -23,6 +23,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
       <Explain>Lookups made before answering, from each edge's reports. Choose one edge above to see it alone.</Explain>
       <div className="grid gap-4 xl:grid-cols-2">
         <MetricPanel
+          headingLevel={3}
           title="Calls, timeouts and errors"
           description="Late: the verdict came after the query was answered. Rejected: the provider refused the request."
           series={[s("calls"), s("timeouts"), s("errors"), s("late"), s("rejected")]}
@@ -30,6 +31,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           specs={["calls", "timeouts", "errors", "late", "rejected"].map((f) => ({ match: (l: ChartLine) => l.name === s(f), label: (l: ChartLine) => `${f}${perEdge(l)}` }))}
         />
         <MetricPanel
+          headingLevel={3}
           title="Time to answer"
           description="Half of the calls within the lower line, 99 % within the upper."
           series={[s("call_ms.p50"), s("call_ms.p99")]}
@@ -42,6 +44,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Verdicts answered from memory"
           description="The share of lookups an edge answered from its in-memory verdicts without asking the provider."
           series={[s("cache_hits"), s("cache_misses")]}
@@ -51,6 +54,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           specs={[{ match: () => true, label: (l) => `from memory${perEdge(l)}` }]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Verdicts answered from what core published"
           series={[s("set_hits"), s("cache_misses")]}
           investigation={inv}
@@ -60,6 +64,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Verdict memory used"
           series={[s("bytes")]}
           investigation={inv}
@@ -68,6 +73,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           specs={[{ match: () => true, label: (l) => `memory${perEdge(l)}` }]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Verdicts in memory"
           description="Verdicts held, and those dropped to make room."
           series={[s("entries"), s("evictions")]}
@@ -78,6 +84,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Calls in flight"
           description="Calls an edge had sent and not yet had answered when it reported. Each edge holds at most the limit at once; past it, a lookup is not made."
           series={[s("inflight")]}
@@ -86,6 +93,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           specs={[{ match: () => true, label: (l) => `in flight${perEdge(l)}` }]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Breaker open, paused"
           description="1 while an edge is not asking the provider: its breaker is open after failures, or the provider asked it to pause."
           series={[s("breaker_open"), s("paused")]}
@@ -100,6 +108,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
       <Explain>Core's lookups after answering, its retries and rechecks for this provider, and the verdicts it publishes to edges. Not limited to one edge.</Explain>
       <div className="grid gap-4 xl:grid-cols-2">
         <MetricPanel
+          headingLevel={3}
           title="Core's calls"
           series={["lookup_calls", "lookup_timeouts", "lookup_errors", "lookup_rejected"]}
           investigation={core}
@@ -112,6 +121,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Core's time to answer"
           series={["lookup_call_ms.p50", "lookup_call_ms.p99"]}
           investigation={core}
@@ -123,8 +133,9 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
             { match: (l) => l.name === "lookup_call_ms.p99", label: "99 % within" },
           ]}
         />
-        <MetricPanel title="Verdicts by result" series={["lookup_verdicts"]} investigation={core} transform={mine} kind="stacked" specs={[{ match: () => true, label: (l) => l.labels.result ?? "not stated" }]} />
+        <MetricPanel headingLevel={3} title="Verdicts by result" series={["lookup_verdicts"]} investigation={core} transform={mine} kind="stacked" specs={[{ match: () => true, label: (l) => l.labels.result ?? "not stated" }]} />
         <MetricPanel
+          headingLevel={3}
           title="Waiting and dropped"
           description="Names waiting on core to be asked about, and those dropped, by reason."
           series={["lookup_queue", "lookup_dropped"]}
@@ -136,6 +147,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Rechecks"
           description="Core's later checks of names already answered, and the ones that found a name had turned bad."
           series={["rechecks", "recheck_blocks"]}
@@ -147,6 +159,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Verdicts published to edges"
           description="How many verdicts the published set holds, and what it costs an edge to hold it."
           series={["verdict_set_records", "verdict_set_overlay_bytes"]}
@@ -158,6 +171,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Verdict-set publishes"
           description="Full sets and changes core published to the edges."
           series={["verdict_set_bases", "verdict_set_deltas"]}
@@ -169,6 +183,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Core's breaker and pause"
           series={["lookup_breaker_open", "lookup_paused"]}
           investigation={core}

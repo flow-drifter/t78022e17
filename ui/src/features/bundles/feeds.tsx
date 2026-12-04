@@ -197,10 +197,10 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
       align: "right",
       className: "tabular-nums",
       cell: (f) => (
-        <>
+        <span className="flex flex-col items-end">
           {entries(statusOf.get(f.id ?? ""))}
-          {statusOf.get(f.id ?? "")?.pending_update?.status === "held" ? <StatusText tone="attention" className="block text-small">An update is held</StatusText> : null}
-        </>
+          {statusOf.get(f.id ?? "")?.pending_update?.status === "held" ? <StatusText tone="attention" className="text-small">An update is held</StatusText> : null}
+        </span>
       ),
     },
     {

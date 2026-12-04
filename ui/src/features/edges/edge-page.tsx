@@ -77,15 +77,15 @@ function EdgeActions({ edge, status }: { edge: EdgeView; status: EdgeStatusView 
   return (
     <>
       {waitingUpdate ? (
-        <Button variant="outline" size="sm" disabled>
+        <Button variant="outline" disabled>
           Update waiting for the edge
         </Button>
       ) : release.next === "update" || release.next === "automatic" ? (
-        <Button variant="outline" size="sm" disabled={out.busy} onClick={install}>
+        <Button variant="outline" disabled={out.busy} onClick={install}>
           Install update {escapeControl(release.offered ?? "")}
         </Button>
       ) : release.next === "downgrade" ? (
-        <Button variant="outline" size="sm" disabled={out.busy} onClick={() => setAsking({ refused: false })}>
+        <Button variant="outline" disabled={out.busy} onClick={() => setAsking({ refused: false })}>
           Downgrade to {escapeControl(release.offered ?? "")}…
         </Button>
       ) : null}
@@ -126,7 +126,6 @@ function EdgeActions({ edge, status }: { edge: EdgeView; status: EdgeStatusView 
       </AlertDialog>
       <Button
         variant="outline"
-        size="sm"
         disabled={out.busy || !!waitingFlush}
         onClick={() => void out.run({ doing: "Asking the edge to flush its answer cache…", done: "Flush requested. It shows as waiting until the edge reports it done.", failed: "The flush was not requested" }, () => flush.mutateAsync(undefined))}
       >
@@ -209,7 +208,7 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
             return (
               <li key={l.id} data-listener={l.id} data-state={r.state} className="space-y-0.5 px-3 py-2">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                  <Link to="/listeners/$listenerId" params={{ listenerId: l.id ?? "" }} className="font-medium hover:underline">
+                  <Link to="/listeners/$listenerId" params={{ listenerId: l.id ?? "" }} className="font-medium underline underline-offset-2">
                     <SafeText>{l.name || l.id}</SafeText>
                   </Link>
                   <span className="text-small text-muted-foreground">

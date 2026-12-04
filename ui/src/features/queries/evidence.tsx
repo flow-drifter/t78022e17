@@ -77,7 +77,7 @@ export function MatchList({ matches }: { matches: AttributionMatch[] }) {
               {escapeControl(term(MATCH_ROLE, m.role).label)}
             </Badge>
             {m.by && <span className="text-caption text-muted-foreground">{BY_TEXT[m.by] ?? `by ${escapeControl(m.by)}`}</span>}
-            <Link to="/feeds/$feedId" params={{ feedId: m.feed }} className="hover:underline">
+            <Link to="/feeds/$feedId" params={{ feedId: m.feed }} className="underline underline-offset-2">
               <SafeText>{m.feed}</SafeText>
             </Link>
             <span className="text-caption text-muted-foreground">

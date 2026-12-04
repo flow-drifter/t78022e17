@@ -100,7 +100,6 @@ export function Panel({
   className,
   id,
   headingLevel = 2,
-  contentClassName,
 }: {
   title?: React.ReactNode;
   description?: React.ReactNode;
@@ -109,7 +108,6 @@ export function Panel({
   className?: string;
   id?: string;
   headingLevel?: 2 | 3;
-  contentClassName?: string;
 }) {
   const Heading = headingLevel === 3 ? "h3" : "h2";
   const headingId = React.useId();
@@ -128,7 +126,7 @@ export function Panel({
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </div>
       )}
-      <div className={cn("panel-body min-w-0", contentClassName)}>{children}</div>
+      <div className="panel-body min-w-0">{children}</div>
     </section>
   );
 }
