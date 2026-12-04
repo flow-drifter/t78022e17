@@ -1306,6 +1306,56 @@ pub struct ExpandAt {
     root: Option<(String, String)>,
 }
 
+fn ancestor_covered(
+    k: &str,
+    found: &BTreeSet<String>,
+    changed_cache: &mut HashMap<String, bool>,
+    build: &impl BuildKeys,
+) -> Result<bool> {
+    let mut s = k;
+    while let Some(i) = s.rfind('.') {
+        s = &s[..i];
+        if found.contains(s) {
+            return Ok(true);
+        }
+        let is_ch = match changed_cache.get(s) {
+            Some(&v) => v,
+            None => {
+                let v = build.is_changed(s)?;
+                changed_cache.insert(s.to_string(), v);
+                v
+            }
+        };
+        if is_ch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn refill_expand_batch(
+    cursor: &str,
+    roots_left: usize,
+    build: &impl BuildKeys,
+    batch: &mut VecDeque<String>,
+    changed_cache: &mut HashMap<String, bool>,
+    exhausted: &mut bool,
+) -> Result<()> {
+    if !batch.is_empty() || *exhausted {
+        return Ok(());
+    }
+    let take = roots_left.min(EXPAND_BATCH);
+    let fetched = build.changed_after(cursor, take)?;
+    if fetched.len() < take {
+        *exhausted = true;
+    }
+    for k in &fetched {
+        changed_cache.insert(k.clone(), true);
+    }
+    batch.extend(fetched);
+    Ok(())
+}
+
 /// One expand step: returns where to go on (`None`: done) and the descendants found.
 fn expand_step(
     src: &mut OrderedEntries,
@@ -1327,45 +1377,21 @@ fn expand_step(
                 if roots_left == 0 {
                     break;
                 }
-                if batch.is_empty() && !exhausted {
-                    let take = roots_left.min(EXPAND_BATCH);
-                    let fetched = build.changed_after(&at.cursor, take)?;
-                    if fetched.len() < take {
-                        exhausted = true;
-                    }
-                    for k in &fetched {
-                        changed_cache.insert(k.clone(), true);
-                    }
-                    batch.extend(fetched);
-                }
+                refill_expand_batch(
+                    &at.cursor,
+                    roots_left,
+                    build,
+                    &mut batch,
+                    &mut changed_cache,
+                    &mut exhausted,
+                )?;
                 let Some(k) = batch.pop_front() else {
                     return Ok((None, found.into_iter().collect()));
                 };
                 at.cursor = k.clone();
                 roots_left -= 1;
                 // Below a changed key (or a descendant just added): covered by that key's scan.
-                let mut covered = false;
-                let mut s: &str = &k;
-                while let Some(i) = s.rfind('.') {
-                    s = &s[..i];
-                    if found.contains(s) {
-                        covered = true;
-                        break;
-                    }
-                    let is_ch = match changed_cache.get(s) {
-                        Some(&v) => v,
-                        None => {
-                            let v = build.is_changed(s)?;
-                            changed_cache.insert(s.to_string(), v);
-                            v
-                        }
-                    };
-                    if is_ch {
-                        covered = true;
-                        break;
-                    }
-                }
-                if covered {
+                if ancestor_covered(&k, &found, &mut changed_cache, build)? {
                     continue;
                 }
                 (k.clone(), format!("{k}."))

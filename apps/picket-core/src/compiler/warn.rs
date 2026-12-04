@@ -640,100 +640,103 @@ impl WarnCheck {
     }
 }
 
-/// One step of a build's warning check; `Ok(true)` when it is done.
-pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Result<bool> {
-    let Some(mut w) = ctx.warn.take() else {
-        return Ok(true);
-    };
-    // Load the matchers, a page per step.
-    if w.matchers.is_none() {
-        if w.next < w.ids.len() {
-            let id = w.ids[w.next].clone();
-            let model = w.model.clone();
-            let loading = w.loading.take();
-            let entries = state.entries.clone();
-            let (loading, done) = state
-                .db
-                .read(move |c| {
-                    let mut l = match loading {
-                        Some(l) => l,
-                        None => match MatcherLoad::new(&entries, &model, &id) {
-                            Some(l) => l,
-                            None => return Ok::<_, anyhow::Error>((None, Some(None))),
-                        },
-                    };
-                    let r = l.step(c)?;
-                    Ok(match r {
-                        Some(m) => (None, Some(Some(m))),
-                        None => (Some(l), None),
-                    })
-                })
-                .await?;
-            w.loading = loading;
-            if let Some(m) = done {
-                let id = w.ids[w.next].clone();
-                w.outcomes.push((id.clone(), Checked::of(&m)));
-                w.loaded.insert(id, m.and_then(|m| m.ok()));
-                w.next += 1;
-            }
-            ctx.warn = Some(w);
-            return Ok(false);
-        }
-        w.matchers = Some(Arc::new(std::mem::take(&mut w.loaded)));
+async fn load_next_matcher(state: &SharedState, w: &mut WarnCheck) -> Result<()> {
+    let id = w.ids[w.next].clone();
+    let model = w.model.clone();
+    let loading = w.loading.take();
+    let entries = state.entries.clone();
+    let (loading, done) = state
+        .db
+        .read(move |c| {
+            let mut l = match loading {
+                Some(l) => l,
+                None => match MatcherLoad::new(&entries, &model, &id) {
+                    Some(l) => l,
+                    None => return Ok::<_, anyhow::Error>((None, Some(None))),
+                },
+            };
+            let r = l.step(c)?;
+            Ok(match r {
+                Some(m) => (None, Some(Some(m))),
+                None => (Some(l), None),
+            })
+        })
+        .await?;
+    w.loading = loading;
+    if let Some(m) = done {
+        let id = w.ids[w.next].clone();
+        w.outcomes.push((id.clone(), Checked::of(&m)));
+        w.loaded.insert(id, m.and_then(Result::ok));
+        w.next += 1;
     }
-    let matchers = w.matchers.clone().unwrap_or_default();
+    Ok(())
+}
+
+async fn check_keys_step(
+    state: &SharedState,
+    ctx: &super::build::Ctx,
+    w: &mut WarnCheck,
+    matchers: Arc<BTreeMap<String, Option<Matcher>>>,
+    no_ips: bool,
+) -> Result<bool> {
     let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
     let entries = state.entries.clone();
     let warn = w.warn.clone();
-    let no_ips = matchers.values().flatten().all(|m| m.ips.is_empty());
-    if !w.keys_done {
-        let cursor = w.cursor.clone();
-        let keyset = state.keys.clone();
-        let fresh = ctx.mode == super::build::Mode::Fresh;
-        let ordered_in = w.ordered.take();
-        let (ops, last, ordered_back) = state
-            .db
-            .read(move |c| {
-                let view = View::new(&entries, &spec, &runs);
-                let keys = keyset
-                    .build(c, &bundle, fresh)
-                    .changed_after(&cursor, KEYS_PER_STEP)?;
-                let mut ops = Vec::new();
-                let mut ordered = ordered_in;
-                if !keys.is_empty() {
-                    let ord = match &mut ordered {
-                        Some(o) => o,
-                        None => ordered.insert(view.open_ordered()?),
-                    };
-                    for k in &keys {
-                        check_key_ordered(c, ord, &view, &matchers, &warn, k, &mut ops)?;
-                    }
+    let cursor = w.cursor.clone();
+    let keyset = state.keys.clone();
+    let fresh = ctx.mode == super::build::Mode::Fresh;
+    let ordered_in = w.ordered.take();
+    let (ops, last, ordered_back) = state
+        .db
+        .read(move |c| {
+            let view = View::new(&entries, &spec, &runs);
+            let keys = keyset
+                .build(c, &bundle, fresh)
+                .changed_after(&cursor, KEYS_PER_STEP)?;
+            let mut ops = Vec::new();
+            let mut ordered = ordered_in;
+            if !keys.is_empty() {
+                let ord = match &mut ordered {
+                    Some(o) => o,
+                    None => ordered.insert(view.open_ordered()?),
+                };
+                for k in &keys {
+                    check_key_ordered(c, ord, &view, &matchers, &warn, k, &mut ops)?;
                 }
-                let last = (keys.len() >= KEYS_PER_STEP)
-                    .then(|| keys.last().cloned())
-                    .flatten();
-                Ok::<_, anyhow::Error>((ops, last, ordered))
-            })
-            .await?;
-        apply_ops_at(state, ops, Some(ctx.generation)).await?;
-        match last {
-            Some(k) => {
-                w.cursor = k;
-                w.ordered = ordered_back;
             }
-            None => {
-                w.keys_done = true;
-                w.ordered = None;
-            }
+            let last = (keys.len() >= KEYS_PER_STEP)
+                .then(|| keys.last().cloned())
+                .flatten();
+            Ok::<_, anyhow::Error>((ops, last, ordered))
+        })
+        .await?;
+    apply_ops_at(state, ops, Some(ctx.generation)).await?;
+    match last {
+        Some(k) => {
+            w.cursor = k;
+            w.ordered = ordered_back;
         }
-        let done = w.keys_done && (!w.ip_too || no_ips);
-        if done {
-            record_checks(state, pairs(&ctx.spec.id, &w.outcomes), Some(ctx.generation)).await?;
+        None => {
+            w.keys_done = true;
+            w.ordered = None;
         }
-        ctx.warn = (!done).then_some(w);
-        return Ok(done);
     }
-    // IP rules (the block bundle's against the matchers' ranges), a page per step.
+    let done = w.keys_done && (!w.ip_too || no_ips);
+    if done {
+        record_checks(state, pairs(&ctx.spec.id, &w.outcomes), Some(ctx.generation)).await?;
+    }
+    Ok(done)
+}
+
+async fn check_ips_step(
+    state: &SharedState,
+    ctx: &super::build::Ctx,
+    w: &mut WarnCheck,
+    matchers: Arc<BTreeMap<String, Option<Matcher>>>,
+) -> Result<bool> {
+    let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
+    let entries = state.entries.clone();
+    let warn = w.warn.clone();
     let at = w.ip_at.clone();
     let (ops, next) = state
         .db
@@ -750,7 +753,6 @@ pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Res
     match next {
         Some(n) => {
             w.ip_at = n;
-            ctx.warn = Some(w);
             Ok(false)
         }
         None => {
@@ -758,6 +760,33 @@ pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Res
             Ok(true)
         }
     }
+}
+
+/// One step of a build's warning check; `Ok(true)` when it is done.
+pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Result<bool> {
+    let Some(mut w) = ctx.warn.take() else {
+        return Ok(true);
+    };
+    // Load the matchers, a page per step.
+    if w.matchers.is_none() {
+        if w.next < w.ids.len() {
+            load_next_matcher(state, &mut w).await?;
+            ctx.warn = Some(w);
+            return Ok(false);
+        }
+        w.matchers = Some(Arc::new(std::mem::take(&mut w.loaded)));
+    }
+    let matchers = w.matchers.clone().unwrap_or_default();
+    let no_ips = matchers.values().flatten().all(|m| m.ips.is_empty());
+    let done = if !w.keys_done {
+        check_keys_step(state, ctx, &mut w, matchers, no_ips).await?
+    } else {
+        check_ips_step(state, ctx, &mut w, matchers).await?
+    };
+    if !done {
+        ctx.warn = Some(w);
+    }
+    Ok(done)
 }
 
 /// How loading a warn or allow bundle to check against ended (A-42).

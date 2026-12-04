@@ -532,6 +532,88 @@ fn write_result(
     Ok(())
 }
 
+fn run_queries_phase(ctx: &mut Ctx, extra: &mut serde_json::Map<String, Value>) -> Result<bool> {
+    extra.insert("feeds_final".into(), ctx.digests()?);
+    let ctrl = ctx.opts.control();
+    let _scope = crate::progress::enter(
+        "queries",
+        ctrl.phase_deadline,
+        ctrl.run_deadline,
+        ctrl.progress_every,
+    );
+    let r = queries(ctx);
+    drop(_scope);
+    match r {
+        Ok((lat, detail)) => {
+            if let Err(err) = crate::progress::check_deadlines(ctrl.phase_deadline, ctrl.run_deadline) {
+                extra.insert("queries_timeout".into(), json!(format!("{err:#}")));
+                ctx.timed_out_phase = Some("queries".to_string());
+                Ok(false)
+            } else {
+                extra.insert("latency".into(), serde_json::to_value(&lat)?);
+                extra.insert("queries".into(), detail);
+                ctx.completed_phases.push("queries".to_string());
+                Ok(true)
+            }
+        }
+        Err(err) if crate::progress::is_timeout(&err) => {
+            extra.insert("queries_timeout".into(), json!(format!("{err:#}")));
+            ctx.timed_out_phase = Some("queries".to_string());
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn run_maintain_phase(ctx: &mut Ctx, extra: &mut serde_json::Map<String, Value>) -> Result<bool> {
+    let ok = ctx.simple("maintain", |s| s.maintain())?;
+    if !ok {
+        return Ok(false);
+    }
+    extra.insert("feeds_after_retention".into(), ctx.digests()?);
+    if let Err(err) = crate::progress::check_deadlines(None, ctx.opts.run_deadline) {
+        extra.insert("post_maintain_timeout".into(), json!(format!("{err:#}")));
+        ctx.timed_out_phase = Some("maintain".to_string());
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn run_phase(ctx: &mut Ctx, ph_name: &str, extra: &mut serde_json::Map<String, Value>) -> Result<bool> {
+    match ph_name {
+        "import" => ctx.ingest_rev(0, "import"),
+        "build-fresh" => ctx.build_rev(0, BuildMode::Fresh, "build-fresh"),
+        "settle" => {
+            let ok = ctx.simple("settle", |s| s.maintain())?;
+            if ok {
+                extra.insert("feeds_after_import".into(), ctx.digests()?);
+            }
+            Ok(ok)
+        }
+        "queries" => run_queries_phase(ctx, extra),
+        "build-full" => {
+            let first: Vec<BundleSpec> = ctx.w.bundles.iter().take(1).cloned().collect();
+            ctx.build(&first, BuildMode::Full, "build-full")
+        }
+        "retain" => {
+            let bundles = ctx.w.bundles.clone();
+            ctx.simple("retain", |s| s.retain(&bundles, 2))
+        }
+        "maintain" => run_maintain_phase(ctx, extra),
+        other => {
+            if let Some(n) = other.strip_prefix("update-") {
+                let rev: usize = n.parse()?;
+                ctx.ingest_rev(rev, other)
+            } else if let Some(n) = other.strip_prefix("build-") {
+                let rev: usize = n.parse()?;
+                ctx.build_rev(rev, BuildMode::Incremental, other)
+            } else {
+                bail!("unexpected phase {other:?}")
+            }
+        }
+    }
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let layout = args.get("layout")?.to_string();
     let wdir = args.path("workload")?;
@@ -597,86 +679,7 @@ pub fn run(args: &Args) -> Result<()> {
 
     let mut aborted = false;
     for ph_name in &planned {
-        let ok = match ph_name.as_str() {
-            "import" => ctx.ingest_rev(0, "import")?,
-            "build-fresh" => ctx.build_rev(0, BuildMode::Fresh, "build-fresh")?,
-            "settle" => {
-                let ok = ctx.simple("settle", |s| s.maintain())?;
-                if ok {
-                    extra.insert("feeds_after_import".into(), ctx.digests()?);
-                }
-                ok
-            }
-            "queries" => {
-                extra.insert("feeds_final".into(), ctx.digests()?);
-                let ctrl = ctx.opts.control();
-                let _scope = crate::progress::enter(
-                    "queries",
-                    ctrl.phase_deadline,
-                    ctrl.run_deadline,
-                    ctrl.progress_every,
-                );
-                let r = queries(&mut ctx);
-                drop(_scope);
-                match r {
-                    Ok((lat, detail)) => {
-                        if let Err(err) =
-                            crate::progress::check_deadlines(ctrl.phase_deadline, ctrl.run_deadline)
-                        {
-                            extra.insert("queries_timeout".into(), json!(err.to_string()));
-                            ctx.timed_out_phase = Some("queries".to_string());
-                            false
-                        } else {
-                            extra.insert("latency".into(), serde_json::to_value(&lat)?);
-                            extra.insert("queries".into(), detail);
-                            ctx.completed_phases.push("queries".to_string());
-                            true
-                        }
-                    }
-                    Err(err) if crate::progress::is_timeout(&err) => {
-                        extra.insert("queries_timeout".into(), json!(err.to_string()));
-                        ctx.timed_out_phase = Some("queries".to_string());
-                        false
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            "build-full" => {
-                let first: Vec<BundleSpec> = ctx.w.bundles.iter().take(1).cloned().collect();
-                ctx.build(&first, BuildMode::Full, "build-full")?
-            }
-            "retain" => {
-                let bundles = ctx.w.bundles.clone();
-                ctx.simple("retain", |s| s.retain(&bundles, 2))?
-            }
-            "maintain" => {
-                let ok = ctx.simple("maintain", |s| s.maintain())?;
-                if ok {
-                    extra.insert("feeds_after_retention".into(), ctx.digests()?);
-                    if let Err(err) = crate::progress::check_deadlines(None, ctx.opts.run_deadline) {
-                        extra.insert("post_maintain_timeout".into(), json!(format!("{err:#}")));
-                        ctx.timed_out_phase = Some("maintain".to_string());
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                }
-            }
-            other => {
-                if let Some(n) = other.strip_prefix("update-") {
-                    let rev: usize = n.parse()?;
-                    ctx.ingest_rev(rev, other)?
-                } else if let Some(n) = other.strip_prefix("build-") {
-                    let rev: usize = n.parse()?;
-                    ctx.build_rev(rev, BuildMode::Incremental, other)?
-                } else {
-                    bail!("unexpected phase {other:?}");
-                }
-            }
-        };
-        if !ok {
+        if !run_phase(&mut ctx, ph_name, &mut extra)? {
             aborted = true;
             break;
         }

@@ -1968,6 +1968,7 @@ mod tests {
 
     #[test]
     fn only_owned_unlocked_directories_can_be_reused() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-ownership"));
         std::fs::create_dir(&root)?;
         let data = root.join("core.db");
@@ -2000,6 +2001,7 @@ mod tests {
 
     #[test]
     fn maintenance_reports_a_busy_wal_checkpoint() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-checkpoint"));
         let mut store = CoreStore::open(&root, StoreMode::Fresh)?;
         store.c.busy_timeout(Duration::ZERO)?;
@@ -2019,6 +2021,7 @@ mod tests {
 
     #[test]
     fn recovery_checks_paths_and_reports_a_missing_committed_segment() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-damage"));
         let mut store = CoreStore::open(&root, StoreMode::Fresh)?;
         let source = root.join("source.txt");
@@ -2056,6 +2059,7 @@ mod tests {
 
     #[test]
     fn state_reads_leave_build_scratch_for_recovery() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-recovery"));
         std::fs::create_dir(&root)?;
         drop(CoreStore::open(&root, StoreMode::Fresh)?);
