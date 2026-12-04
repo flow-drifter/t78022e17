@@ -174,8 +174,8 @@ function Upstreams({ upstreams, groups }: { upstreams: UpstreamDef[]; groups: Up
       },
     },
     { id: "protocol", header: "Protocol", priority: "detail", from: "sm", sort: (a, b) => (a.protocol ?? "").localeCompare(b.protocol ?? ""), cell: (u) => label(UPSTREAM_PROTOCOL, u.protocol) },
-    { id: "address", header: "Address", priority: "detail", from: "sm", cell: (u) => <Mono>{joinBind(u.ip ?? "", u.port ?? 0)}</Mono> },
-    { id: "tls", header: "TLS name", priority: "detail", from: "lg", cell: (u) => (u.tls_host ? <SafeText mono>{u.tls_host}</SafeText> : <span className="text-muted-foreground">None: not encrypted</span>) },
+    { id: "address", header: "Address", priority: "detail", from: "md", cell: (u) => <Mono>{joinBind(u.ip ?? "", u.port ?? 0)}</Mono> },
+    { id: "tls", header: "TLS name", priority: "detail", from: "xl", cell: (u) => (u.tls_host ? <SafeText mono>{u.tls_host}</SafeText> : <span className="text-muted-foreground">None: not encrypted</span>) },
     { id: "operator", header: "Operator", priority: "detail", from: "lg", cell: (u) => <SafeText>{u.operator ?? ""}</SafeText> },
   ];
   return (

@@ -67,6 +67,26 @@ test("panel tables meet the border while filters, empty states and nested grids 
   await page.close();
 });
 
+test("dense tables fit on either side of the sidebar breakpoint and expose their folded details", async () => {
+  const page = await browser.newPage({ baseURL });
+  for (const [route, name, detail] of [
+    ["/devices", "Seen devices", "MAC addresses"],
+    ["/upstreams", "Upstreams", "TLS name"],
+    ["/safety-checks", "Findings against warn-common", "Block entry"],
+  ]) {
+    await page.goto(route);
+    const table = page.getByRole("table", { name, exact: true });
+    for (const width of [640, 768, 1024]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.ok(await table.evaluate(el => el.getBoundingClientRect().right <= el.closest("section").getBoundingClientRect().right), name + " at " + width);
+      await table.getByRole("button", { name: /^More about / }).first().click();
+      await table.getByText(detail, { exact: true }).filter({ visible: true }).waitFor();
+      await table.getByRole("button", { name: /^Less about / }).first().click();
+    }
+  }
+  await page.close();
+});
+
 test("the profile selector, its popup and History row actions stay within a phone viewport", async () => {
   const page = await browser.newPage({ baseURL, viewport: { width: 320, height: 720 } });
   await page.goto("/new/client");

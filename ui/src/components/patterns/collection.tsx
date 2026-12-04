@@ -162,7 +162,7 @@ export function CollectionTable<R>({
   const hidden = columns.filter((c) => c.priority !== "detail" && c.hiddenBelowSm).length;
   const span = (narrow ? columns.length - details.length - hidden : columns.length) + (selection ? 1 : 0) + (widest ? 1 : 0);
 
-  const endGutter = widest ? END_GUTTER_FROM[widest] : "pe-4";
+  const endGutter = widest ? END_GUTTER_FROM[widest] : "last:pe-4";
 
   return (
     <div data-slot="collection" className={cn("space-y-2", className)}>

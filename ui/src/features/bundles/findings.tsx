@@ -55,10 +55,10 @@ const COLUMNS: Column<SafetyFinding>[] = [
         <StatusText tone="observing">{label(SAFETY_FINDING, x.kind)}: still blocks</StatusText>
       ),
   },
-  { id: "raw", header: "Block entry", priority: "detail", from: "lg", cell: (x) => (x.raw ? <SafeText mono>{x.raw}</SafeText> : <span className="text-muted-foreground">Not stated</span>) },
+  { id: "raw", header: "Block entry", priority: "detail", from: "xl", cell: (x) => (x.raw ? <SafeText mono>{x.raw}</SafeText> : <span className="text-muted-foreground">Not stated</span>) },
   { id: "in", header: "Blocked by", priority: "detail", from: "md", cell: (x) => <Where feed={x.feed} bundle={x.bundle} /> },
   { id: "by", header: "Matched by", priority: "detail", from: "md", cell: (x) => <Where feed={x.by_feed} bundle={x.by_bundle} /> },
-  { id: "since", header: "First found", priority: "detail", from: "lg", sort: (a, b) => a.first_seen.localeCompare(b.first_seen), cell: (x) => <TimeAgo value={x.first_seen} /> },
+  { id: "since", header: "First found", priority: "detail", from: "xl", sort: (a, b) => a.first_seen.localeCompare(b.first_seen), cell: (x) => <TimeAgo value={x.first_seen} /> },
 ];
 
 /** The findings loaded so far, with Load more while core has more. A finding leaves the list by itself once its cause is gone. */
