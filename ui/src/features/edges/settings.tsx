@@ -252,6 +252,31 @@ function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "l
 
 const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form.errors).filter((k) => k === prefix || k.startsWith(`${prefix}.`)).length;
 
+/** Check both interface settings together, then show each picker its own result. */
+function useSettingsInterfaceCheck(id: string, v: EdgeValues, firewallNames: string[], status: EdgeStatusView | undefined, enabled: boolean) {
+  const redirectNames = v.platform === "unifi" && v.redirect ? v["unifi.redirect.interfaces"] : [];
+  const checkable = [firewallNames, redirectNames].filter((names) => names.length <= MAX_INTERFACES_PER_SETTING).flat();
+  const check = useEdgeInterfaceCheck(id, checkable, inventorySignature(status), enabled);
+  const inventory = inventoryOf(status);
+  const checkNames = (names: string[]) => {
+    if (names.length > MAX_INTERFACES_PER_SETTING) return <p className="text-small text-attention-foreground">{TOO_MANY_INTERFACES}</p>;
+    return <SettingsInterfaceCheck check={check} names={names} reportState={inventory.state} />;
+  };
+  return { inventory, checkNames };
+}
+
+function edgeImpact(v: EdgeValues, edge: EdgeView) {
+  const fw = v["firewall.interfaces"];
+  const enforcing = fw.filter((i) => i.mode === "enforce").map((i) => i.name);
+  return [
+    v.key.trim() !== (edge.key ?? "") && "The machine that holds the old key can no longer connect as this edge; the one that holds the new key can.",
+    v.platform !== edge.platform && `The platform changes to ${label(PLATFORM, v.platform)}: ${v.platform === "unifi" ? "the UniFi options apply" : "the UniFi options no longer apply, and the port-53 redirect check is removed"}.`,
+    enforcing.length > 0 && `On ${enforcing.join(", ")} devices whose profile uses the destination firewall can connect only to addresses a DNS answer gave them.`,
+    fw.length === 0 && (edge.firewall?.interfaces ?? []).length > 0 && "The destination firewall is no longer in effect on any network of this edge.",
+    "The edge gets the change with its next configuration; an offline edge follows when it reconnects. This page then shows whether it applied it.",
+  ];
+}
+
 /**
  * An edge's settings: who it is, what its destination firewall covers, and its budgets and
  * limits. Sections for UniFi are shown on UniFi only. Saving is followed to the edge with the
@@ -292,12 +317,8 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
   const unifi = v.platform === "unifi";
   const fw = v["firewall.interfaces"];
   const firewallNames = fw.map((i) => i.name);
-  const redirectNames = unifi && v.redirect ? v["unifi.redirect.interfaces"] : [];
-  const inv = inventoryOf(status);
-  const checkable = [firewallNames, redirectNames].filter((names) => names.length <= MAX_INTERFACES_PER_SETTING).flat();
-  const check = useEdgeInterfaceCheck(id, checkable, inventorySignature(status), active && !statusLoading);
-  const checkNames = (names: string[]) => names.length > MAX_INTERFACES_PER_SETTING ? <p className="text-small text-attention-foreground">{TOO_MANY_INTERFACES}</p> : <SettingsInterfaceCheck check={check} names={names} reportState={inv.state} />;
-  const source: InterfaceSource[] = [{ edge: id, name: edge.name || id, inventory: inv, loading: statusLoading, online: status ? status.online : (edge.status?.online ?? null) }];
+  const { inventory, checkNames } = useSettingsInterfaceCheck(id, v, firewallNames, status, active && !statusLoading);
+  const source: InterfaceSource[] = [{ edge: id, name: edge.name || id, inventory, loading: statusLoading, online: status ? status.online : (edge.status?.online ?? null) }];
   // Names the configuration already uses on this edge: offered while typing, not a report.
   const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
   const known = [...new Set([...mine.flatMap((l) => l.interfaces ?? []), ...fw.map((i) => i.name)])];
@@ -317,7 +338,6 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
       "firewall.interfaces",
       names.map((n) => fw.find((i) => i.name === n) ?? { name: n, mode: "monitor" }),
     );
-  const enforcing = fw.filter((i) => i.mode === "enforce").map((i) => i.name);
   const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"], v.platform);
   const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"], v.platform);
   const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"], v.platform);
@@ -552,15 +572,7 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
           </Field>
         </FormSection>
 
-        <ImpactNote
-          lines={[
-            v.key.trim() !== (edge.key ?? "") && "The machine that holds the old key can no longer connect as this edge; the one that holds the new key can.",
-            v.platform !== edge.platform && `The platform changes to ${label(PLATFORM, v.platform)}: ${unifi ? "the UniFi options apply" : "the UniFi options no longer apply, and the port-53 redirect check is removed"}.`,
-            enforcing.length > 0 && `On ${enforcing.join(", ")} devices whose profile uses the destination firewall can connect only to addresses a DNS answer gave them.`,
-            fw.length === 0 && (edge.firewall?.interfaces ?? []).length > 0 && "The destination firewall is no longer in effect on any network of this edge.",
-            "The edge gets the change with its next configuration; an offline edge follows when it reconnects. This page then shows whether it applied it.",
-          ]}
-        />
+        <ImpactNote lines={edgeImpact(v, edge)} />
       </FormShell>
       <OutcomeNote outcome={out.outcome} onDismiss={out.clear} />
       <ConfirmImpact
