@@ -82,12 +82,20 @@ export function ObjectTabs<T extends string>({
   React.useEffect(() => {
     const strip = list.current;
     const tab = strip?.querySelector<HTMLElement>("[role=tab][aria-selected=true]");
-    if (!strip || !tab || strip.scrollWidth <= strip.clientWidth) return;
-    const box = strip.getBoundingClientRect();
-    const at = tab.getBoundingClientRect();
-    if (at.left < box.left) strip.scrollLeft -= box.left - at.left;
-    else if (at.right > box.right) strip.scrollLeft += at.right - box.right;
-  }, [value]);
+    if (!strip || !tab) return;
+    const reveal = () => {
+      if (strip.scrollWidth <= strip.clientWidth) return;
+      const box = strip.getBoundingClientRect();
+      const at = tab.getBoundingClientRect();
+      if (at.left < box.left) strip.scrollLeft -= box.left - at.left;
+      else if (at.right > box.right) strip.scrollLeft += at.right - box.right;
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    for (const item of strip.querySelectorAll('[role="tab"]')) observer.observe(item);
+    return () => observer.disconnect();
+  }, [value, tabs.length]);
   return (
     <div
       ref={list}
@@ -113,8 +121,8 @@ export function ObjectTabs<T extends string>({
             tabIndex={selected ? 0 : -1}
             className={cn(
               "inline-flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 py-1.5 text-body whitespace-nowrap transition-colors max-sm:px-2.5",
-              t.groupStart && "ms-2 border-s border-s-border ps-4",
               selected ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
+              t.groupStart && "ms-2 border-s border-s-border ps-4",
             )}
           >
             {t.label}

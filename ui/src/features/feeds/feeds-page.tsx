@@ -18,7 +18,7 @@ import type { BundleDef, FeedDef, FeedStatus } from "@/api/types";
 import { formatNumber } from "@/lib/format";
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FEED_LIST_VIEWS } from "@/features/lists/search";
+import { FEED_LIST_VIEWS, feedListView } from "@/features/lists/search";
 import { FEED_STATE, bundlesOf, feedState, sum, type FeedState } from "./data";
 
 type Row = FeedDef & { st?: FeedStatus; state: FeedState | null; bundles: BundleDef[] | null };
@@ -127,13 +127,7 @@ function columns(reading: boolean): Column<Row>[] {
   ];
 }
 
-const FILTERS = [
-  { value: "all", label: "All feeds" },
-  { value: "attention", label: "Needing attention" },
-  { value: "unused", label: "In no bundle" },
-  { value: "manual", label: "Manual lists" },
-  { value: "provider", label: "From a provider" },
-];
+const FILTERS = [{ value: "all", label: "All feeds" }, ...FEED_LIST_VIEWS];
 
 export function FeedsPage() {
   const feeds = useEntities("feeds");
@@ -142,7 +136,16 @@ export function FeedsPage() {
   const search = useSearch({ from: "/feeds" });
   const navigate = useNavigate({ from: "/feeds" });
   const text = search.q ?? "";
+  const setText = (value: string) => void navigate({
+    search: prev => ({ ...prev, q: value || undefined }),
+    replace: true,
+    resetScroll: false,
+  });
   const filter = search.show ?? "all";
+  const setFilter = (value: string | null) => void navigate({
+    search: prev => ({ ...prev, show: feedListView(value) }),
+    resetScroll: false,
+  });
   const byId = React.useMemo(() => new Map((statuses.data ?? []).map((s) => [s.feed, s])), [statuses.data]);
   const rows: Row[] = (feeds.data ?? []).map((f) => {
     const st = byId.get(f.id ?? "");
@@ -190,17 +193,11 @@ export function FeedsPage() {
         <div className="flex flex-wrap items-end gap-2 pb-3" role="search" aria-label="Filter feeds">
           <label className="flex min-w-0 flex-col gap-1 text-small text-muted-foreground">
             Name, id or provider
-            <Input value={text} maxLength={512} onChange={(e) => {
-              const q = e.target.value || undefined;
-              void navigate({ search: prev => ({ ...prev, q }), replace: true, resetScroll: false });
-            }} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
+            <Input value={text} maxLength={512} onChange={e => setText(e.target.value)} placeholder="hagezi" className="h-9 w-64 max-w-full" aria-label="Filter feeds by name, id or provider" />
           </label>
           <label className="flex flex-col gap-1 text-small text-muted-foreground">
             Show
-            <IdSelect aria-label="Which feeds to show" value={filter} onChange={v => void navigate({
-              search: prev => ({ ...prev, show: FEED_LIST_VIEWS.find(view => view === v) }),
-              resetScroll: false,
-            })} options={FILTERS} className="h-9 w-52" />
+            <IdSelect aria-label="Which feeds to show" value={filter} onChange={setFilter} options={FILTERS} className="h-9 w-52" />
           </label>
           <span className="pb-2 text-small text-muted-foreground" role="status">
             {feeds.data ? (shown.length === rows.length ? `${formatNumber(rows.length)} feeds` : `${formatNumber(shown.length)} of ${formatNumber(rows.length)} feeds`) : ""}
