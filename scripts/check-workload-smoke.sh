@@ -1,5 +1,5 @@
 #!/bin/sh
-# Live HTTP smoke test: exercise tools/workload's Core client against a built picket-core binary.
+# Exercise the workload Core client against a built picket-core binary over HTTP.
 set -eu
 
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
