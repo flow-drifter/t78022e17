@@ -4,6 +4,7 @@
 // names the secret; an export can be downloaded and restored; the password can be changed.
 // Charts of core's own resources get plausible values, so limits and headroom have something to
 // show. Nothing here pretends a change it does not make: what it cannot do is refused.
+import type { components } from "../src/api/schema";
 import type { SecretView } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 
@@ -18,6 +19,29 @@ const ok = (body: unknown): Answer => ({ status: 200, body });
 const done: Answer = { status: 204, body: undefined };
 const refuse = (status: number, code: string, message: string, issues?: unknown[]): Answer => ({ status, body: { error: { code, message, ...(issues ? { issues } : {}) } } });
 const page = <T>(items: T[]) => ({ items, next_cursor: null });
+
+const QUEUE_WINDOWS = new Map([["1h", 3600], ["6h", 21600], ["24h", 86400], ["72h", 259200]]);
+
+function queues(window: string, id?: string): Answer {
+  const seconds = QUEUE_WINDOWS.get(window);
+  if (seconds === undefined) return refuse(400, "bad_request", "window is 1h, 6h, 24h or 72h");
+  const dropped = { window_s: seconds, by_reason: {} };
+  const rows: components["schemas"]["QueueRow"][] = [
+    { id: "lookup", name: "Async lookups", lane: "light", ready: 0, delayed: 0, in_flight: 0, oldest_ready_s: null, status: { state: "idle" }, dropped },
+    { id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1, oldest_ready_s: null, status: { state: "running" }, dropped },
+  ];
+  if (id === undefined) return ok(rows);
+  const row = rows.find(queue => queue.id === id);
+  if (!row) return refuse(404, "not_found", "no such queue");
+  const detail: components["schemas"]["QueueDetail"] = {
+    ...row, retries: 0, next_retry: null, wait_ms: 5, run_ms: 30,
+    heavy: id === "heavy" ? {
+      running: { kind: "bundle_build", name: "Bundle builds and compaction", target: "block-common", priority: 1, base_priority: 1, phase: "Build bundle", completed_steps: 2, wait_ms: 5 },
+      waiting: [], waiting_total: 0,
+    } : null,
+  };
+  return ok(detail);
+}
 
 const MIB = 1024 * 1024;
 
@@ -205,6 +229,7 @@ export function withSystem(inner: Inner): Inner {
     };
 
     if (method === "GET") {
+      if (seg[0] === "queues" && seg.length <= 2) return queues(q.get("window") ?? "24h", seg[1]);
       if (path === "/secrets") {
         const items = st.secrets.map((secret): SecretView => ({
           ...secret,

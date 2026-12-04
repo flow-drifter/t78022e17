@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 export interface ObjectTab<T extends string> {
   id: T;
   label: string;
+  groupStart?: boolean;
   /**
    * A figure beside the label: how many are inside. Null: not read yet (shown as nothing). A count
    * that is not exact says so: `atLeast` when the read behind it stopped at its bound, `unknown`
@@ -108,10 +109,11 @@ export function ObjectTabs<T extends string>({
             role="tab"
             id={`tab-${t.id}`}
             aria-selected={selected}
-            aria-controls={`tabpanel-${t.id}`}
+            aria-controls={selected ? `tabpanel-${t.id}` : undefined}
             tabIndex={selected ? 0 : -1}
             className={cn(
               "inline-flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 py-1.5 text-body whitespace-nowrap transition-colors max-sm:px-2.5",
+              t.groupStart && "ms-2 border-s border-s-border ps-4",
               selected ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >

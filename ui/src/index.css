@@ -249,6 +249,11 @@
 }
 
 @layer components {
+  .collection-frame td a:not([data-slot="button"]) {
+    text-decoration-line: underline;
+    text-underline-offset: 2px;
+  }
+
   .collection-frame {
     @apply rounded-lg border bg-card;
   }

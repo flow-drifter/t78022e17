@@ -44,7 +44,7 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
             <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} className="font-medium underline underline-offset-2">
               <SafeText>{p.name || p.id}</SafeText>
             </Link>
-            {known?.defaultProfile === p.id && <StatusBadge tone="info">Default profile</StatusBadge>}
+            {known?.defaultProfile === p.id && <StatusBadge tone="info" className="max-sm:max-w-full max-sm:whitespace-normal">Default profile</StatusBadge>}
             {p.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
@@ -95,12 +95,13 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
     {
       id: "copy",
       header: "Duplicate",
+      className: "max-sm:w-14",
       headerHidden: true,
       priority: "action",
       cell: (p) => (
         <Button asChild variant="ghost" size="sm">
           <Link to="/new/profile" search={{ from: p.id ?? "" }} aria-label={`Duplicate ${escapeControl(p.name || p.id || "")}`}>
-            <CopyIcon /> Duplicate
+            <CopyIcon /> <span className="max-sm:sr-only">Duplicate</span>
           </Link>
         </Button>
       ),

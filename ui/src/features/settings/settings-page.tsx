@@ -13,7 +13,7 @@ import { ErrorState, RefetchError } from "@/components/patterns/states";
 import { Mono } from "@/components/patterns/text";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { cn } from "@/lib/utils";
+import { ObjectTabs } from "@/components/patterns/tabs";
 import { BackupTab } from "./backup";
 import { APPLIES_TEXT, FORM_TABS, LABELS, OLD_TABS, SETTING, SETTINGS_TABS, appliesLater, validate, type SettingsTab } from "./model";
 import { PasswordTab } from "./password";
@@ -45,46 +45,13 @@ function useSettingsTab(): { tab: SettingsTab; moved: "/lan-ca" | "/secrets" | "
  * act on their own after a divider. A tab holding unsaved changes or problems says so in words.
  */
 function SettingsTabs({ value, marks }: { value: SettingsTab; marks: Partial<Record<SettingsTab, string>> }) {
-  const list = React.useRef<HTMLDivElement>(null);
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-    if (!step && e.key !== "Home" && e.key !== "End") return;
-    const items = Array.from(list.current?.querySelectorAll<HTMLElement>("[role=tab]") ?? []);
-    const at = items.indexOf(document.activeElement as HTMLElement);
-    const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : (at + step + items.length) % items.length;
-    e.preventDefault();
-    items[next]?.focus();
-    items[next]?.click();
-  };
-  const ordered = [...SETTINGS_TABS.filter((t) => !OWN_TABS.includes(t.id)), ...SETTINGS_TABS.filter((t) => OWN_TABS.includes(t.id))];
-  return (
-    <div ref={list} role="tablist" aria-label="Settings" onKeyDown={onKeyDown} className="flex flex-nowrap gap-1 overflow-x-auto border-b" data-slot="object-tabs">
-      {ordered.map((t) => {
-        const selected = t.id === value;
-        return (
-          <React.Fragment key={t.id}>
-            {t.id === OWN_TABS[0] && <span role="presentation" aria-hidden className="mx-2 my-1.5 shrink-0 border-l" />}
-            <Link
-              to="."
-              search={((prev: Record<string, unknown>) => ({ ...prev, tab: t.id === SETTINGS_TABS[0].id ? undefined : t.id })) as never}
-              role="tab"
-              id={`tab-${t.id}`}
-              aria-selected={selected}
-              // Only the open tab's panel is in the page: a tab names the panel it controls while it is open.
-              aria-controls={selected ? `tabpanel-${t.id}` : undefined}
-              tabIndex={selected ? 0 : -1}
-              className={cn(
-                "-mb-px inline-flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 py-1.5 text-body whitespace-nowrap transition-colors",
-                selected ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {marks[t.id] ? `${t.label} · ${marks[t.id]}` : t.label}
-            </Link>
-          </React.Fragment>
-        );
-      })}
-    </div>
-  );
+  const ordered = [...SETTINGS_TABS.filter(t => !OWN_TABS.includes(t.id)), ...SETTINGS_TABS.filter(t => OWN_TABS.includes(t.id))];
+  const tabs = ordered.map(t => ({
+    id: t.id,
+    label: marks[t.id] ? `${t.label} · ${marks[t.id]}` : t.label,
+    groupStart: t.id === OWN_TABS[0],
+  }));
+  return <ObjectTabs tabs={tabs} value={value} label="Settings" />;
 }
 
 function IdentityTab({ view }: { view: SettingsView | undefined }) {

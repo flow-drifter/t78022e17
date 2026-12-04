@@ -27,7 +27,7 @@ const TABS = [
 
 function AddEdge() {
   return (
-    <Button asChild size="sm">
+    <Button asChild>
       <Link to="/new/edge">
         <PlusIcon /> Add edge
       </Link>
@@ -165,7 +165,7 @@ function Waiting({ pending }: { pending: PendingEdge[] }) {
       priority: "action",
       cell: (p) => (
         <span className="flex flex-wrap justify-end gap-2">
-          <Button asChild size="sm">
+          <Button asChild size="sm" className="max-sm:h-auto max-sm:max-w-full max-sm:py-1 max-sm:whitespace-normal">
             <Link to="/new/edge" search={{ pending: p.key_path }}>
               Review and approve
             </Link>

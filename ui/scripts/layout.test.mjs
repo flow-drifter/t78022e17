@@ -244,3 +244,103 @@ test("a long edge name fits the page header and the expanded Query Log filter gr
   assert.ok(await edge.evaluate(el => el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right));
   await page.close();
 });
+
+test("feed collection filters survive reload and clearing restores the unfiltered URL", async () => {
+  const page = await browser.newPage({ baseURL });
+  for (const [path, name] of [
+    ["/feeds", "Filter feeds by name, id or provider"],
+    ["/feed-providers", "Filter providers by name, id, module or URL"],
+  ]) {
+    await page.goto(path);
+    const input = page.getByRole("textbox", { name });
+    await input.pressSequentially("hagezi");
+    await page.waitForURL(url => url.searchParams.get("q") === "hagezi");
+    await page.reload();
+    assert.equal(await input.inputValue(), "hagezi");
+    await input.fill("");
+    await page.waitForURL(url => !url.searchParams.has("q"));
+  }
+  await page.goto("/feeds?show=manual");
+  const show = page.getByRole("combobox", { name: "Which feeds to show" });
+  assert.equal(await show.innerText(), "Manual lists");
+  await show.click();
+  await page.getByRole("option", { name: "All feeds" }).click();
+  await page.waitForURL(url => !url.searchParams.has("show"));
+  await page.close();
+});
+
+test("desktop object links, numeric columns and primary actions use the same presentation", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
+  for (const [path, tableName] of [["/feeds", "Feeds"], ["/bundles/block-common", "Bundle feeds"]]) {
+    await page.goto(path);
+    const table = page.getByRole("table", { name: tableName, exact: true });
+    const link = table.getByRole("link", { name: "Manual block", exact: true });
+    assert.equal(await link.evaluate(el => getComputedStyle(el).textDecorationLine), "underline");
+    const heading = table.getByRole("columnheader", { name: "Entries", exact: true });
+    assert.equal(await heading.evaluate(el => getComputedStyle(el.closest("table").tBodies[0].rows[0].cells[el.cellIndex]).textAlign), "right");
+  }
+  for (const [path, name] of [["/edges", "Add edge"], ["/listeners", "New listener"], ["/profiles", "New profile"]]) {
+    await page.goto(path);
+    const action = page.locator("main header").getByRole("link", { name, exact: true });
+    assert.equal((await action.boundingBox()).height, 36, name);
+  }
+  for (const [path, title] of [
+    ["/devices/emma-tablet", "Decisions over time"],
+    ["/profiles/default/trials/block-social-trial", "Would have blocked over time"],
+  ]) {
+    await page.goto(path);
+    const heading = page.getByRole("heading", { name: title, exact: true });
+    assert.deepEqual(await heading.evaluate(el => {
+      const frame = el.closest("section"), header = el.getBoundingClientRect(), panel = frame.getBoundingClientRect();
+      const css = getComputedStyle(frame);
+      return [header.left - panel.left, header.top - panel.top, css.borderRadius, css.boxShadow];
+    }), [17, 15, "8px", "none"], title);
+  }
+  await page.close();
+});
+
+test("linked Settings tabs stay visible and the source-address choice labels both modes", async () => {
+  const page = await browser.newPage({ baseURL });
+  for (const width of [1024, 390]) {
+    await page.setViewportSize({ width, height: 850 });
+    await page.goto("/settings?tab=export");
+    await page.getByRole("heading", { name: "Export configuration", exact: true }).waitFor();
+    const active = page.getByRole("tab", { selected: true });
+    assert.equal(await active.innerText(), "Backup and restore");
+    assert.ok(await active.evaluate(el => {
+      const tab = el.getBoundingClientRect(), list = el.parentElement.getBoundingClientRect();
+      return tab.left >= list.left - 1 && tab.right <= list.right + 1;
+    }), "selected tab at " + width);
+  }
+  await page.goto("/settings?tab=dnssec");
+  const mode = page.getByRole("combobox", { name: "Addresses core's lookups come from", exact: true });
+  assert.ok(await mode.getAttribute("aria-describedby"));
+  await mode.click();
+  await page.getByRole("option", { name: "These addresses", exact: true }).click();
+  await page.getByRole("textbox", { name: "Source addresses", exact: true }).fill("192.0.2.10");
+  await page.close();
+});
+
+test("phone actions, badges and provider timestamps stay in their own table cells", async () => {
+  const page = await browser.newPage({ baseURL });
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const [path, name, selector] of [
+      ["/edges?tab=waiting", "Keys waiting for approval", "td a"],
+      ["/profiles", "Profiles", 'td [data-tone], td a[aria-label^="Duplicate"]'],
+      ["/feed-providers/hagezi?tab=activity", "Provider checks", "td:first-child > span"],
+    ]) {
+      await page.goto(path);
+      const targets = page.getByRole("table", { name, exact: true }).locator(selector);
+      await targets.first().waitFor();
+      const overflow = await targets.evaluateAll(els => els.filter(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const cell = el.closest("td").getBoundingClientRect();
+        return [...range.getClientRects(), ...el.getClientRects()].some(r => r.width > 1 && (r.left < cell.left - 1 || r.right > cell.right + 1));
+      }).map(el => el.textContent));
+      assert.deepEqual(overflow, [], name + " at " + width);
+    }
+  }
+  await page.close();
+});
