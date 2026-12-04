@@ -34,18 +34,27 @@ def fmt_stats(st: dict) -> str:
 def load_report(raw: str) -> tuple[str, dict]:
     if raw == "-":
         return "<stdin>", json.load(sys.stdin)
+    any_allowed = False
     cwd_base = Path.cwd().resolve()
     cwd_target = (cwd_base / raw).resolve()
     if cwd_target.is_relative_to(cwd_base):
-        return cwd_target.name, json.loads(cwd_target.read_text(encoding="utf-8"))
+        any_allowed = True
+        if cwd_target.is_file():
+            return cwd_target.name, json.loads(cwd_target.read_text(encoding="utf-8"))
     script_base = Path(__file__).resolve().parent
     script_target = (script_base / raw).resolve()
     if script_target.is_relative_to(script_base):
-        return script_target.name, json.loads(script_target.read_text(encoding="utf-8"))
+        any_allowed = True
+        if script_target.is_file():
+            return script_target.name, json.loads(script_target.read_text(encoding="utf-8"))
     tmp_base = Path(tempfile.gettempdir()).resolve()
     tmp_target = (tmp_base / raw).resolve()
     if tmp_target.is_relative_to(tmp_base):
-        return tmp_target.name, json.loads(tmp_target.read_text(encoding="utf-8"))
+        any_allowed = True
+        if tmp_target.is_file():
+            return tmp_target.name, json.loads(tmp_target.read_text(encoding="utf-8"))
+    if any_allowed:
+        raise FileNotFoundError(raw)
     raise ValueError(
         f"refusing path outside working, script, or temp directory: {raw}"
     )

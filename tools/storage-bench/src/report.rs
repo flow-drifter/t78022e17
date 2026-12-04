@@ -1,7 +1,7 @@
 //! Reads result files, checks that the layouts gave the same answers, and prints the comparison
 //! as Markdown tables (a value is the median of the repeats; the range follows when it differs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -135,72 +135,106 @@ fn answers(r: &Value) -> serde_json::Map<String, Value> {
     obj
 }
 
-/// Reports that are unsupported (`prod-build`), did not complete every phase (timed out, stopped
-/// early, or contain a non-completed phase), or are incomplete legacy reports (missing
-/// `feeds_final` / `maintain`).
-fn incomplete_reports(runs: &[&Value]) -> Vec<(String, String)> {
+fn phase_names(run: &Value) -> BTreeSet<&str> {
+    run["phases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str())
+        .collect()
+}
+
+fn check_single_report(run: &Value) -> Option<(String, String)> {
+    if run.get("kind").and_then(Value::as_str) == Some("prod-build")
+        || run.get("layout").and_then(Value::as_str).is_none()
+    {
+        let kind = run
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        return Some((
+            kind,
+            "unsupported report kind for layout compare (expected adapter run report)".to_string(),
+        ));
+    }
+    let layout = run["layout"].as_str().unwrap_or("?").to_string();
+    if let Some(st) = run.get("status").and_then(Value::as_str)
+        && st != "completed"
+    {
+        let phase_note = run
+            .get("timed_out_phase")
+            .and_then(Value::as_str)
+            .map(|p| format!(" (timed_out_phase={p})"))
+            .unwrap_or_default();
+        return Some((layout, format!("status={st}{phase_note}")));
+    }
+    // Every comparable report (legacy or modern) must include full-run evidence: `feeds_final`,
+    // final query digests, a build phase, and the final `maintain` phase.
+    let has_final = run.get("extra").and_then(|e| e.get("feeds_final")).is_some();
+    let has_queries = run
+        .get("extra")
+        .and_then(|e| e.get("queries"))
+        .and_then(Value::as_object)
+        .is_some_and(|q| !q.is_empty());
+    let names = phase_names(run);
+    if !has_final || !has_queries || !names.contains("build-fresh") || !names.contains("maintain") {
+        return Some((
+            layout,
+            "incomplete report (missing feeds_final, queries, build-fresh, or maintain phase)".to_string(),
+        ));
+    }
+    if let Some(bad) = run["phases"].as_array().and_then(|ps| {
+        ps.iter().find(|p| {
+            p.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != "completed")
+        })
+    }) {
+        let pname = bad["name"].as_str().unwrap_or("?");
+        let pst = bad["status"].as_str().unwrap_or("?");
+        return Some((layout, format!("phase {pname} has status={pst}")));
+    }
+    None
+}
+
+fn missing_peer_phases(runs: &[&Value]) -> Vec<(String, String)> {
+    let mut expected = BTreeSet::new();
+    for &run in runs {
+        expected.extend(phase_names(run));
+    }
     let mut out = Vec::new();
     for &run in runs {
-        if run.get("kind").and_then(Value::as_str) == Some("prod-build")
-            || run.get("layout").and_then(Value::as_str).is_none()
-        {
-            let kind = run
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            out.push((
-                kind,
-                "unsupported report kind for layout compare (expected adapter run report)".to_string(),
-            ));
-            continue;
-        }
-        let layout = run["layout"].as_str().unwrap_or("?").to_string();
-        if let Some(st) = run.get("status").and_then(Value::as_str)
-            && st != "completed"
-        {
-            let phase_note = run
-                .get("timed_out_phase")
-                .and_then(Value::as_str)
-                .map(|p| format!(" (timed_out_phase={p})"))
-                .unwrap_or_default();
-            out.push((layout, format!("status={st}{phase_note}")));
-            continue;
-        }
-        // Every comparable report (legacy or modern) must include full-run evidence: `feeds_final`,
-        // final query digests, a build phase, and the final `maintain` phase.
-        let has_final = run.get("extra").and_then(|e| e.get("feeds_final")).is_some();
-        let has_queries = run
-            .get("extra")
-            .and_then(|e| e.get("queries"))
-            .and_then(Value::as_object)
-            .is_some_and(|q| !q.is_empty());
-        let has_build = run["phases"]
-            .as_array()
-            .is_some_and(|ps| ps.iter().any(|p| p["name"].as_str() == Some("build-fresh")));
-        let has_maintain = run["phases"]
-            .as_array()
-            .is_some_and(|ps| ps.iter().any(|p| p["name"].as_str() == Some("maintain")));
-        if !has_final || !has_queries || !has_build || !has_maintain {
+        let have = phase_names(run);
+        let missing: Vec<&str> = expected.difference(&have).copied().collect();
+        if !missing.is_empty() {
+            let layout = run["layout"].as_str().unwrap_or("?").to_string();
             out.push((
                 layout,
-                "incomplete report (missing feeds_final, queries, build-fresh, or maintain phase)"
-                    .to_string(),
+                format!(
+                    "missing phase(s) present in peer report(s): {}",
+                    missing.join(", ")
+                ),
             ));
-            continue;
-        }
-        if let Some(phases) = run["phases"].as_array()
-            && let Some(bad) = phases.iter().find(|p| {
-                p.get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s != "completed")
-            })
-        {
-            let pname = bad["name"].as_str().unwrap_or("?");
-            let pst = bad["status"].as_str().unwrap_or("?");
-            out.push((layout, format!("phase {pname} has status={pst}")));
         }
     }
+    out
+}
+
+/// Reports that are unsupported (`prod-build`), did not complete every phase (timed out, stopped
+/// early, or contain a non-completed phase), are incomplete legacy reports (missing
+/// `feeds_final` / `maintain`), or omit phases present in peer reports for the same workload.
+fn incomplete_reports(runs: &[&Value]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut valid = Vec::new();
+    for &run in runs {
+        if let Some(err) = check_single_report(run) {
+            out.push(err);
+        } else {
+            valid.push(run);
+        }
+    }
+    out.extend(missing_peer_phases(&valid));
     out
 }
 
@@ -657,13 +691,28 @@ mod tests {
         });
         assert_eq!(incomplete_reports(&[&modern, &stopped]).len(), 1);
 
-        let phase_bad = json!({
-            "layout": "core",
-            "status": "completed",
-            "phases": [{"name": "build-2", "status": "timed_out"}],
-            "extra": {"queries": {"answers_blake3": "x"}}
-        });
-        assert_eq!(incomplete_reports(&[&phase_bad]).len(), 1);
+        let mut phase_bad = modern.clone();
+        phase_bad["phases"][1]["status"] = json!("timed_out");
+        let phase_bad_errs = incomplete_reports(&[&phase_bad]);
+        assert_eq!(phase_bad_errs.len(), 1);
+        assert!(
+            phase_bad_errs[0].1.contains("build-fresh") && phase_bad_errs[0].1.contains("timed_out"),
+            "expected per-phase status error, got {:?}",
+            phase_bad_errs[0]
+        );
+
+        let mut with_extra_phase = modern.clone();
+        with_extra_phase["phases"].as_array_mut().unwrap().insert(
+            2,
+            json!({"name": "build-2", "status": "completed", "elapsed_ms": 9}),
+        );
+        let missing_peer = incomplete_reports(&[&with_extra_phase, &modern]);
+        assert_eq!(missing_peer.len(), 1);
+        assert!(
+            missing_peer[0].1.contains("build-2"),
+            "expected missing peer phase diagnostic, got {:?}",
+            missing_peer[0]
+        );
 
         // Rejects `prod-build` reports (even with conflicting digests/full_parity).
         let prod_a = json!({

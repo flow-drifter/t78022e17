@@ -565,15 +565,41 @@ fn run_queries_phase(ctx: &mut Ctx, extra: &mut serde_json::Map<String, Value>) 
     }
 }
 
-fn run_maintain_phase(ctx: &mut Ctx, extra: &mut serde_json::Map<String, Value>) -> Result<bool> {
-    let ok = ctx.simple("maintain", |s| s.maintain())?;
+fn mark_post_digest_timeout(
+    ctx: &mut Ctx,
+    phase_name: &str,
+    extra: &mut serde_json::Map<String, Value>,
+    extra_key: &str,
+    err: &anyhow::Error,
+) {
+    let reason = format!("{err:#}");
+    extra.insert(extra_key.into(), json!(&reason));
+    if ctx.completed_phases.last().map(String::as_str) == Some(phase_name) {
+        ctx.completed_phases.pop();
+    }
+    if let Some(ph) = ctx.phases.last_mut().filter(|p| p.name == phase_name) {
+        ph.status = "timed_out".to_string();
+        if let Some(obj) = ph.detail.as_object_mut() {
+            obj.insert("timeout_reason".to_string(), json!(&reason));
+        }
+    }
+    ctx.timed_out_phase = Some(phase_name.to_string());
+}
+
+fn run_maintain_phase(
+    ctx: &mut Ctx,
+    phase_name: &str,
+    digest_key: &str,
+    timeout_key: &str,
+    extra: &mut serde_json::Map<String, Value>,
+) -> Result<bool> {
+    let ok = ctx.simple(phase_name, |s| s.maintain())?;
     if !ok {
         return Ok(false);
     }
-    extra.insert("feeds_after_retention".into(), ctx.digests()?);
+    extra.insert(digest_key.into(), ctx.digests()?);
     if let Err(err) = crate::progress::check_deadlines(None, ctx.opts.run_deadline) {
-        extra.insert("post_maintain_timeout".into(), json!(format!("{err:#}")));
-        ctx.timed_out_phase = Some("maintain".to_string());
+        mark_post_digest_timeout(ctx, phase_name, extra, timeout_key, &err);
         return Ok(false);
     }
     Ok(true)
@@ -583,13 +609,7 @@ fn run_phase(ctx: &mut Ctx, ph_name: &str, extra: &mut serde_json::Map<String, V
     match ph_name {
         "import" => ctx.ingest_rev(0, "import"),
         "build-fresh" => ctx.build_rev(0, BuildMode::Fresh, "build-fresh"),
-        "settle" => {
-            let ok = ctx.simple("settle", |s| s.maintain())?;
-            if ok {
-                extra.insert("feeds_after_import".into(), ctx.digests()?);
-            }
-            Ok(ok)
-        }
+        "settle" => run_maintain_phase(ctx, "settle", "feeds_after_import", "post_settle_timeout", extra),
         "queries" => run_queries_phase(ctx, extra),
         "build-full" => {
             let first: Vec<BundleSpec> = ctx.w.bundles.iter().take(1).cloned().collect();
@@ -599,7 +619,13 @@ fn run_phase(ctx: &mut Ctx, ph_name: &str, extra: &mut serde_json::Map<String, V
             let bundles = ctx.w.bundles.clone();
             ctx.simple("retain", |s| s.retain(&bundles, 2))
         }
-        "maintain" => run_maintain_phase(ctx, extra),
+        "maintain" => run_maintain_phase(
+            ctx,
+            "maintain",
+            "feeds_after_retention",
+            "post_maintain_timeout",
+            extra,
+        ),
         other => {
             if let Some(n) = other.strip_prefix("update-") {
                 let rev: usize = n.parse()?;

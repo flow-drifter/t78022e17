@@ -64,7 +64,7 @@ use super::source::View;
 use super::spec::{self, Runs, Spec};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::{BundlePurpose, Model};
-use crate::entries::seg::OrderedEntries;
+use crate::entries::seg::{NUMERIC_PREPARE_PER_STEP, OrderedEntries};
 use crate::entries::{self, Entries, EntrySource, KeyCursor, KeyFilter};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
 use crate::state::SharedState;
@@ -1579,6 +1579,12 @@ pub struct RecheckJob {
     keyed_src: Option<OrderedEntries>,
 }
 
+type KeyedBatchResult = (
+    Vec<WarnOp>,
+    Option<(String, Option<String>)>,
+    Option<OrderedEntries>,
+);
+
 impl RecheckJob {
     pub fn new(state: SharedState, by: Option<String>) -> Self {
         let target = match &by {
@@ -1642,6 +1648,59 @@ impl RecheckJob {
             }
         } else {
             RStage::Resolve { m, cursor: 0 }
+        }
+    }
+
+    fn recheck_keyed_batch(
+        c: &Connection,
+        view: &View<'_>,
+        block: &str,
+        matcher: &Matcher,
+        warn: &BTreeMap<String, BTreeSet<String>>,
+        mut ordered: Option<OrderedEntries>,
+        (mut after, mut below): (String, Option<String>),
+    ) -> Result<KeyedBatchResult> {
+        let mut ops = Vec::new();
+        let mut checked = 0usize;
+        loop {
+            if checked >= KEYS_PER_STEP {
+                return Ok((ops, Some((after, below)), ordered));
+            }
+            if let Some(cursor) = below.take() {
+                let ord = match ordered.as_mut() {
+                    Some(o) => o,
+                    None => ordered.insert(view.open_ordered()?),
+                };
+                let hi = format!("{after}/");
+                let ip_mask = view.ip_mask();
+                if OrderedEntries::needs_numeric_index(&hi, &ip_mask)
+                    && !ord.prepare_numeric_step(&ip_mask, NUMERIC_PREPARE_PER_STEP)?
+                {
+                    return Ok((ops, Some((after, Some(cursor))), ordered));
+                }
+                // Every descendant of a subdomain rule, a page at a time (CP9).
+                let (page, next) =
+                    super::source::descendants_page_ordered(ord, view, &after, &cursor, KEYS_PER_STEP)?;
+                for d in &page {
+                    check_key_one_ordered(c, ord, view, block, matcher, warn, d, &mut ops)?;
+                }
+                checked += page.len();
+                below = next;
+                continue;
+            }
+            let Some((k, f)) = matcher.keyed_after(&after) else {
+                return Ok((ops, None, ordered));
+            };
+            let ord = match ordered.as_mut() {
+                Some(o) => o,
+                None => ordered.insert(view.open_ordered()?),
+            };
+            check_key_one_ordered(c, ord, view, block, matcher, warn, k, &mut ops)?;
+            checked += 1;
+            after = k.clone();
+            if !f.subs().is_empty() {
+                below = Some(String::new());
+            }
         }
     }
 
@@ -1743,51 +1802,16 @@ impl RecheckJob {
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
-                        let mut ordered = ordered_in;
                         let (warn, _) = concerned(&model, &block);
-                        let mut ops = Vec::new();
-                        let mut checked = 0usize;
-                        let (mut after, mut below) = (after, below);
-                        loop {
-                            if checked >= KEYS_PER_STEP {
-                                return Ok::<_, anyhow::Error>((ops, Some((after, below)), ordered));
-                            }
-                            if let Some(cursor) = below.take() {
-                                let ord = match ordered.as_mut() {
-                                    Some(o) => o,
-                                    None => ordered.insert(view.open_ordered()?),
-                                };
-                                // Every descendant of a subdomain rule, a page at a time (CP9).
-                                let (page, next) = super::source::descendants_page_ordered(
-                                    ord,
-                                    &view,
-                                    &after,
-                                    &cursor,
-                                    KEYS_PER_STEP,
-                                )?;
-                                for d in &page {
-                                    check_key_one_ordered(
-                                        c, ord, &view, &block, &matcher, &warn, d, &mut ops,
-                                    )?;
-                                }
-                                checked += page.len();
-                                below = next;
-                                continue;
-                            }
-                            let Some((k, f)) = matcher.keyed_after(&after) else {
-                                return Ok((ops, None, ordered));
-                            };
-                            let ord = match ordered.as_mut() {
-                                Some(o) => o,
-                                None => ordered.insert(view.open_ordered()?),
-                            };
-                            check_key_one_ordered(c, ord, &view, &block, &matcher, &warn, k, &mut ops)?;
-                            checked += 1;
-                            after = k.clone();
-                            if !f.subs().is_empty() {
-                                below = Some(String::new());
-                            }
-                        }
+                        Self::recheck_keyed_batch(
+                            c,
+                            &view,
+                            &block,
+                            &matcher,
+                            &warn,
+                            ordered_in,
+                            (after, below),
+                        )
                     })
                     .await?;
                 apply_ops(

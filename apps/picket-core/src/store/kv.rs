@@ -810,6 +810,20 @@ impl KvFile {
         self.index.partition_point(|b| &*b.first <= key).checked_sub(1)
     }
 
+    /// Point lookup for `key` starting at the block index after the caller has already checked
+    /// the key filter (avoids redundant filter probes and counter increments).
+    pub fn get_after_filter(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+        let Some(n) = self.block_of(key) else {
+            return Ok(None);
+        };
+        let b = self.block(n, true)?;
+        let i = b.lower_bound(key);
+        if i < b.len() && b.key(i) == key {
+            return Ok(Some(b.value(i).map(<[u8]>::to_vec)));
+        }
+        Ok(None)
+    }
+
     /// What the file says of `key` with precomputed filter hash `hash`: `None` when it has no
     /// record of it, `Some(None)` for a tombstone, else its value.
     pub fn get_hashed(&self, key: &[u8], hash: u64) -> Result<Option<Option<Vec<u8>>>> {
@@ -821,15 +835,7 @@ impl KvFile {
             return Ok(None);
         }
         stats::inc_filter_hit();
-        let Some(n) = self.block_of(key) else {
-            return Ok(None);
-        };
-        let b = self.block(n, true)?;
-        let i = b.lower_bound(key);
-        if i < b.len() && b.key(i) == key {
-            return Ok(Some(b.value(i).map(<[u8]>::to_vec)));
-        }
-        Ok(None)
+        self.get_after_filter(key)
     }
 
     /// What the file says of `key`: `None` when it has no record of it, `Some(None)` for a

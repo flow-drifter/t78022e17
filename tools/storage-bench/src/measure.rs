@@ -332,6 +332,13 @@ pub fn print_phase(ph: &Phase) {
 
 /// Outcome of [`phase_controlled`].
 pub struct ControlledOut<T> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained for generic phase_controlled callers and overrun tests"
+        )
+    )]
     pub value: Option<T>,
     pub phase: Phase,
     pub timed_out: bool,
@@ -376,10 +383,13 @@ pub fn phase_controlled<T>(
             if let Some(obj) = detail.as_object_mut() {
                 obj.entry("store_stats".to_string()).or_insert(stats_val);
             }
-            match crate::progress::check_deadlines_at(finished_at, ctrl.phase_deadline, ctrl.run_deadline) {
+            let deadline_res =
+                crate::progress::check_deadlines_at(finished_at, ctrl.phase_deadline, ctrl.run_deadline)
+                    .and_then(|()| crate::progress::check_deadlines(None, ctrl.run_deadline));
+            match deadline_res {
                 Ok(()) => (Some(val), detail, false),
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = format!("{err:#}");
                     if let Some(obj) = detail.as_object_mut() {
                         obj.insert("overrun".to_string(), serde_json::json!(true));
                         obj.insert("timeout_reason".to_string(), serde_json::json!(&msg));

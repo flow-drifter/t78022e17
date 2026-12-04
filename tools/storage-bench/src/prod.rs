@@ -109,20 +109,22 @@ pub fn prepare_prod_dir(root: &Path) -> Result<()> {
             }
         }
     }
-    drop(lock);
-
-    let init_res = instance::init(&InitOptions {
-        data_dir: root.to_path_buf(),
-        web_port: None,
-        web_addresses: None,
-        edge_port: None,
-        lanca_zones: None,
-    });
+    // Hold the SAME directory lock continuously through validation, cleanup, Core initialization,
+    // and sentinel creation so no concurrent `picket-core init` can race between steps.
+    let init_res = instance::init_locked(
+        &InitOptions {
+            data_dir: root.to_path_buf(),
+            web_port: None,
+            web_addresses: None,
+            edge_port: None,
+            lanca_zones: None,
+        },
+        &lock,
+    );
     if let Err(err) = init_res {
-        // Only restore the sentinel if we still exclusively own the directory and partial init
-        // files were written (never on EXIT_IN_USE or if another process took the lock).
-        if err.code != picket_core::error::EXIT_IN_USE
-            && let Ok(_relock) = instance::lock_data_dir(root)
+        // Still holding `lock` on a directory we already verified we owned and wiped: restore the
+        // sentinel only if partial init artifacts were created and no live instance marker exists.
+        if std::fs::symlink_metadata(root.join(instance::MARKER)).is_err()
             && std::fs::read_dir(root)
                 .ok()
                 .and_then(|mut it| it.next())
@@ -132,10 +134,9 @@ pub fn prepare_prod_dir(root: &Path) -> Result<()> {
         }
         return Err(anyhow!("instance::init failed: {err}"));
     }
-    let _relock =
-        instance::lock_data_dir(root).map_err(|e| anyhow!("re-lock {} after init: {e}", root.display()))?;
     std::fs::File::create_new(root.join(PROD_SENTINEL))
         .with_context(|| format!("write {PROD_SENTINEL} in {}", root.display()))?;
+    drop(lock);
     Ok(())
 }
 
@@ -246,7 +247,13 @@ fn canonical_rich_set(rich: &RichSegment, cache: &mut HashMap<u32, String>, idx:
 /// Computes the full canonical digest of `bundle`'s committed head: every `(key, part, flags,
 /// resolved rich set, tier)` from `KeySetView::walk("")`, every `(shard, first, last, flags,
 /// resolved rich set)` from `KeySetView::all_runs()`, plus the head's `answers_digest`.
-fn canonical_digest(state: &SharedState, bundle: &str, head_id: &str) -> Result<CanonicalDigest> {
+fn canonical_digest(
+    state: &SharedState,
+    bundle: &str,
+    head_id: &str,
+    run_deadline: Option<Instant>,
+) -> Result<CanonicalDigest> {
+    crate::progress::check_deadlines(None, run_deadline)?;
     let head_path = blobs::path(&state.data_dir, head_id)?;
     let head_bytes =
         std::fs::read(&head_path).with_context(|| format!("read head blob {head_id} for {bundle}"))?;
@@ -267,6 +274,9 @@ fn canonical_digest(state: &SharedState, bundle: &str, head_id: &str) -> Result<
     let mut keys_count = 0u64;
     while let Some((key, rec)) = kw.pull().map_err(|e| anyhow!("pull keyset for {bundle}: {e}"))? {
         keys_count += 1;
+        if keys_count.is_multiple_of(8192) {
+            crate::progress::check_deadlines(None, run_deadline)?;
+        }
         kh.update(&(key.len() as u32).to_le_bytes());
         kh.update(key.as_bytes());
         let part_byte = match rec.part {
@@ -303,6 +313,9 @@ fn canonical_digest(state: &SharedState, bundle: &str, head_id: &str) -> Result<
     let mut runs_count = 0u64;
     while let Some((shard, run)) = rw.pull().map_err(|e| anyhow!("pull ip run for {bundle}: {e}"))? {
         runs_count += 1;
+        if runs_count.is_multiple_of(4096) {
+            crate::progress::check_deadlines(None, run_deadline)?;
+        }
         rh.update(&shard.code().to_le_bytes());
         rh.update(&run.first.to_be_bytes());
         rh.update(&run.last.to_be_bytes());
@@ -502,10 +515,10 @@ async fn build_one(state: &SharedState, bundle_id: &str) -> Result<BuildOutcome>
             mode = job.mode_name();
         }
         crate::progress::add_units(1);
-        crate::progress::checkpoint()?;
         if step == Step::Done {
             break;
         }
+        crate::progress::checkpoint()?;
     }
     let elapsed_ms = t_total.elapsed().as_millis() as u64;
     let stats_delta = StoreStats::snapshot().since(s0);
@@ -742,7 +755,7 @@ impl<'a> ProdRunner<'a> {
         measure::print_phase(phase);
     }
 
-    fn run_ingest_phase(&mut self, ph_name: &str, ctrl: PhaseControl) -> Result<measure::ControlledOut<()>> {
+    fn run_ingest_phase(&mut self, ph_name: &str) -> Result<measure::ControlledOut<()>> {
         let rev: usize = if ph_name == "import" {
             0
         } else {
@@ -758,6 +771,7 @@ impl<'a> ProdRunner<'a> {
             .iter()
             .filter_map(|f| rev_path(&self.opts.wdir, f, rev).map(|p| (f.spec.id.clone(), p)))
             .collect();
+        let ctrl = self.make_ctrl();
         let db_probe = self
             .opts
             .probe_enabled
@@ -767,9 +781,11 @@ impl<'a> ProdRunner<'a> {
         let rt = self.rt;
         let phase_deadline = ctrl.phase_deadline;
         let run_deadline = ctrl.run_deadline;
+        // Accumulate committed feed ingests outside the fallible closure so a mid-phase timeout
+        // still retains already-committed runs in the report.
+        let mut items = Vec::new();
         let mut res = measure::phase_controlled(&self.opts.root, None, &self.txns, ph_name, ctrl, || {
             rt.block_on(async {
-                let mut items = Vec::new();
                 for (fid, path) in &feeds {
                     *run_seq += 1;
                     crate::progress::set_stage(format!("feed={fid}"), "steps");
@@ -778,9 +794,14 @@ impl<'a> ProdRunner<'a> {
                         ingest_one(state, fid, path, rev, *run_seq, phase_deadline, run_deadline).await?,
                     );
                 }
-                Ok(((), json!({ "feeds": feeds.len(), "ingests": items })))
+                Ok(((), json!({ "feeds": feeds.len() })))
             })
         })?;
+        if let Some(obj) = res.phase.detail.as_object_mut() {
+            obj.entry("feeds".to_string())
+                .or_insert_with(|| json!(feeds.len()));
+            obj.insert("ingests".to_string(), json!(items));
+        }
         self.finish_probe(db_probe, &mut res.phase);
         Ok(res)
     }
@@ -812,13 +833,20 @@ impl<'a> ProdRunner<'a> {
     }
 
     fn prepare_full_parity(&self, target_bundles: &[BundleSpec]) -> Result<Option<CanonicalDigest>> {
+        crate::progress::check_deadlines(None, self.opts.run_deadline)?;
         let Some(b) = target_bundles.first() else {
             return Ok(None);
         };
         let pre_full_digest = match self.latest_heads.get(&b.id) {
-            Some(prev_head) => Some(canonical_digest(self.state, &b.id, prev_head)?),
+            Some(prev_head) => Some(canonical_digest(
+                self.state,
+                &b.id,
+                prev_head,
+                self.opts.run_deadline,
+            )?),
             None => None,
         };
+        crate::progress::check_deadlines(None, self.opts.run_deadline)?;
         // Force `Mode::Full` by clearing the stored definition hash on `bundle_builds`.
         let bid = b.id.clone();
         self.rt.block_on(self.state.db.write(move |c| {
@@ -839,7 +867,7 @@ impl<'a> ProdRunner<'a> {
     ) -> Result<()> {
         for (bid, head_id, mode, delta_keys) in outcomes {
             if is_full && let Some(inc) = pre_full_digest {
-                let dig = canonical_digest(self.state, &bid, &head_id)?;
+                let dig = canonical_digest(self.state, &bid, &head_id, self.opts.run_deadline)?;
                 let (matches, payload) = check_full_parity(&bid, inc, &dig, mode, delta_keys);
                 if !matches {
                     self.parity_failed = true;
@@ -854,30 +882,74 @@ impl<'a> ProdRunner<'a> {
         Ok(())
     }
 
-    fn run_build_phase(
-        &mut self,
-        ph_name: &str,
-        ctrl: PhaseControl,
-    ) -> Result<measure::ControlledOut<Vec<BuildRecord>>> {
+    fn make_timed_out_phase(&self, ph_name: &str, err: &anyhow::Error) -> measure::ControlledOut<()> {
+        let disk_after = measure::disk(&self.opts.root);
+        let phase = Phase {
+            name: ph_name.to_string(),
+            status: "timed_out".to_string(),
+            elapsed_ms: 0,
+            written_bytes: 0,
+            wchar_bytes: 0,
+            peak_rss_bytes: measure::rss(),
+            disk_after_total: measure::total(&disk_after),
+            disk_after: disk_after.clone(),
+            disk_peak_total: measure::total(&disk_after),
+            disk_peak: disk_after,
+            txn: measure::Dist::default(),
+            probe: measure::Dist::default(),
+            probe_failed: 0,
+            detail: json!({
+                "timeout_reason": format!("{err:#}"),
+                "probe_enabled": self.opts.probe_enabled,
+            }),
+        };
+        measure::print_phase(&phase);
+        measure::ControlledOut {
+            value: None,
+            phase,
+            timed_out: true,
+        }
+    }
+
+    fn mark_parity_timeout(&self, res: &mut measure::ControlledOut<()>, err: &anyhow::Error) {
+        res.timed_out = true;
+        res.phase.status = "timed_out".to_string();
+        if let Some(obj) = res.phase.detail.as_object_mut() {
+            obj.insert("parity_timeout".to_string(), json!(format!("{err:#}")));
+            obj.entry("timeout_reason".to_string())
+                .or_insert_with(|| json!(format!("{err:#}")));
+        }
+    }
+
+    fn run_build_phase(&mut self, ph_name: &str) -> Result<measure::ControlledOut<()>> {
         let is_full = ph_name == "build-full";
         let target_bundles = self.target_bundles_for_phase(ph_name)?;
         // Compute the incremental canonical digest OUTSIDE the timed `phase_controlled` window
-        // right before `build-full` overwrites the bundle's head.
+        // AND BEFORE starting the phase deadline so untimed parity cannot shrink `phase_timeout`.
         let pre_full_digest = if is_full {
-            self.prepare_full_parity(&target_bundles)?
+            match self.prepare_full_parity(&target_bundles) {
+                Ok(d) => d,
+                Err(err) if crate::progress::is_timeout(&err) => {
+                    return Ok(self.make_timed_out_phase(ph_name, &err));
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };
+        let ctrl = self.make_ctrl();
         let db_probe = self
             .opts
             .probe_enabled
             .then(|| DbProbe::start(self.rt, self.state.clone(), Duration::from_millis(20)));
         let state = self.state;
         let rt = self.rt;
+        // Accumulate committed bundle heads and measurements outside the fallible closure so a
+        // mid-phase timeout preserves every bundle that already committed.
+        let mut per_bundle = Vec::new();
+        let mut outcomes = Vec::new();
         let mut res = measure::phase_controlled(&self.opts.root, None, &self.txns, ph_name, ctrl, || {
             rt.block_on(async {
-                let mut per_bundle = Vec::new();
-                let mut outcomes = Vec::new();
                 for b in &target_bundles {
                     crate::progress::set_stage(format!("bundle={}", b.id), "steps");
                     crate::progress::checkpoint()?;
@@ -885,15 +957,30 @@ impl<'a> ProdRunner<'a> {
                     per_bundle.push(out.info);
                     outcomes.push((b.id.clone(), out.head_id, out.mode, out.delta_keys));
                 }
-                Ok((
-                    outcomes,
-                    json!({ "bundles": target_bundles.len(), "per_bundle": per_bundle }),
-                ))
+                Ok(((), json!({ "bundles": target_bundles.len() })))
             })
         })?;
+        if let Some(obj) = res.phase.detail.as_object_mut() {
+            obj.entry("bundles".to_string())
+                .or_insert_with(|| json!(target_bundles.len()));
+            obj.insert("per_bundle".to_string(), json!(per_bundle));
+        }
         self.finish_probe(db_probe, &mut res.phase);
-        if let Some(outcomes) = res.value.take() {
-            self.record_build_outcomes(is_full, pre_full_digest.as_ref(), outcomes)?;
+        if !outcomes.is_empty() {
+            let parity_res = self.record_build_outcomes(is_full, pre_full_digest.as_ref(), outcomes);
+            match parity_res {
+                Ok(()) => {
+                    if is_full
+                        && let Err(err) = crate::progress::check_deadlines(None, self.opts.run_deadline)
+                    {
+                        self.mark_parity_timeout(&mut res, &err);
+                    }
+                }
+                Err(err) if crate::progress::is_timeout(&err) => {
+                    self.mark_parity_timeout(&mut res, &err);
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(res)
     }
@@ -903,12 +990,11 @@ impl<'a> ProdRunner<'a> {
         let mut completed_phases = Vec::new();
         let mut timed_out_phase = None;
         for ph_name in &self.opts.planned {
-            let ctrl = self.make_ctrl();
             let (phase, timed_out) = if ph_name == "import" || ph_name.starts_with("update-") {
-                let res = self.run_ingest_phase(ph_name, ctrl)?;
+                let res = self.run_ingest_phase(ph_name)?;
                 (res.phase, res.timed_out)
             } else if ph_name == "build-fresh" || ph_name.starts_with("build-") {
-                let res = self.run_build_phase(ph_name, ctrl)?;
+                let res = self.run_build_phase(ph_name)?;
                 (res.phase, res.timed_out)
             } else {
                 continue;

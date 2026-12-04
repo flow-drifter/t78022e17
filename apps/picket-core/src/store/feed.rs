@@ -284,13 +284,23 @@ impl Registry {
     /// whose runs include it, a deleted feed's among them. `None` when no store does (the feed
     /// has no run yet, or the run falls between a deleted feed and the one created after it).
     pub fn resolve(&self, feed: &str, run: i64) -> Option<Arc<FeedView>> {
+        self.resolve_with_damage(feed, run).map(|(v, _, _)| v)
+    }
+
+    /// Atomically resolves `feed` at `run` together with `(is_damaged, damage_mark_count)` under
+    /// a single registry lock so persistent readers cannot race a damage-mark + repair cycle.
+    pub fn resolve_with_damage(&self, feed: &str, run: i64) -> Option<(Arc<FeedView>, bool, u64)> {
         let inner = lock(&self.inner);
         let dirs = inner.by_origin.get(feed)?;
-        dirs.iter()
+        let view = dirs
+            .iter()
             .rev()
             .filter_map(|d| inner.views.get(d))
-            .find(|v| v.covers(run))
-            .cloned()
+            .find(|v| v.covers(run))?
+            .clone();
+        let damaged = inner.damaged.contains_key(&view.dir);
+        let marks = inner.damage_marks.get(&view.dir).copied().unwrap_or(0);
+        Some((view, damaged, marks))
     }
 
     /// The live store of feed `feed`, when it has one.

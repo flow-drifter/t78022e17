@@ -13,9 +13,10 @@ use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::ops::ControlFlow;
-use std::sync::{Arc, Weak};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 
-use picket_rules::{Kind, RuleType};
+use picket_rules::{Kind, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{
@@ -25,9 +26,10 @@ use super::{
 use crate::store::codec::{Reader, put_bytes, put_var};
 use crate::store::feed::{FeedView, Registry};
 use crate::store::filter::{self, Filter};
+use crate::store::fs::{FileRead, FileWrite, FsRef};
 use crate::store::record::{self, Addr, Rec, Sect, feature, kind_code, kind_of, type_code, type_of};
 use crate::store::segment::{SeekCache, Segment};
-use crate::store::sort::{Sorted, Sorter, SorterMerge};
+use crate::store::sort::{Sorted, Sorter, SorterMerge, temp_name};
 use crate::store::stats;
 use crate::store::view::{self, Merge};
 use crate::store::{self, StoreError};
@@ -39,10 +41,15 @@ const BY_ID_COST: u64 = 16;
 pub const ORDER_SORT_BYTES: usize = 16 << 20;
 /// Maximum segment records (live or closed) [`OrderStream::step`] pulls per scanning or merging step.
 pub const ORDER_SCAN_PER_STEP: usize = 200_000;
+/// Maximum segment/sort records [`OrderedEntries::prepare_numeric_step`] processes per step.
+pub const NUMERIC_PREPARE_PER_STEP: usize = 50_000;
 /// Maximum cached IPv4 literal entries across all feeds in one [`OrderedEntries`] reader
-/// (`262_144 * 4 B = 1 MiB`); feeds exceeding the remaining budget fall back to a bounded
-/// `O(limit)` streaming scan of `Sect::Addr`.
+/// (`262_144 * 4 B = 1 MiB`); feeds exceeding the remaining budget spill once into a sorted,
+/// deduplicated flat 4-byte staging file under `staging/` queried via O(log N) binary search.
 const DEFAULT_NUMERIC_ADDR_CAP: usize = 262_144;
+/// Memory budget for external-sorting an over-cap feed's reversed-IPv4 codes before spilling to a
+/// flat staging file.
+const NUMERIC_SPILL_BYTES: usize = 1 << 20;
 /// First 12 bytes of an IPv4-mapped IPv6 address (`::ffff:0.0.0.0`).
 const IPV4_MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 const IPV4_MAPPED_START: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
@@ -177,18 +184,24 @@ fn check_usable_since(reg: &Registry, v: &FeedView, feed: &str, run: i64, marks_
     Ok(())
 }
 
-fn resolve_view(reg: &Registry, feed: &str, run: i64) -> Result<Option<Arc<FeedView>>> {
-    let Some(v) = reg.resolve(feed, run) else {
+fn resolve_view_with_marks(reg: &Registry, feed: &str, run: i64) -> Result<Option<(Arc<FeedView>, u64)>> {
+    let Some((v, damaged, marks)) = reg.resolve_with_damage(feed, run) else {
         return Ok(None);
     };
-    check_usable(reg, &v, feed, run)?;
+    if damaged {
+        return Err(damaged_err(&v, feed, run));
+    }
     if !v.readable(run) {
         return Err(Error::Unavailable {
             feed: feed.to_string(),
             run,
         });
     }
-    Ok(Some(v))
+    Ok(Some((v, marks)))
+}
+
+fn resolve_view(reg: &Registry, feed: &str, run: i64) -> Result<Option<Arc<FeedView>>> {
+    Ok(resolve_view_with_marks(reg, feed, run)?.map(|(v, _)| v))
 }
 
 const fn dec_digits(n: u8) -> (usize, [u8; 3]) {
@@ -301,84 +314,415 @@ fn is_numeric_subtree_hi(hi: &str) -> bool {
     octets >= 1
 }
 
-enum NumericAddrEntry {
-    /// Sorted, deduplicated compact reversed-IPv4 codes (4 bytes per entry, exact capacity).
-    Cached(Box<[u32]>),
-    /// Feed exceeded the reader's remaining cache cap; answer queries via bounded streaming scan.
-    Uncached,
+/// Sorted, deduplicated 4-byte big-endian reversed-IPv4 codes stored in a flat staging file.
+/// Unlinked automatically when dropped.
+struct SpilledNumericCodes {
+    fs: FsRef,
+    path: PathBuf,
+    file: Arc<dyn FileRead>,
+    len: usize,
 }
 
-struct NumericScanQuery<'a> {
-    after: &'a str,
-    hi: &'a str,
-    limit: usize,
-    cache_budget: Option<usize>,
-}
-
-/// Scans `Sect::Addr` of `v` at `run` once, streaming the smallest `q.limit` matching reversed
-/// IPv4 literals strictly in `(q.after, q.hi)` into `top` (`O(limit)` memory, zero per-record
-/// `String` allocations) and optionally collecting all live IPv4 literal codes up to
-/// `q.cache_budget` entries.
-fn scan_numeric_addr(
-    reg: &Registry,
-    report_damage: bool,
-    v: &FeedView,
-    run: i64,
-    q: NumericScanQuery<'_>,
-    top: &mut BTreeSet<u32>,
-) -> Result<Option<Box<[u32]>>> {
-    if v.segs.iter().all(|s| s.meta().by_sect[Sect::Addr.index()] == 0) {
-        return Ok(q.cache_budget.map(|_| Box::<[u32]>::default()));
+impl Drop for SpilledNumericCodes {
+    fn drop(&mut self) {
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort staging cleanup")]
+        let _ = self.fs.unlink(&self.path);
     }
-    let mut cached = q.cache_budget.map(|_| Vec::<u32>::new());
-    let cap = q.cache_budget.unwrap_or(0);
-    let mut stack = [0u8; 16];
-    let mut m = Merge::streaming_with_features(&v.segs, Sect::Addr, feature::IP);
-    m.seek(&IPV4_MAPPED_START)
-        .map_err(|e| fail_view(reg, report_damage, v, e))?;
-    while let Some(r) = m.pull().map_err(|e| fail_view(reg, report_damage, v, e))? {
-        let Some((first, _)) = r.addr else {
-            continue;
-        };
-        if first[..12] != IPV4_MAPPED_PREFIX {
-            break;
-        }
-        if r.rule_type != RuleType::Ip || !v.live(&r, run) {
-            continue;
-        }
-        let is_ip_literal = r.kind == Kind::IpLiteral
-            || (r.kind == Kind::Badfilter && r.value_json.contains("\"ip_literal\""));
-        if !is_ip_literal {
-            continue;
-        }
-        let Ok(ip) = r.key.parse::<std::net::Ipv4Addr>() else {
-            continue;
-        };
-        let code = encode_rev_ipv4(ip);
-        if let Some(buf) = cached.as_mut() {
-            if buf.len() < cap {
-                buf.push(code);
+}
+
+impl SpilledNumericCodes {
+    fn read_code(&self, idx: usize) -> store::Result<u32> {
+        let mut buf = [0u8; 4];
+        self.file.read_at((idx as u64) * 4, &mut buf)?;
+        Ok(u32::from_be_bytes(buf))
+    }
+
+    fn first_gt(&self, after: &str, stack: &mut [u8; 16]) -> store::Result<usize> {
+        let (mut lo, mut hi) = (0usize, self.len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let code = self.read_code(mid)?;
+            if format_rev_ipv4_stack(code, stack) <= after {
+                lo = mid + 1;
             } else {
-                // Exceeded remaining cache budget: drop partial buffer immediately and finish
-                // streaming into the O(limit) `top` set only.
-                cached = None;
+                hi = mid;
             }
         }
-        if q.limit > 0 {
-            if top.len() == q.limit && top.last().is_some_and(|&max| code >= max) {
+        Ok(lo)
+    }
+
+    fn collect_range(
+        &self,
+        (after, hi, limit): (&str, &str, usize),
+        top_codes: &mut BTreeSet<u32>,
+        stack: &mut [u8; 16],
+    ) -> store::Result<()> {
+        if self.len == 0 || limit == 0 {
+            return Ok(());
+        }
+        let mut pos = self.first_gt(after, stack)?;
+        let mut chunk = [0u8; 4096];
+        while pos < self.len {
+            let take = (self.len - pos).min(chunk.len() / 4);
+            let bytes = take * 4;
+            self.file.read_at((pos as u64) * 4, &mut chunk[..bytes])?;
+            for &raw in chunk[..bytes].as_chunks::<4>().0 {
+                let code = u32::from_be_bytes(raw);
+                if format_rev_ipv4_stack(code, stack) >= hi {
+                    return Ok(());
+                }
+                if top_codes.len() == limit && top_codes.last().is_some_and(|&max| code >= max) {
+                    return Ok(());
+                }
+                if top_codes.insert(code) && top_codes.len() > limit {
+                    top_codes.pop_last();
+                }
+            }
+            pos += take;
+        }
+        Ok(())
+    }
+}
+
+struct SpilledNumericWriter {
+    fs: FsRef,
+    path: PathBuf,
+    out: Option<Mutex<Box<dyn FileWrite>>>,
+    buf: Vec<u8>,
+    last: Option<u32>,
+    len: usize,
+}
+
+impl SpilledNumericWriter {
+    fn create(fs: &FsRef, dir: &std::path::Path) -> store::Result<SpilledNumericWriter> {
+        fs.create_dir_all(dir)?;
+        let path = dir.join(temp_name("numaddr-flat"));
+        let out = fs.create(&path)?;
+        Ok(SpilledNumericWriter {
+            fs: fs.clone(),
+            path,
+            out: Some(Mutex::new(out)),
+            buf: Vec::with_capacity(64 * 1024),
+            last: None,
+            len: 0,
+        })
+    }
+
+    fn push_code(&mut self, code: u32) -> store::Result<()> {
+        if self.last == Some(code) {
+            return Ok(());
+        }
+        self.last = Some(code);
+        self.buf.extend_from_slice(&code.to_be_bytes());
+        self.len += 1;
+        if self.buf.len() >= 64 * 1024 {
+            self.flush_buf()?;
+        }
+        Ok(())
+    }
+
+    fn flush_buf(&mut self) -> store::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(mtx) = self.out.as_mut() {
+            let w = mtx.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+            w.write_all(&self.buf)?;
+        }
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> store::Result<SpilledNumericCodes> {
+        self.flush_buf()?;
+        if let Some(mut mtx) = self.out.take() {
+            let w = mtx.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+            w.flush()?;
+        }
+        let file = self.fs.open(&self.path)?;
+        let path = std::mem::take(&mut self.path);
+        Ok(SpilledNumericCodes {
+            fs: self.fs.clone(),
+            path,
+            file,
+            len: self.len,
+        })
+    }
+}
+
+impl Drop for SpilledNumericWriter {
+    fn drop(&mut self) {
+        self.out = None;
+        if !self.path.as_os_str().is_empty() {
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort staging cleanup")]
+            let _ = self.fs.unlink(&self.path);
+        }
+    }
+}
+
+fn is_ipv4_literal_record(r: &Rec) -> bool {
+    if r.kind == Kind::IpLiteral {
+        return true;
+    }
+    if r.kind != Kind::Badfilter {
+        return false;
+    }
+    Rule::from_stored(
+        r.rule_type.as_str(),
+        r.kind.as_str(),
+        &r.key,
+        r.flags,
+        &r.value_json,
+    )
+    .is_ok_and(|rule| rule.key_kind() == Kind::IpLiteral)
+}
+
+fn code_be_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    a.cmp(b)
+}
+
+enum NumericBuildPhase {
+    Scanning {
+        merge: Merge,
+        buf: Vec<u32>,
+        sorted_at_cap: bool,
+        sorter: Option<Sorter>,
+    },
+    Merging(Box<SorterMerge>),
+    Writing {
+        sorted: Sorted,
+        writer: SpilledNumericWriter,
+    },
+}
+
+/// Resumable, memory-bounded builder for one feed's reversed-IPv4 literal index.
+struct NumericBuilder {
+    view: Arc<FeedView>,
+    run: i64,
+    in_mem_cap: usize,
+    phase: NumericBuildPhase,
+}
+
+impl NumericBuilder {
+    fn start(
+        reg: &Registry,
+        report_damage: bool,
+        view: Arc<FeedView>,
+        run: i64,
+        in_mem_cap: usize,
+    ) -> Result<NumericBuilder> {
+        let mut merge = Merge::streaming_with_features(&view.segs, Sect::Addr, feature::IP);
+        merge
+            .seek(&IPV4_MAPPED_START)
+            .map_err(|e| fail_view(reg, report_damage, &view, e))?;
+        Ok(NumericBuilder {
+            view,
+            run,
+            in_mem_cap,
+            phase: NumericBuildPhase::Scanning {
+                merge,
+                buf: Vec::new(),
+                sorted_at_cap: false,
+                sorter: None,
+            },
+        })
+    }
+
+    fn spill_buf_to_sorter(reg: &Registry, view: &FeedView, buf: &mut Vec<u32>, code: u32) -> Result<Sorter> {
+        let mut sr = Sorter::new(
+            reg.fs(),
+            &reg.staging(),
+            "numaddr",
+            NUMERIC_SPILL_BYTES,
+            code_be_cmp,
+        );
+        for &c in buf.iter() {
+            sr.push(&c.to_be_bytes()).map_err(|e| staging_err(view, e))?;
+        }
+        buf.clear();
+        buf.shrink_to_fit();
+        sr.push(&code.to_be_bytes()).map_err(|e| staging_err(view, e))?;
+        Ok(sr)
+    }
+
+    fn push_code(
+        reg: &Registry,
+        view: &FeedView,
+        in_mem_cap: usize,
+        buf: &mut Vec<u32>,
+        sorted_at_cap: &mut bool,
+        sorter: &mut Option<Sorter>,
+        code: u32,
+    ) -> Result<()> {
+        if let Some(sr) = sorter.as_mut() {
+            return sr.push(&code.to_be_bytes()).map_err(|e| staging_err(view, e));
+        }
+        if *sorted_at_cap {
+            if buf.binary_search(&code).is_ok() {
+                return Ok(());
+            }
+            *sorted_at_cap = false;
+            *sorter = Some(Self::spill_buf_to_sorter(reg, view, buf, code)?);
+            return Ok(());
+        }
+        if buf.len() >= in_mem_cap {
+            buf.sort_unstable();
+            buf.dedup();
+            if buf.len() >= in_mem_cap {
+                if buf.binary_search(&code).is_ok() {
+                    *sorted_at_cap = true;
+                    return Ok(());
+                }
+                *sorter = Some(Self::spill_buf_to_sorter(reg, view, buf, code)?);
+                return Ok(());
+            }
+        }
+        buf.push(code);
+        Ok(())
+    }
+
+    fn spill_sorted_codes(reg: &Registry, view: &FeedView, codes: &[u32]) -> Result<NumericAddrEntry> {
+        let mut writer =
+            SpilledNumericWriter::create(reg.fs(), &reg.staging()).map_err(|e| staging_err(view, e))?;
+        for &code in codes {
+            writer.push_code(code).map_err(|e| staging_err(view, e))?;
+        }
+        let spilled = writer.finish().map_err(|e| staging_err(view, e))?;
+        Ok(NumericAddrEntry::Spilled(spilled))
+    }
+
+    fn step_scanning(
+        &mut self,
+        reg: &Registry,
+        report_damage: bool,
+        budget: usize,
+    ) -> Result<(usize, Option<NumericAddrEntry>)> {
+        let NumericBuildPhase::Scanning {
+            merge,
+            buf,
+            sorted_at_cap,
+            sorter,
+        } = &mut self.phase
+        else {
+            return Ok((0, None));
+        };
+        let mut work = 0usize;
+        let mut done = false;
+        while work < budget {
+            let Some(r) = merge
+                .pull()
+                .map_err(|e| fail_view(reg, report_damage, &self.view, e))?
+            else {
+                done = true;
+                break;
+            };
+            work += 1;
+            let Some((first, _)) = r.addr else {
+                continue;
+            };
+            if first[..12] != IPV4_MAPPED_PREFIX {
+                done = true;
+                break;
+            }
+            if r.rule_type != RuleType::Ip || !self.view.live(&r, self.run) || !is_ipv4_literal_record(&r) {
                 continue;
             }
-            let rev = format_rev_ipv4_stack(code, &mut stack);
-            if rev > q.after && rev < q.hi && top.insert(code) && top.len() > q.limit {
-                top.pop_last();
+            let Ok(ip) = r.key.parse::<std::net::Ipv4Addr>() else {
+                continue;
+            };
+            Self::push_code(
+                reg,
+                &self.view,
+                self.in_mem_cap,
+                buf,
+                sorted_at_cap,
+                sorter,
+                encode_rev_ipv4(ip),
+            )?;
+        }
+        if !done {
+            return Ok((work, None));
+        }
+        if let Some(sr) = sorter.take() {
+            let sm = sr.into_merge().map_err(|e| staging_err(&self.view, e))?;
+            self.phase = NumericBuildPhase::Merging(Box::new(sm));
+            return Ok((work, None));
+        }
+        let mut codes = std::mem::take(buf);
+        codes.sort_unstable();
+        codes.dedup();
+        if codes.len() > self.in_mem_cap {
+            return Ok((work, Some(Self::spill_sorted_codes(reg, &self.view, &codes)?)));
+        }
+        Ok((work, Some(NumericAddrEntry::Cached(codes.into_boxed_slice()))))
+    }
+
+    fn step_writing(&mut self, budget: usize) -> Result<(usize, Option<NumericAddrEntry>)> {
+        let NumericBuildPhase::Writing { sorted, writer } = &mut self.phase else {
+            return Ok((0, None));
+        };
+        let mut work = 0usize;
+        while work < budget {
+            let Some(rec) = sorted.pull().map_err(|e| staging_err(&self.view, e))? else {
+                let NumericBuildPhase::Writing { writer, .. } = std::mem::replace(
+                    &mut self.phase,
+                    NumericBuildPhase::Scanning {
+                        merge: Merge::streaming(&[], Sect::Addr),
+                        buf: Vec::new(),
+                        sorted_at_cap: false,
+                        sorter: None,
+                    },
+                ) else {
+                    return Ok((work, None));
+                };
+                let spilled = writer.finish().map_err(|e| staging_err(&self.view, e))?;
+                return Ok((work, Some(NumericAddrEntry::Spilled(spilled))));
+            };
+            work += 1;
+            if rec.len() != 4 {
+                return Err(staging_err(
+                    &self.view,
+                    store::StoreError::Corrupt("numeric index code length".into()),
+                ));
             }
+            let code = u32::from_be_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            writer.push_code(code).map_err(|e| staging_err(&self.view, e))?;
+        }
+        Ok((work, None))
+    }
+
+    fn step(
+        &mut self,
+        reg: &Registry,
+        report_damage: bool,
+        budget: usize,
+    ) -> Result<(usize, Option<NumericAddrEntry>)> {
+        let budget = budget.max(1);
+        match &mut self.phase {
+            NumericBuildPhase::Scanning { .. } => self.step_scanning(reg, report_damage, budget),
+            NumericBuildPhase::Merging(sm) => {
+                match sm.step(budget).map_err(|e| staging_err(&self.view, e))? {
+                    None => Ok((budget, None)),
+                    Some(sorted) => {
+                        let writer = SpilledNumericWriter::create(reg.fs(), &reg.staging())
+                            .map_err(|e| staging_err(&self.view, e))?;
+                        self.phase = NumericBuildPhase::Writing { sorted, writer };
+                        Ok((budget.min(1), None))
+                    }
+                }
+            }
+            NumericBuildPhase::Writing { .. } => self.step_writing(budget),
         }
     }
-    Ok(cached.map(|mut buf| {
-        buf.sort_unstable();
-        buf.dedup();
-        buf.into_boxed_slice()
-    }))
+}
+
+enum NumericAddrEntry {
+    /// Resumable in-progress scan/sort/spill for this feed.
+    Building(Box<NumericBuilder>),
+    /// Sorted, deduplicated compact reversed-IPv4 codes (4 bytes per entry, exact capacity).
+    Cached(Box<[u32]>),
+    /// Feed exceeded the reader's in-memory cap; sorted unique codes live in a flat staging file.
+    Spilled(SpilledNumericCodes),
 }
 
 /// A record of `v` as the seam's entry, borrowing `r` and formatting `first_seen_at` via `ts`.
@@ -542,8 +886,9 @@ struct Keyed {
     merges: Vec<Merge>,
 }
 
-enum KeyedNext {
-    Key(String),
+enum KeyedLiveNext {
+    Live(String),
+    Dead(String),
     AtOrPastHi(String),
     End,
 }
@@ -582,22 +927,33 @@ impl Keyed {
         Ok(key)
     }
 
-    /// Pulls the next key strictly below `hi` into `out`, or reports the peeked key `>= hi`
+    /// Streams the next key strictly below `hi` without retaining its record history, reporting
+    /// whether any DNS record at that key is live at `run`, or returning the peeked key `>= hi`
     /// without advancing past it.
-    fn next_key_bounded(&mut self, out: &mut Vec<Rec>, hi: &str) -> store::Result<KeyedNext> {
-        out.clear();
+    fn next_dns_live_bounded(&mut self, view: &FeedView, run: i64, hi: &str) -> store::Result<KeyedLiveNext> {
         let Some(key) = self.peek_key()? else {
-            return Ok(KeyedNext::End);
+            return Ok(KeyedLiveNext::End);
         };
         if key.as_str() >= hi {
-            return Ok(KeyedNext::AtOrPastHi(key));
+            return Ok(KeyedLiveNext::AtOrPastHi(key));
         }
+        let mut live = false;
         for m in &mut self.merges {
             while m.peek()?.is_some_and(|r| r.key == key) {
-                out.extend(m.pull()?);
+                if let Some(r) = m.pull()?
+                    && !live
+                    && r.rule_type == RuleType::Dns
+                    && view.live(&r, run)
+                {
+                    live = true;
+                }
             }
         }
-        Ok(KeyedNext::Key(key))
+        if live {
+            Ok(KeyedLiveNext::Live(key))
+        } else {
+            Ok(KeyedLiveNext::Dead(key))
+        }
     }
 
     /// The records under the next key into `out`; `None` at the end.
@@ -1241,25 +1597,25 @@ impl FeedWalk {
         report_damage: bool,
         after: Option<&str>,
         hi: &str,
-        group: &mut Vec<Rec>,
     ) -> Result<Option<String>> {
-        while let Some(key) = self
-            .walk
-            .next_key(group, Some(hi))
-            .map_err(|e| fail_view(reg, report_damage, &self.view, e))?
-        {
-            self.through.clone_from(&key);
-            if after.is_some_and(|a| key.as_str() <= a) {
-                continue;
-            }
-            if group
-                .iter()
-                .any(|r| r.rule_type == RuleType::Dns && self.view.live(r, self.run))
+        loop {
+            match self
+                .walk
+                .next_dns_live_bounded(&self.view, self.run, hi)
+                .map_err(|e| fail_view(reg, report_damage, &self.view, e))?
             {
-                return Ok(Some(key));
+                KeyedLiveNext::End | KeyedLiveNext::AtOrPastHi(_) => return Ok(None),
+                KeyedLiveNext::Dead(key) => {
+                    self.through.clone_from(&key);
+                }
+                KeyedLiveNext::Live(key) => {
+                    self.through.clone_from(&key);
+                    if after.is_none_or(|a| key.as_str() > a) {
+                        return Ok(Some(key));
+                    }
+                }
             }
         }
-        Ok(None)
     }
 }
 
@@ -1270,7 +1626,6 @@ fn open_feed_walk(
     view: &Arc<FeedView>,
     run: i64,
     (after, hi): (&str, &str),
-    group: &mut Vec<Rec>,
 ) -> Result<(FeedWalk, Option<String>)> {
     let mut walk = Keyed::new(&view.segs, RuleType::Dns);
     for m in &mut walk.merges {
@@ -1283,7 +1638,7 @@ fn open_feed_walk(
         walk,
         through: after.to_owned(),
     };
-    let first = fw.next_live_dns(reg, report_damage, Some(after), hi, group)?;
+    let first = fw.next_live_dns(reg, report_damage, Some(after), hi)?;
     Ok((fw, first))
 }
 
@@ -1297,12 +1652,11 @@ fn keys_between_heap(
     hi: &str,
     limit: usize,
 ) -> Result<Vec<String>> {
-    let mut group = Vec::new();
     let mut walks: Vec<FeedWalk> = Vec::with_capacity(resolved.len());
     let mut heap: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::new();
 
     for (v, run) in resolved {
-        let (fw, first_key) = open_feed_walk(reg, report_damage, cache, v, *run, (after, hi), &mut group)?;
+        let (fw, first_key) = open_feed_walk(reg, report_damage, cache, v, *run, (after, hi))?;
         let idx = walks.len();
         walks.push(fw);
         if let Some(k) = first_key {
@@ -1322,9 +1676,7 @@ fn keys_between_heap(
             let Some(Reverse((_, idx))) = heap.pop() else {
                 break;
             };
-            if need_more
-                && let Some(next_key) = walks[idx].next_live_dns(reg, report_damage, None, hi, &mut group)?
-            {
+            if need_more && let Some(next_key) = walks[idx].next_live_dns(reg, report_damage, None, hi)? {
                 heap.push(Reverse((next_key, idx)));
             }
         }
@@ -1403,13 +1755,8 @@ impl RangeStream {
     }
 
     /// Advances to the next live DNS key strictly in `(after, hi)`, stopping at the first peeked
-    /// key `>= hi` so queries never scan closed records past `hi`.
-    fn advance_bounded(
-        &mut self,
-        after: Option<&str>,
-        hi: &str,
-        group: &mut Vec<Rec>,
-    ) -> store::Result<Option<(String, HeapTag)>> {
+    /// key `>= hi` so queries never scan closed records past `hi` and never retain per-key history.
+    fn advance_bounded(&mut self, after: Option<&str>, hi: &str) -> store::Result<Option<(String, HeapTag)>> {
         if self.ended {
             return Ok(None);
         }
@@ -1422,23 +1769,22 @@ impl RangeStream {
             self.sought_to = Some(a.to_owned());
         }
         loop {
-            match self.keyed.next_key_bounded(group, hi)? {
-                KeyedNext::End => {
+            match self.keyed.next_dns_live_bounded(&self.view, self.run, hi)? {
+                KeyedLiveNext::End => {
                     self.ended = true;
                     return Ok(None);
                 }
-                KeyedNext::AtOrPastHi(k) => return Ok(Some((k, HeapTag::Peeked))),
-                KeyedNext::Key(key) => {
+                KeyedLiveNext::AtOrPastHi(k) => return Ok(Some((k, HeapTag::Peeked))),
+                KeyedLiveNext::Dead(key) => {
+                    if self.sought_to.as_deref() < Some(key.as_str()) {
+                        self.sought_to = Some(key);
+                    }
+                }
+                KeyedLiveNext::Live(key) => {
                     if self.sought_to.as_deref() < Some(key.as_str()) {
                         self.sought_to = Some(key.clone());
                     }
-                    if after.is_some_and(|a| key.as_str() <= a) {
-                        continue;
-                    }
-                    if group
-                        .iter()
-                        .any(|r| r.rule_type == RuleType::Dns && self.view.live(r, self.run))
-                    {
+                    if after.is_none_or(|a| key.as_str() > a) {
                         return Ok(Some((key, HeapTag::Live)));
                     }
                 }
@@ -1455,7 +1801,6 @@ struct RangeHeap {
     /// Every stream holds a lower bound strictly past `high_water` (or `Deferred` at `high_water`).
     high_water: String,
     initialized: bool,
-    group: Vec<Rec>,
 }
 
 impl RangeHeap {
@@ -1481,7 +1826,6 @@ impl RangeHeap {
             heap: BinaryHeap::new(),
             high_water: String::new(),
             initialized: false,
-            group: Vec::new(),
         }
     }
 
@@ -1509,7 +1853,7 @@ impl RangeHeap {
     ) -> Result<()> {
         let s = &mut self.streams[idx];
         if let Some((k, tag)) = s
-            .advance_bounded(after, hi, &mut self.group)
+            .advance_bounded(after, hi)
             .map_err(|e| fail_view(reg, report_damage, &s.view, e))?
         {
             self.heap.push(Reverse((k, tag, idx)));
@@ -1633,10 +1977,8 @@ impl OrderedEntries {
                 }
                 cached
             } else {
-                let res = match resolve_view(&reg, feed, run)? {
-                    Some(v) => {
-                        let damage_marks_at_open = reg.damage_mark_count(v.dir);
-                        check_usable(&reg, &v, feed, run)?;
+                let res = match resolve_view_with_marks(&reg, feed, run)? {
+                    Some((v, damage_marks_at_open)) => {
                         let key = (v.dir, Arc::as_ptr(&v));
                         let idx = match by_view.get(&key) {
                             Some(&existing) => {
@@ -1860,6 +2202,92 @@ impl OrderedEntries {
         }
     }
 
+    /// True when a subtree query with upper bound `hi` and `ip_mask` needs the reversed-IPv4
+    /// literal index built over the enabled IP feeds.
+    pub fn needs_numeric_index(hi: &str, ip_mask: &[bool]) -> bool {
+        is_numeric_subtree_hi(hi) && ip_mask.iter().any(|&b| b)
+    }
+
+    fn take_or_start_numeric_builder(
+        &mut self,
+        v: &Arc<FeedView>,
+        run: i64,
+    ) -> Result<Option<Box<NumericBuilder>>> {
+        let cache_key = (Arc::as_ptr(v) as usize, run);
+        if matches!(
+            self.numeric_addr.get(&cache_key),
+            Some(NumericAddrEntry::Cached(_) | NumericAddrEntry::Spilled(_))
+        ) {
+            return Ok(None);
+        }
+        if v.segs.iter().all(|s| s.meta().by_sect[Sect::Addr.index()] == 0) {
+            self.numeric_addr
+                .insert(cache_key, NumericAddrEntry::Cached(Box::default()));
+            return Ok(None);
+        }
+        let remaining = self.numeric_addr_cap.saturating_sub(self.numeric_addr_count);
+        let mut builder = match self.numeric_addr.remove(&cache_key) {
+            Some(NumericAddrEntry::Building(b)) => b,
+            _ => Box::new(NumericBuilder::start(
+                &self.reg,
+                self.report_damage,
+                v.clone(),
+                run,
+                remaining,
+            )?),
+        };
+        builder.in_mem_cap = builder.in_mem_cap.min(remaining);
+        Ok(Some(builder))
+    }
+
+    fn finish_numeric_entry(&mut self, cache_key: (usize, i64), entry: NumericAddrEntry) {
+        if let NumericAddrEntry::Cached(codes) = &entry {
+            self.numeric_addr_count = self.numeric_addr_count.saturating_add(codes.len());
+        }
+        self.numeric_addr.insert(cache_key, entry);
+    }
+
+    /// Advances construction of the reversed-IPv4 literal index for feeds enabled in `ip_mask` by
+    /// at most `budget` segment/sort records. Returns `Ok(true)` once every feed in `ip_mask` is
+    /// ready (`Cached` in RAM or `Spilled` to a flat staging file), or `Ok(false)` when callers
+    /// should yield back to the scheduler and resume on the next step.
+    pub fn prepare_numeric_step(&mut self, ip_mask: &[bool], budget: usize) -> Result<bool> {
+        self.check_health()?;
+        let mut left = budget.max(1);
+        for (v, run) in self.resolved_for_mask(Some(ip_mask)) {
+            let Some(mut builder) = self.take_or_start_numeric_builder(&v, run)? else {
+                continue;
+            };
+            let cache_key = (Arc::as_ptr(&v) as usize, run);
+            let (spent, finished) = builder.step(&self.reg, self.report_damage, left)?;
+            let Some(entry) = finished else {
+                self.numeric_addr
+                    .insert(cache_key, NumericAddrEntry::Building(builder));
+                return Ok(false);
+            };
+            self.finish_numeric_entry(cache_key, entry);
+            left = left.saturating_sub(spent.max(1));
+            if left == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn ensure_numeric_ready(&mut self, v: &Arc<FeedView>, run: i64) -> Result<()> {
+        let Some(mut builder) = self.take_or_start_numeric_builder(v, run)? else {
+            return Ok(());
+        };
+        let cache_key = (Arc::as_ptr(v) as usize, run);
+        loop {
+            let (_, finished) = builder.step(&self.reg, self.report_damage, usize::MAX)?;
+            if let Some(entry) = finished {
+                self.finish_numeric_entry(cache_key, entry);
+                return Ok(());
+            }
+        }
+    }
+
     fn query_numeric_feed(
         &mut self,
         v: &Arc<FeedView>,
@@ -1868,39 +2296,18 @@ impl OrderedEntries {
         top_codes: &mut BTreeSet<u32>,
         stack: &mut [u8; 16],
     ) -> Result<()> {
+        self.ensure_numeric_ready(v, run)?;
         let cache_key = (Arc::as_ptr(v) as usize, run);
         match self.numeric_addr.get(&cache_key) {
             Some(NumericAddrEntry::Cached(codes)) => {
                 Self::collect_cached_numeric_codes(codes, after, hi, limit, top_codes, stack);
             }
-            Some(NumericAddrEntry::Uncached) => {
-                let query = NumericScanQuery {
-                    after,
-                    hi,
-                    limit,
-                    cache_budget: None,
-                };
-                let _ = scan_numeric_addr(&self.reg, self.report_damage, v, run, query, top_codes)?;
+            Some(NumericAddrEntry::Spilled(spilled)) => {
+                spilled
+                    .collect_range((after, hi, limit), top_codes, stack)
+                    .map_err(|e| staging_err(v, e))?;
             }
-            None => {
-                let remaining = self.numeric_addr_cap.saturating_sub(self.numeric_addr_count);
-                let query = NumericScanQuery {
-                    after,
-                    hi,
-                    limit,
-                    cache_budget: (remaining > 0).then_some(remaining),
-                };
-                match scan_numeric_addr(&self.reg, self.report_damage, v, run, query, top_codes)? {
-                    Some(codes) => {
-                        self.numeric_addr_count = self.numeric_addr_count.saturating_add(codes.len());
-                        self.numeric_addr
-                            .insert(cache_key, NumericAddrEntry::Cached(codes));
-                    }
-                    None => {
-                        self.numeric_addr.insert(cache_key, NumericAddrEntry::Uncached);
-                    }
-                }
-            }
+            Some(NumericAddrEntry::Building(_)) | None => {}
         }
         Ok(())
     }
@@ -2196,11 +2603,9 @@ impl OrderStream {
         budget: usize,
         report_damage: bool,
     ) -> Result<Option<OrderStream>> {
-        let Some(view) = resolve_view(&reg, feed, run)? else {
+        let Some((view, damage_marks_at_open)) = resolve_view_with_marks(&reg, feed, run)? else {
             return Ok(None);
         };
-        let damage_marks_at_open = reg.damage_mark_count(view.dir);
-        check_usable(&reg, &view, feed, run)?;
         let sorter = Sorter::new(reg.fs(), &reg.staging(), "order", budget, order_rec_cmp);
         Ok(Some(OrderStream {
             reg,
@@ -3586,22 +3991,56 @@ mod tests {
         assert_eq!(q3, vec!["2.2.0.10", "2.3.0.10"]);
         assert_eq!(q_f1, vec!["2.0.0.10", "2.1.0.10", "2.2.0.10", "2.3.0.10"]);
 
-        // Bounded cache cap fallback: with cap = 10 against 200 IPs and `limit = 1`, neither feed
-        // retains a full index and `limit = 1` still returns the exact globally smallest match.
+        // Bounded RAM spill: with cap = 10 against 200 IPs, feeds exceed the in-memory cap,
+        // build a flat staging file via resumable `prepare_numeric_step`, hold 0 entries in RAM,
+        // answer subsequent queries with ZERO segment block reads, and unlink staging on drop.
         let mut capped = OrderedEntries::open(reg, &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
         capped.set_numeric_addr_cap(10);
+        let mut prep_steps = 0usize;
+        while !capped.prepare_numeric_step(&all_mask, 25).unwrap() {
+            prep_steps += 1;
+            assert!(prep_steps < 100, "resumable prepare_numeric_step must converge");
+        }
+        assert!(
+            prep_steps >= 4,
+            "tiny budget must yield multiple steps while spilling"
+        );
+        assert_eq!(
+            capped.numeric_addr_count, 0,
+            "spilled feeds must hold 0 entries in RAM"
+        );
+        assert!(
+            capped.numeric_addr.len() == 2
+                && capped
+                    .numeric_addr
+                    .values()
+                    .all(|e| matches!(e, NumericAddrEntry::Spilled(_))),
+            "over-cap feeds must transition to flat spilled staging files"
+        );
+        let spilled_files: Vec<_> = mem
+            .files()
+            .into_iter()
+            .filter(|p| p.to_string_lossy().contains("numaddr-flat-"))
+            .collect();
+        assert_eq!(spilled_files.len(), 2);
         let one = capped
             .keys_between_filtered(&all_mask, Some(&all_mask), "1.", "1/", 1)
             .unwrap();
-        assert_eq!(one, vec!["1.0.0.10"]);
-        assert_eq!(
-            capped.numeric_addr_count, 0,
-            "feeds over cap must not be retained"
-        );
         let paged = capped
             .keys_between_filtered(&all_mask, Some(&all_mask), "1.0.0.10", "1/", 2)
             .unwrap();
+        assert_eq!(one, vec!["1.0.0.10"]);
         assert_eq!(paged, vec!["1.1.0.10", "1.2.0.10"]);
+        drop(capped);
+        let spilled_left: Vec<_> = mem
+            .files()
+            .into_iter()
+            .filter(|p| p.to_string_lossy().contains("numaddr-"))
+            .collect();
+        assert!(
+            spilled_left.is_empty(),
+            "dropping OrderedEntries must unlink all spilled numeric index files, found {spilled_left:?}"
+        );
     }
 
     type TruthRow = (String, bool, u64, Option<u64>);

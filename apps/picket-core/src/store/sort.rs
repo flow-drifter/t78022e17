@@ -296,6 +296,7 @@ impl Sorter {
             pushed: self.pushed,
             active: None,
             failed: false,
+            done: false,
         })
     }
 
@@ -334,6 +335,7 @@ pub struct SorterMerge {
     /// lock-free via `into_inner` under `&mut self`.
     active: Option<std::sync::Mutex<ActiveMerge>>,
     failed: bool,
+    done: bool,
 }
 
 impl SorterMerge {
@@ -393,10 +395,16 @@ impl SorterMerge {
         if self.failed {
             return super::misuse("sorter merge failed on an earlier step");
         }
+        if self.done {
+            return super::misuse("sorter merge already finished");
+        }
         if self.active.is_none() {
             if self.runs.len() + self.next_round.len() <= MAX_MERGE_WAYS {
                 return match self.finish_final() {
-                    Ok(sorted) => Ok(Some(sorted)),
+                    Ok(sorted) => {
+                        self.done = true;
+                        Ok(Some(sorted))
+                    }
                     Err(e) => {
                         self.fail();
                         Err(e)
@@ -795,5 +803,21 @@ mod tests {
         mem.overwrite(&path, &bytes);
         let mut rd = spool.reader().unwrap();
         assert!(rd.pull().is_err());
+    }
+
+    #[test]
+    fn sorter_merge_rejects_steps_after_completion() {
+        let (fs, _mem, dir) = fs();
+        let mut s = Sorter::new(&fs, &dir, "done", 1 << 20, by_first_four);
+        s.push(&7u32.to_be_bytes()).unwrap();
+        let mut merge = s.into_merge().unwrap();
+        let mut sorted = merge.step(10).unwrap().expect("single-run merge finishes");
+        assert_eq!(sorted.total(), 1);
+        assert!(sorted.pull().unwrap().is_some());
+        assert!(sorted.pull().unwrap().is_none());
+        assert!(
+            merge.step(10).is_err(),
+            "subsequent step after completion must fail closed"
+        );
     }
 }

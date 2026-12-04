@@ -50,7 +50,9 @@ use super::source::{self, View};
 use super::spec::{self, Runs, Spec};
 use super::store::{self, BuildState};
 use crate::config::model::Tier;
-use crate::entries::seg::{ORDER_SCAN_PER_STEP, OrderStep, OrderStream, OrderedEntries};
+use crate::entries::seg::{
+    NUMERIC_PREPARE_PER_STEP, ORDER_SCAN_PER_STEP, OrderStep, OrderStream, OrderedEntries,
+};
 use crate::scheduler::{BoxFuture, HeavyJob, Step};
 use crate::state::SharedState;
 
@@ -1398,6 +1400,12 @@ fn expand_step(
             }
         };
         let hi = format!("{root}/");
+        if OrderedEntries::needs_numeric_index(&hi, ip_mask)
+            && !src.prepare_numeric_step(ip_mask, NUMERIC_PREPARE_PER_STEP)?
+        {
+            at.root = Some((root, from_key));
+            break;
+        }
         let limit = rows_left;
         let keys = src.keys_between_filtered(dns_mask, Some(ip_mask), &from_key, &hi, limit)?;
         let n = keys.len();

@@ -632,8 +632,9 @@ impl LookupFile {
         }
         stats::inc_filter_hit();
         if self.started && kb < self.min_seek.as_slice() {
-            // Out-of-order probe (e.g. ancestor lookup): leave the ascending cursor in place.
-            return match self.file.get_hashed(kb, hash)? {
+            // Out-of-order probe (e.g. ancestor lookup): filter already passed above, leave the
+            // ascending cursor in place and read the target block directly.
+            return match self.file.get_after_filter(kb)? {
                 Some(Some(v)) => decode_rec(&v).map(ProbeHit::Found),
                 Some(None) => Ok(ProbeHit::Tombstone),
                 None => Ok(ProbeHit::Miss),
