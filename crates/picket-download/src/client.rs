@@ -1309,4 +1309,87 @@ mod tests {
         assert!(e.to_string().contains("no answer within"), "{e}");
         assert!(took >= resolver::MEMBER_TIMEOUT, "{took:?}");
     }
+
+    /// A silent member first, a healthy DoH member next: the request still connects and gets
+    /// its response, though both deadlines are shorter than the silent member's attempt.
+    #[tokio::test]
+    async fn a_request_fails_over_from_a_silent_member_to_a_healthy_one() {
+        use base64::Engine as _;
+        use hickory_resolver::proto::op::Message;
+        use hickory_resolver::proto::rr::{RData, Record, RecordType, rdata::A};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = l.accept().await {
+                held.push(sock);
+            }
+        });
+        let doh = crate::testkit::TestServer::start(&["doh.example"], |r| {
+            let query = Message::from_vec(&r.body).unwrap();
+            let q = query.queries.first().unwrap().clone();
+            let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+            reply.add_query(q.clone());
+            if q.query_type() == RecordType::A {
+                reply.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    30,
+                    RData::A(A([127, 0, 0, 1].into())),
+                ));
+            }
+            crate::testkit::Reply::ok(reply.to_vec().unwrap())
+                .header("content-type", "application/dns-message")
+        })
+        .await;
+        let lists =
+            crate::testkit::TestServer::start(&["lists.example"], |_| crate::testkit::Reply::ok("listed"))
+                .await;
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&doh.root_der)
+        );
+        let member = |protocol, port, tls_host: &str, trust_store| resolver::ResolverUpstream {
+            protocol,
+            ip: "127.0.0.1".parse().unwrap(),
+            port,
+            tls_host: tls_host.into(),
+            path: None,
+            trust_store,
+        };
+        let opts = HttpOptions {
+            connect_timeout: Duration::from_millis(200),
+            response_timeout: Duration::from_millis(200),
+            extra_roots: vec![lists.root_der.clone()],
+            resolver: Some(resolver::ResolverGroup {
+                id: "g".into(),
+                order: resolver::MemberOrder::Failover,
+                members: vec![
+                    member(
+                        resolver::EncryptedProtocol::Dot,
+                        silent_port,
+                        "silent.example",
+                        None,
+                    ),
+                    member(
+                        resolver::EncryptedProtocol::Doh,
+                        doh.addr.port(),
+                        "doh.example",
+                        Some(pem),
+                    ),
+                ],
+            }),
+            ..HttpOptions::default()
+        };
+        let http = Http::new(opts).unwrap();
+        let started = std::time::Instant::now();
+        let url = format!("https://lists.example:{}/list", lists.addr.port());
+        let resp = http.send(Req::get(url.parse().unwrap())).await.unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+        assert!(
+            started.elapsed() >= resolver::MEMBER_TIMEOUT,
+            "the silent member was asked first"
+        );
+        assert!(!doh.seen().is_empty(), "the healthy member answered");
+        assert_eq!(lists.seen().len(), 1);
+    }
 }
