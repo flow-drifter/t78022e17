@@ -49,6 +49,10 @@ lockfile.
 Only the SARIF-uploading jobs (the CodeQL jobs and `sonar-sarif.yml` `sync`) receive
 `security-events: write`, and only the daily advisories job receives `issues: write` (to report a
 failure); every other job has `contents: read`. Unselected jobs skip before allocating a runner.
+The jobs the `CI` check requires also receive `actions: write`, for their last step alone: on a
+PR, a failed job cancels the rest of its run, so the run's other jobs free their runners (the
+account runs at most 20 jobs at once). The `CI` job still runs and fails. A fork PR's token is
+read-only, so its run isn't cancelled; Dependabot PRs get the write permission like any other PR.
 Workflows use `pull_request`, which needs no repository secrets for Dependabot and fork PRs.
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
 maintains those pins. Tool binaries (cargo-deny, cargo-zigbuild, cargo-nextest, typos, zizmor)
