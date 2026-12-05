@@ -358,7 +358,9 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
                 cause: (*why).to_owned(),
                 at,
                 served: m.served,
-                version: m.version.clone(),
+                // The release counting it, not the one that made the attempt: that one may be
+                // an update ago, and an upgrade mustn't take this count for a rollback's.
+                version: picket_api::release_version().to_owned(),
             });
         }
         if let Some(source) = e.oom {
@@ -727,6 +729,16 @@ mod tests {
         seed(&state);
         at_start(&layout, &state, Some("0.9.0")).unwrap();
         assert_eq!(state.get().killed, None);
+        // An attempt 0.9.0 made and this release counted: the count is this release's, so an
+        // upgrade after this release ran keeps it.
+        let mut m = mark("b", 5, None);
+        m.version = "0.9.0".into();
+        state.update(move |s| s.attempt = Some(m)).unwrap();
+        at_start(&layout, &state, Some("0.9.0")).unwrap();
+        let k = state.get().killed.clone().unwrap();
+        assert_eq!((k.kills, k.version.as_str()), (1, picket_api::release_version()));
+        at_start(&layout, &state, Some(picket_api::release_version())).unwrap();
+        assert_eq!(state.get().killed.as_ref().map(|k| k.kills), Some(1));
     }
 
     #[test]
