@@ -267,6 +267,10 @@ fn endpoint(s: &Service, t: Encrypted, slot: Slot, profile: Option<&str>) -> Bui
             "tls_host": tls_host,
             "path": path,
             "operator": s.id,
+            // None of these services answers a blocked name with a block page of its own: Quad9
+            // says NXDOMAIN, NextDNS 0.0.0.0 and :: (sinkhole addresses already), Cloudflare's
+            // 1.1.1.1 doesn't block.
+            "block_page_ips": [],
         }),
     }
 }
@@ -380,7 +384,7 @@ mod tests {
         assert_eq!(
             u.layer,
             json!({"protocol": "doh", "ip": "149.112.112.112", "port": 443, "tls_host": "dns.quad9.net",
-                   "path": "/dns-query", "operator": "quad9"})
+                   "path": "/dns-query", "operator": "quad9", "block_page_ips": []})
         );
         assert_eq!(u.name, "Quad9 DoH 149.112.112.112");
         let n = build_upstream("nextdns", &json!({"profile": "AbC123"})).unwrap();

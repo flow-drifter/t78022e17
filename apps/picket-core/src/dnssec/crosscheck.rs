@@ -881,7 +881,7 @@ async fn apply(
     generation: u64,
 ) -> anyhow::Result<()> {
     let settings = state.settings();
-    let block_page = settings.crosscheck.block_page_ips.clone();
+    let block_page = state.config.refs().block_page_ips.clone();
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let now = state.clock.now();
     let alerts = state.alerts.clone();

@@ -3599,8 +3599,6 @@ export interface components {
          *     name checked.
          */
         Crosscheck: {
-            /** @default [] */
-            block_page_ips?: string[];
             /** @default 1d */
             dedupe_window?: components["schemas"]["Duration"];
             /** @default false */
@@ -8794,7 +8792,6 @@ export interface components {
             alerts?: components["schemas"]["AlertsSettings"];
             /**
              * @default {
-             *       "block_page_ips": [],
              *       "dedupe_window": "1d",
              *       "enabled": false,
              *       "group": null,
@@ -9763,6 +9760,13 @@ export interface components {
          *     preset owns its members (`owner`): built from their presets, read-only.
          */
         UpstreamDef: {
+            /**
+             * @description Addresses it answers with when it blocks a name (its block page), at most 16: the
+             *     cross-check treats an answer holding one like a sinkhole answer (core.md §8). Its preset
+             *     says what the service does; empty when it blocks without a block page.
+             * @default []
+             */
+            block_page_ips?: string[];
             /** @default  */
             id?: string;
             /**

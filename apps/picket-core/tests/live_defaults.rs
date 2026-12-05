@@ -202,6 +202,13 @@ async fn upstreams_and_groups_inherit_from_presets() {
     assert_eq!(v["provenance"]["port"]["inherited"], 853);
     assert_eq!(v["provenance"]["ip"]["source"], "preset");
     assert_eq!(v["stored"], json!({"id": "nx", "name": "NextDNS 2", "port": 8853, "preset": {"id": "nextdns", "params": {"profile": "abc123", "address": "v4b"}}}));
+    assert_eq!(v["provenance"]["block_page_ips"]["source"], "preset", "{v}");
+    // An upstream's block page addresses are the cross-check's sinkhole addresses (core.md §8),
+    // in place of the old setting.
+    ok(&c, Method::PUT, "/upstreams/nx", json!({"id": "nx", "name": "NextDNS 2", "port": 8853, "block_page_ips": ["146.112.61.104"],
+        "preset": {"id": "nextdns", "params": {"profile": "abc123", "address": "v4b"}}}))
+    .await;
+    assert_eq!(c.state.config.refs().block_page_ips, vec!["146.112.61.104".parse::<std::net::IpAddr>().unwrap()]);
     // A group from a preset, leaving its IPv6 members out, with an upstream of its own.
     ok(&c, Method::POST, "/upstream-groups", json!({"id": "q9", "name": "Quad9", "strategy": "failover",
         "preset": {"id": "quad9", "params": {"transport": "dot"}}, "exclude": ["v6a", "v6b"], "upstreams": ["nx"]}))

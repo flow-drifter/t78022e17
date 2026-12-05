@@ -247,6 +247,7 @@ CREATE TABLE upstreams (
     path TEXT,
     trust_store_pem TEXT,
     operator TEXT,
+    block_page_ips_json TEXT,
     preset_json TEXT,
     intent_json TEXT
 ) STRICT;

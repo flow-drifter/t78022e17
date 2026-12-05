@@ -2904,14 +2904,6 @@
       "Crosscheck": {
         "description": "The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every\nname checked.",
         "properties": {
-          "block_page_ips": {
-            "default": [],
-            "items": {
-              "format": "ip",
-              "type": "string"
-            },
-            "type": "array"
-          },
           "dedupe_window": {
             "$ref": "#/components/schemas/Duration",
             "default": "1d"
@@ -16573,7 +16565,6 @@
           "crosscheck": {
             "$ref": "#/components/schemas/Crosscheck",
             "default": {
-              "block_page_ips": [],
               "dedupe_window": "1d",
               "enabled": false,
               "group": null,
@@ -16771,7 +16762,6 @@
               {
                 "$ref": "#/components/schemas/Crosscheck",
                 "default": {
-                  "block_page_ips": [],
                   "dedupe_window": "1d",
                   "enabled": false,
                   "group": null,
@@ -19074,6 +19064,15 @@
       "UpstreamDef": {
         "description": "One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an\nupstream preset (`preset: {\"id\", \"params\"}`, `config::presets`), whose fields apply wherever\nthe upstream doesn't set its own, as this release builds them. A group that names a group\npreset owns its members (`owner`): built from their presets, read-only.",
         "properties": {
+          "block_page_ips": {
+            "default": [],
+            "description": "Addresses it answers with when it blocks a name (its block page), at most 16: the\ncross-check treats an answer holding one like a sinkhole answer (core.md §8). Its preset\nsays what the service does; empty when it blocks without a block page.",
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "default": "",
             "type": "string"

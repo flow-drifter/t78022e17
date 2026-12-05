@@ -370,6 +370,10 @@ pub struct UpstreamDef {
     /// Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
     /// cross-check resolver independent (core.md §8); edges log it with the answers it gives.
     pub operator: Option<String>,
+    /// Addresses it answers with when it blocks a name (its block page), at most 16: the
+    /// cross-check treats an answer holding one like a sinkhole answer (core.md §8). Its preset
+    /// says what the service does; empty when it blocks without a block page.
+    pub block_page_ips: Vec<IpAddr>,
     /// The upstream preset it inherits from, `{"id", "params"}`; null for none.
     pub preset: Option<serde_json::Value>,
     /// The group that owns it (read-only): a member of a group preset, `<group>--<slot>`.
@@ -394,6 +398,7 @@ impl Default for UpstreamDef {
             path: None,
             trust_store: None,
             operator: None,
+            block_page_ips: vec![],
             preset: None,
             owner: None,
             stored: None,

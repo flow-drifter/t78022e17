@@ -246,6 +246,18 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
     Ok(cfg)
 }
 
+/// The addresses any upstream answers with when it blocks a name (each upstream's
+/// `block_page_ips`, its preset's or its own): the cross-check treats an answer holding one like a
+/// sinkhole answer, whoever gave it (core.md §8). Sorted, each once.
+pub fn block_page_ips(m: &Model) -> Vec<std::net::IpAddr> {
+    let set: std::collections::BTreeSet<std::net::IpAddr> = m
+        .upstreams
+        .values()
+        .flat_map(|u| u.block_page_ips.iter().map(|ip| ip.to_canonical()))
+        .collect();
+    set.into_iter().collect()
+}
+
 /// What tells two upstreams apart for the cross-check's independence (core.md §8).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
@@ -310,6 +322,8 @@ pub struct Refs {
     /// Every upstream as it is now, by id: a record's answering upstream is also judged as core
     /// holds it now (an edit since may have moved it to the checker's operator).
     pub upstreams: BTreeMap<String, Identity>,
+    /// Every upstream's block page addresses ([`block_page_ips`]).
+    pub block_page_ips: Vec<std::net::IpAddr>,
     /// Read from core.db. Until then (`Refs::default()`) core's resolver is a group with no
     /// member, which builds no client: nothing falls back to the host's resolver.
     pub loaded: bool,
@@ -326,6 +340,7 @@ pub fn refs(m: &Model) -> Refs {
             .values()
             .map(|u| (u.id.clone(), Identity::of(u)))
             .collect(),
+        block_page_ips: block_page_ips(m),
         groups: m
             .upstream_groups
             .keys()

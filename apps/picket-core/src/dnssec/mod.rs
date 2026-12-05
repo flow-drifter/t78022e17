@@ -335,6 +335,8 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
     let classes: Vec<(Class, Option<Vec<std::net::IpAddr>>)> = {
         let model = model.clone();
         let cc = settings.crosscheck.clone();
+        // The upstreams' block page addresses (#12: each upstream's, its preset's or its own).
+        let block_page = state.config.refs().block_page_ips.clone();
         state
             .db
             .read(move |c| {
@@ -349,7 +351,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
                         .unwrap_or_else(|| current.clone());
                     let class = candidate::classify(r, &parts, enabled);
                     let sink = if cc.enabled && cc.sinkhole && cc.group.is_some() {
-                        crosscheck::sinkhole_candidate(c, &st.entries, &model, &parts, r, &cc.block_page_ips)?
+                        crosscheck::sinkhole_candidate(c, &st.entries, &model, &parts, r, &block_page)?
                     } else {
                         None
                     };

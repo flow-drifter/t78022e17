@@ -231,7 +231,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
 
     if want(EntityKind::Upstream) {
         let mut st = conn.prepare(
-            "SELECT id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator, preset_json, intent_json FROM upstreams",
+            "SELECT id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator, preset_json, intent_json, block_page_ips_json FROM upstreams",
         )?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamDef {
@@ -251,6 +251,9 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 preset: opt_json(r.get(9)?),
                 owner: None,
                 stored: opt_json(r.get(10)?),
+                block_page_ips: opt_json(r.get(11)?)
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default(),
             })
         })?;
         for u in rows {
@@ -580,12 +583,13 @@ pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
         return Ok(());
     }
     tx.execute(
-        "INSERT INTO upstreams(id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator, preset_json, intent_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "INSERT INTO upstreams(id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator, preset_json, intent_json, block_page_ips_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, protocol = excluded.protocol, ip = excluded.ip,
             port = excluded.port, tls_host = excluded.tls_host, path = excluded.path,
             trust_store_pem = excluded.trust_store_pem, operator = excluded.operator,
-            preset_json = excluded.preset_json, intent_json = excluded.intent_json",
+            preset_json = excluded.preset_json, intent_json = excluded.intent_json,
+            block_page_ips_json = excluded.block_page_ips_json",
         params![
             u.id,
             u.name,
@@ -597,7 +601,8 @@ pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
             u.trust_store,
             u.operator,
             u.preset.as_ref().map(to_json).transpose()?,
-            to_json(&super::net_live::stored_of_upstream(u))?
+            to_json(&super::net_live::stored_of_upstream(u))?,
+            to_json(&u.block_page_ips)?
         ],
     )?;
     Ok(())

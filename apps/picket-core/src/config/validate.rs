@@ -1911,6 +1911,29 @@ fn upstream_rules(m: &Model, o: &mut Out) {
             check_id(o, e, id);
             reserved_sep(o, e, id);
         }
+        if u.block_page_ips.len() > 16 {
+            o.err(
+                e,
+                id,
+                Some("block_page_ips"),
+                "too_many",
+                "an upstream has at most 16 block page addresses".into(),
+            );
+        }
+        let canon: Vec<String> = u
+            .block_page_ips
+            .iter()
+            .map(|ip| ip.to_canonical().to_string())
+            .collect();
+        for d in dupes(&canon) {
+            o.err(
+                e,
+                id,
+                Some("block_page_ips"),
+                "duplicate",
+                format!("block page address {d} is listed twice"),
+            );
+        }
         check_name(o, e, id, &u.name);
         if picket_api::is_unspecified(u.ip) {
             o.err(

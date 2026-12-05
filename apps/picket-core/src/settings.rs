@@ -407,7 +407,6 @@ pub struct Crosscheck {
     pub group: Option<String>,
     pub negative: bool,
     pub sinkhole: bool,
-    pub block_page_ips: Vec<IpAddr>,
     pub dedupe_window: DurationStr,
     pub max_per_minute: u32,
 }
@@ -419,7 +418,6 @@ impl Default for Crosscheck {
             group: None,
             negative: true,
             sinkhole: true,
-            block_page_ips: vec![],
             dedupe_window: DurationStr::hours(24),
             max_per_minute: 60,
         }

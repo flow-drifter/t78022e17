@@ -302,7 +302,8 @@ pub fn negative_candidate(rcode: &str, qtype: &str, nodata: bool) -> bool {
 }
 
 /// True for an address a sinkhole answers with: `0.0.0.0`, `::`, loopback, private or
-/// link-local, or one of `crosscheck.block_page_ips` (core.md §8 "Sinkhole check").
+/// link-local, or an upstream's block page address (`UpstreamDef::block_page_ips`, core.md §8
+/// "Sinkhole check").
 pub fn sinkhole_ip(ip: IpAddr, block_page: &[IpAddr]) -> bool {
     let ip = ip.to_canonical();
     if block_page.iter().any(|b| b.to_canonical() == ip) {
