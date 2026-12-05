@@ -34,8 +34,13 @@ The edge learns how its previous run ended from two sources.
   reports it from the cgroup's `memory.events` (systemd 243+, cgroup v2), which UniFi OS and
   current Debian have. `ExecStopPost` also runs after a start that failed early, so `note-exit`
   doesn't replace a note still there: that note is the end of the last run that got far enough
-  to read it. The one exception: a note saying a run stopped by itself gives way to a kill. A
-  run that stopped by itself left no attempt marked, so nothing is lost.
+  to read it. There are two exceptions. A note saying a run stopped by itself gives way to any
+  kill: a run that stopped by itself left no attempt marked, so nothing is lost. And any note
+  gives way to a kill for memory, which would otherwise go unreported. An attempt the first run
+  left marked is still counted, now as a kill for memory. A start reads the note before it
+  records itself, so a start that dies in between finds the same note next time.
+- Core keeps only the first 256 conditions of a hello. A welcome therefore counts as delivery
+  only when `oom_killed` was among them.
 - **The attempt mark.** Before each attempt, `state.json` records it (`attempt`). That happens
   before the target's config is fetched and parsed, since a parse can run out of memory too. The
   mark carries the kernel's out-of-memory kill counts: the unit cgroup's `memory.events`
@@ -115,6 +120,9 @@ refusal, for example a smaller `bundle_budget_mib` or fewer bundles.
 
 What this leaves out:
 
+- **Loads outside an attempt** aren't counted: the storage follower loading a cold part or a
+  verdict set once the SSD passes its checks. A kill there is reported (`oom_killed`, from
+  systemd's note). It isn't held back, though, because there is no target to refuse.
 - **A start from disk the edge doesn't live through** isn't counted. It runs the last complete
   revision, and it already falls back to an older stored config only when that one can't run.
   The core session starts after the start from disk, so a loop there sends no hello, and core

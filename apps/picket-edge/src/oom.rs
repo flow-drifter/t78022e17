@@ -96,10 +96,7 @@ impl ExitNote {
 }
 
 fn clip(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_graphic())
-        .take(MAX_FIELD)
-        .collect()
+    s.chars().filter(char::is_ascii_graphic).take(MAX_FIELD).collect()
 }
 
 /// Writes `exit.json` (`picket-edge note-exit`).
@@ -112,11 +109,14 @@ pub fn write_exit_note(layout: &DataLayout, note: &ExitNote) -> io::Result<()> {
 /// `picket-edge note-exit`: writes `exit.json`, with `state.json`'s `ready_version` as `ready`.
 /// A start reads and removes the note, so one still there is from a run whose next start failed
 /// early (`ExecStopPost` runs after a failed start too): it stays, unless it says the run stopped
-/// by itself and this one doesn't (a kill matters more, and a run that stopped by itself left no
-/// attempt marked for it to explain). True when written.
+/// by itself and this one doesn't (a run that stopped by itself left no attempt marked for it to
+/// explain), or this one is a kill for memory and it isn't (that kill goes unreported otherwise;
+/// an attempt the first left marked is still counted, as a kill for memory). True when written.
 pub fn note_exit(layout: &DataLayout, note: &ExitNote) -> io::Result<bool> {
+    let kill = |n: &ExitNote| n.result == "oom-kill";
     if let Some(old) = read_exit_note(layout)
         && !(old.by_itself() && !note.by_itself())
+        && !(kill(note) && !kill(&old))
     {
         return Ok(false);
     }
@@ -437,10 +437,13 @@ pub async fn end(edge: &Edge, target: &str, done: bool) {
 
 /// A hello core welcomed carried `conditions` (core applies a hello's conditions before it
 /// welcomes it; a heartbeat sent is no proof, it can be dropped or rate-limited): one holding
-/// `oom_killed` delivers the kill, so later starts don't hold it again.
+/// `oom_killed` among those core keeps delivers the kill, so later starts don't hold it again.
 pub async fn note_delivered(edge: &Edge, conditions: &[picket_api::session::Condition]) {
-    use picket_api::session::condition_kind::OOM_KILLED;
-    if !conditions.iter().any(|c| c.kind == OOM_KILLED)
+    use picket_api::session::{MAX_CONDITIONS, condition_kind::OOM_KILLED};
+    if !conditions
+        .iter()
+        .take(MAX_CONDITIONS)
+        .any(|c| c.kind == OOM_KILLED)
         || !edge.state.get().oom_kill.as_ref().is_some_and(|o| !o.delivered)
     {
         return;
@@ -747,6 +750,14 @@ mod tests {
         assert!(note_exit(&layout, &note("success")).unwrap());
         assert!(note_exit(&layout, &note("oom-kill")).unwrap());
         assert!(!note_exit(&layout, &note("success")).unwrap());
+        assert_eq!(read_exit_note(&layout).unwrap().result, "oom-kill");
+        // Any other end gives way to a kill for memory, which would go unreported otherwise; a
+        // kill stays over anything after it.
+        std::fs::remove_file(layout.exit_note()).unwrap();
+        assert!(note_exit(&layout, &note("watchdog")).unwrap());
+        assert!(!note_exit(&layout, &note("signal")).unwrap());
+        assert!(note_exit(&layout, &note("oom-kill")).unwrap());
+        assert!(!note_exit(&layout, &note("watchdog")).unwrap());
         assert_eq!(read_exit_note(&layout).unwrap().result, "oom-kill");
     }
 

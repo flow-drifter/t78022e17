@@ -2092,9 +2092,19 @@ async fn a_refused_activation_gives_back_the_bundles_it_loaded() {
         events(&t.core, "activated").iter().any(|e| e["bundle"] == "y1"),
         "y1 loaded first"
     );
-    let a = r.edge.convergence.load();
-    let st = a.activation.as_ref().unwrap();
-    assert_eq!(st.state, ActivationState::Blocked, "{st:?}");
+    // The activator's event goes out before the loop takes its outcome: the status follows.
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge
+            .convergence
+            .load()
+            .activation
+            .as_ref()
+            .is_some_and(|a| a.state == ActivationState::Blocked))
+        .await,
+        "{:?}",
+        edge.convergence.load()
+    );
     t.after_refusal(&r).await;
     r.shutdown().await;
 }

@@ -115,6 +115,8 @@ pub struct InterfaceReport {
 
 /// Most interfaces one report carries (README §2 Bounded).
 pub const MAX_INTERFACES: usize = 128;
+/// The conditions core keeps of a hello or heartbeat, in the order sent: the rest are dropped.
+pub const MAX_CONDITIONS: usize = 256;
 /// Most addresses one interface carries in a report.
 pub const MAX_INTERFACE_ADDRESSES: usize = 16;
 /// Most addresses one report carries over all its interfaces.

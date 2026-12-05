@@ -1,7 +1,8 @@
 //! `picket-edge run` (edge.md §3): the startup order, the supervised tasks and shutdown.
 //!
-//! 1. Load `state.json`, set `ready_version` null (written before anything else), count the start,
-//!    and verify the stored configs against their BLAKE3 hashes.
+//! 1. Load `state.json`, record how the previous run ended ([`crate::oom`]), set `ready_version`
+//!    null (written before anything else changes), count the start, and verify the stored
+//!    configs against their BLAKE3 hashes.
 //! 2. If the newest stored config needs the helper, seed the firewall shadow map from it
 //!    ([`crate::firewall`]).
 //! 3. `READY=1`.
@@ -191,10 +192,10 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
 
     // Step 1.
     let state = Arc::new(StateStore::load_or_reset(&layout.state_json())?);
-    // The release that last ran with its listeners bound, before this start clears it.
-    let ran = state.get().ready_version.clone();
-    state.record_start().context("writing state.json at start")?;
     // How the previous run ended: a kill for memory, an activation attempt it cut short (#56).
+    // Before the start is recorded, which clears `ready_version`: a start that dies in between
+    // finds the same note and the same release that ran next time.
+    let ran = state.get().ready_version.clone();
     let ended = crate::oom::at_start(&layout, &state, ran.as_deref()).unwrap_or_else(|e| {
         tracing::warn!(
             "recording how the previous run ended: {}",
@@ -202,6 +203,7 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         );
         crate::oom::Ended::default()
     });
+    state.record_start().context("writing state.json at start")?;
     let unusable = convergence::unusable_stored(&layout, &state.get());
     if !unusable.is_empty() {
         tracing::warn!(
