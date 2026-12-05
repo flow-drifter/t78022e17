@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { W5 } from "@/test/core-w5";
 import type { ResolvedView } from "@/api/types";
-import { GROUP_LAYERS, LOOKUP_LAYERS, UPSTREAM_LAYERS, at, byPath, changedLeaves, intentOf, keysOf, leafPaths, mergeIntents, normalize, originOf, overlay, overridesOf, presetRefOf, put, rebase, sameJson, segment, storedIntent, tallyOf, tallyWords } from "./inherit";
+import { FEED_LAYERS, FEED_PROVIDER_LAYERS, GROUP_LAYERS, LOOKUP_LAYERS, UPSTREAM_LAYERS, at, byPath, changedLeaves, intentOf, keysOf, leafPaths, leafRoot, mergeIntents, normalize, originOf, overlay, overridesOf, presetRefOf, put, rebase, sameJson, segment, storedIntent, tallyOf, tallyWords } from "./inherit";
 
 const VIEW = W5["/lookup-providers/q9/resolved"] as ResolvedView;
 const MANAGED = { id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} } };
@@ -217,5 +217,39 @@ describe("keys that name object members (CodeRabbit)", () => {
     const theirs = { ...base, exclude: ["v4a"] };
     expect(mergeIntents(base, mine, theirs, GROUP_LAYERS)).toEqual(mine);
     expect(mergeIntents(base, { ...base, name: "Mine" }, theirs, GROUP_LAYERS)).toEqual({ ...theirs, name: "Mine" });
+  });
+});
+
+describe("declared leaves (#70: a feed provider's trigger, a feed's modes)", () => {
+  it("keeps a declared leaf whole: in its paths, in what is set here and in what a save sends", () => {
+    const stored = { id: "p", trigger: { kind: "cron", cron: "0 * * * *" }, config: { url: "https://x.example/l" } };
+    expect(leafPaths(stored, "", FEED_PROVIDER_LAYERS.leaves)).toEqual(["id", "trigger", "config.url"]);
+    const inherited = { trigger: { kind: "dynamic", min_interval: "2m" }, config: {} };
+    // An object over an inherited object sets nothing, unless it is a declared leaf.
+    expect(overridesOf({ stored, inherited }, FEED_PROVIDER_LAYERS)).toEqual(["trigger", "config.url"]);
+    expect(normalize(["trigger", "config.url"], stored, FEED_PROVIDER_LAYERS.leaves)).toEqual(["config.url", "trigger"]);
+    expect(normalize(["trigger"], stored)).toEqual([]);
+    expect(intentOf({ ...stored, name: "P", module: "http", preset: null }, ["trigger"], FEED_PROVIDER_LAYERS)).toEqual({ id: "p", name: "P", module: "http", preset: null, trigger: stored.trigger });
+  });
+
+  it("takes an edit inside a declared leaf for the whole of it", () => {
+    expect(leafRoot(FEED_LAYERS.leaves, "modes.dns.expire_after")).toBe("modes.dns");
+    expect(leafRoot(FEED_LAYERS.leaves, "modes.dns")).toBe("modes.dns");
+    expect(leafRoot(FEED_LAYERS.leaves, "update_gates.min_entries")).toBe("update_gates.min_entries");
+    expect(leafRoot(undefined, "trigger.cron")).toBe("trigger.cron");
+    const changed = changedLeaves({ mode: "replace" }, { mode: "aggregate", expire_after: "7d" }, "modes.dns").map((p) => leafRoot(FEED_LAYERS.leaves, p));
+    expect([...new Set(changed)]).toEqual(["modes.dns"]);
+  });
+
+  it("merges a declared leaf as one slot in Save mine over it: no trigger is made of two sides' fields", () => {
+    const base = { id: "p", trigger: { kind: "dynamic", min_interval: "2m" } };
+    const mine = { id: "p", trigger: { kind: "cron", cron: "0 3 * * *" } };
+    const theirs = { id: "p", trigger: { kind: "dynamic", min_interval: "10m" } };
+    expect(mergeIntents(base, mine, theirs, FEED_PROVIDER_LAYERS)).toEqual(mine);
+  });
+
+  it("sends a feed's own fields and the settings set here, never its provider or file", () => {
+    const values = { id: "f", name: "F", format: "plain", category: "security", enabled: true, provider: "p", file: "x", system: false, safety_check_against: null, update_gates: { max_change_ratio: 0.2, min_entries: 1 }, modes: { dns: { mode: "aggregate", expire_after: "7d" } } };
+    expect(intentOf(values, ["modes.dns", "update_gates.max_change_ratio"], FEED_LAYERS)).toEqual({ id: "f", name: "F", format: "plain", category: "security", enabled: true, update_gates: { max_change_ratio: 0.2 }, modes: { dns: { mode: "aggregate", expire_after: "7d" } } });
   });
 });

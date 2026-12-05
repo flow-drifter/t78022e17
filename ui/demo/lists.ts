@@ -3,6 +3,7 @@
 // files that got no feed, a held update with its history, and the writes the review makes
 // (a feed turned off or deleted, a provider save that deletes several feeds), answered the way
 // core answers them.
+import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 
@@ -245,6 +246,9 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
   // A bundle save may have taken a new feed in: its alert is resolved by then.
   reconcile(s);
   const provider = seg[0] === "feed-providers" && seg.length >= 2 ? l.providers.find((p) => p.id === seg[1]) : undefined;
+  // A draft's view (#70): what a new provider of the module, or a feed of the format, inherits.
+  if (method === "POST" && path === "/feed-drafts/resolve") return ok(feedIntentView((body ?? {}) as Record<string, unknown>));
+  if (method === "POST" && seg[0] === "download-modules" && seg[2] === "resolve") return ok(providerIntentView({ ...((body ?? {}) as Record<string, unknown>), module: seg[1] }));
   if (method === "GET") {
     if (path === "/safety-findings") {
       // A feed is checked against the bundles its `safety_check_against` names; unset, a security feed's category gives warn-common.
@@ -258,6 +262,10 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
       const counts = { warn: rows.filter((r) => r.kind === "warn").length, allow: rows.filter((r) => r.kind === "allow").length, complete: true };
       return ok({ alerts: [], counts, findings: page(kind ? rows.filter((r) => r.kind === kind) : rows) });
     }
+    if (seg[0] === "feeds" && seg[2] === "resolved") {
+      const f = s.feeds.find((x) => x.id === seg[1]);
+      return f ? ok(feedView(f as Record<string, unknown>)) : notFound("feed");
+    }
     if (path === "/feed-providers") return ok(page(l.providers));
     if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
     if (path === "/feed-providers-review") {
@@ -267,6 +275,8 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     if (seg[0] === "feed-providers" && seg.length >= 2) {
       if (!provider) return notFound("feed provider");
       if (seg.length === 2) return ok(provider);
+      // Live defaults (#70): core's view, as the mock core resolves it (src/test/feed-core.ts).
+      if (seg[2] === "resolved") return ok(providerView(provider as Record<string, unknown>));
       if (seg[2] === "status") return ok(providerStatus(s, l, provider, now));
       if (seg[2] === "checks") return ok(page(provider.id === "hagezi" ? checks(now) : checks(now).slice(0, 12).map((c) => ({ ...c, ok: true, error: null, duration_ms: 610 }))));
       if (seg[2] === "listing") return ok(listing(s, l, provider, q));

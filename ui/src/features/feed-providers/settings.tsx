@@ -14,7 +14,7 @@ import { ProvenanceAside, liveClass, liveState } from "@/components/patterns/set
 import { humanize } from "@/lib/format";
 import { classify, type SchemaObject } from "@/lib/schema";
 import { cn } from "@/lib/utils";
-import { isPlain, keysOf, under } from "@/features/lists/inherit";
+import { at, isPlain, keysOf, under } from "@/features/lists/inherit";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { Issue, FeedProviderDef, ModuleInfo } from "@/api/types";
@@ -145,15 +145,17 @@ export function ModuleConfigForm({
   value: unknown;
   onChange: (v: unknown) => void;
   disabled?: boolean;
-  origin?: (key: string, name: string, control: React.ReactNode) => React.ReactNode;
+  /** `required`: the module needs the setting (nothing to reset it to unless a preset gives it). */
+  origin?: (key: string, name: string, control: React.ReactNode, required: boolean) => React.ReactNode;
 }) {
   const schema = module?.config_schema as SchemaRoot | undefined;
   const overrides = React.useMemo<Record<string, FieldOverride> | undefined>(() => {
     const out: Record<string, FieldOverride> = module?.id === "http" ? { archive: archiveControl } : {};
     if (!schema || !origin) return Object.keys(out).length ? out : undefined;
+    const required = new Set((schema as SchemaObject).required ?? []);
     for (const [key, prop] of Object.entries((schema as SchemaObject).properties ?? {})) {
       const inner = out[key];
-      const render = (p: FieldRenderProps) => origin(key, p.label || humanize(key), inner ? inner(p) : p.renderDefault());
+      const render = (p: FieldRenderProps) => origin(key, p.label || humanize(key), inner ? inner(p) : p.renderDefault(), required.has(key));
       out[key] = isBlock(prop, schema) ? blockOverride(render) : render;
     }
     return out;
@@ -192,18 +194,19 @@ function triggerWords(t: Record<string, unknown>): string {
  * Reset that says what it brings back. Set here, it is marked with an accent bar; an inherited one
  * reads muted, and any edit makes it an override.
  */
-export function OriginNote({ api, path, name, children }: { api: ProviderForm; path: string; name: string; children: React.ReactNode }) {
+export function OriginNote({ api, path, name, required, children }: { api: ProviderForm; path: string; name: string; /** The module needs it: without a value from a preset, there is nothing to reset it to. */ required?: boolean; children: React.ReactNode }) {
   const prov = api.prov(path, valueWords);
   if (!prov || !api.inheritance) return <>{children}</>;
+  const resettable = !required || at(api.inheritance.view?.inherited, path) !== undefined;
   const inside = api.inheritance.overrides.filter((p) => under(p, path) && p !== path).map((p) => humanize(keysOf(p.slice(path.length + 1)).join(" ")).toLowerCase());
   const state = liveState(true, prov);
   return (
     <div className={cn("space-y-1", liveClass(state))} data-live={state} data-path={path}>
       {children}
       <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground" data-slot="origin" data-path={path}>
-        <ProvenanceAside label={name} provenance={prov} onReset={() => api.reset(path)} live />
+        <ProvenanceAside label={name} provenance={prov} onReset={resettable ? () => api.reset(path) : undefined} live />
         {prov.source === "override" && inside.length > 0 && <span>({inside.join(", ")})</span>}
-        {prov.source === "override" && prov.inherited === undefined && <span>Without it, the module&apos;s own default applies.</span>}
+        {prov.source === "override" && resettable && prov.inherited === undefined && <span>Without it, the module&apos;s own default applies.</span>}
         {prov.source === "override" && prov.inherited !== undefined && prov.inherited.length > 40 && <span>{`${prov.inheritedFrom ?? "The default"} would be ${prov.inherited}.`}</span>}
       </p>
     </div>
@@ -264,8 +267,8 @@ export function ProviderSource({ api, modules }: { api: ProviderForm; modules: M
     if (api.creating) api.set("files", mi?.fixed_file ? [fileEntry(mi.fixed_file, defaultFeed(mi))] : []);
   };
   const origin = React.useCallback(
-    (key: string, name: string, control: React.ReactNode) => (
-      <OriginNote api={api} path={`config.${key}`} name={name}>
+    (key: string, name: string, control: React.ReactNode, required: boolean) => (
+      <OriginNote api={api} path={`config.${key}`} name={name} required={required}>
         {control}
       </OriginNote>
     ),

@@ -5,11 +5,21 @@ import { mockApi, mutations, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import fixtures from "@/test/fixtures/core.json";
 import type { FeedDef } from "@/api/types";
+import { feedView } from "@/test/feed-core";
 
 const T = { timeout: 8000 };
 
 const MANUAL = (fixtures as Record<string, unknown>)["/feeds/manual-block"] as FeedDef;
 const PROVIDER: FeedDef = { ...MANUAL, id: "hagezi-tif", name: "HaGeZi TIF", provider: "hagezi", file: "adblock/tif.txt", system: false };
+
+/**
+ * What a save of `feed` sends with a new name (#70): its intent, the fields a save sends of its own
+ * and the settings it sets (here, what differs from the defaults), nothing it inherits.
+ */
+function intentWith(feed: FeedDef, name: string) {
+  const { provider: _p, file: _f, system: _s, safety_check_against: _w, ...sent } = feedView(feed).stored;
+  return { ...sent, name };
+}
 
 /** A feed core keeps: GETs answer the saved feed (alone and in the list), a PUT replaces it. */
 function feedCore(start: FeedDef) {
@@ -79,7 +89,7 @@ describe("renaming a feed from its detail page (issue 96)", () => {
     await waitFor(() => expect(puts(calls, "manual-block")).toHaveLength(1), T);
     expect(screen.queryByRole("alertdialog")).toBeNull();
     const body = puts(calls, "manual-block")[0]!.body as FeedDef;
-    expect(body).toEqual({ ...MANUAL, name: "Blocked by hand" });
+    expect(body).toEqual(intentWith(MANUAL, "Blocked by hand"));
     expect(await screen.findByRole("heading", { name: "Blocked by hand" }, T)).toBeInTheDocument();
     expect(name.value).toBe("Blocked by hand");
     expect(router.state.location.pathname).toBe("/feeds/manual-block");
@@ -97,7 +107,8 @@ describe("renaming a feed from its detail page (issue 96)", () => {
     await user.keyboard("Threat intel");
     await user.click(screen.getByRole("button", { name: "Save feed" }));
     await waitFor(() => expect(puts(calls, "hagezi-tif")).toHaveLength(1), T);
-    expect(puts(calls, "hagezi-tif")[0]!.body).toEqual({ ...PROVIDER, name: "Threat intel" });
+    // Its provider and file are core's to keep; its own settings go as they were set.
+    expect(puts(calls, "hagezi-tif")[0]!.body).toEqual(intentWith(PROVIDER, "Threat intel"));
     expect(await screen.findByRole("heading", { name: "Threat intel" }, T)).toBeInTheDocument();
     expect(router.state.location.pathname).toBe("/feeds/hagezi-tif");
   });

@@ -7,6 +7,7 @@
 import type { components } from "../src/api/schema";
 import type { SecretView } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
+import { providerView } from "../src/test/feed-core";
 
 interface Answer {
   status: number;
@@ -309,6 +310,11 @@ export function withSystem(inner: Inner): Inner {
       if (a.status !== 200) return a;
       if (path === "/feed-providers") return ok({ ...(a.body as Rec), items: ((a.body as { items: Rec[] }).items ?? []).map(withToken) });
       if (seg[0] === "feed-providers" && seg.length === 2) return ok(withToken(a.body as Rec));
+      // Its view (#70) holds the token too, set here.
+      if (seg[0] === "feed-providers" && seg[2] === "resolved") {
+        const inner2 = inner(s, method, `/feed-providers/${seg[1]}`, q, body, now);
+        if (inner2.status === 200) return ok(providerView(withToken(inner2.body as Rec)));
+      }
       if (path === "/metrics") {
         const m = a.body as { step_s: number; series: { name: string }[] };
         const names = (q.get("series") ?? "").split(",").filter((n) => n in CORE_SERIES);

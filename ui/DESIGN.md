@@ -291,15 +291,17 @@ Off stores null, which over a preset's block is a value set here, with its prove
 for the whole block. A choice of a few values is `Choice` (radio rows, as a protocol or a
 strategy), a preset's two-value parameter included.
 
-**Live defaults (A-11: lookup providers, upstreams, upstream groups)** (`features/lists/inherit.ts`,
-`features/lists/live.tsx`; `useListsForm`'s `inherit` for lookup providers, `liveFields` for the
-upstream and group forms). An entity that adopts live defaults stores its intent (#12, decision
+**Live defaults (A-11: lookup providers, upstreams, upstream groups, feed providers, feeds)**
+(`features/lists/inherit.ts`, `features/lists/live.tsx`; `useListsForm`'s `inherit` for lookup
+providers, feed providers and feeds, `liveFields` for the upstream and group forms). An entity that adopts live defaults stores its intent (#12, decision
 record 0220): its managed fields (identity and the preset reference `{id, params}`) and the fields
 set on it. Core resolves the rest from Picket's code defaults and the preset it names, on every
 read, and a release that changes a default or a preset changes every entity that inherits it. The
 form reads the entity's `/resolved` view and shows `effective`; it keeps what is set here beside
 the values (the leaves of `stored` outside the managed fields; lists, scalars, `null` and a value of
-another type are leaves). An edit sets the leaves it changed and nothing else. **Reset** removes
+another type are leaves, and so is an object a kind declares one: a feed provider's `trigger`, a
+feed's `modes.dns`). An edit sets the leaves it changed and nothing else; inside a declared leaf, the
+whole of it, and Reset there brings all of it back. **Reset** removes
 what is set at the path and inside it and puts back the inherited value; a save sends the managed
 fields and what is set here as a sparse object, `null` included as a value. "Save mine over it"
 merges the stored intents path by path, and a save checks that the stored intent is still the one
@@ -338,6 +340,25 @@ that (`servers_group_only`): one required group picker, no server list and no tr
 follows the group's members). Its "New upstream group" starts on the group preset of the same
 service as the provider's preset (`quad9`, `nextdns`).
 
+Feed providers (`features/feed-providers/inherits.tsx`, `settings.tsx`; #70): the provider's page
+shows the chain (Picket's defaults → Preset: OISD big (`oisd-big`) → this provider), **Change
+preset…** (the feed presets of its module, previewed through `POST
+download-modules/{module}/resolve`) and **Remove preset**, which keeps what the preset gave, set
+here, so the provider goes on reading the same files on the same schedule. Each module setting and
+the trigger show their source under them, with Reset; the trigger is one value (`FEED_PROVIDER_LAYERS.leaves`).
+`files` and `exclude` are the provider's own: a preset's were copied once, at its install, and the
+feeds a `files` entry adds take its settings as their own. A new provider asks core what a provider of
+the chosen module inherits, and choosing another module puts its defaults in place of the old
+module's settings.
+
+Feeds (`features/feeds/settings.tsx`, `rule-handling.tsx`; #70): the parsing settings and update
+gates show "Default" or "Set here" by core's view (`GET feeds/{id}/resolved`), with Reset; the
+three keep-or-drop choices are no longer compared with their defaults. The format is the feed's own;
+a format chosen in the draft is resolved through `POST feed-drafts/resolve` (a plain list's names
+match exactly unless set otherwise), and a `domains_as` set here goes when the format is no longer
+`plain`. A rule type's mode and its expiry are one value. A new manual list sends only what is set
+on it.
+
 Upstreams (`features/upstreams/upstream-page.tsx`): a standalone upstream may name an upstream
 preset (a service's address by slot, over DoT or DoH); protocol, address, port, TLS name, path,
 operator and block page addresses each show their source with Reset; the name stays the
@@ -363,7 +384,7 @@ a profile ID is typed; a lookup preset's settings from `POST lookup-modules/{mod
 feed preset's provider and feeds) and **Used by** (from the entity lists' `preset` fields).
 Read-only; an object chooses a preset on its own page.
 
-**Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`). The other kinds store a default
+**Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`: profiles, edge settings). The other kinds store a default
 the same way as a value typed in and core does not say which fields the admin set.
 `schemaProvenance(component, path, value)` therefore answers only what the document can tell:
 **Default** when the value equals the default the OpenAPI document states, **Set here** when it

@@ -188,8 +188,14 @@ export function mockApi(routes: Route[] = []) {
     const providerDraft = req.method === "POST" ? /^\/download-modules\/([^/]+)\/resolve$/.exec(path) : null;
     if (providerDraft) return respond(200, providerIntentView({ ...((body as Record<string, unknown> | undefined) ?? {}), module: decodeURIComponent(providerDraft[1]!) }));
     const feedViewOf = req.method === "GET" ? /^\/(feeds|feed-providers)\/([^/]+)\/resolved$/.exec(path) : null;
-    const served = feedViewOf ? lookup(`/${feedViewOf[1]}/${feedViewOf[2]}`) : undefined;
-    if (feedViewOf && served && typeof served === "object") return respond(200, feedViewOf[1] === "feeds" ? feedView(served as Record<string, unknown>) : providerView(served as Record<string, unknown>));
+    if (feedViewOf) {
+      // The entity as a GET of it answers now (a route's, else the fixture's): its refusal is the view's too.
+      const at = `/${feedViewOf[1]}/${feedViewOf[2]}`;
+      const route = routes.find((r) => (r.method ?? "GET") === "GET" && (typeof r.path === "string" ? r.path === at : r.path.test(at)));
+      const got = route ? (typeof route.body === "function" ? await (route.body as (c: Call) => unknown)({ ...call, path: at }) : route.body) : fx[at];
+      if (isReply(got)) return respond(got.status, got.body ?? {});
+      if (got && typeof got === "object") return respond(200, feedViewOf[1] === "feeds" ? feedView(got as Record<string, unknown>) : providerView(got as Record<string, unknown>));
+    }
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
     if (w5 !== undefined) return respond(200, withConfigured(path, w5, lookup));
     if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });

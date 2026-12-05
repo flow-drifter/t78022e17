@@ -245,5 +245,7 @@ and the UI events core sent meanwhile, among them a burst of alerts raised and b
 preset and sets nothing itself), its resolved view and the views of a `dns` draft with and
 without the preset were captured again for #12 from that release's core. The mock core answers
 GETs from both when a test gives no route of its own; lookup providers with live defaults are
-mocked as intents, resolved from those captured layers, in `src/test/lookup-core.ts`. Tests of the "not available yet" mechanism register
+mocked as intents, resolved from those captured layers, in `src/test/lookup-core.ts`; feed providers
+and feeds (#70) in `src/test/feed-core.ts`, from this release's defaults, the captured download
+modules and the feed presets. Tests of the "not available yet" mechanism register
 endpoints and series for themselves (`src/test/registry.ts`).

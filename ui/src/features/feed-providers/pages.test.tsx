@@ -365,6 +365,51 @@ describe("reviewing what a provider discovered (journey 9)", () => {
   });
 });
 
+describe("a provider's live defaults (#70)", () => {
+  it("shows where its settings come from, sends only what is set here, and keeps the preset's source when the preset is removed", async () => {
+    const user = userEvent.setup();
+    const { calls, providers } = core();
+    providers.elsewhere("hagezi", (p) => ({ ...p, preset: { id: "hagezi" } }));
+    renderApp("/feed-providers/hagezi?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
+    const panel = within(form).getByRole("region", { name: "Inherits from" });
+    expect(panel).toHaveTextContent("Picket's defaults");
+    expect(panel).toHaveTextContent(/Preset: HaGeZi .* \(hagezi\)/);
+    // The preset names the repository; the branch is the provider's own; the trigger is the default.
+    expect(panel).toHaveTextContent("Set here: The module's settings: branch.");
+    const origin = (path: string) => form.querySelector(`[data-slot=origin][data-path="${path}"]`) as HTMLElement;
+    expect(origin("config.repo")).toHaveTextContent(/From preset HaGeZi/);
+    expect(origin("config.branch")).toHaveTextContent("Set here");
+    expect(origin("trigger")).toHaveTextContent("Default");
+    // Removed, the preset's values stay as they were, set here: the provider reads the same files.
+    await user.click(within(panel).getByRole("button", { name: "Remove preset" }));
+    const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
+    await remove.findByText(/What the preset gives is kept, set here/, undefined, T);
+    await user.click(remove.getByRole("button", { name: "Remove preset" }));
+    await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    const body = mutations(calls)[0]!.body as Rec;
+    expect(body.preset).toBeNull();
+    expect(body.config).toEqual({ owner: "hagezi", repo: "dns-blocklists", branch: "main" });
+    expect(body).not.toHaveProperty("trigger");
+  });
+
+  it("sets the trigger here as one value, and Reset gives it back to the default", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/feed-providers/hagezi?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
+    const trigger = form.querySelector(`[data-slot=origin][data-path="trigger"]`)!.parentElement!;
+    await user.clear(within(trigger).getByLabelText(/^Min interval/));
+    await user.type(within(trigger).getByLabelText(/^Min interval/), "10m");
+    await waitFor(() => expect(form.querySelector(`[data-slot=origin][data-path="trigger"]`)).toHaveTextContent("Set here"), T);
+    await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    // The whole trigger is sent: its kind with the interval, never one field of it.
+    expect((mutations(calls)[0]!.body as Rec).trigger).toEqual({ kind: "dynamic", min_interval: "10m" });
+  });
+});
+
 describe("a provider's settings", () => {
   it("names the feeds a save would delete and asks; nothing more is sent on no, and the confirmed save deletes them", async () => {
     const user = userEvent.setup();
