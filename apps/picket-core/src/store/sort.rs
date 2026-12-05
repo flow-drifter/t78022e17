@@ -93,9 +93,10 @@ impl SpoolWriter {
     /// Ends the file and returns it for reading.
     pub fn finish(mut self) -> Result<Spool> {
         self.cut()?;
-        if let Some(mut out) = self.out.take() {
+        if let Some(out) = self.out.as_mut() {
             out.flush()?;
         }
+        self.out = None;
         Ok(Spool {
             fs: self.fs.clone(),
             path: std::mem::take(&mut self.path),
@@ -279,7 +280,7 @@ impl Sorter {
         self.sort_buffer();
         let mut readers = Vec::with_capacity(self.runs.len());
         for run in &self.runs {
-            readers.push(run.reader()?);
+            readers.push(Some(run.reader()?));
         }
         let ways = readers.len() + 1;
         let mut s = Sorted {
@@ -288,7 +289,7 @@ impl Sorter {
             slots: std::mem::take(&mut self.slots),
             slot_at: 0,
             readers,
-            _runs: std::mem::take(&mut self.runs),
+            runs: std::mem::take(&mut self.runs).into_iter().map(Some).collect(),
             heads: vec![Vec::new(); ways],
             live: vec![false; ways],
             heap: Vec::with_capacity(ways),
@@ -314,8 +315,8 @@ pub struct Sorted {
     arena: Vec<u8>,
     slots: Vec<(usize, usize)>,
     slot_at: usize,
-    readers: Vec<SpoolReader>,
-    _runs: Vec<Spool>,
+    readers: Vec<Option<SpoolReader>>,
+    runs: Vec<Option<Spool>>,
     /// The next record of each way (spilled runs oldest first, then the memory buffer).
     heads: Vec<Vec<u8>>,
     live: Vec<bool>,
@@ -335,19 +336,27 @@ impl Sorted {
     fn refill(&mut self, way: usize) -> Result<bool> {
         let head = &mut self.heads[way];
         head.clear();
-        let got = if let Some(r) = self.readers.get_mut(way) {
-            match r.pull()? {
+        let got = if let Some(slot) = self.readers.get_mut(way) {
+            match slot.as_mut().map(SpoolReader::pull).transpose()?.flatten() {
                 Some(rec) => {
                     head.extend_from_slice(rec);
                     true
                 }
-                None => false,
+                None => {
+                    *slot = None;
+                    if let Some(run) = self.runs.get_mut(way) {
+                        *run = None;
+                    }
+                    false
+                }
             }
         } else if let Some((at, len)) = self.slots.get(self.slot_at) {
             head.extend_from_slice(&self.arena[*at..*at + *len]);
             self.slot_at += 1;
             true
         } else {
+            self.arena = Vec::new();
+            self.slots = Vec::new();
             false
         };
         self.live[way] = got;
@@ -528,5 +537,99 @@ mod tests {
         mem.overwrite(&path, &bytes);
         let mut rd = spool.reader().unwrap();
         assert!(rd.pull().is_err());
+    }
+
+    #[test]
+    fn failed_flush_unlinks_spool() {
+        use super::super::fs::{FileRead, Fs};
+        use std::io;
+
+        struct FailFlushWriter(Box<dyn FileWrite>);
+        impl FileWrite for FailFlushWriter {
+            fn write_all(&mut self, b: &[u8]) -> io::Result<()> {
+                self.0.write_all(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::StorageFull, "injected flush error"))
+            }
+            fn sync(&mut self) -> io::Result<()> {
+                self.0.sync()
+            }
+        }
+        #[derive(Debug)]
+        struct FailFlushFs(MemFs);
+        impl Fs for FailFlushFs {
+            fn create(&self, path: &Path) -> io::Result<Box<dyn FileWrite>> {
+                Ok(Box::new(FailFlushWriter(self.0.create(path)?)))
+            }
+            fn open(&self, path: &Path) -> io::Result<Arc<dyn FileRead>> {
+                self.0.open(path)
+            }
+            fn file_len(&self, path: &Path) -> io::Result<Option<u64>> {
+                self.0.file_len(path)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.0.rename(from, to)
+            }
+            fn unlink(&self, path: &Path) -> io::Result<()> {
+                self.0.unlink(path)
+            }
+            fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+                self.0.create_dir_all(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                self.0.remove_dir(path)
+            }
+            fn list(&self, path: &Path) -> io::Result<Vec<String>> {
+                self.0.list(path)
+            }
+            fn sync_dir(&self, path: &Path) -> io::Result<()> {
+                self.0.sync_dir(path)
+            }
+        }
+
+        let mem = MemFs::new();
+        let dir = PathBuf::from("/s");
+        mem.create_dir_all(&dir).unwrap();
+        let fs: FsRef = Arc::new(FailFlushFs(mem.clone()));
+        let mut w = SpoolWriter::create(&fs, dir.join("fail.tmp"), false).unwrap();
+        w.push(b"hello").unwrap();
+        assert!(w.finish().is_err());
+        assert!(
+            mem.files().is_empty(),
+            "partial spool must be unlinked on flush failure"
+        );
+    }
+
+    #[test]
+    fn sorted_unlinks_exhausted_runs_before_end() {
+        let (fs, mem, dir) = fs();
+        let mut s = Sorter::new(&fs, &dir, "t", 1, by_first_four);
+        // Push three disjoint runs in increasing ranges; each run spills at 64 KiB budget.
+        for batch in 0u32..3 {
+            let base = batch * 4000;
+            for j in 0..4000u32 {
+                let mut rec = (base + j).to_be_bytes().to_vec();
+                rec.extend_from_slice(&[0x55u8; 32]);
+                s.push(&rec).unwrap();
+            }
+        }
+        let runs_before = mem.files().len();
+        assert!(
+            runs_before >= 2,
+            "expected multiple spilled runs, got {runs_before}"
+        );
+        let mut out = s.finish().unwrap();
+        // Drain half the records: at least the earliest run must already be unlinked.
+        for _ in 0..6000 {
+            assert!(out.pull().unwrap().is_some());
+        }
+        assert!(
+            mem.files().len() < runs_before,
+            "exhausted runs should unlink early: before={runs_before}, now={}",
+            mem.files().len()
+        );
+        while out.pull().unwrap().is_some() {}
+        assert!(mem.files().is_empty());
     }
 }

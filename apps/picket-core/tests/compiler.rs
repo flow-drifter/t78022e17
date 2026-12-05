@@ -1262,3 +1262,204 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
     }
     assert_eq!(heads[0], heads[1], "one after the other, then interleaved");
 }
+
+/// Production `BuildJob` end-to-end with forced key/op/IP-run spills: exercises mixed rules
+/// (`$badfilter`, `$dnsrewrite`, `$denyallow` entities, patterns, regex, host mappings, hyphen
+/// ancestors across chunk boundaries, IPv4 & IPv6 `::/0`, hot + cold tiers, duplicate feed
+/// membership, non-edge warn bundles, cold drop, and cancelled-build cleanup), asserting byte-for-byte
+/// identical head IDs and decisions against the default unspilled build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_rules() {
+    let mut results = Vec::new();
+    for force_spills in [false, true] {
+        let c = core().await;
+        if force_spills {
+            c.state.keys.set_test_limits(512, 512);
+            c.state.keys.set_ip_runs_limit(4);
+        }
+        manual_feed(&c, "m-ads", json!({"format": "adblock"})).await;
+        manual_feed(&c, "m-aux", json!({"format": "adblock"})).await;
+        manual_feed(&c, "m-hosts", json!({"format": "hosts"})).await;
+        manual_feed(&c, "m-cold", json!({"format": "plain"})).await;
+        put_entity(
+            &c,
+            "bundles",
+            "m-edge",
+            json!({
+                "id": "m-edge",
+                "name": "m-edge",
+                "feeds": [
+                    {"feed": "m-ads"},
+                    {"feed": "m-aux"},
+                    {"feed": "m-hosts"},
+                    {"feed": "m-cold", "tier": "cold"},
+                ]
+            }),
+        )
+        .await;
+        // Reference bundle (no edge bundle: goes Warnings -> Commit directly).
+        put_entity(
+            &c,
+            "bundles",
+            "m-warn",
+            json!({
+                "id": "m-warn",
+                "name": "m-warn",
+                "purpose": "reference",
+                "feeds": [{"feed": "m-ads"}]
+            }),
+        )
+        .await;
+
+        let mut ads1 = String::from(
+            "||a.example^\n\
+             ||a-b.example^\n\
+             ||sub.a.example^\n\
+             @@||ok.a.example^\n\
+             ||rw.example^$dnsrewrite=192.0.2.9\n\
+             ||ent.example^$denyallow=good.example\n\
+             ||bf.example^\n\
+             ||*.pat.example^\n\
+             /^rx[0-9]+\\.example$/\n\
+             ||shared.example^\n",
+        );
+        for i in 0..250 {
+            ads1.push_str(&format!("||h{i:04}.bulk.example^\n"));
+        }
+        save(&c, "m-ads", &ads1).await;
+        save(
+            &c,
+            "m-aux",
+            "||bf.example^$badfilter\n||shared.example^\n10.0.0.0/8\n10.1.0.0/16\n192.0.2.0/24\n198.51.100.0/24\n203.0.113.0/24\n2001:db8::/32\n2001:db8:1::/48\n::/0\n",
+        )
+        .await;
+        save(
+            &c,
+            "m-hosts",
+            "0.0.0.0 h1.example\n0.0.0.0 h2.example\n127.0.0.1 h3.example\n",
+        )
+        .await;
+        let cold1: String = (0..120).map(|i| format!("c{i:04}.cold.example\n")).collect();
+        save(&c, "m-cold", &cold1).await;
+
+        // 1. Fresh builds (edge + reference/non-edge).
+        let h1 = build(&c, "m-edge").await.unwrap();
+        assert!(build(&c, "m-warn").await.is_none(), "reference bundle publishes no edge head");
+        assert_eq!(c.state.keys.work_files(), 0);
+        let staging_left: Vec<_> = std::fs::read_dir(c.dir.path().join("staging"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("keyset-scratch"))
+            .collect();
+        assert!(staging_left.is_empty(), "leftover scratch after fresh build: {staging_left:?}");
+
+        // 2. Incremental build: remove ancestor `a.example` (revealing `sub.a.example` while
+        // keeping `a-b.example`), change rewrite, drop all cold entries.
+        let mut ads2 = String::from(
+            "||a-b.example^\n\
+             ||sub.a.example^\n\
+             @@||ok.a.example^\n\
+             ||rw.example^$dnsrewrite=192.0.2.10\n\
+             ||ent.example^$denyallow=good.example\n\
+             ||bf.example^\n\
+             ||*.pat.example^\n\
+             /^rx[0-9]+\\.example$/\n\
+             ||shared.example^\n",
+        );
+        for i in 10..260 {
+            ads2.push_str(&format!("||h{i:04}.bulk.example^\n"));
+        }
+        save(&c, "m-ads", &ads2).await;
+        save(&c, "m-cold", "").await;
+        let h2 = build(&c, "m-edge").await.unwrap();
+        assert!(build(&c, "m-warn").await.is_none());
+
+        // 3. Full rebuild after definition change (removing cold feed).
+        put_entity(
+            &c,
+            "bundles",
+            "m-edge",
+            json!({
+                "id": "m-edge",
+                "name": "m-edge",
+                "feeds": [
+                    {"feed": "m-ads"},
+                    {"feed": "m-aux"},
+                    {"feed": "m-hosts"},
+                ]
+            }),
+        )
+        .await;
+        let h3 = build(&c, "m-edge").await.unwrap();
+
+        // 4. Interrupted mid-build recovery: drive BuildJob until BuildWork (and spilled scratch
+        //    files under forced limits) exist on disk, drop the job, then run production
+        //    `compiler::recover` + settle (no manual `end_build`) and verify clean staging and
+        //    identical recovered head.
+        let mut cancel_hosts = String::new();
+        for i in 0..80 {
+            cancel_hosts.push_str(&format!("0.0.0.0 cancel{i:03}.example\n"));
+        }
+        save(&c, "m-hosts", &cancel_hosts).await;
+        let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "m-edge");
+        let mut saw_work = false;
+        let mut saw_spill = false;
+        for _ in 0..8 {
+            let _ = job.step().await.unwrap();
+            if c.state.keys.work_files() > 0 {
+                saw_work = true;
+            }
+            if std::fs::read_dir(c.dir.path().join("staging"))
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("keyset-scratch"))
+            {
+                saw_spill = true;
+            }
+            if saw_work && (saw_spill || !force_spills) {
+                break;
+            }
+            assert_ne!(
+                job.phase_name(),
+                "done",
+                "expected build to still be in progress before interruption"
+            );
+        }
+        assert!(saw_work, "expected BuildJob to open BuildWork before drop");
+        if force_spills {
+            assert!(saw_spill, "expected forced-spill BuildJob to create scratch files before drop");
+        }
+        drop(job);
+        let recovered = picket_core::compiler::recover(&c.state).await.unwrap();
+        assert!(recovered >= 1, "expected recover to schedule interrupted bundle");
+        let h4 = settle(&c, "m-edge").await.unwrap();
+        assert_eq!(c.state.keys.work_files(), 0);
+        let staging_after: Vec<_> = std::fs::read_dir(c.dir.path().join("staging"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("keyset-scratch"))
+            .collect();
+        assert!(staging_after.is_empty(), "leftover scratch after recover: {staging_after:?}");
+
+        let decs = decisions_of(
+            &c,
+            &h3,
+            &[
+                "a.example",
+                "a-b.example",
+                "sub.a.example",
+                "ok.a.example",
+                "bf.example",
+                "rw.example",
+                "h1.example",
+                "h0050.bulk.example",
+                "c0001.cold.example",
+            ],
+        );
+        results.push((h1, h2, h3, h4, decs));
+    }
+    assert_eq!(
+        results[0], results[1],
+        "forced-spill production BuildJob must match unspilled build bit-for-bit"
+    );
+}

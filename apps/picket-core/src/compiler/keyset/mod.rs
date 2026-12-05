@@ -27,9 +27,11 @@
 
 mod files;
 pub mod scratch;
+#[cfg(test)]
 pub(crate) mod sql;
 #[cfg(test)]
 mod tests;
+mod work;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -165,6 +167,10 @@ pub trait BuildKeys {
     /// True when `key` is a changed key.
     fn is_changed(&self, key: &str) -> Result<bool>;
 
+    /// Releases the changed-key set once compilation, cancellations and warning checks have
+    /// finished reading it, freeing scratch disk before base assembly and commit.
+    fn release_changed(&self) {}
+
     /// Records the key pass's ops (a fresh build: stages the keys they leave).
     fn write(&self, ops: &[Op]) -> Result<()>;
 
@@ -264,10 +270,25 @@ pub struct Keys {
 impl Keys {
     /// The key sets of `reg`; builds' work files under `work_dir` (`<data dir>/staging`).
     pub fn new(reg: KeyRegistry, work_dir: &Path) -> Keys {
-        Keys {
-            reg,
-            scratch: Scratch::new(work_dir),
-        }
+        let scratch = Scratch::new_on(work_dir, reg.fs().clone(), reg.staging());
+        Keys { reg, scratch }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_limits(reg: KeyRegistry, work_dir: &Path, changed: usize, ops: usize) -> Keys {
+        let scratch = Scratch::new_on(work_dir, reg.fs().clone(), reg.staging());
+        scratch.set_test_limits(changed, ops);
+        Keys { reg, scratch }
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_test_limits(&self, changed: usize, ops: usize) {
+        self.scratch.set_test_limits(changed, ops);
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_ip_runs_limit(&self, ip_runs: usize) {
+        self.scratch.set_ip_runs_limit(ip_runs);
     }
 
     pub fn registry(&self) -> &KeyRegistry {
@@ -404,18 +425,12 @@ impl Keys {
         Ok(())
     }
 
-    /// The rows of work table `table` in the work file of `bundle`'s build (0 without one).
+    /// The rows of work table `table` in the work state of `bundle`'s build (0 without one).
     pub fn work_rows(&self, bundle: &str, table: &str) -> Result<i64> {
-        let Some(work) = self.scratch.existing(bundle) else {
+        let Some(work) = self.scratch.existing_work(bundle) else {
             return Ok(0);
         };
-        work.with(|c| {
-            Ok(c.query_row(
-                &format!("SELECT count(*) FROM {table} WHERE bundle_id = ?1"),
-                [bundle],
-                |r| r.get(0),
-            )?)
-        })
+        work.table_rows(bundle, table)
     }
 }
 

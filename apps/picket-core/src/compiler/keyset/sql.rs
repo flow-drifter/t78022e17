@@ -222,16 +222,6 @@ impl<'c> SqlKeys<'c> {
             head: "bundle_keys",
         }
     }
-
-    /// A build's work tables in its work file `c`.
-    pub(crate) fn work(c: &'c Connection, bundle: &'c str, fresh: bool) -> SqlKeys<'c> {
-        SqlKeys {
-            c,
-            bundle,
-            fresh,
-            head: "bundle_build_base",
-        }
-    }
 }
 
 impl SqlKeys<'_> {

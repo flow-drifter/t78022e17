@@ -550,10 +550,11 @@ impl SegWriter {
         tail.extend_from_slice(&crc.to_le_bytes());
         self.emit(&tail)?;
         let hash = *self.hasher.finalize().as_bytes();
-        if let Some(mut out) = self.out.take() {
+        if let Some(out) = self.out.as_mut() {
             out.write_all(&hash)?;
             out.sync()?;
         }
+        self.out = None;
         let mut meta = self.meta.clone();
         if meta.records == 0 {
             meta.min_id = 0;
@@ -2256,5 +2257,26 @@ pub(crate) mod tests {
         let ten = picket_rules::ip::IpRange::parse("10.0.0.0/8").unwrap();
         assert!(f.may_contain(filter::key_hash(&ten.first_bytes())));
         assert_eq!(salvage(&fs, path).0, want);
+    }
+
+    #[test]
+    fn seg_writer_finish_unlinks_partial_file_on_sync_failure() {
+        use super::super::fs::Fault;
+        let (fs, m) = mem();
+        let path = Path::new("/d/staging/fail-sync.seg");
+        let mut w = SegWriter::create(&fs, path, Path::new("/d/staging")).unwrap();
+        w.add(&name(1, "ads.example.com", 1)).unwrap();
+        m.count_only(&[Op::Sync]);
+        m.fail_at(0, Fault::Error);
+        assert!(w.finish().is_err());
+        assert!(
+            m.read(path).is_none(),
+            "sync failure must unlink partial segment file"
+        );
+        assert!(
+            m.files().is_empty(),
+            "no leftover staging files after failed finish: {:?}",
+            m.files()
+        );
     }
 }

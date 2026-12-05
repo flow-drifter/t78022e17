@@ -160,6 +160,8 @@ pub struct KvWriter {
     payload: Vec<u8>,
     packed: Vec<u8>,
     index: Vec<BlockRef>,
+    /// Pre-sized filter when the exact record count is known upfront (avoids `kvhash` spills).
+    direct_filter: Option<Filter>,
     hashes: Vec<u64>,
     spill: Option<SpoolWriter>,
     records: u64,
@@ -170,7 +172,23 @@ impl KvWriter {
     /// Starts a file of `kind` at `path` (a name under `staging/`); temporary files go to
     /// `staging`.
     pub fn create(fs: &FsRef, path: &Path, staging: &Path, kind: KvKind) -> Result<KvWriter> {
+        Self::create_with_hint(fs, path, staging, kind, None)
+    }
+
+    /// Starts a file of `kind` with an optional exact `expected_keys` count. When provided and
+    /// larger than [`HASHES_IN_MEMORY`], hashes insert straight into the final [`Filter`],
+    /// avoiding temporary `kvhash` spills while producing identical output when the count matches.
+    pub fn create_with_hint(
+        fs: &FsRef,
+        path: &Path,
+        staging: &Path,
+        kind: KvKind,
+        expected_keys: Option<u64>,
+    ) -> Result<KvWriter> {
         let out = fs.create(path)?;
+        let direct_filter = expected_keys
+            .filter(|&n| n > HASHES_IN_MEMORY as u64)
+            .map(Filter::for_keys);
         let mut w = KvWriter {
             fs: fs.clone(),
             staging: staging.to_path_buf(),
@@ -188,6 +206,7 @@ impl KvWriter {
             payload: Vec::new(),
             packed: Vec::new(),
             index: Vec::new(),
+            direct_filter,
             hashes: Vec::new(),
             spill: None,
             records: 0,
@@ -255,6 +274,10 @@ impl KvWriter {
     }
 
     fn add_hash(&mut self, h: u64) -> Result<()> {
+        if let Some(f) = self.direct_filter.as_mut() {
+            f.insert(h);
+            return Ok(());
+        }
         if self.spill.is_none() && self.hashes.len() >= HASHES_IN_MEMORY {
             let path = self.staging.join(temp_name("kvhash"));
             let mut w = SpoolWriter::create(&self.fs, path, false)?;
@@ -327,17 +350,24 @@ impl KvWriter {
         }
         let index_len = self.emit_part(&part, true)?;
 
-        let mut f = Filter::for_keys(self.records);
-        for h in self.hashes.drain(..) {
-            f.insert(h);
-        }
-        if let Some(w) = self.spill.take() {
-            let spool = w.finish()?;
-            let mut rd = spool.reader()?;
-            while let Some(rec) = rd.pull()? {
-                f.insert(u64::from_le_bytes(Reader::new(rec).array()?));
+        let f = match self.direct_filter.take() {
+            Some(f) if self.records > 0 => f,
+            Some(_) => Filter::for_keys(0),
+            None => {
+                let mut f = Filter::for_keys(self.records);
+                for h in self.hashes.drain(..) {
+                    f.insert(h);
+                }
+                if let Some(w) = self.spill.take() {
+                    let spool = w.finish()?;
+                    let mut rd = spool.reader()?;
+                    while let Some(rec) = rd.pull()? {
+                        f.insert(u64::from_le_bytes(Reader::new(rec).array()?));
+                    }
+                }
+                f
             }
-        }
+        };
         let filter_off = self.pos;
         let filter_len = self.emit_part(f.as_bytes(), false)?;
 
@@ -365,10 +395,11 @@ impl KvWriter {
         tail.extend_from_slice(&crc.to_le_bytes());
         self.emit(&tail)?;
         let hash = *self.hasher.finalize().as_bytes();
-        if let Some(mut out) = self.out.take() {
+        if let Some(out) = self.out.as_mut() {
             out.write_all(&hash)?;
             out.sync()?;
         }
+        self.out = None;
         Ok(KvMeta {
             kind: self.kind,
             records: self.records,
@@ -1338,5 +1369,103 @@ pub(crate) mod tests {
         // Written again, it is the same file.
         write_kv(&fs, "/d/staging/again.kv", KvKind::Base, &want);
         assert_eq!(m.read(Path::new("/d/staging/again.kv")), Some(unhex(GOLDEN)));
+    }
+
+    #[test]
+    fn hinted_kv_writer_matches_spilled_writer_and_sync_failure_unlinks() {
+        use super::super::fs::{Fault, Op};
+        let (fs, m) = mem();
+        // Verify exact byte identity for create_with_hint below HASHES_IN_MEMORY.
+        let want = golden_records();
+        let hinted = Path::new("/d/staging/hinted.kv");
+        let mut w = KvWriter::create_with_hint(
+            &fs,
+            hinted,
+            Path::new("/d/staging"),
+            KvKind::Base,
+            Some(want.len() as u64),
+        )
+        .unwrap();
+        for (k, v) in &want {
+            w.add(k, v.as_deref()).unwrap();
+        }
+        w.finish().unwrap();
+        assert_eq!(m.read(hinted), Some(unhex(GOLDEN)));
+
+        // Above HASHES_IN_MEMORY: create_with_hint streams directly into the Filter with zero
+        // kvhash spool files and produces byte-identical output to the spilled writer.
+        let n = HASHES_IN_MEMORY as u64 + 10;
+        let spilled_path = Path::new("/d/staging/big-spilled.kv");
+        let hinted_big_path = Path::new("/d/staging/big-hinted.kv");
+        let mut ws = KvWriter::create(&fs, spilled_path, Path::new("/d/staging"), KvKind::Base).unwrap();
+        for i in 0..n {
+            ws.add(format!("{i:012}").as_bytes(), Some(b"")).unwrap();
+        }
+        ws.finish().unwrap();
+
+        let log_before = m.log().len();
+        let mut wh = KvWriter::create_with_hint(
+            &fs,
+            hinted_big_path,
+            Path::new("/d/staging"),
+            KvKind::Base,
+            Some(n),
+        )
+        .unwrap();
+        for i in 0..n {
+            wh.add(format!("{i:012}").as_bytes(), Some(b"")).unwrap();
+        }
+        wh.finish().unwrap();
+        assert_eq!(m.read(hinted_big_path), m.read(spilled_path));
+        let created_spools: Vec<_> = m.log()[log_before..]
+            .iter()
+            .filter(|(op, p)| *op == Op::Create && p.to_string_lossy().contains("kvhash"))
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert!(
+            created_spools.is_empty(),
+            "hinted writer spilled kvhash: {created_spools:?}"
+        );
+
+        // Mismatched hints above HASHES_IN_MEMORY: zero records emits an empty filter, and
+        // under/over-hinted non-empty files still find every inserted key without false negatives.
+        let zero_hinted = Path::new("/d/staging/zero-hinted.kv");
+        let wz = KvWriter::create_with_hint(&fs, zero_hinted, Path::new("/d/staging"), KvKind::Base, Some(n))
+            .unwrap();
+        let zm = wz.finish().unwrap();
+        assert_eq!(zm.records, 0);
+        assert!(
+            zm.bytes < 512,
+            "zero records with large hint should emit tiny empty filter, got {}",
+            zm.bytes
+        );
+
+        let over_hinted = Path::new("/d/staging/over-hinted.kv");
+        let mut wo =
+            KvWriter::create_with_hint(&fs, over_hinted, Path::new("/d/staging"), KvKind::Base, Some(n))
+                .unwrap();
+        for i in 0..100u64 {
+            wo.add(format!("{i:012}").as_bytes(), Some(b"v")).unwrap();
+        }
+        wo.finish().unwrap();
+        let fo = KvFile::open(&fs, over_hinted, None).unwrap();
+        for i in 0..100u64 {
+            assert_eq!(
+                fo.get(format!("{i:012}").as_bytes()).unwrap(),
+                Some(Some(b"v".to_vec()))
+            );
+        }
+
+        // Inject a sync failure on KvWriter::finish and confirm the partial file is unlinked.
+        let fail_path = Path::new("/d/staging/fail-sync.kv");
+        let mut w2 = KvWriter::create(&fs, fail_path, Path::new("/d/staging"), KvKind::Base).unwrap();
+        w2.add(b"com.a", Some(b"v")).unwrap();
+        m.count_only(&[Op::Sync]);
+        m.fail_at(0, Fault::Error);
+        assert!(w2.finish().is_err());
+        assert!(
+            m.read(fail_path).is_none(),
+            "sync failure must unlink partial kv file"
+        );
     }
 }

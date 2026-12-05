@@ -787,6 +787,70 @@ async fn a_full_build_of_a_damaged_key_set_interrupted_anywhere_is_whole_or_abse
     build_matrix(Build::Fresh).await;
 }
 
+/// Spilled build scratch under tight disk quota (ENOSPC) and with a live reader held across
+/// fresh-base zero-copy placement: ENOSPC fails the build without marking the healthy key set
+/// damaged or leaving staging files behind, the retry succeeds, and an open reader keeps its old
+/// view intact until dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
+    let base = bundle_baseline().await;
+    let s = build_prepared(&base, Build::Routine).await;
+    s.c.state.keys.set_test_limits(512, 512);
+    let before = key_seen(&s).await;
+
+    // 1. Tight quota forces ENOSPC during spilled build scratch/commit writes.
+    let used_now: u64 = s
+        .mem
+        .files()
+        .iter()
+        .filter_map(|p| s.mem.read(p).map(|b| b.len() as u64))
+        .sum();
+    s.mem.set_quota(Some(used_now + 2048));
+    assert!(
+        !perform_build(&s, Build::Routine, false).await,
+        "build under tight quota must fail"
+    );
+    s.mem.set_quota(None);
+    assert!(
+        !s.c.state.keys.registry().is_damaged(BUNDLE),
+        "ENOSPC on spilled build must not mark healthy key set damaged"
+    );
+    assert_eq!(staged(&s.mem), Vec::<PathBuf>::new(), "staging clean after ENOSPC");
+    assert_eq!(s.c.state.keys.work_files(), 0);
+    assert_eq!(key_seen(&s).await.keys, before.keys);
+
+    // Retry with quota lifted succeeds cleanly.
+    assert!(perform_build(&s, Build::Routine, true).await);
+    assert_eq!(staged(&s.mem), Vec::<PathBuf>::new());
+    let after_routine = key_seen(&s).await;
+    assert_ne!(after_routine.keys, before.keys);
+
+    // 2. Hold an old reader view across a spilled Fresh build (zero-copy fresh-base placement).
+    let old_view = s.c.state.keys.registry().view(BUNDLE);
+    let old_files: Vec<PathBuf> = old_view.files().map(|f| f.path().to_path_buf()).collect();
+    assert!(perform_build(&s, Build::Fresh, false).await);
+    assert_eq!(staged(&s.mem), Vec::<PathBuf>::new());
+    // Old reader still reads every previous key from its pinned files.
+    let mut old_count = 0usize;
+    let mut w = old_view.walk("").unwrap();
+    while w.pull().unwrap().is_some() {
+        old_count += 1;
+    }
+    assert_eq!(old_count, after_routine.keys.len());
+    drop(w);
+    drop(old_view);
+    let now = key_seen(&s).await;
+    assert_eq!(now.keys, after_routine.keys);
+    assert_eq!(key_files_on_disk(&s.mem), now.named);
+    for old_f in old_files {
+        assert!(
+            s.mem.read(&old_f).is_none(),
+            "replaced file must unlink once last reader drops: {}",
+            old_f.display()
+        );
+    }
+}
+
 /// Lead review note 4 (decision 0060 §8): a key-set file that a start finds missing, short or
 /// not the file its row's hash names is damage, never a failed start. The bundle builds in full
 /// at once: its keys as they were, every shard a new base of a new version, the mark gone. Its

@@ -56,9 +56,20 @@ pub enum StoreError {
     /// A caller broke the store's contract (records out of order, a value past a format limit).
     #[error("store misuse: {0}")]
     Misuse(String),
+    /// A failure on an ephemeral staging/scratch file (never indicates damage to committed store files).
+    #[error("staging scratch error: {0}")]
+    Scratch(#[source] Box<StoreError>),
 }
 
 impl StoreError {
+    /// Wraps a staging/scratch error so callers never confuse it with committed store damage.
+    pub(crate) fn scratch(e: StoreError) -> StoreError {
+        match e {
+            s @ StoreError::Scratch(_) => s,
+            other => StoreError::Scratch(Box::new(other)),
+        }
+    }
+
     /// True when the file itself is damaged (as opposed to an I/O failure reading it).
     pub fn is_corrupt(&self) -> bool {
         matches!(self, StoreError::Corrupt(_))
@@ -72,7 +83,7 @@ impl StoreError {
         match self {
             StoreError::Corrupt(_) => true,
             StoreError::Io(e) => io_lost(e),
-            StoreError::Unsupported(_) | StoreError::Misuse(_) => false,
+            StoreError::Unsupported(_) | StoreError::Misuse(_) | StoreError::Scratch(_) => false,
         }
     }
 }

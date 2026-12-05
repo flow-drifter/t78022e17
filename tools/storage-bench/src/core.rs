@@ -762,6 +762,8 @@ impl CoreStore {
                 build_keys.write(&ops_batch)?;
                 ops_batch.clear();
             }
+            // Done reading changed keys: release any spilled files before delta/commit peak.
+            build_keys.release_changed();
         }
         drop(src);
 
@@ -1077,6 +1079,8 @@ impl CoreStore {
                 build_keys.write(&ops_batch)?;
                 ops_batch.clear();
             }
+            // Done reading changed keys: release any spilled files before delta/commit peak.
+            build_keys.release_changed();
         }
 
         // 4. Special parts, IP-runs diff, shard deltas, and head.
@@ -1337,15 +1341,7 @@ impl Store for CoreStore {
         if let Some(err) = stage_err {
             return Err(err);
         }
-        let mut collapse = stage.finish()?;
-        let staged_set = loop {
-            if let Some(set) = collapse.step(usize::MAX)? {
-                break set;
-            }
-        };
-        let staged_count = staged_set.rows;
-
-        // Join against the feed's current view.
+        let collapse = stage.finish()?;
         let cur_view = self
             .feeds
             .live(&feed.id)
@@ -1367,18 +1363,36 @@ impl Store for CoreStore {
             replayed_listing: None,
             policy_drops: Box::new(|_| false),
         };
-        let mut join = Join::start(
-            &self.fs,
-            &self.feeds.staging(),
-            cur_view.clone(),
-            Some(&staged_set),
-            plan,
-        )?;
+        // Stream Collapse -> Join without `staged-*.tmp` when dateless; fall back to materialized
+        // collapse when a feed carries out-of-band dates (MISP).
+        let (staged_set, mut join) = match collapse.try_into_stream() {
+            Ok(stream) => (
+                None,
+                Join::start_streaming(&self.fs, &self.feeds.staging(), cur_view.clone(), stream, plan)?,
+            ),
+            Err(mut collapse) => {
+                let set = loop {
+                    if let Some(s) = collapse.step(usize::MAX)? {
+                        break s;
+                    }
+                };
+                let join = Join::start(
+                    &self.fs,
+                    &self.feeds.staging(),
+                    cur_view.clone(),
+                    Some(&set),
+                    plan,
+                )?;
+                (Some(set), join)
+            }
+        };
         let joined = loop {
             if let Some(j) = join.step(usize::MAX)? {
                 break j;
             }
         };
+        drop(staged_set);
+        let staged_count: u64 = joined.staged_by_type.iter().sum();
         let ch = joined.changes.clone();
         let added: u64 = ch.added.iter().sum();
         let removed: u64 = ch.removed.iter().sum();
@@ -1431,6 +1445,7 @@ impl Store for CoreStore {
                     }
                 }
             };
+            drop(dw);
             let placed = control::place(&self.feeds, tmp, dir, &file_name)?;
             let seg_row = SegRow::of(file_name, kind, run_u64, &meta);
             let seg = self.feeds.open_segment(dir, &seg_row.file, seg_row.expect())?;

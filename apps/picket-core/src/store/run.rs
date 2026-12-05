@@ -28,7 +28,7 @@ use super::record::{self, Addr, Ident, Rec, RunRef, Sect, Seen, kind_code, kind_
 use super::segment::{SegMeta, SegWriter};
 use super::sort::{Sorted, Sorter, Spool, SpoolReader, SpoolWriter, temp_name};
 use super::view::Merge;
-use super::{Result, corrupt, misuse};
+use super::{Result, StoreError, corrupt, misuse};
 
 /// Memory of the sort of a run's parsed entries (decision 0003).
 const STAGE_SORT_BYTES: usize = 32 << 20;
@@ -107,7 +107,7 @@ fn put_staged(s: &Staged, out: &mut Vec<u8>) {
     out.extend_from_slice(&s.first_seen.to_le_bytes());
     put_var(out, s.line_no.map_or(0, |n| n.saturating_add(1)));
     out.push(u8::from(s.redirect));
-    put_bytes(out, s.raw.as_bytes());
+    record::encode_raw(s.kind, &s.key, &s.raw, out);
 }
 
 /// The section and identity of an encoded staged entry, in comparison order.
@@ -166,7 +166,7 @@ fn get_staged(rec: &[u8]) -> Result<Staged> {
     let first_seen = r.i64_le()?;
     let line_no = r.var()?.checked_sub(1);
     let redirect = r.u8()? != 0;
-    let raw = text(r.len_bytes()?)?;
+    let raw = record::decode_raw(&mut r, kind, &key)?;
     Ok(Staged {
         rule_type,
         kind,
@@ -272,7 +272,6 @@ impl Stage {
 
     /// Ends the input: what is left is the collapse of duplicates, in bounded steps.
     pub fn finish(self) -> Result<Collapse> {
-        let out = SpoolWriter::create(&self.fs, self.staging.join(temp_name("staged")), true)?;
         let (by_raw, dates) = match self.dates {
             Some(d) => (
                 Some(Sorter::new(
@@ -292,10 +291,11 @@ impl Stage {
             phase: Phase::Collapse {
                 sorted: self.rows.finish()?,
                 cur: None,
-                out,
+                out: None,
                 by_raw,
                 dates,
             },
+            pushed: self.seq,
             by_type: [0; 3],
             rows: 0,
             bad_dates: 0,
@@ -304,12 +304,20 @@ impl Stage {
     }
 }
 
+/// Active raw-text match being stepped through inside [`Phase::Dates`], bounded per scheduler step.
+enum DateGroup {
+    /// Reading all remaining dates with `text`, tracking the earliest valid timestamp.
+    Dates { text: Vec<u8>, min_valid: Option<i64> },
+    /// Emitting one `by_pos` update per staged row matching `text`.
+    Rows { text: Vec<u8>, min_valid: Option<i64> },
+}
+
 enum Phase {
     /// The sorted entries, one per identity.
     Collapse {
         sorted: Sorted,
         cur: Option<Staged>,
-        out: SpoolWriter,
+        out: Option<SpoolWriter>,
         /// (line text, position) of every entry, when the run has dates.
         by_raw: Option<Sorter>,
         dates: Option<Sorted>,
@@ -322,6 +330,7 @@ enum Phase {
         /// The next (text, position) not yet matched.
         row: Option<(Vec<u8>, u64)>,
         date: Option<(Vec<u8>, Option<i64>)>,
+        active: Option<DateGroup>,
         by_pos: Sorter,
     },
     /// The joined dates applied to the entries, in their order.
@@ -341,6 +350,7 @@ pub struct Collapse {
     fs: FsRef,
     staging: PathBuf,
     phase: Phase,
+    pushed: u64,
     by_type: PerType<u64>,
     rows: u64,
     bad_dates: u64,
@@ -369,6 +379,42 @@ fn raw_date(rec: &[u8]) -> Result<(Vec<u8>, Option<i64>)> {
 }
 
 impl Collapse {
+    /// Entries pushed into the stage before duplicate collapsing.
+    pub fn pushed(&self) -> u64 {
+        self.pushed
+    }
+
+    /// True when the stage collected out-of-band dates (MISP) that require a second pass.
+    pub fn has_dates(&self) -> bool {
+        matches!(
+            &self.phase,
+            Phase::Collapse { dates: Some(_), .. } | Phase::Dates { .. } | Phase::Apply { .. }
+        )
+    }
+
+    /// Turns an unstarted, dateless collapse into a streaming iterator for [`Join::start_streaming`],
+    /// avoiding materializing a `staged-*.tmp` spool when the staged set need not be re-read.
+    /// Returns `Err(Box::new(self))` when the collapse cannot stream (for example, it holds MISP dates).
+    pub fn try_into_stream(self) -> std::result::Result<CollapseStream, Box<Self>> {
+        match self.phase {
+            Phase::Collapse {
+                sorted,
+                cur: None,
+                out: None,
+                by_raw: None,
+                dates: None,
+            } => Ok(CollapseStream {
+                sorted,
+                cur: None,
+                pending: None,
+                head: None,
+                done: false,
+                by_type: [0; 3],
+            }),
+            _ => Err(Box::new(self)),
+        }
+    }
+
     fn emit(
         out: &mut SpoolWriter,
         by_raw: Option<&mut Sorter>,
@@ -399,10 +445,14 @@ impl Collapse {
                 Phase::Collapse {
                     mut sorted,
                     mut cur,
-                    mut out,
+                    out,
                     mut by_raw,
                     dates,
                 } => {
+                    let mut out = match out {
+                        Some(w) => w,
+                        None => SpoolWriter::create(&self.fs, self.staging.join(temp_name("staged")), true)?,
+                    };
                     let mut ended = false;
                     while left > 0 {
                         left -= 1;
@@ -434,7 +484,7 @@ impl Collapse {
                         self.phase = Phase::Collapse {
                             sorted,
                             cur,
-                            out,
+                            out: Some(out),
                             by_raw,
                             dates,
                         };
@@ -459,6 +509,7 @@ impl Collapse {
                                 dates,
                                 row: None,
                                 date: None,
+                                active: None,
                                 by_pos: Sorter::new(
                                     &self.fs,
                                     &self.staging,
@@ -477,53 +528,78 @@ impl Collapse {
                     mut dates,
                     mut row,
                     mut date,
+                    mut active,
                     mut by_pos,
                 } => {
                     let mut ended = false;
                     while left > 0 {
                         left -= 1;
-                        if row.is_none() {
-                            row = by_raw.pull()?.map(raw_pos).transpose()?;
-                        }
-                        if date.is_none() {
-                            date = dates.pull()?.map(raw_date).transpose()?;
-                        }
-                        let (Some((raw, pos)), Some((value, when))) = (&row, &date) else {
-                            ended = true;
-                            break;
-                        };
-                        match raw.cmp(value) {
-                            Ordering::Less => row = None,
-                            Ordering::Greater => date = None,
-                            Ordering::Equal => {
-                                // Every entry written as this text, then every date of it.
-                                let mut group = vec![*pos];
-                                let text = raw.clone();
-                                loop {
-                                    row = by_raw.pull()?.map(raw_pos).transpose()?;
-                                    match &row {
-                                        Some((r, p)) if *r == text => group.push(*p),
-                                        _ => break,
+                        match active.take() {
+                            Some(DateGroup::Dates { text, mut min_valid }) => {
+                                if date.is_none() {
+                                    date = dates.pull()?.map(raw_date).transpose()?;
+                                }
+                                match &date {
+                                    Some((v, w)) if *v == text => {
+                                        match *w {
+                                            Some(d) => min_valid = Some(min_valid.map_or(d, |m| m.min(d))),
+                                            // A date that cannot be read is an error of its value.
+                                            None => self.bad_dates += 1,
+                                        }
+                                        date = None;
+                                        active = Some(DateGroup::Dates { text, min_valid });
+                                    }
+                                    _ => {
+                                        active = Some(DateGroup::Rows { text, min_valid });
                                     }
                                 }
-                                let mut when = *when;
-                                loop {
-                                    match when {
-                                        Some(d) => {
-                                            for p in &group {
-                                                self.buf.clear();
-                                                self.buf.extend_from_slice(&p.to_be_bytes());
-                                                self.buf.extend_from_slice(&d.to_le_bytes());
-                                                by_pos.push(&self.buf)?;
-                                            }
+                            }
+                            Some(DateGroup::Rows { text, min_valid }) => {
+                                if row.is_none() {
+                                    row = by_raw.pull()?.map(raw_pos).transpose()?;
+                                }
+                                match &row {
+                                    Some((r, p)) if *r == text => {
+                                        if let Some(d) = min_valid {
+                                            self.buf.clear();
+                                            self.buf.extend_from_slice(&p.to_be_bytes());
+                                            self.buf.extend_from_slice(&d.to_le_bytes());
+                                            by_pos.push(&self.buf)?;
                                         }
-                                        // A date that cannot be read is an error of its value.
-                                        None => self.bad_dates += 1,
+                                        row = None;
+                                        active = Some(DateGroup::Rows { text, min_valid });
                                     }
+                                    _ => {}
+                                }
+                            }
+                            None => {
+                                if row.is_none() {
+                                    row = by_raw.pull()?.map(raw_pos).transpose()?;
+                                }
+                                if date.is_none() {
                                     date = dates.pull()?.map(raw_date).transpose()?;
-                                    match &date {
-                                        Some((v, w)) if *v == text => when = *w,
-                                        _ => break,
+                                }
+                                let (Some((raw, _)), Some((value, when))) = (&row, &date) else {
+                                    ended = true;
+                                    break;
+                                };
+                                match raw.cmp(value) {
+                                    Ordering::Less => row = None,
+                                    Ordering::Greater => date = None,
+                                    Ordering::Equal => {
+                                        // Reduce every date for this raw text to its earliest valid
+                                        // date and invalid-date count first, then emit one update
+                                        // per matching position — one record per budget unit.
+                                        let text = raw.clone();
+                                        let min_valid = match *when {
+                                            Some(d) => Some(d),
+                                            None => {
+                                                self.bad_dates += 1;
+                                                None
+                                            }
+                                        };
+                                        date = None;
+                                        active = Some(DateGroup::Dates { text, min_valid });
                                     }
                                 }
                             }
@@ -536,6 +612,7 @@ impl Collapse {
                             dates,
                             row,
                             date,
+                            active,
                             by_pos,
                         };
                         return Ok(None);
@@ -659,6 +736,125 @@ impl StagedReader {
         self.prime()?;
         self.primed = false;
         Ok(self.head.take())
+    }
+}
+
+/// Streaming duplicate-collapsing pass over a [`Stage`]'s sorted runs, fed straight into [`Join`]
+/// without materializing a `staged-*.tmp` spool.
+pub struct CollapseStream {
+    sorted: Sorted,
+    cur: Option<Staged>,
+    pending: Option<Staged>,
+    head: Option<Staged>,
+    done: bool,
+    by_type: PerType<u64>,
+}
+
+impl CollapseStream {
+    /// Advances at most `*left` sorted input records toward the next collapsed entry.
+    /// Returns `Ok(true)` once `self.head` is ready or the stream reached EOF, or `Ok(false)` if
+    /// the step budget expired mid-duplicate-group.
+    fn step_prime(&mut self, left: &mut usize) -> Result<bool> {
+        while self.head.is_none() && !self.done {
+            if self.cur.is_none() {
+                if let Some(p) = self.pending.take() {
+                    self.cur = Some(p);
+                } else {
+                    if *left == 0 {
+                        return Ok(false);
+                    }
+                    *left -= 1;
+                    match self.sorted.pull()? {
+                        Some(rec) => self.cur = Some(get_staged(rec)?),
+                        None => {
+                            self.done = true;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            if *left == 0 {
+                return Ok(false);
+            }
+            *left -= 1;
+            match self.sorted.pull()? {
+                Some(rec) => {
+                    let next = get_staged(rec)?;
+                    if let Some(cur) = self.cur.as_mut()
+                        && cur.file_order(&next) == Ordering::Equal
+                    {
+                        cur.first_seen = cur.first_seen.min(next.first_seen);
+                    } else if let Some(done) = self.cur.take() {
+                        self.pending = Some(next);
+                        self.by_type[type_index(done.rule_type)] += 1;
+                        self.head = Some(done);
+                        return Ok(true);
+                    }
+                }
+                None => {
+                    self.done = true;
+                    if let Some(done) = self.cur.take() {
+                        self.by_type[type_index(done.rule_type)] += 1;
+                        self.head = Some(done);
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn peek_ready(&self) -> Option<&Staged> {
+        self.head.as_ref()
+    }
+
+    fn pull_ready(&mut self) -> Option<Staged> {
+        self.head.take()
+    }
+
+    fn by_type(&self) -> PerType<u64> {
+        self.by_type
+    }
+}
+
+enum StagedInput {
+    Spool(Box<StagedReader>, PerType<u64>),
+    Stream(Box<CollapseStream>),
+}
+
+impl StagedInput {
+    fn step_prime(&mut self, left: &mut usize) -> Result<bool> {
+        match self {
+            StagedInput::Spool(rd, _) => {
+                rd.prime().map_err(StoreError::scratch)?;
+                Ok(true)
+            }
+            StagedInput::Stream(st) => st.step_prime(left).map_err(StoreError::scratch),
+        }
+    }
+
+    fn peek_ready(&self) -> Option<&Staged> {
+        match self {
+            StagedInput::Spool(rd, _) => rd.head.as_ref(),
+            StagedInput::Stream(st) => st.peek_ready(),
+        }
+    }
+
+    fn pull_ready(&mut self) -> Option<Staged> {
+        match self {
+            StagedInput::Spool(rd, _) => {
+                rd.primed = false;
+                rd.head.take()
+            }
+            StagedInput::Stream(st) => st.pull_ready(),
+        }
+    }
+
+    fn by_type(&self) -> PerType<u64> {
+        match self {
+            StagedInput::Spool(_, counts) => *counts,
+            StagedInput::Stream(st) => st.by_type(),
+        }
     }
 }
 
@@ -801,6 +997,8 @@ impl Ranks {
 /// A finished join: its counts and the records it wrote.
 pub struct Joined {
     pub changes: Changes,
+    /// Distinct staged entries consumed by the join, per rule type.
+    pub staged_by_type: PerType<u64>,
     /// Which types this listing replaces when comparing it with a held file.
     pub count_removals: PerType<bool>,
     spool: Spool,
@@ -821,7 +1019,7 @@ const REC_NEW: u8 = 1;
 pub struct Join {
     plan: Plan,
     view: Arc<FeedView>,
-    stage: Option<StagedReader>,
+    stage: Option<StagedInput>,
     sect: usize,
     merge: Option<Merge>,
     out: Option<SpoolWriter>,
@@ -841,11 +1039,48 @@ impl Join {
         staged: Option<&StagedSet>,
         plan: Plan,
     ) -> Result<Join> {
+        let stage = match staged {
+            Some(s) => Some(StagedInput::Spool(
+                Box::new(s.reader().map_err(StoreError::scratch)?),
+                s.by_type,
+            )),
+            None => None,
+        };
+        Self::with_input(fs, staging, view, stage, plan)
+    }
+
+    /// Starts the join streaming collapsed entries directly from `stream` without a `staged` spool.
+    pub fn start_streaming(
+        fs: &FsRef,
+        staging: &Path,
+        view: Arc<FeedView>,
+        stream: CollapseStream,
+        plan: Plan,
+    ) -> Result<Join> {
+        Self::with_input(
+            fs,
+            staging,
+            view,
+            Some(StagedInput::Stream(Box::new(stream))),
+            plan,
+        )
+    }
+
+    fn with_input(
+        fs: &FsRef,
+        staging: &Path,
+        view: Arc<FeedView>,
+        stage: Option<StagedInput>,
+        plan: Plan,
+    ) -> Result<Join> {
         Ok(Join {
-            stage: staged.map(StagedSet::reader).transpose()?,
+            stage,
             sect: 0,
             merge: None,
-            out: Some(SpoolWriter::create(fs, staging.join(temp_name("changed")), true)?),
+            out: Some(
+                SpoolWriter::create(fs, staging.join(temp_name("changed")), true)
+                    .map_err(StoreError::scratch)?,
+            ),
             buf: Vec::new(),
             ch: Changes {
                 dropped_min: [None; 3],
@@ -874,7 +1109,7 @@ impl Join {
         record::encode_plain(rec, &mut self.buf);
         self.ch.records += 1;
         match self.out.as_mut() {
-            Some(out) => out.push(&self.buf),
+            Some(out) => out.push(&self.buf).map_err(StoreError::scratch),
             None => misuse("a join written to after it finished"),
         }
     }
@@ -1086,15 +1321,26 @@ impl Join {
                     self.merge = Some(merge);
                     return Ok(None);
                 }
+                if let Some(st) = self.stage.as_mut()
+                    && !st.step_prime(&mut left)?
+                {
+                    self.merge = Some(merge);
+                    return Ok(None);
+                }
+                if left == 0 {
+                    self.merge = Some(merge);
+                    return Ok(None);
+                }
                 left -= 1;
                 if merge.peek()?.is_some_and(|r| !r.is_open()) {
                     merge.pull()?;
                     continue;
                 }
-                let staged = match self.stage.as_mut() {
-                    Some(st) => st.peek()?.filter(|s| s.sect() == sect),
-                    None => None,
-                };
+                let staged = self
+                    .stage
+                    .as_ref()
+                    .and_then(StagedInput::peek_ready)
+                    .filter(|s| s.sect() == sect);
                 let order = match (merge.peek()?, staged) {
                     (None, None) => break,
                     (Some(_), None) => Ordering::Less,
@@ -1108,7 +1354,7 @@ impl Join {
                 };
                 let staged = match (order, self.stage.as_mut()) {
                     (Ordering::Less, _) | (_, None) => None,
-                    (_, Some(st)) => st.pull()?,
+                    (_, Some(st)) => st.pull_ready(),
                 };
                 match (open, staged) {
                     (Some(r), None) => self.missing(r)?,
@@ -1120,10 +1366,13 @@ impl Join {
             self.sect += 1;
         }
         // A staged entry left over is one whose section the walk has passed: out of order.
-        if let Some(st) = self.stage.as_mut()
-            && st.peek()?.is_some()
-        {
-            return misuse("staged entries out of order");
+        if let Some(st) = self.stage.as_mut() {
+            if !st.step_prime(&mut left)? {
+                return Ok(None);
+            }
+            if st.peek_ready().is_some() {
+                return misuse("staged entries out of order");
+            }
         }
         let Some(out) = self.out.take() else {
             return misuse("a join stepped after it finished");
@@ -1143,10 +1392,12 @@ impl Join {
             .into_iter()
             .map(|(_, _, raw)| raw)
             .collect();
+        let staged_by_type = self.stage.take().map_or([0; 3], |s| s.by_type());
         Ok(Some(Joined {
             changes: ch,
+            staged_by_type,
             count_removals: self.plan.modes.map(|m| self.plan.listing.replaces_missing(m)),
-            spool: out.finish()?,
+            spool: out.finish().map_err(StoreError::scratch)?,
             new: std::mem::take(&mut self.new),
         }))
     }
@@ -2274,5 +2525,401 @@ mod tests {
             .collect();
         assert_eq!(post["example.every-same"].seen, Seen::Run(r3));
         assert_eq!(post["example.first-same"].seen, Seen::Run(r3));
+    }
+
+    #[test]
+    fn streaming_join_matches_materialized_join_and_writes_no_staged_spool() {
+        let mut rng_a = Rng(0x51a7_cafe);
+        let mut rng_b = Rng(0x51a7_cafe);
+        let mut store_a = Store::new();
+        let mut store_b = Store::new();
+        let r1 = RunRef {
+            id: 1,
+            at: 10_000_000,
+        };
+        let r2 = RunRef {
+            id: 2,
+            at: 20_000_000,
+        };
+        let lines1 = vec![
+            host("ads.example", r1.at),
+            host("ads.example", r1.at - 5000), // duplicate with earlier date
+            host("sub.ads.example", r1.at),
+            Staged {
+                rule_type: RuleType::Dns,
+                kind: Kind::Name,
+                key: "example.canon".into(),
+                flags: 1,
+                value_json: "{}".into(),
+                raw: "||canon.example^".into(),
+                line_no: Some(10),
+                first_seen: r1.at,
+                addr: None,
+                redirect: false,
+                seq: 0,
+            },
+            Staged {
+                rule_type: RuleType::Dns,
+                kind: Kind::Name,
+                key: "example.weird".into(),
+                flags: 1,
+                value_json: "{\"custom\":true}".into(),
+                raw: "  0.0.0.0   weird.example # trailing comment".into(),
+                line_no: Some(11),
+                first_seen: r1.at,
+                addr: None,
+                redirect: true,
+                seq: 0,
+            },
+            Staged {
+                rule_type: RuleType::Ip,
+                kind: Kind::IpLiteral,
+                key: "198.51.100.7".into(),
+                flags: 1,
+                value_json: "{}".into(),
+                raw: "198.51.100.7".into(),
+                line_no: Some(12),
+                first_seen: r1.at,
+                addr: Some((
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 198, 51, 100, 7],
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 198, 51, 100, 7],
+                )),
+                redirect: false,
+                seq: 0,
+            },
+        ];
+        let lines2 = vec![
+            host("ads.example", r2.at),
+            host("new.example", r2.at),
+            Staged {
+                rule_type: RuleType::Dns,
+                kind: Kind::Name,
+                key: "example.canon".into(),
+                flags: 1,
+                value_json: "{}".into(),
+                raw: "||canon.example^".into(),
+                line_no: Some(2),
+                first_seen: r2.at,
+                addr: None,
+                redirect: false,
+                seq: 0,
+            },
+        ];
+        for (r, lines) in [(r1, lines1), (r2, lines2)] {
+            let modes = [Mode::Replace, Mode::Aggregate, Mode::Replace];
+            let plan = |run_ref| Plan {
+                run: run_ref,
+                modes,
+                listing: Listing::Full { replace_all: false },
+                replayed_replacement: None,
+                replayed_listing: None,
+                policy_drops: Box::new(|_| false),
+            };
+            // Materialized path
+            let set_a = staged_set(
+                &store_a.fs,
+                &Input {
+                    lines: lines.clone(),
+                    dates: Vec::new(),
+                },
+                &mut rng_a,
+            );
+            let mut ja = Join::start(
+                &store_a.fs,
+                Path::new("/d/staging"),
+                store_a.view.clone(),
+                Some(&set_a),
+                plan(r),
+            )
+            .unwrap();
+            let done_a = loop {
+                if let Some(d) = ja.step(2).unwrap() {
+                    break d;
+                }
+            };
+            // Streaming path
+            let mut stage_b = Stage::new(&store_b.fs, Path::new("/d/staging"));
+            for s in &lines {
+                stage_b.push(s).unwrap();
+            }
+            let collapse_b = stage_b.finish().unwrap();
+            assert!(!collapse_b.has_dates());
+            let stream_b = collapse_b.try_into_stream().ok().unwrap();
+            let log_before = store_b.mem.log().len();
+            let mut jb = Join::start_streaming(
+                &store_b.fs,
+                Path::new("/d/staging"),
+                store_b.view.clone(),
+                stream_b,
+                plan(r),
+            )
+            .unwrap();
+            let done_b = loop {
+                if let Some(d) = jb.step(2).unwrap() {
+                    break d;
+                }
+            };
+            assert!(
+                store_b.mem.log()[log_before..]
+                    .iter()
+                    .all(|(op, p)| !(*op == super::super::fs::Op::Create
+                        && p.to_string_lossy().contains("/staged-"))),
+                "streaming join must never create a staged-*.tmp spool"
+            );
+            assert_eq!(done_a.changes, done_b.changes);
+            assert_eq!(done_a.staged_by_type, done_b.staged_by_type);
+            store_a.publish(done_a, r, &mut rng_a);
+            store_b.publish(done_b, r, &mut rng_b);
+            assert_eq!(store_a.records(), store_b.records());
+            assert_eq!(
+                store_a.view.segs.last().unwrap().meta().blake3,
+                store_b.view.segs.last().unwrap().meta().blake3,
+                "segment bytes must be bit-for-bit identical"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_join_and_misp_dates_yield_within_step_budget() {
+        let store = Store::new();
+        let r1 = RunRef {
+            id: 1,
+            at: 10_000_000,
+        };
+        let mut stage = Stage::new(&store.fs, Path::new("/d/staging"));
+        // 50 duplicate lines of one identity with decreasing timestamps: first raw stands, min date wins.
+        for i in 0..50u64 {
+            let mut s = host("dup.example", r1.at - i64::try_from(i * 100).unwrap());
+            s.raw = if i == 0 {
+                "||dup.example^".into()
+            } else {
+                format!("0.0.0.0 dup.example # dup {i}")
+            };
+            s.line_no = Some(i + 1);
+            stage.push(&s).unwrap();
+        }
+        let collapse = stage.finish().unwrap();
+        assert_eq!(collapse.pushed(), 50);
+        let stream = collapse.try_into_stream().ok().unwrap();
+        let mut join = Join::start_streaming(
+            &store.fs,
+            Path::new("/d/staging"),
+            store.view.clone(),
+            stream,
+            Plan {
+                run: r1,
+                modes: [Mode::Replace; 3],
+                listing: Listing::Full { replace_all: false },
+                replayed_replacement: None,
+                replayed_listing: None,
+                policy_drops: Box::new(|_| false),
+            },
+        )
+        .unwrap();
+        let mut steps = 0usize;
+        let done = loop {
+            steps += 1;
+            if let Some(j) = join.step(1).unwrap() {
+                break j;
+            }
+            assert!(steps < 500, "streaming join did not terminate");
+        };
+        assert!(
+            steps >= 50,
+            "must yield across duplicate group, took {steps} steps"
+        );
+        assert_eq!(done.staged_by_type, [1, 0, 0]);
+        let mut rd = done.spool.reader().unwrap();
+        let rec_bytes = rd.pull().unwrap().unwrap();
+        let mut rdr = Reader::new(rec_bytes);
+        assert_eq!(rdr.u8().unwrap(), REC_NEW);
+        let _ = rdr.var().unwrap();
+        let rec = record::decode_plain(&mut rdr).unwrap();
+        assert_eq!(rec.raw, "||dup.example^");
+        assert_eq!(rec.first_seen, Some(r1.at - 4900));
+
+        // MISP date reduction must also yield one budget unit at a time on large groups.
+        let mut mstage = Stage::new(&store.fs, Path::new("/d/staging"));
+        for i in 0..10u64 {
+            mstage
+                .push(&Staged {
+                    rule_type: RuleType::Dns,
+                    kind: Kind::Name,
+                    key: format!("example.m{i}"),
+                    flags: 1,
+                    value_json: "{}".into(),
+                    raw: "many.example".into(),
+                    line_no: Some(i + 1),
+                    first_seen: 9_000_000,
+                    addr: None,
+                    redirect: false,
+                    seq: 0,
+                })
+                .unwrap();
+        }
+        for i in 0..30i64 {
+            if i % 5 == 0 {
+                mstage.push_date("many.example", None).unwrap();
+            } else {
+                mstage
+                    .push_date("many.example", Some(8_000_000 - i * 1000))
+                    .unwrap();
+            }
+        }
+        let mut mcollapse = mstage.finish().unwrap();
+        let mut msteps = 0usize;
+        let set = loop {
+            msteps += 1;
+            if let Some(s) = mcollapse.step(1).unwrap() {
+                break s;
+            }
+            assert!(msteps < 500, "MISP collapse did not terminate");
+        };
+        assert!(
+            msteps >= 40,
+            "MISP dates/rows should yield per step, took {msteps} steps"
+        );
+        assert_eq!(set.rows, 10);
+        assert_eq!(set.bad_dates, 6);
+        let mut srd = set.reader().unwrap();
+        while let Some(s) = srd.pull().unwrap() {
+            assert_eq!(s.first_seen, 8_000_000 - 29 * 1000);
+        }
+    }
+
+    #[test]
+    fn corrupt_sorter_spill_is_scratch_error_not_committed_store_damage() {
+        let mut store = Store::new();
+        let mut rng = Rng(0x7777);
+        let r1 = RunRef {
+            id: 1,
+            at: 10_000_000,
+        };
+        let initial = staged_set(
+            &store.fs,
+            &Input {
+                lines: vec![host("keep.example", r1.at)],
+                dates: Vec::new(),
+            },
+            &mut rng,
+        );
+        let mut j1 = Join::start(
+            &store.fs,
+            Path::new("/d/staging"),
+            store.view.clone(),
+            Some(&initial),
+            Plan {
+                run: r1,
+                modes: [Mode::Replace; 3],
+                listing: Listing::Full { replace_all: false },
+                replayed_replacement: None,
+                replayed_listing: None,
+                policy_drops: Box::new(|_| false),
+            },
+        )
+        .unwrap();
+        let done1 = j1.step(usize::MAX).unwrap().unwrap();
+        store.publish(done1, r1, &mut rng);
+
+        // Build a stage that spills to disk under /d/staging/stage-*.tmp (using > SORT_BYTES).
+        let mut stage = Stage::new(&store.fs, Path::new("/d/staging"));
+        let r2 = RunRef {
+            id: 2,
+            at: 20_000_000,
+        };
+        // Use a large verbatim value_json to cross the 32 MiB STAGE_SORT_BYTES budget quickly.
+        let pad = "x".repeat(32 * 1024);
+        for i in 0..1150u64 {
+            let mut s = host(&format!("spill{i:04}.example"), r2.at);
+            s.value_json = format!("{{\"pad\":\"{pad}\"}}");
+            stage.push(&s).unwrap();
+        }
+        let collapse = stage.finish().unwrap();
+        let spill_files: Vec<PathBuf> = store
+            .mem
+            .files()
+            .into_iter()
+            .filter(|p| p.to_string_lossy().contains("/stage-"))
+            .collect();
+        assert!(!spill_files.is_empty(), "expected spilled stage-*.tmp run");
+        // Corrupt the spill file near its end so a later frame fails CRC inside Join::step.
+        for p in &spill_files {
+            let mut bytes = store.mem.read(p).unwrap();
+            let mid = bytes.len() / 2;
+            bytes[mid] ^= 0xff;
+            store.mem.overwrite(p, &bytes);
+        }
+        let stream = collapse.try_into_stream().ok().unwrap();
+        let mut j2 = Join::start_streaming(
+            &store.fs,
+            Path::new("/d/staging"),
+            store.view.clone(),
+            stream,
+            Plan {
+                run: r2,
+                modes: [Mode::Replace; 3],
+                listing: Listing::Full { replace_all: false },
+                replayed_replacement: None,
+                replayed_listing: None,
+                policy_drops: Box::new(|_| false),
+            },
+        )
+        .unwrap();
+        let err = loop {
+            match j2.step(16) {
+                Ok(None) => continue,
+                Ok(Some(_)) => panic!("expected corrupt spill error"),
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            !err.is_damage(),
+            "corrupt sorter spill must NEVER report committed store damage: {err:?}"
+        );
+        assert!(matches!(err, StoreError::Scratch(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn misp_dates_reduce_duplicates_and_count_bad_dates_exact() {
+        let store = Store::new();
+        let mut stage = Stage::new(&store.fs, Path::new("/d/staging"));
+        // Two distinct entries sharing the same `raw` text, with multiple valid and invalid dates.
+        for (i, kind) in [Kind::Name, Kind::Pattern].into_iter().enumerate() {
+            stage
+                .push(&Staged {
+                    rule_type: RuleType::Dns,
+                    kind,
+                    key: format!("example.misp{i}"),
+                    flags: 1,
+                    value_json: "{}".into(),
+                    raw: "shared.example".into(),
+                    line_no: Some(i as u64 + 1),
+                    first_seen: 9_000_000,
+                    addr: None,
+                    redirect: false,
+                    seq: 0,
+                })
+                .unwrap();
+        }
+        stage.push_date("shared.example", Some(5_000_000)).unwrap();
+        stage.push_date("shared.example", None).unwrap();
+        stage.push_date("shared.example", Some(2_000_000)).unwrap();
+        stage.push_date("shared.example", None).unwrap();
+        stage.push_date("shared.example", Some(7_000_000)).unwrap();
+        let mut collapse = stage.finish().unwrap();
+        assert!(collapse.has_dates());
+        let set = loop {
+            if let Some(s) = collapse.step(1).unwrap() {
+                break s;
+            }
+        };
+        assert_eq!(set.rows, 2);
+        assert_eq!(set.bad_dates, 2);
+        let mut rd = set.reader().unwrap();
+        let mut seen = Vec::new();
+        while let Some(s) = rd.pull().unwrap() {
+            seen.push(s.first_seen);
+        }
+        assert_eq!(seen, vec![2_000_000, 2_000_000]);
     }
 }

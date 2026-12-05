@@ -2757,3 +2757,107 @@ async fn github_presets_complete_or_say_why_not() {
     assert_eq!(get_json(&c, "/bundles/standin").await["feeds"], json!([]));
     assert_eq!(preset_pending(&c, "oisd-big").await["state"], "bundle_missing");
 }
+
+/// Streaming `Collapse -> Join` must never bypass `min_entries`/`max_entries` before joining:
+/// empty comment-only downloads, duplicate-collapsed lists below `min_entries`, and downloads
+/// exceeding `max_entries` reject before reading the head or mutating `params_json.replay_from`,
+/// leaving `staging/` completely empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    // 1. Seed a populated replace-mode feed (default min_entries = 1) using the streaming path.
+    *body.lock().unwrap() = names("s", 30);
+    create_feed(
+        &c,
+        json!({
+            "id": "sg",
+            "name": "SG",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/sg.txt")},
+            "format": "plain",
+            "update_gates": {"min_entries": 1, "max_entries": 50}
+        }),
+    )
+    .await;
+    wait_until("initial streaming run", || async {
+        runs(&c, "sg").await >= 1 && !c.state.feeds.is_busy("sg")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "sg").len(), 30);
+
+    // 2. Comment-only empty download: must reject with gate="entries" without touching open entries
+    //    or mutating params_json.replay_from.
+    *body.lock().unwrap() = "# comment only\n# empty\n".into();
+    check_now(&c, "sg").await;
+    let r = newest_run(&c, "sg").await;
+    assert_eq!(
+        (r["status"].as_str(), r["gate"].as_str()),
+        (Some("rejected"), Some("entries")),
+        "{r}"
+    );
+    let params_json: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT params_json FROM feed_runs WHERE feed_id = 'sg' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let params: Value = serde_json::from_str(&params_json).unwrap();
+    assert!(
+        params.get("replay_from").is_none_or(Value::is_null),
+        "rejected run must not mutate replay_from via pre-gate listing(): {params}"
+    );
+    assert_eq!(open_keys(&c, "sg").len(), 30);
+
+    // 3. Exceeding max_entries rejects cleanly before join.
+    *body.lock().unwrap() = names("big", 60);
+    check_now(&c, "sg").await;
+    let r = newest_run(&c, "sg").await;
+    assert_eq!(
+        (r["status"].as_str(), r["gate"].as_str()),
+        (Some("rejected"), Some("entries")),
+        "{r}"
+    );
+    assert_eq!(open_keys(&c, "sg").len(), 30);
+
+    // 4. min_entries > 1 with duplicate lines collapsing below min_entries rejects cleanly.
+    update_feed(
+        &c,
+        "sg",
+        json!({
+            "name": "SG",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/sg.txt")},
+            "format": "plain",
+            "update_gates": {"min_entries": 10, "max_entries": 50}
+        }),
+    )
+    .await;
+    wait_until("re-gate settled", || async {
+        newest_run(&c, "sg").await["resolution"]["by"] == "gates_changed"
+            && !c.state.feeds.is_busy("sg")
+    })
+    .await;
+    *body.lock().unwrap() = "dup.example\n".repeat(25);
+    check_now(&c, "sg").await;
+    let r = newest_run(&c, "sg").await;
+    assert_eq!(
+        (r["status"].as_str(), r["gate"].as_str()),
+        (Some("rejected"), Some("entries")),
+        "{r}"
+    );
+    assert_eq!(open_keys(&c, "sg").len(), 30);
+
+    // 5. Staging directory must have zero leftover temp files.
+    let leftover: Vec<_> = std::fs::read_dir(c.dir.path().join("staging"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(leftover.is_empty(), "leftover staging files: {leftover:?}");
+}

@@ -681,13 +681,39 @@ fn get_run(r: &mut Reader<'_>) -> Result<RunRef> {
     })
 }
 
-/// Appends `rec` in full to `out`.
+/// Appends `raw` using a template byte when exact, else [`VERBATIM`] and the raw bytes.
+pub(super) fn encode_raw(kind: Kind, key: &str, raw: &str, out: &mut Vec<u8>) {
+    let t = raw_template(kind, key, raw);
+    out.push(t);
+    if t == VERBATIM {
+        put_bytes(out, raw.as_bytes());
+    }
+}
+
+/// Reads a line encoded by [`encode_raw`].
+pub(super) fn decode_raw(r: &mut Reader<'_>, kind: Kind, key: &str) -> Result<String> {
+    let t = r.u8()?;
+    if t == VERBATIM {
+        text(r.len_bytes()?)
+    } else {
+        match render_raw(t, kind, key) {
+            Some(s) => Ok(s),
+            None => corrupt(format!("unknown raw template {t}")),
+        }
+    }
+}
+
+/// Appends `rec` in full to `out`, eliding canonical `raw` and `value_json` via exact templates.
 pub fn encode_plain(rec: &Rec, out: &mut Vec<u8>) {
     out.push((type_code(rec.rule_type) << 6) | kind_code(rec.kind));
     put_bytes(out, rec.key.as_bytes());
     put_var(out, u64::from(rec.flags));
-    put_bytes(out, rec.value_json.as_bytes());
-    put_bytes(out, rec.raw.as_bytes());
+    encode_raw(rec.kind, &rec.key, &rec.raw, out);
+    let vt = value_template(&rec.raw, &rec.value_json);
+    out.push(vt);
+    if vt == VERBATIM {
+        put_bytes(out, rec.value_json.as_bytes());
+    }
     put_var(out, rec.id);
     put_var(out, rec.line_no.map_or(0, |n| n.saturating_add(1)));
     put_run(out, rec.first_run);
@@ -736,8 +762,16 @@ pub fn decode_plain(r: &mut Reader<'_>) -> Result<Rec> {
     };
     let key = text(r.len_bytes()?)?;
     let flags = u16::try_from(r.var()?).or_else(|_| corrupt("flags out of range"))?;
-    let value_json = text(r.len_bytes()?)?;
-    let raw = text(r.len_bytes()?)?;
+    let raw = decode_raw(r, kind, &key)?;
+    let vt = r.u8()?;
+    let value_json = if vt == VERBATIM {
+        text(r.len_bytes()?)?
+    } else {
+        match render_value(vt, &raw) {
+            Some(s) => s,
+            None => return corrupt(format!("unknown value template {vt}")),
+        }
+    };
     let id = r.var()?;
     let line_no = r.var()?.checked_sub(1);
     let first_run = get_run(r)?;
@@ -1035,6 +1069,103 @@ pub(crate) mod tests {
             let whole = (0..3).all(|_| decode_plain(&mut rd).is_ok());
             assert!(!whole, "cut at {n}");
         }
+    }
+
+    #[test]
+    fn spool_encoding_handles_every_raw_and_value_template_and_verbatim() {
+        let recs = vec![
+            // Template 1 (||name^) + VALUE_PATTERN
+            name(1, "adblock.example.com", 1),
+            // Template 2 (bare name) + VALUE_EMPTY
+            {
+                let mut r = name(2, "bare.example.com", 1);
+                r.raw = "bare.example.com".to_string();
+                r.value_json = "{}".to_string();
+                r
+            },
+            // Template 3 (0.0.0.0 name) + VALUE_EMPTY
+            {
+                let mut r = name(3, "hosts0.example.com", 1);
+                r.raw = "0.0.0.0 hosts0.example.com".to_string();
+                r.value_json = "{}".to_string();
+                r
+            },
+            // Template 4 (127.0.0.1 name) + VALUE_EMPTY
+            {
+                let mut r = name(4, "hosts127.example.com", 1);
+                r.raw = "127.0.0.1 hosts127.example.com".to_string();
+                r.value_json = "{}".to_string();
+                r
+            },
+            // Template 5 (TEMPLATE_KEY) for CIDR / browser / pattern
+            cidr(5, "198.51.100.0/24", 1),
+            // Template 6 (@@||name^) + VALUE_PATTERN
+            {
+                let mut r = name(6, "allow.example.com", 1);
+                r.flags = 4;
+                r.raw = "@@||allow.example.com^".to_string();
+                r.value_json = "{\"pattern\":\"@@||allow.example.com^\"}".to_string();
+                r
+            },
+            // Template 7 (||name^$important) + VALUE_PATTERN
+            {
+                let mut r = name(7, "imp.example.com", 1);
+                r.raw = "||imp.example.com^$important".to_string();
+                r.value_json = "{\"pattern\":\"||imp.example.com^$important\"}".to_string();
+                r
+            },
+            // Template 8 (:: name) + VALUE_EMPTY
+            {
+                let mut r = name(8, "v6hosts.example.com", 1);
+                r.raw = ":: v6hosts.example.com".to_string();
+                r.value_json = "{}".to_string();
+                r
+            },
+            // VERBATIM raw (mixed case / comment / extra modifiers) + VERBATIM value_json
+            {
+                let mut r = name(9, "verb.example.com", 1);
+                r.raw = "||VERB.Example.com^$dnsrewrite=1.2.3.4 # note".to_string();
+                r.value_json = "{\"pattern\":\"||VERB.Example.com^$dnsrewrite=1.2.3.4\",\"dnsrewrite\":{\"a\":\"1.2.3.4\"}}".to_string();
+                r
+            },
+            // IpLiteral with ||ip^ template
+            {
+                let mut r = cidr(10, "192.0.2.42", 1);
+                r.kind = Kind::IpLiteral;
+                r.raw = "||192.0.2.42^".to_string();
+                r.value_json = "{\"pattern\":\"||192.0.2.42^\"}".to_string();
+                r
+            },
+        ];
+        let mut out = Vec::new();
+        for r in &recs {
+            encode_plain(r, &mut out);
+        }
+        let mut rd = Reader::new(&out);
+        for want in &recs {
+            assert_eq!(&decode_plain(&mut rd).unwrap(), want);
+        }
+        assert!(rd.is_empty());
+
+        // For 50 canonical adblock names, template-encoded plain bytes stay compact.
+        let canonical: Vec<Rec> = (0..50)
+            .map(|i| name(100 + i, &format!("tracker-{i:04}.ads.example.com"), 2))
+            .collect();
+        let mut canon_out = Vec::new();
+        let mut canon_text = 0usize;
+        for r in &canonical {
+            canon_text += r.key.len() + r.raw.len() + r.value_json.len();
+            encode_plain(r, &mut canon_out);
+        }
+        assert!(
+            canon_out.len() * 2 < canon_text,
+            "expected template spool encoding ({}) to be < half of key+raw+value_json ({})",
+            canon_out.len(),
+            canon_text
+        );
+        // Reject unknown template tags cleanly.
+        let bad = [99u8];
+        assert!(decode_raw(&mut Reader::new(&bad), Kind::Name, "com.example").is_err());
     }
 
     #[test]

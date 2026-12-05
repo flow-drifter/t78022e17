@@ -424,10 +424,25 @@ impl BuildJob {
                 }
                 if !super::warn::check_step(&state, self.ctx()?).await? {
                     Phase::Warnings
-                } else if self.ctx()?.spec.has_edge_bundle() {
-                    Phase::Assemble(super::assemble::Stage::Plan)
                 } else {
-                    Phase::Commit
+                    // Compilation, cancellations and warning checks have finished reading the
+                    // changed-key set; release any spilled changed-key files for every bundle
+                    // kind (edge, warn, reference) before base assembly and commit.
+                    let b = self.bundle.clone();
+                    let fresh = self.ctx()?.mode == Mode::Fresh;
+                    let keyset = state.keys.clone();
+                    state
+                        .db
+                        .read(move |c| {
+                            keyset.build(c, &b, fresh).release_changed();
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await?;
+                    if self.ctx()?.spec.has_edge_bundle() {
+                        Phase::Assemble(super::assemble::Stage::Plan)
+                    } else {
+                        Phase::Commit
+                    }
                 }
             }
             Phase::Assemble(stage) => {

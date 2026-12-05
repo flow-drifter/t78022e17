@@ -9,16 +9,47 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "testkit"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
-/// The prefix of a work file's name.
-const PREFIX: &str = "keyset-scratch";
+use super::work::{BuildWork, PREFIX};
+use crate::store::fs::FsRef;
 
-/// The work tables. They keep `bundle_id` so that their statements read as they did in `core.db`,
-/// and are `STRICT` as the tables there are.
+/// The SQLite work tables still created lazily for `ipfold` and `tier`.
+const WORK_DB_SCHEMA: &str = r#"
+CREATE TABLE bundle_build_ip_rules (
+    bundle_id TEXT NOT NULL,
+    fam INTEGER NOT NULL,
+    "first" BLOB NOT NULL,
+    "last" BLOB NOT NULL,
+    entry_id INTEGER NOT NULL,
+    feed_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    line_no INTEGER NOT NULL,
+    rule_type TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    flags INTEGER NOT NULL,
+    value_json TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    PRIMARY KEY (bundle_id, fam, "first", "last", entry_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE bundle_build_rank (
+    bundle_id TEXT NOT NULL,
+    rkey BLOB NOT NULL,
+    hash128 BLOB NOT NULL,
+    r TEXT NOT NULL,
+    PRIMARY KEY (bundle_id, rkey, hash128)
+) STRICT, WITHOUT ROWID;
+"#;
+
+/// Full legacy SQL work-table schema retained for the `#[cfg(test)]` `SqlKeys` differential oracle.
+#[cfg(test)]
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE bundle_build_keys (
     bundle_id TEXT NOT NULL,
@@ -128,7 +159,7 @@ impl std::fmt::Debug for WorkDb {
 }
 
 impl WorkDb {
-    fn create(path: PathBuf) -> Result<WorkDb> {
+    pub(crate) fn create_at(path: PathBuf) -> Result<WorkDb> {
         let conn = match Connection::open(&path) {
             Ok(c) => c,
             Err(e) => {
@@ -152,7 +183,7 @@ impl WorkDb {
             conn.execute_batch(
                 "PRAGMA synchronous = OFF; PRAGMA temp_store = FILE; PRAGMA cache_size = -8192;",
             )?;
-            conn.execute_batch(SCHEMA)?;
+            conn.execute_batch(WORK_DB_SCHEMA)?;
             Ok(())
         })?;
         Ok(w)
@@ -184,16 +215,25 @@ impl Drop for WorkDb {
     }
 }
 
-/// The work files of the builds running now, by bundle.
+/// The work state of the builds running now, by bundle.
 #[derive(Clone, Debug)]
 pub struct Scratch {
     dir: PathBuf,
-    open: Arc<Mutex<HashMap<String, Arc<WorkDb>>>>,
+    fs: FsRef,
+    reg_staging: PathBuf,
+    open: Arc<Mutex<HashMap<String, Arc<BuildWork>>>>,
+    #[cfg(any(test, feature = "testkit"))]
+    changed_limit: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "testkit"))]
+    ops_limit: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "testkit"))]
+    ip_runs_limit: Arc<AtomicUsize>,
 }
 
 impl Scratch {
-    /// The work files under `dir` (`<data dir>/staging`); those a stop left are removed.
-    pub fn new(dir: &Path) -> Scratch {
+    /// The work files under `dir` (`<data dir>/staging`) and `reg_staging` on `fs`; those a stop
+    /// left are removed.
+    pub fn new_on(dir: &Path, fs: FsRef, reg_staging: PathBuf) -> Scratch {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 if e.file_name().to_string_lossy().starts_with(PREFIX) {
@@ -202,32 +242,115 @@ impl Scratch {
                 }
             }
         }
+        if let Ok(names) = fs.list(&reg_staging) {
+            for name in names {
+                if name.starts_with(PREFIX) {
+                    #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                    let _ = fs.unlink(&reg_staging.join(name));
+                }
+            }
+        }
         Scratch {
             dir: dir.to_path_buf(),
+            fs,
+            reg_staging,
             open: Arc::default(),
+            #[cfg(any(test, feature = "testkit"))]
+            changed_limit: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "testkit"))]
+            ops_limit: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "testkit"))]
+            ip_runs_limit: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// The work file of `bundle`'s build, created on first use.
-    pub fn get(&self, bundle: &str) -> Result<Arc<WorkDb>> {
+    /// The work files under `dir` (`<data dir>/staging`) on the real filesystem; those a stop
+    /// left are removed.
+    pub fn new(dir: &Path) -> Scratch {
+        let fs: FsRef = Arc::new(crate::store::fs::RealFs);
+        Self::new_on(dir, fs, dir.to_path_buf())
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_test_limits(&self, changed_limit: usize, ops_limit: usize) {
+        self.changed_limit.store(changed_limit, Ordering::Relaxed);
+        self.ops_limit.store(ops_limit, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_ip_runs_limit(&self, ip_runs_limit: usize) {
+        self.ip_runs_limit.store(ip_runs_limit, Ordering::Relaxed);
+    }
+
+    /// The file-backed build work of `bundle`'s build, created on first use.
+    pub(crate) fn work_of(&self, bundle: &str) -> Arc<BuildWork> {
         let mut open = lock(&self.open);
         if let Some(w) = open.get(bundle) {
-            return Ok(w.clone());
+            return w.clone();
         }
-        std::fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
-        let w = Arc::new(WorkDb::create(
-            self.dir.join(crate::store::sort::temp_name(PREFIX)),
-        )?);
+        #[cfg(any(test, feature = "testkit"))]
+        let w = {
+            let cl = self.changed_limit.load(Ordering::Relaxed);
+            let ol = self.ops_limit.load(Ordering::Relaxed);
+            let il = self.ip_runs_limit.load(Ordering::Relaxed);
+            if cl > 0 || ol > 0 || il > 0 {
+                Arc::new(BuildWork::with_limits(
+                    bundle,
+                    self.fs.clone(),
+                    self.reg_staging.clone(),
+                    self.dir.clone(),
+                    if cl > 0 {
+                        cl
+                    } else {
+                        super::work::DEFAULT_CHANGED_MEM_BYTES
+                    },
+                    if ol > 0 {
+                        ol
+                    } else {
+                        super::work::DEFAULT_OPS_MEM_BYTES
+                    },
+                    if il > 0 {
+                        il
+                    } else {
+                        super::work::DEFAULT_IP_RUNS_MEM_LIMIT
+                    },
+                ))
+            } else {
+                Arc::new(BuildWork::new(
+                    bundle,
+                    self.fs.clone(),
+                    self.reg_staging.clone(),
+                    self.dir.clone(),
+                ))
+            }
+        };
+        #[cfg(not(any(test, feature = "testkit")))]
+        let w = Arc::new(BuildWork::new(
+            bundle,
+            self.fs.clone(),
+            self.reg_staging.clone(),
+            self.dir.clone(),
+        ));
         open.insert(bundle.to_string(), w.clone());
-        Ok(w)
+        w
     }
 
-    /// The work file of `bundle`'s build if it has one.
-    pub fn existing(&self, bundle: &str) -> Option<Arc<WorkDb>> {
+    /// The file-backed build work of `bundle`'s build if it has one.
+    pub(crate) fn existing_work(&self, bundle: &str) -> Option<Arc<BuildWork>> {
         lock(&self.open).get(bundle).cloned()
     }
 
-    /// The build of `bundle` ended: its work file goes (once nothing uses it).
+    /// The SQLite work file of `bundle`'s build, lazily created on first use.
+    pub fn get(&self, bundle: &str) -> Result<Arc<WorkDb>> {
+        self.work_of(bundle).sql_db()
+    }
+
+    /// The SQLite work file of `bundle`'s build if one has already been created (never creates one).
+    pub fn existing(&self, bundle: &str) -> Option<Arc<WorkDb>> {
+        self.existing_work(bundle).and_then(|w| w.existing_sql_db())
+    }
+
+    /// The build of `bundle` ended: its work files go (once nothing uses them).
     pub fn end(&self, bundle: &str) {
         lock(&self.open).remove(bundle);
     }
@@ -237,7 +360,7 @@ impl Scratch {
         lock(&self.open).clear();
     }
 
-    /// Work files open now.
+    /// Active builds with work state now.
     pub fn len(&self) -> usize {
         lock(&self.open).len()
     }
@@ -262,7 +385,10 @@ mod tests {
         assert_ne!(a.path, b.path);
         assert_eq!(s.get("a").unwrap().path, a.path);
         a.with(|c| {
-            c.execute("INSERT INTO bundle_build_keys VALUES ('a', 'k')", [])?;
+            c.execute(
+                "INSERT INTO bundle_build_rank VALUES ('a', X'01', X'02', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -271,15 +397,41 @@ mod tests {
         assert!(path.exists(), "a step still using it keeps it");
         drop(a);
         assert!(!path.exists());
+        // `existing` on a fresh work state never creates a SQLite work file on disk.
+        let _w = s.work_of("lazy");
+        assert!(s.existing("lazy").is_none());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        s.end("lazy");
         // A new build starts empty.
         let n: i64 = s
             .get("a")
             .unwrap()
-            .with(|c| Ok(c.query_row("SELECT count(*) FROM bundle_build_keys", [], |r| r.get(0))?))
+            .with(|c| Ok(c.query_row("SELECT count(*) FROM bundle_build_rank", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(n, 0);
         drop(b);
         s.end_all();
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn startup_sweeps_leftover_scratch_on_registry_fs() {
+        use crate::store::fs::{Fs, MemFs};
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = MemFs::new();
+        let reg_staging = PathBuf::from("/d/staging");
+        mem.create_dir_all(&reg_staging).unwrap();
+        let leftover = reg_staging.join("keyset-scratch-fresh-99-0.tmp");
+        let mut f = mem.create(&leftover).unwrap();
+        f.write_all(b"partial").unwrap();
+        f.sync().unwrap();
+        let keep = reg_staging.join("unrelated.tmp");
+        let mut f2 = mem.create(&keep).unwrap();
+        f2.write_all(b"keep").unwrap();
+        f2.sync().unwrap();
+        let fs: FsRef = Arc::new(mem.clone());
+        let _s = Scratch::new_on(tmp.path(), fs, reg_staging);
+        assert!(mem.read(&leftover).is_none(), "scratch file swept on startup");
+        assert!(mem.read(&keep).is_some(), "unrelated staging file untouched");
     }
 }

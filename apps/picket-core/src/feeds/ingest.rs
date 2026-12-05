@@ -693,6 +693,9 @@ struct Run {
     /// MISP list type of the previous accepted run, preserved alongside `prev_params` on a
     /// no-op import.
     prev_misp_type: Option<String>,
+    /// True when `Collapse` streamed directly into `Join` without a `staged-*.tmp` spool, so
+    /// the entry-count gates run in [`IngestJob::joined`] using `Joined::staged_by_type`.
+    streamed: bool,
 }
 
 enum Phase {
@@ -973,6 +976,7 @@ impl IngestJob {
             live_open_before: 0,
             prev_params: None,
             prev_misp_type: None,
+            streamed: false,
         });
         Ok(true)
     }
@@ -1018,29 +1022,17 @@ impl IngestJob {
         )
     }
 
-    /// The first gates (feeds.md §5): parse errors and entry counts, which a confirmation
-    /// doesn't skip either. A run they pass joins the feed's view: applied whatever the join
-    /// counts where no drop or change-ratio gate applies, else judged by those counts
-    /// ([`Self::joined`]).
-    async fn gates(&mut self) -> Result<Phase> {
-        let mut run = self.run.take().context("no run")?;
-        if let Some(set) = &run.staged {
-            run.staged_totals = counts_of(set.by_type);
-            // A date of a staged value that can't be read is a parse error of that value.
-            run.parse.errors = run.parse.errors.saturating_add(set.bad_dates);
-        }
-        run.parse.kept = run.staged_totals.total();
-        let update_gates = run.params.update_gates.clone();
-        // An import is applied without the entry-count and change-ratio gates (feeds.md §4).
+    /// Outcome decided by the parse-error and entry-count gates before comparing changes.
+    fn first_gate_outcome(&self, run: &Run) -> Option<Outcome> {
         let import = matches!(self.work, Work::Import { .. });
-        let outcome = match &self.work {
+        match &self.work {
             Work::Expire => Some(Outcome::Applied),
             Work::Import { .. } if run.stale_import.is_some() => {
                 let (gate, reason) = run.stale_import.clone().unwrap_or_default();
                 Some(Outcome::Rejected { gate, reason })
             }
             _ => match gates::reject_gates(
-                &update_gates,
+                &run.params.update_gates,
                 run.manual || import,
                 &run.parse,
                 run.staged_totals.total(),
@@ -1063,13 +1055,30 @@ impl IngestJob {
                     if count { None } else { Some(Outcome::Applied) }
                 }
             },
-        };
-        if let Some(o) = outcome {
+        }
+    }
+
+    /// The first gates (feeds.md §5): parse errors and entry counts, which a confirmation
+    /// doesn't skip either. A run they pass joins the feed's view: applied whatever the join
+    /// counts where no drop or change-ratio gate applies, else judged by those counts
+    /// ([`Self::joined`]).
+    async fn gates(&mut self) -> Result<Phase> {
+        let mut run = self.run.take().context("no run")?;
+        if let Some(set) = &run.staged {
+            run.staged_totals = counts_of(set.by_type);
+            // A date of a staged value that can't be read is a parse error of that value.
+            run.parse.errors = run.parse.errors.saturating_add(set.bad_dates);
+        }
+        run.parse.kept = run.staged_totals.total();
+        if let Some(o) = self.first_gate_outcome(&run) {
             self.decided(&mut run, o);
         }
         let next = match &run.outcome {
-            Some(Outcome::Applied) | None => self.start_join(&mut run).await,
-            Some(_) => Ok(Phase::Finalize),
+            Some(Outcome::Applied) | None => self.start_join(&mut run, None).await,
+            Some(_) => {
+                run.staged = None;
+                Ok(Phase::Finalize)
+            }
         };
         self.run = Some(run);
         next
@@ -1084,9 +1093,9 @@ impl IngestJob {
         }
     }
 
-    /// Starts the join of the run's staged entries with the feed's view as its last publication
-    /// left it.
-    async fn start_join(&mut self, run: &mut Run) -> Result<Phase> {
+    /// Starts the join of the run's staged entries (or a direct [`run::CollapseStream`]) with the
+    /// feed's view as its last publication left it.
+    async fn start_join(&mut self, run: &mut Run, stream: Option<run::CollapseStream>) -> Result<Phase> {
         let reg = self.state.entries.registry().clone();
         if reg.is_damaged(run.dir) {
             anyhow::bail!("the feed's store waits for its rebuild");
@@ -1111,7 +1120,10 @@ impl IngestJob {
         let staged = run.staged.take();
         let (fs, staging, v) = (reg.fs().clone(), reg.staging(), view.clone());
         let (staged, join) = blocking(move || {
-            let join = Join::start(&fs, &staging, v, staged.as_ref(), plan);
+            let join = match stream {
+                Some(stream) => Join::start_streaming(&fs, &staging, v, stream, plan),
+                None => Join::start(&fs, &staging, v, staged.as_ref(), plan),
+            };
             (staged, join)
         })
         .await?;
@@ -1128,6 +1140,18 @@ impl IngestJob {
     /// parsed again for that, `Phase::ParseHeld`).
     async fn joined(&mut self, joined: Joined) -> Result<Phase> {
         let mut run = self.run.take().context("no run")?;
+        if run.streamed {
+            run.staged_totals = counts_of(joined.staged_by_type);
+            run.parse.kept = run.staged_totals.total();
+            if let Some(o) = self.first_gate_outcome(&run) {
+                self.decided(&mut run, o);
+            }
+            if !matches!(&run.outcome, Some(Outcome::Applied) | None) {
+                drop(joined);
+                self.run = Some(run);
+                return Ok(Phase::Finalize);
+            }
+        }
         let decided = run.outcome.is_some();
         if !decided {
             run.vs_applied = Changes {
@@ -1250,6 +1274,7 @@ impl IngestJob {
         if run.outcome == Some(Outcome::Applied) {
             self.start_write(run).await
         } else {
+            run.staged = None;
             run.joined = None;
             Ok(Phase::Finalize)
         }
@@ -2008,12 +2033,46 @@ impl IngestJob {
                 match parse_step(&mut p).await? {
                     None => self.phase = Phase::Parse(p),
                     Some(parsed) => {
-                        let run = self.run.as_mut().context("no run")?;
+                        let mut run = self.run.take().context("no run")?;
                         run.parse = ParseSummary::from_stats(&parsed.stats);
                         run.parse.misp_type = parsed.misp_type;
                         run.policy_counts = parsed.counts;
                         run.drops = parsed.drops;
-                        self.phase = Phase::Collapse(Box::new(parsed.collapse));
+                        let reg = self.state.entries.registry();
+                        let import = matches!(self.work, Work::Import { .. });
+                        let skip_entry_gates = run.manual || import;
+                        let pushed = parsed.collapse.pushed();
+                        let ug = &run.params.update_gates;
+                        // Only stream Collapse -> Join when the pre-join gates (parse_errors,
+                        // min_entries, max_entries) are provably satisfied before dedup:
+                        // - deduped <= pushed, so max_entries passes iff pushed <= max;
+                        // - deduped >= 1 iff pushed >= 1, so min_entries <= 1 passes iff pushed >= min;
+                        //   for min_entries > 1, duplicates could collapse below min, so materialize first.
+                        let entry_gates_provably_pass = skip_entry_gates
+                            || (ug
+                                .min_entries
+                                .is_none_or(|min| min == 0 || (min == 1 && pushed >= 1))
+                                && ug.max_entries.is_none_or(|max| pushed <= max));
+                        let needs_held_diff = matches!(self.work, Work::Download(_)) && run.held.is_some();
+                        let can_stream = !parsed.collapse.has_dates()
+                            && run.stale_import.is_none()
+                            && !needs_held_diff
+                            && !reg.is_damaged(run.dir)
+                            && run.parse.error_ratio() <= ug.max_parse_error_ratio
+                            && entry_gates_provably_pass;
+                        let next = if can_stream {
+                            match parsed.collapse.try_into_stream() {
+                                Ok(stream) => {
+                                    run.streamed = true;
+                                    self.start_join(&mut run, Some(stream)).await
+                                }
+                                Err(collapse) => Ok(Phase::Collapse(collapse)),
+                            }
+                        } else {
+                            Ok(Phase::Collapse(Box::new(parsed.collapse)))
+                        };
+                        self.run = Some(run);
+                        self.phase = next?;
                     }
                 }
                 Ok(Step::More)
