@@ -72,7 +72,8 @@ def summarize(raw: str) -> None:
         print(f"  omitted_phases:  {', '.join(data['omitted_phases'])}")
     parity = data.get("full_parity")
     if isinstance(parity, dict):
-        print(f"  full_parity ({parity.get('bundle')}): matches={parity.get('matches')}")
+        check = parity.get("check", "incremental_vs_full")
+        print(f"  full_parity ({parity.get('bundle')}, {check}): matches={parity.get('matches')}")
     print(
         f"  {'phase':<14} {'status':<10} {'secs':>7} {'wr_MiB':>8} {'rss_MiB':>8} {'disk_MiB':>9}  counters"
     )

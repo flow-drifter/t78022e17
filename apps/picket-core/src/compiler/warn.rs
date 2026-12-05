@@ -77,6 +77,9 @@ pub const MATCHER_ROWS_PER_STEP: usize = 100_000;
 pub const KEYS_PER_STEP: usize = 2_000;
 /// Feed entries one step of a pattern re-check reads.
 pub const SCAN_ROWS_PER_STEP: usize = 50_000;
+/// Stored records one step of a pattern re-check examines, taken or not: a feed whose records
+/// the step skips (the plain addresses of an IP feed) is read in bounded steps too.
+pub const SCAN_RECORDS_PER_STEP: usize = 4 * SCAN_ROWS_PER_STEP;
 /// Open warnings one resolve step re-checks.
 pub const OPEN_PER_STEP: usize = 2_000;
 /// IP rules one step reads: a matcher's while loading, or a block bundle's while checking them.
@@ -1216,13 +1219,13 @@ fn check_ip_rows(
                 continue;
             }
             let value = range.to_text();
-            let hit = match m.matches_ip(&range) {
-                Some(by_feed) => Some(by_feed),
-                None => match ip_row_keyed_outcome(c, view, m, r, &range, &value)? {
-                    IpKeyedOutcome::HoldOwn(by_feed) => Some(by_feed),
-                    IpKeyedOutcome::KeepOther => continue,
-                    IpKeyedOutcome::NoMatch => None,
-                },
+            // A keyed match comes first, then an address match: the precedence of
+            // [`check_key_ordered`], so a recheck and an incremental build of either rule type
+            // name the same feed of the warn or allow bundle (#64).
+            let hit = match ip_row_keyed_outcome(c, view, m, r, &range, &value)? {
+                IpKeyedOutcome::HoldOwn(by_feed) => Some(by_feed),
+                IpKeyedOutcome::KeepOther => continue,
+                IpKeyedOutcome::NoMatch => m.matches_ip(&range),
             };
             match hit {
                 Some(by_feed) => {
@@ -1829,13 +1832,14 @@ impl RecheckJob {
         } else {
             KeyFilter::All
         };
-        let page = view.entries().open(c).feed_keys(
+        let page = view.entries().open(c).feed_keys_bounded(
             (f.as_str(), *run),
             rt,
             None,
             filter,
             cursor.as_ref(),
             SCAN_ROWS_PER_STEP,
+            SCAN_RECORDS_PER_STEP,
         )?;
         let mut ops = Vec::new();
         let mut prev_key = String::new();

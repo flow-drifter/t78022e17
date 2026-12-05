@@ -10,6 +10,7 @@
 //! transaction copying a fresh build into `bundle_keys`. What differs from core is listed in the
 //! README ("Fidelity").
 
+use picket_core::instance::DataDirLock;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::net::IpAddr;
@@ -171,6 +172,8 @@ pub struct SqlCurrent {
     blobs: BlobStore,
     txns: TxnLog,
     patterns: HashMap<(String, u64), u64>,
+    /// The directory's lock ([`crate::scratch::prepare`]), released after everything above.
+    _lock: DataDirLock,
 }
 
 struct Member {
@@ -181,7 +184,7 @@ struct Member {
 }
 
 impl SqlCurrent {
-    pub fn open(root: &Path) -> Result<SqlCurrent> {
+    pub fn open(root: &Path, lock: DataDirLock) -> Result<SqlCurrent> {
         std::fs::create_dir_all(root.join("tmp"))?;
         std::fs::create_dir_all(root.join("sources"))?;
         let c = control::open(&root.join("core.db"), 32 * 1024, true)?;
@@ -194,6 +197,7 @@ impl SqlCurrent {
             blobs: BlobStore::open(root)?,
             txns: TxnLog::default(),
             patterns: HashMap::new(),
+            _lock: lock,
         })
     }
 
@@ -228,6 +232,8 @@ impl SqlCurrent {
         reason = "the two halves are used once, by the caller"
     )]
     fn special_rows(&self, members: &[Member]) -> Result<(HashMap<String, Vec<KeyRow>>, Vec<Rule>)> {
+        // A build's first reads: an expired deadline stops it before them, and a long scan in them.
+        crate::progress::checkpoint()?;
         let mut domain: HashMap<String, Vec<KeyRow>> = HashMap::new();
         let mut rest = Vec::new();
         let mut st = self.c.prepare_cached(
@@ -236,7 +242,9 @@ impl SqlCurrent {
         )?;
         for m in members {
             let mut rows = st.query([&m.name])?;
+            let mut seen = 0u64;
             while let Some(r) = rows.next()? {
+                crate::progress::checkpoint_every(&mut seen)?;
                 let rt = rt_of(r.get_ref(0)?.as_str()?);
                 if rt == 2 {
                     continue;
@@ -357,6 +365,7 @@ impl SqlCurrent {
         for m in members {
             let mut cursor = String::new();
             loop {
+                crate::progress::checkpoint()?;
                 let end: Option<String> = self
                     .c
                     .query_row(
@@ -402,6 +411,7 @@ impl SqlCurrent {
         let mut keys = 0u64;
         let mut cursor = String::new();
         loop {
+            crate::progress::checkpoint()?;
             let chunk = self.next_keys(b, &cursor, KEYS_PER_STEP)?;
             let Some(last) = chunk.back().cloned() else { break };
             self.txn(|| {
@@ -438,6 +448,7 @@ impl SqlCurrent {
         // 3. The plan gives every provisional shard its number.
         let (sdir, next) = plan_dir(&hist, bundle.max_shard_keys);
         for i in 0..=255u8 {
+            crate::progress::checkpoint()?;
             let Some(e) = sdir.entry_for_index(i) else {
                 continue;
             };
@@ -454,6 +465,7 @@ impl SqlCurrent {
         let mut ids = Vec::new();
         let mut refs = Vec::new();
         for e in sdir.entries() {
+            crate::progress::checkpoint()?;
             let only = [e.shard];
             let mut bw = BaseWriters::new(b, &sdir, Some(&only));
             let mut st = self.c.prepare_cached(
@@ -483,6 +495,8 @@ impl SqlCurrent {
         let mut blobs = head_blobs(&head, &self.blobs)?;
         blobs.push(head_id.clone());
         crash_if(CrashPoint::BuildBeforePublish);
+        // A head past the deadline is never published (#64).
+        crate::progress::checkpoint()?;
         // 5. The commit: the fresh rows become the bundle's keys in one transaction.
         let v = control::Version {
             version,
@@ -504,7 +518,10 @@ impl SqlCurrent {
                  WHERE bundle_id = ?1",
                 [b],
             )?;
-            control::put_version(&self.c, b, &v)
+            control::put_version(&self.c, b, &v)?;
+            // The last thing before the commit: past the deadline, this rolls the keys and the
+            // head back together, and no head is published (#64).
+            crate::progress::checkpoint()
         })?;
         self.clear_work(b)?;
         Ok(BuildOut {
@@ -541,6 +558,7 @@ impl SqlCurrent {
         for m in members {
             let prev_run = prev.feed_runs.get(&m.name).copied().unwrap_or(0) as i64;
             for run in control::runs_after(&self.c, m.id, prev_run)? {
+                crate::progress::checkpoint()?;
                 for col in ["first_run", "removed_run"] {
                     self.txn(|| {
                         let mut st = self.c.prepare_cached(&format!(
@@ -550,7 +568,9 @@ impl SqlCurrent {
                             .c
                             .prepare_cached("INSERT OR IGNORE INTO bundle_build_keys(bundle_id, key) VALUES (?1, ?2)")?;
                         let mut q = st.query([run])?;
+                        let mut seen = 0u64;
                         while let Some(r) = q.next()? {
+                            crate::progress::checkpoint_every(&mut seen)?;
                             let rt = rt_of(r.get_ref(0)?.as_str()?);
                             if rt != 0 {
                                 continue;
@@ -579,6 +599,7 @@ impl SqlCurrent {
         let (mut n_ops, mut inserts, mut deletes) = (0u64, 0u64, 0u64);
         let mut cursor = String::new();
         loop {
+            crate::progress::checkpoint()?;
             let mut chunk = self.next_keys(b, &cursor, KEYS_PER_STEP)?;
             if chunk.is_empty() {
                 break;
@@ -667,6 +688,7 @@ impl SqlCurrent {
         let c = &self.c;
         let mut next_shard = || -> Result<Option<(u32, Vec<KeyChange>)>> {
             let Some(shard) = it.next() else { return Ok(None) };
+            crate::progress::checkpoint()?;
             let mut st = c.prepare_cached(
                 "SELECT key, old_value, new_value FROM bundle_build_ops
                  WHERE bundle_id = ?1 AND coalesce(new_shard, old_shard) = ?2 ORDER BY key",
@@ -695,6 +717,8 @@ impl SqlCurrent {
         let mut blobs = head_blobs(&head, &self.blobs)?;
         blobs.push(head_id.clone());
         crash_if(CrashPoint::BuildBeforePublish);
+        // A head past the deadline is never published (#64).
+        crate::progress::checkpoint()?;
         let keys = prev.keys + inserts - deletes;
         let v = control::Version {
             version: prev.version + 1,
@@ -718,7 +742,10 @@ impl SqlCurrent {
                  WHERE bundle_id = ?1 AND new_value IS NOT NULL",
                 [b],
             )?;
-            control::put_version(&self.c, b, &v)
+            control::put_version(&self.c, b, &v)?;
+            // The last thing before the commit: past the deadline, this rolls the keys and the
+            // head back together, and no head is published (#64).
+            crate::progress::checkpoint()
         })?;
         self.clear_work(b)?;
         Ok(BuildOut {

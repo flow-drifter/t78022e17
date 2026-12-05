@@ -202,7 +202,10 @@ pub struct TxnLog(Arc<Mutex<Vec<u64>>>);
 
 impl TxnLog {
     pub fn record(&self, started: Instant) {
-        self.0.lock().unwrap().push(started.elapsed().as_micros() as u64);
+        self.record_elapsed(started.elapsed());
+    }
+    pub fn record_elapsed(&self, d: Duration) {
+        self.0.lock().unwrap().push(d.as_micros() as u64);
     }
     pub fn take(&self) -> Vec<u64> {
         std::mem::take(&mut *self.0.lock().unwrap())

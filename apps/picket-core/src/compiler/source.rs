@@ -59,6 +59,9 @@ pub struct View<'a> {
 /// Rows one page of [`View::for_each_in_order`] reads.
 const ORDER_PAGE: usize = 4096;
 
+/// Stored records [`View::keyed_blocks_page`] examines per row it may return.
+pub const KEYED_BLOCKS_SCAN_FACTOR: usize = 4;
+
 /// Bundle-wide rows reused across every stage of a proposed query preview.
 #[derive(Default)]
 pub struct PreviewSpecials {
@@ -566,7 +569,10 @@ impl<'a> View<'a> {
     /// literal rules that aren't exceptions), after `cursor` (`None`: from the start) in the
     /// order of [`EntrySource::feed_keys`]: the cross-feed scan's sweep of every key (core.md §3:
     /// a bounded step). Every entry read moves the cursor; only the view's rows are returned. The
-    /// next cursor is `None` at the end.
+    /// read stops once it has examined [`KEYED_BLOCKS_SCAN_FACTOR`] stored records per row of
+    /// `limit` ([`EntrySource::feed_keys_bounded`], at the end of the key's or address's group
+    /// that reaches it), so a page can be short, or empty, with a cursor: an `ip` feed of plain
+    /// addresses holds no keyed block. The next cursor is `None` at the end.
     pub fn keyed_blocks_page(
         &self,
         c: &Connection,
@@ -576,13 +582,14 @@ impl<'a> View<'a> {
         limit: usize,
         bad: &mut u64,
     ) -> entries::Result<(Vec<Row>, Option<KeyCursor>)> {
-        let page = self.entries.open(c).feed_keys(
+        let page = self.entries.open(c).feed_keys_bounded(
             (feed, self.run_of(feed)),
             rule_type,
             None,
             KeyFilter::KeyedBlocks,
             cursor,
             limit,
+            limit.saturating_mul(KEYED_BLOCKS_SCAN_FACTOR),
         )?;
         let rows = page
             .entries
