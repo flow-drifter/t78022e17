@@ -330,19 +330,52 @@ pub fn running_provider_definition(
     ) {
         return Err(format!("its config: {e}"));
     }
-    // A release that moves an inherited source to another host never takes the provider's
-    // credentials there unasked: the credentials set here were approved for the old one. The
-    // provider keeps its last definition until it is saved again (#70).
-    if p.module == def.module && destination(modules, p) != destination(modules, &def) {
-        let own = stored_of_provider(p);
-        if !super::model::secret_refs_in(own.get("config").unwrap_or(&Value::Null)).is_empty() {
-            return Err(
-                "its preset now reads from another host, and it sends credentials set here: it keeps its last source until it is saved, so they never go to the new host unasked"
-                    .into(),
-            );
-        }
+    if moves_credentials(modules, p, &def) {
+        return Err(MOVED_CREDENTIALS.into());
     }
     Ok(def)
+}
+
+/// Why a provider keeps its source when its preset moved it (see [`moves_credentials`]).
+pub const MOVED_CREDENTIALS: &str = "its preset now reads from another host, and it sends credentials set here: it keeps its last source until its source is saved (set its address here, or remove the preset), so they never go to the new host unasked";
+
+/// True when `next`, what a provider's intent resolves to now, sends the credentials it sets
+/// (`${secret:…}` in its own `config`) to another host than `approved`, the definition it ran
+/// with (#70). Those were approved for that host: an inherited move (a release's preset) never
+/// takes them along unasked. Only a save that changes its source settings (its `config` or its
+/// preset) does: a load keeps the last definition, a save that changes nothing of the source
+/// keeps the last source ([`kept_source`]), and so does a restore of a document that ran on it.
+pub fn moves_credentials(
+    modules: &crate::modules::Catalogues,
+    approved: &FeedProviderDef,
+    next: &FeedProviderDef,
+) -> bool {
+    approved.module == next.module
+        && destination(modules, approved) != destination(modules, next)
+        && !super::model::secret_refs_in(stored_of_provider(next).get("config").unwrap_or(&Value::Null))
+            .is_empty()
+}
+
+/// `next` as a save stores it when `before` is the definition the provider runs: on `before`'s
+/// source when the save changes nothing of its source settings and following the preset would
+/// take its credentials to another host ([`moves_credentials`]). Selection-only writes (Add as
+/// feed, a feed deleted, a rename) therefore never approve a move.
+pub fn kept_source(
+    modules: &crate::modules::Catalogues,
+    before: &FeedProviderDef,
+    mut next: FeedProviderDef,
+) -> FeedProviderDef {
+    let source_intent = |p: &FeedProviderDef| {
+        (
+            stored_of_provider(p).get("config").cloned(),
+            p.preset.clone(),
+            p.module.clone(),
+        )
+    };
+    if source_intent(before) == source_intent(&next) && moves_credentials(modules, before, &next) {
+        next.config = before.config.clone();
+    }
+    next
 }
 
 /// The host a provider's config sends its requests to, as far as its module's location says.

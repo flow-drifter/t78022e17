@@ -355,3 +355,45 @@ async fn a_start_time_source_change_has_an_edits_effects_and_bad_intents_keep_th
     let (_, f) = get(&c, "/feeds/firehol").await;
     assert_eq!(f["update_gates"]["max_change_ratio"], 0.5, "{f}");
 }
+
+/// Credentials set on a provider never follow its preset to another host unasked: a start keeps
+/// its last source, a save that changes nothing of its source keeps it too, a restore of a
+/// document that ran on it keeps it, and a save that sets its source takes the new host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credentials_never_follow_a_preset_to_another_host_unasked() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::PUT, "/secrets/list-key", json!({"value": "k"})).await;
+    ok(&c, Method::POST, "/feed-presets/firehol-level1", json!({})).await;
+    let (_, v) = get(&c, "/feed-providers/firehol/resolved").await;
+    let mut intent = v["stored"].clone();
+    intent["config"] = json!({"headers": {"Authorization": "${secret:list-key}"}});
+    ok(&c, Method::PUT, "/feed-providers/firehol", intent.clone()).await;
+    const NEW: &str = "https://iplists.firehol.org/files/firehol_level1.netset";
+    const OLD: &str = "https://old-lists.example/files/level1.netset";
+    // What an earlier release's preset resolved: another host.
+    sql(&c, "UPDATE feed_providers SET config_json = '{\"url\": \"https://old-lists.example/files/level1.netset\", \"headers\": {\"Authorization\": \"${secret:list-key}\"}}' WHERE id = 'firehol'").await;
+    let c = restarted(c).await;
+    let (_, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(p["config"]["url"], OLD, "kept at start: {p}");
+    let (_, v) = get(&c, "/feed-providers/firehol/resolved").await;
+    assert_eq!(v["effective"]["config"]["url"], OLD, "the view shows what runs: {v}");
+    assert!(v["preset_problem"].as_str().is_some_and(|w| w.contains("another host")), "{v}");
+    // An export taken now carries the old source; a restore keeps it.
+    let doc: Value = ui(&c, Method::GET, "/config/export").send().await.unwrap().json().await.unwrap();
+    let r = ui(&c, Method::PUT, "/config/export").json(&doc).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let (_, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(p["config"]["url"], OLD, "kept by a restore: {p}");
+    // A save that changes nothing of the source (a rename) keeps it.
+    let mut renamed = intent.clone();
+    renamed["name"] = json!("FireHOL");
+    ok(&c, Method::PUT, "/feed-providers/firehol", renamed.clone()).await;
+    let (_, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(p["config"]["url"], OLD, "kept by a selection-only save: {p}");
+    // Setting the address here approves the new host.
+    let mut approved = renamed;
+    approved["config"]["url"] = json!(NEW);
+    ok(&c, Method::PUT, "/feed-providers/firehol", approved).await;
+    let (_, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(p["config"]["url"], NEW, "{p}");
+}

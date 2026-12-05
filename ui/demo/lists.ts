@@ -33,6 +33,13 @@ interface Lists {
   intents: Record<string, Record<string, unknown>>;
 }
 
+/** A provider's own `files` and `exclude`, changed by an action, in the intent a save stored for it too (its overrides unchanged). */
+function keepSelection(l: Lists, p: FeedProviderDef) {
+  const key = `feed-providers/${p.id ?? ""}`;
+  const intent = l.intents[key];
+  if (intent) l.intents[key] = { ...intent, files: p.files ?? [], exclude: p.exclude ?? [] };
+}
+
 /** The intent a save stored for `kind`/`id` in the demo, if any (#70). */
 export function savedIntent(s: DemoState, kind: "feeds" | "feed-providers", id: string): Record<string, unknown> | undefined {
   return listsOf(s).intents[`${kind}/${id}`];
@@ -325,9 +332,12 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     }
     if (f.system) return { status: 403, body: { error: { code: "forbidden", message: `feed "${f.id}" is a system feed` } } };
     s.feeds.splice(i, 1);
+    // A feed created again with its id starts from its defaults, not from what this one set.
+    Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
     for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => x.feed !== f.id) };
     const p = l.providers.find((x) => x.id === f.provider);
     if (p && f.file) p.exclude = [...(p.exclude ?? []), f.file.includes("*") ? f.file.replace(/[\\*]/g, "\\$&") : f.file];
+    if (p) keepSelection(l, p);
     reconcile(s);
     publish();
     return ok({ id: f.id, entity: null, warnings: [] });
@@ -341,6 +351,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
       return { status: 409, body: { error: { code: "conflict", message: `this edit stops selecting feeds ${gone.map((f) => f.id).join(", ")}; they will be deleted: save again with delete_unselected=true to confirm` } } };
     const ids = new Set(gone.map((f) => f.id));
     s.feeds = s.feeds.filter((f) => !ids.has(f.id));
+    for (const id of ids) Reflect.deleteProperty(l.intents, `feeds/${id}`);
     for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };
     l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
     l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
@@ -375,6 +386,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     s.feeds.push({ ...template, id, name: file, file, provider: provider.id, enabled: true, system: false } as FeedDef);
     provider.files = [...(provider.files ?? []), { match: file, feed: (body as { feed: Record<string, unknown> }).feed }];
     provider.exclude = (provider.exclude ?? []).filter((x) => x !== file);
+    keepSelection(l, provider);
     publish();
     return ok({ id: provider.id, entity: provider, warnings: [], feeds_added: [id] });
   }

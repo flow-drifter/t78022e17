@@ -72,6 +72,9 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
   // The broken preset's fallback while it is still the one named; another chosen in the draft
   // gives its own values (the draft's view).
   const kept = keptOnRemove(source, view.preset_problem && !changed ? view : null, isSet);
+  // Another preset chosen whose view core has not given yet: what it gives isn't known, so
+  // nothing can be kept from it yet.
+  const pending = changed && draftPreset !== null && source === view;
   return (
     <InheritsPanel view={source} own="This provider" what="provider" setLabels={(api.inheritance?.overrides ?? []).map(providerSettingLabel)} preset={presetLayerLink("feed")}>
       {view.preset_problem && (
@@ -80,8 +83,8 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
           item={{
             tone: "critical",
             title: `The preset ${title || named || ""} is not applied`,
-            effect: `${view.preset_problem}. Core keeps running the provider with the last definition it applied until the preset is changed or removed.`,
-            next: changed && draftPreset === null ? "Removed in the draft: save to run without a preset." : "Choose another preset with Change preset…, or remove it.",
+            effect: `${view.preset_problem}. Core keeps running the provider with the last definition it applied.`,
+            next: changed && draftPreset === null ? "Removed in the draft: save to run without a preset." : "Choose another preset with Change preset…, remove it, or set its source here.",
           }}
         />
       )}
@@ -91,7 +94,7 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
         </Button>
       )}
       {draftPreset && (
-        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("remove")}>
+        <Button type="button" variant="outline" size="sm" disabled={pending} title={pending ? "Reading what the chosen preset gives…" : undefined} onClick={() => setOpen("remove")}>
           <XIcon /> Remove preset
         </Button>
       )}
@@ -118,7 +121,7 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
           onClose={() => setOpen(null)}
         />
       )}
-      {open === "remove" && (
+      {open === "remove" && !pending && (
         <RemovePresetDialog
           title={named_}
           view={source}

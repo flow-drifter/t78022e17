@@ -190,8 +190,11 @@ function refs(value: unknown, out = new Set<string>()): Set<string> {
   return out;
 }
 
-/** The demo's GitHub provider signs in with a stored token, so one secret is in use. */
-const withToken = (p: Rec): Rec => (p.module === "github" ? { ...p, config: { ...(p.config as Rec), token: "${secret:github_token}" } } : p);
+/**
+ * The demo's GitHub provider signs in with a stored token, so one secret is in use. A provider
+ * saved in the demo is what its save set (#70): a token taken out there stays out.
+ */
+const tokenOf = (s: DemoState) => (p: Rec): Rec => (p.module === "github" && !savedIntent(s, "feed-providers", String(p.id ?? "")) ? { ...p, config: { ...(p.config as Rec), token: "${secret:github_token}" } } : p);
 
 /** A chart line of plausible values around `base`, one point per step, ending now. */
 function line(name: string, labels: Record<string, string>, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number) {
@@ -309,14 +312,14 @@ export function withSystem(inner: Inner): Inner {
       if (path === "/settings") return settingsView();
       const a = inner(s, method, rawPath, q, body, now);
       if (a.status !== 200) return a;
-      if (path === "/feed-providers") return ok({ ...(a.body as Rec), items: ((a.body as { items: Rec[] }).items ?? []).map(withToken) });
-      if (seg[0] === "feed-providers" && seg.length === 2) return ok(withToken(a.body as Rec));
+      if (path === "/feed-providers") return ok({ ...(a.body as Rec), items: ((a.body as { items: Rec[] }).items ?? []).map(tokenOf(s)) });
+      if (seg[0] === "feed-providers" && seg.length === 2) return ok(tokenOf(s)(a.body as Rec));
       // Its view (#70) holds the token too, set here.
       // A provider not saved in the demo: its view holds the token too, set here. A saved one's
       // view is its saved intent's.
       if (seg[0] === "feed-providers" && seg[2] === "resolved" && !savedIntent(s, "feed-providers", seg[1] ?? "")) {
         const inner2 = inner(s, method, `/feed-providers/${seg[1]}`, q, body, now);
-        if (inner2.status === 200) return ok(providerView(withToken(inner2.body as Rec)));
+        if (inner2.status === 200) return ok(providerView(tokenOf(s)(inner2.body as Rec)));
       }
       if (path === "/metrics") {
         const m = a.body as { step_s: number; series: { name: string }[] };
@@ -351,7 +354,7 @@ export function withSystem(inner: Inner): Inner {
       if (method === "DELETE") {
         if (at < 0) return refuse(404, "not_found", "no such secret");
         const providers = inner(s, "GET", "/feed-providers", new URLSearchParams(), undefined, now).body as { items?: Rec[] } | undefined;
-        const user = (providers?.items ?? []).map(withToken).find((p) => refs([p.config, p.trigger]).has(name));
+        const user = (providers?.items ?? []).map(tokenOf(s)).find((p) => refs([p.config, p.trigger]).has(name));
         if (user) return refuse(409, "conflict", `feed provider ${String(user.id)} refers to the secret ${name}`);
         st.secrets.splice(at, 1);
         return done;

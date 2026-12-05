@@ -1483,8 +1483,14 @@ fn resolve_intents(
             stored: cfg.feed_provider_intents.get(id).cloned(),
             ..p.clone()
         };
-        *p = super::feed_live::resolve_provider_definition(modules, &def)
+        let mut next = super::feed_live::resolve_provider_definition(modules, &def)
             .map_err(|e| Refused::Invalid(format!("the export's feed provider {id:?}: {e}")))?;
+        // The document's definition ran on its source: a restore never takes the credentials
+        // it sets to another host its preset moved to in this release (#70).
+        if super::feed_live::moves_credentials(modules, &def, &next) {
+            next.config = def.config.clone();
+        }
+        *p = next;
     }
     for (id, f) in m.feeds.iter_mut() {
         let def = FeedDef {
