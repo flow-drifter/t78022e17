@@ -426,3 +426,48 @@ async fn credentials_never_follow_a_preset_to_another_host_unasked() {
     let (_, p) = get(&c, "/feed-providers/firehol").await;
     assert_eq!(p["config"]["url"], NEW, "{p}");
 }
+
+/// A restore whose document ran a provider on another source than this release's preset gives
+/// it starts that provider's feeds on new model epochs, as an edit that points it elsewhere does:
+/// nothing the document kept of the old source is taken for the new one's history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_onto_a_moved_preset_source_starts_new_epochs() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::POST, "/feed-presets/firehol-level1", json!({})).await;
+    let doc: Value = ui(&c, Method::GET, "/config/export").send().await.unwrap().json().await.unwrap();
+    const OLD: &str = "2020-01-01T00:00:00.000000Z";
+    let with_epoch = |mut d: Value, url: Option<&str>| {
+        for f in d["feed_state"]["feeds"].as_array_mut().unwrap() {
+            if f["feed"] == "firehol" {
+                f["epoch_at"] = json!(OLD);
+            }
+        }
+        if let Some(u) = url {
+            for p in d["configuration"]["feed_providers"].as_array_mut().unwrap() {
+                if p["id"] == "firehol" {
+                    p["config"]["url"] = json!(u);
+                }
+            }
+        }
+        d
+    };
+    let epoch = |c: &common::Core| {
+        let c = c.state.db.clone();
+        async move {
+            c.read(|db| Ok::<_, anyhow::Error>(db.query_row("SELECT epoch_at FROM feed_state WHERE feed_id = 'firehol'", [], |r| r.get::<_, Option<String>>(0))?))
+                .await
+                .unwrap()
+        }
+    };
+    // The document's source is this release's: its history is the provider's.
+    let r = ui(&c, Method::PUT, "/config/export").json(&with_epoch(doc.clone(), None)).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    assert_eq!(epoch(&c).await.as_deref(), Some(OLD));
+    // The document ran it on another source (an earlier release's preset): a new epoch.
+    let moved = with_epoch(doc, Some("https://old-lists.example/files/level1.netset"));
+    let r = ui(&c, Method::PUT, "/config/export").json(&moved).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let (_, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(p["config"]["url"], "https://iplists.firehol.org/files/firehol_level1.netset", "{p}");
+    assert_ne!(epoch(&c).await.as_deref(), Some(OLD));
+}

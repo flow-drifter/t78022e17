@@ -2235,6 +2235,22 @@ pub fn restore_in(
     // check history, alerts with their history and evidence, and the journal stream from the
     // document (pass 2).
     crate::feeds::restore::restore_in(tx, &doc.feed_feeds, &doc.feed_providers)?;
+    // A provider this release's preset points elsewhere than the document's definition did
+    // (#70): the old source's history the document carried goes, as for an edit.
+    let source = |p: &FeedProviderDef| {
+        m.modules
+            .downloads
+            .get(&p.module)
+            .map(|md| format!("{}|{}", p.module, md.epoch_key(&p.config)))
+            .unwrap_or_default()
+    };
+    for d in &doc.configuration.feed_providers {
+        if let Some(p) = m.feed_providers.get(&d.id)
+            && source(p) != source(d)
+        {
+            store::restored_elsewhere(tx, &d.id)?;
+        }
+    }
     let cols: BTreeMap<&'static str, BTreeSet<String>> = [
         "alerts",
         "alert_history",

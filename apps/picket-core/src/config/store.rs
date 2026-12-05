@@ -2110,6 +2110,42 @@ fn invalidate_feed_source(tx: &Transaction<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A new model epoch for a feed whose provider points elsewhere now (feed-scheduling.md §4): a
+/// fresh model, warm start and seen_blake3; the staleness reference is dropped (§8), and so is
+/// the old source's `! Expires:` floor (a new source's list says its own).
+fn new_model_epoch(tx: &Transaction<'_>, feed: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE feed_state SET epoch_at = ?2, seen_blake3 = NULL, stale_ref_json = NULL,
+            warm_started_at = NULL, warm_span_at = NULL, learner_json = NULL, next_ask_at = NULL,
+            expires_s = NULL
+         WHERE feed_id = ?1",
+        params![feed, crate::util::now_ts()],
+    )?;
+    Ok(())
+}
+
+/// A restored provider that this release's preset points elsewhere than the document's
+/// definition did (#70): what the document kept of the old source (its listing, its `k` choice,
+/// its feeds' model epochs, content hashes and staleness references) goes, as for an edit that
+/// points it elsewhere. Run after the feed side of the restore.
+pub fn restored_elsewhere(tx: &Transaction<'_>, provider: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE feed_provider_state SET listing_json = NULL, skipped_json = NULL,
+             capacity_skipped_json = NULL, k_choice_json = NULL
+         WHERE provider_id = ?1",
+        [provider],
+    )?;
+    let feeds: Vec<String> = {
+        let mut st = tx.prepare("SELECT id FROM feeds WHERE provider_id = ?1")?;
+        st.query_map([provider], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for f in feeds {
+        new_model_epoch(tx, &f)?;
+    }
+    Ok(())
+}
+
 /// Writes a feed provider and what its edit changes (feeds.md §3 "Editing a feed provider"): a
 /// new `module` or `config` clears the `last` of the provider and of each of its feeds, gives
 /// them new source generations and makes the provider due at once; one that points elsewhere
@@ -2152,20 +2188,10 @@ fn persist_provider(tx: &Transaction<'_>, before: &Model, after: &Model, id: &st
                 params![id, elsewhere],
             )?;
         }
-        let now = crate::util::now_ts();
         for f in after.feeds.values().filter(|f| f.provider.as_deref() == Some(id)) {
             invalidate_feed_source(tx, &f.id)?;
             if elsewhere {
-                // A new model epoch (feed-scheduling.md §4): a fresh model, warm start and
-                // seen_blake3; the staleness reference is dropped (§8).
-                // The old source's `! Expires:` floor goes too: a new source's list says its own.
-                tx.execute(
-                    "UPDATE feed_state SET epoch_at = ?2, seen_blake3 = NULL, stale_ref_json = NULL,
-                        warm_started_at = NULL, warm_span_at = NULL, learner_json = NULL, next_ask_at = NULL,
-                        expires_s = NULL
-                     WHERE feed_id = ?1",
-                    params![f.id, now],
-                )?;
+                new_model_epoch(tx, &f.id)?;
             }
         }
     }
