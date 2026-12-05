@@ -336,6 +336,10 @@ describe("reviewing what a provider discovered (journey 9)", () => {
     await user.click(screen.getByRole("button", { name: "Turn off HaGeZi TIF" }));
     await waitFor(() => expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["PUT /feeds/hagezi-tif"]), T);
     expect(feeds.get("hagezi-tif")?.enabled).toBe(false);
+    // From its stored intent (#70): the gates it inherits are not sent as set here.
+    const sent = mutations(calls)[0]!.body as Rec;
+    expect((sent.update_gates as Rec | undefined)?.reject_drop_ratio).toBeUndefined();
+    expect(sent).not.toHaveProperty("modes");
     await waitFor(() => expect(note()).toHaveTextContent("Turned off 1 feed. It is no longer checked, and it no longer waits for a review."), T);
     await waitFor(() => expect(screen.queryByRole("button", { name: "Turn off HaGeZi TIF" })).toBeNull(), T);
   });
