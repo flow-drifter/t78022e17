@@ -12,7 +12,6 @@ import { IdSelect } from "@/components/patterns/select";
 import { RichText } from "@/components/patterns/text";
 import { ProvenanceAside, liveClass, liveState } from "@/components/patterns/setting-field";
 import { humanize } from "@/lib/format";
-import { classify, type SchemaObject } from "@/lib/schema";
 import { cn } from "@/lib/utils";
 import { at, isPlain, keysOf, under } from "@/features/lists/inherit";
 import { Button } from "@/components/ui/button";
@@ -20,7 +19,7 @@ import { Input } from "@/components/ui/input";
 import type { Issue, FeedProviderDef, ModuleInfo } from "@/api/types";
 import { defaultFeed, formatRefusal, formatsNote, moduleFormats } from "@/lib/feed-formats";
 import { openapiRoot } from "@/lib/openapi";
-import { defaultValue, type SchemaRoot } from "@/lib/schema";
+import { classify, defaultValue, type SchemaObject, type SchemaRoot } from "@/lib/schema";
 import type { ListsFormApi } from "@/features/lists/entity-form";
 import { NameIdFields } from "@/features/lists/id-field";
 import { Setting } from "@/features/lists/settings";
@@ -157,14 +156,14 @@ export function ModuleConfigForm({
   onChange,
   disabled,
   origin,
-}: {
+}: Readonly<{
   module: ModuleInfo | undefined;
   value: unknown;
   onChange: (v: unknown) => void;
   disabled?: boolean;
   /** `required`: the module needs the setting (nothing to reset it to unless a preset gives it). */
   origin?: (key: string, name: string, control: React.ReactNode, required: boolean) => React.ReactNode;
-}) {
+}>) {
   const schema = module?.config_schema as SchemaRoot | undefined;
   const overrides = React.useMemo<Record<string, FieldOverride> | undefined>(() => {
     const out: Record<string, FieldOverride> = module?.id === "http" ? { archive: archiveControl } : {};
@@ -211,7 +210,7 @@ function triggerWords(t: Record<string, unknown>): string {
  * Reset that says what it brings back. Set here, it is marked with an accent bar; an inherited one
  * reads muted, and any edit makes it an override.
  */
-export function OriginNote({ api, path, name, required, children }: { api: ProviderForm; path: string; name: string; /** The module needs it: without a value from a preset, there is nothing to reset it to. */ required?: boolean; children: React.ReactNode }) {
+export function OriginNote({ api, path, name, required, children }: Readonly<{ api: ProviderForm; path: string; name: string; /** The module needs it: without a value from a preset, there is nothing to reset it to. */ required?: boolean; children: React.ReactNode }>) {
   const prov = api.prov(path, valueWords);
   if (!prov || !api.inheritance) return <>{children}</>;
   const resettable = !required || at(api.inheritance.view?.inherited, path) !== undefined;

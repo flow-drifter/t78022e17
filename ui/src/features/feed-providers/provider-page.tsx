@@ -82,7 +82,7 @@ function FilesTab({
   );
 }
 
-function ProviderImpact({ api, feeds, inherits }: { api: ProviderForm; feeds: number | null; /** The draft names another preset (or none): what that means, in words. */ inherits?: string | null }) {
+function ProviderImpact({ api, feeds, inherits }: Readonly<{ api: ProviderForm; feeds: number | null; /** The draft names another preset (or none): what that means, in words. */ inherits?: string | null }>) {
   const saved = api.saved;
   // The source changes with the module, the preset it inherits from, or what is set here of the
   // module's settings (#70): never with what a control merely shows.
@@ -141,62 +141,91 @@ function DeleteProvider({ provider, api, feeds }: { provider: FeedProviderDef; a
   );
 }
 
-function ProviderBody({ provider, view, modules, search, asked, hasListing }: { hasListing: boolean; provider: FeedProviderDef; view: ResolvedView; modules: ModuleInfo[] | undefined; search: FeedProviderSearch; asked: CheckAsked }) {
+type Ref = { module: string; preset: PresetRef | null };
+
+/** Core's view of a draft that names `ref`, once it is the answer for that module and preset. */
+function draftFor(view: ResolvedView | undefined, ref: Ref): ResolvedView | undefined {
+  if (!view || !sameJson(presetRefOf(view.stored), ref.preset)) return undefined;
+  return (view.stored as { module?: unknown } | null)?.module === ref.module ? view : undefined;
+}
+
+/**
+ * Live defaults (#70) for a saved provider's form: the module and the preset the draft names
+ * (they follow the form, Discard included). When either is another than the saved one, core is
+ * asked what the draft would inherit, and the form follows that. What controls show where
+ * nothing is inherited is the saved module's defaults: they are part of the form's starting
+ * values, so they follow the saved provider, not the draft's module (a module chosen in the draft
+ * is not a change made elsewhere).
+ */
+function useProviderInherit(provider: FeedProviderDef, view: ResolvedView, modules: ModuleInfo[] | undefined) {
+  const savedRef: Ref = { module: provider.module ?? "", preset: presetRefOf(view.stored) };
+  const [ref, setRef] = React.useState<Ref>(savedRef);
+  const changed = !sameJson(ref, savedRef);
+  const asked = useProviderDraftResolved(changed ? ref.module || undefined : undefined, ref.preset);
+  const draft = changed ? draftFor(asked.data, ref) : undefined;
+  const savedModule = modules?.find((m) => m.id === provider.module);
+  const display = React.useMemo(() => moduleDisplay(savedModule), [savedModule]);
+  const inherit = React.useMemo<Inherit>(() => ({ view, draft, layers: FEED_PROVIDER_LAYERS, display, read: (x) => getProviderResolved(x) }), [view, draft, display]);
+  return {
+    inherit,
+    draft,
+    module: modules?.find((m) => m.id === ref.module),
+    preset: ref.preset,
+    presetChanged: !sameJson(ref.preset, savedRef.preset),
+    /** Follows the form's module and preset. */
+    follow: (v: FeedProviderDef) => {
+      const next: Ref = { module: v.module ?? "", preset: presetRefOf(v) };
+      if (!sameJson(next, ref)) setRef(next);
+    },
+  };
+}
+
+/**
+ * A provider save that stops taking a file deletes that file's feed: core refuses (409) and names
+ * the feeds, and the save is sent again, confirmed, only after the reader has seen them.
+ */
+function confirmedSave(ask: ReturnType<typeof useAsk>["ask"]): Parameters<typeof useListsForm<"feed-providers">>[0]["save"] {
+  return async (args, write) => {
+    try {
+      return await write(args);
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status !== 409 || !/delete_unselected/.test(e.message)) throw e;
+      const yes = await ask({
+        title: "Delete the feeds this edit stops selecting?",
+        body: (
+          <>
+            <p>{escapeControl(e.message.replace(/: save again with delete_unselected=true to confirm$/, "."))}</p>
+            <p>Each deleted feed loses its entries, and the bundles that take it are built again without it.</p>
+          </>
+        ),
+        confirmLabel: "Save and delete them",
+        destructive: true,
+      });
+      if (!yes) throw new NotSaved();
+      return write({ ...args, flags: { ...args.flags, delete_unselected: true } });
+    }
+  };
+}
+
+function ProviderBody({ provider, view, modules, search, asked, hasListing }: Readonly<{ hasListing: boolean; provider: FeedProviderDef; view: ResolvedView; modules: ModuleInfo[] | undefined; search: FeedProviderSearch; asked: CheckAsked }>) {
   const id = provider.id ?? "";
   const { ask, dialog } = useAsk();
   const allFeeds = useEntities("feeds");
   const bundles = useEntities("bundles");
   const feeds = allFeeds.data ? allFeeds.data.filter((f) => f.provider === id).map((f) => f.id ?? "") : null;
-  // Live defaults (#70): the module and the preset the draft names (they follow the form,
-  // Discard included). When either is another than the saved one, core is asked what the draft
-  // would inherit, and the form follows that.
-  const savedRef = { module: provider.module ?? "", preset: presetRefOf(view.stored) };
-  const [ref, setRef] = React.useState<{ module: string; preset: PresetRef | null }>(savedRef);
-  const changed = !sameJson(ref, savedRef);
-  const asked2 = useProviderDraftResolved(changed ? ref.module || undefined : undefined, ref.preset);
-  const draft = changed && asked2.data && sameJson(presetRefOf(asked2.data.stored), ref.preset) && (asked2.data.stored as { module?: unknown } | null)?.module === ref.module ? asked2.data : undefined;
-  const module = modules?.find((m) => m.id === ref.module);
-  // What controls show where nothing is inherited: the saved module's defaults. They are part of
-  // the form's starting values, so they follow the saved provider, not the draft's module (a
-  // module chosen in the draft is not a change made elsewhere).
-  const savedModule = modules?.find((m) => m.id === provider.module);
-  const display = React.useMemo(() => moduleDisplay(savedModule), [savedModule]);
-  const inherit = React.useMemo<Inherit>(() => ({ view, draft, layers: FEED_PROVIDER_LAYERS, display, read: (x) => getProviderResolved(x) }), [view, draft, display]);
+  const live = useProviderInherit(provider, view, modules);
   const api: ProviderForm = useListsForm({
     kind: "feed-providers",
     saved: view.effective as FeedProviderDef,
-    inherit,
+    inherit: live.inherit,
     what: "Feed provider",
     followKey: providerFollowKey,
     labels: PROVIDER_LABELS,
     validate: (v) => validateProvider(v, modules?.find((m) => m.id === v.module)),
     issueAt: providerIssueAt,
-    // An edit that stops taking a file deletes that file's feed: core refuses (409) and names the
-    // feeds, and the save is sent again, confirmed, only after the reader has seen them.
-    save: async (args, write) => {
-      try {
-        return await write(args);
-      } catch (e) {
-        if (!(e instanceof ApiError) || e.status !== 409 || !/delete_unselected/.test(e.message)) throw e;
-        const yes = await ask({
-          title: "Delete the feeds this edit stops selecting?",
-          body: (
-            <>
-              <p>{escapeControl(e.message.replace(/: save again with delete_unselected=true to confirm$/, "."))}</p>
-              <p>Each deleted feed loses its entries, and the bundles that take it are built again without it.</p>
-            </>
-          ),
-          confirmLabel: "Save and delete them",
-          destructive: true,
-        });
-        if (!yes) throw new NotSaved();
-        return write({ ...args, flags: { ...args.flags, delete_unselected: true } });
-      }
-    },
+    save: confirmedSave(ask),
   });
-  const formRef = { module: api.v.module ?? "", preset: presetRefOf(api.v) };
-  if (!sameJson(formRef, ref)) setRef(formRef);
-  const presetChanged = !sameJson(ref.preset, savedRef.preset);
+  live.follow(api.v);
   const facts = moduleFacts(provider, modules, hasListing);
   const dynamic = (provider.trigger?.kind ?? "dynamic") === "dynamic";
   const pending = pendingReview(id, allFeeds.data ?? [], bundles.data ?? []).length;
@@ -232,10 +261,10 @@ function ProviderBody({ provider, view, modules, search, asked, hasListing }: { 
         tab={tab}
         label="Edit feed provider"
         saveLabel="Save feed provider"
-        impact={<ProviderImpact api={api} feeds={feeds?.length ?? null} inherits={presetChanged ? presetNote(ref.preset) : null} />}
+        impact={<ProviderImpact api={api} feeds={feeds?.length ?? null} inherits={live.presetChanged ? presetNote(live.preset) : null} />}
         fields={
           <>
-            <ProviderInherits view={view} source={draft ?? view} api={api} module={module} />
+            <ProviderInherits view={view} source={live.draft ?? view} api={api} module={live.module} />
             <ProviderBasics api={api} />
             <ProviderSource api={api} modules={modules} />
             <ProviderTrigger api={api} />

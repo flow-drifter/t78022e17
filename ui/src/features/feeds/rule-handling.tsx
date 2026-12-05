@@ -30,7 +30,7 @@ const POLICY_HELP: Record<PolicyOptionName, string> = {
 const MODE_OPTIONS = ["replace", "aggregate", "drop"].map((value) => ({ value, label: label(FEED_MODE, value) }));
 
 /** One of the three keep-or-drop choices: set here, or the default (which differs for a manual list), with core's source and Reset (#70). */
-function PolicySetting({ api, option, manual }: { api: FeedForm; option: PolicyOptionName; manual: boolean }) {
+function PolicySetting({ api, option, manual }: Readonly<{ api: FeedForm; option: PolicyOptionName; manual: boolean }>) {
   const path = `rule_policy.${option}`;
   const value = (api.get(path) as string | null | undefined) ?? policyDefault(option, manual);
   const f = api.field(path);
@@ -62,7 +62,7 @@ function modeWords(v: unknown): string {
  * expiry), with one source and one Reset. Leaving `aggregate` drops the expiry, which applies to
  * it alone.
  */
-function ModeSetting({ api, type }: { api: FeedForm; type: (typeof RULE_TYPES)[number] }) {
+function ModeSetting({ api, type }: Readonly<{ api: FeedForm; type: (typeof RULE_TYPES)[number] }>) {
   const path = `modes.${type}`;
   const spec = (api.get(path) ?? {}) as { mode?: string; expire_after?: string | null };
   const mode = spec.mode ?? (type === "browser" ? "drop" : "replace");

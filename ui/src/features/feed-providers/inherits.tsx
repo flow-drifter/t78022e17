@@ -12,7 +12,7 @@ import type { ModuleInfo, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import type { SchemaRoot } from "@/lib/schema";
 import { keysOf, leafPaths, presetRefOf, presetTitle, sameJson, under } from "@/features/lists/inherit";
-import { ChangePresetDialog, InheritsPanel, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
+import { ChangePresetDialog, InheritsPanel, RemovePresetDialog, presetOfView, presetText, type PresetField } from "@/features/lists/live";
 import { presetLayerLink } from "@/features/presets/preset-link";
 import { resolveProviderDraft, useModulePresets } from "./data";
 import { PROVIDER_LABELS, valueWords, type ProviderForm } from "./settings";
@@ -52,7 +52,7 @@ export function presetNote(preset: unknown): string {
     : "Without a preset, the source and schedule it gave are no longer inherited: where nothing is set here, Picket's and the module's own defaults apply.";
 }
 
-export function ProviderInherits({ view, source, api, module }: { view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: ProviderForm; module: ModuleInfo | undefined }) {
+export function ProviderInherits({ view, source, api, module }: Readonly<{ view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: ProviderForm; module: ModuleInfo | undefined }>) {
   const [open, setOpen] = React.useState<"change" | "remove" | null>(null);
   const stored = (view.stored ?? {}) as { id?: unknown };
   const id = typeof stored.id === "string" ? stored.id : "";
@@ -62,6 +62,7 @@ export function ProviderInherits({ view, source, api, module }: { view: Resolved
   const draftPreset = presetRefOf(api.v);
   const changed = !sameJson(draftPreset, presetRefOf(view.stored));
   const current = presetOfView(source);
+  const named_ = current ? presetText(current.title, current.id) : "The preset";
   const fields = presetFields(module);
   const isSet = (p: string) => api.inheritance?.isSet(p) ?? false;
   const intent = api.inheritance?.intent ?? {};
@@ -117,13 +118,13 @@ export function ProviderInherits({ view, source, api, module }: { view: Resolved
       )}
       {open === "remove" && (
         <RemovePresetDialog
-          title={current ? `Preset ${current.title} (${current.id})` : "The preset"}
+          title={named_}
           view={source}
           resolve={() => resolveProviderDraft({ ...intent, module: api.v.module, preset: null })}
           queryKey={["feed-provider-resolve", "remove", id, api.v.module]}
           fields={fields}
           isSet={(p) => isSet(p) || kept.some((k) => under(k, p) || under(p, k))}
-          description={`${current ? `Preset ${current.title} (${current.id})` : "The preset"} stops being inherited from the save on. What it gives is kept, set here, so the provider goes on reading the same files on the same schedule; a later release's change to the preset no longer reaches it.`}
+          description={`${named_} stops being inherited from the save on. What it gives is kept, set here, so the provider goes on reading the same files on the same schedule; a later release's change to the preset no longer reaches it.`}
           onApply={() => {
             // Detached, it keeps the source and schedule it ran with: each value the preset gave
             // (or, for a preset core can no longer build, each one the provider ran with) is set
