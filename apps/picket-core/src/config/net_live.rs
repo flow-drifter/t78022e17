@@ -227,6 +227,11 @@ fn build_member(group: &str, m: &presets::Member) -> Option<UpstreamDef> {
 /// built (stored with the group) when this release can't build it, as the group keeps its last
 /// definition ([`refreshed_group`]), so a preset-only group keeps serving.
 pub fn owned(g: &UpstreamGroupDef) -> Vec<UpstreamDef> {
+    // A group whose intent can't be read keeps its last definition whole, members included
+    // (its row isn't rewritten, so members built now would never become its fallback).
+    if matches!(g.stored, Some(Value::String(_))) {
+        return g.owned_last.clone();
+    }
     let p = match preset_layer(Kind::Group, g.preset.as_ref()) {
         Ok(Some(p)) => p,
         Ok(None) => return vec![],
@@ -478,6 +483,26 @@ mod tests {
             &json!({"id": "g", "members": ["x"], "upstreams": []}),
         );
         assert!(!m.contains_key("members") && s.get("members").is_none());
+    }
+
+    /// A group whose intent can't be read keeps the members it last had, even while its preset
+    /// still builds: its row isn't rewritten, so members built now would never be its fallback.
+    #[test]
+    fn an_unreadable_intent_keeps_the_last_members() {
+        let (g, _, _) = resolve_group(&managed("q9", json!({"id": "quad9"})), &json!({})).unwrap();
+        let last = UpstreamDef {
+            id: "q9--v4a".into(),
+            ip: "192.0.2.9".parse().unwrap(),
+            owner: Some("q9".into()),
+            ..UpstreamDef::default()
+        };
+        let frozen = UpstreamGroupDef {
+            stored: Some(Value::String("{broken".into())),
+            owned_last: vec![last.clone()],
+            ..g.clone()
+        };
+        assert_eq!(owned(&frozen), vec![last]);
+        assert_eq!(owned(&g).len(), 4, "a readable intent builds from its preset");
     }
 
     #[test]

@@ -377,7 +377,7 @@ pub fn resolve_definition(
 ) -> Result<LookupProviderDef, String> {
     // A named preset that doesn't build (a release without it, parameters it refuses) leaves the
     // definition unresolvable: a load keeps the one it had (`refreshed`) and a restore refuses
-    // the document, rather than running without the preset's servers and rules.
+    // the document, rather than running without the preset's settings (for `dns`, its rules).
     preset_layer(modules, &p.module, p.preset.as_ref())?;
     let stored = match &p.stored {
         Some(s) => s.clone(),
@@ -477,7 +477,7 @@ mod tests {
     }
 
     /// A preset the release can't build leaves the provider unresolvable: a load keeps the
-    /// definition it had, never one without the preset's servers.
+    /// definition it had, never one without the preset's settings.
     #[test]
     fn a_preset_that_no_longer_builds_keeps_the_last_definition() {
         let modules = crate::modules::Catalogues::default();

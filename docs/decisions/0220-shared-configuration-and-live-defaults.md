@@ -203,7 +203,8 @@ or `override` with the inherited value beside it).
   changes a preset so that a provider's reference no longer builds, the provider keeps the
   effective definition it had: its rows aren't refreshed, and it shows as a configuration issue
   (`bad_preset`) until its preset or parameters are changed or it is detached. It never runs
-  without the preset's servers and rules.
+  without the preset's settings (for `dns`, its rules, query type and self-test; the servers are
+  always the provider's group).
 - **Storage:** `lookup_providers.intent_json` holds the overrides. The typed columns hold the
   effective definition and are rewritten with every save and at every start
   (`config::store::refresh_effective`). SQL readers of those columns, such as verdict retention's
