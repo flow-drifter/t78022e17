@@ -162,46 +162,47 @@ async fn pump(state: SharedState, mut socket: WebSocket, key: session::Key) {
     // from here on: a sign-out between the two (the browser's 101 arrives first) would leave the
     // socket open until the next ping. So the session is checked once more now that it's
     // subscribed.
-    let session_ended = !session_current(&state, &key) || loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => break false,
-            ev = rx.recv() => match ev {
-                Ok(ev) => {
-                    let Ok(text) = serde_json::to_string(&ev) else { continue };
-                    if !send(&mut socket, Message::Text(text.into())).await {
+    let session_ended = !session_current(&state, &key)
+        || loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break false,
+                ev = rx.recv() => match ev {
+                    Ok(ev) => {
+                        let Ok(text) = serde_json::to_string(&ev) else { continue };
+                        if !send(&mut socket, Message::Text(text.into())).await {
+                            break false;
+                        }
+                    }
+                    Err(RecvError::Lagged(n)) => {
+                        // Too slow: tell the UI to refetch, then drop the stream; it reconnects.
+                        let msg = serde_json::json!({"type": "lagged", "data": {"missed": n}}).to_string();
+                        let _ = send(&mut socket, Message::Text(msg.into())).await;
+                        break false;
+                    }
+                    Err(RecvError::Closed) => break false,
+                },
+                changed = ended.changed() => {
+                    // A sign-out or a password change ended sessions: this one, maybe.
+                    if changed.is_err() || !session_current(&state, &key) {
+                        break true;
+                    }
+                }
+                () = state.clock.sleep_until(next_ping) => {
+                    next_ping = state.clock.instant() + PING;
+                    if !session_current(&state, &key) {
+                        break true;
+                    }
+                    if !send(&mut socket, Message::Ping(Vec::new().into())).await {
                         break false;
                     }
                 }
-                Err(RecvError::Lagged(n)) => {
-                    // Too slow: tell the UI to refetch, then drop the stream; it reconnects.
-                    let msg = serde_json::json!({"type": "lagged", "data": {"missed": n}}).to_string();
-                    let _ = send(&mut socket, Message::Text(msg.into())).await;
-                    break false;
-                }
-                Err(RecvError::Closed) => break false,
-            },
-            changed = ended.changed() => {
-                // A sign-out or a password change ended sessions: this one, maybe.
-                if changed.is_err() || !session_current(&state, &key) {
-                    break true;
-                }
+                msg = socket.recv() => match msg {
+                    // The UI sends nothing but control frames; anything else is ignored.
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break false,
+                    Some(Ok(_)) => {}
+                },
             }
-            () = state.clock.sleep_until(next_ping) => {
-                next_ping = state.clock.instant() + PING;
-                if !session_current(&state, &key) {
-                    break true;
-                }
-                if !send(&mut socket, Message::Ping(Vec::new().into())).await {
-                    break false;
-                }
-            }
-            msg = socket.recv() => match msg {
-                // The UI sends nothing but control frames; anything else is ignored.
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break false,
-                Some(Ok(_)) => {}
-            },
-        }
-    };
+        };
     if session_ended {
         let frame = CloseFrame {
             code: session::WS_SESSION_ENDED,
