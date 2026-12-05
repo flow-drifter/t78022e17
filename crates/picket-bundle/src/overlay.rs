@@ -867,9 +867,10 @@ impl<'a, A: Addr> RangeStage<'a, A> {
                 self.staged.insert(A::from_u128(l.saturating_add(1)), (e, ev));
             }
         }
-        // Intervals starting inside: removed, keeping the part past `last`.
-        let inside: Vec<A> = self.staged.range(first..=last).map(|(k, _)| *k).collect();
-        for k in inside {
+        // Intervals starting inside: removed, keeping the part past `last` (which starts outside
+        // `first..=last`). One at a time, so a merge of many allocates nothing beside the map at
+        // its peak.
+        while let Some(k) = self.staged.range(first..=last).next().map(|(k, _)| *k) {
             if let Some((e, ev)) = self.staged.remove(&k)
                 && e.to_u128() > l
             {
@@ -880,19 +881,35 @@ impl<'a, A: Addr> RangeStage<'a, A> {
     }
 
     /// Stages one IP delta: its deletes (each run's value read from the current state), then its
-    /// upserts. `prev` / `expect` are the header's checksums.
-    pub fn apply(
+    /// upserts. `prev` / `expect` are the header's checksums. `charge` is given the staged bytes
+    /// ([`RangeStage::staged_bytes`]) each time an op leaves the intervals at a new height for
+    /// this delta: the deletes can add or split many intervals that the upserts then merge into
+    /// one, and an op can split one interval before a later op merges others, so the peak can be
+    /// anywhere mid-delta. An error from it stops the delta there. After any error (a refused
+    /// charge, a checksum mismatch, too many entries) the stage holds part of the delta and its
+    /// checksum is the previous one's: drop it and start again from the overlay.
+    pub fn apply<E: From<OverlayError>>(
         &mut self,
         ops: &[RangeOp],
         seq: u64,
         prev: SetChecksum,
         expect: SetChecksum,
         base: RangeBase<'_, A>,
-    ) -> Result<(), OverlayError> {
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.checksum != prev {
-            return Err(OverlayError::Chain { seq });
+            return Err(OverlayError::Chain { seq }.into());
         }
         let mut cs = self.checksum;
+        let mut high = self.staged.len();
+        let mut grew = |st: &Self| {
+            let n = st.staged.len();
+            if n > high {
+                high = n;
+                charge(st.staged_bytes())?;
+            }
+            Ok::<(), E>(())
+        };
         for op in ops {
             if let RangeOp::Delete { first, last } = *op {
                 let (f, l) = (A::from_u128(first), A::from_u128(last));
@@ -900,19 +917,21 @@ impl<'a, A: Addr> RangeStage<'a, A> {
                     cs = cs.minus(SetChecksum::ip_entry(self.v4, first, last, old.0));
                 }
                 self.paint(f, l, SLOT_TOMBSTONE);
+                grew(self)?;
             }
         }
         for op in ops {
             if let RangeOp::Upsert { first, last, value } = *op {
                 cs = cs.plus(SetChecksum::ip_entry(self.v4, first, last, value.0));
                 self.paint(A::from_u128(first), A::from_u128(last), value.0 & Value::DEFINED);
+                grew(self)?;
             }
         }
         if self.staged.len() > MAX_OVERLAY_ENTRIES {
-            return Err(OverlayError::TooLarge(MAX_OVERLAY_ENTRIES));
+            return Err(OverlayError::TooLarge(MAX_OVERLAY_ENTRIES).into());
         }
         if cs != expect {
-            return Err(OverlayError::Checksum { seq });
+            return Err(OverlayError::Checksum { seq }.into());
         }
         self.checksum = cs;
         Ok(())
@@ -950,7 +969,7 @@ pub fn apply_range_ops<A: Addr>(
     expect: SetChecksum,
 ) -> Result<(RangeOverlay<A>, SetChecksum), OverlayError> {
     let mut stage = RangeStage::new(st.overlay, st.v4, st.checksum);
-    stage.apply(ops, seq, prev, expect, st.base)?;
+    stage.apply(ops, seq, prev, expect, st.base, |_| Ok::<(), OverlayError>(()))?;
     stage.finish()
 }
 
@@ -1140,6 +1159,88 @@ mod tests {
                 (u32::MAX - 1, u32::MAX, Entry::Upsert(9)),
             ]
         );
+    }
+
+    /// `apply` charges each new height of the staged intervals within a delta, mid-delete and
+    /// mid-upsert loop included, and stops at a refused charge.
+    #[test]
+    fn range_stage_charges_each_new_height_and_stops_on_error() {
+        /// Applies `ops`, its checksum worked out on a copy as `apply` does (each delete's
+        /// value read at its first address once the deletes before it are painted); returns
+        /// what was charged and the new checksum.
+        fn charge_with(
+            st: &mut RangeStage<'_, u32>,
+            ops: &[RangeOp],
+            seq: u64,
+            cs: SetChecksum,
+        ) -> (Vec<usize>, SetChecksum) {
+            let none = |_: u32| None;
+            let mut copy = RangeStage {
+                overlay: st.overlay,
+                v4: true,
+                checksum: cs,
+                staged: st.staged.clone(),
+            };
+            let mut want = cs;
+            for op in ops {
+                if let RangeOp::Delete { first, last } = *op {
+                    if let Some(v) = copy.current(first as u32, &none) {
+                        want = want.minus(SetChecksum::ip_entry(true, first, last, v.0));
+                    }
+                    copy.paint(first as u32, last as u32, SLOT_TOMBSTONE);
+                }
+            }
+            for op in ops {
+                if let RangeOp::Upsert { first, last, value } = *op {
+                    want = want.plus(SetChecksum::ip_entry(true, first, last, value.0));
+                }
+            }
+            let mut seen = Vec::new();
+            st.apply(ops, seq, cs, want, &none, |b| {
+                seen.push(b);
+                Ok::<(), OverlayError>(())
+            })
+            .unwrap();
+            (seen, want)
+        }
+        let up = |first: u128, last: u128| RangeOp::Upsert {
+            first,
+            last,
+            value: Value(2),
+        };
+        let del = |first: u128, last: u128| RangeOp::Delete { first, last };
+        let bytes = |n: usize| range_staged_bytes(true, n);
+        let empty: RangeOverlay<u32> = RangeOverlay::new();
+        let mut st = RangeStage::new(&empty, true, SetChecksum::ZERO);
+        // Four disjoint runs: a charge at each.
+        let (seen, cs) = charge_with(
+            &mut st,
+            &[up(10, 10), up(12, 12), up(14, 14), up(16, 16)],
+            1,
+            SetChecksum::ZERO,
+        );
+        assert_eq!(seen, (1..=4).map(bytes).collect::<Vec<_>>());
+        // Mid-upsert-loop peak: two new runs (6), then one over the first four (3).
+        let (seen, cs) = charge_with(&mut st, &[up(0, 0), up(2, 2), up(10, 16)], 2, cs);
+        assert_eq!(seen, vec![bytes(5), bytes(6)]);
+        assert_eq!(st.staged_bytes(), bytes(3));
+        // Mid-delete-loop peak: two splits of 10..=16 (7), then a delete over it (3).
+        let (seen, cs) = charge_with(&mut st, &[del(12, 12), del(14, 14), del(10, 16)], 3, cs);
+        assert_eq!(seen, vec![bytes(5), bytes(7)]);
+        assert_eq!(st.staged_bytes(), bytes(3));
+        // No new height: no charge.
+        let (seen, cs) = charge_with(&mut st, &[up(0, 2)], 4, cs);
+        assert!(seen.is_empty());
+        // A refused charge stops the delta at the first new height; the checksum stays.
+        let mut calls = 0usize;
+        let none = |_: u32| None;
+        let r = st.apply(&[up(20, 20), up(22, 22)], 5, cs, cs, &none, |_| {
+            calls += 1;
+            Err(OverlayError::TooLarge(0))
+        });
+        assert!(matches!(r, Err(OverlayError::TooLarge(0))));
+        assert_eq!(calls, 1);
+        assert_eq!(st.checksum(), cs);
     }
 
     /// Painting matches a naive per-address model on random ops, with and without a previous

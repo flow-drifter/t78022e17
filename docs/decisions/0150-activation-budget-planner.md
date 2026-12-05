@@ -25,7 +25,9 @@ replacement, a 16 MiB budget). The refusal came after the bundles had already be
   bytes, so this is the largest such window of the chain), one delta's decoded ops, the staged
   changes, and the overlay the run before built. A rebuild allocates only its new table, sized by
   the keys it adds, so a chain that touches a key again counts it once. IP runs can merge, so a
-  run's table and staged intervals are bounded by the most runs after any delta, not the last.
+  run's table is bounded by the most runs after any delta, not the last; a delta's deletes can
+  add or split runs its upserts then merge, so the staged intervals are bounded by the most runs after
+  any op, and the edge charges them at each new height mid-delta.
   The files and ops need only what passes the part's own overlay, which isn't allocated until the
   run's rebuild. An IP base counts its file and its parse.
 - Delta references carry their op count and decompressed size (#235's `ops` and `raw`).

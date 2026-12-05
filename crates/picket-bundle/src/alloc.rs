@@ -257,9 +257,9 @@ pub fn ip_base_cost(bytes: &[u8]) -> Result<Cost, crate::ips::IpsError> {
 /// The cost of an IP shard: its `base` with the chain `live` has read, whose overlay ends at its
 /// live runs. As for [`key_chain_cost`], each run holds the staged intervals and the table the
 /// run before built; while it stages, its files and one delta's ops; then the new table. Unlike
-/// keys, runs can merge, so a run's table and its staged intervals are bounded by the most runs
-/// after any delta of the chain, not the last; what passes the last table `ram` counts is
-/// scratch.
+/// keys, runs can merge, so a run's table is bounded by the most runs after any delta of the
+/// chain, not the last, and its staged intervals by the most after any op, mid-delta included
+/// ([`RangeLive::peak_runs`]); what passes the last table `ram` counts is scratch.
 pub fn ip_chain_cost(base: Cost, v4: bool, live: &RangeLive) -> Cost {
     let table = ip_overlay_bytes(v4, live.runs());
     let most = ip_overlay_bytes(v4, live.most_runs());
@@ -269,7 +269,7 @@ pub fn ip_chain_cost(base: Cost, v4: bool, live: &RangeLive) -> Cost {
             let before = if n > 1 { most } else { 0 };
             let staging = run_files_bytes(&live.files).saturating_add(live.largest_ops);
             before
-                .saturating_add(ip_stage_bytes(v4, live.most_runs()))
+                .saturating_add(ip_stage_bytes(v4, live.peak_runs()))
                 .saturating_add(staging.max(most).saturating_sub(table))
         }
     };
@@ -347,7 +347,10 @@ impl KeyLive {
 /// its upserts, over an interval map, cutting what they overlap, as
 /// [`crate::overlay::RangeStage`] does; a delete inside a run leaves its two ends. After each
 /// delta the map holds as many runs as the table the edge builds there, so it also keeps the
-/// most runs after any delta: what a run's table and its staged intervals are bounded by. And,
+/// most runs after any delta: what a run's table is bounded by. It also keeps the most runs
+/// after any single op: a delta's deletes can add or split many runs that its upserts then
+/// merge into one, and the edge's staged intervals hold that peak mid-delta, so they are
+/// bounded by it (a run starting later in the chain stages a subset of these intervals). And,
 /// as [`KeyLive`] does, each delta's file size and listed decompressed size, and the largest
 /// decoded ops of one.
 #[derive(Clone, Debug, Default)]
@@ -355,6 +358,7 @@ pub struct RangeLive {
     /// First address → last address; disjoint.
     staged: std::collections::BTreeMap<u128, u128>,
     most: u64,
+    peak: u64,
     files: Vec<(u64, u64)>,
     largest_ops: u64,
 }
@@ -369,8 +373,8 @@ impl RangeLive {
                 self.staged.insert(l.saturating_add(1), e);
             }
         }
-        let inside: Vec<u128> = self.staged.range(f..=l).map(|(k, _)| *k).collect();
-        for k in inside {
+        // One at a time, as the edge does: a part kept past `l` starts outside `f..=l`.
+        while let Some(k) = self.staged.range(f..=l).next().map(|(k, _)| *k) {
             if let Some(e) = self.staged.remove(&k)
                 && e > l
             {
@@ -378,6 +382,7 @@ impl RangeLive {
             }
         }
         self.staged.insert(f, l);
+        self.peak = self.peak.max(self.runs());
     }
 
     /// Paints one delta's ops: deletes, then upserts.
@@ -415,6 +420,12 @@ impl RangeLive {
     /// The most runs after any delta of the chain.
     pub fn most_runs(&self) -> u64 {
         self.most
+    }
+
+    /// The most runs after any op of the chain, mid-delta included: what the staged intervals
+    /// are bounded by.
+    pub fn peak_runs(&self) -> u64 {
+        self.peak
     }
 }
 
