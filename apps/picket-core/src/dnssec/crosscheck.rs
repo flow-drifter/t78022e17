@@ -61,7 +61,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::candidate::{ConfigParts, sinkhole_ip};
-use super::group::Failure;
+use super::group::{Asking, Failure};
 use super::queue::{Answered, Context as DnssecContext, Item as DnssecItem, RecRef};
 use super::validator::Limiter;
 use crate::alerts::{Changes, RaiseSpec, Severity};
@@ -160,15 +160,17 @@ impl Runtime {
     }
 }
 
-/// Records how a member did in the shared client: one that couldn't be reached, or a timeout, a
-/// transport error or REFUSED (a member that won't answer this core, an access list say), passes
-/// it over for 30 s; any other answer clears that.
-fn record(gc: &super::group::GroupClient, member: &CoreMember, asked: &Asked) {
-    let refused = matches!(asked, Asked::NoAnswer(_, Some(a)) if a.rcode == "REFUSED");
+/// Records how a member did in the shared client, for a query sent at `asking`: one that
+/// couldn't be reached, or a timeout, a transport error or REFUSED (a member that won't answer
+/// this core, an access list say), passes it over for 30 s; an answer clears that. Any other
+/// outcome (SERVFAIL, a filtering or invalid answer: with CD clear they can be the member's verdict
+/// on the name) leaves it as it is, so it never clears a failure the DNSSEC audit noted.
+fn record(gc: &super::group::GroupClient, asking: Asking, member: &CoreMember, asked: &Asked) {
     match asked {
-        Asked::Retry(_, how) => gc.failed(member, *how),
-        _ if refused => gc.failed(member, Failure::Request),
-        _ => gc.answered(member),
+        Asked::Retry(_, how) => gc.failed(asking, member, *how),
+        Asked::NoAnswer(_, Some(a)) if a.rcode == "REFUSED" => gc.failed(asking, member, Failure::Request),
+        Asked::Answer(_) => gc.answered(asking, member),
+        Asked::NoAnswer(..) => {}
     }
 }
 
@@ -766,8 +768,10 @@ async fn check_item(
     });
     let (asked, member) = match picked {
         Some(Some(member)) => {
+            // What this query teaches is ignored if a restore resets the client meanwhile.
+            let asking = gc.asking();
             let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
-            record(gc, &member, &asked);
+            record(gc, asking, &member, &asked);
             (asked, Some(member))
         }
         Some(None) => (Asked::NoAnswer(NOT_INDEPENDENT.into(), None), None),
@@ -1141,8 +1145,8 @@ mod tests {
     use super::*;
 
     /// #11, #72: what a check's answer teaches the shared client. A timeout, a transport error
-    /// or REFUSED passes the member over (the next query goes to the next member); any other
-    /// answer, SERVFAIL included, clears it. The order itself is the shared client's
+    /// or REFUSED passes the member over (the next query goes to the next member); an answer
+    /// clears it; SERVFAIL changes nothing. The order itself is the shared client's
     /// (`group::tests`).
     #[tokio::test(start_paused = true)]
     async fn a_failed_member_moves_the_next_query_on() {
@@ -1156,11 +1160,25 @@ mod tests {
         assert_eq!(pick(&gc).as_deref(), Some("a"));
         record(
             &gc,
+            gc.asking(),
             &group.members[0],
             &Asked::Retry("timeout".into(), Failure::Request),
         );
         assert_eq!(pick(&gc).as_deref(), Some("b"), "a is passed over");
-        record(&gc, &group.members[0], &Asked::NoAnswer("SERVFAIL".into(), None));
+        // SERVFAIL can be the member's verdict on the name: it clears nothing.
+        record(
+            &gc,
+            gc.asking(),
+            &group.members[0],
+            &Asked::NoAnswer("SERVFAIL".into(), None),
+        );
+        assert_eq!(pick(&gc).as_deref(), Some("b"), "SERVFAIL clears nothing");
+        record(
+            &gc,
+            gc.asking(),
+            &group.members[0],
+            &Asked::Answer(ResolverAnswer::default()),
+        );
         assert_eq!(pick(&gc).as_deref(), Some("a"), "an answer clears it");
         let refused = ResolverAnswer {
             rcode: "REFUSED".into(),
@@ -1168,6 +1186,7 @@ mod tests {
         };
         record(
             &gc,
+            gc.asking(),
             &group.members[0],
             &Asked::NoAnswer("REFUSED".into(), Some(refused)),
         );

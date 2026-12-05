@@ -152,16 +152,18 @@ impl ChainResolver for GroupResolver {
                 charge.another().await;
             }
             let at = format!("{} ({}:{})", m.upstream, m.server.ip, m.server.port);
+            // What this request teaches is ignored if a restore resets the client meanwhile.
+            let asking = gc.asking();
             match client.query(&m.server, &query, REQUEST_TIMEOUT).await {
                 Ok(answer) if replies_to(&answer, &query) => match usable(&answer) {
                     Ok(()) => {
-                        gc.answered(m);
+                        gc.answered(asking, m);
                         return Ok((answer, Some(answered_by(&group, m))));
                     }
                     // REFUSED (a member that won't answer this core, an access list say),
                     // SERVFAIL, or a reply that doesn't parse: the next member is asked.
                     Err(why) => {
-                        gc.failed(m, Failure::Request);
+                        gc.failed(asking, m, Failure::Request);
                         reached = Some(format!("{at}: {why}"));
                         if Message::from_vec(&answer).is_ok() {
                             unusable = Some((answer, m));
@@ -169,15 +171,15 @@ impl ChainResolver for GroupResolver {
                     }
                 },
                 Ok(_) => {
-                    gc.failed(m, Failure::Request);
+                    gc.failed(asking, m, Failure::Request);
                     reached = Some(format!("{at}: an answer that isn't the reply to the query"));
                 }
                 Err(DnsClientError::Connect(e)) => {
-                    gc.failed(m, Failure::Unreachable);
+                    gc.failed(asking, m, Failure::Unreachable);
                     unreachable = format!("{at}: {e}");
                 }
                 Err(e) => {
-                    gc.failed(m, Failure::Request);
+                    gc.failed(asking, m, Failure::Request);
                     reached = Some(format!("{at}: {e}"));
                 }
             }

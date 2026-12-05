@@ -13,7 +13,8 @@
 //!   applies again. Failures are kept by member as it is reached (its upstream id and its server:
 //!   address, TLS name, path and trust), so one the audit found down is passed over by the
 //!   cross-check too, and an edit of a member's endpoint or trust asks it again at once; a restore
-//!   forgets them all ([`GroupClient::reset`]).
+//!   forgets them all ([`GroupClient::reset`]), and what a request sent before it learnt is
+//!   ignored ([`GroupClient::asking`]).
 //! - **Two kinds of failure** ([`Failure`]): a member that couldn't be reached (a connect or TLS
 //!   failure, or connecting that timed out) and one that was reached and failed the request (a
 //!   timeout after connecting, an HTTP or transport error, a bad answer, REFUSED). Both are passed
@@ -57,7 +58,14 @@ pub struct GroupClient {
     client: Mutex<Option<Arc<dyn DnsServerClient>>>,
     /// Members that failed recently: until when they are passed over, and how they failed.
     failed: Mutex<HashMap<Key, (Instant, Failure)>>,
+    /// Moves on with every [`GroupClient::reset`] (under the `failed` lock).
+    epoch: std::sync::atomic::AtomicU64,
 }
+
+/// What a request's outcome is noted against: the client's epoch when it was sent
+/// ([`GroupClient::asking`]). An outcome from before a reset is ignored.
+#[derive(Clone, Copy, Debug)]
+pub struct Asking(u64);
 
 impl GroupClient {
     /// Builds core's `DnsServerClient` unless a test set one.
@@ -153,30 +161,44 @@ impl GroupClient {
             .any(|m| failed.get(&key(m)).is_some_and(|(_, f)| *f == Failure::Request))
     }
 
-    /// `member` failed as `how`: it is passed over for [`SKIP_FAILED`].
-    pub fn failed(&self, member: &CoreMember, how: Failure) {
+    /// Taken before a request is sent: its outcome is noted against it.
+    pub fn asking(&self) -> Asking {
+        Asking(self.epoch.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// `member` failed as `how` on a request sent at `asking`: it is passed over for
+    /// [`SKIP_FAILED`]. Nothing when a reset came since.
+    pub fn failed(&self, asking: Asking, member: &CoreMember, how: Failure) {
         let mut failed = self
             .failed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        failed.insert(key(member), (Instant::now() + SKIP_FAILED, how));
+        if self.epoch.load(std::sync::atomic::Ordering::SeqCst) == asking.0 {
+            failed.insert(key(member), (Instant::now() + SKIP_FAILED, how));
+        }
     }
 
-    /// `member` answered: it is no longer passed over.
-    pub fn answered(&self, member: &CoreMember) {
+    /// `member` answered a request sent at `asking`: it is no longer passed over. Nothing when a
+    /// reset came since.
+    pub fn answered(&self, asking: Asking, member: &CoreMember) {
         let mut failed = self
             .failed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        failed.remove(&key(member));
+        if self.epoch.load(std::sync::atomic::Ordering::SeqCst) == asking.0 {
+            failed.remove(&key(member));
+        }
     }
 
-    /// Forgets every failure (a restore, on the writer right after its commit).
+    /// Forgets every failure, and what requests sent before now will learn (a restore, on the
+    /// writer right after its commit).
     pub fn reset(&self) {
-        self.failed
+        let mut failed = self
+            .failed
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        failed.clear();
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -226,27 +248,27 @@ pub(crate) mod tests {
         let fresh =
             |c: &GroupClient| -> Vec<String> { c.fresh(&group).iter().map(|m| m.upstream.clone()).collect() };
         assert_eq!(order(&c), ["a", "b", "c"]);
-        c.failed(&group.members[0], Failure::Unreachable);
+        c.failed(c.asking(), &group.members[0], Failure::Unreachable);
         assert_eq!(order(&c), ["b", "c", "a"], "a is passed over");
         assert_eq!(fresh(&c), ["b", "c"]);
         assert!(!c.all_unreachable(&group));
-        c.failed(&group.members[1], Failure::Unreachable);
+        c.failed(c.asking(), &group.members[1], Failure::Unreachable);
         assert!(!c.any_reached(&group));
-        c.failed(&group.members[2], Failure::Request);
+        c.failed(c.asking(), &group.members[2], Failure::Request);
         assert!(fresh(&c).is_empty());
         assert!(
             !c.all_unreachable(&group),
             "c was reached: the group isn't unreachable"
         );
         assert!(c.any_reached(&group));
-        c.failed(&group.members[2], Failure::Unreachable);
+        c.failed(c.asking(), &group.members[2], Failure::Unreachable);
         assert!(c.all_unreachable(&group));
         assert_eq!(
             order(&c),
             ["a", "b", "c"],
             "every member failed: the group's order"
         );
-        c.answered(&group.members[1]);
+        c.answered(c.asking(), &group.members[1]);
         assert_eq!(order(&c), ["b", "a", "c"]);
         tokio::time::advance(SKIP_FAILED + Duration::from_secs(1)).await;
         assert_eq!(order(&c), ["a", "b", "c"], "30 s on, a is asked first again");
@@ -266,7 +288,7 @@ pub(crate) mod tests {
         assert!(c.all_unreachable(&empty));
         // A member's failure is its endpoint's: an edit of its address asks it again at once, and
         // a restore forgets every failure.
-        c.failed(&group.members[0], Failure::Unreachable);
+        c.failed(c.asking(), &group.members[0], Failure::Unreachable);
         let mut moved = group.members[0].clone();
         moved.server.ip = "192.0.2.9".parse().unwrap();
         let edited = CoreGroup {
@@ -275,7 +297,11 @@ pub(crate) mod tests {
         };
         assert_eq!(c.fresh(&edited).len(), 2);
         assert_eq!(fresh(&c), ["b", "c"]);
+        let before = c.asking();
         c.reset();
+        assert_eq!(fresh(&c), ["a", "b", "c"]);
+        // What a request sent before the reset learns is ignored.
+        c.failed(before, &group.members[0], Failure::Unreachable);
         assert_eq!(fresh(&c), ["a", "b", "c"]);
     }
 }
