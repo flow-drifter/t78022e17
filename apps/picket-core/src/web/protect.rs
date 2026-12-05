@@ -206,9 +206,11 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
             }
         }
         // A page that read another dataset (decision record 0240): an instance recovery replaced
-        // what its change was made from.
+        // what its change was made from. Signing in and out change no data: a page of the
+        // replaced dataset signs in again (a recovery ends every session), then reloads.
         if let Some(d) = req.headers().get(DATASET_HEADER)
             && d.as_bytes() != state.recovery.dataset.as_bytes()
+            && !signs_in_or_out(req.method(), req.uri().path())
         {
             return ApiError::new(
                 StatusCode::CONFLICT,
