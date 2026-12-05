@@ -13,10 +13,11 @@ use super::plan::taint::Taint;
 /// The activations' counts (`status.activations`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
-    /// Attempts by how their plan runs: `one_batch` (everything at once), `several` (batches
-    /// before the config swap, with no staged bundle or verdict-directory build), `staged`
-    /// (batches, and a staged group or verdict directory built for the swap), `degraded` (§3.9)
-    /// or `refused`. An attempt whose plan waits isn't counted.
+    /// Attempts by how their plan runs: `one_batch` (a single batch, whether or not phase 3
+    /// builds staged work), `several` (multiple batches before the config swap, with no staged
+    /// bundle or verdict-directory build), `staged` (multiple batches, and a staged group or
+    /// verdict directory built for the swap), `degraded` (§3.9) or `refused`. An attempt whose
+    /// plan waits isn't counted.
     pub by_mode: BTreeMap<&'static str, u64>,
     /// Completed activations by the publications they made: `1`, `2`, `3-4`, `5-8`, `9-16`,
     /// `17+`.
@@ -241,6 +242,13 @@ mod tests {
         cautious_single.batches = vec![batch(0..1)];
         c.planned(&cautious_single);
 
+        // Cautious single-batch plan whose only step installs a verdict directory -> still one_batch.
+        let mut cautious_single_verdict = base_plan(Outcome::Normal, false);
+        cautious_single_verdict.step_by_step = true;
+        cautious_single_verdict.batches = vec![batch(0..1)];
+        cautious_single_verdict.staged_sets = true;
+        c.planned(&cautious_single_verdict);
+
         // Multi-batch with a Mode::Staged bundle (even with 0 built bytes) -> staged.
         let mut staged_bundle = base_plan(Outcome::Normal, false);
         staged_bundle
@@ -285,7 +293,7 @@ mod tests {
             false,
         ));
 
-        assert_eq!(c.by_mode.get("one_batch"), Some(&2));
+        assert_eq!(c.by_mode.get("one_batch"), Some(&3));
         assert_eq!(c.by_mode.get("several"), Some(&1));
         assert_eq!(c.by_mode.get("staged"), Some(&3));
         assert_eq!(c.by_mode.get("degraded"), Some(&1));

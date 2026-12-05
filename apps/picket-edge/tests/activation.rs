@@ -10190,12 +10190,13 @@ async fn unrecoverable_revert(then: Then) {
         .steps
         .iter()
         .map(|s| &s.kind)
-        .filter(|k| {
-            matches!(
-                k,
-                picket_edge::bundles::plan::StepKind::Hot(_)
-                    | picket_edge::bundles::plan::StepKind::HotGroup { .. }
-            )
+        .filter(|k| match k {
+            picket_edge::bundles::plan::StepKind::Hot(n) => t
+                .head
+                .shard(*n)
+                .is_some_and(|s| o.head.shard(*n).is_none_or(|x| x.base != s.base)),
+            picket_edge::bundles::plan::StepKind::HotGroup { .. } => true,
+            _ => false,
         })
         .collect();
     assert!(t_hot.len() > 1, "T swaps several hot shards: {t_hot:?}");
@@ -10317,9 +10318,9 @@ async fn unrecoverable_revert(then: Then) {
     }
     if then == Then::NewerFailing {
         let t2 = excepted("b", 3, 4_000, 3, 1_000);
-        let t2_plan = {
+        let t2_last_shard = {
             let leftover_b = case.r.edge.active().bundles.get("b").unwrap().clone();
-            picket_edge::bundles::plan::plan(
+            let t2_plan = picket_edge::bundles::plan::plan(
                 &picket_edge::bundles::plan::Current {
                     bundle: Some(&leftover_b),
                     ..Default::default()
@@ -10329,18 +10330,28 @@ async fn unrecoverable_revert(then: Then) {
                 false,
                 0,
                 u64::MAX,
-            )
+            );
+            t2_plan
+                .steps
+                .iter()
+                .rev()
+                .find_map(|s| match &s.kind {
+                    picket_edge::bundles::plan::StepKind::Hot(n)
+                        if t2.head.shard(*n).is_some_and(|r| {
+                            leftover_b
+                                .hot_shards()
+                                .iter()
+                                .find(|h| h.number == *n)
+                                .is_none_or(|h| h.base_id() != r.base)
+                        }) =>
+                    {
+                        Some(*n)
+                    }
+                    picket_edge::bundles::plan::StepKind::HotGroup { add, .. } => add.first().copied(),
+                    _ => None,
+                })
+                .unwrap()
         };
-        let t2_last_shard = t2_plan
-            .steps
-            .iter()
-            .rev()
-            .find_map(|s| match &s.kind {
-                picket_edge::bundles::plan::StepKind::Hot(n) => Some(*n),
-                picket_edge::bundles::plan::StepKind::HotGroup { add, .. } => add.first().copied(),
-                _ => None,
-            })
-            .unwrap();
         let t2_held = format!("blobs/{}", t2.head.shard(t2_last_shard).unwrap().base);
         case.core.with(|st| st.unavailable.insert(t2_held.clone()));
         let t2_id = publish(&case.core, &t2.head, &t2.blobs);

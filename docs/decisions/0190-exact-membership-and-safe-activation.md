@@ -22,7 +22,7 @@ a92d0bd, results.
 | Delta encoding | Choose gzip binary with front-coded keys. The prototype found plain binary larger on the wire than JSON on real keys. At the replay-ready boundary front coding matched plain binary's peak memory and used 51.0% and 42.8% less than JSON in the two cases. The earlier 81–88% saving measured cumulative allocation. [Prototype](../../tools/plan153/deltas.md), [decoder gate and live trials](../../tools/plan153/delta-replay-gate.md) |
 | IP and rich data | Switch IP range deltas to gzip binary codec 2 (`PKTD\x02\x03`, `FORMAT` 5 → 6), replacing JSON lines so key, verdict and IP deltas share one bounded binary framing with fixed-width little-endian addresses and one op-table allocation. Keep `rich.json` for now and track in-memory `RichRule` / entity-trie overhead in #67 before reconsidering a binary wire format. [Range control](../../tools/plan153/delta-replay-gate.md), [plan §7](../plans/153-activation-plan.md) |
 | FST validation | Keep the current validator. The local node-once control used 490 MiB and 40.9 s against 137 MiB and 5.2 s for the current validator. components.csv in evidence.zip |
-| Base replacement | Keep incremental overlays and exact overlay accounting; do not adopt fixed partitions, retiring overlays, or whole-base replacement by default. [Plan §6.2 and §7](../plans/153-activation-plan.md) |
+| Base replacement | Keep incremental overlays; whole-base replacement and partitions stay pending churn/write measurement (#29). [Plan §6.2 and §7](../plans/153-activation-plan.md) |
 
 ## Decision
 

@@ -4700,3 +4700,62 @@ async fn scopes_are_combined_and_instances_listed() {
     assert_eq!(edge["online"], true);
     assert_eq!(v["limits"]["max_inflight"], 64, "{v}");
 }
+
+/// A retained verdict head built under an earlier bundle `FORMAT` (or wrong hash seed) triggers a
+/// base rebuild on the next `verdict_sets::plan` pass even when the provider has no new verdicts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_verdict_head_rebuilds_base_on_next_plan() {
+    let s = Setup::new(
+        http_json(json!({"cache": {"clean_ttl_s": 86400}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    wait_for("the initial base", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM verdict_set_state WHERE provider_id = 'q9'",
+        )
+        .await
+            == 1
+    })
+    .await;
+    let first: String = q(&s.c, "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'").await;
+    let first_path = picket_core::blobs::path(&s.c.state.data_dir, &first).unwrap();
+    let mut head_json: Value = serde_json::from_slice(&std::fs::read(&first_path).unwrap()).unwrap();
+    head_json["format"] = json!(picket_bundle::FORMAT - 1);
+    let stale_bytes = serde_json::to_vec(&head_json).unwrap();
+    let stale_id = picket_core::blobs::write_file(&s.c.state.data_dir, &stale_bytes).unwrap();
+    assert_ne!(stale_id, first);
+    let stale_for_db = stale_id.clone();
+    s.c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE verdict_set_state SET head_id = ?1 WHERE provider_id = 'q9'",
+                rusqlite::params![stale_for_db],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // No new verdict rows were added; plan() must still spot the stale format and rebuild.
+    picket_core::lookups::verdict_sets::plan(&s.c.state)
+        .await
+        .unwrap();
+    wait_for("stale verdict head rebuilt", 20, || async {
+        q::<String>(&s.c, "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'").await
+            != stale_id
+    })
+    .await;
+    let rebuilt: String = q(&s.c, "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'").await;
+    let rebuilt_path = picket_core::blobs::path(&s.c.state.data_dir, &rebuilt).unwrap();
+    let head = picket_bundle::verdict::VerdictHead::from_bytes(&std::fs::read(&rebuilt_path).unwrap())
+        .expect("rebuilt head matches current FORMAT");
+    assert_eq!(head.format, picket_bundle::FORMAT);
+    assert_eq!(
+        head.hash_seed,
+        picket_bundle::hash::verdict_hash_seed("q9", &s.generation("q9"))
+    );
+}

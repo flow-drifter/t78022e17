@@ -38,8 +38,10 @@ pub enum DeltaError {
     OverAllowance(u64),
     #[error("delta is larger than {MAX_DELTA_BYTES} bytes decompressed")]
     TooLarge,
+    #[cfg(feature = "delta-bench")]
     #[error("delta line {0} is too long")]
     LineTooLong(usize),
+    #[cfg(feature = "delta-bench")]
     #[error("delta line {line}: {source}")]
     Json { line: usize, source: serde_json::Error },
     #[error("delta has no header")]
