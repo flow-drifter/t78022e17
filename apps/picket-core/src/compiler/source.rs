@@ -109,6 +109,46 @@ impl<'a> View<'a> {
         self.pairs.iter().copied()
     }
 
+    /// Opens a persistent `OrderedEntries` reader across this view's feeds.
+    pub fn open_ordered(&self) -> entries::Result<crate::entries::seg::OrderedEntries> {
+        self.entries.open_ordered(&self.pairs)
+    }
+
+    /// Mask aligned with `self.pairs`: true for member feeds whose `dns` rules this view compiles.
+    pub fn dns_mask(&self) -> Vec<bool> {
+        self.pairs
+            .iter()
+            .map(|(feed, _)| {
+                self.members
+                    .get(feed)
+                    .is_some_and(|(_, types)| types.contains(&RuleType::Dns))
+            })
+            .collect()
+    }
+
+    /// Mask aligned with `self.pairs`: true for member feeds whose `ip` rules this view compiles.
+    pub fn ip_mask(&self) -> Vec<bool> {
+        self.pairs
+            .iter()
+            .map(|(feed, _)| {
+                self.members
+                    .get(feed)
+                    .is_some_and(|(_, types)| types.contains(&RuleType::Ip))
+            })
+            .collect()
+    }
+
+    /// Opens a single-pass bounded-RAM [`crate::entries::seg::OrderStream`] for `feed` at its
+    /// snapshot run.
+    pub fn order_stream(&self, feed: &str) -> entries::Result<Option<crate::entries::seg::OrderStream>> {
+        self.entries.order_stream((feed, self.run_of(feed)))
+    }
+
+    /// Converts a live entry into a [`Row`] if this view takes its feed and rule type.
+    pub(crate) fn row_of(&self, e: Entry, bad: &mut u64) -> Option<Row> {
+        self.row(e, bad)
+    }
+
     /// The entry store the view reads.
     pub fn entries(&self) -> &Entries {
         &self.entries
@@ -241,6 +281,29 @@ impl<'a> View<'a> {
         let alt = ip_literal_text(key);
         for k in std::iter::once(key).chain(alt.as_deref()) {
             src.at_key(&self.pairs, k, false, &mut |_, e| {
+                if let Some(row) = self.row(e, bad)
+                    && domain_key(&row.rule).as_deref() == Some(key)
+                {
+                    out.push(row);
+                }
+                ControlFlow::Continue(())
+            })?;
+        }
+        out.sort_by(|a, b| a.order.cmp(&b.order));
+        Ok(out)
+    }
+
+    /// [`Self::key_rules`] using a persistent [`crate::entries::seg::OrderedEntries`] reader.
+    pub fn key_rules_ordered(
+        &self,
+        src: &mut crate::entries::seg::OrderedEntries,
+        key: &str,
+        bad: &mut u64,
+    ) -> entries::Result<Vec<Row>> {
+        let mut out = Vec::new();
+        let alt = ip_literal_text(key);
+        for k in std::iter::once(key).chain(alt.as_deref()) {
+            src.at_key(k, false, &mut |_, e| {
                 if let Some(row) = self.row(e, bad)
                     && domain_key(&row.rule).as_deref() == Some(key)
                 {
@@ -412,13 +475,21 @@ impl<'a> View<'a> {
     }
 
     /// The rules at the keys strictly below `key` (with `limit`), for the cross-feed scan of a
-    /// keyed exception with a subdomain flag.
+    /// keyed exception with a subdomain flag. Only member feeds taking `RuleType::Dns` are scanned
+    /// (in bundle-member order).
     pub fn below(&self, c: &Connection, key: &str, limit: usize, bad: &mut u64) -> entries::Result<Vec<Row>> {
         let lo = format!("{key}.");
         let hi = format!("{key}/");
         let src = self.entries.open(c);
         let mut out = Vec::new();
         for &feed in &self.pairs {
+            if !self
+                .members
+                .get(feed.0)
+                .is_some_and(|(_, types)| types.contains(&RuleType::Dns))
+            {
+                continue;
+            }
             let page = src.feed_keys(feed, RuleType::Dns, Some((&lo, &hi)), KeyFilter::All, None, limit)?;
             for e in page.entries {
                 if e.key == lo {
@@ -431,7 +502,62 @@ impl<'a> View<'a> {
                     break;
                 }
             }
+            if out.len() >= limit {
+                break;
+            }
         }
+        out.sort_by(|a, b| a.order.cmp(&b.order));
+        Ok(out)
+    }
+
+    /// [`Self::below`] accelerated with a persistent [`crate::entries::seg::OrderedEntries`]
+    /// reader. Strictly DNS-only (matching [`Self::below`]'s `RuleType::Dns` feed-key scan),
+    /// keeps O(1) empty-subtree returns for uncapped cancellers, and falls back to member-priority
+    /// [`Self::below`] only when the cap `limit` is reached so an earlier member's later-sorting
+    /// descendants cannot be crowded out by another feed's earlier-sorting subtree.
+    pub fn below_ordered(
+        &self,
+        c: &Connection,
+        src: &mut crate::entries::seg::OrderedEntries,
+        key: &str,
+        limit: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Vec<Row>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lo = format!("{key}.");
+        let hi = format!("{key}/");
+        let dns_mask = self.dns_mask();
+        let keys = src.keys_between_filtered(&dns_mask, None, &lo, &hi, limit)?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if keys.len() >= limit {
+            return self.below(c, key, limit, bad);
+        }
+        let mut out = Vec::new();
+        let mut local_bad = 0u64;
+        let mut hit_cap = false;
+        for k in &keys {
+            src.at_key(k, false, &mut |_, e| {
+                if e.rule_type == RuleType::Dns
+                    && e.ip.is_none()
+                    && let Some(row) = self.row(e, &mut local_bad)
+                {
+                    out.push(row);
+                    if out.len() >= limit {
+                        hit_cap = true;
+                        return ControlFlow::Break(());
+                    }
+                }
+                ControlFlow::Continue(())
+            })?;
+            if hit_cap {
+                return self.below(c, key, limit, bad);
+            }
+        }
+        *bad += local_bad;
         out.sort_by(|a, b| a.order.cmp(&b.order));
         Ok(out)
     }
@@ -679,9 +805,10 @@ pub fn keys_page(
 }
 
 /// The keys strictly below `key` that some member feed lists at the snapshot (bundles.md §2
-/// "listed descendants": a prefix scan on the reversed name), at most `limit` after `cursor`.
-pub fn descendants_page(
-    c: &Connection,
+/// "listed descendants": a prefix scan on the reversed name), at most `limit` after `cursor`,
+/// accelerated with a persistent [`crate::entries::seg::OrderedEntries`] reader.
+pub fn descendants_page_ordered(
+    src: &mut crate::entries::seg::OrderedEntries,
     view: &View<'_>,
     key: &str,
     cursor: &str,
@@ -694,10 +821,9 @@ pub fn descendants_page(
     } else {
         cursor
     };
-    let all = view
-        .entries
-        .open(c)
-        .keys_between(&view.pairs, start, &hi, limit)?;
+    let dns_mask = view.dns_mask();
+    let ip_mask = view.ip_mask();
+    let all = src.keys_between_filtered(&dns_mask, Some(&ip_mask), start, &hi, limit)?;
     let next = if all.len() >= limit {
         all.last().cloned()
     } else {

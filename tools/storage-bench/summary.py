@@ -70,10 +70,14 @@ def check_partial(part, full):
             if b["phase"] == "build-fresh"
         ]
 
+    def ingests(r, n=None):
+        items = r["ingests"][:n] if n is not None else r["ingests"]
+        return [{k: v for k, v in i.items() if k != "elapsed_ms"} for i in items]
+
     what = f"{part['layout']} on {part['workload']} (first build only) against {full['layout']}"
     if digests(part) != digests(full):
         sys.exit(f"{what}: entry digests after the import differ")
-    if part["ingests"] != full["ingests"][: len(part["ingests"])]:
+    if ingests(part) != ingests(full, len(part["ingests"])):
         sys.exit(f"{what}: per-run counts of the import differ")
     if first_builds(part) != first_builds(full):
         sys.exit(f"{what}: first-build head ids or key counts differ")

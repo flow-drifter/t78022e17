@@ -10,6 +10,8 @@ mod files;
 mod kvseg;
 mod measure;
 mod model;
+mod prod;
+mod progress;
 mod report;
 mod segstore;
 mod sql_compact;
@@ -67,20 +69,27 @@ pub fn open_store(layout: &str, dir: &std::path::Path, mode: StoreMode) -> Resul
 pub struct Args {
     pub cmd: String,
     pub opts: HashMap<String, String>,
+    pub flags: std::collections::HashSet<String>,
     pub rest: Vec<String>,
 }
+
+const BOOL_FLAGS: [&str; 2] = ["no-probe", "allow-partial"];
 
 impl Args {
     fn parse() -> Args {
         let mut it = std::env::args().skip(1);
         let cmd = it.next().unwrap_or_default();
         let mut opts = HashMap::new();
+        let mut flags = std::collections::HashSet::new();
         let mut rest = Vec::new();
         while let Some(a) = it.next() {
             if let Some(k) = a.strip_prefix("--") {
                 match k.split_once('=') {
                     Some((k, v)) => {
                         opts.insert(k.to_string(), v.to_string());
+                    }
+                    None if BOOL_FLAGS.contains(&k) => {
+                        flags.insert(k.to_string());
                     }
                     None => {
                         let v = it.next().unwrap_or_default();
@@ -91,7 +100,12 @@ impl Args {
                 rest.push(a);
             }
         }
-        Args { cmd, opts, rest }
+        Args {
+            cmd,
+            opts,
+            flags,
+            rest,
+        }
     }
 
     pub fn get(&self, k: &str) -> Result<&str> {
@@ -108,16 +122,29 @@ impl Args {
     pub fn opt(&self, k: &str) -> Option<&str> {
         self.opts.get(k).map(String::as_str)
     }
+
+    pub fn flag(&self, k: &str) -> bool {
+        self.flags.contains(k)
+            || self
+                .opts
+                .get(k)
+                .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+    }
 }
 
 const USAGE: &str = "storage-bench <command>
-  hagezi  --cache DIR --out DIR                 the HaGeZi workload from the fetched cache
-  gen     --feeds N [--seed S] [--largest N] --out DIR
+  hagezi     --cache DIR --out DIR              the HaGeZi workload from the fetched cache
+  gen        --feeds N [--seed S] [--largest N] --out DIR
                                                 a generated scaling workload (largest feed: 2000000 lines)
-  run     --layout L --workload DIR --dir STORE --out FILE [--stop-after PHASE]
-  crash   --layout L --workload DIR --dir STORE --out FILE
-  step    --layout L --workload DIR --dir STORE --what ingest|build|recover --rev N   (used by crash)
-  compare FILE...                               check the layouts agree, print the tables
+  run        --layout L --workload DIR --dir STORE --out FILE
+             [--stop-after PHASE] [--phase-timeout-secs N] [--timeout-secs N]
+             [--progress-secs N] [--no-probe] [--allow-partial]
+  prod-build --workload DIR --dir STORE --out FILE
+             [--bundles B1,B2] [--stop-after PHASE] [--phase-timeout-secs N]
+             [--timeout-secs N] [--progress-secs N] [--no-probe] [--allow-partial]
+  crash      --layout L --workload DIR --dir STORE --out FILE
+  step       --layout L --workload DIR --dir STORE --what ingest|build|recover --rev N   (used by crash)
+  compare    FILE...                            check the layouts agree, print the tables
 layouts: sql-current sql-compact sql-gen snapshots segments segments-z core";
 
 fn main() -> Result<()> {
@@ -149,6 +176,7 @@ fn main() -> Result<()> {
             );
         }
         "run" => driver::run(&args)?,
+        "prod-build" => prod::run(&args)?,
         "crash" => driver::crash(&args)?,
         "step" => driver::step(&args)?,
         "compare" => report::compare(&args.rest)?,

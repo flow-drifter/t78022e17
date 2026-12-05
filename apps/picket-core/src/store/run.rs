@@ -1079,7 +1079,7 @@ impl Join {
         while let Some(sect) = Sect::ALL.get(self.sect).copied() {
             let mut merge = match self.merge.take() {
                 Some(m) => m,
-                None => Merge::new(&self.view.segs, sect),
+                None => Merge::streaming(&self.view.segs, sect),
             };
             loop {
                 if left == 0 {

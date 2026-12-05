@@ -64,6 +64,7 @@ use super::source::View;
 use super::spec::{self, Runs, Spec};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::{BundlePurpose, Model};
+use crate::entries::seg::{NUMERIC_PREPARE_PER_STEP, OrderedEntries};
 use crate::entries::{self, Entries, EntrySource, KeyCursor, KeyFilter};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
 use crate::state::SharedState;
@@ -605,6 +606,7 @@ pub struct WarnCheck {
     ip_too: bool,
     ip_at: IpAt,
     model: Arc<Model>,
+    ordered: Option<OrderedEntries>,
 }
 
 impl WarnCheck {
@@ -633,91 +635,108 @@ impl WarnCheck {
             ip_too: ctx.touched.ip || ctx.mode != super::build::Mode::Incremental,
             ip_at: IpAt::START,
             model: Arc::new(model),
+            ordered: None,
         }))
     }
 }
 
-/// One step of a build's warning check; `Ok(true)` when it is done.
-pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Result<bool> {
-    let Some(mut w) = ctx.warn.take() else {
-        return Ok(true);
-    };
-    // Load the matchers, a page per step.
-    if w.matchers.is_none() {
-        if w.next < w.ids.len() {
-            let id = w.ids[w.next].clone();
-            let model = w.model.clone();
-            let loading = w.loading.take();
-            let entries = state.entries.clone();
-            let (loading, done) = state
-                .db
-                .read(move |c| {
-                    let mut l = match loading {
-                        Some(l) => l,
-                        None => match MatcherLoad::new(&entries, &model, &id) {
-                            Some(l) => l,
-                            None => return Ok::<_, anyhow::Error>((None, Some(None))),
-                        },
-                    };
-                    let r = l.step(c)?;
-                    Ok(match r {
-                        Some(m) => (None, Some(Some(m))),
-                        None => (Some(l), None),
-                    })
-                })
-                .await?;
-            w.loading = loading;
-            if let Some(m) = done {
-                let id = w.ids[w.next].clone();
-                w.outcomes.push((id.clone(), Checked::of(&m)));
-                w.loaded.insert(id, m.and_then(|m| m.ok()));
-                w.next += 1;
-            }
-            ctx.warn = Some(w);
-            return Ok(false);
-        }
-        w.matchers = Some(Arc::new(std::mem::take(&mut w.loaded)));
+async fn load_next_matcher(state: &SharedState, w: &mut WarnCheck) -> Result<()> {
+    let id = w.ids[w.next].clone();
+    let model = w.model.clone();
+    let loading = w.loading.take();
+    let entries = state.entries.clone();
+    let (loading, done) = state
+        .db
+        .read(move |c| {
+            let mut l = match loading {
+                Some(l) => l,
+                None => match MatcherLoad::new(&entries, &model, &id) {
+                    Some(l) => l,
+                    None => return Ok::<_, anyhow::Error>((None, Some(None))),
+                },
+            };
+            let r = l.step(c)?;
+            Ok(match r {
+                Some(m) => (None, Some(Some(m))),
+                None => (Some(l), None),
+            })
+        })
+        .await?;
+    w.loading = loading;
+    if let Some(m) = done {
+        let id = w.ids[w.next].clone();
+        w.outcomes.push((id.clone(), Checked::of(&m)));
+        w.loaded.insert(id, m.and_then(Result::ok));
+        w.next += 1;
     }
-    let matchers = w.matchers.clone().unwrap_or_default();
+    Ok(())
+}
+
+async fn check_keys_step(
+    state: &SharedState,
+    ctx: &super::build::Ctx,
+    w: &mut WarnCheck,
+    matchers: Arc<BTreeMap<String, Option<Matcher>>>,
+    no_ips: bool,
+) -> Result<bool> {
     let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
     let entries = state.entries.clone();
     let warn = w.warn.clone();
-    let no_ips = matchers.values().flatten().all(|m| m.ips.is_empty());
-    if !w.keys_done {
-        let cursor = w.cursor.clone();
-        let keyset = state.keys.clone();
-        let fresh = ctx.mode == super::build::Mode::Fresh;
-        let (ops, last) = state
-            .db
-            .read(move |c| {
-                let view = View::new(&entries, &spec, &runs);
-                let keys = keyset
-                    .build(c, &bundle, fresh)
-                    .changed_after(&cursor, KEYS_PER_STEP)?;
-                let mut ops = Vec::new();
-                let src = entries.open(c);
+    let cursor = w.cursor.clone();
+    let keyset = state.keys.clone();
+    let fresh = ctx.mode == super::build::Mode::Fresh;
+    let ordered_in = w.ordered.take();
+    let (ops, last, ordered_back) = state
+        .db
+        .read(move |c| {
+            let view = View::new(&entries, &spec, &runs);
+            let keys = keyset
+                .build(c, &bundle, fresh)
+                .changed_after(&cursor, KEYS_PER_STEP)?;
+            let mut ops = Vec::new();
+            let mut ordered = ordered_in;
+            if !keys.is_empty() {
+                let ord = match &mut ordered {
+                    Some(o) => o,
+                    None => ordered.insert(view.open_ordered()?),
+                };
                 for k in &keys {
-                    check_key(c, &src, &view, &matchers, &warn, k, &mut ops)?;
+                    check_key_ordered(c, ord, &view, &matchers, &warn, k, &mut ops)?;
                 }
-                let last = (keys.len() >= KEYS_PER_STEP)
-                    .then(|| keys.last().cloned())
-                    .flatten();
-                Ok::<_, anyhow::Error>((ops, last))
-            })
-            .await?;
-        apply_ops_at(state, ops, Some(ctx.generation)).await?;
-        match last {
-            Some(k) => w.cursor = k,
-            None => w.keys_done = true,
+            }
+            let last = (keys.len() >= KEYS_PER_STEP)
+                .then(|| keys.last().cloned())
+                .flatten();
+            Ok::<_, anyhow::Error>((ops, last, ordered))
+        })
+        .await?;
+    apply_ops_at(state, ops, Some(ctx.generation)).await?;
+    match last {
+        Some(k) => {
+            w.cursor = k;
+            w.ordered = ordered_back;
         }
-        let done = w.keys_done && (!w.ip_too || no_ips);
-        if done {
-            record_checks(state, pairs(&ctx.spec.id, &w.outcomes), Some(ctx.generation)).await?;
+        None => {
+            w.keys_done = true;
+            w.ordered = None;
         }
-        ctx.warn = (!done).then_some(w);
-        return Ok(done);
     }
-    // IP rules (the block bundle's against the matchers' ranges), a page per step.
+    let done = w.keys_done && (!w.ip_too || no_ips);
+    if done {
+        record_checks(state, pairs(&ctx.spec.id, &w.outcomes), Some(ctx.generation)).await?;
+    }
+    Ok(done)
+}
+
+async fn check_ips_step(
+    state: &SharedState,
+    ctx: &super::build::Ctx,
+    w: &mut WarnCheck,
+    matchers: Arc<BTreeMap<String, Option<Matcher>>>,
+) -> Result<bool> {
+    let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
+    let entries = state.entries.clone();
+    let warn = w.warn.clone();
     let at = w.ip_at.clone();
     let (ops, next) = state
         .db
@@ -734,7 +753,6 @@ pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Res
     match next {
         Some(n) => {
             w.ip_at = n;
-            ctx.warn = Some(w);
             Ok(false)
         }
         None => {
@@ -742,6 +760,33 @@ pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Res
             Ok(true)
         }
     }
+}
+
+/// One step of a build's warning check; `Ok(true)` when it is done.
+pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Result<bool> {
+    let Some(mut w) = ctx.warn.take() else {
+        return Ok(true);
+    };
+    // Load the matchers, a page per step.
+    if w.matchers.is_none() {
+        if w.next < w.ids.len() {
+            load_next_matcher(state, &mut w).await?;
+            ctx.warn = Some(w);
+            return Ok(false);
+        }
+        w.matchers = Some(Arc::new(std::mem::take(&mut w.loaded)));
+    }
+    let matchers = w.matchers.clone().unwrap_or_default();
+    let no_ips = matchers.values().flatten().all(|m| m.ips.is_empty());
+    let done = if !w.keys_done {
+        check_keys_step(state, ctx, &mut w, matchers, no_ips).await?
+    } else {
+        check_ips_step(state, ctx, &mut w, matchers).await?
+    };
+    if !done {
+        ctx.warn = Some(w);
+    }
+    Ok(done)
 }
 
 /// How loading a warn or allow bundle to check against ended (A-42).
@@ -1009,10 +1054,31 @@ async fn apply_ops_at(state: &SharedState, ops: Vec<WarnOp>, generation: Option<
     Ok(())
 }
 
-/// One block key against the matchers.
-fn check_key(
+/// Collects live block rows with an IP range (`IpLiteral` or `IpRange`) for `value` per feed.
+fn ip_rows_for_value(
+    src: &mut OrderedEntries,
+    view: &View<'_>,
+    value: &str,
+) -> Result<BTreeMap<String, super::source::Row>> {
+    let mut bad = 0u64;
+    let mut out: BTreeMap<String, super::source::Row> = BTreeMap::new();
+    src.at_key(value, false, &mut |_, e| {
+        if let Some(row) = view.row_of(e, &mut bad)
+            && !row.rule.is_badfilter()
+            && !row.rule.is_exception()
+            && row.rule.ip_range().is_some()
+        {
+            out.entry(row.feed.clone()).or_insert(row);
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(out)
+}
+
+/// One block key against the matchers, using a persistent [`OrderedEntries`] reader.
+fn check_key_ordered(
     c: &Connection,
-    src: &impl crate::entries::EntrySource,
+    src: &mut OrderedEntries,
     view: &View<'_>,
     matchers: &BTreeMap<String, Option<Matcher>>,
     warn: &BTreeMap<String, BTreeSet<String>>,
@@ -1020,8 +1086,8 @@ fn check_key(
     ops: &mut Vec<WarnOp>,
 ) -> Result<()> {
     let mut bad = 0u64;
-    let rows = view.key_rules_from(src, key, &mut bad)?;
-    // Feeds listing the key with a block (not an exception).
+    let rows = view.key_rules_ordered(src, key, &mut bad)?;
+    // Feeds listing the key with a keyed block (not an exception).
     let mut listing: BTreeMap<String, &super::source::Row> = BTreeMap::new();
     for r in &rows {
         if r.rule.is_badfilter() || r.rule.is_exception() {
@@ -1030,16 +1096,31 @@ fn check_key(
         listing.entry(r.feed.clone()).or_insert(r);
     }
     let value = reverse_dotted(key);
+    let ip_range = IpRange::from_text(&value);
+    let any_ip_hit = ip_range
+        .as_ref()
+        .is_some_and(|r| matchers.values().flatten().any(|m| m.matches_ip(r).is_some()));
+    let ip_listing = if any_ip_hit {
+        ip_rows_for_value(src, view, &value)?
+    } else {
+        BTreeMap::new()
+    };
     for (id, m) in matchers {
         let Some(m) = m else { continue };
-        let hit = m.matches_key(key);
+        let key_hit = m.matches_key(key);
+        let ip_hit = ip_range.as_ref().and_then(|r| m.matches_ip(r));
         let feeds: Vec<&String> = match m.kind {
             "warn" => warn.get(id).map(|fs| fs.iter().collect()).unwrap_or_default(),
             _ => view.spec.members.iter().map(|x| &x.feed).collect(),
         };
         for f in feeds {
-            match (listing.get(f), &hit) {
-                (Some(row), Some(by_feed)) => {
+            let matched = listing
+                .get(f)
+                .copied()
+                .zip(key_hit.as_ref())
+                .or_else(|| ip_listing.get(f).zip(ip_hit.as_ref()));
+            match matched {
+                Some((row, by_feed)) => {
                     let raw = view.raw_of(c, row)?.map(|x| x.0).unwrap_or_default();
                     ops.push(WarnOp::Hold {
                         kind: m.kind,
@@ -1051,7 +1132,7 @@ fn check_key(
                         bundle: view.spec.id.clone(),
                     });
                 }
-                _ => ops.push(WarnOp::Clear {
+                None => ops.push(WarnOp::Clear {
                     kind: m.kind,
                     by_bundle: id.clone(),
                     value: value.clone(),
@@ -1062,6 +1143,52 @@ fn check_key(
         }
     }
     Ok(())
+}
+
+enum IpKeyedOutcome {
+    /// Row `r` itself (`Kind::IpLiteral`) matches `m` by domain key.
+    HoldOwn(String),
+    /// Another keyed entry in the same feed matches `m` for `value`: keep it without overwriting `raw`.
+    KeepOther,
+    /// No keyed match exists for `value` in `r.feed`.
+    NoMatch,
+}
+
+/// Checks whether a row in `check_ip_rows` also has a valid keyed match against `m` (either because
+/// the row itself is `Kind::IpLiteral`, or because the same feed also lists a keyed rule at `value`).
+fn ip_row_keyed_outcome(
+    c: &Connection,
+    view: &View<'_>,
+    m: &Matcher,
+    r: &super::source::Row,
+    range: &IpRange,
+    value: &str,
+) -> Result<IpKeyedOutcome> {
+    let keyed_domain = if range.v4 && range.first == range.last {
+        Some(reverse_dotted(value))
+    } else {
+        picket_rules::RuleName::parse(value).ok().map(|n| n.reversed())
+    };
+    let Some(by_feed) = keyed_domain.and_then(|k| m.matches_key(&k)) else {
+        return Ok(IpKeyedOutcome::NoMatch);
+    };
+    if r.rule.kind == Kind::IpLiteral {
+        return Ok(IpKeyedOutcome::HoldOwn(by_feed));
+    }
+    let Some(member) = view.spec.member(&r.feed) else {
+        return Ok(IpKeyedOutcome::NoMatch);
+    };
+    let types = view.spec.compiled_types(member);
+    let run = view
+        .feeds()
+        .find_map(|(f, run)| (f == r.feed).then_some(run))
+        .unwrap_or(0);
+    let modes = listed_modes(&view.entries().open(c), &r.feed, run, value, &types)?;
+    Ok(if modes.keyed {
+        IpKeyedOutcome::KeepOther
+    } else {
+        IpKeyedOutcome::NoMatch
+    })
 }
 
 /// A page of the block bundle's IP rules against the matchers' ranges. A rule that left its feed
@@ -1089,7 +1216,15 @@ fn check_ip_rows(
                 continue;
             }
             let value = range.to_text();
-            match m.matches_ip(&range) {
+            let hit = match m.matches_ip(&range) {
+                Some(by_feed) => Some(by_feed),
+                None => match ip_row_keyed_outcome(c, view, m, r, &range, &value)? {
+                    IpKeyedOutcome::HoldOwn(by_feed) => Some(by_feed),
+                    IpKeyedOutcome::KeepOther => continue,
+                    IpKeyedOutcome::NoMatch => None,
+                },
+            };
+            match hit {
                 Some(by_feed) => {
                     let raw = view.raw_of(c, r)?.map(|x| x.0).unwrap_or_default();
                     ops.push(WarnOp::Hold {
@@ -1530,7 +1665,16 @@ pub struct RecheckJob {
     outcome: Option<Checked>,
     /// The block bundle being checked: its spec and snapshot.
     block: Option<(Spec, entries::Snapshot)>,
+    /// Persistent ordered reader reused across `RStage::Keyed` steps for the active block bundle.
+    keyed_src: Option<OrderedEntries>,
 }
+
+type KeyedBatchResult = (
+    Vec<WarnOp>,
+    Option<(String, Option<String>)>,
+    Option<OrderedEntries>,
+);
+type PatternBatchResult = (Vec<WarnOp>, Option<(usize, Option<KeyCursor>)>);
 
 impl RecheckJob {
     pub fn new(state: SharedState, by: Option<String>) -> Self {
@@ -1550,6 +1694,7 @@ impl RecheckJob {
             matcher: None,
             outcome: None,
             block: None,
+            keyed_src: None,
         }
     }
 
@@ -1584,6 +1729,7 @@ impl RecheckJob {
     /// The stage after block bundle `b` of matcher `m`.
     fn next_block(&mut self, m: usize, b: usize) -> RStage {
         self.block = None;
+        self.keyed_src = None;
         if self.ids.get(m).is_some_and(|(_, bs)| b + 1 < bs.len()) {
             RStage::Keyed {
                 m,
@@ -1594,6 +1740,122 @@ impl RecheckJob {
         } else {
             RStage::Resolve { m, cursor: 0 }
         }
+    }
+
+    fn recheck_keyed_batch(
+        c: &Connection,
+        view: &View<'_>,
+        block: &str,
+        matcher: &Matcher,
+        warn: &BTreeMap<String, BTreeSet<String>>,
+        mut ordered: Option<OrderedEntries>,
+        (mut after, mut below): (String, Option<String>),
+    ) -> Result<KeyedBatchResult> {
+        let mut ops = Vec::new();
+        let mut checked = 0usize;
+        loop {
+            if checked >= KEYS_PER_STEP {
+                return Ok((ops, Some((after, below)), ordered));
+            }
+            if let Some(cursor) = below.take() {
+                let ord = match ordered.as_mut() {
+                    Some(o) => o,
+                    None => ordered.insert(view.open_ordered()?),
+                };
+                let hi = format!("{after}/");
+                let ip_mask = view.ip_mask();
+                if OrderedEntries::needs_numeric_index(&hi, &ip_mask)
+                    && !ord.prepare_numeric_step(&ip_mask, NUMERIC_PREPARE_PER_STEP)?
+                {
+                    return Ok((ops, Some((after, Some(cursor))), ordered));
+                }
+                // Every descendant of a subdomain rule, a page at a time (CP9).
+                let (page, next) = super::source::descendants_page_ordered(
+                    ord,
+                    view,
+                    &after,
+                    &cursor,
+                    KEYS_PER_STEP - checked,
+                )?;
+                for d in &page {
+                    check_key_one_ordered(c, ord, view, block, matcher, warn, d, &mut ops)?;
+                }
+                checked += page.len();
+                below = next;
+                continue;
+            }
+            let Some((k, f)) = matcher.keyed_after(&after) else {
+                return Ok((ops, None, ordered));
+            };
+            if matcher.matches_key(k).is_some() {
+                let ord = match ordered.as_mut() {
+                    Some(o) => o,
+                    None => ordered.insert(view.open_ordered()?),
+                };
+                check_key_one_ordered(c, ord, view, block, matcher, warn, k, &mut ops)?;
+            }
+            checked += 1;
+            after = k.clone();
+            if !f.subs().is_empty() {
+                below = Some(String::new());
+            }
+        }
+    }
+
+    fn recheck_patterns_batch(
+        c: &Connection,
+        view: &View<'_>,
+        block: &str,
+        matcher: &Matcher,
+        warn: &BTreeMap<String, BTreeSet<String>>,
+        (feed, cursor): (usize, Option<KeyCursor>),
+    ) -> Result<PatternBatchResult> {
+        let mut targets: Vec<(String, i64, picket_rules::RuleType)> =
+            feeds_taking(view.spec, view, picket_rules::RuleType::Dns)
+                .into_iter()
+                .map(|(f, run)| (f, run, picket_rules::RuleType::Dns))
+                .collect();
+        targets.extend(
+            feeds_taking(view.spec, view, picket_rules::RuleType::Ip)
+                .into_iter()
+                .map(|(f, run)| (f, run, picket_rules::RuleType::Ip)),
+        );
+        let Some((f, run, rt)) = targets.get(feed) else {
+            return Ok((Vec::new(), None));
+        };
+        let rt = *rt;
+        let filter = if rt == picket_rules::RuleType::Ip {
+            KeyFilter::KeyedBlocks
+        } else {
+            KeyFilter::All
+        };
+        let page = view.entries().open(c).feed_keys(
+            (f.as_str(), *run),
+            rt,
+            None,
+            filter,
+            cursor.as_ref(),
+            SCAN_ROWS_PER_STEP,
+        )?;
+        let mut ops = Vec::new();
+        let mut prev_key = String::new();
+        for e in page.entries {
+            let key = if rt == picket_rules::RuleType::Ip {
+                reverse_dotted(&e.key)
+            } else {
+                e.key
+            };
+            if key == prev_key {
+                continue;
+            }
+            check_key_one(c, view, block, matcher, warn, &key, &mut ops)?;
+            prev_key = key;
+        }
+        let next = match page.next {
+            Some(n) => Some((feed, Some(n))),
+            None => Some((feed + 1, None)),
+        };
+        Ok((ops, next))
     }
 
     pub async fn run_step(&mut self) -> Result<Step> {
@@ -1688,45 +1950,22 @@ impl RecheckJob {
                 let matcher = self.matcher.clone().ok_or_else(|| anyhow!("no matcher"))?;
                 let model = self.model()?;
                 let entries = self.state.entries.clone();
-                let (ops, next) = self
+                let ordered_in = self.keyed_src.take();
+                let (ops, next, ordered_back) = self
                     .state
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
                         let (warn, _) = concerned(&model, &block);
-                        let mut ops = Vec::new();
-                        let mut checked = 0usize;
-                        let (mut after, mut below) = (after, below);
-                        loop {
-                            if checked >= KEYS_PER_STEP {
-                                return Ok::<_, anyhow::Error>((ops, Some((after, below))));
-                            }
-                            if let Some(cursor) = below.take() {
-                                // Every descendant of a subdomain rule, a page at a time (CP9).
-                                let (page, next) = super::source::descendants_page(
-                                    c,
-                                    &view,
-                                    &after,
-                                    &cursor,
-                                    KEYS_PER_STEP,
-                                )?;
-                                for d in &page {
-                                    check_key_one(c, &view, &block, &matcher, &warn, d, &mut ops)?;
-                                }
-                                checked += page.len();
-                                below = next;
-                                continue;
-                            }
-                            let Some((k, f)) = matcher.keyed_after(&after) else {
-                                return Ok((ops, None));
-                            };
-                            check_key_one(c, &view, &block, &matcher, &warn, k, &mut ops)?;
-                            checked += 1;
-                            after = k.clone();
-                            if !f.subs().is_empty() {
-                                below = Some(String::new());
-                            }
-                        }
+                        Self::recheck_keyed_batch(
+                            c,
+                            &view,
+                            &block,
+                            &matcher,
+                            &warn,
+                            ordered_in,
+                            (after, below),
+                        )
                     })
                     .await?;
                 apply_ops(
@@ -1737,7 +1976,10 @@ impl RecheckJob {
                 )
                 .await?;
                 match next {
-                    Some((after, below)) => RStage::Keyed { m, b, after, below },
+                    Some((after, below)) => {
+                        self.keyed_src = ordered_back;
+                        RStage::Keyed { m, b, after, below }
+                    }
                     None if matcher_has_patterns(&self.matcher) => RStage::Patterns {
                         m,
                         b,
@@ -1765,32 +2007,7 @@ impl RecheckJob {
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
                         let (warn, _) = concerned(&model, &block);
-                        let feeds = feeds_taking(&spec, &view, picket_rules::RuleType::Dns);
-                        let Some((f, run)) = feeds.get(feed) else {
-                            return Ok::<_, anyhow::Error>((Vec::new(), None));
-                        };
-                        let page = entries.open(c).feed_keys(
-                            (f, *run),
-                            picket_rules::RuleType::Dns,
-                            None,
-                            KeyFilter::All,
-                            cursor.as_ref(),
-                            SCAN_ROWS_PER_STEP,
-                        )?;
-                        let mut ops = Vec::new();
-                        let mut prev_key = String::new();
-                        for e in page.entries {
-                            if e.key == prev_key {
-                                continue;
-                            }
-                            check_key_one(c, &view, &block, &matcher, &warn, &e.key, &mut ops)?;
-                            prev_key = e.key;
-                        }
-                        let next = match page.next {
-                            Some(n) => Some((feed, Some(n))),
-                            None => Some((feed + 1, None)),
-                        };
-                        Ok((ops, next))
+                        Self::recheck_patterns_batch(c, &view, &block, &matcher, &warn, (feed, cursor))
                     })
                     .await?;
                 apply_ops(
@@ -1950,6 +2167,7 @@ impl RecheckJob {
         self.matcher = None;
         self.outcome = None;
         self.block = None;
+        self.keyed_src = None;
         if m + 1 < self.ids.len() {
             RStage::Load { m: m + 1 }
         } else {
@@ -2188,7 +2406,8 @@ fn holds(
         return Ok(false);
     };
     let types = spec.compiled_types(member);
-    if !listed(&entries.open(c), &o.feed, &o.value, &types)? {
+    let modes = listed_modes(&entries.open(c), &o.feed, entries::HEAD, &o.value, &types)?;
+    if !modes.any() {
         return Ok(false);
     }
     let matcher = match m {
@@ -2199,15 +2418,64 @@ fn holds(
         // Paired, but not checked here (too large to load): it stays.
         return Ok(true);
     };
-    Ok(match IpRange::from_text(&o.value) {
-        Some(r) => m.matches_ip(&r).is_some(),
-        None => picket_rules::RuleName::parse(&o.value)
+    let ip_match = modes.ip && IpRange::from_text(&o.value).is_some_and(|r| m.matches_ip(&r).is_some());
+    let key_match = modes.keyed
+        && picket_rules::RuleName::parse(&o.value)
             .ok()
-            .is_some_and(|n| m.matches_key(&n.reversed()).is_some()),
-    })
+            .map(|n| n.reversed())
+            .or_else(|| {
+                IpRange::from_text(&o.value)
+                    .filter(|r| r.v4 && r.first == r.last)
+                    .map(|_| reverse_dotted(&o.value))
+            })
+            .is_some_and(|k| m.matches_key(&k).is_some());
+    Ok(ip_match || key_match)
 }
 
-/// [`check_key`] against one matcher (holds only).
+/// [`check_key_ordered`] against one matcher (holds only), using a persistent [`OrderedEntries`]
+/// reader.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "re-check step's connection, persistent reader, view, bundle, matcher and ops"
+)]
+fn check_key_one_ordered(
+    c: &Connection,
+    src: &mut OrderedEntries,
+    view: &View<'_>,
+    bundle: &str,
+    m: &Matcher,
+    warn: &BTreeMap<String, BTreeSet<String>>,
+    key: &str,
+    ops: &mut Vec<WarnOp>,
+) -> Result<()> {
+    let hit = m.matches_key(key);
+    let Some(by_feed) = hit else { return Ok(()) };
+    let mut bad = 0u64;
+    let rows = view.key_rules_ordered(src, key, &mut bad)?;
+    let value = reverse_dotted(key);
+    let mut seen = BTreeSet::new();
+    for r in &rows {
+        if r.rule.is_badfilter() || r.rule.is_exception() || !seen.insert(r.feed.clone()) {
+            continue;
+        }
+        if m.kind == "warn" && !warn.get(&m.bundle).is_some_and(|fs| fs.contains(&r.feed)) {
+            continue;
+        }
+        let raw = view.raw_of(c, r)?.map(|x| x.0).unwrap_or_default();
+        ops.push(WarnOp::Hold {
+            kind: m.kind,
+            by_bundle: m.bundle.clone(),
+            by_feed: by_feed.clone(),
+            value: value.clone(),
+            feed: r.feed.clone(),
+            raw,
+            bundle: bundle.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// [`check_key_ordered`] against one matcher (holds only).
 fn check_key_one(
     c: &Connection,
     view: &View<'_>,
@@ -2244,40 +2512,77 @@ fn check_key_one(
     Ok(())
 }
 
-/// True when `feed` lists `value` (a name or an IP range's text) as an open block entry of one of
-/// `types` (not an exception or a `$badfilter`).
-fn listed(src: &impl EntrySource, feed: &str, value: &str, types: &[picket_rules::RuleType]) -> Result<bool> {
-    let mut keys: Vec<String> = Vec::new();
-    match IpRange::from_text(value) {
-        Some(r) => {
-            keys.push(value.to_string());
-            // A name rule on an address (`||1.2.3.4^`) is stored under the reversed address.
-            if r.v4 && r.first == r.last {
-                keys.push(reverse_dotted(value));
-            }
-        }
-        None => match picket_rules::RuleName::parse(value) {
-            Ok(n) => keys.push(n.reversed()),
-            Err(_) => return Ok(false),
-        },
+#[derive(Clone, Copy, Default)]
+struct ListedModes {
+    keyed: bool,
+    ip: bool,
+}
+
+impl ListedModes {
+    fn any(self) -> bool {
+        self.keyed || self.ip
     }
-    let mut found = false;
-    for k in &keys {
-        src.at_key(&[(feed, entries::HEAD)], k, false, &mut |_, e| {
-            if e.kind != Kind::Badfilter
-                && e.flags & entries::ALLOW_FLAGS == 0
-                && types.contains(&e.rule_type)
+}
+
+/// Which match modes `feed` at `run` supports for `value` as an open block entry of one of `types`
+/// (not an exception or a `$badfilter`): `keyed` (`Name` / `HostMapping` / `IpLiteral`) and/or `ip`
+/// (`IpLiteral` / `IpRange`).
+fn listed_modes(
+    src: &impl EntrySource,
+    feed: &str,
+    run: i64,
+    value: &str,
+    types: &[picket_rules::RuleType],
+) -> Result<ListedModes> {
+    let mut modes = ListedModes::default();
+    let scan = |modes: &mut ListedModes,
+                k: &str,
+                allow_ip: bool,
+                allow_name: bool,
+                want_keyed: bool|
+     -> Result<()> {
+        src.at_key(&[(feed, run)], k, false, &mut |_, e| {
+            if e.kind == Kind::Badfilter
+                || e.flags & entries::ALLOW_FLAGS != 0
+                || !types.contains(&e.rule_type)
             {
-                found = true;
+                return ControlFlow::Continue(());
+            }
+            match e.kind {
+                Kind::IpRange if allow_ip => modes.ip = true,
+                Kind::IpLiteral if allow_ip => {
+                    modes.ip = true;
+                    modes.keyed = true;
+                }
+                Kind::Name | Kind::HostMapping if allow_name => modes.keyed = true,
+                _ => {}
+            }
+            if (!allow_ip || modes.ip) && (!want_keyed || modes.keyed) {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         })?;
-        if found {
-            break;
-        }
+        Ok(())
+    };
+    let ip = IpRange::from_text(value);
+    let ipv4_single = ip.is_some_and(|r| r.v4 && r.first == r.last);
+    let rev = picket_rules::RuleName::parse(value)
+        .ok()
+        .map(|n| n.reversed())
+        .or_else(|| ipv4_single.then(|| reverse_dotted(value)));
+    if ip.is_some() {
+        let same_key = rev.as_deref() == Some(value);
+        // Keep scanning for a co-located `Kind::IpLiteral` on single IPv4 values even after
+        // seeing a newer `Kind::IpRange` at the same key.
+        scan(&mut modes, value, true, same_key, ipv4_single || same_key)?;
     }
-    Ok(found)
+    if let Some(rev) = rev
+        && !modes.keyed
+        && !(ip.is_some() && rev == value)
+    {
+        scan(&mut modes, &rev, false, true, true)?;
+    }
+    Ok(modes)
 }
 
 /// A digest of what decides which warnings apply: each feed's `safety_check_against` and each profile's

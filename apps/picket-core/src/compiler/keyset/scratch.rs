@@ -162,7 +162,10 @@ impl WorkDb {
     pub fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let g = lock(&self.conn);
         match g.as_ref() {
-            Some(c) => f(c),
+            Some(c) => {
+                crate::store::stats::inc_workdb_query();
+                f(c)
+            }
             None => anyhow::bail!("a build's work file is closed"),
         }
     }

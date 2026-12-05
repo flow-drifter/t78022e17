@@ -5,9 +5,15 @@
 //! a raw DEFLATE stream. Every read checks the CRC before it looks at anything else, and a
 //! compressed part inflates to exactly the length it declares or the read fails.
 
-use std::io::{Read, Write};
+use std::cell::RefCell;
+use std::io::Write;
 
 use super::{Result, StoreError, corrupt};
+
+thread_local! {
+    /// Reusable raw DEFLATE inflater per worker thread, avoiding repeated 32 KiB+ state allocation.
+    static INFLATER: RefCell<flate2::Decompress> = RefCell::new(flate2::Decompress::new(false));
+}
 
 /// DEFLATE level of stored parts (decision 0003: level 3 measured as the best trade).
 const DEFLATE_LEVEL: u32 = 3;
@@ -187,6 +193,67 @@ pub fn pack(raw: &[u8], compress: bool, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Inflates a raw DEFLATE stream into `out` (already cleared), requiring exact length `expected`
+/// and rejecting any trailing bytes past `StreamEnd`. Never writes more than `expected + 1` bytes
+/// even when `out` carries large spare capacity from an earlier call, and clears `out` on error.
+fn inflate_exact(
+    dec: &mut flate2::Decompress,
+    input: &[u8],
+    expected: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    const CHUNK: usize = 16 * 1024;
+    dec.reset(false);
+    let limit = expected.saturating_add(1);
+    out.reserve(expected.min(64 * 1024));
+    let mut in_pos = 0usize;
+    let mut scratch = [0u8; CHUNK];
+    loop {
+        let avail_out = limit.saturating_sub(out.len());
+        if avail_out == 0 {
+            out.clear();
+            return corrupt("part inflates to another length than it declares");
+        }
+        let chunk_len = avail_out.min(scratch.len());
+        let before_in = dec.total_in();
+        let before_out = dec.total_out();
+        let status = dec.decompress(
+            &input[in_pos..],
+            &mut scratch[..chunk_len],
+            flate2::FlushDecompress::None,
+        );
+        let consumed = usize::try_from(dec.total_in().saturating_sub(before_in)).unwrap_or(0);
+        let produced = usize::try_from(dec.total_out().saturating_sub(before_out)).unwrap_or(0);
+        in_pos += consumed;
+        if produced > 0 {
+            out.extend_from_slice(&scratch[..produced]);
+        }
+        match status {
+            Ok(flate2::Status::StreamEnd) => {
+                if in_pos != input.len() {
+                    out.clear();
+                    return corrupt("part has trailing bytes after deflate stream");
+                }
+                if out.len() != expected {
+                    out.clear();
+                    return corrupt("part inflates to another length than it declares");
+                }
+                return Ok(());
+            }
+            Ok(flate2::Status::Ok | flate2::Status::BufError) => {
+                if consumed == 0 && produced == 0 {
+                    out.clear();
+                    return corrupt("part does not inflate: truncated deflate stream");
+                }
+            }
+            Err(e) => {
+                out.clear();
+                return Err(StoreError::Corrupt(format!("part does not inflate: {e}")));
+            }
+        }
+    }
+}
+
 /// The bytes of a stored part into `out` (cleared first), after its CRC check.
 pub fn unpack(framed: &[u8], out: &mut Vec<u8>) -> Result<()> {
     out.clear();
@@ -209,16 +276,15 @@ pub fn unpack(framed: &[u8], out: &mut Vec<u8>) -> Result<()> {
             if n > MAX_PART {
                 return corrupt("part declares an impossible length");
             }
-            out.reserve(n);
-            // One byte past the declared length is enough to see a stream that inflates to more.
-            let limit = (n as u64).saturating_add(1);
-            let mut dec = flate2::read::DeflateDecoder::new(&body[r.pos()..]).take(limit);
-            dec.read_to_end(out)
-                .map_err(|e| StoreError::Corrupt(format!("part does not inflate: {e}")))?;
-            if out.len() != n {
-                return corrupt("part inflates to another length than it declares");
-            }
-            Ok(())
+            super::stats::inc_block_inflate();
+            let stream = &body[r.pos()..];
+            INFLATER.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut dec) => inflate_exact(&mut dec, stream, n, out),
+                Err(_) => {
+                    let mut dec = flate2::Decompress::new(false);
+                    inflate_exact(&mut dec, stream, n, out)
+                }
+            })
         }
         _ => corrupt("unknown part codec"),
     }
@@ -327,5 +393,52 @@ mod tests {
             let mut out = Vec::new();
             assert!(unpack(&body, &mut out).is_err());
         }
+    }
+
+    #[test]
+    fn inflater_recovers_after_error_and_rejects_trailing_and_oversized_capacity_overrun() {
+        let valid_raw = b"com.example.alpha com.example.beta com.example.gamma ".repeat(80);
+        let mut valid_framed = Vec::new();
+        pack(&valid_raw, true, &mut valid_framed).unwrap();
+        assert_eq!(valid_framed[0], TAG_DEFLATE);
+
+        // 1. Corrupt/truncated DEFLATE payload must fail, clear `out`, and leave thread-local
+        //    `INFLATER` healthy for subsequent valid calls on the same thread.
+        let mut truncated = valid_framed[..valid_framed.len() / 2].to_vec();
+        let crc = crc32(&truncated);
+        truncated.extend_from_slice(&crc.to_le_bytes());
+        let mut out = vec![0xAA; 64];
+        assert!(unpack(&truncated, &mut out).is_err());
+        assert!(out.is_empty(), "out must be cleared on inflate error");
+
+        unpack(&valid_framed, &mut out).unwrap();
+        assert_eq!(out, valid_raw, "INFLATER must recover after corrupt input");
+
+        // 2. Trailing byte after StreamEnd with valid framing CRC must be rejected.
+        let mut trailing_body = valid_framed[..valid_framed.len() - 4].to_vec();
+        trailing_body.push(0x00);
+        let trailing_crc = crc32(&trailing_body);
+        trailing_body.extend_from_slice(&trailing_crc.to_le_bytes());
+        let mut out = vec![0xBB; 32];
+        assert!(unpack(&trailing_body, &mut out).is_err());
+        assert!(out.is_empty(), "out must be cleared on trailing bytes error");
+
+        // 3. Oversized spare capacity on a reused Vec must NOT allow inflation past `declared + 1`.
+        let mut lying = vec![TAG_DEFLATE];
+        put_var(&mut lying, 10);
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(3));
+        enc.write_all(&[0x42u8; 8000]).unwrap();
+        lying.extend_from_slice(&enc.finish().unwrap());
+        let lying_crc = crc32(&lying);
+        lying.extend_from_slice(&lying_crc.to_le_bytes());
+
+        let mut reused = Vec::with_capacity(64 * 1024);
+        reused.extend_from_slice(b"stale");
+        assert!(unpack(&lying, &mut reused).is_err());
+        assert!(reused.is_empty(), "out must be cleared on overrun error");
+
+        // Still healthy immediately afterward on the same thread.
+        unpack(&valid_framed, &mut reused).unwrap();
+        assert_eq!(reused, valid_raw);
     }
 }

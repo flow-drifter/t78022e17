@@ -1,7 +1,7 @@
 //! Reads result files, checks that the layouts gave the same answers, and prints the comparison
 //! as Markdown tables (a value is the median of the repeats; the range follows when it differs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -122,9 +122,168 @@ fn answers(r: &Value) -> serde_json::Map<String, Value> {
     ] {
         obj.insert(field.into(), queries[field].clone());
     }
-    obj.insert("ingests".into(), r["ingests"].clone());
+    let ingests: Vec<Value> = r["ingests"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|i| serde_json::json!([i["feed"], i["out"]]))
+                .collect()
+        })
+        .unwrap_or_default();
+    obj.insert("ingests".into(), Value::Array(ingests));
     obj.insert("builds".into(), Value::Array(builds));
     obj
+}
+
+fn phase_names(run: &Value) -> BTreeSet<&str> {
+    run["phases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str())
+        .collect()
+}
+
+fn missing_declared_phases_err(run: &Value, names: &BTreeSet<&str>) -> Option<String> {
+    let revs = run.get("revisions").and_then(|v| {
+        v.as_array()
+            .map(Vec::len)
+            .or_else(|| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+    })?;
+    let Some(needed) = revs.checked_mul(2).and_then(|n| n.checked_add(6)) else {
+        return Some(format!(
+            "incomplete report (unreasonable declared revision count: {revs})"
+        ));
+    };
+    if names.len() < needed {
+        return Some(format!(
+            "incomplete report (declared {revs} revision(s) require at least {needed} phases, found {})",
+            names.len()
+        ));
+    }
+    let mut missing = Vec::new();
+    for base in [
+        "import",
+        "build-fresh",
+        "settle",
+        "build-full",
+        "retain",
+        "maintain",
+    ] {
+        if !names.contains(base) {
+            missing.push(base.to_string());
+        }
+    }
+    for rev in 1..=revs {
+        for ph in [format!("update-{rev}"), format!("build-{rev}")] {
+            if !names.contains(ph.as_str()) {
+                missing.push(ph);
+            }
+        }
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "incomplete report (missing declared phase(s): {})",
+            missing.join(", ")
+        )
+    })
+}
+
+fn check_single_report(run: &Value) -> Option<(String, String)> {
+    if run.get("kind").and_then(Value::as_str) == Some("prod-build")
+        || run.get("layout").and_then(Value::as_str).is_none()
+    {
+        let kind = run
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        return Some((
+            kind,
+            "unsupported report kind for layout compare (expected adapter run report)".to_string(),
+        ));
+    }
+    let layout = run["layout"].as_str().unwrap_or("?").to_string();
+    if let Some(st) = run.get("status").and_then(Value::as_str)
+        && st != "completed"
+    {
+        let phase_note = run
+            .get("timed_out_phase")
+            .and_then(Value::as_str)
+            .map(|p| format!(" (timed_out_phase={p})"))
+            .unwrap_or_default();
+        return Some((layout, format!("status={st}{phase_note}")));
+    }
+    // Every comparable report (legacy or modern) must include full-run evidence: `feeds_final`,
+    // final query digests, a build phase, and the final `maintain` phase.
+    let has_final = run.get("extra").and_then(|e| e.get("feeds_final")).is_some();
+    let has_queries = run
+        .get("extra")
+        .and_then(|e| e.get("queries"))
+        .and_then(Value::as_object)
+        .is_some_and(|q| !q.is_empty());
+    let names = phase_names(run);
+    if !has_final || !has_queries || !names.contains("build-fresh") || !names.contains("maintain") {
+        return Some((
+            layout,
+            "incomplete report (missing feeds_final, queries, build-fresh, or maintain phase)".to_string(),
+        ));
+    }
+    if let Some(msg) = missing_declared_phases_err(run, &names) {
+        return Some((layout, msg));
+    }
+    if let Some(bad) = run["phases"].as_array().and_then(|ps| {
+        ps.iter().find(|p| {
+            p.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != "completed")
+        })
+    }) {
+        let pname = bad["name"].as_str().unwrap_or("?");
+        let pst = bad["status"].as_str().unwrap_or("?");
+        return Some((layout, format!("phase {pname} has status={pst}")));
+    }
+    None
+}
+
+fn missing_peer_phases(runs: &[&Value]) -> Vec<(String, String)> {
+    let mut expected = BTreeSet::new();
+    for &run in runs {
+        expected.extend(phase_names(run));
+    }
+    let mut out = Vec::new();
+    for &run in runs {
+        let have = phase_names(run);
+        let missing: Vec<&str> = expected.difference(&have).copied().collect();
+        if !missing.is_empty() {
+            let layout = run["layout"].as_str().unwrap_or("?").to_string();
+            out.push((
+                layout,
+                format!(
+                    "missing phase(s) present in peer report(s): {}",
+                    missing.join(", ")
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// Reports that are unsupported (`prod-build`), did not complete every phase (timed out, stopped
+/// early, or contain a non-completed phase), are incomplete legacy reports (missing
+/// `feeds_final` / `maintain`), or omit phases present in peer reports for the same workload.
+fn incomplete_reports(runs: &[&Value]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut valid = Vec::new();
+    for &run in runs {
+        if let Some(err) = check_single_report(run) {
+            out.push(err);
+        } else {
+            valid.push(run);
+        }
+    }
+    out.extend(missing_peer_phases(&valid));
+    out
 }
 
 /// Compare each measure with the first compatible result that supplies it.
@@ -173,18 +332,26 @@ pub fn compare(files: &[String]) -> Result<()> {
             "Sources of the first revision: {src:.2} MiB. Results: {}.\n",
             rs.len()
         );
-        // 1. The layouts must agree.
+        // 1. Every input report must be complete, and the layouts must agree.
+        let incomplete = incomplete_reports(rs);
+        for (layout, reason) in &incomplete {
+            failed = true;
+            println!("**INCOMPLETE** report for `{layout}`: {reason}");
+        }
         let differences = mismatches(rs);
-        if differences.is_empty() {
+        if differences.is_empty() && incomplete.is_empty() {
             println!(
                 "Verified heads, feed digests, ingest and build counts, exports and explanation counts across {} results. Ordered query digests agree within each search order. Reports with split digests also agree on explanations, unfiltered browse, search counts and complete search results.\n",
                 rs.len()
             );
         } else {
-            failed = true;
-            for (field, layout, first) in differences {
-                println!("**MISMATCH** in `{field}`: {layout} differs from {first}");
+            if !differences.is_empty() {
+                failed = true;
+                for (field, layout, first) in differences {
+                    println!("**MISMATCH** in `{field}`: {layout} differs from {first}");
+                }
             }
+            println!();
         }
         let layouts: Vec<&str> = LAYOUTS
             .iter()
@@ -523,5 +690,138 @@ mod tests {
         let mut second_core = core.clone();
         second_core["extra"]["queries"]["answers_blake3"] = json!("wrong");
         assert_eq!(mismatches(&[&legacy, &core, &by_id, &second_core]).len(), 1);
+    }
+
+    #[test]
+    fn compare_rejects_partial_reports_and_strips_ingest_elapsed_ms() {
+        let legacy = json!({
+            "layout": "segments-z",
+            "ingests": [{"feed": "f0", "out": {"run": 1, "staged": 10, "added": 10, "removed": 0, "dropped": 0, "open": 10}}],
+            "phases": [{"name": "import", "elapsed_ms": 10}, {"name": "build-fresh", "elapsed_ms": 12}, {"name": "maintain", "elapsed_ms": 5}],
+            "extra": {"feeds_final": {}, "queries": {"answers_blake3": "x"}}
+        });
+        let modern = json!({
+            "layout": "core",
+            "status": "completed",
+            "ingests": [{"feed": "f0", "elapsed_ms": 999, "out": {"run": 1, "staged": 10, "added": 10, "removed": 0, "dropped": 0, "open": 10}}],
+            "phases": [
+                {"name": "import", "status": "completed", "elapsed_ms": 10},
+                {"name": "build-fresh", "status": "completed", "elapsed_ms": 12},
+                {"name": "maintain", "status": "completed", "elapsed_ms": 5}
+            ],
+            "extra": {"feeds_final": {}, "queries": {"answers_blake3": "x"}}
+        });
+        assert!(incomplete_reports(&[&legacy, &modern]).is_empty());
+        assert!(mismatches(&[&legacy, &modern]).is_empty());
+
+        let incomplete_modern = json!({
+            "layout": "core",
+            "status": "completed",
+            "phases": [{"name": "import", "status": "completed", "elapsed_ms": 10}],
+            "extra": {}
+        });
+        assert_eq!(incomplete_reports(&[&modern, &incomplete_modern]).len(), 1);
+
+        let timed_out = json!({
+            "layout": "core",
+            "status": "timed_out",
+            "timed_out_phase": "build-2",
+            "phases": [{"name": "build-2", "status": "timed_out"}],
+            "extra": {"queries": {"answers_blake3": "x"}}
+        });
+        assert_eq!(incomplete_reports(&[&modern, &timed_out]).len(), 1);
+
+        let stopped = json!({
+            "layout": "core",
+            "status": "stopped_early",
+            "phases": [{"name": "import", "status": "completed"}],
+            "extra": {"queries": {"answers_blake3": "x"}}
+        });
+        assert_eq!(incomplete_reports(&[&modern, &stopped]).len(), 1);
+
+        let mut phase_bad = modern.clone();
+        phase_bad["phases"][1]["status"] = json!("timed_out");
+        let phase_bad_errs = incomplete_reports(&[&phase_bad]);
+        assert_eq!(phase_bad_errs.len(), 1);
+        assert!(
+            phase_bad_errs[0].1.contains("build-fresh") && phase_bad_errs[0].1.contains("timed_out"),
+            "expected per-phase status error, got {:?}",
+            phase_bad_errs[0]
+        );
+
+        let mut with_extra_phase = modern.clone();
+        with_extra_phase["phases"].as_array_mut().unwrap().insert(
+            2,
+            json!({"name": "build-2", "status": "completed", "elapsed_ms": 9}),
+        );
+        let missing_peer = incomplete_reports(&[&with_extra_phase, &modern]);
+        assert_eq!(missing_peer.len(), 1);
+        assert!(
+            missing_peer[0].1.contains("build-2"),
+            "expected missing peer phase diagnostic, got {:?}",
+            missing_peer[0]
+        );
+
+        // Even when BOTH compared reports omit a declared revision's phase, `revisions` catches it
+        // (and an absurd numeric revision count is rejected without allocating).
+        let mut declared_missing_a = modern.clone();
+        declared_missing_a["revisions"] = json!(["rev1", "rev2"]);
+        declared_missing_a["phases"] = json!([
+            {"name": "import", "status": "completed", "elapsed_ms": 10},
+            {"name": "build-fresh", "status": "completed", "elapsed_ms": 12},
+            {"name": "settle", "status": "completed", "elapsed_ms": 5},
+            {"name": "update-1", "status": "completed", "elapsed_ms": 5},
+            {"name": "build-1", "status": "completed", "elapsed_ms": 5},
+            {"name": "update-2", "status": "completed", "elapsed_ms": 5},
+            {"name": "extra-placeholder", "status": "completed", "elapsed_ms": 5},
+            {"name": "build-full", "status": "completed", "elapsed_ms": 5},
+            {"name": "retain", "status": "completed", "elapsed_ms": 5},
+            {"name": "maintain", "status": "completed", "elapsed_ms": 5}
+        ]);
+        let mut declared_missing_b = declared_missing_a.clone();
+        declared_missing_b["layout"] = json!("segments-z");
+        let missing_declared = incomplete_reports(&[&declared_missing_a, &declared_missing_b]);
+        assert_eq!(missing_declared.len(), 2);
+        assert!(
+            missing_declared.iter().all(|(_, msg)| msg.contains("build-2")),
+            "expected missing declared build-2 diagnostic, got {missing_declared:?}"
+        );
+
+        let mut huge_revs = modern.clone();
+        huge_revs["revisions"] = json!(1_000_000_000u64);
+        assert_eq!(incomplete_reports(&[&huge_revs]).len(), 1);
+
+        // Rejects `prod-build` reports (even with conflicting digests/full_parity).
+        let prod_a = json!({
+            "kind": "prod-build",
+            "workload": "scale-10",
+            "status": "completed",
+            "full_parity": { "matches": true },
+            "phases": []
+        });
+        let prod_b = json!({
+            "kind": "prod-build",
+            "workload": "scale-10",
+            "status": "completed",
+            "full_parity": { "matches": false },
+            "phases": []
+        });
+        assert_eq!(incomplete_reports(&[&prod_a, &prod_b]).len(), 2);
+
+        // Rejects committed legacy first-build-only report (no `status`, stopped at `settle`).
+        let legacy_partial_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("results/first-build-only/scale-150/sql-current-1.json");
+        assert!(
+            legacy_partial_path.is_file(),
+            "expected committed legacy first-build-only fixture at {}",
+            legacy_partial_path.display()
+        );
+        let legacy_partial: Value =
+            serde_json::from_slice(&std::fs::read(&legacy_partial_path).unwrap()).unwrap();
+        assert_eq!(
+            incomplete_reports(&[&legacy_partial]).len(),
+            1,
+            "legacy first-build-only report must be rejected as incomplete"
+        );
     }
 }

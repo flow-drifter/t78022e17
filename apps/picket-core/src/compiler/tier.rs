@@ -120,11 +120,10 @@ pub fn place(
                 return Ok((Part::Cold, name, rank_at));
             }
             let hit: Option<String> = c
-                .query_row(
+                .prepare_cached(
                     "SELECT last_hit_at FROM bundle_key_hits WHERE bundle_id = ?1 AND hash128 = ?2",
-                    params![bundle, &hash.0.to_be_bytes()[..]],
-                    |r| r.get(0),
-                )
+                )?
+                .query_row(params![bundle, &hash.0.to_be_bytes()[..]], |r| r.get(0))
                 .optional()?;
             let at = match (rank_at.as_deref(), hit.as_deref()) {
                 (Some(a), Some(b)) => a.max(b).to_string(),
