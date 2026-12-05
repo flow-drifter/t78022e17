@@ -8,7 +8,9 @@
 //!   the options' version; each provider's HTTP client then rebuilds its connections before its
 //!   next request, keeping the provider's breaker, pause and token bucket.
 //!
-//! - **HTTP** ([`CoreHttp`]): `reqwest` over rustls with the Mozilla roots, HTTPS only, HTTP/2
+//! - **HTTP** ([`CoreHttp`]): `reqwest` over rustls with the Mozilla roots, or the provider's
+//!   trust store alone (its own roots: one provider's store never vouches for another's
+//!   servers), HTTPS only, HTTP/2
 //!   where the server offers it, **no redirect followed** (a 3xx comes back as a response, so
 //!   credentials never cross a redirect, README §2 Secrets), host names resolved by core's
 //!   `resolver` (core.md §11). `timeout` bounds the whole exchange and the body is read up to
@@ -173,23 +175,29 @@ fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
         && a.resolver == b.resolver
         && a.resolve == b.resolve
         && a.extra_roots == b.extra_roots
+        && a.trust_store == b.trust_store
         && a.connect_timeout == b.connect_timeout
         && a.max_redirects == b.max_redirects
 }
 
-/// One provider's HTTP client, built from core's current options and rebuilt when they change.
+/// One provider's HTTP client, built from core's current options with the provider's own roots,
+/// and rebuilt when they change.
 pub struct CoreHttp {
     live: Option<Arc<LiveOptions>>,
+    /// The provider's trust store (PEM): the only roots its requests trust; `None` for the
+    /// Mozilla roots. A new store gives the provider a new client (`ProviderSpec::trust_store`).
+    trust_store: Option<String>,
     built: Mutex<(u64, Result<reqwest::Client, String>)>,
 }
 
 impl CoreHttp {
-    /// A client that follows `live` (module docs).
-    pub fn following(live: Arc<LiveOptions>) -> Self {
+    /// A client that follows `live` (module docs), trusting `trust_store` alone when set.
+    pub fn following(live: Arc<LiveOptions>, trust_store: Option<String>) -> Self {
         let (v, opts) = live.get();
-        let built = build_http(&opts).map_err(|e| format!("{e:#}"));
+        let built = build_http(&with_roots(&opts, &trust_store)).map_err(|e| format!("{e:#}"));
         Self {
             live: Some(live),
+            trust_store,
             built: Mutex::new((v, built)),
         }
     }
@@ -198,6 +206,7 @@ impl CoreHttp {
     pub fn new(opts: &HttpOptions) -> anyhow::Result<Self> {
         Ok(Self {
             live: None,
+            trust_store: opts.trust_store.clone(),
             built: Mutex::new((0, Ok(build_http(opts)?))),
         })
     }
@@ -208,11 +217,22 @@ impl CoreHttp {
         if let Some(live) = &self.live {
             let (v, opts) = live.get();
             if v != g.0 {
-                *g = (v, build_http(&opts).map_err(|e| format!("{e:#}")));
+                *g = (
+                    v,
+                    build_http(&with_roots(&opts, &self.trust_store)).map_err(|e| format!("{e:#}")),
+                );
             }
         }
         g.1.clone()
             .map_err(|e| HttpError::Refused(format!("cannot build the provider's HTTP client: {e}")))
+    }
+}
+
+/// Core's options with a provider's own roots.
+fn with_roots(opts: &HttpOptions, trust_store: &Option<String>) -> HttpOptions {
+    HttpOptions {
+        trust_store: trust_store.clone(),
+        ..opts.clone()
     }
 }
 
@@ -222,7 +242,10 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
         opts.proxy.is_none(),
         "core lookup providers do not support an HTTP proxy yet"
     );
-    let tls = tls_config(roots(&opts.extra_roots, None)?, &[b"h2", b"http/1.1"])?;
+    let tls = tls_config(
+        crate::modules::download::client::roots(opts)?,
+        &[b"h2", b"http/1.1"],
+    )?;
     let mut b = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .https_only(true)
@@ -523,8 +546,9 @@ impl DnsServerClient for CoreDns {
 /// built refuses every request (the call fails, and the provider's status shows why) until the
 /// options change.
 pub fn factory(live: Arc<LiveOptions>) -> picket_lookup::ConnectionFactory {
-    Arc::new(move |provider: &str| {
-        let http = CoreHttp::following(live.clone());
+    Arc::new(move |spec: &picket_lookup::ProviderSpec| {
+        let provider = spec.id.as_str();
+        let http = CoreHttp::following(live.clone(), spec.trust_store.clone());
         if let Ok(g) = http.built.lock()
             && let Err(e) = &g.1
         {
@@ -728,7 +752,7 @@ mod tests {
             ..HttpOptions::default()
         };
         let live = Arc::new(LiveOptions::new(opts("127.0.0.1")));
-        let h = CoreHttp::following(live.clone());
+        let h = CoreHttp::following(live.clone(), None);
         let req = || HttpRequest {
             method: http::Method::GET,
             url: url::Url::parse(&format!("https://lookup.example:{port}/")).unwrap(),

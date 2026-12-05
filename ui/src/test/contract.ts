@@ -121,6 +121,7 @@ const NET_BODIES: Record<string, string | undefined> = {
 
 const ENTITY_CREATES: Record<string, (id: string) => boolean> = {
   "/proxies": isSlug,
+  "/trust-stores": isSlug,
   "/profiles": isProfileId,
   "/feeds": isSlug,
   "/feed-providers": isSlug,

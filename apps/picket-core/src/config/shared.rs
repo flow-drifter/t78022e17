@@ -24,8 +24,11 @@
 //!   ([`forwarding_upstreams`]), not against every upstream defined, so a checker kept in the
 //!   shared registry doesn't conflict with itself.
 //!
-//! An edit to an upstream or a group is therefore an edit to every consumer's effective
-//! configuration: the published snapshot changes (core's HTTP clients rebuild, the cross-check
+//! An upstream's trust store is resolved here too: consumers receive its certificates, not the
+//! reference, so an edit of the store's certificates is an edit of the upstream for each of them.
+//!
+//! An edit to an upstream, a group or a trust store is therefore an edit to every consumer's
+//! effective configuration: the published snapshot changes (core's HTTP clients rebuild, the cross-check
 //! sees new members), the rendered edge configs change (edges re-activate), and core's lookup
 //! clients see a new config (their per-provider state starts over, as for a direct edit).
 
@@ -54,8 +57,9 @@ pub fn group_members<'a>(m: &'a Model, group: &str) -> Option<Vec<&'a UpstreamDe
     Some(g.upstreams.iter().filter_map(|u| m.upstreams.get(u)).collect())
 }
 
-/// An encrypted upstream as one of core's resolver's members; `None` for a plain one.
-pub fn resolver_upstream(u: &UpstreamDef) -> Option<ResolverUpstream> {
+/// An encrypted upstream as one of core's resolver's members, its trust store resolved to its
+/// certificates (`config::trust::pem_of`); `None` for a plain one.
+pub fn resolver_upstream(m: &Model, u: &UpstreamDef) -> Option<ResolverUpstream> {
     let protocol = match u.protocol {
         UpstreamProtocol::Dot => EncryptedProtocol::Dot,
         UpstreamProtocol::Doh => EncryptedProtocol::Doh,
@@ -70,7 +74,7 @@ pub fn resolver_upstream(u: &UpstreamDef) -> Option<ResolverUpstream> {
             EncryptedProtocol::Doh => Some(u.path.clone().unwrap_or_else(|| DEFAULT_DOH_PATH.into())),
             EncryptedProtocol::Dot => None,
         },
-        trust_store: u.trust_store.clone(),
+        trust_store: super::trust::pem_of(m, u.trust_store.as_deref()),
     })
 }
 
@@ -82,7 +86,7 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     let (order, members) = match (m.upstream_groups.get(&r.group), group_members(m, &r.group)) {
         (Some(g), Some(members)) => {
             let resolved: Option<Vec<ResolverUpstream>> =
-                members.into_iter().map(resolver_upstream).collect();
+                members.into_iter().map(|u| resolver_upstream(m, u)).collect();
             let order = match g.strategy {
                 GroupStrategy::Fastest => MemberOrder::Fastest,
                 GroupStrategy::Failover => MemberOrder::Failover,
@@ -104,15 +108,20 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     })
 }
 
-/// An upstream as a server the cross-check or a `dns` provider asks.
-pub fn dns_server(u: &UpstreamDef) -> DnsServer {
+/// An upstream as a server the cross-check or a `dns` provider asks, its trust store resolved to
+/// its certificates.
+pub fn dns_server(m: &Model, u: &UpstreamDef) -> DnsServer {
     let encrypted = u.protocol.is_encrypted();
     DnsServer {
         transport: u.protocol,
         ip: u.ip,
         port: u.port,
         tls_host: if encrypted { u.tls_host.clone() } else { None },
-        trust_store: if encrypted { u.trust_store.clone() } else { None },
+        trust_store: if encrypted {
+            super::trust::pem_of(m, u.trust_store.as_deref())
+        } else {
+            None
+        },
         path: (u.protocol == UpstreamProtocol::Doh)
             .then(|| u.path.clone().unwrap_or_else(|| DEFAULT_DOH_PATH.into())),
     }
@@ -146,7 +155,7 @@ pub fn crosscheck(m: &Model) -> Option<CrosscheckGroup> {
                 u.protocol.is_encrypted().then(|| CrosscheckMember {
                     upstream: u.id.clone(),
                     operator: u.operator.clone().unwrap_or_default(),
-                    server: dns_server(u),
+                    server: dns_server(m, u),
                     identity: Identity::of(u),
                 })
             })
@@ -216,7 +225,7 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
     let servers: Vec<Value> = members
         .iter()
         .map(|u| {
-            let s = dns_server(u);
+            let s = dns_server(m, u);
             let mut v = json!({
                 "upstream": u.id,
                 "transport": u.protocol,
@@ -352,12 +361,14 @@ pub fn refs(m: &Model) -> Refs {
     }
 }
 
-/// Reads what [`refs`] needs (settings, upstreams and groups only).
+/// Reads what [`refs`] needs (settings, upstreams, groups and trust stores only).
 pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     use super::model::EntityKind;
     let mut m = super::store::load_selected(c, Some(EntityKind::Upstream), &Default::default())?;
     m.upstream_groups =
         super::store::load_selected(c, Some(EntityKind::UpstreamGroup), &Default::default())?.upstream_groups;
+    m.trust_stores =
+        super::store::load_selected(c, Some(EntityKind::TrustStore), &Default::default())?.trust_stores;
     Ok(refs(&m))
 }
 

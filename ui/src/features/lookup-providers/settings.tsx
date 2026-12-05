@@ -22,6 +22,8 @@ import { isPlain, keysOf, under } from "@/features/lists/inherit";
 import { MAX_ASKED_MEMBERS, groupTransport, lookupGroupProblem } from "@/features/network/references";
 import { WithSecretPicker } from "@/features/secrets/secret-picker";
 import { GroupPicker } from "@/features/upstreams/group-picker";
+import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
+import { Field } from "@/components/patterns/field";
 import { Setting, SettingsSection, type SettingSpec } from "@/features/lists/settings";
 import { MAX_TTL_S, plainDnsWarning, type LookupModule } from "./data";
 
@@ -35,6 +37,7 @@ export const LOOKUP_LABELS: Record<string, string> = {
   module: "Module",
   category: "Category",
   config: "Connection",
+  trust_store: "Trust store",
   fail_mode: "When it cannot answer in time",
   before_answer_timeout_ms: "Time to wait before answering",
   after_answer_timeout_ms: "Time to wait after answering",
@@ -359,13 +362,30 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
           </>
         )
       }
-      errors={api.errorsIn(["config"])}
+      errors={api.errorsIn(["config", "trust_store"])}
     >
       <ConnectionForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} origin={live ? origin : undefined} suggest={preset === "quad9" || preset === "nextdns" ? preset : null} />
       {api.field("config").error && (
         <p role="alert" className="text-small text-critical-foreground">
           {api.field("config").error}
         </p>
+      )}
+      {/* An HTTP module's requests; a dns provider's servers carry their own trust (their upstreams'). */}
+      {(api.v.module ?? "") !== "" && api.v.module !== "dns" && (
+        <Field
+          {...api.field("trust_store")}
+          label="Trust store"
+          help="The certificate authorities its HTTPS requests trust, on core and on every edge, in place of the public ones. Set here for this provider only: a preset never chooses it."
+        >
+          {(control) => (
+            <TrustStorePicker
+              {...control}
+              value={api.v.trust_store}
+              onChange={(id) => api.set("trust_store", id)}
+              purpose="The certificate authorities this provider's HTTPS requests trust, in place of the public ones."
+            />
+          )}
+        </Field>
       )}
     </FormSection>
   );

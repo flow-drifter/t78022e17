@@ -515,11 +515,12 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     .await;
     // #11: core's resolver is a shared upstream group; the DoH server is its only member.
     for (path, body) in [
+        ("/trust-stores", json!({"id": "test-ca", "name": "Test CA", "pem": trust_store})),
         (
             "/upstreams",
             json!({"id": "test-doh", "name": "Test DoH", "protocol": "doh", "ip": dns.addr.ip(),
                    "port": dns.addr.port(), "tls_host": "resolver.example", "path": "/dns-query",
-                   "trust_store": trust_store, "operator": "test"}),
+                   "trust_store": "test-ca", "operator": "test"}),
         ),
         ("/upstream-groups", json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["test-doh"]})),
     ] {

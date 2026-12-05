@@ -106,6 +106,7 @@ pub fn max_entities(kind: EntityKind) -> usize {
         // own URL takes a provider of its own.
         EntityKind::FeedProvider => 1280,
         EntityKind::LookupProvider => 64,
+        EntityKind::TrustStore => super::trust::MAX_STORES,
         EntityKind::Settings => 1,
     }
 }
@@ -138,6 +139,7 @@ const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Profile,
     EntityKind::Upstream,
     EntityKind::Proxy,
+    EntityKind::TrustStore,
     EntityKind::UpstreamGroup,
     EntityKind::ForwardZone,
     EntityKind::FeedProvider,
@@ -194,7 +196,7 @@ fn size_rules(m: &Model, o: &mut Out) {
                 .map(|g| (format!("g:{}", g.id), super::net_live::stored_of_group(g))),
         )
         .collect();
-    let parts: [&dyn erased::Json; 16] = [
+    let parts: [&dyn erased::Json; 17] = [
         &m.settings,
         &m.edges,
         &m.listeners,
@@ -202,6 +204,7 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.profiles,
         &m.upstreams,
         &m.proxies,
+        &m.trust_stores,
         &m.upstream_groups,
         &m.forward_zones,
         &m.feed_providers,
@@ -291,6 +294,7 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Client
         | EntityKind::Profile
         | EntityKind::Proxy
+        | EntityKind::TrustStore
         | EntityKind::ForwardZone
         | EntityKind::FeedProvider
         | EntityKind::Feed
@@ -329,6 +333,7 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Profile
         | EntityKind::Upstream
         | EntityKind::Proxy
+        | EntityKind::TrustStore
         | EntityKind::UpstreamGroup
         | EntityKind::ForwardZone
         | EntityKind::Feed
@@ -364,6 +369,7 @@ pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
     let shared_changed = before.clients != after.clients
         || before.profiles != after.profiles
         || before.upstreams != after.upstreams
+        || before.trust_stores != after.trust_stores
         || before.upstream_groups != after.upstream_groups
         || before.forward_zones != after.forward_zones
         || before.lookup_providers != after.lookup_providers
@@ -407,6 +413,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     profile_rules(m, &mut o);
     upstream_rules(m, &mut o);
     proxy_rules(m, &mut o);
+    trust_store_rules(m, &mut o);
     group_rules(m, &mut o);
     edge_upstream_rules(m, &mut o);
     zone_rules(m, &mut o);
@@ -474,24 +481,6 @@ fn is_zone_name(s: &str) -> bool {
 /// An interface name as Linux accepts it: 1–15 bytes, no `/`, whitespace or `:`.
 fn is_ifname(s: &str) -> bool {
     !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
-}
-
-/// True when `pem` holds one or more PEM certificates and nothing unparseable (a trust store,
-/// ≤ 64 KiB and at most the [`edge_limits::TRUST_STORE_CERTS`] certificates an edge reads).
-pub fn pem_has_certificate(pem: &str) -> bool {
-    use rustls_pki_types::CertificateDer;
-    use rustls_pki_types::pem::PemObject;
-    if pem.len() > 64 * 1024 {
-        return false;
-    }
-    let mut n = 0usize;
-    for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-        match c {
-            Ok(der) if x509_parser::parse_x509_certificate(der.as_ref()).is_ok() => n += 1,
-            _ => return false,
-        }
-    }
-    (1..=edge_limits::TRUST_STORE_CERTS).contains(&n)
 }
 
 /// A client name must not read as an address range or a MAC: `admitted_sources` mixes all three
@@ -2031,19 +2020,77 @@ fn upstream_rules(m: &Model, o: &mut Out) {
             ),
             _ => {}
         }
-        if let Some(ts) = &u.trust_store
-            && !pem_has_certificate(ts)
-        {
-            o.err(
-                e,
-                id,
-                Some("trust_store"),
-                "bad_trust_store",
-                format!(
-                    "trust_store must be PEM certificates (at most {}, 64 KiB)",
-                    edge_limits::TRUST_STORE_CERTS
-                ),
-            );
+        if let Some(ts) = &u.trust_store {
+            if !u.protocol.is_encrypted() {
+                o.err(
+                    e,
+                    id,
+                    Some("trust_store"),
+                    "trust_store_plain",
+                    "only DoT and DoH upstreams check a certificate: remove the trust store from this udp or tcp upstream".into(),
+                );
+            }
+            trust_store_ref(m, o, e, id, ts);
+        }
+    }
+}
+
+/// A `trust_store` reference to a store that doesn't exist.
+fn trust_store_ref(m: &Model, o: &mut Out, entity: &str, id: &str, store: &str) {
+    if !m.trust_stores.contains_key(store) {
+        // A store is named by its id (certificates pasted here instead aren't quoted back).
+        let message = if is_slug(store) {
+            format!("trust store {store:?} doesn't exist")
+        } else {
+            "trust_store names a trust store by its id; add the certificates under Trust stores".into()
+        };
+        o.err(entity, id, Some("trust_store"), "unknown_trust_store", message);
+    }
+}
+
+/// Each trust store's certificates (`config::trust`): `CERTIFICATE` blocks only, each a root
+/// rustls accepts, within the bounds an edge reads; a warning for one that has expired or expires
+/// within 30 days.
+fn trust_store_rules(m: &Model, o: &mut Out) {
+    let e = "trust_store";
+    let now = crate::util::now().as_second();
+    for (id, t) in &m.trust_stores {
+        check_id(o, e, id);
+        check_name(o, e, id, &t.name);
+        match super::trust::parse(&t.pem) {
+            Err(why) => o.err(e, id, Some("pem"), "bad_trust_store", why),
+            Ok(certs) => {
+                let soon = now.saturating_add(super::trust::EXPIRY_WARNING_DAYS * 86_400);
+                for (i, c) in certs.iter().enumerate() {
+                    if c.not_after <= now {
+                        o.warn(
+                            e,
+                            id,
+                            Some("pem"),
+                            "certificate_expired",
+                            format!(
+                                "certificate {} ({}) expired on {}: servers it vouches for are refused",
+                                i + 1,
+                                c.summary.subject,
+                                c.summary.not_after
+                            ),
+                        );
+                    } else if c.not_after <= soon {
+                        o.warn(
+                            e,
+                            id,
+                            Some("pem"),
+                            "certificate_expiring",
+                            format!(
+                                "certificate {} ({}) expires on {}: add its replacement before then",
+                                i + 1,
+                                c.summary.subject,
+                                c.summary.not_after
+                            ),
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -2079,6 +2126,19 @@ fn proxy_rules(m: &Model, o: &mut Out) {
         }
         if let Some(auth) = &p.authentication {
             check_proxy_auth(m, o, id, p.protocol, auth);
+        }
+        // Only an HTTPS proxy presents a certificate of its own (decision record 0220).
+        if let Some(ts) = &p.trust_store {
+            trust_store_ref(m, o, "proxy", id, ts);
+            if p.protocol != ProxyProtocol::Https {
+                o.err(
+                    "proxy",
+                    id,
+                    Some("trust_store"),
+                    "trust_store_not_https",
+                    "only an HTTPS proxy has a certificate of its own to check: remove the trust store, or make it an HTTPS proxy".into(),
+                );
+            }
         }
     }
     for (id, p) in &m.feed_providers {
@@ -2411,6 +2471,9 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             );
         }
         literal_credential_rule(o, e, id, "config", &p.config);
+        if let Some(ts) = &p.trust_store {
+            trust_store_ref(m, o, e, id, ts);
+        }
         for name in p.secret_refs() {
             match m.secrets.get(&name) {
                 Some(sm) if sm.has_value => {}
@@ -3015,6 +3078,18 @@ fn provider_rules(m: &Model, o: &mut Out) {
             );
         }
         provider_credential_rules(o, id, p);
+        if let Some(ts) = &p.trust_store {
+            trust_store_ref(m, o, e, id, ts);
+            if p.module == picket_lookup::modules::dns::ID {
+                o.err(
+                    e,
+                    id,
+                    Some("trust_store"),
+                    "trust_store_dns",
+                    "a dns provider makes no HTTPS request: its servers carry their own trust (an upstream's trust store, or an inline server's)".into(),
+                );
+            }
+        }
         // The preset it inherits from (#12): one this release builds from its parameters.
         if known && let Err(why) = super::live::preset_layer(&m.modules, &p.module, p.preset.as_ref()) {
             o.err(e, id, Some("preset"), "bad_preset", why);

@@ -34,6 +34,7 @@ pub struct Model {
     pub clients: Vec<ClientDef>,
     pub profiles: BTreeMap<String, ProfileDef>,
     pub proxies: BTreeMap<String, ProxyDef>,
+    pub trust_stores: BTreeMap<String, TrustStoreDef>,
     pub upstreams: BTreeMap<String, UpstreamDef>,
     pub upstream_groups: BTreeMap<String, UpstreamGroupDef>,
     pub forward_zones: BTreeMap<String, ForwardZoneDef>,
@@ -264,6 +265,11 @@ pub struct ProxyDef {
     /// Omit for an unauthenticated proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<ProxyAuth>,
+    /// HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own
+    /// certificate; never for a destination inside its tunnel. Omit for the public roots
+    /// (Mozilla's list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_store: Option<String>,
 }
 
 fn proxy_address<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::net::SocketAddr, D::Error> {
@@ -345,6 +351,22 @@ mod proxy_secret {
     }
 }
 
+/// A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
+/// the only roots for whatever names it (an upstream, a feed provider's downloads, a lookup
+/// provider's HTTPS requests). Trust anchors only: never a key or other secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrustStoreDef {
+    pub id: String,
+    pub name: String,
+    /// `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,
+    /// at most 64 KiB. The CA flag isn't required.
+    pub pem: String,
+    /// Each certificate as parsed: subject, issuer, validity (read-only; ignored on save).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificates: Vec<super::trust::CertificateSummary>,
+}
+
 /// One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an
 /// upstream preset (`preset: {"id", "params"}`, `config::presets`), whose fields apply wherever
 /// the upstream doesn't set its own, as this release builds them. A group that names a group
@@ -365,7 +387,8 @@ pub struct UpstreamDef {
     pub tls_host: Option<String>,
     /// The DoH path, default `/dns-query`.
     pub path: Option<String>,
-    /// PEM text; null = the Mozilla roots.
+    /// DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's
+    /// certificate is checked against; null = the public roots (Mozilla's list).
     pub trust_store: Option<String>,
     /// Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
     /// cross-check resolver independent (core.md §8); edges log it with the answers it gives.
@@ -690,6 +713,12 @@ pub struct FeedProviderDef {
     /// Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// The trust store whose certificates are the only roots for this provider's downloads, through
+    /// its proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own
+    /// certificate is checked against the proxy's trust store). Omit for the public roots
+    /// (Mozilla's list).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_store: Option<String>,
     pub id: String,
     pub name: String,
     pub enabled: bool,
@@ -710,6 +739,7 @@ impl Default for FeedProviderDef {
     fn default() -> Self {
         Self {
             proxy: None,
+            trust_store: None,
             id: String::new(),
             name: String::new(),
             enabled: true,
@@ -1010,6 +1040,11 @@ pub struct LookupProviderDef {
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     pub proxy: DirectConnection,
+    /// HTTP modules (`http_json`): the trust store whose certificates are the only roots for the
+    /// provider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's
+    /// list). Managed: it never inherits from a preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_store: Option<String>,
     pub id: String,
     pub name: String,
     /// The lookup module id (`http_json`, `dns`, …).
@@ -1041,6 +1076,7 @@ impl Default for LookupProviderDef {
     fn default() -> Self {
         Self {
             proxy: DirectConnection,
+            trust_store: None,
             id: String::new(),
             name: String::new(),
             module: String::new(),
@@ -1116,6 +1152,7 @@ pub enum EntityKind {
     Upstream,
     UpstreamGroup,
     Proxy,
+    TrustStore,
     ForwardZone,
     FeedProvider,
     Feed,
@@ -1135,6 +1172,7 @@ impl EntityKind {
             Self::Profile => "profile",
             Self::Upstream => "upstream",
             Self::Proxy => "proxy",
+            Self::TrustStore => "trust_store",
             Self::UpstreamGroup => "upstream_group",
             Self::ForwardZone => "forward_zone",
             Self::FeedProvider => "feed_provider",
@@ -1155,6 +1193,7 @@ impl EntityKind {
             "profile" => Some(Self::Profile),
             "upstream" => Some(Self::Upstream),
             "proxy" => Some(Self::Proxy),
+            "trust_store" => Some(Self::TrustStore),
             "upstream_group" => Some(Self::UpstreamGroup),
             "forward_zone" => Some(Self::ForwardZone),
             "feed_provider" => Some(Self::FeedProvider),
@@ -1180,6 +1219,7 @@ impl EntityKind {
             | Self::Profile
             | Self::Upstream
             | Self::Proxy
+            | Self::TrustStore
             | Self::UpstreamGroup
             | Self::ForwardZone
             | Self::Bundle
@@ -1202,6 +1242,7 @@ impl EntityKind {
             | Self::Profile
             | Self::Upstream
             | Self::Proxy
+            | Self::TrustStore
             | Self::UpstreamGroup
             | Self::ForwardZone
             | Self::Feed
@@ -1222,6 +1263,7 @@ impl Model {
             EntityKind::Profile => self.profiles.len(),
             EntityKind::Upstream => self.upstreams.len(),
             EntityKind::Proxy => self.proxies.len(),
+            EntityKind::TrustStore => self.trust_stores.len(),
             EntityKind::UpstreamGroup => self.upstream_groups.len(),
             EntityKind::ForwardZone => self.forward_zones.len(),
             EntityKind::FeedProvider => self.feed_providers.len(),
@@ -1242,6 +1284,7 @@ impl Model {
             EntityKind::Profile => serde_json::to_value(self.profiles.get(id)?),
             EntityKind::Upstream => serde_json::to_value(self.upstreams.get(id)?),
             EntityKind::Proxy => serde_json::to_value(self.proxies.get(id)?),
+            EntityKind::TrustStore => serde_json::to_value(self.trust_stores.get(id)?),
             EntityKind::UpstreamGroup => serde_json::to_value(self.upstream_groups.get(id)?),
             EntityKind::ForwardZone => serde_json::to_value(self.forward_zones.get(id)?),
             EntityKind::FeedProvider => serde_json::to_value(self.feed_providers.get(id)?),
@@ -1364,6 +1407,7 @@ mod tests {
             EntityKind::Profile,
             EntityKind::Upstream,
             EntityKind::Proxy,
+            EntityKind::TrustStore,
             EntityKind::UpstreamGroup,
             EntityKind::ForwardZone,
             EntityKind::FeedProvider,

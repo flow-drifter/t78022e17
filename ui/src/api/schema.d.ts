@@ -2218,6 +2218,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/trust-stores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List trust stores */
+        get: operations["listTrustStores"];
+        put?: never;
+        /** Create one of the trust stores */
+        post: operations["createTrustStores"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/trust-stores/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one of the trust stores */
+        get: operations["getTrustStores"];
+        /** Replace one of the trust stores */
+        put: operations["putTrustStores"];
+        post?: never;
+        /** Delete one of the trust stores */
+        delete: operations["deleteTrustStores"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/upstream-drafts/resolve": {
         parameters: {
             query?: never;
@@ -3319,6 +3356,19 @@ export interface components {
             stale_ttl_s?: number;
         };
         Category: "security" | "privacy" | "mixed";
+        /** @description One certificate of a store, as the UI shows it. */
+        CertificateSummary: {
+            /** @description Whether the certificate says it is a CA (informational: not required). */
+            ca: boolean;
+            /** @description The issuer's distinguished name (the subject again for a self-signed certificate). */
+            issuer: string;
+            /** @description Valid until (RFC 3339). */
+            not_after: string;
+            /** @description Valid from (RFC 3339). */
+            not_before: string;
+            /** @description The subject's distinguished name. */
+            subject: string;
+        };
         /** @description The reply of `GET metrics`. */
         Chart: {
             /**
@@ -3548,6 +3598,11 @@ export interface components {
             settings?: {
                 [key: string]: unknown;
             };
+            /**
+             * @description Named trust stores (PEM certificates only); upstreams and providers name them by id.
+             * @default []
+             */
+            trust_stores?: components["schemas"]["TrustStoreDef"][];
             /**
              * @description Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and
              *     its overrides.
@@ -4466,7 +4521,7 @@ export interface components {
          * @description The kinds of entity the UI API edits generically.
          * @enum {string}
          */
-        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
         /**
          * @description One entry of the feed's accepted version (storage.md §3 `feed_entries`): as its latest applied
          *     run left it, never an unfinished run's (#185).
@@ -4765,6 +4820,7 @@ export interface components {
              *       "proxies": [],
              *       "secrets": [],
              *       "settings": {},
+             *       "trust_stores": [],
              *       "upstream_groups": [],
              *       "upstreams": []
              *     }
@@ -5037,6 +5093,13 @@ export interface components {
              *     }
              */
             trigger?: components["schemas"]["Trigger"];
+            /**
+             * @description The trust store whose certificates are the only roots for this provider's downloads, through
+             *     its proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own
+             *     certificate is checked against the proxy's trust store). Omit for the public roots
+             *     (Mozilla's list).
+             */
+            trust_store?: string | null;
         };
         /** @description A page of FeedProviderDef items (cursor pagination). */
         FeedProviderDefPage: {
@@ -6513,6 +6576,12 @@ export interface components {
              *     }
              */
             scope?: components["schemas"]["LookupScope"];
+            /**
+             * @description HTTP modules (`http_json`): the trust store whose certificates are the only roots for the
+             *     provider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's
+             *     list). Managed: it never inherits from a preset.
+             */
+            trust_store?: string | null;
         };
         /** @description A page of LookupProviderDef items (cursor pagination). */
         LookupProviderDefPage: {
@@ -7668,6 +7737,12 @@ export interface components {
             protocol?: components["schemas"]["ProxyProtocol"];
             /** @description DNS identity on the HTTPS proxy certificate. Omit to verify the address IP. */
             tls_server_name?: string | null;
+            /**
+             * @description HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own
+             *     certificate; never for a destination inside its tunnel. Omit for the public roots
+             *     (Mozilla's list).
+             */
+            trust_store?: string | null;
         };
         /** @description A page of ProxyDef items (cursor pagination). */
         ProxyDefPage: {
@@ -9557,6 +9632,28 @@ export interface components {
              */
             recent_ids?: string[];
         };
+        /**
+         * @description A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
+         *     the only roots for whatever names it (an upstream, a feed provider's downloads, a lookup
+         *     provider's HTTPS requests). Trust anchors only: never a key or other secret.
+         */
+        TrustStoreDef: {
+            /** @description Each certificate as parsed: subject, issuer, validity (read-only; ignored on save). */
+            certificates?: components["schemas"]["CertificateSummary"][];
+            id: string;
+            name: string;
+            /**
+             * @description `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,
+             *     at most 64 KiB. The CA flag isn't required.
+             */
+            pem: string;
+        };
+        /** @description A page of TrustStoreDef items (cursor pagination). */
+        TrustStoreDefPage: {
+            items: components["schemas"]["TrustStoreDef"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor: string | null;
+        };
         TtlClamp: {
             /**
              * Format: uint32
@@ -9811,7 +9908,8 @@ export interface components {
              */
             tls_host?: string | null;
             /**
-             * @description PEM text; null = the Mozilla roots.
+             * @description DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's
+             *     certificate is checked against; null = the public roots (Mozilla's list).
              * @default null
              */
             trust_store?: string | null;
@@ -10254,7 +10352,7 @@ export interface operations {
                  */
                 from?: string;
                 /** @description An alert kind. */
-                kind?: "dnssec_bogus" | "upstream_disagrees" | "category_answered" | "category_blocked" | "broad_allow" | "upstream_invalid_spike" | "edge_key_mismatch" | "feed_rules_dropped" | "feed_redirect_added" | "ui_auth_failures" | "edge_offline" | "edge_update_failed" | "edge_activation_failed" | "recovery_unavailable" | "edge_listener_rejected" | "edge_listener_failed" | "edge_upstream_down" | "edge_spool_evicting" | "edge_memory_low" | "edge_fw_set_full" | "edge_fw_repairs" | "edge_fw_drift" | "edge_helper_unreachable" | "edge_ssd_unavailable" | "edge_cold_unchecked" | "edge_crash_loop" | "edge_panic" | "edge_redirect_missing" | "edge_unifi_conflict" | "edge_fw_layout_unknown" | "edge_fw_catch_all" | "edge_helper_disabled" | "edge_page_file_refetched" | "edge_tls_version_refused" | "edge_firmware_unsupported" | "edge_firmware_check_failed" | "edge_secrets_unavailable" | "release_invalid" | "feed_provider_down" | "feed_down" | "feed_stale" | "feed_added" | "feed_provider_trigger_down" | "feed_provider_listing_incomplete" | "feed_limit_reached" | "feed_held" | "feed_rebuilt" | "bundle_build_failed" | "bundle_over_budget" | "bundle_cold_share" | "broad_block" | "allow_override" | "bundle_guardrail" | "safety_finding" | "lookup_provider_down" | "lookup_self_test_failed" | "dnssec_unavailable" | "lanca_listener_other_root" | "attribution_mismatch" | "attribution_unavailable" | "wire_mismatch" | "transition_false_block" | "transition_false_allow" | "core_disk_low" | "alert_evidence_full";
+                kind?: "dnssec_bogus" | "upstream_disagrees" | "category_answered" | "category_blocked" | "broad_allow" | "upstream_invalid_spike" | "edge_key_mismatch" | "feed_rules_dropped" | "feed_redirect_added" | "ui_auth_failures" | "edge_offline" | "edge_update_failed" | "edge_activation_failed" | "recovery_unavailable" | "edge_listener_rejected" | "edge_listener_failed" | "edge_upstream_down" | "edge_spool_evicting" | "edge_memory_low" | "edge_fw_set_full" | "edge_fw_repairs" | "edge_fw_drift" | "edge_helper_unreachable" | "edge_ssd_unavailable" | "edge_cold_unchecked" | "edge_crash_loop" | "edge_panic" | "edge_redirect_missing" | "edge_unifi_conflict" | "edge_fw_layout_unknown" | "edge_fw_catch_all" | "edge_helper_disabled" | "edge_page_file_refetched" | "edge_tls_version_refused" | "edge_firmware_unsupported" | "edge_firmware_check_failed" | "edge_secrets_unavailable" | "release_invalid" | "feed_provider_down" | "feed_down" | "feed_stale" | "feed_added" | "feed_provider_trigger_down" | "feed_provider_listing_incomplete" | "feed_limit_reached" | "feed_held" | "feed_rebuilt" | "bundle_build_failed" | "bundle_over_budget" | "bundle_cold_share" | "broad_block" | "allow_override" | "bundle_guardrail" | "safety_finding" | "lookup_provider_down" | "lookup_self_test_failed" | "dnssec_unavailable" | "lanca_listener_other_root" | "trust_store_certificate_expiring" | "trust_store_certificate_expired" | "attribution_mismatch" | "attribution_unavailable" | "wire_mismatch" | "transition_false_block" | "transition_false_allow" | "core_disk_low" | "alert_evidence_full";
                 /** @description Items per page (default 100, 1 to 500; else 400). */
                 limit?: number;
                 /** @description info, warning or critical. */
@@ -15948,7 +16046,7 @@ export interface operations {
                  * @description The entity kind (`bundle`, `profile`, `lookup_provider`, …; `settings` with id
                  *     `settings`).
                  */
-                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
             };
             header?: never;
             path?: never;
@@ -16513,6 +16611,181 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TrialResults"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listTrustStores: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+                /** @description Items per page (default 100, 1 to 500; else 400). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustStoreDefPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    createTrustStores: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustStoreDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getTrustStores: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustStoreDef"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    putTrustStores: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustStoreDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteTrustStores: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
                 };
             };
             401: components["responses"]["Unauthenticated"];

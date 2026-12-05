@@ -39,6 +39,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/profiles/$profileId/devices": "/profiles/kids/devices",
     "/profiles/$profileId/trials/$bundleId": "/profiles/default/trials/block-social-trial",
     "/queries/$recordId": "/queries/" + encodeURIComponent(record),
+    "/trust-stores/$storeId": "/trust-stores/home-ca",
     "/upstream-groups/$groupId": "/upstream-groups/cloudflare",
     "/upstreams/$upstreamId": "/upstreams/quad9-ecs",
   };

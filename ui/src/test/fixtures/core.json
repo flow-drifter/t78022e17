@@ -2734,6 +2734,10 @@
   "items": [],
   "next_cursor": null
  },
+ "/trust-stores": {
+  "items": [],
+  "next_cursor": null
+ },
  "/secrets": {
   "items": [],
   "next_cursor": null

@@ -2269,6 +2269,39 @@
           }
         ]
       },
+      "CertificateSummary": {
+        "description": "One certificate of a store, as the UI shows it.",
+        "properties": {
+          "ca": {
+            "description": "Whether the certificate says it is a CA (informational: not required).",
+            "type": "boolean"
+          },
+          "issuer": {
+            "description": "The issuer's distinguished name (the subject again for a self-signed certificate).",
+            "type": "string"
+          },
+          "not_after": {
+            "description": "Valid until (RFC 3339).",
+            "type": "string"
+          },
+          "not_before": {
+            "description": "Valid from (RFC 3339).",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The subject's distinguished name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "issuer",
+          "not_before",
+          "not_after",
+          "ca"
+        ],
+        "type": "object"
+      },
       "Chart": {
         "description": "The reply of `GET metrics`.",
         "properties": {
@@ -2818,6 +2851,14 @@
             "default": {},
             "description": "The stored settings rows, by key (a key left out has its default).",
             "type": "object"
+          },
+          "trust_stores": {
+            "default": [],
+            "description": "Named trust stores (PEM certificates only); upstreams and providers name them by id.",
+            "items": {
+              "$ref": "#/components/schemas/TrustStoreDef"
+            },
+            "type": "array"
           },
           "upstream_group_intents": {
             "additionalProperties": true,
@@ -4749,6 +4790,7 @@
           "upstream",
           "upstream_group",
           "proxy",
+          "trust_store",
           "forward_zone",
           "feed_provider",
           "feed",
@@ -5495,6 +5537,7 @@
               "proxies": [],
               "secrets": [],
               "settings": {},
+              "trust_stores": [],
               "upstream_groups": [],
               "upstreams": []
             }
@@ -5954,6 +5997,13 @@
               "kind": "dynamic",
               "min_interval": "2m"
             }
+          },
+          "trust_store": {
+            "description": "The trust store whose certificates are the only roots for this provider's downloads, through\nits proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own\ncertificate is checked against the proxy's trust store). Omit for the public roots\n(Mozilla's list).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -9314,6 +9364,13 @@
                 "CNAME"
               ]
             }
+          },
+          "trust_store": {
+            "description": "HTTP modules (`http_json`): the trust store whose certificates are the only roots for the\nprovider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's\nlist). Managed: it never inherits from a preset.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -13596,6 +13653,13 @@
           },
           "tls_server_name": {
             "description": "DNS identity on the HTTPS proxy certificate. Omit to verify the address IP.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trust_store": {
+            "description": "HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own\ncertificate; never for a destination inside its tunnel. Omit for the public roots\n(Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -18608,6 +18672,58 @@
         },
         "type": "object"
       },
+      "TrustStoreDef": {
+        "additionalProperties": false,
+        "description": "A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are\nthe only roots for whatever names it (an upstream, a feed provider's downloads, a lookup\nprovider's HTTPS requests). Trust anchors only: never a key or other secret.",
+        "properties": {
+          "certificates": {
+            "description": "Each certificate as parsed: subject, issuer, validity (read-only; ignored on save).",
+            "items": {
+              "$ref": "#/components/schemas/CertificateSummary"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pem": {
+            "description": "`-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,\nat most 64 KiB. The CA flag isn't required.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "pem"
+        ],
+        "type": "object"
+      },
+      "TrustStoreDefPage": {
+        "description": "A page of TrustStoreDef items (cursor pagination).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TrustStoreDef"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
       "TtlClamp": {
         "properties": {
           "max": {
@@ -19136,7 +19252,7 @@
           },
           "trust_store": {
             "default": null,
-            "description": "PEM text; null = the Mozilla roots.",
+            "description": "DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's\ncertificate is checked against; null = the public roots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -20111,6 +20227,8 @@
                 "lookup_self_test_failed",
                 "dnssec_unavailable",
                 "lanca_listener_other_root",
+                "trust_store_certificate_expiring",
+                "trust_store_certificate_expired",
                 "attribution_mismatch",
                 "attribution_unavailable",
                 "wire_mismatch",
@@ -29387,6 +29505,7 @@
                 "upstream",
                 "upstream_group",
                 "proxy",
+                "trust_store",
                 "forward_zone",
                 "feed_provider",
                 "feed",
@@ -30256,6 +30375,283 @@
         "summary": "A trial bundle's would-blocks in one profile over a window",
         "tags": [
           "logs"
+        ]
+      }
+    },
+    "/api/ui/v1/trust-stores": {
+      "get": {
+        "operationId": "listTrustStores",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustStoreDefPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      },
+      "post": {
+        "operationId": "createTrustStores",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrustStoreDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Create one of the trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      }
+    },
+    "/api/ui/v1/trust-stores/{id}": {
+      "delete": {
+        "operationId": "deleteTrustStores",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Delete one of the trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      },
+      "get": {
+        "operationId": "getTrustStores",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustStoreDef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get one of the trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      },
+      "put": {
+        "operationId": "putTrustStores",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrustStoreDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Replace one of the trust stores",
+        "tags": [
+          "trust-stores"
         ]
       }
     },

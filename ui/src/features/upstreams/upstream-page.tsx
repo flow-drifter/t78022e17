@@ -18,7 +18,6 @@ import { QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { StaleEntity } from "@/api/errors";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
 import type { ResolvedView, UpstreamDef } from "@/api/types";
@@ -32,8 +31,10 @@ import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
 import { consumersFrom, groupUsers, isPlainUpstream, upstreamUsers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
-import { OWNED_SEP, getUpstreamResolved, ownerOf, resolveUpstreamDraft, useDraftView, useUpstreamPresets, useUpstreamResolved } from "./data";
 import { PresetLink } from "@/features/presets/preset-link";
+import { PUBLIC_ROOTS } from "@/features/trust-stores/certificates";
+import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
+import { OWNED_SEP, getUpstreamResolved, ownerOf, resolveUpstreamDraft, useDraftView, useUpstreamPresets, useUpstreamResolved } from "./data";
 
 /** The key an upstream's change is followed under (features/rollout/follow.ts). */
 export const upstreamFollowKey = (id: string) => `upstream:${id}`;
@@ -43,8 +44,8 @@ export const UPSTREAMS_FOLLOW = "upstreams:list";
 type Protocol = NonNullable<UpstreamDef["protocol"]>;
 
 /** The fields an upstream inherits (from Picket's defaults or its preset) and can set itself. */
-type Live = "protocol" | "ip" | "port" | "tls_host" | "path" | "operator" | "block_page_ips";
-const LIVE: readonly Live[] = ["protocol", "ip", "port", "tls_host", "path", "operator", "block_page_ips"];
+type Live = "protocol" | "ip" | "port" | "tls_host" | "path" | "operator" | "block_page_ips" | "trust_store";
+const LIVE: readonly Live[] = ["protocol", "ip", "port", "tls_host", "path", "operator", "block_page_ips", "trust_store"];
 
 /** What the form edits. The fields set here are kept as typed (the port as text, so a half-typed one is still a draft); the others inherit. */
 interface UpstreamValues {
@@ -52,7 +53,6 @@ interface UpstreamValues {
   name: string;
   preset: PresetRef | null;
   own: Partial<Record<Live, string | string[]>>;
-  trust_store: string;
 }
 
 const LABELS: Record<string, string> = {
@@ -66,7 +66,7 @@ const LABELS: Record<string, string> = {
   path: "DNS-over-HTTPS path",
   operator: "Operator",
   block_page_ips: "Block page addresses",
-  trust_store: "Certificate authorities to trust",
+  trust_store: "Trust store",
 };
 
 /** The port a protocol is usually served on. */
@@ -86,6 +86,7 @@ function textOf(k: Live, v: unknown): string | string[] {
 function sayField(k: Live, v: unknown): string {
   if (k === "protocol") return label(UPSTREAM_PROTOCOL, typeof v === "string" ? v : "");
   if (k === "block_page_ips") return Array.isArray(v) && v.length > 0 ? v.join(", ") : "none";
+  if (k === "trust_store") return typeof v === "string" && v !== "" ? v : PUBLIC_ROOTS;
   if (v === null || v === undefined || v === "" || (k === "ip" && v === "0.0.0.0")) return "none";
   return typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v);
 }
@@ -100,11 +101,10 @@ function valuesOf(view: ResolvedView | undefined): UpstreamValues {
     name: typeof stored.name === "string" ? stored.name : "",
     preset: presetRefOf(stored),
     own,
-    trust_store: typeof stored.trust_store === "string" ? stored.trust_store : "",
   };
 }
 
-const START: UpstreamValues = { id: "", name: "", preset: null, own: {}, trust_store: "" };
+const START: UpstreamValues = { id: "", name: "", preset: null, own: {} };
 
 /** The values in effect: what is set here over what the view says is inherited, as the controls hold them. */
 function shownOf(v: UpstreamValues, view: ResolvedView | undefined) {
@@ -117,6 +117,7 @@ function shownOf(v: UpstreamValues, view: ResolvedView | undefined) {
     tls_host: text("tls_host"),
     path: text("path"),
     operator: text("operator"),
+    trust_store: text("trust_store"),
     block_page_ips: textOf("block_page_ips", f.value("block_page_ips")) as string[],
   };
 }
@@ -151,7 +152,7 @@ function validate(v: UpstreamValues, view: ResolvedView | undefined, isNew: bool
  * What a save sends (decision record 0220): the managed fields (id, name, preset) and each field
  * set here, in core's types. A value that does not apply to the protocol is not sent, or is sent
  * as none where the preset gives one (core refuses a TLS name on plain DNS, a path on anything but
- * DoH).
+ * DoH, a trust store on anything but DoT and DoH).
  */
 function bodyOf(v: UpstreamValues, view: ResolvedView | undefined): Record<string, unknown> {
   const s = shownOf(v, view);
@@ -166,11 +167,13 @@ function bodyOf(v: UpstreamValues, view: ResolvedView | undefined): Record<strin
     else if (k === "tls_host") body.tls_host = encrypted ? s.tls_host.trim() || null : null;
     else if (k === "path") body.path = s.protocol === "doh" ? s.path.trim() || null : null;
     else if (k === "operator") body.operator = s.operator.trim() || null;
+    // A trust store's id; null is the public roots.
+    else if (k === "trust_store") body.trust_store = encrypted ? s.trust_store || null : null;
     else body.block_page_ips = s.block_page_ips.map((x) => x.trim()).filter(Boolean);
   }
   if (!encrypted && inherited.tls_host != null && !("tls_host" in body)) body.tls_host = null;
   if (s.protocol !== "doh" && inherited.path != null && !("path" in body)) body.path = null;
-  if (encrypted && v.trust_store.trim() !== "") body.trust_store = v.trust_store;
+  if (!encrypted && inherited.trust_store != null && !("trust_store" in body)) body.trust_store = null;
   return body;
 }
 
@@ -200,8 +203,8 @@ function Impact({ protocol, saved }: { protocol: Protocol; saved: UpstreamDef | 
   );
 }
 
-/** The fields a preset change can change, for its preview. */
-const PRESET_FIELDS: PresetField[] = LIVE.map((k) => ({ path: k, label: LABELS[k] ?? k, say: (v: unknown) => sayField(k, v) }));
+/** The fields a preset change can change, for its preview: a preset never chooses the trust store. */
+const PRESET_FIELDS: PresetField[] = LIVE.filter((k) => k !== "trust_store").map((k) => ({ path: k, label: LABELS[k] ?? k, say: (v: unknown) => sayField(k, v) }));
 
 /** "Start from": a preset with its parameters, or none (every field typed here). For a new upstream. */
 function StartFrom({ presets, value, onChange, error }: { presets: PresetInfo[]; value: PresetRef | null; onChange: (p: PresetRef | null) => void; error: { id: string; error: string | null } }) {
@@ -350,7 +353,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
     },
   });
   const presetName = presetOfView(source);
-  const setLabels = [...LIVE.filter((k) => live.isSet(k)).map((k) => LABELS[k] ?? k), ...(encrypted && v.trust_store.trim() !== "" ? [LABELS.trust_store ?? "Certificate authorities to trust"] : [])];
+  const setLabels = LIVE.filter((k) => live.isSet(k)).map((k) => LABELS[k] ?? k);
   return (
     <>
       {saved && view && (
@@ -386,7 +389,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
         </FormSection>
         <FormSection
           title="Endpoint"
-          tally={live.tally(LIVE.filter((k) => k !== "block_page_ips" && (k !== "tls_host" || encrypted) && (k !== "path" || shown.protocol === "doh")))}
+          tally={live.tally(LIVE.filter((k) => k !== "block_page_ips" && k !== "trust_store" && (k !== "tls_host" || encrypted) && (k !== "path" || shown.protocol === "doh")))}
           description={
             presetName ? (
               <>
@@ -472,16 +475,29 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
           </SettingField>
         </FormSection>
         <When applies={encrypted}>
-          <FormSection title="Advanced" advanced description="Which certificate authorities the edge accepts for this upstream." notes={v.trust_store.trim() !== "" ? [{ label: "Certificate authorities to trust", value: "set here" }] : []} errors={form.field("trust_store").error ? 1 : 0}>
+          <FormSection
+            title="Advanced"
+            advanced
+            inherits
+            tally={live.tally(["trust_store"])}
+            description="Which certificate authorities the edge accepts for this upstream."
+            notes={live.isSet("trust_store") ? [{ label: "Trust store", value: sayField("trust_store", shown.trust_store) }] : []}
+            errors={form.field("trust_store").error ? 1 : 0}
+          >
             <SettingField
-              label="Certificate authorities to trust"
-              help="PEM certificates. Set this only for a resolver whose certificate comes from your own authority."
-              provenance={v.trust_store.trim() === "" ? { source: "default" } : { source: "override", inherited: "the public certificate authorities" }}
-              onReset={() => form.set("trust_store", "")}
-              effective={v.trust_store.trim() === "" ? "The public certificate authorities (Mozilla's list) are trusted." : undefined}
-              {...form.field("trust_store")}
+              {...fieldProps("trust_store")}
+              label="Trust store"
+              help="The certificate authorities that vouch for this resolver's certificate. Choose a trust store only for a resolver whose certificate comes from your own authority: its certificates are then the only ones trusted."
+              effective={shown.trust_store === "" ? `${PUBLIC_ROOTS} are trusted.` : undefined}
             >
-              {(control) => <Textarea {...control} value={v.trust_store} onChange={(e) => form.set("trust_store", e.target.value)} rows={5} spellCheck={false} placeholder="-----BEGIN CERTIFICATE-----" className="font-mono text-small" />}
+              {(control) => (
+                <TrustStorePicker
+                  {...control}
+                  value={shown.trust_store || null}
+                  onChange={(id) => setText("trust_store", id ?? "")}
+                  purpose="The certificate authorities whose certificates the edges accept for this resolver, in place of the public ones."
+                />
+              )}
             </SettingField>
           </FormSection>
         </When>
@@ -506,11 +522,12 @@ function OwnedUpstream({ view, owner }: { view: ResolvedView; owner: string }) {
   const row = (k: Live): [React.ReactNode, React.ReactNode] => [
     LABELS[k],
     <span key={k} className="flex flex-wrap items-baseline gap-x-2">
-      {k === "protocol" || k === "operator" ? <SafeText>{shown(k)}</SafeText> : <Mono>{shown(k)}</Mono>}
+      {k === "protocol" || k === "operator" || k === "trust_store" ? <SafeText>{shown(k)}</SafeText> : <Mono>{shown(k)}</Mono>}
       <ProvenanceTag provenance={live.prov(k, (x) => sayField(k, x))} />
     </span>,
   ];
-  const rows = LIVE.filter((k) => (k !== "path" || eff.protocol === "doh") && (k !== "tls_host" || eff.tls_host)).map(row);
+  const encrypted = eff.protocol === "dot" || eff.protocol === "doh";
+  const rows = LIVE.filter((k) => (k !== "path" || eff.protocol === "doh") && (k !== "tls_host" || eff.tls_host) && (k !== "trust_store" || encrypted)).map(row);
   return (
     <>
       <section role="note" aria-label="Member of a group" className="flex gap-3 rounded-lg border border-primary/40 bg-accent/40 p-3 text-body" data-slot="owned-banner">

@@ -6,6 +6,21 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Named trust stores — #11 (decision record 0220)
+
+An upstream's trust store is a reference to a named store chosen with a picker, no longer PEM
+typed into the upstream's form; feed providers, HTTP lookup providers and HTTPS proxies choose one
+the same way. No test targeted the upstream's PEM textarea. `features/alerts/kinds.test.ts` › all
+kinds of core's API document have a label now counts 67: core added
+`trust_store_certificate_expiring` and `trust_store_certificate_expired` (labels in `lib/terms.ts`,
+words in `features/attention`, the catalogue captured in `test/fixtures/alert-kinds.json`). New:
+`features/trust-stores/trust-stores.test.tsx` (the list, a store's pages, the refused delete, the
+picker on an upstream, a feed provider, an HTTP lookup provider and an HTTPS proxy). A lookup
+provider's intent leaves out a managed field that is empty (`features/lists/inherit.ts`
+`intentOf`): `preset: null` still detaches, and no trust store is sent as no key. Merged with
+upstreams' live defaults: an upstream's trust store is one of its overrides (core's `net_live`),
+with its source and Reset like the endpoint's fields; the picker test on an upstream also resets it.
+
 ## Upstreams' and groups' live defaults, group-only `dns` servers, Presets — #11, #12 (decision record 0220)
 
 Upstreams and groups store their intent and inherit from presets; a `dns` lookup provider's

@@ -3,7 +3,7 @@
 // offline edge), a key waiting for approval, edge conditions and history, and a LAN CA whose
 // zones can be changed. It wraps the rest of the demo's API (`inner`): what it does not answer
 // itself it passes on, and it adds what the edges report to the edge reads.
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 import { NetStore, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
@@ -39,6 +39,8 @@ interface Network {
   requests: Record<string, Rec[]>;
   /** Upstreams and groups as core keeps them (#12): intents, read back resolved, with each group's members built from its preset. */
   net: NetStore;
+  /** Trust stores (#11): the certificates each holds, as core reads them. */
+  trustStores: Rec[];
 }
 
 /**
@@ -102,9 +104,53 @@ function network(s: DemoState): Network {
     webNames: ["picket.home.arpa"],
     requests: {},
     net: demoNet(),
+    trustStores: [
+      // A stand-in for a home CA (the demo signs nothing): its summary is what core would read.
+      {
+        id: "home-ca",
+        name: "Home CA",
+        pem: makeRoot(["home.arpa"], now, 9).pem,
+        certificates: [
+          { subject: "CN=Home CA, O=Example household", issuer: "CN=Home CA, O=Example household", not_before: iso(now - 300 * 24 * HOUR), not_after: iso(now + 18 * 24 * HOUR), ca: true },
+          { subject: "CN=Home CA 2027, O=Example household", issuer: "CN=Home CA 2027, O=Example household", not_before: iso(now - 2 * 24 * HOUR), not_after: iso(now + 700 * 24 * HOUR), ca: true },
+        ],
+      },
+    ],
   };
   states.set(s, n);
   return n;
+}
+
+/**
+ * A trust store's certificates as core reads them (config/trust.rs): CERTIFICATE blocks only,
+ * each one X.509; null with core's refusal otherwise. The demo parses with Node's own reader.
+ */
+function readCertificates(pem: string): { certificates: Rec[] } | { refusal: string } {
+  const blocks: string[] = [];
+  let open: string[] | null = null;
+  for (const raw of pem.split("\n")) {
+    const line = raw.trim();
+    if (open === null) {
+      if (line === "") continue;
+      const label = /^-----BEGIN (.*)-----$/.exec(line)?.[1];
+      if (label !== "CERTIFICATE") return { refusal: label ? `a ${label} block; a trust store holds CERTIFICATE blocks only (never a key)` : "text outside a certificate block" };
+      open = [];
+    } else if (line === "-----END CERTIFICATE-----") {
+      blocks.push(`-----BEGIN CERTIFICATE-----\n${open.join("\n")}\n-----END CERTIFICATE-----\n`);
+      open = null;
+    } else open.push(line);
+  }
+  if (open !== null || blocks.length === 0) return { refusal: "no complete certificate" };
+  try {
+    return {
+      certificates: blocks.map((b) => {
+        const c = new X509Certificate(b);
+        return { subject: c.subject.replace(/\n/g, ", "), issuer: c.issuer.replace(/\n/g, ", "), not_before: new Date(c.validFrom).toISOString(), not_after: new Date(c.validTo).toISOString(), ca: c.ca };
+      }),
+    };
+  } catch {
+    return { refusal: "a block that isn't an X.509 certificate" };
+  }
 }
 
 const underZones = (name: string, zones: string[]) => zones.some((z) => name === z || name.endsWith(`.${z}`));
@@ -367,6 +413,11 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (seg[0] === "upstream-groups" && seg.length === 2) return n.net.group(seg[1]) ? ok(n.net.group(seg[1])) : refuse(404, "not_found", "no such upstream group");
       if (seg[0] === "upstreams" && seg[2] === "resolved") return n.net.upstreamView(seg[1]) ? ok(n.net.upstreamView(seg[1])) : refuse(404, "not_found", "no such upstream");
       if (seg[0] === "upstream-groups" && seg[2] === "resolved") return n.net.groupView(seg[1]) ? ok(n.net.groupView(seg[1])) : refuse(404, "not_found", "no such upstream group");
+      if (path === "/trust-stores") return ok(page(n.trustStores));
+      if (seg[0] === "trust-stores" && seg.length === 2) {
+        const t = n.trustStores.find((x) => x.id === seg[1]);
+        return t ? ok(t) : refuse(404, "not_found", "no such trust store");
+      }
       // One forward zone: from the captured collection (core's fixtures hold the list).
       if (seg[0] === "forward-zones" && seg.length === 2) {
         const all = (s.fixtures[`/${seg[0]}`] as { items: { id?: string }[] } | undefined)?.items ?? [];
@@ -390,6 +441,33 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
     // A draft upstream's or group's view (#12): its overrides applied over its preset, as core does.
     if (method === "POST" && path === "/upstream-drafts/resolve") return ok(viewOf("upstream", body));
     if (method === "POST" && path === "/upstream-group-drafts/resolve") return ok(viewOf("group", body));
+
+    // Trust stores: created, edited and deleted as core does, refused where core refuses.
+    if (seg[0] === "trust-stores") {
+      const def = (body ?? {}) as Rec;
+      // Upstreams from the store (their effective trust store); providers from the captured collections.
+      const users = (id: string) => [
+        ...n.net.allUpstreams().filter((x) => x.trust_store === id),
+        ...["/feed-providers", "/lookup-providers"].flatMap((p) => ((s.fixtures[p] as { items?: Rec[] } | undefined)?.items ?? []).filter((x) => x.trust_store === id)),
+      ];
+      if (method === "DELETE" && seg.length === 2) {
+        const i = n.trustStores.findIndex((x) => x.id === seg[1]);
+        if (i < 0) return refuse(404, "not_found", "no such trust store");
+        if (users(seg[1]).length > 0) return refuse(409, "conflict", `trust store "${seg[1]}" is used: choose another trust store there first`);
+        n.trustStores.splice(i, 1);
+        return ok({ id: seg[1], entity: null, warnings: [] });
+      }
+      if ((method === "POST" && seg.length === 1) || (method === "PUT" && seg.length === 2)) {
+        const id = seg[1] ?? String(def.id ?? "");
+        if (method === "POST" && n.trustStores.some((x) => x.id === id)) return refuse(409, "conflict", `trust store "${id}" already exists`);
+        if (method === "PUT" && !n.trustStores.some((x) => x.id === id)) return refuse(404, "not_found", "no such trust store");
+        const read = readCertificates(String(def.pem ?? ""));
+        if ("refusal" in read) return refuse(422, "validation", "the change was refused", [{ severity: "error", entity: "trust_store", id, field: "pem", code: "bad_trust_store", message: read.refusal }]);
+        const saved = { id, name: String(def.name ?? id), pem: String(def.pem), certificates: read.certificates };
+        n.trustStores = [...n.trustStores.filter((x) => x.id !== id), saved].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        return { status: method === "POST" ? 201 : 200, body: { id, entity: saved, warnings: [] } };
+      }
+    }
 
     // A zones change: a new root, as core makes one, refused as core refuses.
     const patch = body as { lanca?: { zones?: string[]; rotate_from?: string } } | undefined;

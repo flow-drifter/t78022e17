@@ -175,11 +175,14 @@ pub struct EdgeConnections {
 impl EdgeConnections {
     pub fn factory(self: &Arc<Self>) -> ConnectionFactory {
         let me = Arc::clone(self);
-        Arc::new(move |provider: &str| {
+        Arc::new(move |spec: &ProviderSpec| {
+            let provider = spec.id.as_str();
             // Cheap until used: the HTTP client builds its TLS configuration for its first
-            // connection, the DNS client a transport per server it queries (#44).
-            let http = Arc::new(super::http_client::EdgeHttpClient::new(
+            // connection, the DNS client a transport per server it queries (#44). Its roots are
+            // the provider's trust store alone when it names one; a new store is a new client.
+            let http = Arc::new(super::http_client::EdgeHttpClient::with_trust_store(
                 Arc::clone(&me.names),
+                spec.trust_store.as_deref().map(Arc::from),
                 me.http_roots.clone(),
             ));
             let mut made = me.http.lock().unwrap_or_else(|p| p.into_inner());

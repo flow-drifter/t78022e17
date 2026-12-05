@@ -34,12 +34,17 @@ pub fn roots(trust_store: Option<&str>) -> Result<RootCertStore> {
     Ok(store)
 }
 
-/// A client config for lookup providers' HTTPS APIs: the Mozilla roots plus `extra` (PEM; tests
-/// add a local CA), TLS 1.2 and 1.3, ALPN `alpn`.
-pub fn web_client_config(extra: Option<&str>, alpn: &[&[u8]]) -> Result<Arc<ClientConfig>> {
+/// A client config for lookup providers' HTTPS APIs, TLS 1.2 and 1.3, ALPN `alpn`: the
+/// provider's `trust_store` alone (PEM, its only roots), or the Mozilla roots plus `extra` (PEM;
+/// tests add a local CA).
+pub fn web_client_config(
+    trust_store: Option<&str>,
+    extra: Option<&str>,
+    alpn: &[&[u8]],
+) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut store = roots(None)?;
-    if let Some(pem) = extra {
+    let mut store = roots(trust_store)?;
+    if let (None, Some(pem)) = (trust_store, extra) {
         for c in CertificateDer::pem_slice_iter(pem.as_bytes()).take(MAX_TRUST_CERTS) {
             store
                 .add(c.map_err(|e| anyhow!("extra roots: {e}"))?)

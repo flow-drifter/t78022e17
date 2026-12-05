@@ -510,7 +510,8 @@ pub struct Upstream {
     /// DoH path, default `/dns-query` ([`is_doh_path`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// PEM text; `None` = the Mozilla roots.
+    /// PEM certificates, the only roots its certificate is checked against (core resolves the
+    /// upstream's trust store to them); `None` = the Mozilla roots.
     pub trust_store: Option<String>,
     /// Who runs it (`cloudflare`, `quad9`, …), as core holds it: the edge logs it with each
     /// answer the upstream gave, so core's cross-check knows who answered as the edge saw it
@@ -829,6 +830,10 @@ pub struct LookupProviderConfig {
     /// the manifest names.
     pub config: serde_json::Value,
     pub cache_generation: String,
+    /// PEM certificates, the only roots for the provider's HTTPS requests (core resolves the
+    /// provider's trust store to them); `None` = the Mozilla roots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_store: Option<String>,
     #[serde(flatten)]
     pub settings: LookupSettings,
 }
