@@ -1120,7 +1120,6 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
         json!({
             "id": "f_ip",
             "name": "f_ip",
-            "kind": "manual",
             "safety_check_against": ["ref-mix", "ref-pat"]
         }),
     )
@@ -1132,7 +1131,6 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
         json!({
             "id": "f_plain_ip",
             "name": "f_plain_ip",
-            "kind": "manual",
             "format": "plain",
             "safety_check_against": ["ref-mix", "ref-pat"]
         }),

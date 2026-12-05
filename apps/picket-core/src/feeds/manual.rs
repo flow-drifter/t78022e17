@@ -139,8 +139,8 @@ pub(crate) async fn check_manual(
     }
 }
 
-/// The run of a manual feed's current file, when no run has read it yet (a save, a start, a
-/// restore; feeds.md §1). The caller marked the feed busy; it is freed unless the run went to
+/// The run of a manual feed's current file, when no run has read it yet (a save or a start;
+/// feeds.md §1). The caller marked the feed busy; it is freed unless the run went to
 /// the heavy lane.
 pub async fn run(state: SharedState, feed: String) {
     match run_inner(&state, &feed).await {

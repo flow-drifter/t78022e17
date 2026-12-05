@@ -21,17 +21,18 @@ export function at(v: unknown, path: string): unknown {
   return cur;
 }
 
-export function overlay(base: unknown, over: unknown): unknown {
+/** `over` on `base` by core's rules; an object at a path of `leaves` (a declared leaf) is replaced whole. */
+export function overlay(base: unknown, over: unknown, leaves: readonly string[] = [], prefix = ""): unknown {
   if (over === undefined) return base === undefined ? base : structuredClone(base);
-  if (!isPlain(base) || !isPlain(over)) return structuredClone(over);
+  if (!isPlain(base) || !isPlain(over) || (prefix && leaves.includes(prefix))) return structuredClone(over);
   const out: Rec = structuredClone(base);
-  for (const [k, x] of Object.entries(over)) if (!FORBIDDEN.has(k)) out[k] = overlay(out[k], x);
+  for (const [k, x] of Object.entries(over)) if (!FORBIDDEN.has(k)) out[k] = overlay(out[k], x, leaves, prefix ? `${prefix}.${segment(k)}` : segment(k));
   return out;
 }
 
-export function leafPaths(v: unknown, prefix = ""): string[] {
-  if (!(isPlain(v) && Object.keys(v).length > 0)) return prefix ? [prefix] : [];
-  return Object.entries(v).flatMap(([k, x]) => leafPaths(x, prefix ? `${prefix}.${segment(k)}` : segment(k)));
+export function leafPaths(v: unknown, prefix = "", leaves: readonly string[] = []): string[] {
+  if (!(isPlain(v) && Object.keys(v).length > 0) || (prefix && leaves.includes(prefix))) return prefix ? [prefix] : [];
+  return Object.entries(v).flatMap(([k, x]) => leafPaths(x, prefix ? `${prefix}.${segment(k)}` : segment(k), leaves));
 }
 
 export interface Prov {
@@ -83,12 +84,12 @@ function overrideProv(inherited: Rec, path: string, presetId: string | null): Pr
 }
 
 /** The layers resolved: what is inherited (defaults, then the preset), what is in effect, and each leaf's provenance. */
-export function resolveLayers(defaults: unknown, preset: { id: string; layer: unknown } | null, stored: unknown): { inherited: Rec; effective: Rec; provenance: Record<string, Prov> } {
+export function resolveLayers(defaults: unknown, preset: { id: string; layer: unknown } | null, stored: unknown, leaves: readonly string[] = []): { inherited: Rec; effective: Rec; provenance: Record<string, Prov> } {
   const presetLayer = preset?.layer ?? {};
-  const inherited = overlay(defaults, presetLayer) as Rec;
-  const effective = overlay(inherited, stored) as Rec;
+  const inherited = overlay(defaults, presetLayer, leaves) as Rec;
+  const effective = overlay(inherited, stored, leaves) as Rec;
   const provenance: Record<string, Prov> = {};
-  for (const p of leafPaths(effective)) {
+  for (const p of leafPaths(effective, "", leaves)) {
     // The preset that gives this leaf, if one does.
     const presetId = preset && covers(presetLayer, p) ? preset.id : null;
     if (covers(stored, p)) provenance[p] = overrideProv(inherited, p, presetId);

@@ -124,7 +124,7 @@ describe("a recovery", () => {
         path: "/instance/recovery",
         status: 202,
         body: () => {
-          state = view(null, [op({ phase: "rejected", error: "the backup's core.db has schema version 26; this picket-core restores version 27 only", finished_at: "2026-11-24T12:00:02.000000Z" })]);
+          state = view(null, [op({ phase: "rejected", error: "the backup's core.db has schema version 27; this picket-core restores version 28 only", finished_at: "2026-11-24T12:00:02.000000Z" })]);
           return op({});
         },
       },
@@ -132,7 +132,7 @@ describe("a recovery", () => {
     renderApp("/settings?tab=export");
     await chooseAndConfirm(user, backupFile());
     expect(await screen.findByText("The backup was refused. Nothing changed.", undefined, T)).toBeInTheDocument();
-    expect(screen.getByText(/schema version 26/)).toBeInTheDocument();
+    expect(screen.getByText(/schema version 27/)).toBeInTheDocument();
     // Its end is the last thing read: nothing is read again every second once it ended.
     const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/instance/recovery").length;
     const n = reads();

@@ -3,6 +3,7 @@
 
 pub mod applies;
 pub mod credentials;
+pub mod feed_live;
 pub mod journal;
 pub mod layers;
 pub mod live;

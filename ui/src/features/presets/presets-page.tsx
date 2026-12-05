@@ -368,6 +368,8 @@ function FeedPresets() {
             const feedId = typeof feed?.id === "string" ? feed.id : null;
             // Core says whether it is installed: an id alone may name something else by now.
             const installedProvider = p.installed && providerId ? providers.data?.find((x) => x.id === providerId) : undefined;
+            // Every provider that inherits from it (#70: `preset` names it), the installed one included.
+            const inheriting = (providers.data ?? []).filter((x) => x.id !== installedProvider?.id && isPlain(x.preset) && x.preset.id === p.id);
             const installedFeed = p.installed && feedId ? feeds.data?.find((x) => x.id === feedId) : undefined;
             return (
               <Entry key={p.id} kind="feed" id={p.id} title={p.title}>
@@ -390,7 +392,11 @@ function FeedPresets() {
                             In the bundle <Mono>{p.bundle}</Mono>
                           </li>
                         )}
-                        <li className="text-muted-foreground">Installed once: its settings are copied, not inherited.</li>
+                        <li className="text-muted-foreground">
+                          {provider
+                            ? "A provider installed from it inherits its source and when it is checked, as each release ships them; its files and its feeds' settings are copied once, at the install."
+                            : "Installed once: its settings are copied, not inherited."}
+                        </li>
                       </ul>,
                     ],
                     [
@@ -406,11 +412,20 @@ function FeedPresets() {
                                   node: (
                                     <Link to="/feed-providers/$providerId" params={{ providerId: installedProvider.id ?? "" }} className="underline-offset-2 hover:underline">
                                       feed provider <SafeText>{installedProvider.name || installedProvider.id}</SafeText>
+                                      {!(isPlain(installedProvider.preset) && installedProvider.preset.id === p.id) && " (installed from it; it no longer inherits from it)"}
                                     </Link>
                                   ),
                                 },
                               ]
                             : []),
+                          ...inheriting.map((x) => ({
+                            key: `p:${x.id}`,
+                            node: (
+                              <Link to="/feed-providers/$providerId" params={{ providerId: x.id ?? "" }} className="underline-offset-2 hover:underline">
+                                feed provider <SafeText>{x.name || x.id}</SafeText>
+                              </Link>
+                            ),
+                          })),
                           ...(installedFeed
                             ? [
                                 {
@@ -487,7 +502,7 @@ const TAB_NOTE: Record<(typeof TABS)[number]["id"], string> = {
   groups: "A group that names one of these gets its members (upstreams the group owns) and its strategy from it, and follows the preset's later changes; it can leave members out, add upstreams of its own and set any setting itself.",
   upstreams: "An upstream that names one of these inherits the endpoint of one of the service's addresses (protocol, address, port, TLS name, path, operator) and follows the preset's later changes, except where it sets a field itself.",
   lookup: "A lookup provider that names one of these inherits its category and the module's settings (rules, query type, self-test) and follows the preset's later changes, except where it sets a setting itself.",
-  feeds: "Installing one of these creates a feed provider (or a manual feed) and puts its feeds in a bundle, once: what it installs is then the object's own, and later releases do not change it.",
+  feeds: "Installing one of these creates a feed provider (or a manual feed) and puts its feeds in a bundle. A provider installed from one inherits its source and when it is checked, and follows the preset's later changes except where it sets a setting itself; its files, its feeds' settings and a manual feed are copied once, and later releases do not change them.",
 };
 
 export function PresetsPage() {

@@ -37,7 +37,7 @@ fallback, which later streams can replace.
 | A-8 | Provider discovery review with durable per-feed state | #123 | P1 | **Served** (core, see A-8); the UI still uses its fallback: what waits is read from the configuration (on, in no bundle); alerts only date it; a bulk decision is one bundle save or one provider save |
 | A-9 | Alert-kind catalogue: label, area, delay applicability, boundary, resolution, evidence; `Alert.area` | #127, #132 | P0 | **Served and used** (`GET /alert-kinds`, `Alert.area`, `GET /alerts?area=`, see A-9); the UI keeps the labels only |
 | A-10 | Which controls apply per feed format, bundle purpose, profile kind | #123 | P1 | **Served** (core, see A-10); the UI still uses its fallback: UI-side rules for the known cases |
-| A-11 | Effective values with provenance, sparse overrides, reset | #138, #123 | P1 | **Served and used for lookup providers** (#12: `/lookup-providers/{id}/resolved`, `POST /lookup-modules/{module}/resolve`, sparse saves, see A-11); the other kinds and settings still use the fallback: schema default shown as "Default"; no preset layer |
+| A-11 | Effective values with provenance, sparse overrides, reset | #138, #123 | P1 | **Served and used for lookup providers, upstreams, groups, feed providers and feeds** (#12, #70: `…/{id}/resolved`, the draft endpoints, sparse saves, see A-11); profiles, edge settings and settings still use the fallback: schema default shown as "Default"; no preset layer |
 | A-12 | Presentation metadata in the schema | #132 | P1 | **Served** (core, see A-12); the UI still uses its fallback: `lib/terms.ts` |
 | A-13 | Edge interface inventory and listener validation per edge | #125 | P1 | **Served and used** (`EdgeStatusView.interfaces` on the edge page and in the pickers, `POST /listener-checks` for a draft, `EdgeStatusView.listeners[].fit` for a saved listener, see A-13); "opened" after a save is still from the applied configuration and failure reports |
 | A-14 | Feed-provider activity over time | #123, #130 | P1 | **Served** (core, see A-14); the UI still uses its fallback: checks per hour drawn from the check rows read so far, saying how far back they reach; no updates or states |
@@ -683,8 +683,8 @@ inherits from `POST lookup-modules/{module}/resolve`. Differences from the shape
 read, not `?view=resolved`; managed fields are left out of `provenance` (the UI knows them:
 `LOOKUP_LAYERS`); and for a path set here core gives the inherited value but not the layer it
 comes from, so the UI tells a preset's value from a default by the layers (a preset gives the
-module's settings and the category it suggests). Feed providers (#12 phase 2) and settings keep
-the fallback until they adopt the same view.
+module's settings and the category it suggests). Settings keep the fallback until they adopt the
+same view.
 
 **Served and used for upstreams and groups** (#12, decision record 0220 "Upstreams and groups",
 `config::net_live`): `GET upstreams/{id}/resolved`, `GET upstream-groups/{id}/resolved`, `POST
@@ -696,6 +696,15 @@ preview a preset choice through the draft endpoints. A group's view gives every 
 offers in `effective.preset_members` (`[{slot, id, preset, left_out, upstream}]`, the ones left out
 included); the group form and the Presets page read them from the group's draft view, so no slot
 convention is copied into the UI.
+
+**Served and used for feed providers and feeds** (#70, decision record 0220 "Feed providers and
+feeds", `config::feed_live`): `GET feed-providers/{id}/resolved`, `POST
+download-modules/{module}/resolve`, `GET feeds/{id}/resolved` and `POST feed-drafts/resolve` answer
+the same view, with `inherited_from` on overrides. A provider's `preset` is `{id}` (a bundled feed
+preset of its module; no parameters), its `trigger` one leaf; a feed's `modes.dns`, `modes.ip` and
+`modes.browser` are one leaf each (`Layers.leaves`). The forms send the managed fields and what is
+set here; a feed draft's `format` and `provider` decide its defaults. The feed presets for Change
+preset… are `GET feed-presets`, those whose provider is of the provider's module.
 
 ## A-12 Presentation metadata — P1
 

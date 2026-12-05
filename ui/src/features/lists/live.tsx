@@ -1,7 +1,8 @@
 // What every page of an entity with live defaults shows the same way (#12, decision record 0220;
 // DESIGN §6.3 "Live defaults"): where its settings come from (the chain, "Preset: Quad9
 // (`quad9`)"), a preset's parameters, Change preset… with a preview of what changes, and Remove
-// preset with what stops being inherited. Lookup providers, upstreams and upstream groups use them.
+// preset with what stops being inherited. Lookup providers, upstreams, upstream groups and feed
+// providers use them.
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRightIcon } from "lucide-react";
@@ -407,6 +408,7 @@ export function RemovePresetDialog({
   fields,
   isSet,
   extra,
+  description,
   onApply,
   onClose,
 }: {
@@ -419,6 +421,8 @@ export function RemovePresetDialog({
   fields: PresetField[];
   isSet: (path: string) => boolean;
   extra?: React.ReactNode;
+  /** What removing it does, where the page keeps what the preset gave (a feed provider's source) instead of Picket's defaults. */
+  description?: React.ReactNode;
   onApply: () => void;
   onClose: () => void;
 }) {
@@ -430,7 +434,11 @@ export function RemovePresetDialog({
         <DialogHeader>
           <DialogTitle>Remove the preset?</DialogTitle>
           <DialogDescription>
-            {title} stops being inherited from the save on. Where nothing is set here, Picket&apos;s defaults apply instead, and a later release&apos;s change to the preset no longer reaches it.
+            {description ?? (
+              <>
+                {title} stops being inherited from the save on. Where nothing is set here, Picket&apos;s defaults apply instead, and a later release&apos;s change to the preset no longer reaches it.
+              </>
+            )}
           </DialogDescription>
         </DialogHeader>
         <section aria-label="What stops being inherited" className="space-y-1.5">

@@ -43,6 +43,7 @@ test_modules!(
     edge_protocol,
     edge_release,
     edge_rollout,
+    feed_live_defaults,
     feed_providers,
     feed_runs,
     feed_sqs,

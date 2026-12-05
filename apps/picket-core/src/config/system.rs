@@ -66,6 +66,9 @@ fn manual_feed(id: &str, name: &str) -> FeedDef {
         name: name.into(),
         rule_policy: RulePolicy::default().resolved(true),
         system: true,
+        // It sets none of its parsing settings or gates: each follows the release's defaults
+        // (#70, `feed_live`).
+        stored: Some(serde_json::json!({})),
         ..FeedDef::default()
     }
 }

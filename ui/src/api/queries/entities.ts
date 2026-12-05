@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { deepEqual } from "@/lib/merge";
 import { createEntity, deleteEntity, entityId, getEntity, listEntities, updateEntity, type EntityKind, type EntityTypes, type SaveFlags } from "../entities";
 import { StaleEntity } from "../errors";
+import { client, unwrap } from "../http";
 import type { Outcome } from "../types";
 import { qk } from "./keys";
 
@@ -79,6 +80,16 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
   });
 }
 
+/**
+ * The kinds whose save is their intent (#70, decision record 0220): what a read-modify-write starts
+ * from is the stored intent (the entity's own fields and what is set on it), so a change of one of
+ * its own fields (on, off, its excluded files) never turns an inherited value into one set here.
+ */
+const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<unknown>>> = {
+  feeds: (id) => unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
+  "feed-providers": (id) => unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
+};
+
 /** The result of a read-modify-write: the outcome, or null when the change was already there. */
 export async function modifyEntity<K extends EntityKind>(
   kind: K,
@@ -87,7 +98,8 @@ export async function modifyEntity<K extends EntityKind>(
   flags?: SaveFlags,
 ): Promise<Outcome | null> {
   return serialised(entityKey(kind, id), async () => {
-    const current = await getEntity(kind, id);
+    const intent = INTENT_READ[kind];
+    const current = intent ? ((await intent(id)) as EntityTypes[K]) : await getEntity(kind, id);
     const next = change(current);
     if (next === null) return null;
     return updateEntity(kind, id, next, flags);

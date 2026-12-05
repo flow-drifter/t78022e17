@@ -773,8 +773,9 @@ impl RulePolicy {
 
 /// When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of
 /// the provider.
+/// A field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Trigger {
     /// When a change to one of its feeds is likely, learned from every successful check, never
     /// more often than `min_interval`.
@@ -880,6 +881,14 @@ impl FileSelect {
 /// A feed provider (providers.md §2): a configured instance of a download module, which says
 /// where files come from and when to check them. Each file its `files` selects (minus
 /// `exclude`) is one feed.
+///
+/// Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#12,
+/// #70, `config::feed_live`): its own fields (`id`, `name`, `enabled`, `module`, `preset`,
+/// `proxy`, `trust_store`, `files`, `exclude`) and only the `config` keys and `trigger` set on
+/// it. What it leaves out inherits from the code defaults and the feed preset it names; what it
+/// sends is set here, even when it equals the inherited value, and `null` is a value, not a
+/// reset. `trigger` is replaced whole. `GET feed-providers/{id}/resolved` shows what it stores,
+/// inherits and runs with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FeedProviderDef {
@@ -906,6 +915,18 @@ pub struct FeedProviderDef {
     pub files: Vec<FileSelect>,
     /// Globs of files never to make feeds of (a deleted provider feed's file goes here).
     pub exclude: Vec<String>,
+    /// The feed preset it inherits from, `{"id"}` (#70; feed presets take no parameters): the
+    /// preset's `config` and `trigger` apply wherever the provider doesn't set its own, as this
+    /// release ships them. Its `files` are copied once, when the preset is installed. Null for
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Value>,
+    /// What the provider stores (#70, `config::feed_live`): the `config` keys and `trigger` the
+    /// admin set, without what it inherits. Not part of the entity's JSON (`GET
+    /// feed-providers/{id}/resolved` serves it).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<Value>,
 }
 
 impl Default for FeedProviderDef {
@@ -922,6 +943,8 @@ impl Default for FeedProviderDef {
             trigger: Trigger::default(),
             files: vec![],
             exclude: vec![],
+            preset: None,
+            stored: None,
         }
     }
 }
@@ -1031,6 +1054,14 @@ impl Default for UpdateGates {
 
 /// A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the
 /// feeds module's.
+///
+/// Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,
+/// `config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,
+/// `enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and
+/// update gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by
+/// key; each rule type's `modes` entry is replaced whole). What it leaves out inherits the
+/// release's code defaults; what it sends is set here, even when it equals the default. `GET
+/// feeds/{id}/resolved` shows what it stores, inherits and runs with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FeedDef {
@@ -1053,6 +1084,12 @@ pub struct FeedDef {
     pub update_gates: UpdateGates,
     /// System feeds can be edited but not deleted (read-only).
     pub system: bool,
+    /// What the feed stores (#70, `config::feed_live`): the parsing settings and update gates the
+    /// admin set, without what it inherits. Not part of the entity's JSON (`GET
+    /// feeds/{id}/resolved` serves it).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<Value>,
 }
 
 impl Default for FeedDef {
@@ -1071,6 +1108,7 @@ impl Default for FeedDef {
             modes: Modes::default(),
             update_gates: UpdateGates::default(),
             system: false,
+            stored: None,
         }
     }
 }

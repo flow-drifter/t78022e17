@@ -19,7 +19,7 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { isReplaced, useUiEvent } from "@/api/events";
 import { invalidateConfig, useDeleteEntity, useDownloadModules, useEntities, useEntity, useFeedStatuses } from "@/api/queries";
-import type { FeedDef, ModuleInfo } from "@/api/types";
+import type { FeedDef, FeedStatus, ModuleInfo, ResolvedView } from "@/api/types";
 import { formatsNote, moduleFormats } from "@/lib/feed-formats";
 import { deepEqual } from "@/lib/merge";
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
@@ -28,10 +28,11 @@ import { AddToBundleDialog } from "@/features/lists/add-to-bundle";
 import { DraftMark, useAsk } from "@/features/lists/ask";
 import { DeleteObject, useUses } from "@/features/lists/delete";
 import { EditFrame, marked } from "@/features/lists/edit-frame";
-import { useListsForm } from "@/features/lists/entity-form";
+import { useListsForm, type Inherit } from "@/features/lists/entity-form";
+import { FEED_LAYERS } from "@/features/lists/inherit";
 import type { FeedSearch } from "@/features/lists/search";
 import { FeedAdvanced } from "./advanced";
-import { FEED_STATE, bundlesOf, effectivePolicy, feedFollowKey, feedState, replacesEntries, rereadFileOut } from "./data";
+import { FEED_STATE, bundlesOf, effectivePolicy, feedFollowKey, feedState, getFeedResolved, replacesEntries, rereadFileOut, useFeedDraftResolved, useResolvedFeed } from "./data";
 import { Entries } from "./entries";
 import { ImportIntoDialog } from "./import";
 import { ManualFileEditor } from "./manual-file";
@@ -120,7 +121,107 @@ function DeleteFeed({ feed, api }: { feed: FeedDef; api: FeedForm }) {
   );
 }
 
-function FeedBody({ feed }: { feed: FeedDef }) {
+/**
+ * Live defaults (#70): the form edits the feed's intent over what it inherits. A format chosen in
+ * the draft has defaults of its own (a plain list's `domains_as`): core is asked what the draft
+ * would inherit, and the form follows that. A `domains_as` set here goes when the format is no
+ * longer plain (core refuses it there).
+ */
+function useFeedInherit(feed: FeedDef, view: ResolvedView, format: string | undefined): Inherit {
+  const changed = (format ?? "adblock") !== (feed.format ?? "adblock");
+  const asked = useFeedDraftResolved(format, feed.provider ?? null, changed);
+  const draft = changed && asked.data && (asked.data.stored as { format?: unknown } | null)?.format === format ? asked.data : undefined;
+  return React.useMemo<Inherit>(() => ({ view, draft, layers: FEED_LAYERS, read: (x) => getFeedResolved(x) }), [view, draft]);
+}
+
+/**
+ * The format the draft reads the file in, followed from the form: the feed's defaults follow it
+ * (`useFeedInherit`), and a `domains_as` set here goes once the format is not `plain`.
+ */
+function useDraftFormat(feed: FeedDef): [string, (api: FeedForm) => void] {
+  const [format, setFormat] = React.useState(feed.format ?? "adblock");
+  const follow = (api: FeedForm) => {
+    const now = api.v.format ?? "adblock";
+    if (now !== format) setFormat(now);
+  };
+  return [format, follow];
+}
+
+/** Takes out a `domains_as` set here once the draft's format no longer reads one. */
+function useDomainsFollowFormat(api: FeedForm, format: string) {
+  const domainsSet = api.inheritance?.isSet("format_options.domains_as") ?? false;
+  React.useEffect(() => {
+    if (format !== "plain" && domainsSet) api.reset("format_options.domains_as");
+    // Once per format chosen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [format, domainsSet]);
+}
+
+/** The run a gate change has core judge again, and whether it has been judged (it left where it waited). */
+function useRejudging(status: FeedStatus | undefined) {
+  const [rejudging, setRejudging] = React.useState<number | null>(null);
+  const waits = status?.pending_update?.run ?? (status?.latest_run?.status === "rejected" ? status.latest_run.id : null);
+  const judged = rejudging !== null && status !== undefined && !status.busy && status.pending_update?.run !== rejudging && status.latest_run?.id !== rejudging;
+  return { waits, rejudging: rejudging !== null && !judged, start: setRejudging };
+}
+
+/**
+ * Rename asked for: the Settings tab's Name field takes focus, with its text selected, once.
+ * Returns what the Rename button does.
+ */
+function useRenameFocus(tab: string, nameId: string) {
+  const renaming = React.useRef(false);
+  const navigate = useNavigate();
+  const [, setRenameAsked] = React.useState(0);
+  React.useEffect(() => {
+    if (!renaming.current || tab !== "settings") return;
+    const input = document.getElementById(nameId);
+    if (!(input instanceof HTMLInputElement)) return;
+    renaming.current = false;
+    input.focus();
+    input.select();
+    input.scrollIntoView({ block: "center" });
+  });
+  return () => {
+    renaming.current = true;
+    // Already on Settings: the effect above runs on the render this click causes.
+    setRenameAsked((n) => n + 1);
+    if (tab !== "settings") void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, tab: "settings" })) as never });
+  };
+}
+
+/** The badges of a feed's page head: its id, its source, format and category, its state. */
+function FeedBadges({ feed, state }: Readonly<{ feed: FeedDef; state: ReturnType<typeof feedState> }>) {
+  return (
+    <PairBadges>
+      <PairBadge k="Feed id" mono>
+        {feed.id ?? ""}
+      </PairBadge>
+      {feed.provider ? (
+        <PairBadge k="Provider" to="/feed-providers/$providerId" params={{ providerId: feed.provider }} mono>
+          {feed.provider}
+        </PairBadge>
+      ) : (
+        <PairBadge k="Source">Manual list</PairBadge>
+      )}
+      <PairBadge k="Format">{label(FEED_FORMAT, feed.format ?? "adblock")}</PairBadge>
+      <PairBadge k="Category">{label(CATEGORY, feed.category ?? "mixed")}</PairBadge>
+      {state && <StatusBadge tone={FEED_STATE[state].tone}>{FEED_STATE[state].label}</StatusBadge>}
+      {feed.system && <StatusBadge>System</StatusBadge>}
+    </PairBadges>
+  );
+}
+
+/** What a tab other than File and Settings shows. */
+function FeedTabPanel({ tab, feed, update, inv, rejudging, onAdd }: Readonly<{ tab: string; feed: FeedDef; update: string | undefined; inv: ReturnType<typeof useInvestigation>; rejudging: boolean; onAdd: () => void }>) {
+  if (tab === "file") return null;
+  if (tab === "entries") return <Entries feedId={feed.id ?? ""} />;
+  if (tab === "updates") return <Updates feed={feed} open={update === undefined ? undefined : Number(update)} />;
+  if (tab === "advanced") return <FeedAdvanced feed={feed} inv={inv} />;
+  return <FeedOverview feed={feed} rejudging={rejudging} onAdd={onAdd} />;
+}
+
+function FeedBody({ feed, view }: Readonly<{ feed: FeedDef; view: ResolvedView }>) {
   const id = feed.id ?? "";
   const manual = !feed.provider;
   const search: FeedSearch = useSearch({ strict: false });
@@ -130,13 +231,9 @@ function FeedBody({ feed }: { feed: FeedDef }) {
   const statuses = useFeedStatuses();
   const status = { data: statuses.data?.find((s) => s.feed === id) };
   const asking = useAsk();
-  const [rejudging, setRejudging] = React.useState<number | null>(null);
+  const rejudge = useRejudging(status.data);
   const [dialog, setDialog] = React.useState<"import" | "bundle" | null>(null);
   const [said, setSaid] = React.useState<string | null>(null);
-  /** Rename was asked for: the Name field takes focus once the Settings tab shows. */
-  const renaming = React.useRef(false);
-  const navigate = useNavigate();
-  const [, setRenameAsked] = React.useState(0);
   /** The saves of a manual list this page knows of (manual-line.ts): kept across its tabs, dropped with the page. */
   const [line] = React.useState(createLine);
   const [fileDirty, setFileDirty] = React.useState(false);
@@ -149,10 +246,12 @@ function FeedBody({ feed }: { feed: FeedDef }) {
     rereadFileOut(qc, id);
     replaced(line);
   });
-  const waits = status.data?.pending_update?.run ?? (status.data?.latest_run?.status === "rejected" ? status.data.latest_run.id : null);
+  const [format, followFormat] = useDraftFormat(feed);
+  const inherit = useFeedInherit(feed, view, format);
   const api: FeedForm = useListsForm({
     kind: "feeds",
-    saved: feed,
+    saved: view.effective as FeedDef,
+    inherit,
     what: "Feed",
     followKey: feedFollowKey,
     labels: FEED_LABELS,
@@ -167,11 +266,11 @@ function FeedBody({ feed }: { feed: FeedDef }) {
         : true,
     onSaved: () => {
       // The gates changed while an update waited: core judges it again (feeds/mod.rs maybe_regate).
-      if (waits != null && !deepEqual(api.v.update_gates ?? {}, feed.update_gates ?? {})) setRejudging(waits);
+      if (rejudge.waits != null && !deepEqual(api.v.update_gates ?? {}, feed.update_gates ?? {})) rejudge.start(rejudge.waits);
     },
   });
-  // The update that waited is gone from where it waited: it was judged.
-  const judged = rejudging !== null && status.data !== undefined && !status.data.busy && status.data.pending_update?.run !== rejudging && status.data.latest_run?.id !== rejudging;
+  followFormat(api);
+  useDomainsFollowFormat(api, format);
   const inv = useInvestigation({ sources: ["metrics"], windowsOnly: true });
   // A provider's feed is read as one of the formats its provider's module writes (core refuses another).
   const module = useFeedModule(feed);
@@ -185,41 +284,14 @@ function FeedBody({ feed }: { feed: FeedDef }) {
     { id: "advanced", label: "Advanced" },
   ];
   const tab = useTab(tabs);
-  // Rename asked for: the Settings tab's Name field takes focus, with its text selected, once.
-  const nameId = api.field("name").id;
-  React.useEffect(() => {
-    if (!renaming.current || tab !== "settings") return;
-    const input = document.getElementById(nameId);
-    if (!(input instanceof HTMLInputElement)) return;
-    renaming.current = false;
-    input.focus();
-    input.select();
-    input.scrollIntoView({ block: "center" });
-  });
+  const rename = useRenameFocus(tab, api.field("name").id);
   return (
     <div className="space-y-4">
       <PageHeader
         title={<SafeText>{feed.name || id}</SafeText>}
         documentTitle={feed.name || id}
         crumbs={[{ label: "Feeds", to: "/feeds" }, { label: <SafeText>{feed.name || id}</SafeText> }]}
-        badges={
-          <PairBadges>
-            <PairBadge k="Feed id" mono>
-              {id}
-            </PairBadge>
-            {feed.provider ? (
-              <PairBadge k="Provider" to="/feed-providers/$providerId" params={{ providerId: feed.provider }} mono>
-                {feed.provider}
-              </PairBadge>
-            ) : (
-              <PairBadge k="Source">Manual list</PairBadge>
-            )}
-            <PairBadge k="Format">{label(FEED_FORMAT, feed.format ?? "adblock")}</PairBadge>
-            <PairBadge k="Category">{label(CATEGORY, feed.category ?? "mixed")}</PairBadge>
-            {state && <StatusBadge tone={FEED_STATE[state].tone}>{FEED_STATE[state].label}</StatusBadge>}
-            {feed.system && <StatusBadge>System</StatusBadge>}
-          </PairBadges>
-        }
+        badges={<FeedBadges feed={feed} state={state} />}
         description={
           manual
             ? "A manual list: rules kept in a file on core and edited here. The bundles it is in decide what its entries do."
@@ -227,16 +299,7 @@ function FeedBody({ feed }: { feed: FeedDef }) {
         }
         actions={
           <>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                renaming.current = true;
-                // Already on Settings: the effect above runs on the render this click causes.
-                setRenameAsked((n) => n + 1);
-                if (tab !== "settings") void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, tab: "settings" })) as never });
-              }}
-            >
+            <Button type="button" variant="outline" onClick={rename}>
               <PencilIcon /> Rename
             </Button>
             <Button type="button" variant="outline" onClick={() => setDialog("import")}>
@@ -281,15 +344,7 @@ function FeedBody({ feed }: { feed: FeedDef }) {
           </>
         }
       >
-        {tab === "file" ? null : tab === "entries" ? (
-          <Entries feedId={id} />
-        ) : tab === "updates" ? (
-          <Updates feed={feed} open={search.update !== undefined ? Number(search.update) : undefined} />
-        ) : tab === "advanced" ? (
-          <FeedAdvanced feed={feed} inv={inv} />
-        ) : (
-          <FeedOverview feed={feed} rejudging={rejudging !== null && !judged} onAdd={() => setDialog("bundle")} />
-        )}
+        <FeedTabPanel tab={tab} feed={feed} update={search.update} inv={inv} rejudging={rejudge.rejudging} onAdd={() => setDialog("bundle")} />
       </EditFrame>
       {asking.dialog}
       {dialog === "import" && <ImportIntoDialog feed={feed} line={line} onClose={() => setDialog(null)} onDone={setSaid} />}
@@ -301,13 +356,24 @@ function FeedBody({ feed }: { feed: FeedDef }) {
 export function FeedPage() {
   const { feedId = "" } = useParams({ strict: false });
   const feed = useEntity("feeds", feedId);
+  const resolved = useResolvedFeed(feedId);
   // Once loaded, a failed refetch keeps the page mounted: the editor's text and the settings
   // form's draft stay.
-  if (feed.data === undefined)
+  if (feed.data === undefined || resolved.data === undefined)
     return (
       <div className="space-y-4">
         <PageHeader title={<SafeText>{feedId}</SafeText>} documentTitle={feedId} crumbs={[{ label: "Feeds", to: "/feeds" }, { label: <SafeText>{feedId}</SafeText> }]} />
-        {feed.error ? <ErrorState error={feed.error} onRetry={() => void feed.refetch()} /> : <LoadingState rows={8} />}
+        {feed.error || resolved.error ? (
+          <ErrorState
+            error={feed.error ?? resolved.error}
+            onRetry={() => {
+              void feed.refetch();
+              void resolved.refetch();
+            }}
+          />
+        ) : (
+          <LoadingState rows={8} />
+        )}
         <p className="text-small text-muted-foreground">
           <Link to="/feeds" className="underline underline-offset-2">
             All feeds
@@ -317,7 +383,7 @@ export function FeedPage() {
     );
   return (
     <div>
-      <FeedBody key={feedId} feed={feed.data} />
+      <FeedBody key={feedId} feed={feed.data} view={resolved.data} />
     </div>
   );
 }

@@ -36,6 +36,9 @@ export const FEED_LABELS: Record<string, string> = {
   "update_gates.min_entries": "Fewest entries",
   "update_gates.max_entries": "Most entries",
   "update_gates.max_parse_error_ratio": "Unreadable lines",
+  "modes.dns": "DNS rules",
+  "modes.ip": "IP rules",
+  "modes.browser": "Browser rules",
   "modes.dns.mode": "DNS rules",
   "modes.ip.mode": "IP rules",
   "modes.browser.mode": "Browser rules",
@@ -68,7 +71,12 @@ export function FeedBasics({
     api.creating ? undefined : "Changing it can replace the feed's entries.",
   ].filter(Boolean).join(" ");
   return (
-    <FormSection title="Basics" errors={api.errorsIn(["name", "id", "enabled", "category", "format", "format_options"])}>
+    <FormSection
+      title="Basics"
+      errors={api.errorsIn(["name", "id", "enabled", "category", "format", "format_options"])}
+      inherits={!!api.inheritance}
+      tally={api.tallyIn(["format_options.strict_hostnames", ...(v.format === "plain" ? ["format_options.domains_as"] : [])])}
+    >
       {api.creating ? (
         <NameIdFields api={api} nameHelp="What people call the feed. Bundles refer to it by its id." namePlaceholder="My allowed names" />
       ) : (
