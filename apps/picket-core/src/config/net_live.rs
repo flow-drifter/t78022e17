@@ -152,6 +152,9 @@ fn layered(
     stored: &Value,
 ) -> Result<(Resolved, Option<PresetLayer>), String> {
     let defaults = defaults(kind);
+    if !stored.is_object() {
+        return Err(format!("{}: the stored intent can't be read", kind.label()));
+    }
     if let Some(k) = unknown_field(stored, &defaults) {
         return Err(format!("{}: unknown field {k:?}", kind.label()));
     }

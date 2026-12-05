@@ -176,11 +176,10 @@ from three layers:
   say so.
 - Identity, relationships, secret values, runtime state and computed values are **managed** and
   never come from a layer.
-- Fields that only make sense together move together. A `dns` provider that sets its own server
-  list also sets its `transport`: a save pins the transport in effect, so a preset's later change
-  from DoT to DoH can't change how the admin's own servers are asked. An area that adopts live
-  defaults declares such couplings, and its tagged unions and open maps, before it relies on
-  key-by-key merging. A feed provider's `trigger`, for example, must be a leaf. An open map such
+- Fields that only make sense together move together. A `dns` provider no longer has such a pair:
+  its `servers` name a group, and the group's members say how they are asked (no `transport` of
+  the provider's own). An area that adopts live defaults declares its couplings, and its tagged
+  unions and open maps, before it relies on key-by-key merging. A feed provider's `trigger`, for example, must be a leaf. An open map such
   as `http_json`'s `headers` merges key by key, so an inherited key can be overridden but not
   removed; `http_json` has no presets, so nothing is inherited there today.
 
@@ -193,8 +192,8 @@ or `override` with the inherited value beside it).
 - **Managed:** `id`, `name`, `module`, `cache_generation`, `preset` (the reference),
   `last_self_test`.
 - **Code defaults:** `LookupSettings`' defaults, `category: security`, and the module's own
-  defaults for its config's top-level fields, as its schema states them (`transport`, `qtype` and
-  `rules` for `dns`). Core resolves them itself, so the effective config and the edges' copy hold
+  defaults for its config's top-level fields, as its schema states them (`qtype` and `rules` for
+  `dns`; its transport is the group's members', never a default). Core resolves them itself, so the effective config and the edges' copy hold
   them explicitly and don't depend on which release reads them. Unknown settings are refused at
   every depth, so nothing is stored that is never read.
 - **Preset:** `preset: {"id", "params"}`. The layer is the module config that preset builds and

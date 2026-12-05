@@ -51,6 +51,20 @@ fn opt_json(s: Option<String>) -> Option<Value> {
         .filter(|v| !v.is_null())
 }
 
+/// A stored intent: `None` for SQL NULL; text that doesn't parse is kept as a JSON string, so it
+/// never resolves (the row keeps its last definition) and is never rewritten as something else.
+fn intent_json(s: Option<String>) -> Option<Value> {
+    let s = s?;
+    match serde_json::from_str::<Value>(&s) {
+        Ok(Value::Null) => None,
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(error = %e, "a stored intent can't be read; keeping the last definition");
+            Some(Value::String(s))
+        }
+    }
+}
+
 fn to_json<T: Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string(v)?)
 }
@@ -111,11 +125,17 @@ pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalog
     }
     // Upstreams and groups (#12, `net_live`): `load_parts` resolves them from their intents;
     // their rows are brought in line here.
+    // A row whose intent can't be read keeps its text: it isn't rewritten.
+    let unreadable = |s: &Option<Value>| matches!(s, Some(Value::String(_)));
     let m = load_parts(tx, Some(EntityKind::Upstream))?;
-    for u in m.upstreams.values().filter(|u| u.owner.is_none()) {
+    for u in m
+        .upstreams
+        .values()
+        .filter(|u| u.owner.is_none() && !unreadable(&u.stored))
+    {
         write_upstream(tx, u)?;
     }
-    for g in m.upstream_groups.values() {
+    for g in m.upstream_groups.values().filter(|g| !unreadable(&g.stored)) {
         write_group(tx, g)?;
     }
     Ok(changed)
@@ -250,7 +270,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 operator: r.get(8)?,
                 preset: opt_json(r.get(9)?),
                 owner: None,
-                stored: opt_json(r.get(10)?),
+                stored: intent_json(r.get(10)?),
                 block_page_ips: opt_json(r.get(11)?)
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default(),
@@ -308,7 +328,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default(),
                 members: vec![],
-                stored: opt_json(r.get(7)?),
+                stored: intent_json(r.get(7)?),
                 owned_last: opt_json(r.get(8)?)
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default(),

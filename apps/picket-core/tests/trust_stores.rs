@@ -200,9 +200,12 @@ async fn rotating_a_store_rerenders_the_edges_that_carry_it() {
 
     let (st, v) = send(&c, Method::PUT, "/trust-stores/lan-ca", json!({"id": "lan-ca", "name": "LAN CA", "pem": new})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    c.state.edges.publisher.render(&c.state, None).await.unwrap();
-    let (id, cfg) = served(&c);
-    assert_ne!(id, first_id, "a new config");
+    // The save alone republishes it (the configuration watcher renders; no explicit render).
+    assert!(
+        common::edge::eventually(|| async { served(&c).0 != first_id }).await,
+        "the rotation republishes the edge's config"
+    );
+    let (_, cfg) = served(&c);
     assert_eq!(cfg["upstreams"]["lan-dot"]["trust_store"], new.as_str());
     // What the edge fetches is the new config.
     let (status, _, fetched) = edge.config(None).await;

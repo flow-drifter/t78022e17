@@ -1302,9 +1302,14 @@ fn settings_of(rows: &BTreeMap<String, Value>) -> Result<crate::settings::Settin
         // A retired key is refused, never skipped: skipped, its replacement would restore to
         // its default (`web.allow_cidrs` without `web.allow_networks` would open the web port to
         // everyone, decision record 0220). Another release's key is skipped.
-        if crate::settings::RETIRED.contains(&k.as_str()) {
+        // A retired field inside a row that stores a whole object (`crosscheck`) counts too.
+        let nested = crate::settings::RETIRED.iter().find(|r| {
+            r.split_once('.')
+                .is_some_and(|(row, field)| row == k && v.get(field).is_some())
+        });
+        if let Some(r) = crate::settings::RETIRED.iter().find(|r| **r == k).or(nested) {
             return Err(Refused::Invalid(format!(
-                "the export holds setting {k:?}, which this release replaced (decision record 0220): set its replacement instead"
+                "the export holds setting {r:?}, which this release replaced (decision record 0220): set its replacement instead"
             )));
         }
         if !crate::settings::KEYS.contains(&k.as_str()) {
@@ -1359,6 +1364,29 @@ fn resolve_intents(
     modules: &crate::modules::Catalogues,
     m: &mut Model,
 ) -> Result<(), Refused> {
+    // An intent for an entity the document doesn't hold (a misspelt id) would be dropped
+    // unread, and its entity adopted without it: refused.
+    fn orphan<V>(
+        what: &str,
+        intents: &BTreeMap<String, V>,
+        has: impl Fn(&str) -> bool,
+    ) -> Result<(), Refused> {
+        match intents.keys().find(|id| !has(id)) {
+            Some(id) => Err(Refused::Invalid(format!(
+                "the export holds an intent for {what} {id:?}, which it doesn't hold"
+            ))),
+            None => Ok(()),
+        }
+    }
+    orphan("lookup provider", &cfg.lookup_provider_intents, |id| {
+        m.lookup_providers.contains_key(id)
+    })?;
+    orphan("upstream", &cfg.upstream_intents, |id| {
+        m.upstreams.contains_key(id)
+    })?;
+    orphan("upstream group", &cfg.upstream_group_intents, |id| {
+        m.upstream_groups.contains_key(id)
+    })?;
     // Live defaults (#12): a provider's intent, where the document keeps one, is what it stores,
     // resolved with this release's defaults and presets; one without (a document from before
     // #12) is adopted with every field it holds set, so nothing it set is replaced by a default.
@@ -3156,6 +3184,14 @@ mod tests {
         assert!(matches!(settings_of(&rows), Err(Refused::Invalid(m)) if m.contains("web.allow_cidrs")));
         let newer = BTreeMap::from([("future.setting".to_string(), json!(true))]);
         assert!(settings_of(&newer).is_ok());
+        // Inside a row that stores a whole object.
+        let nested = BTreeMap::from([(
+            "crosscheck".to_string(),
+            json!({"enabled": false, "block_page_ips": ["203.0.113.9"]}),
+        )]);
+        assert!(
+            matches!(settings_of(&nested), Err(Refused::Invalid(m)) if m.contains("crosscheck.block_page_ips"))
+        );
     }
 
     #[test]

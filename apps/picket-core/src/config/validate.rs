@@ -2084,7 +2084,7 @@ fn trust_store_rules(m: &Model, o: &mut Out) {
                             Some("pem"),
                             "certificate_expired",
                             format!(
-                                "certificate {} ({}) expired on {}: servers it vouches for are refused",
+                                "certificate {} ({}) expired on {}: replace it (servers it vouches for are still accepted while their own certificates are valid)",
                                 i + 1,
                                 c.summary.subject,
                                 c.summary.not_after

@@ -43,8 +43,9 @@ async fn upstream_resolved(
         &net_live::managed_of_upstream(u),
         &net_live::stored_of_upstream(u),
     );
-    // A preset that no longer builds leaves the last definition running: `effective` shows it.
-    if v.preset_problem.is_some() {
+    // A preset that no longer builds, or an intent this release can't resolve, leaves the last
+    // definition running: `effective` shows it.
+    if v.preset_problem.is_some() || net_live::resolve_upstream_definition(u).is_err() {
         v.effective = serde_json::to_value(u).unwrap_or_default();
     }
     // An owned member says so (it is read-only).
@@ -69,9 +70,15 @@ async fn group_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<Strin
         &net_live::managed_of_group(g),
         &net_live::stored_of_group(g),
     );
-    // A preset that no longer builds leaves the last definition running: `effective` shows it.
-    if v.preset_problem.is_some() {
-        v.effective = serde_json::to_value(g).unwrap_or_default();
+    // A preset that no longer builds, or an intent this release can't resolve, leaves the last
+    // definition running: `effective` shows it, with the members it keeps serving.
+    if v.preset_problem.is_some() || net_live::resolve_group_definition(g).is_err() {
+        let mut e = serde_json::to_value(g).unwrap_or_default();
+        if let Some(o) = e.as_object_mut() {
+            let ids: Vec<String> = net_live::owned(g).into_iter().map(|u| u.id).collect();
+            o.insert("members".into(), serde_json::json!(ids));
+        }
+        v.effective = e;
     }
     Ok(Json(v))
 }

@@ -107,6 +107,11 @@ impl HttpRoute {
     /// the public roots. Only an HTTPS proxy has a certificate to check.
     pub fn with_proxy_trust_store(self, trust_store: Option<String>) -> Result<Self> {
         match (self, trust_store) {
+            // `None` selects the public roots: it clears a store set before.
+            (Self::Connect(mut proxy), None) => {
+                proxy.trust_store = None;
+                Ok(Self::Connect(proxy))
+            }
             (route, None) => Ok(route),
             (Self::Connect(mut proxy), Some(pem)) if proxy.endpoint.scheme() == "https" => {
                 proxy.trust_store = Some(pem);
@@ -209,6 +214,13 @@ mod tests {
             &rustls_pki_types::ServerName::try_from("RELAY.example.").unwrap()
         ));
         assert_eq!(store, None);
+        // `None` after a store clears it: the public roots again.
+        let cleared = named
+            .clone()
+            .with_proxy_trust_store(Some("PEM".into()))
+            .and_then(|r| r.with_proxy_trust_store(None))
+            .unwrap();
+        assert_eq!(cleared.https_proxy().map(|(_, t)| t.is_none()), Some(true));
         let named = named.with_proxy_trust_store(Some("PEM".into())).unwrap();
         assert_eq!(named.https_proxy().unwrap().1, Some("PEM"));
         // Its own name is no destination; any other is.

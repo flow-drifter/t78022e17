@@ -277,6 +277,25 @@ async fn upstreams_and_groups_inherit_from_presets() {
         .await
         .unwrap();
     let c = restarted(c).await;
+    // An intent that can't be read is kept as it is, and the upstream keeps its last definition.
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE upstreams SET intent_json = '{broken' WHERE id = 'nx'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restarted(c).await;
+    let (_, u) = get(&c, "/upstreams/nx").await;
+    assert_eq!(u["ip"], "45.90.30.0", "{u}");
+    let kept: String = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(db.query_row("SELECT intent_json FROM upstreams WHERE id = 'nx'", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(kept, "{broken", "never rewritten");
     // The system group names the `cloudflare` preset.
     let (_, g) = get(&c, "/upstream-groups/cloudflare").await;
     assert_eq!(g["preset"]["id"], "cloudflare");
@@ -389,6 +408,11 @@ async fn export_and_restore_keep_the_intent() {
     assert_eq!(g["upstreams"], json!(["q9--v4a", "q9--v4b", "q9--v6a"]), "{g}");
     let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
     assert_eq!(v["provenance"]["strategy"]["source"], "preset", "{v}");
+    // An intent for an entity the document doesn't hold (a misspelt id) is refused.
+    let mut orphan = doc.clone();
+    orphan["configuration"]["upstream_group_intents"]["q9x"] = json!({});
+    let r = ui(&c, Method::PUT, "/config/export").json(&orphan).send().await.unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
     // An upstream under a group member's reserved id is refused, never replaced by the member.
     let mut reserved = doc.clone();
     reserved["configuration"]["upstreams"].as_array_mut().unwrap().push(json!({"id": "q9--v4a", "name": "mine",

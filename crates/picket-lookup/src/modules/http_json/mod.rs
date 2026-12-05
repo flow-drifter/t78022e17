@@ -88,6 +88,7 @@ pub enum Method {
 /// the URL's query and user info and the header values, and redacts resolved secret values, as
 /// [`Config`]'s does.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RawConfig {
     #[serde(default)]
     pub method: Method,
@@ -101,7 +102,9 @@ pub struct RawConfig {
     pub verdict: RawVerdict,
 }
 
+/// Unknown keys are refused: a misspelt comparison (`blok_if`) would be stored and never run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RawVerdict {
     /// A JSON Pointer (RFC 6901) to the value compared, e.g. `/risk_score`.
     pub pointer: String,

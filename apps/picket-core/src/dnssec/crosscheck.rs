@@ -803,6 +803,11 @@ async fn check_item(
     let ctx = queued_context(&st, &it).await?;
     let rt = &st.dnssec.crosscheck;
     let refs = st.config.refs();
+    // The group, or the references, may have changed while the context was read: the item stays
+    // queued for the next turn, with no attempt spent.
+    if !refs.loaded || refs.crosscheck.as_ref() != Some(&group) {
+        return Ok(());
+    }
     let attempt = usize::try_from(it.attempts).unwrap_or(0);
     let picked = ctx.answered.independent_of(&refs).map(|answered| {
         rt.pick(&group, attempt, |m: &CrosscheckMember| {

@@ -57,6 +57,14 @@ pub fn group_members<'a>(m: &'a Model, group: &str) -> Option<Vec<&'a UpstreamDe
     Some(g.upstreams.iter().filter_map(|u| m.upstreams.get(u)).collect())
 }
 
+/// Every upstream of `group`, in its order; `None` when the group doesn't exist or names one that
+/// doesn't: core's resolver and the cross-check run only a group that resolves in full (a partly
+/// resolved one fails closed, as `runtime_lookup_config` does).
+fn complete_members<'a>(m: &'a Model, group: &str) -> Option<Vec<&'a UpstreamDef>> {
+    let g = m.upstream_groups.get(group)?;
+    g.upstreams.iter().map(|u| m.upstreams.get(u)).collect()
+}
+
 /// An encrypted upstream as one of core's resolver's members, its trust store resolved to its
 /// certificates (`config::trust::pem_of`); `None` for a plain one.
 pub fn resolver_upstream(m: &Model, u: &UpstreamDef) -> Option<ResolverUpstream> {
@@ -83,7 +91,7 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     let Resolver::Group(r) = &m.settings.resolver else {
         return None;
     };
-    let (order, members) = match (m.upstream_groups.get(&r.group), group_members(m, &r.group)) {
+    let (order, members) = match (m.upstream_groups.get(&r.group), complete_members(m, &r.group)) {
         (Some(g), Some(members)) => {
             let resolved: Option<Vec<ResolverUpstream>> =
                 members.into_iter().map(|u| resolver_upstream(m, u)).collect();
@@ -149,7 +157,7 @@ pub struct CrosscheckGroup {
 /// The cross-check's group (module docs): `None` when none is set.
 pub fn crosscheck(m: &Model) -> Option<CrosscheckGroup> {
     let id = m.settings.crosscheck.group.clone()?;
-    let members: Option<Vec<CrosscheckMember>> = group_members(m, &id).and_then(|ms| {
+    let members: Option<Vec<CrosscheckMember>> = complete_members(m, &id).and_then(|ms| {
         ms.into_iter()
             .map(|u| {
                 u.protocol.is_encrypted().then(|| CrosscheckMember {
@@ -453,6 +461,17 @@ mod tests {
         assert!(core_resolver(&m).unwrap().members.is_empty());
         m.settings.resolver = Resolver::Group(GroupRef { group: "gone".into() });
         assert!(core_resolver(&m).unwrap().members.is_empty());
+        // A group that names an upstream that doesn't exist resolves to nothing, not to the
+        // members that do (core's resolver and the cross-check fail closed).
+        m.upstream_groups
+            .get_mut("enc")
+            .unwrap()
+            .upstreams
+            .push("missing".into());
+        m.settings.resolver = Resolver::Group(GroupRef { group: "enc".into() });
+        assert!(core_resolver(&m).unwrap().members.is_empty());
+        m.settings.crosscheck.group = Some("enc".into());
+        assert!(crosscheck(&m).unwrap().members.is_empty());
     }
 
     #[test]
