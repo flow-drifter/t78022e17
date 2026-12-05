@@ -194,7 +194,13 @@ function refs(value: unknown, out = new Set<string>()): Set<string> {
  * The demo's GitHub provider signs in with a stored token, so one secret is in use. A provider
  * saved in the demo is what its save set (#70): a token taken out there stays out.
  */
-const tokenOf = (s: DemoState) => (p: Rec): Rec => (p.module === "github" && !savedIntent(s, "feed-providers", typeof p.id === "string" ? p.id : "") ? { ...p, config: { ...(p.config as Rec), token: "${secret:github_token}" } } : p);
+const tokenOf =
+  (s: DemoState) =>
+  (p: Rec): Rec => {
+    const id = typeof p.id === "string" ? p.id : "";
+    if (p.module !== "github" || savedIntent(s, "feed-providers", id)) return p;
+    return { ...p, config: { ...(p.config as Rec), token: "${secret:github_token}" } };
+  };
 
 /** A chart line of plausible values around `base`, one point per step, ending now. */
 function line(name: string, labels: Record<string, string>, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number) {
