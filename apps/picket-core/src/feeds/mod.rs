@@ -15,7 +15,6 @@
 //! | [`stale`] | `feed_stale` (feed-scheduling.md §8) |
 //! | [`sqs`] | the `sqs` trigger's long polls (feed-scheduling.md §7) |
 //! | [`transfer`] | export and import of a feed's entries (feeds.md §4) |
-//! | [`restore`] | the feed side of the config export and restore (core.md §2) |
 //! | [`dirty`] | bundles a feed change made dirty, for the compiler (bundles.md §2) |
 //! | [`presets`] | bundled feed presets (feeds.md §9) |
 //! | [`api`] | the UI API routes for feed providers and feeds |
