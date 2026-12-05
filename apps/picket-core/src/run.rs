@@ -170,16 +170,19 @@ pub async fn open_headless_locked(
     // An instance recovery installs, finishes or rolls back before anything opens a database
     // (decision record 0240).
     let at = crate::recovery::at_start(data_dir)?;
-    open_after_recovery(data_dir, shutdown, opts, dir_lock, at.clone())
-        .await
-        .map_err(|e| crate::recovery::start_failed(data_dir, &at, e))
+    // The lock stays held until a failure is recorded: the state goes with it only once built.
+    let mut lock = Some(dir_lock);
+    let opened = open_after_recovery(data_dir, shutdown, opts, &mut lock, at.clone()).await;
+    let r = opened.map_err(|e| crate::recovery::start_failed(data_dir, &at, e));
+    drop(lock);
+    r
 }
 
 async fn open_after_recovery(
     data_dir: &Path,
     shutdown: CancellationToken,
     opts: StartOptions,
-    dir_lock: instance::DataDirLock,
+    dir_lock: &mut Option<instance::DataDirLock>,
     at: crate::recovery::AtStart,
 ) -> Result<Headless, ExitError> {
     let marker = instance::require_marker(data_dir)?;
@@ -310,7 +313,9 @@ async fn open_after_recovery(
             core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
             web_cert: std::sync::OnceLock::new(),
             clock: clock.clone(),
-            dir_lock,
+            dir_lock: dir_lock
+                .take()
+                .ok_or_else(|| failed("the data directory's lock went before the state was built".into()))?,
             edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone()),
             logs: Arc::new(crate::logs::Ingest::new(log_writer)),
             analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
@@ -360,6 +365,7 @@ pub async fn start_with(
         .await
         .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
         .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
+    state.recovery.set_confirmed();
     if let Some(id) = state.recovery.at_start.validate.clone() {
         tracing::info!(operation = %id, "validating the backup a stop interrupted");
         crate::recovery::api::spawn_validation(state.clone(), id);
@@ -447,15 +453,17 @@ async fn start_opened(
         Ok(n) => tracing::info!(files = n, "removed blob files no row names"),
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "cannot sweep blob files no row names"),
     }
+    // Before anything that may submit a build (the edges' first render queues compactions): a
+    // build that commits finds core's publication in place.
+    state
+        .compiler
+        .set_publication(Arc::new(CorePublication(Arc::downgrade(&state))));
     crate::edges::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the edge runtime: {e:#}")))?;
     crate::feeds::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the feeds runtime: {e:#}")))?;
-    state
-        .compiler
-        .set_publication(Arc::new(CorePublication(Arc::downgrade(&state))));
     crate::compiler::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the bundle compiler: {e:#}")))?;

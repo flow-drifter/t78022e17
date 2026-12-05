@@ -21,6 +21,8 @@ const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const BACKED_UP_AT = "2026-11-20T08:00:00.000000Z";
 const RECOVERED = "||recovered.example^\n";
 const TOAST = "An instance recovery replaced the file: reloaded.";
+/** The dataset the page loaded with (test/fixtures/core.json `/identity`). */
+const LOADED_WITH = "d-0000000000000001";
 const editorView = () => EditorView.findFromDOM(screen.getByTestId("code-editor").querySelector(".cm-editor") as HTMLElement)!;
 const editorText = () => editorView().state.doc.toString();
 const typeAtEnd = (text: string) => act(() => editorView().dispatch({ changes: { from: editorView().state.doc.length, insert: text } }));
@@ -43,13 +45,19 @@ async function editorAfterSaves() {
   return { core, calls, ...rendered };
 }
 
-/** After the replacement: the editor's next save is based on the recovered file (no 409), and later runs' reads download nothing. */
+/**
+ * After the replacement: the editor's next save is built on the recovered file, and carries the
+ * dataset the page loaded with, which core refuses from now on (`409 dataset_replaced`,
+ * web/protect.rs): the page saves again once reloaded. This mock core doesn't refuse it, so later
+ * runs' reads can be counted too: they download nothing.
+ */
 async function savesOnRecovered(core: ReturnType<typeof manualCore>, calls: Call[], reads: number) {
   const user = userEvent.setup();
   typeAtEnd("||mine.example^\n");
   await user.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(mutations(calls).filter((c) => c.method === "PUT")).toHaveLength(1), T);
   expect(mutations(calls)[0]!.body).toBe(`${RECOVERED}||mine.example^\n`);
+  expect(mutations(calls)[0]!.headers.get("x-picket-dataset")).toBe(LOADED_WITH);
   expect(mutations(calls)[0]!.query.get("base_version")).toEqual(expect.any(String));
   await screen.findByText(/Waiting for the update's result/, undefined, T);
   expect(screen.queryByText("The file changed since you opened it")).toBeNull();

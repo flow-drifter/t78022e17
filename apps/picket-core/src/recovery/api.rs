@@ -60,14 +60,20 @@ pub async fn get_backup(
         store_root: s.entries.registry().root().to_path_buf(),
         core: Some(s.clone()),
     };
-    let snap = {
-        // A rotation commits its root and renames its files together: none runs meanwhile.
-        let _rotation = s.lanca_rt.hold().await;
-        tokio::task::spawn_blocking(move || super::backup::snapshot(&origin))
-            .await
-            .map_err(|e| other(anyhow::anyhow!("the backup's snapshot stopped: {e}")))?
-            .map_err(other)?
-    };
+    // The capture runs to its end in a task of its own, holding the backup's slot and the
+    // rotation lock (a rotation commits its root and renames its files together: none runs
+    // meanwhile), even when the request goes away: a blocking capture isn't cancelled with it.
+    let st = s.clone();
+    let (snap, slot) = tokio::spawn(async move {
+        let _rotation = st.lanca_rt.hold().await;
+        let snap = tokio::task::spawn_blocking(move || super::backup::snapshot(&origin)).await;
+        (snap, slot)
+    })
+    .await
+    .map_err(|e| other(anyhow::anyhow!("the backup's snapshot stopped: {e}")))?;
+    let snap = snap
+        .map_err(|e| other(anyhow::anyhow!("the backup's snapshot stopped: {e}")))?
+        .map_err(other)?;
     let name = format!(
         "picket-backup-{}-{}.tar.zst",
         picket_api::ids::short_id(&s.marker.instance_id),
@@ -95,7 +101,11 @@ pub async fn get_backup(
 fn stream(snap: super::backup::Snapshot, slot: super::Slot, idle: std::time::Duration) -> axum::body::Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
     let handle = tokio::runtime::Handle::current();
-    let err_tx = tx.clone();
+    // Why the download ended early, beside the data: set without waiting for room in a channel a
+    // client may not be draining, so the worker always ends (and frees the slot), and the body
+    // then fails rather than ending as if complete.
+    let failed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let failed_w = failed.clone();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let w = ChannelWriter {
@@ -115,13 +125,25 @@ fn stream(snap: super::backup::Snapshot, slot: super::Slot, idle: std::time::Dur
             Ok(n) => tracing::info!(bytes = n, "a backup was downloaded"),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "a backup's download ended early");
-                #[expect(clippy::let_underscore_must_use, reason = "the response may be gone already")]
-                let _ = handle.block_on(err_tx.send(Err(std::io::Error::other(format!("{e:#}")))));
+                *failed_w.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{e:#}"));
             }
         }
         drop(snap);
     });
-    let chunks = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) });
+    let chunks = futures_util::stream::unfold(Some(rx), move |rx| {
+        let failed = failed.clone();
+        async move {
+            let mut rx = rx?;
+            match rx.recv().await {
+                Some(c) => Some((c, Some(rx))),
+                None => failed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .map(|e| (Err(std::io::Error::other(e)), None)),
+            }
+        }
+    });
     axum::body::Body::from_stream(chunks)
 }
 
@@ -168,7 +190,8 @@ pub struct RecoveryView {
     /// The operation under way (`validating` or `accepted`; the others only last while core
     /// isn't serving).
     pub current: Option<Operation>,
-    /// The last operations that ended, newest first (at most 5).
+    /// The last operations that ended, newest first: the last 5, and any older one whose parked
+    /// state is still kept.
     pub recent: Vec<Operation>,
     /// Core is about to restart to install `current`.
     pub restarting: bool,
@@ -267,7 +290,7 @@ pub async fn post_recovery(
     let idle = s.recovery.stream_idle();
     // Until the operation is recorded, the upload goes with the request: a refusal, an error, or
     // a client that goes away (axum then drops this handler) leaves nothing behind.
-    let mut guard = UploadGuard(Some(path.clone()));
+    let guard = UploadGuard(Some(path.clone()));
     let received = async {
         let f = tokio::fs::OpenOptions::new()
             .write(true)
@@ -318,35 +341,44 @@ pub async fn post_recovery(
     .await;
     let n = received?;
     let op = Operation::new(id.clone(), "upload", n);
-    {
-        let _g = s.recovery.state_lock.lock().await;
-        let dir = s.data_dir.clone();
-        let rec = op.clone();
-        let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let mut st = super::read_state(&dir)?;
-            if st.current.as_ref().is_some_and(|c| !c.phase.is_final()) {
-                return Ok(false);
-            }
-            st.settle();
-            st.current = Some(rec);
-            super::write_state(&dir, &st)?;
-            Ok(true)
-        })
+    // From here the request can't cancel it: the operation is recorded and its validation
+    // starts, or the upload goes (`guard`), in a task of its own.
+    tokio::spawn(record_upload(s.clone(), op.clone(), guard))
         .await
-        .map_err(|e| other(anyhow::anyhow!("{e}")))?
-        .map_err(other)?;
-        if !recorded {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "recovery_running",
-                "a recovery started meanwhile; wait for it to end",
-            ));
-        }
-        guard.0 = None;
-    }
-    tracing::info!(operation = %id, bytes = n, "received a backup to recover from; validating it");
-    spawn_validation(s.clone(), id);
+        .map_err(|e| other(anyhow::anyhow!("{e}")))??;
     Ok((StatusCode::ACCEPTED, axum::Json(op)))
+}
+
+/// Records a received upload as the operation under way and starts its validation; refused
+/// while another one is under way. The upload goes unless it was recorded.
+async fn record_upload(s: SharedState, op: Operation, mut guard: UploadGuard) -> Result<(), ApiError> {
+    let _g = s.recovery.state_lock.lock().await;
+    let dir = s.data_dir.clone();
+    let rec = op.clone();
+    let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let mut st = super::read_state(&dir)?;
+        if st.current.as_ref().is_some_and(|c| !c.phase.is_final()) {
+            return Ok(false);
+        }
+        st.settle();
+        st.current = Some(rec);
+        super::write_state(&dir, &st)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| other(anyhow::anyhow!("{e}")))?
+    .map_err(other)?;
+    if !recorded {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "recovery_running",
+            "a recovery started meanwhile; wait for it to end",
+        ));
+    }
+    guard.0 = None;
+    tracing::info!(operation = %op.id, bytes = op.archive_bytes, "received a backup to recover from; validating it");
+    spawn_validation(s.clone(), op.id);
+    Ok(())
 }
 
 /// The operation under way, if any.
@@ -436,10 +468,10 @@ async fn finish_validation(
             }
         };
         // A refused candidate goes before the refusal is recorded, and the upload after the
-        // outcome is: a stop in between validates the upload again. What a failed removal leaves
-        // goes at the next start (`expire`).
-        if !accepted {
-            super::remove_any(&super::candidate_dir(&dir, &id2))?;
+        // outcome is: a stop in between validates the upload again. A failed removal still
+        // records the outcome; what it leaves goes at the next start (`expire`).
+        if !accepted && let Err(e) = super::remove_any(&super::candidate_dir(&dir, &id2)) {
+            tracing::warn!(error = %format!("{e:#}"), "cannot remove a refused candidate; the next start does");
         }
         st.settle();
         super::write_state(&dir, &st)?;

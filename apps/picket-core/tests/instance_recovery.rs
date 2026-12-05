@@ -388,6 +388,19 @@ async fn a_new_instance_recovers_offline_from_a_backup_file() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_offline_backup_writes_a_complete_archive() {
     let (dir, init, _, _) = common::init_dir();
+    // A build that stopped between registering its blobs and writing their files: the backup
+    // leaves them out rather than failing on files that were never written.
+    {
+        let c = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+        let b3 = "ab".repeat(32);
+        c.execute(
+            "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, 'bundle', 1, '2026-12-01T00:00:00.000000Z', 0)",
+            [&b3],
+        )
+        .unwrap();
+        c.execute("INSERT INTO bundle_build_blobs(bundle_id, blake3) VALUES ('b', ?1)", [&b3])
+            .unwrap();
+    }
     let files = tempfile::tempdir().unwrap();
     let file = files.path().join("o.tar.zst");
     let out = common::run_bin(&[
@@ -635,6 +648,10 @@ async fn a_validation_a_stop_interrupted_runs_at_the_next_start() {
     let up = recovery::upload_path(dir.path(), &id);
     std::fs::create_dir_all(up.parent().unwrap()).unwrap();
     std::fs::write(&up, &bytes).unwrap();
+    // The stop came while it unpacked: part of its candidate is there.
+    let cand = recovery::candidate_dir(dir.path(), &id);
+    std::fs::create_dir_all(cand.join("data")).unwrap();
+    std::fs::write(cand.join("data/core.db"), b"part of a file").unwrap();
     recovery::write_state(
         dir.path(),
         &recovery::State {
@@ -753,15 +770,23 @@ async fn the_process_restarts_in_place() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "sessions end with the process");
     let r = common::sign_in(&base, &init.password).await;
     let cookie = common::cookie_for(&session(&r));
-    let v: Value = common::client()
-        .get(format!("{base}/api/ui/v1/instance/recovery"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // The start confirms the install right after its listeners: it reads completed within moments.
+    let mut v = Value::Null;
+    for _ in 0..100 {
+        v = common::client()
+            .get(format!("{base}/api/ui/v1/instance/recovery"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["recent"][0]["phase"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(v["recent"][0]["phase"], "completed", "{v}");
     let child = guard.0.as_mut().unwrap();
     assert!(child.try_wait().unwrap().is_none(), "the same process runs on");

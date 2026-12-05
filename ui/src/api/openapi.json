@@ -14426,7 +14426,7 @@
             "type": "string"
           },
           "recent": {
-            "description": "The last operations that ended, newest first (at most 5).",
+            "description": "The last operations that ended, newest first: the last 5, and any older one whose parked\nstate is still kept.",
             "items": {
               "$ref": "#/components/schemas/Operation"
             },
@@ -26910,6 +26910,26 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Another backup is being downloaded (`busy`)."
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The data disk has too little free space for the backup's snapshot."
+          },
           "default": {
             "content": {
               "application/json": {
@@ -26995,6 +27015,56 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The upload sent nothing for 60 s."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Another upload or recovery runs (`busy`, `recovery_running`)."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The file is larger than a backup this release recovers."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Another media type than application/zstd or application/octet-stream."
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The data disk has too little free space for the file."
           },
           "default": {
             "content": {

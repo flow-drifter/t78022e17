@@ -8119,7 +8119,10 @@ export interface components {
             current?: components["schemas"]["Operation"] | null;
             /** @description The dataset this core serves: a new one after each recovery. */
             dataset: string;
-            /** @description The last operations that ended, newest first (at most 5). */
+            /**
+             * @description The last operations that ended, newest first: the last 5, and any older one whose parked
+             *     state is still kept.
+             */
             recent: components["schemas"]["Operation"][];
             /** @description Core is about to restart to install `current`. */
             restarting: boolean;
@@ -14604,6 +14607,24 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description Another backup is being downloaded (`busy`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The data disk has too little free space for the backup's snapshot. */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -14671,6 +14692,51 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description The upload sent nothing for 60 s. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Another upload or recovery runs (`busy`, `recovery_running`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The file is larger than a backup this release recovers. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Another media type than application/zstd or application/octet-stream. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The data disk has too little free space for the file. */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {

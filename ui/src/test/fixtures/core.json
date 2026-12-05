@@ -2484,6 +2484,12 @@
   "ui_embedded": true,
   "version": "0.1.0"
  },
+ "/instance/recovery": {
+  "current": null,
+  "dataset": "d-0000000000000001",
+  "recent": [],
+  "restarting": false
+ },
  "/jobs": {
   "heavy_completed": 27,
   "heavy_depth": 0,

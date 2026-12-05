@@ -223,7 +223,21 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
         }
     }
 
-    // 6. A change from a page that read another dataset (decision record 0240): an instance
+    // 6. No change while the install this start runs is unconfirmed (decision record 0240): a
+    // rollback would undo it. Confirmation follows the listeners within moments.
+    if is_mutating(req.method())
+        && !state.recovery.confirmed()
+        && !signs_in_or_out(req.method(), req.uri().path())
+    {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "starting",
+            "core is finishing an instance recovery; try again in a moment",
+        )
+        .into_response();
+    }
+
+    // 7. A change from a page that read another dataset (decision record 0240): an instance
     // recovery replaced what it was made from. Checked once the session is: a recovery ends every
     // session, so a page of the replaced dataset is asked to sign in first, and the dataset is
     // never told to a request without one. Signing in and out change no data.

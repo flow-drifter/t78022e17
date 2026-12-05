@@ -61,6 +61,8 @@ pub struct Limits {
 
 /// `manifest.json` past this is refused.
 pub const MAX_MANIFEST: u64 = 1024 * 1024;
+/// A listed file other than `core.db` (the marker, a key, a certificate, `secrets.key`).
+pub const MAX_LISTED: u64 = 1024 * 1024;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -168,7 +170,8 @@ fn dir_number(s: &str) -> Option<u64> {
     {
         return None;
     }
-    s.parse().ok()
+    // A store row's directory is an i64: a larger number names none.
+    s.parse::<i64>().ok().and_then(|d| u64::try_from(d).ok())
 }
 
 /// What `rel` (a path under `data/`) is, or `None` for a path the format doesn't have: anything
@@ -371,10 +374,19 @@ struct Drain<W> {
     error: Option<io::Error>,
     stop: Arc<AtomicBool>,
     written: u64,
+    /// The compressed size a recovery reads ([`Limits::compressed`]).
+    cap: u64,
 }
 
 impl<W: Write> Write for Drain<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.error.is_none() && self.written.saturating_add(buf.len() as u64) > self.cap {
+            self.error = Some(io::Error::other(format!(
+                "the backup is larger than the {} MiB a recovery reads",
+                self.cap >> 20
+            )));
+            self.stop.store(true, Ordering::Relaxed);
+        }
         if self.error.is_none() {
             match self.inner.write_all(buf) {
                 Ok(()) => self.written += buf.len() as u64,
@@ -402,6 +414,17 @@ impl<W: Write> Write for Drain<W> {
 /// bytes written. Fails, having written part of an archive, when a source can't be read whole
 /// at its recorded size or `out` fails: the caller discards what was written.
 pub fn compress<W: Write>(manifest: &Manifest, sources: Vec<Source>, out: W) -> Result<u64> {
+    // Never a backup this release would refuse to recover (its own bounds, [`check_manifest`]).
+    let limits = Limits::default();
+    if manifest.entries >= limits.entries || manifest.bytes > limits.unpacked {
+        anyhow::bail!(
+            "the instance holds {} files of {} MiB; a backup holds at most {} files of {} MiB",
+            manifest.entries,
+            manifest.bytes >> 20,
+            limits.entries.saturating_sub(1),
+            limits.unpacked >> 20
+        );
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let mut tar = TarStream::new(manifest, sources, stop.clone())?;
     let mut drain = Drain {
@@ -409,6 +432,7 @@ pub fn compress<W: Write>(manifest: &Manifest, sources: Vec<Source>, out: W) -> 
         error: None,
         stop,
         written: 0,
+        cap: limits.compressed,
     };
     {
         let mut enc = ruzstd::encoding::FrameCompressor::new(ruzstd::encoding::CompressionLevel::Fastest);
@@ -614,15 +638,17 @@ fn read_entries<D: Read>(
     let mut manifest: Option<Manifest> = None;
     let mut count = 0u64;
     let mut bytes = 0u64;
-    // What the feed files' gzip forms unpack to, together.
-    let mut inflated = 0u64;
+    // What the files unpack to, together: each at its size, a feed file's gzip form at its
+    // text's (which is hashed, never written).
+    let mut logical = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
     while let Some(UstarEntry { name, size }) = ar.next_entry()? {
         count += 1;
         let Some(m) = manifest.as_ref() else {
             let m = read_manifest(ar, &name, size, limits)?;
-            // Room for everything it says it holds, before any of it is written.
-            room(m.bytes)?;
+            // Room for everything it says it holds, before any of it is written, and for the
+            // validation's index of the files (`candidate`: at most 512 bytes each).
+            room(m.bytes.saturating_add(m.entries.saturating_mul(512)))?;
             // Past the manifest, the stream unpacks to what it says, with tar's own blocks.
             let c = &mut *ar.inner;
             c.cap = c.cap.min(
@@ -636,6 +662,12 @@ fn read_entries<D: Read>(
             return Err(invalid("the backup holds more entries than its manifest says"));
         }
         let (rel, kind) = data_path(&name)?;
+        // The marker, keys and certificates are read whole by validation: small, unlike core.db.
+        if kind == Kind::Listed && rel != "core.db" && size > MAX_LISTED {
+            return Err(invalid(format!(
+                "{name} is larger than a marker, key or certificate is"
+            )));
+        }
         if size > limits.entry {
             return Err(invalid(format!(
                 "{name} is larger than {} MiB",
@@ -647,7 +679,14 @@ fn read_entries<D: Read>(
             return Err(invalid("the backup's files are larger than its manifest says"));
         }
         let f = create_file(&data.join(rel), &name)?;
-        let text_cap = limits.entry.min(limits.unpacked.saturating_sub(inflated));
+        let left = limits.unpacked.saturating_sub(logical);
+        if !matches!(kind, Kind::BlobGz(_)) && size > left {
+            return Err(invalid(format!(
+                "the backup unpacks larger than {} MiB",
+                limits.unpacked >> 20
+            )));
+        }
+        let text_cap = limits.entry.min(left);
         let e = DataEntry {
             name: &name,
             rel,
@@ -655,9 +694,7 @@ fn read_entries<D: Read>(
             size,
         };
         let u = copy_entry(ar, f, e, text_cap, &mut buf)?;
-        if matches!(u.kind, Kind::BlobGz(_)) {
-            inflated = inflated.saturating_add(u.size);
-        }
+        logical = logical.saturating_add(u.size);
         each(&u)?;
     }
     let m = manifest.ok_or_else(|| invalid("the backup is empty"))?;
@@ -1313,7 +1350,8 @@ mod tests {
             &mut |n| Err(Refusal::Disk(n)),
             &mut |_| Ok(()),
         );
-        assert!(matches!(r, Err(Refusal::Disk(2))));
+        // Its 2 bytes, and room for the validation's index of its one file.
+        assert!(matches!(r, Err(Refusal::Disk(n)) if n == 2 + 512), "{r:?}");
         assert!(!dest.join("data/core.db").exists());
     }
 }

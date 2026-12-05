@@ -5,7 +5,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { mockApi, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { feedRunFrame } from "@/test/events";
 import { notePageDataset } from "@/api/dataset";
@@ -112,6 +112,26 @@ describe("a dataset another than the one the page read (an instance recovery)", 
     } finally {
       reload.mockRestore();
     }
+  });
+
+  it("keeps the page out of reach until it knows its dataset, and says why while core's identity can't be read", async () => {
+    const user = userEvent.setup();
+    let fail = true;
+    const { fixtures } = mockApi([
+      {
+        method: "GET",
+        path: "/identity",
+        body: () => (fail ? reply(503, { error: { code: "unavailable", message: "core's identity can't be read now" } }) : fixtures["/identity"]),
+      },
+    ]);
+    renderApp("/");
+    expect(await screen.findByText("core's identity can't be read now", undefined, T)).toBeInTheDocument();
+    // No draft can be started: the page reads, but takes no input.
+    expect(document.getElementById("main")).toHaveAttribute("inert");
+    fail = false;
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(document.getElementById("main")).not.toHaveAttribute("inert"), T);
+    expect(screen.queryByText("core's identity can't be read now")).toBeNull();
   });
 
   it("a page's changes carry the dataset it loaded with, not a later one", () => {

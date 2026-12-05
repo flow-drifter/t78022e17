@@ -419,7 +419,8 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
     use std::os::unix::fs::OpenOptionsExt;
     crate::instance::require_marker(data_dir)?;
     let _lock = crate::instance::lock_data_dir(data_dir)?;
-    crate::db::schema::check_databases(data_dir)?;
+    // core.db alone: a backup leaves metrics.db out.
+    crate::db::schema::check_core(data_dir)?;
     let snap = crate::recovery::backup::snapshot(&crate::recovery::backup::Origin {
         data_dir: data_dir.to_path_buf(),
         store_root: data_dir.to_path_buf(),
@@ -437,6 +438,12 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
         let n = snap.write(&mut w)?;
         let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
         f.sync_all()?;
+        // The file's name too, before success is reported.
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        crate::util::fsync_dir(parent)?;
         Ok(n)
     })();
     match written {

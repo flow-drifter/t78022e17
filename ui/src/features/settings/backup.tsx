@@ -11,6 +11,7 @@ import { useConnection } from "@/api/events";
 import { qk } from "@/api/queries";
 import type { RecoveryOperation, RecoveryView } from "@/api/types";
 import { Panel } from "@/components/patterns/page";
+import { ErrorState } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
@@ -163,9 +164,17 @@ export function phaseText(op: RecoveryOperation, restarting: boolean): string {
 }
 
 /** Whether `v` shows an operation under way, or not yet the end of the one this page sent. */
-function following(v: RecoveryView | undefined, sentId: string | null): boolean {
+/** How long the page follows core's operations after a send whose answer was lost. */
+const LOST_FOLLOW_MS = 30_000;
+
+/**
+ * Whether `v` shows an operation under way, or not yet the end of the one this page sent, or a
+ * send whose answer was lost (at `lostAt`) is recent: core may have taken it.
+ */
+function following(v: RecoveryView | undefined, sentId: string | null, lostAt: number | null): boolean {
   const current = v?.current ?? null;
   if (current !== null && UNDER_WAY.has(current.phase)) return true;
+  if (lostAt !== null && Date.now() - lostAt < LOST_FOLLOW_MS) return true;
   if (sentId === null) return false;
   const ops = [...(current ? [current] : []), ...(v?.recent ?? [])];
   return !ops.some((o) => o.id === sentId && !UNDER_WAY.has(o.phase));
@@ -179,16 +188,19 @@ const transient = (e: unknown) => e instanceof ApiError && (e.status === 0 || e.
  * they are read every second: nothing else says when it moves on, and through core's restart a
  * read fails, so a failure on its way is asked again until core answers.
  */
-function useRecovery(sentId: string | null) {
+function useRecovery(sentId: string | null, lostAt: number | null) {
   const qc = useQueryClient();
   return useQuery({
     queryKey: qk.recovery,
     queryFn: ({ signal }) => request<RecoveryView>("GET", "/instance/recovery", { signal }),
-    refetchInterval: (q) => (following(q.state.data, sentId) ? 1000 : false),
-    retry: (n, e) => (following(qc.getQueryData<RecoveryView>(qk.recovery), sentId) ? transient(e) : n < 1),
+    refetchInterval: (q) => (following(q.state.data, sentId, lostAt) ? 1000 : false),
+    retry: (n, e) => (following(qc.getQueryData<RecoveryView>(qk.recovery), sentId, lostAt) ? transient(e) : n < 1),
     retryDelay: 2000,
   });
 }
+
+/** A send that failed on its way (no answer, or a gateway's): core may have taken the file. */
+const lostAnswer = (e: unknown) => e instanceof ApiError && (e.status === 0 || (e.status >= 500 && e.status !== 507));
 
 /** The colour of an operation's phase: done, refused or failed, or under way. */
 function phaseTone(phase: RecoveryOperation["phase"]): string {
@@ -214,7 +226,9 @@ function OperationLine({ op, restarting }: Readonly<{ op: RecoveryOperation; res
         </p>
       )}
       {op.phase === "completed" && op.previous_kept_until && (
-        <p className="text-small text-muted-foreground">The state it replaced is kept on the server until {formatTime(op.previous_kept_until)}.</p>
+        <p className="text-small text-muted-foreground">
+          The state it replaced is kept on the server until {formatTime(op.previous_kept_until)}, unless another recovery replaces it first.
+        </p>
       )}
     </li>
   );
@@ -226,8 +240,10 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
   const [file, setFile] = React.useState<File | null>(null);
   const [confirming, setConfirming] = React.useState(false);
   const [sentId, setSentId] = React.useState<string | null>(null);
+  const [lostAt, setLostAt] = React.useState<number | null>(null);
   const input = React.useRef<HTMLInputElement>(null);
-  const { data } = useRecovery(sentId);
+  const status = useRecovery(sentId, lostAt);
+  const data = status.data;
   const current = data?.current ?? null;
   const recover = useMutation({
     mutationFn: (f: File) =>
@@ -235,6 +251,13 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
         body: f,
         headers: { "Content-Type": "application/octet-stream" },
       }),
+    onMutate: () => setLostAt(null),
+    onError: (e) => {
+      if (!lostAnswer(e)) return;
+      // Core may have taken it: follow its operations until that is known.
+      setLostAt(Date.now());
+      void qc.invalidateQueries({ queryKey: qk.recovery });
+    },
     onSuccess: (op) => {
       setSentId(op.id);
       setFile(null);
@@ -242,7 +265,8 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
       void qc.invalidateQueries({ queryKey: qk.recovery });
     },
   });
-  const underWay = current !== null && UNDER_WAY.has(current.phase);
+  // Nothing is offered while core's operations are unknown: one may be under way.
+  const underWay = data === undefined || (current !== null && UNDER_WAY.has(current.phase));
   // The restart: core asked for it, or the connection went once the backup was accepted.
   const restarting = !!data?.restarting || (current?.phase === "accepted" && connection !== "open");
   return (
@@ -264,7 +288,10 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
               the edges don't go back in time with core.
             </li>
             <li>Core restarts: every open page loses its connection and asks for the password again. Pages that read the old data reload.</li>
-            <li>The state it replaces is kept on the server for 7 days. If the recovered instance doesn't start, core goes back to it by itself.</li>
+            <li>
+              The state it replaces is kept on the server for 7 days, or until another recovery replaces it. If the recovered instance doesn't start, core goes
+              back to it by itself.
+            </li>
           </ul>
           <p className="mt-2 text-small text-muted-foreground">
             Core recovers only backups made by a release with the same database version. On the server, <code>picket-core recover</code> does the same with
@@ -290,11 +317,17 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
             {recover.isPending ? "Sending the backup…" : "Recover from this backup"}
           </Button>
         </div>
-        {recover.isError && (
+        {recover.isError && !lostAnswer(recover.error) && (
           <p role="alert" className="text-body text-attention-foreground" data-slot="recovery-refused">
             <SafeText>{`Core didn't take the backup: ${refusal(recover.error)}`}</SafeText>
           </p>
         )}
+        {recover.isError && lostAnswer(recover.error) && (
+          <p role="alert" className="text-body text-attention-foreground" data-slot="recovery-unknown">
+            <SafeText>{`Core's answer was lost (${refusal(recover.error)}): it may have taken the backup. Its operations below say so once core answers.`}</SafeText>
+          </p>
+        )}
+        {status.isError && data === undefined && <ErrorState error={status.error} onRetry={() => void status.refetch()} />}
         {data && (current || data.recent.length > 0) && (
           <ol className="space-y-3 border-t pt-3 text-body" aria-live="polite">
             {current && <OperationLine op={current} restarting={restarting} />}
@@ -312,7 +345,7 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
               <div className="space-y-2 text-body text-foreground">
                 <p>
                   Once core accepts the file, it restarts and everything this instance holds now is replaced, as listed on the page. Core keeps the current state
-                  for 7 days. Download a backup of it first if you may want it later.
+                  for 7 days, or until another recovery replaces it. Download a backup of it first if you may want it later.
                 </p>
                 <p className="font-mono text-small break-all">{file ? `${escapeControl(file.name)} (${formatBytes(file.size)})` : ""}</p>
               </div>

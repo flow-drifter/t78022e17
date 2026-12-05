@@ -7,6 +7,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AttentionList } from "@/components/patterns/attention";
+import { ErrorState } from "@/components/patterns/states";
 import { useQueryClient } from "@tanstack/react-query";
 import { resync, useEventStream, type ConnectionState } from "@/api/events";
 import { notePageDataset } from "@/api/dataset";
@@ -228,7 +229,7 @@ function useCoreUpdate(version: string | undefined): { from: string; to: string 
  * with (api/http.ts), so core refuses them until it is reloaded: a draft made from the replaced
  * data stays in its form but can't overwrite what the recovery brought back.
  */
-function useDatasetReplaced(dataset: string | undefined): boolean {
+function useDatasetReplaced(dataset: string | undefined): { known: boolean; replaced: boolean } {
   const qc = useQueryClient();
   const loadedWith = notePageDataset(dataset);
   const replaced = loadedWith !== null && dataset !== undefined && dataset !== loadedWith;
@@ -236,7 +237,7 @@ function useDatasetReplaced(dataset: string | undefined): boolean {
     // Each dataset that replaced the page's: a second recovery while it stays open reads again.
     if (replaced) resync(qc, true);
   }, [replaced, dataset, qc]);
-  return replaced;
+  return { known: loadedWith !== null, replaced };
 }
 
 export function AppShell({ children }: { children?: React.ReactNode }) {
@@ -246,7 +247,7 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
   const live = useEventStream(signedIn);
   const identity = useIdentity();
   const update = useCoreUpdate(identity.data?.version);
-  const replaced = useDatasetReplaced(identity.data?.dataset);
+  const { known, replaced } = useDatasetReplaced(identity.data?.dataset);
   const attention = useAttention();
   return (
     <div className="flex min-h-screen">
@@ -324,7 +325,14 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
             </span>
           </div>
         )}
-        <main id="main" className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
+        {!known && identity.isError && (
+          <div className="px-3 pt-3 sm:px-5">
+            <ErrorState error={identity.error} onRetry={() => void identity.refetch()} />
+          </div>
+        )}
+        {/* Out of reach until the page knows which dataset it reads (decision record 0240): every
+            change carries that dataset, so no draft is made before it is known. */}
+        <main id="main" inert={!known} className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
           {children ?? <Outlet />}
         </main>
       </div>

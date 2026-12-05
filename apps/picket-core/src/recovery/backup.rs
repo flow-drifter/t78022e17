@@ -38,6 +38,8 @@ pub const CLEARED: &[&str] = &[
     "activation_windows",
     "edge_events",
     "browser_lists",
+    // A build's work table, emptied at start anyway: what it marks as pending goes below.
+    "bundle_build_blobs",
 ];
 
 /// Positions in the left-out logs that rows the snapshot keeps hold, reset in the snapshot: an
@@ -261,6 +263,17 @@ fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<String>, Vec<Link>)>
         c.execute(sql, [])
             .with_context(|| format!("reset in the snapshot: {sql}"))?;
     }
+    // Blobs no row names: a build's pending ones (registered before their files are written, so
+    // a file may not be there yet) and what retention would collect. A recovered instance needs
+    // none of them.
+    c.execute(
+        &format!(
+            "DELETE FROM blobs WHERE blake3 IN (SELECT b.blake3 FROM blobs b WHERE {})",
+            crate::blobs::unreferenced_sql("b")
+        ),
+        [],
+    )
+    .context("drop the blobs nothing names from the snapshot")?;
     // One file, no journal beside it.
     c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
     let blobs = c

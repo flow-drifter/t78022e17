@@ -233,7 +233,9 @@ fn same_schema(c: &Connection) -> Result<(), Refusal> {
     crate::db::schema::create(&mut want, &crate::db::schema::CORE)?;
     let objects = |c: &Connection| -> rusqlite::Result<Vec<(String, String, Option<String>)>> {
         let mut st = c.prepare(
-            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+            // SQLite's own objects only: in LIKE, `_` would match any character.
+            "SELECT type, name, sql FROM sqlite_master WHERE lower(substr(name, 1, 7)) != 'sqlite_'
+             ORDER BY type, name",
         )?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect()
@@ -355,5 +357,22 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
 impl From<rusqlite::Error> for Refusal {
     fn from(e: rusqlite::Error) -> Self {
         Refusal::Other(e.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every object but SQLite's own is compared: one whose name only looks like SQLite's (a
+    /// trigger named `sqliteXtrigger`) is refused.
+    #[test]
+    fn an_extra_object_is_refused_whatever_its_name() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        same_schema(&c).unwrap();
+        c.execute_batch("CREATE TRIGGER sqliteXtrigger AFTER INSERT ON ui_account BEGIN SELECT 1; END;")
+            .unwrap();
+        assert!(matches!(same_schema(&c), Err(Refusal::Invalid(_))));
     }
 }

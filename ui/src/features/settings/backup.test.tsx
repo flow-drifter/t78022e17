@@ -41,10 +41,13 @@ beforeEach(() => {
 });
 
 async function chooseAndConfirm(user: ReturnType<typeof userEvent.setup>, f: File) {
-  await user.upload(await screen.findByLabelText("Backup file", undefined, T), f);
+  const input = await screen.findByLabelText("Backup file", undefined, T);
+  // Offered once core's operations are known: none is under way.
+  await waitFor(() => expect(input).toBeEnabled(), T);
+  await user.upload(input, f);
   await user.click(screen.getByRole("button", { name: "Recover from this backup" }));
   const dialog = await screen.findByRole("alertdialog", undefined, T);
-  expect(within(dialog).getByText(/Core keeps the current state for 7 days/)).toBeInTheDocument();
+  expect(within(dialog).getByText(/Core keeps the current state for 7 days, or until another recovery replaces it/)).toBeInTheDocument();
   await user.click(within(dialog).getByRole("button", { name: "Recover from this backup" }));
 }
 
@@ -149,6 +152,47 @@ describe("a recovery", () => {
     renderApp("/settings?tab=export");
     await chooseAndConfirm(user, backupFile());
     expect(await screen.findByText(/Core didn't take the backup: the data disk has too little free space/, undefined, T)).toBeInTheDocument();
+  });
+
+  it("says the outcome is unknown when core's answer is lost, and follows its operations until one shows", async () => {
+    const user = userEvent.setup();
+    let state = view(null);
+    mockApi([
+      { method: "GET", path: "/instance/recovery", body: () => state },
+      {
+        method: "POST",
+        path: "/instance/recovery",
+        body: () => {
+          // Core took it, but its answer never arrives.
+          state = view(op({ phase: "validating" }));
+          throw new TypeError("the connection was reset");
+        },
+      },
+    ]);
+    renderApp("/settings?tab=export");
+    await chooseAndConfirm(user, backupFile());
+    expect(await screen.findByText(/Core's answer was lost/, undefined, T)).toBeInTheDocument();
+    expect(screen.queryByText(/Core didn't take the backup/)).toBeNull();
+    expect(await screen.findByText(phaseText(op({ phase: "validating" }), false), undefined, T)).toBeInTheDocument();
+    expect(screen.getByLabelText("Backup file")).toBeDisabled();
+  });
+
+  it("says when core's operations can't be read, offers nothing meanwhile, and reads them again on Retry", async () => {
+    const user = userEvent.setup();
+    let fail = true;
+    mockApi([
+      {
+        method: "GET",
+        path: "/instance/recovery",
+        body: () => (fail ? reply(503, { error: { code: "unavailable", message: "core can't read its recovery state now" } }) : view(null)),
+      },
+    ]);
+    renderApp("/settings?tab=export");
+    expect(await screen.findByText("core can't read its recovery state now", undefined, T)).toBeInTheDocument();
+    expect(screen.getByLabelText("Backup file")).toBeDisabled();
+    fail = false;
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByLabelText("Backup file")).toBeEnabled(), T);
   });
 
   it("says each phase in words", () => {

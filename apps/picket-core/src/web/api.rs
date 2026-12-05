@@ -1650,7 +1650,9 @@ pub fn routes() -> Routes {
                 "A backup of the instance (decision record 0240): a .tar.zst archive of a snapshot of core.db and the files it names, with core's identity, the LAN CA and secrets.key, streamed as it is written. It holds key material: keep it as private as the data directory. 409 while another backup is downloaded; 507 without room on the data disk for the snapshot; a download that takes no data for 60 s is ended and fails",
                 "settings",
             )
-            .ok_raw(crate::recovery::api::MEDIA, backup_file_schema),
+            .ok_raw(crate::recovery::api::MEDIA, backup_file_schema)
+            .err("409", "Another backup is being downloaded (`busy`).")
+            .err("507", "The data disk has too little free space for the backup's snapshot."),
             crate::recovery::api::get_backup,
         )
         .route(
@@ -1672,7 +1674,12 @@ pub fn routes() -> Routes {
             )
             .body_raw(crate::recovery::api::MEDIA, backup_file_schema)
             .ok::<crate::recovery::Operation>()
-            .status("202"),
+            .status("202")
+            .err("408", "The upload sent nothing for 60 s.")
+            .err("409", "Another upload or recovery runs (`busy`, `recovery_running`).")
+            .err("413", "The file is larger than a backup this release recovers.")
+            .err("415", "Another media type than application/zstd or application/octet-stream.")
+            .err("507", "The data disk has too little free space for the file."),
             crate::recovery::api::post_recovery,
             // The upload streams into recovery/uploads/ with its own bound.
             |m| m.layer(axum::extract::DefaultBodyLimit::disable()),

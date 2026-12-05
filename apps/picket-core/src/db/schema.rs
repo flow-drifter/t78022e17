@@ -153,20 +153,8 @@ pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
 /// or other-version `core.db` exits 78, as does an other-version `metrics.db`; a missing
 /// `metrics.db` is created empty.
 pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
-    let core = DbOptions::core(data_dir);
+    check_core(data_dir)?;
     let metrics = DbOptions::metrics(data_dir);
-    if !core
-        .path
-        .try_exists()
-        .map_err(|e| ExitError::config(format!("cannot check {}: {e}", core.path.display())))?
-    {
-        return Err(ExitError::config(format!(
-            "{} is missing in {}; restore it from a backup (the marker says an instance lives here)",
-            core.path.display(),
-            data_dir.display()
-        )));
-    }
-    check(&core, &CORE)?;
     if !metrics
         .path
         .try_exists()
@@ -178,6 +166,23 @@ pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
             .map_err(|e| ExitError::config(format!("cannot create {}: {e:#}", metrics.path.display())))?;
     }
     check(&metrics, &METRICS)
+}
+
+/// `core.db` alone, as [`check_databases`] checks it: what an instance backup holds.
+pub fn check_core(data_dir: &Path) -> Result<(), ExitError> {
+    let core = DbOptions::core(data_dir);
+    if !core
+        .path
+        .try_exists()
+        .map_err(|e| ExitError::config(format!("cannot check {}: {e}", core.path.display())))?
+    {
+        return Err(ExitError::config(format!(
+            "{} is missing in {}; restore it from a backup (the marker says an instance lives here)",
+            core.path.display(),
+            data_dir.display()
+        )));
+    }
+    check(&core, &CORE)
 }
 
 /// `core.db`'s tables and indexes.

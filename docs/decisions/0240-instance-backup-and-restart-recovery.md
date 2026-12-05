@@ -127,7 +127,8 @@ core stopped during a LAN CA rotation, which its next start finishes).
    `core.db` keeps the old log from ever being applied to the new database. The marker stays in
    place, rewritten, so every start finds one.
 5. **Confirm or roll back.** The first start that reaches its ports marks the recovery
-   `completed`. A start that fails before it exits 1, never 78, so the supervisor starts core
+   `completed`. Until then a change from the UI is refused (`503 starting`), so a rollback never
+   undoes one that was acknowledged. A start that fails before it exits 1, never 78, so the supervisor starts core
    again. A start that finds an install it didn't confirm (a failure, or a stop first) swaps the
    parked instance back, keeping the failed one in `recovery/failed/<op>`, and marks the recovery
    `failed` with the reason. It rolls back once, so a candidate that can't start never makes core
@@ -139,7 +140,8 @@ instances survive it, and orphaned ones go.
 **Disk.** Peak use is the live instance, the upload, the unpacked candidate (up to the manifest's
 declared bytes; refused up front without room), and, after the install, the parked instance. The
 parked instance is kept for 7 days after a completed recovery, or until the next recovery replaces
-it. Compression doesn't reduce any of this.
+it; later refused uploads don't shorten that (the history keeps its operation while it lasts).
+Compression doesn't reduce any of this.
 
 **Compatibility.** A release restores only backups of its own `core.db` schema version, as `run`
 opens only that version. There is no conversion: core never migrates a database. Moving between
@@ -196,7 +198,10 @@ replayed, so a rejected save never becomes active.
 with each change (`X-Picket-Dataset`). A change made from another dataset is refused with
 `409 dataset_replaced`, so a stale tab can never overwrite the recovered state. The check comes
 after the session's: a recovery ends every session, so such a tab is asked to sign in first, and
-a request without a session learns nothing about the dataset. Pages also compare
+a request without a session learns nothing about the dataset. A page takes no input until it
+knows its dataset (it is inert while `GET identity` hasn't answered, with Retry when it fails),
+so no draft is made without one. Core still takes a change without the header: tools and scripts
+use the UI API without a page. Pages also compare
 the id each time their event socket opens. A tab that was offline during the recovery notices on
 reconnect, and discards what it read. Drafts stay in their forms: saving one is refused until it is
 made again.

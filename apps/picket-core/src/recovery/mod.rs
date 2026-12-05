@@ -226,12 +226,19 @@ pub struct State {
 }
 
 impl State {
-    /// Moves a final current operation into `recent`.
+    /// Moves a final current operation into `recent`, which keeps the last [`RECENT`] and any
+    /// older one whose parked state is still kept: the history is also what [`expire`] keeps
+    /// directories by, so later refusals never shorten a parked instance's window.
     pub fn settle(&mut self) {
         if let Some(op) = self.current.take_if(|o| o.phase.is_final()) {
             self.recent.insert(0, op);
-            self.recent.truncate(RECENT);
         }
+        let now = crate::util::now();
+        let mut n = 0;
+        self.recent.retain(|o| {
+            n += 1;
+            n <= RECENT || keeps_parked(o, now)
+        });
     }
 
     /// The operation under way, or the last one.
@@ -265,12 +272,21 @@ pub(crate) fn ensure_private_dir(p: &Path) -> Result<()> {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => anyhow::bail!("{} exists and is not a directory", p.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(p)
-                .with_context(|| format!("create {}", p.display()))?;
+            // The missing ancestors first; each new directory's name is made durable in its
+            // parent before anything (a journal step) depends on it.
+            let parent = p.parent().filter(|q| !q.as_os_str().is_empty());
+            if let Some(q) = parent {
+                ensure_private_dir(q)?;
+            }
+            match fs::DirBuilder::new().mode(0o700).create(p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return ensure_private_dir(p),
+                Err(e) => return Err(e).with_context(|| format!("create {}", p.display())),
+            }
             fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
+            if let Some(q) = parent {
+                crate::util::fsync_dir(q)?;
+            }
             Ok(())
         }
         Err(e) => Err(e).with_context(|| format!("stat {}", p.display())),
@@ -331,7 +347,11 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     if let Some(mut op) = st.current.take() {
         let mut persist = |op: &Operation| write_op(data_dir, op);
         match op.phase {
-            Phase::Validating => out.validate = Some(op.id.clone()),
+            Phase::Validating => {
+                // Validated again from its upload: what a stop left of its candidate goes first.
+                remove_any(&candidate_dir(data_dir, &op.id)).map_err(fail)?;
+                out.validate = Some(op.id.clone());
+            }
             Phase::Accepted | Phase::Installing => {
                 tracing::info!(operation = %op.id, "installing the accepted backup");
                 match install::install(data_dir, &mut op, &mut persist) {
@@ -370,6 +390,14 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     write_state(data_dir, &st).map_err(fail)?;
     expire(data_dir, &st);
     Ok(out)
+}
+
+/// `o`'s parked instance (`previous/`) or failed one (`failed/`) is still kept at `now`.
+fn keeps_parked(o: &Operation, now: jiff::Timestamp) -> bool {
+    let until = |t: Option<&str>| t.and_then(crate::util::parse_ts);
+    until(o.previous_kept_until.as_deref()).is_some_and(|u| u > now)
+        || (o.phase == Phase::Failed
+            && until(o.finished_at.as_deref()).is_some_and(|at| plus_window(at) > now))
 }
 
 fn plus_window(t: jiff::Timestamp) -> jiff::Timestamp {
@@ -544,6 +572,9 @@ pub struct Runtime {
     stream_idle_ms: std::sync::atomic::AtomicU64,
     /// What `at_start` found (the validation to resume).
     pub(crate) at_start: AtStart,
+    /// The install this start runs is confirmed (or there was none): until then a change from
+    /// the UI is refused, since a rollback would undo it.
+    confirmed: AtomicBool,
 }
 
 /// The most free space a backup or an upload leaves on the data disk besides what it writes
@@ -589,8 +620,19 @@ impl Runtime {
             stream_idle_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
                 STREAM_IDLE,
             )),
+            confirmed: AtomicBool::new(at_start.unconfirmed.is_none()),
             at_start,
         }
+    }
+
+    /// Whether the UI's changes are taken: not while the install this start runs is unconfirmed.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::SeqCst)
+    }
+
+    /// The install is confirmed ([`confirm_start`]).
+    pub(crate) fn set_confirmed(&self) {
+        self.confirmed.store(true, Ordering::SeqCst);
     }
 
     pub fn begin_backup(&self) -> Option<Slot> {
@@ -900,6 +942,27 @@ mod tests {
             assert_eq!(tag_of(d.path()), "new", "{damage}: the backup's password stays");
             assert_eq!(file(d.path(), "feeds/x"), "new");
         }
+    }
+
+    /// Refused uploads after a recovery never shorten its parked instance's window.
+    #[test]
+    fn later_refusals_keep_the_parked_instance() {
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let at = at_start(d.path()).unwrap();
+        confirm_start(d.path(), &at).unwrap();
+        for _ in 0..RECENT + 2 {
+            let mut st = read_state(d.path()).unwrap();
+            let mut op = Operation::new(new_id(), "upload", 1);
+            op.phase = Phase::Rejected;
+            st.current = Some(op);
+            st.settle();
+            write_state(d.path(), &st).unwrap();
+        }
+        at_start(d.path()).unwrap();
+        assert!(previous_dir(d.path(), &id).join("core.db").exists());
+        let st = read_state(d.path()).unwrap();
+        assert!(st.recent.iter().any(|o| o.id == id));
     }
 
     #[test]

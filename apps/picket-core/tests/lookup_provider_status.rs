@@ -13,6 +13,16 @@ async fn core() -> Core {
     c
 }
 
+/// Waits until the lookups runtime has loaded what was committed (`loaded` holds of its model):
+/// a reload still pending would otherwise read a later direct write to core.db.
+async fn runtime_loaded(c: &Core, loaded: impl Fn(&picket_core::config::Model) -> bool) {
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !loaded(&c.state.lookups.model()) {
+        assert!(tokio::time::Instant::now() < until, "the lookups runtime never loaded the commit");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 fn http_json(id: &str) -> Value {
     json!({"id": id, "name": id, "module": "http_json",
         "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
@@ -63,6 +73,8 @@ async fn lookup_provider_status_follows_core_db_at_once() {
         "right after the flush"
     );
     // Written to core.db without a publish: the runtime never sees it, the status does.
+    let want = flushed["cache_generation"].as_str().unwrap_or_default().to_string();
+    runtime_loaded(&c, |m| m.lookup_providers.get("p1").is_some_and(|p| p.cache_generation == want)).await;
     c.state
         .db
         .write(|db| {
@@ -141,6 +153,7 @@ async fn test_now_tests_the_committed_config() {
         assert_eq!(body["trigger"], "manual", "{body}");
         assert_eq!(body["result"], "pass", "{body}");
     }
+    runtime_loaded(&c, |m| m.lookup_providers.contains_key("t4")).await;
     c.state
         .db
         .write(|db| {
