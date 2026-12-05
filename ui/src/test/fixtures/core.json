@@ -2526,6 +2526,7 @@
   "next_cursor": null
  },
  "/identity": {
+  "dataset": "d-0000000000000001",
   "fingerprint": "SHA256:pkPxy81t28AJItfPCK+UKSmlBhqHAqb9NNFsN6vJTu4",
   "instance_id": "ae2acedc72d5fa31ce5f5bae0aef5901",
   "lanca_download": "/lanca/ca.crt",

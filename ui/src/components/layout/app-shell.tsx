@@ -7,7 +7,9 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AttentionList } from "@/components/patterns/attention";
-import { useEventStream, type ConnectionState } from "@/api/events";
+import { useQueryClient } from "@tanstack/react-query";
+import { resync, useEventStream, type ConnectionState } from "@/api/events";
+import { notePageDataset } from "@/api/dataset";
 import { useIdentity, useOpenAlerts } from "@/api/queries";
 import { busiestAreaSearch } from "@/features/alerts/search";
 import { useAttention, type Attention } from "@/features/attention/attention";
@@ -217,6 +219,25 @@ function useCoreUpdate(version: string | undefined): { from: string; to: string 
   return loadedWith === version ? null : { from: loadedWith, to: version };
 }
 
+/**
+ * True once core serves another dataset than this page read (decision record 0240: an instance
+ * recovery replaced core's data and restarted it). Core's identity is read again each time the
+ * event socket opens, so a tab that was closed or offline during the recovery sees it on
+ * reconnect. Everything the page read is read again at once and an open manual-feed editor reads
+ * its file again (`resync`, as replaced). The page's changes still carry the dataset it loaded
+ * with (api/http.ts), so core refuses them until it is reloaded: a draft made from the replaced
+ * data stays in its form but can't overwrite what the recovery brought back.
+ */
+function useDatasetReplaced(dataset: string | undefined): boolean {
+  const qc = useQueryClient();
+  const loadedWith = notePageDataset(dataset);
+  const replaced = loadedWith !== null && dataset !== undefined && dataset !== loadedWith;
+  React.useEffect(() => {
+    if (replaced) resync(qc, true);
+  }, [replaced, qc]);
+  return replaced;
+}
+
 export function AppShell({ children }: { children?: React.ReactNode }) {
   const [open, setOpen] = React.useState(false);
   const signedIn = useSessionState() === "ok";
@@ -224,6 +245,7 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
   const live = useEventStream(signedIn);
   const identity = useIdentity();
   const update = useCoreUpdate(identity.data?.version);
+  const replaced = useDatasetReplaced(identity.data?.dataset);
   const attention = useAttention();
   return (
     <div className="flex min-h-screen">
@@ -274,6 +296,19 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
           <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-info/40 bg-info-surface px-5 py-2 text-body">
             <RefreshCwIcon className="size-4 shrink-0 text-info-foreground" aria-hidden />
             <span>{`Picket was updated (${escapeControl(update.from)} → ${escapeControl(update.to)}). Reload to use the new version.`}</span>
+            <Button size="sm" variant="outline" className="ml-auto" onClick={() => page.reload()}>
+              Reload
+            </Button>
+          </div>
+        )}
+        {replaced && (
+          // Persistent, and never a reload by itself: the page may hold drafts, which core now refuses.
+          <div role="alert" data-slot="dataset-replaced" className="flex flex-wrap items-center gap-2 border-b border-attention/50 bg-attention-surface px-5 py-2 text-body">
+            <TriangleAlertIcon className="size-4 shrink-0 text-attention-foreground" aria-hidden />
+            <span>
+              This instance was recovered from a backup, which replaced the data this page had read. What it shows now is read again;
+              changes made from the earlier data are refused. Reload before changing anything.
+            </span>
             <Button size="sm" variant="outline" className="ml-auto" onClick={() => page.reload()}>
               Reload
             </Button>

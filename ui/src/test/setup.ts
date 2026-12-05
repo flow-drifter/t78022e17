@@ -4,6 +4,8 @@ import { cleanup } from "@testing-library/react";
 import { noteViolations, takeViolations } from "./mock-api";
 import { eventViolations } from "./contract";
 import { session } from "@/api/session";
+// Not api/http.ts: its client takes the Request class below when it is first imported.
+import { resetPageDataset } from "@/api/dataset";
 
 function polyfill(target: object, key: PropertyKey, value: unknown) {
   if (Reflect.get(target, key) === undefined) Reflect.set(target, key, value);
@@ -25,6 +27,8 @@ afterEach(() => {
   cleanup();
   // The sign-in state is the page's, module-wide: each test starts signed in.
   session.set("ok");
+  // The dataset the page read is module-wide too: each test's page reads its own.
+  resetPageDataset();
   const refused = takeViolations();
   if (refused.length) throw new Error(`The UI sent requests core would refuse (test/contract.ts):\n${[...new Set(refused)].join("\n")}`);
 });

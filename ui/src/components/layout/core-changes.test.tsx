@@ -1,0 +1,142 @@
+// What the app shell says when the core it talks to changed under it: another release (a banner
+// asking to reload), or another dataset after an instance recovery (decision record 0240: the
+// page reads everything again, says so, and its changes carry the dataset it loaded with, which
+// core refuses from then on).
+import { describe, expect, it, vi } from "vitest";
+import { act, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { mockApi, type Call } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
+import { feedRunFrame } from "@/test/events";
+import { notePageDataset } from "@/api/dataset";
+import { protectRequest } from "@/api/http";
+import { page } from "@/lib/page";
+
+const T = { timeout: 8000 };
+type Rec = Record<string, unknown>;
+const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface FakeSocket {
+  open(): void;
+  emit(data: unknown): void;
+  onclose: (() => void) | null;
+}
+const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
+const socket = () => sockets().at(-1)!;
+/** Core restarts: the socket closes, and the page opens a new one (after the 1 s backoff). */
+async function reconnect() {
+  const n = sockets().length;
+  act(() => socket().onclose?.());
+  await waitFor(() => expect(sockets().length).toBe(n + 1), T);
+  act(() => socket().open());
+}
+
+describe("a banner when core's version isn't the one the page loaded with", () => {
+  const BANNER = /^Picket was updated \(0\.1\.0 → 0\.2\.0\)\. Reload to use the new version\.$/;
+  /** The app with core's identity answering `version()`. */
+  function withVersion(version: () => string) {
+    const { calls, fixtures } = mockApi([{ method: "GET", path: "/identity", body: () => ({ ...(fixtures["/identity"] as Rec), version: version() }) }]);
+    return calls;
+  }
+
+  it("shows it on a reconnect to an upgraded core, with Reload; never reloads by itself, and stays", async () => {
+    const reload = vi.spyOn(page, "reload").mockImplementation(() => {});
+    try {
+      const user = userEvent.setup();
+      let version = "0.1.0";
+      const calls = withVersion(() => version);
+      const { queryClient } = renderApp("/");
+      await screen.findByText("core 0.1.0", undefined, T);
+      act(() => socket().open());
+      await waitFor(() => expect(gets(calls, "/identity").length).toBe(2), T);
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+      expect(screen.queryByText(BANNER)).toBeNull();
+      // Core restarts upgraded: the socket closes and reconnects; the page reads the identity again.
+      version = "0.2.0";
+      await reconnect();
+      const banner = (await screen.findByText(BANNER, undefined, T)).closest("[role=alert]") as HTMLElement;
+      expect(banner).not.toBeNull();
+      expect(reload).not.toHaveBeenCalled();
+      // It stays: more events, another reconnect.
+      act(() => socket().emit(feedRunFrame([{ feed: "manual-block", run: 70 }])));
+      await reconnect();
+      await pause(300);
+      expect(screen.getByText(BANNER)).toBeInTheDocument();
+      expect(reload).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Reload" }));
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      reload.mockRestore();
+    }
+  });
+
+  it("shows it on the first open when core changed after the page loaded", async () => {
+    let version = "0.1.0";
+    withVersion(() => version);
+    renderApp("/");
+    await screen.findByText("core 0.1.0", undefined, T);
+    version = "0.2.0";
+    act(() => socket().open());
+    expect(await screen.findByText(BANNER, undefined, T)).toBeInTheDocument();
+  });
+
+  it("no banner after a reconnect to the same version", async () => {
+    const calls = withVersion(() => "0.1.0");
+    const { queryClient } = renderApp("/");
+    await screen.findByText("core 0.1.0", undefined, T);
+    act(() => socket().open());
+    const n = gets(calls, "/identity").length;
+    await reconnect();
+    await waitFor(() => expect(gets(calls, "/identity").length).toBeGreaterThan(n), T);
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+    expect(screen.queryByText(/Picket was updated/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+  });
+});
+
+describe("a dataset another than the one the page read (an instance recovery)", () => {
+  const BANNER = /This instance was recovered from a backup/;
+  function withDataset(dataset: () => string) {
+    const { calls, fixtures } = mockApi([{ method: "GET", path: "/identity", body: () => ({ ...(fixtures["/identity"] as Rec), dataset: dataset() }) }]);
+    return calls;
+  }
+
+  it("on a reconnect to a recovered core: reads everything again and says so, with Reload, never by itself", async () => {
+    const reload = vi.spyOn(page, "reload").mockImplementation(() => {});
+    try {
+      const user = userEvent.setup();
+      let dataset = "d-aaaaaaaaaaaaaaaa";
+      const calls = withDataset(() => dataset);
+      const { queryClient } = renderApp("/");
+      await screen.findByText("core 0.1.0", undefined, T);
+      act(() => socket().open());
+      await waitFor(() => expect(gets(calls, "/identity").length).toBe(2), T);
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+      expect(screen.queryByText(BANNER)).toBeNull();
+      // Core restarts with the backup's data: the page sees the new dataset when it reconnects.
+      dataset = "d-bbbbbbbbbbbbbbbb";
+      const alerts = gets(calls, "/alerts").length;
+      await reconnect();
+      expect(await screen.findByText(BANNER, undefined, T)).toBeInTheDocument();
+      await waitFor(() => expect(gets(calls, "/alerts").length).toBeGreaterThan(alerts), T);
+      expect(reload).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Reload" }));
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      reload.mockRestore();
+    }
+  });
+
+  it("a page's changes carry the dataset it loaded with, not a later one", () => {
+    expect(notePageDataset(undefined)).toBeNull();
+    expect(notePageDataset("d-aaaaaaaaaaaaaaaa")).toBe("d-aaaaaaaaaaaaaaaa");
+    expect(notePageDataset("d-bbbbbbbbbbbbbbbb")).toBe("d-aaaaaaaaaaaaaaaa");
+    const post = protectRequest(new Request("http://x/api/ui/v1/profiles", { method: "POST", body: "{}" }));
+    expect(post.headers.get("x-picket-dataset")).toBe("d-aaaaaaaaaaaaaaaa");
+    const bodiless = protectRequest(new Request("http://x/api/ui/v1/feed-providers/p/check", { method: "POST" }));
+    expect(bodiless.headers.get("x-picket-dataset")).toBe("d-aaaaaaaaaaaaaaaa");
+    const get = protectRequest(new Request("http://x/api/ui/v1/profiles"));
+    expect(get.headers.get("x-picket-dataset")).toBeNull();
+  });
+});
