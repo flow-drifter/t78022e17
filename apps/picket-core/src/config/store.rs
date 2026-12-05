@@ -242,6 +242,13 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             m.proxies.insert(p.id.clone(), p);
         }
     }
+    if want(EntityKind::Network) {
+        let mut st = conn.prepare("SELECT body_json FROM networks")?;
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            let n: NetworkDef = serde_json::from_str(&row?)?;
+            m.networks.insert(n.id.clone(), n);
+        }
+    }
     if want(EntityKind::UpstreamGroup) {
         let mut st =
             conn.prepare("SELECT id, name, strategy, optimistic, members_json FROM upstream_groups")?;
@@ -570,6 +577,16 @@ pub fn write_proxy(tx: &Transaction<'_>, p: &ProxyDef) -> Result<()> {
     Ok(())
 }
 
+/// Stores one of the admin's networks (the built-in ones are never stored).
+pub fn write_network(tx: &Transaction<'_>, n: &NetworkDef) -> Result<()> {
+    tx.execute(
+        "INSERT INTO networks(id, body_json) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET body_json = excluded.body_json",
+        params![n.id, to_json(n)?],
+    )?;
+    Ok(())
+}
+
 pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
     tx.execute(
         "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -797,6 +814,9 @@ fn delete_rows(tx: &Transaction<'_>, kind: EntityKind, id: &str) -> Result<()> {
         }
         EntityKind::Proxy => {
             tx.execute("DELETE FROM proxies WHERE id = ?1", [id])?;
+        }
+        EntityKind::Network => {
+            tx.execute("DELETE FROM networks WHERE id = ?1", [id])?;
         }
         EntityKind::UpstreamGroup => {
             tx.execute("DELETE FROM upstream_groups WHERE id = ?1", [id])?;
@@ -1049,6 +1069,9 @@ pub fn apply_selected(
     let mut unselected: Vec<String> = Vec::new();
     let id = match op {
         Op::Delete(id) => {
+            if kind == EntityKind::Network {
+                super::networks::refuse_delete(&before, &id)?;
+            }
             if system::is_system(kind, &id)
                 || (kind == EntityKind::FeedProvider
                     && before.feed_providers.get(&id).is_some_and(|p| p.system))
@@ -1350,6 +1373,7 @@ fn remove(m: &mut Model, kind: EntityKind, id: &str) {
         EntityKind::Profile => drop(m.profiles.remove(id)),
         EntityKind::Upstream => drop(m.upstreams.remove(id)),
         EntityKind::Proxy => drop(m.proxies.remove(id)),
+        EntityKind::Network => drop(m.networks.remove(id)),
         EntityKind::UpstreamGroup => drop(m.upstream_groups.remove(id)),
         EntityKind::ForwardZone => drop(m.forward_zones.remove(id)),
         EntityKind::FeedProvider => drop(m.feed_providers.remove(id)),
@@ -1457,6 +1481,27 @@ fn insert(
             let mut p: ProxyDef = parse(kind, body)?;
             let id = resolve_id!(p, id);
             m.proxies.insert(id.clone(), p);
+            id
+        }
+        EntityKind::Network => {
+            if let Some(p) = path_id.filter(|p| super::networks::is_builtin(p)) {
+                return Err(CoreError::Forbidden(format!(
+                    "network {p:?} is built in: it can't be edited or deleted"
+                )));
+            }
+            let mut body = body;
+            if let (Some(id), Some(fields)) = (path_id, body.as_object_mut()) {
+                fields.entry("id").or_insert_with(|| Value::String(id.into()));
+            }
+            let mut n: NetworkDef = parse(kind, body)?;
+            let id = resolve_id!(n, id);
+            n.system = false;
+            n.entries = n
+                .entries
+                .iter()
+                .map(|e| super::networks::normalize_entry(e))
+                .collect();
+            m.networks.insert(id.clone(), n);
             id
         }
         EntityKind::UpstreamGroup => {
@@ -1605,6 +1650,7 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
                 invalidate_proxy_consumers(tx, id)?;
             }
         }
+        EntityKind::Network => write_network(tx, &after.networks[id])?,
         EntityKind::UpstreamGroup => write_group(tx, &after.upstream_groups[id])?,
         EntityKind::ForwardZone => write_zone(tx, &after.forward_zones[id])?,
         EntityKind::FeedProvider => persist_provider(tx, before, after, id)?,
@@ -2018,6 +2064,9 @@ fn entity_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
         EntityKind::Profile => vals(&m.profiles),
         EntityKind::Upstream => vals(&m.upstreams),
         EntityKind::Proxy => vals(&m.proxies),
+        EntityKind::Network => super::networks::all(m)
+            .filter_map(|n| serde_json::to_value(n).ok().map(|v| (n.id.clone(), v)))
+            .collect(),
         EntityKind::UpstreamGroup => vals(&m.upstream_groups),
         EntityKind::ForwardZone => vals(&m.forward_zones),
         EntityKind::FeedProvider => vals(&m.feed_providers),

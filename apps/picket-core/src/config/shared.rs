@@ -289,6 +289,8 @@ pub struct Refs {
     /// Every group's members, as the cross-check tells a record's group apart from its own
     /// members at query time (a record forwarded before an edit still names its old group).
     pub groups: BTreeMap<String, Vec<Identity>>,
+    /// The web port's allow lists, expanded from the networks they name (`config::networks`).
+    pub allow: super::networks::AllowLists,
     /// Read from core.db. Until then (`Refs::default()`) core's resolver is a group with no
     /// member, which builds no client: nothing falls back to the host's resolver.
     pub loaded: bool,
@@ -299,6 +301,7 @@ pub fn refs(m: &Model) -> Refs {
     Refs {
         core_resolver: core_resolver(m),
         crosscheck: crosscheck(m),
+        allow: super::networks::allow_lists(m),
         loaded: true,
         groups: m
             .upstream_groups
@@ -311,12 +314,13 @@ pub fn refs(m: &Model) -> Refs {
     }
 }
 
-/// Reads what [`refs`] needs (settings, upstreams and groups only).
+/// Reads what [`refs`] needs (settings, upstreams, groups and networks only).
 pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     use super::model::EntityKind;
     let mut m = super::store::load_selected(c, Some(EntityKind::Upstream), &Default::default())?;
     m.upstream_groups =
         super::store::load_selected(c, Some(EntityKind::UpstreamGroup), &Default::default())?.upstream_groups;
+    m.networks = super::store::load_selected(c, Some(EntityKind::Network), &Default::default())?.networks;
     Ok(refs(&m))
 }
 

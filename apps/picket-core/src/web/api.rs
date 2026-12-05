@@ -69,6 +69,7 @@ pub const ENTITY_ROUTES: &[EntityRoute] = &[
     entity::<model::ListenerDef>(EntityKind::Listener, "listeners", "Listeners"),
     entity::<model::ProfileDef>(EntityKind::Profile, "profiles", "Profiles"),
     entity::<model::ProxyDef>(EntityKind::Proxy, "proxies", "Proxies"),
+    entity::<model::NetworkDef>(EntityKind::Network, "networks", "Networks"),
     entity::<model::UpstreamDef>(EntityKind::Upstream, "upstreams", "Upstreams"),
     entity::<model::UpstreamGroupDef>(EntityKind::UpstreamGroup, "upstream-groups", "Upstream groups"),
     entity::<model::ForwardZoneDef>(EntityKind::ForwardZone, "forward-zones", "Forward zones"),

@@ -1,5 +1,5 @@
 //! The Prometheus export (api.md §7; build-and-test.md §5 Metrics: "`/metrics` read by a
-//! Prometheus text parser, and off while `metrics.allow_cidrs` is empty"): every series core
+//! Prometheus text parser, and off while `metrics.allow_networks` is empty"): every series core
 //! records or receives (`metrics::HEARTBEAT_SERIES`, `metrics::CORE_SERIES`, and the export's own
 //! `export_only`, bundle statistics included) appears in `/metrics` under its name, type and
 //! labels. A series added to either list, or a heartbeat field added to picket-api, without being
@@ -604,7 +604,7 @@ async fn scrape(c: &common::Core) -> (String, prom::Scrape) {
 }
 
 fn exporting() -> Option<Value> {
-    Some(json!({"web": {"tls": "off"}, "metrics": {"allow_cidrs": ["127.0.0.0/8", "::1/128"]}}))
+    Some(json!({"web": {"tls": "off"}, "metrics": {"allow_networks": [{"network": "this-machine"}]}}))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -699,7 +699,7 @@ async fn deleted_providers_and_feeds_leave_the_export() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn metrics_is_off_without_allow_cidrs() {
+async fn metrics_is_off_without_allow_networks() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let r = common::client()
         .get(format!("{}/metrics", c.base("http")))

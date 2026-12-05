@@ -68,7 +68,8 @@ pub struct Schema {
 /// counts the transition-only records kept and not kept, as `activation_query_bounds` does before
 /// the window exists, and records the transition-only rows a checked window still has to delete.
 /// Version 25 stores a lookup provider's intent (`lookup_providers.intent_json`): its typed
-/// columns hold the effective definition, refreshed at each start (#12, decision record 0220).
+/// columns hold the effective definition, refreshed at each start (#12, decision record 0220);
+/// and the admin's networks (`networks`), which profiles, edges and settings refer to.
 pub const CORE: Schema = Schema {
     name: "core.db",
     version: 25,
@@ -250,6 +251,11 @@ CREATE TABLE upstreams (
 ) STRICT;
 
 CREATE TABLE proxies (
+    id TEXT PRIMARY KEY,
+    body_json TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE networks (
     id TEXT PRIMARY KEY,
     body_json TEXT NOT NULL
 ) STRICT;
@@ -1866,6 +1872,7 @@ mod tests {
         "lookup_verdicts",
         "manual_files",
         "metric_outbox",
+        "networks",
         "policy_drops",
         "preset_pending",
         "profiles",

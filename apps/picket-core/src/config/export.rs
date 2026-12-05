@@ -82,7 +82,7 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     BundleDef, ClientDef, EdgeDef, FeedDef, FeedProviderDef, ForwardZoneDef, ListenerDef, LookupProviderDef,
-    Model, ProfileDef, ProxyDef, SecretMeta, UpstreamDef, UpstreamGroupDef,
+    Model, NetworkDef, ProfileDef, ProxyDef, SecretMeta, UpstreamDef, UpstreamGroupDef,
 };
 use super::{EntityKind, store, validate};
 
@@ -152,6 +152,9 @@ pub struct Configuration {
     pub upstream_groups: Vec<UpstreamGroupDef>,
     #[serde(default)]
     pub proxies: Vec<ProxyDef>,
+    /// The admin's networks; the built-in ones come with the release.
+    #[serde(default)]
+    pub networks: Vec<NetworkDef>,
     #[serde(default)]
     pub forward_zones: Vec<ForwardZoneDef>,
     #[serde(default)]
@@ -303,6 +306,7 @@ pub const TABLES: &[(&str, Fate)] = &[
     ("profiles", Fate::Restored),
     ("upstreams", Fate::Restored),
     ("proxies", Fate::Restored),
+    ("networks", Fate::Restored),
     ("upstream_groups", Fate::Restored),
     ("forward_zones", Fate::Restored),
     ("feed_providers", Fate::Restored),
@@ -1055,6 +1059,7 @@ pub fn write_export_checked<W: std::io::Write>(
         profiles: m.profiles.values().cloned().collect(),
         upstreams: m.upstreams.values().cloned().collect(),
         proxies: m.proxies.values().cloned().collect(),
+        networks: m.networks.values().cloned().collect(),
         upstream_groups: m.upstream_groups.values().cloned().collect(),
         forward_zones: m.forward_zones.values().cloned().collect(),
         feed_providers: m
@@ -1443,6 +1448,15 @@ fn check_head_with(
     unique("listener", &cfg.listeners, |e| e.id.clone(), &mut m.listeners)?;
     unique("profile", &cfg.profiles, |e| e.id.clone(), &mut m.profiles)?;
     unique("proxy", &cfg.proxies, |e| e.id.clone(), &mut m.proxies)?;
+    unique("network", &cfg.networks, |e| e.id.clone(), &mut m.networks)?;
+    for n in m.networks.values_mut() {
+        n.system = false;
+        n.entries = n
+            .entries
+            .iter()
+            .map(|e| super::networks::normalize_entry(e))
+            .collect();
+    }
     unique("upstream", &cfg.upstreams, |e| e.id.clone(), &mut m.upstreams)?;
     unique(
         "upstream group",
@@ -1537,6 +1551,7 @@ fn check_head_with(
         EntityKind::Profile,
         EntityKind::Upstream,
         EntityKind::Proxy,
+        EntityKind::Network,
         EntityKind::UpstreamGroup,
         EntityKind::ForwardZone,
         EntityKind::FeedProvider,
@@ -1981,6 +1996,9 @@ pub fn restore_in(
     }
     for p in m.proxies.values() {
         store::write_proxy(tx, p)?;
+    }
+    for n in m.networks.values() {
+        store::write_network(tx, n)?;
     }
     for g in m.upstream_groups.values() {
         store::write_group(tx, g)?;

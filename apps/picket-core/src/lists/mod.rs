@@ -1,6 +1,6 @@
 //! Browser lists (bundles.md §8; core.md §1 `lists`, §12): one per bundle that takes `browser`
 //! rules, and two (pruned and full) per profile with `browser_list` on, served under `/lists/*`
-//! on the web port and the plain-HTTP port behind `lists.allow_cidrs`.
+//! on the web port and the plain-HTTP port behind `lists.allow_networks`.
 //!
 //! | Module | Job |
 //! |---|---|

@@ -56,6 +56,7 @@ test_modules!(
     lookups,
     lookups_e2e,
     metrics_export,
+    networks,
     query_preview,
     recheck,
     retention,

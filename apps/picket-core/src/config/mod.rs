@@ -8,6 +8,7 @@ pub mod journal;
 pub mod layers;
 pub mod live;
 pub mod model;
+pub mod networks;
 pub mod refs;
 pub mod secrets;
 pub mod shared;
@@ -591,13 +592,15 @@ mod tests {
         let gen_rx = c.subscribe();
         let resume = c.db().pause_writer();
         poll_once_then_drop(c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["10.0.0.0/8"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "private"}]}}),
             Actor::cli(),
         ));
         resume.send(()).unwrap();
         assert!(c.db().ping(std::time::Duration::from_secs(5)).await);
-        assert_eq!(stored(&c).await.web.allow_cidrs, vec!["10.0.0.0/8"]);
-        assert_eq!(c.settings().web.allow_cidrs, vec!["10.0.0.0/8"]);
+        let private = vec![model::NetworkRef::new("private")];
+        assert_eq!(stored(&c).await.web.allow_networks, private);
+        assert_eq!(c.settings().web.allow_networks, private);
+        assert!(c.refs().allow.web.contains(&"10.0.0.0/8".parse().unwrap()));
         assert!(gen_rx.has_changed().unwrap(), "subscribers are told");
     }
 
@@ -608,21 +611,22 @@ mod tests {
         let resume = c.db().pause_writer();
         let waker = futures_util::task::noop_waker();
         let mut first = pin!(c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["0.0.0.0/0"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "everyone"}]}}),
             Actor::cli()
         ));
         assert!(first.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         resume.send(()).unwrap();
         // The second save commits after the first and restricts access.
         c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["127.0.0.1/32"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "this-machine"}]}}),
             Actor::cli(),
         )
         .await
         .unwrap();
         // The first caller resumes last.
         first.await.unwrap();
-        assert_eq!(stored(&c).await.web.allow_cidrs, vec!["127.0.0.1/32"]);
-        assert_eq!(c.settings().web.allow_cidrs, vec!["127.0.0.1/32"]);
+        let local = vec![model::NetworkRef::new("this-machine")];
+        assert_eq!(stored(&c).await.web.allow_networks, local);
+        assert_eq!(c.settings().web.allow_networks, local);
     }
 }

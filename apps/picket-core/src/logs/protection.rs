@@ -132,19 +132,21 @@ fn admits(model: &Model, profile: &str, mac: Option<&str>, ip: Option<IpAddr>) -
     };
     let mac_ok = |m: &str| mac.is_some_and(|x| x.eq_ignore_ascii_case(m));
     let ip_ok = |n: &str| net_of(n).zip(ip).is_some_and(|(n, ip)| n.contains(&ip));
-    p.edge.admitted_sources.iter().any(|s| {
-        if net_of(s).is_some() {
-            return ip_ok(s);
-        }
-        if s.len() == 17 && s.contains(':') {
-            return mac_ok(s);
-        }
-        model
-            .clients
-            .iter()
-            .filter(|c| c.name == *s)
-            .any(|c| c.macs.iter().any(|m| mac_ok(m)) || c.source_ips.iter().any(|n| ip_ok(n)))
-    })
+    crate::config::networks::admitted_sources(model, p)
+        .iter()
+        .any(|s| {
+            if net_of(s).is_some() {
+                return ip_ok(s);
+            }
+            if s.len() == 17 && s.contains(':') {
+                return mac_ok(s);
+            }
+            model
+                .clients
+                .iter()
+                .filter(|c| c.name == *s)
+                .any(|c| c.macs.iter().any(|m| mac_ok(m)) || c.source_ips.iter().any(|n| ip_ok(n)))
+        })
 }
 
 /// The client entries whose `source_ips` hold `ip`, most specific range first (ties in list
@@ -253,14 +255,16 @@ pub(crate) fn missing_address_can_change_profile(
                     .iter()
                     .any(|r| r.contains(&net.network()) || net.contains(&r.network()))
         };
-        p.edge.admitted_sources.iter().any(|s| {
-            net_of(s).is_some_and(&intersects)
-                || model
-                    .clients
-                    .iter()
-                    .filter(|c| c.name == *s)
-                    .any(|c| c.source_ips.iter().filter_map(|r| net_of(r)).any(&intersects))
-        })
+        crate::config::networks::admitted_sources(model, p)
+            .iter()
+            .any(|s| {
+                net_of(s).is_some_and(&intersects)
+                    || model
+                        .clients
+                        .iter()
+                        .filter(|c| c.name == *s)
+                        .any(|c| c.source_ips.iter().filter_map(|r| net_of(r)).any(&intersects))
+            })
     };
     if let Some(p) = named {
         return !admits(model, p, mac, None) && may_admit(p, None);
@@ -518,7 +522,16 @@ mod tests {
                 name: id.into(),
                 ..Default::default()
             };
-            p.edge.admitted_sources = sources.into_iter().map(str::to_string).collect();
+            m.networks.insert(
+                id.into(),
+                crate::config::model::NetworkDef {
+                    id: id.into(),
+                    name: id.into(),
+                    entries: sources.into_iter().map(str::to_string).collect(),
+                    system: false,
+                },
+            );
+            p.admitted_sources = vec![crate::config::model::SourceRef::Network(id.into())];
             m.profiles.insert(id.into(), p);
         }
         m.clients = vec![

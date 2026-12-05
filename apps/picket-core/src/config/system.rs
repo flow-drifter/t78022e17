@@ -127,6 +127,7 @@ pub fn dnssec_profile() -> ProfileDef {
         id: DNSSEC_PROFILE.into(),
         name: "DNSSEC validator".into(),
         system: true,
+        admitted_sources: vec![],
         edge,
         traffic_alerts: super::model::TrafficAlerts {
             feed_categories: vec![],

@@ -356,10 +356,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     let mut sync: BTreeSet<String> = BTreeSet::new();
     for (id, p) in &model.profiles {
         let mut ep = p.edge.clone();
-        if id == DNSSEC_PROFILE {
+        ep.admitted_sources = if id == DNSSEC_PROFILE {
             // core.md §8: only core's (source) addresses may name it.
-            ep.admitted_sources = dnssec_sources(model, state);
-        }
+            dnssec_sources(model, state)
+        } else {
+            // The networks' ranges and MACs and the client entries' names (decision record 0220).
+            crate::config::networks::admitted_sources(model, p)
+        };
         zones.extend(ep.forward_zones.iter().cloned());
         bundles.extend(ep.allow.iter().cloned());
         bundles.extend(ep.block.iter().cloned());
@@ -475,7 +478,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
 
     let s = &edge.settings;
     cfg.cache = s.cache;
-    cfg.firewall = s.firewall.clone();
+    // The firewall's networks as their address ranges (decision record 0220).
+    cfg.firewall = picket_api::edge_config::FirewallConfig {
+        interfaces: s.firewall.interfaces.clone(),
+        always_reachable: crate::config::networks::expand_addresses(model, &s.firewall.always_reachable),
+        exempt_sources: crate::config::networks::expand_addresses(model, &s.firewall.exempt_sources),
+        ack_wait_ms: s.firewall.ack_wait_ms,
+    };
     cfg.unifi = s.unifi.clone();
     cfg.logging = s.logging;
     // The edge's spool keeps records for the log retention window (storage.md §4), rounded up

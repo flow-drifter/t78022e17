@@ -50,6 +50,19 @@ pub async fn put_entity(c: &Core, kind: &str, id: &str, body: Value) {
     assert!(st.is_success(), "{kind}/{id}: {st} {}", r.text().await.unwrap());
 }
 
+/// Saves network `id` holding `entries` and returns a list of references naming it, as a
+/// profile's `admitted_sources` or an allow list takes it.
+pub async fn network(c: &Core, id: &str, entries: &[&str]) -> Value {
+    put_entity(
+        c,
+        "networks",
+        id,
+        serde_json::json!({"id": id, "name": id, "entries": entries}),
+    )
+    .await;
+    serde_json::json!([{"network": id}])
+}
+
 /// A manual feed in adblock format.
 pub async fn manual_feed(c: &Core, id: &str, extra: Value) {
     let mut body = json!({"id": id, "name": id, "format": "adblock"});

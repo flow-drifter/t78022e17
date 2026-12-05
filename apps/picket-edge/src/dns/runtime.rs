@@ -135,6 +135,16 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
             shared::GROUP_UPSTREAMS,
         );
     }
+    count(
+        "firewall.always_reachable".into(),
+        cfg.firewall.always_reachable.len(),
+        shared::FIREWALL_NETS,
+    );
+    count(
+        "firewall.exempt_sources".into(),
+        cfg.firewall.exempt_sources.len(),
+        shared::FIREWALL_NETS,
+    );
     // The helper refuses more interfaces outright (`picket-edge-helper` rules).
     for (what, n) in [
         ("firewall.interfaces", cfg.firewall.interfaces.len()),

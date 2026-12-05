@@ -1,8 +1,10 @@
 //! The web port's mandatory protections (core.md §12), applied to every request in this order:
 //!
-//! 1. the IP allowlist for the path's class: `lists.allow_cidrs` for `/lists/*`, the LAN CA root
-//!    and the extension downloads, `metrics.allow_cidrs` for `/metrics` (off, `404`, while
-//!    empty), `web.allow_cidrs` for everything else;
+//! 1. the IP allowlist for the path's class: `lists.allow_networks` for `/lists/*`, the LAN CA
+//!    root and the extension downloads, `metrics.allow_networks` for `/metrics` (off, `404`,
+//!    while it holds no range), `web.allow_networks` for everything else. Each is the address
+//!    ranges of the networks it names, as the shared references published them after the last
+//!    commit (`config::networks`), so a network's edit applies at once;
 //! 2. the `Host` allowlist (`web.names`, declared addresses and core's IPs; defeats DNS rebinding);
 //! 3. no CORS: preflights are refused and no CORS header is ever sent;
 //! 4. mutating requests need `X-Picket-UI: 1`, else `403` (a cross-site form can't send it, and
@@ -41,16 +43,16 @@ pub struct PeerAddr(pub SocketAddr);
 /// Which allowlist and auth rule a path falls under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathClass {
-    /// `/lists/*`, the LAN CA root, extension downloads: `lists.allow_cidrs`, no session.
+    /// `/lists/*`, the LAN CA root, extension downloads: `lists.allow_networks`, no session.
     Lists,
-    /// `/metrics`: `metrics.allow_cidrs`, no session.
+    /// `/metrics`: `metrics.allow_networks`, no session.
     Metrics,
-    /// `/healthz`: `web.allow_cidrs`, no session.
+    /// `/healthz`: `web.allow_networks`, no session.
     Health,
-    /// `/api/ui/v1`, the UI WebSocket included: `web.allow_cidrs` and a session (but for signing
-    /// in and out).
+    /// `/api/ui/v1`, the UI WebSocket included: `web.allow_networks` and a session (but for
+    /// signing in and out).
     Api,
-    /// The UI's assets and client-side routes: `web.allow_cidrs`, no session.
+    /// The UI's assets and client-side routes: `web.allow_networks`, no session.
     Ui,
 }
 
@@ -152,20 +154,26 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
         return plain(StatusCode::FORBIDDEN, "forbidden\n");
     };
     let class = classify(req.uri().path());
-    let settings = state.settings();
     let tls = session::conn_tls(&state, req.extensions().get::<super::ConnTls>());
 
-    // 1. IP allowlists.
-    let (list, off_is_404) = match class {
-        PathClass::Lists => (&settings.lists.allow_cidrs, false),
-        PathClass::Metrics => (&settings.metrics.allow_cidrs, true),
-        PathClass::Health | PathClass::Api | PathClass::Ui => (&settings.web.allow_cidrs, false),
+    // 1. IP allowlists, as the last commit's networks expand them. Until they are read (or when
+    // reading them after a commit failed) nothing is let through.
+    let refs = state.config.refs();
+    if !refs.loaded {
+        return plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "core could not read its allow lists; see its log\n",
+        );
+    }
+    let (nets, off_is_404) = match class {
+        PathClass::Lists => (&refs.allow.lists, false),
+        PathClass::Metrics => (&refs.allow.metrics, true),
+        PathClass::Health | PathClass::Api | PathClass::Ui => (&refs.allow.web, false),
     };
-    let nets: Vec<ipnet::IpNet> = list.iter().filter_map(|s| crate::net::parse_net(s)).collect();
     if nets.is_empty() && off_is_404 {
         return plain(StatusCode::NOT_FOUND, "not found\n");
     }
-    if !crate::net::nets_contain(&nets, peer) {
+    if !crate::net::nets_contain(nets, peer) {
         return plain(StatusCode::FORBIDDEN, "forbidden\n");
     }
 

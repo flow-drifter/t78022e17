@@ -71,6 +71,8 @@ pub const CLIENT_QPS: RangeInclusive<u32> = 1..=100_000;
 pub const CLIENT_INFLIGHT: RangeInclusive<u32> = 1..=4_096;
 /// Firewall interfaces, and a UniFi redirect's interfaces (the helper refuses more).
 pub const FIREWALL_INTERFACES: usize = 64;
+/// Address ranges in each of the firewall's lists (`always_reachable`, `exempt_sources`).
+pub const FIREWALL_NETS: usize = 4_096;
 /// Certificates one upstream's `trust_store` holds.
 pub const TRUST_STORE_CERTS: usize = 256;
 

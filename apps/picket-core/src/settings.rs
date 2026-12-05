@@ -19,6 +19,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::model::NetworkRef;
+
 // Compiled-in release public keys (`release_keys`, core.md §11; build-and-test.md §1),
 // populated at build time from `PICKET_RELEASE_PUB` / `PICKET_RELEASE_PUB_FILE`.
 include!(concat!(env!("OUT_DIR"), "/release_keys.rs"));
@@ -35,12 +37,12 @@ pub const KEYS: &[&str] = &[
     "web.names",
     "web.addresses",
     "web.http_port",
-    "web.allow_cidrs",
+    "web.allow_networks",
     "web.session_idle",
     "web.session_lifetime",
-    "lists.allow_cidrs",
+    "lists.allow_networks",
     "lists.profile_recheck_interval",
-    "metrics.allow_cidrs",
+    "metrics.allow_networks",
     "edge_api.port",
     "lanca.zones",
     "retention.query_logs",
@@ -137,8 +139,9 @@ pub struct WebSettings {
     /// Optional plain-HTTP port for `/lists/*` and the LAN CA root.
     #[schemars(extend("x-picket" = {"applies": "restart"}))]
     pub http_port: Option<u16>,
-    /// Who may reach the UI, the UI API and `/healthz`.
-    pub allow_cidrs: Vec<String>,
+    /// Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.
+    /// Their address ranges apply (MAC addresses don't). Default: everyone.
+    pub allow_networks: Vec<NetworkRef>,
     /// A UI sign-in ends this long after the last request it made, from any open tab (the UI's
     /// live updates don't count): 5m to 7d. Applies at once, to current sessions too.
     pub session_idle: DurationStr,
@@ -158,22 +161,23 @@ impl Default for WebSettings {
             names: vec![],
             addresses: vec![],
             http_port: None,
-            allow_cidrs: everyone(),
+            allow_networks: everyone(),
             session_idle: DurationStr::hours(1),
             session_lifetime: DurationStr::hours(12),
         }
     }
 }
 
-fn everyone() -> Vec<String> {
-    vec!["0.0.0.0/0".into(), "::/0".into()]
+fn everyone() -> Vec<NetworkRef> {
+    vec![NetworkRef::everyone()]
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ListsSettings {
-    /// Who may fetch browser lists, the LAN CA root and the extension downloads.
-    pub allow_cidrs: Vec<String>,
+    /// Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their
+    /// address ranges apply (MAC addresses don't). Default: everyone.
+    pub allow_networks: Vec<NetworkRef>,
     /// The most often a DNS change rebuilds a profile's pruned browser list.
     pub profile_recheck_interval: DurationStr,
 }
@@ -181,7 +185,7 @@ pub struct ListsSettings {
 impl Default for ListsSettings {
     fn default() -> Self {
         Self {
-            allow_cidrs: everyone(),
+            allow_networks: everyone(),
             profile_recheck_interval: DurationStr::minutes(30),
         }
     }
@@ -190,8 +194,9 @@ impl Default for ListsSettings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MetricsSettings {
-    /// Ranges that may read `GET /metrics`; empty turns the export off.
-    pub allow_cidrs: Vec<String>,
+    /// Networks that may read `GET /metrics`; none (the default) turns the export off. Their
+    /// address ranges apply (MAC addresses don't).
+    pub allow_networks: Vec<NetworkRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -778,13 +783,6 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     if let Err(e) = normalize_web_addresses(&s.web.addresses) {
         err("web.addresses", e.to_string());
     }
-    for (k, list) in [
-        ("web.allow_cidrs", &s.web.allow_cidrs),
-        ("lists.allow_cidrs", &s.lists.allow_cidrs),
-        ("metrics.allow_cidrs", &s.metrics.allow_cidrs),
-    ] {
-        check_cidrs(k, list, &mut err);
-    }
     let (idle, lifetime) = (s.web.session_idle.as_secs(), s.web.session_lifetime.as_secs());
     if !(300..=7 * 86_400).contains(&idle) {
         err("web.session_idle", "must be between 5m and 7d".into());
@@ -1103,7 +1101,6 @@ mod tests {
     fn validation_catches_bad_values() {
         let mut s = Settings::default();
         s.web.names = vec!["core.example.com".into()];
-        s.web.allow_cidrs = vec!["nope".into()];
         s.edge_api.port = 8443;
         s.crosscheck.enabled = true;
         s.edges.min_firmware = vec![FirmwareMin {
@@ -1112,13 +1109,7 @@ mod tests {
         }];
         let issues = validate(&s);
         let keys: Vec<&str> = issues.iter().map(|(k, _)| k.as_str()).collect();
-        for k in [
-            "web.names",
-            "web.allow_cidrs",
-            "edge_api.port",
-            "crosscheck",
-            "edges.min_firmware",
-        ] {
+        for k in ["web.names", "edge_api.port", "crosscheck", "edges.min_firmware"] {
             assert!(keys.contains(&k), "{k} in {issues:?}");
         }
     }
