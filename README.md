@@ -11,7 +11,7 @@ protects (see `docs/decisions/0002-product-terminology.md`).
 
 ## Bundle updates
 
-Core publishes format 5 bundle heads. Each head identifies the shard bases, delta chains and
+Core publishes format 6 bundle heads. Each head identifies the shard bases, delta chains and
 segments the edge needs, with resident (`ram`) and build (`scratch`) costs. Block and
 lookup-scope heads also name the allow-only `overrides` file used to protect exceptions during
 a partial update. Core can reuse a previous head with the current format, matching hash seed

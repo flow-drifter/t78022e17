@@ -129,3 +129,62 @@ fn hundred_thousand_decoded_ops_have_bounded_allocations() {
     .count_total;
     assert!(count <= 16, "{count} allocations");
 }
+
+#[test]
+fn hundred_thousand_decoded_range_ops_have_bounded_allocations() {
+    use picket_bundle::{
+        delta::{DeltaInput, RangeOp, read_range_input, write_range_delta},
+        ips::IpShardId,
+    };
+    let mut h = header();
+    h.shard = None;
+    h.ip_shard = Some(IpShardId::V4(10));
+    let base = u128::from(u32::from_be_bytes([10, 0, 0, 0]));
+    let ops: Vec<_> = (0..100_000u128)
+        .map(|i| {
+            let first = base + i * 4;
+            if i % 3 == 0 {
+                RangeOp::Delete {
+                    first,
+                    last: first + 1,
+                }
+            } else {
+                RangeOp::Upsert {
+                    first,
+                    last: first + 1,
+                    value: Value(1),
+                }
+            }
+        })
+        .collect();
+    let (wire, raw) = write_range_delta(&h, &ops).unwrap();
+    let reference = picket_bundle::head::DeltaRef {
+        seq: h.seq,
+        blake3: String::new(),
+        size: wire.len() as u64,
+        ops: 100_000,
+        raw,
+    };
+    let decode = |r: &picket_bundle::head::DeltaRef| read_range_input(DeltaInput::listed(&wire, r));
+    assert!(
+        decode(&picket_bundle::head::DeltaRef {
+            ops: 99_999,
+            ..reference.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        decode(&picket_bundle::head::DeltaRef {
+            raw: raw - 1,
+            ..reference.clone()
+        })
+        .is_err()
+    );
+    let count = allocation_counter::measure(|| {
+        let d = decode(&reference).unwrap();
+        assert_eq!(d.ops.len(), ops.len());
+        assert_eq!(d.ops.capacity(), ops.len());
+    })
+    .count_total;
+    assert!(count <= 16, "{count} allocations");
+}

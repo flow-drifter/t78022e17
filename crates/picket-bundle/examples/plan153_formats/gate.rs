@@ -4,7 +4,6 @@ use picket_bundle::delta::{
     candidate::{self, Encoding},
     candidate::{read_key_delta, write_key_delta},
 };
-use std::io::{Read, Write};
 use std::time::Instant;
 
 struct Format<'a, T> {
@@ -111,11 +110,10 @@ pub(super) fn run(old: &str, new: &str, extra: Option<&str>) {
     println!("```\n\n</details>");
 }
 
-// An independent IP control. Its fixed-width representation uses the same JSON metadata
-// as the control so only the operation encoding changes. Both return an owned RangeDelta.
+// IP range delta comparison: historical JSON lines control vs production codec 2 (PKTD\x02\x03).
 fn ip_ranges(samples: &mut Vec<String>) {
     use picket_bundle::{
-        delta::{RangeDelta, read_range_delta, write_range_delta},
+        delta::{RangeDelta, candidate, read_range_delta, write_range_delta},
         ips::IpShardId,
     };
     for (name, shard, width) in [
@@ -127,9 +125,6 @@ fn ip_ranges(samples: &mut Vec<String>) {
         h.ip_shard = Some(shard);
         let count = 4100u32;
         let mut ops = Vec::new();
-        let mut raw = serde_json::to_vec(&h).unwrap();
-        raw.push(b'\n');
-        raw.extend_from_slice(&count.to_le_bytes());
         let mut state = 17u64;
         let mut first = if width == 4 {
             0x0a00_0000
@@ -152,73 +147,11 @@ fn ip_ranges(samples: &mut Vec<String>) {
             };
             ops.push(op);
         }
-        let json = write_range_delta(&h, &ops);
-        let expected = read_range_delta(&json).unwrap(); // canonical writer order
-        for op in &expected.ops {
-            let (first, last, value) = match *op {
-                RangeOp::Upsert { first, last, value } => (first, last, Some(value)),
-                RangeOp::Delete { first, last } => (first, last, None),
-            };
-            raw.push(u8::from(value.is_some()));
-            for addr in [first, last] {
-                raw.extend_from_slice(&addr.to_le_bytes()[..width]);
-            }
-            if let Some(v) = value {
-                super::varint(&mut raw, v.0);
-            }
-        }
+        let json = candidate::write_range_delta(&h, &ops);
+        let (binary, _) = write_range_delta(&h, &ops).unwrap();
+        let expected = read_range_delta(&binary).unwrap();
         let verify = |d: &RangeDelta| {
             assert_eq!(d, &expected);
-        };
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(&raw).unwrap();
-        let binary = encoder.finish().unwrap();
-        let decode = || {
-            use std::io::BufRead;
-            let mut reader = std::io::BufReader::new(flate2::read::GzDecoder::new(binary.as_slice()));
-            let mut meta = vec![];
-            reader.read_until(b'\n', &mut meta).unwrap();
-            let header: picket_bundle::delta::DeltaHeader = serde_json::from_slice(&meta).unwrap();
-            let mut n = [0; 4];
-            reader.read_exact(&mut n).unwrap();
-            let n = u32::from_le_bytes(n);
-            assert!(n as usize <= picket_bundle::delta::MAX_OPS);
-            let bounds = header.ip_shard.unwrap().bounds();
-            let mut ops = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                let mut tag = [0];
-                reader.read_exact(&mut tag).unwrap();
-                let mut address = || {
-                    let mut a = [0; 16];
-                    reader.read_exact(&mut a[..width]).unwrap();
-                    u128::from_le_bytes(a)
-                };
-                let (first, last) = (address(), address());
-                assert!(bounds.0 <= first && first <= last && last <= bounds.1);
-                let op = match tag[0] {
-                    0 => RangeOp::Delete { first, last },
-                    1 => {
-                        let mut bytes = [0; 10];
-                        for b in &mut bytes {
-                            reader.read_exact(std::slice::from_mut(b)).unwrap();
-                            if *b < 128 {
-                                break;
-                            }
-                        }
-                        RangeOp::Upsert {
-                            first,
-                            last,
-                            value: picket_bundle::Value::from_stored(
-                                super::read_varint(&bytes, &mut 0).unwrap(),
-                            ),
-                        }
-                    }
-                    _ => panic!("range tag"),
-                };
-                ops.push(op);
-            }
-            assert!(reader.fill_buf().unwrap().is_empty());
-            RangeDelta { header, ops }
         };
         measure(
             name,
@@ -226,12 +159,12 @@ fn ip_ranges(samples: &mut Vec<String>) {
                 Format {
                     label: "JSON lines",
                     wire: &json,
-                    decode: &|| read_range_delta(&json).unwrap(),
+                    decode: &|| candidate::read_range_delta(&json).unwrap(),
                 },
                 Format {
-                    label: "fixed-width binary control",
+                    label: "codec 2 binary",
                     wire: &binary,
-                    decode: &decode,
+                    decode: &|| read_range_delta(&binary).unwrap(),
                 },
             ],
             verify,

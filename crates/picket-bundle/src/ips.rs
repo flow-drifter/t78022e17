@@ -53,7 +53,8 @@ impl IpShardId {
         }
     }
 
-    fn from_code(c: u32) -> Option<IpShardId> {
+    /// Decodes a header shard code (`0..=255` for IPv4, `256` for IPv6).
+    pub fn from_code(c: u32) -> Option<IpShardId> {
         match c {
             256 => Some(IpShardId::V6),
             c => u8::try_from(c).ok().map(IpShardId::V4),

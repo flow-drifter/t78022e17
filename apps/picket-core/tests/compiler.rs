@@ -836,18 +836,18 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
         .collect()
 }
 
-/// The format-5 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
+/// The format-6 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
 const ORACLE_HEADS: &[(&str, &str)] = &[
-    ("block 1", "861bb9ae3c3d64e7753470f749f5eb318962afdc146dd55f5bdb67536cc368ee"),
-    ("allow 1", "7abdc7900cd02ca5a040b4c92d23ddd9c2fa5e1c910f2a314a0d587c6cb9650e"),
-    ("block 2", "3e45beea9261bf46e6a590c2d266fcbcff893595ec3426ec9d7c1d0314ef0978"),
-    ("block 3", "5467f53da8fb2663795d0ac138dac4565af42b350b0c2d31d05d2b22c298b989"),
-    ("block 4", "d6632e1d8701d1632fa98b311e7fb332ed251a6acd568ade50f54878c5b5b63d"),
-    ("block 5", "fe568d2956427d80420fc490f64fe78a341743978aaf2d54c9c3e6b05d5279d8"),
-    ("block 6", "6b8273f0bf52559dace2e3b994efd82d04d645542da0db1d88031c6578dbb789"),
-    ("block 7", "acd39f75976ca4a3a0c33ba01a574ef9c2d3f1b21435e2e0d1273cdeb90e93a8"),
-    ("block 8", "11b37f06d4bfbf618120cd8e226d3075b34b2492b3ecbbf78721da5bc3924bf4"),
-    ("allow 8", "fb0ac0f72622c51e0a20e475b034aa339fdc80e197b483c8667696f2de203d28"),
+    ("block 1", "59f5ac69d2b67383a5272c729335fc8fe1ff33b3e7bff31e8f5713872650fe3c"),
+    ("allow 1", "2e7df9e26e206ed15f1352c40b961199ccfd4d0cff98f083073b230daa60c23d"),
+    ("block 2", "ef3f15d5ed06c8dd941d70e4ba1c28e8a07d0f7465006ced074437e496e4f673"),
+    ("block 3", "4d0d300214b492aacdcbcb3ffb80e5805c6ac1b4bc8c8f9d5af6949b7183d19a"),
+    ("block 4", "825f386b339b01564295d3e558099499f37726bec94eea212c9b97687a04eda5"),
+    ("block 5", "7746aaa2edff9df0ee98a667213981abff3e4b1e5319a0a624de1a550b3dab66"),
+    ("block 6", "06c7fcd08168d60a538f27f8a8164e0c13325696ffc1455d9a3af28cd6277ab6"),
+    ("block 7", "04e5a4a309b05ce6c16323f31d965b089bb73646e525407af36d65360029385e"),
+    ("block 8", "2387e476efb494906a742de24f245a5990d041eab1b13005a2df7e18f3b7e136"),
+    ("allow 8", "4cc8f1c2024dee6f67f7206c1e3cab748253730ee88f5f69c4699dd45d4490a0"),
 ];
 
 /// The oracle of the feeds' move onto the segment store (docs/decisions/0003-feed-storage.md,
@@ -862,7 +862,8 @@ const ORACLE_HEADS: &[(&str, &str)] = &[
 /// stored-entry oracle keeps its original digests). The format-5 ids followed the heads'
 /// `overrides`, `answers_digest` and `has_answers` and the rewrites' orders stored as ranks
 /// (#153 step 5), and again after `overrides.bin`'s keys loaded as a sorted table, changing its
-/// `ram` (the step 5 review).
+/// `ram` (the step 5 review). The format-6 ids followed codec 2 binary IP range deltas
+/// (`PKTD\x02\x03`; stored-entry digests unchanged).
 ///
 /// A head id does not hold the feeds' entries themselves, so those are compared as well
 /// ([`ORACLE_ENTRIES`]): every entry the feeds have stored at the end, open or closed, is what

@@ -85,4 +85,4 @@ pub use value::Value;
 
 /// The schema version of bundle heads, manifests and verdict heads. A format change rebuilds every shard
 /// (bundles.md §4 "Shards"); a reader refuses a version it doesn't know.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;

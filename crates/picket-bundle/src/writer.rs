@@ -375,14 +375,23 @@ pub fn ip_delta(
     let v4 = shard.is_v4();
     let mut cs = t.prev;
     let mut ops = Vec::new();
-    for r in deletes {
+    for (i, r) in deletes.iter().enumerate() {
+        if r.value.0 & !Value::DEFINED != 0 {
+            return Err(crate::delta::DeltaError::Op(i.saturating_add(1), "value"));
+        }
         cs = cs.minus(SetChecksum::ip_entry(v4, r.first, r.last, r.value.0));
         ops.push(RangeOp::Delete {
             first: r.first,
             last: r.last,
         });
     }
-    for r in upserts {
+    for (i, r) in upserts.iter().enumerate() {
+        if r.value.0 & !Value::DEFINED != 0 {
+            return Err(crate::delta::DeltaError::Op(
+                deletes.len().saturating_add(i).saturating_add(1),
+                "value",
+            ));
+        }
         cs = cs.plus(SetChecksum::ip_entry(v4, r.first, r.last, r.value.0));
         ops.push(RangeOp::Upsert {
             first: r.first,
@@ -402,11 +411,7 @@ pub fn ip_delta(
         new_checksum: cs,
         created_at: t.created_at.to_string(),
     };
-    if ops.len() > crate::delta::MAX_OPS {
-        return Err(crate::delta::DeltaError::TooManyOps);
-    }
-    let bytes = write_range_delta(&header, &ops);
-    let raw = crate::delta::DeltaInput::from(bytes.as_slice()).raw()?;
+    let (bytes, raw) = write_range_delta(&header, &ops)?;
     Ok(DeltaBlob {
         blob: Blob::new(bytes),
         header,
