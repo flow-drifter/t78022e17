@@ -623,7 +623,10 @@ impl Http {
                 }
                 rb.send().await.map_err(HttpError::from_reqwest)
             };
-            let resp = tokio::time::timeout(self.opts.response_timeout, exchange)
+            // Until the response head arrives, the resolver group's lookup included: its budget
+            // comes on top, as it does for connecting.
+            let head_by = self.opts.response_timeout + resolver::lookup_budget(self.opts.resolver.as_ref());
+            let resp = tokio::time::timeout(head_by, exchange)
                 .await
                 .map_err(|_| HttpError::Timeout("waiting for the response"))??;
             let status = resp.status();
