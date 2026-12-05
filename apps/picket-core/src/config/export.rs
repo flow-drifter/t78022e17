@@ -82,7 +82,7 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     BundleDef, ClientDef, EdgeDef, FeedDef, FeedProviderDef, ForwardZoneDef, ListenerDef, LookupProviderDef,
-    Model, ProfileDef, SecretMeta, UpstreamDef, UpstreamGroupDef,
+    Model, ProfileDef, ProxyDef, SecretMeta, UpstreamDef, UpstreamGroupDef,
 };
 use super::{EntityKind, store, validate};
 
@@ -91,7 +91,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::state::SharedState;
 
 /// This release's document format. Release N reads N−1's documents (README §2 Compatibility).
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 /// The largest document, a bound the export and the restore both keep (README §2 Bounded): an
 /// export past it is refused, naming what makes it large; a larger restore body is `413`. A
 /// policy choice: room for a manual feed at the default `feeds.max_download_mib` (256 MiB, a
@@ -106,7 +106,7 @@ pub const CHUNK_BYTES: usize = 768 * 1024;
 /// The config export document (module docs).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ExportDocument {
-    /// The document format; this release writes 1 and reads every older one.
+    /// The document format. This release writes 2 for configurations containing proxies and 1 otherwise. It reads both formats.
     // The version: FORMAT_VERSION (a test checks the number above).
     pub format_version: u32,
     #[serde(default)]
@@ -150,6 +150,8 @@ pub struct Configuration {
     pub upstreams: Vec<UpstreamDef>,
     #[serde(default)]
     pub upstream_groups: Vec<UpstreamGroupDef>,
+    #[serde(default)]
+    pub proxies: Vec<ProxyDef>,
     #[serde(default)]
     pub forward_zones: Vec<ForwardZoneDef>,
     #[serde(default)]
@@ -300,6 +302,7 @@ pub const TABLES: &[(&str, Fate)] = &[
     ("clients", Fate::Restored),
     ("profiles", Fate::Restored),
     ("upstreams", Fate::Restored),
+    ("proxies", Fate::Restored),
     ("upstream_groups", Fate::Restored),
     ("forward_zones", Fate::Restored),
     ("feed_providers", Fate::Restored),
@@ -1051,6 +1054,7 @@ pub fn write_export_checked<W: std::io::Write>(
         clients: m.clients.clone(),
         profiles: m.profiles.values().cloned().collect(),
         upstreams: m.upstreams.values().cloned().collect(),
+        proxies: m.proxies.values().cloned().collect(),
         upstream_groups: m.upstream_groups.values().cloned().collect(),
         forward_zones: m.forward_zones.values().cloned().collect(),
         feed_providers: m
@@ -1085,7 +1089,12 @@ pub fn write_export_checked<W: std::io::Write>(
             })
             .collect(),
     };
-    out.raw(&format!("{{\"format_version\":{FORMAT_VERSION},\"exported_at\":"))?;
+    let format = if configuration.proxies.is_empty() {
+        1
+    } else {
+        FORMAT_VERSION
+    };
+    out.raw(&format!("{{\"format_version\":{format},\"exported_at\":"))?;
     out.json(&crate::util::now_ts())?;
     out.raw(",\"core_version\":")?;
     out.json(picket_api::release_version())?;
@@ -1275,6 +1284,7 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
             .or_else(|| super::validate::registrable_domain(&tls_host))
             .unwrap_or_else(|| base.to_string());
         cfg.upstreams.push(UpstreamDef {
+            proxy: Default::default(),
             id: up_id.clone(),
             name: name.to_string(),
             protocol,
@@ -1289,6 +1299,7 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
             operator: Some(operator),
         });
         cfg.upstream_groups.push(UpstreamGroupDef {
+            proxy: Default::default(),
             id: group_id.clone(),
             name: name.to_string(),
             upstreams: vec![up_id],
@@ -1412,6 +1423,7 @@ fn check_head_with(
     unique("edge", &cfg.edges, |e| e.id.clone(), &mut m.edges)?;
     unique("listener", &cfg.listeners, |e| e.id.clone(), &mut m.listeners)?;
     unique("profile", &cfg.profiles, |e| e.id.clone(), &mut m.profiles)?;
+    unique("proxy", &cfg.proxies, |e| e.id.clone(), &mut m.proxies)?;
     unique("upstream", &cfg.upstreams, |e| e.id.clone(), &mut m.upstreams)?;
     unique(
         "upstream group",
@@ -1495,6 +1507,7 @@ fn check_head_with(
         EntityKind::Client,
         EntityKind::Profile,
         EntityKind::Upstream,
+        EntityKind::Proxy,
         EntityKind::UpstreamGroup,
         EntityKind::ForwardZone,
         EntityKind::FeedProvider,
@@ -1937,6 +1950,9 @@ pub fn restore_in(
     for u in m.upstreams.values() {
         store::write_upstream(tx, u)?;
     }
+    for p in m.proxies.values() {
+        store::write_proxy(tx, p)?;
+    }
     for g in m.upstream_groups.values() {
         store::write_group(tx, g)?;
     }
@@ -1992,6 +2008,12 @@ pub fn restore_in(
         .values()
         .flat_map(|p| p.secret_refs())
         .chain(m.feed_providers.values().flat_map(|p| p.secret_refs()))
+        .chain(
+            m.proxies
+                .values()
+                .filter_map(|p| p.authentication.as_ref())
+                .flat_map(|auth| auth.secret_fields().map(|(_, name)| name.clone())),
+        )
     {
         if !named.contains(r.as_str()) && !out.missing_secrets.contains(&r) {
             out.missing_secrets.push(r);
@@ -2157,6 +2179,14 @@ fn restore_warnings(
             "Disabled feed provider(s) {}: their feeds have no run until the provider is enabled.",
             list(&mut disabled.into_iter())
         ));
+    }
+    for p in &enabled {
+        if let Some(proxy) = p.proxy.as_ref().and_then(|id| m.proxies.get(id))
+            && let Some(auth) = &proxy.authentication
+            && auth.secret_fields().any(|(_, s)| out.missing_secrets.contains(s))
+        {
+            w.push(format!("Feed provider {} needs the credentials for proxy {} before downloads or queue requests can connect.", q(&p.id), q(&proxy.id)));
+        }
     }
     for p in enabled
         .iter()

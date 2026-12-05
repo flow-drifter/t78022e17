@@ -74,7 +74,7 @@ export function itemRollout(item: RolloutItem, edge: Pick<FleetEdge, "online" | 
 
 function edgeLink(e: EdgeView) {
   return (
-    <Link to="/edges/$edgeId" params={{ edgeId: e.id ?? "" }} className="hover:underline">
+    <Link to="/edges/$edgeId" params={{ edgeId: e.id ?? "" }} className="underline underline-offset-2">
       <SafeText>{e.name || e.id}</SafeText>
     </Link>
   );
@@ -195,7 +195,7 @@ export function edgeVersions(st: EdgeStatusView): EdgeVersion[] {
           n.kind === "bundle" ? (
             <>
               {what}{" "}
-              <Link to="/bundles/$bundleId" params={{ bundleId: n.target }} className="hover:underline">
+              <Link to="/bundles/$bundleId" params={{ bundleId: n.target }} className="underline underline-offset-2">
                 <SafeText mono>{n.target}</SafeText>
               </Link>
             </>

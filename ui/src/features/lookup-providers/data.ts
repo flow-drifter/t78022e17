@@ -157,7 +157,7 @@ export function selfTestOf(value: unknown): Partial<SelfTestView> | null {
   return value && typeof value === "object" ? value : null;
 }
 
-export const SELF_TEST_TONE: Record<string, Tone> = { pass: "ok", wrong: "critical", inconclusive: "attention" };
+export const SELF_TEST_TONE: Record<string, Tone> = { pass: "ok", wrong: "critical", error: "critical", inconclusive: "attention" };
 
 /** How a profile asks a provider: before answering (the reply can change) or after (it can only alert). */
 export interface LookupUse {

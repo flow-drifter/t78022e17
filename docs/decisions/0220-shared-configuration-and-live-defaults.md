@@ -15,7 +15,7 @@ stay open for the later phases.
 
 ## Upgrading
 
-`core.db` goes from schema 21 to 22: `lookup_providers.intent_json`. As before (README, Existing
+`core.db` goes from schema 23 to 24: `lookup_providers.intent_json`. As before (README, Existing
 installs), nothing is migrated: start from a fresh data directory and restore a configuration
 export.
 

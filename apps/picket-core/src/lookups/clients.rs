@@ -169,7 +169,8 @@ impl LiveOptions {
 
 /// True when two option sets make the same connections.
 fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
-    a.resolver == b.resolver
+    a.proxy == b.proxy
+        && a.resolver == b.resolver
         && a.resolve == b.resolve
         && a.extra_roots == b.extra_roots
         && a.connect_timeout == b.connect_timeout
@@ -217,6 +218,10 @@ impl CoreHttp {
 
 /// Builds the HTTP client of `opts` (module docs).
 fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
+    anyhow::ensure!(
+        opts.proxy.is_none(),
+        "core lookup providers do not support an HTTP proxy yet"
+    );
     let tls = tls_config(roots(&opts.extra_roots, None)?, &[b"h2", b"http/1.1"])?;
     let mut b = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/picket-wire",
+    "crates/picket-proxy",
     "crates/picket-rules",
     "crates/picket-bundle",
     "crates/picket-download",
@@ -59,6 +60,7 @@ rest_pat_in_fully_bound_structs = "warn"
 # Exact versions are pinned in Cargo.lock (build-and-test.md §2).
 [workspace.dependencies]
 # internal
+picket-proxy = { path = "crates/picket-proxy" }
 picket-wire = { path = "crates/picket-wire" }
 picket-rules = { path = "crates/picket-rules" }
 picket-bundle = { path = "crates/picket-bundle" }

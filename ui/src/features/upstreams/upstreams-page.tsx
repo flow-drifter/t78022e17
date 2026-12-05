@@ -19,9 +19,9 @@ import { UPSTREAMS_FOLLOW } from "./upstream-page";
 /** How many of a row's related objects are named before "and N more". */
 const SHOWN = 5;
 
-function New({ to, children }: { to: "/new/upstream" | "/new/upstream-group" | "/new/forward-zone"; children: string }) {
+function New({ to, children, size = "sm" }: { size?: "sm" | "default"; to: "/new/upstream" | "/new/upstream-group" | "/new/forward-zone"; children: string }) {
   return (
-    <Button asChild variant="outline" size="sm">
+    <Button asChild variant="outline" size={size}>
       <Link to={to}>
         <PlusIcon /> {children}
       </Link>
@@ -137,7 +137,7 @@ function Groups({ groups, upstreams, profiles, zones, namers, known }: { groups:
       rowKey={(g) => g.id ?? ""}
       rowLabel={(g) => g.name || g.id || ""}
       empty={
-        <Empty title="No upstream groups." action={<New to="/new/upstream-group">New upstream group</New>}>
+        <Empty title="No upstream groups." action={<New size="default" to="/new/upstream-group">New upstream group</New>}>
           A profile needs an upstream group to resolve through.
         </Empty>
       }
@@ -193,7 +193,7 @@ function Upstreams({ upstreams, groups }: { upstreams: UpstreamDef[]; groups: Up
       rowKey={(u) => u.id ?? ""}
       rowLabel={(u) => u.name || u.id || ""}
       empty={
-        <Empty title="No upstreams." action={<New to="/new/upstream">New upstream</New>}>
+        <Empty title="No upstreams." action={<New size="default" to="/new/upstream">New upstream</New>}>
           Add the resolvers the edges should ask.
         </Empty>
       }
@@ -242,7 +242,7 @@ function Zones({ zones, groups, profiles, known }: { zones: ForwardZoneDef[]; gr
       rowKey={(z) => z.id ?? ""}
       rowLabel={(z) => z.zone || z.id || ""}
       empty={
-        <Empty title="No forward zones." action={<New to="/new/forward-zone">New forward zone</New>}>
+        <Empty title="No forward zones." action={<New size="default" to="/new/forward-zone">New forward zone</New>}>
           Add one to send a local domain, or a reverse zone, to the router or a local DNS server.
         </Empty>
       }

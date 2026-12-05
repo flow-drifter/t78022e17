@@ -581,6 +581,297 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
         (StatusCode::OK, Some(true), Some(false)),
         "{v}"
     );
+    // An exact feed on an explicit branch needs no default-branch discovery, even when
+    // another provider of this repository uses a different proxy.
+    let (st, _) = post(&c, "/proxies", json!({"id":"offline","name":"Offline","address":"127.0.0.1:1"})).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mut pinned = or2_before;
+    pinned["config"]["branch"] = json!("main");
+    pinned["proxy"] = json!("offline");
+    pinned["enabled"] = json!(false);
+    assert!(ui(&c, Method::PUT, "/feed-providers/or2").json(&pinned).send().await.unwrap().status().is_success());
+    let (st, result) = post(&c, "/feed-providers-add-url", json!({"url":"https://raw.githubusercontent.com/o/r/main/y.txt"})).await;
+    assert_eq!(st, StatusCode::OK, "{result}");
+    assert_eq!(result["feed"], y);
+    assert_eq!(result["existing"], true);
+}
+
+/// A second provider changes the route decision while the response to ls-refs is in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_add_by_url_rechecks_routes_before_attaching_or_creating_a_provider() {
+    let (srv, repo) = github::fake().await;
+    let release = tokio_util::sync::CancellationToken::new();
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &[("x.txt", "example.com")]);
+        r.refs_release = Some(release.clone());
+    }
+    let c = core_with(Some(&srv), None).await;
+    let original = json!({"id":"first","name":"First","enabled":false,"module":"github","config":{"owner":"o","repo":"r"}});
+    assert_eq!(
+        post(&c, "/feed-providers", original.clone()).await.0,
+        StatusCode::CREATED
+    );
+    let (status, result) = post(
+        &c,
+        "/proxies",
+        json!({"id":"other","name":"Other","address":"127.0.0.1:1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    let add = |branch: &str| {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({
+                "url":format!("https://raw.githubusercontent.com/o/r/{branch}/x.txt"), "provider":"new-branch"
+            }),
+        )
+    };
+    let edit = async {
+        wait_until("both branch discovery requests", || async {
+            srv.seen()
+                .iter()
+                .filter(|request| request.host == "github.com")
+                .count()
+                == 2
+        })
+        .await;
+        let mut other = original;
+        other["id"] = json!("second");
+        other["proxy"] = json!("other");
+        let (status, result) = post(&c, "/feed-providers", other).await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        release.cancel();
+    };
+    let (existing_branch, new_branch, ()) = tokio::join!(add("main"), add("dev"), edit);
+    for (status, result) in [existing_branch, new_branch] {
+        assert_eq!(status, StatusCode::CONFLICT, "{result}");
+        assert!(result["error"]["message"].as_str().unwrap().contains("Retry"));
+    }
+    assert_eq!(get_json(&c, "/feed-providers/first").await["files"], json!([]));
+    assert_eq!(get_json(&c, "/feed-providers/second").await["files"], json!([]));
+    assert_eq!(
+        ui(&c, Method::GET, "/feed-providers/new-branch")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let (status, result) = add("main").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("different outbound routes")
+    );
+    assert_eq!(
+        srv.seen()
+            .iter()
+            .filter(|request| request.host == "github.com")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_github_discovery_routes_return_conflicts_before_connecting_or_following_a_redirect() {
+    use picket_core::feeds::sqs::PausePoint;
+    use std::time::Duration;
+
+    let deadline = Duration::from_secs(15);
+    let (redirect, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let entered = tokio_util::sync::CancellationToken::new();
+    let received = entered.clone();
+    let srv = TestServer::start(&["github.com"], move |req| {
+        if req.path.ends_with("/git-upload-pack") {
+            received.cancel();
+            gate.lock().unwrap().recv_timeout(deadline).unwrap();
+            Reply::status(307).header("location", "/redirected")
+        } else {
+            Reply::status(503)
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let mut proxy = json!({"id":"relay","name":"Relay","address":"127.0.0.1:1"});
+    assert_eq!(post(&c, "/proxies", proxy.clone()).await.0, StatusCode::CREATED);
+    let mut provider = json!({"id":"repo","name":"Repo","module":"github","proxy":"relay","enabled":false,"config":{"owner":"o","repo":"r"}});
+    assert_eq!(
+        post(&c, "/feed-providers", provider.clone()).await.0,
+        StatusCode::CREATED
+    );
+    let add = || {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({"url":"https://raw.githubusercontent.com/o/r/main/x.txt"}),
+        )
+    };
+    let (snapshot, resume) = c
+        .state
+        .feeds
+        .sqs_pause_once(PausePoint::BeforeGithubDiscoveryRoute);
+    let edit = async {
+        tokio::time::timeout(deadline, snapshot).await.unwrap().unwrap();
+        proxy["address"] = json!("127.0.0.1:2");
+        assert_eq!(put(&c, "/proxies/relay", proxy).await.0, StatusCode::OK);
+        resume.send(()).unwrap();
+    };
+    let ((status, result), ()) = tokio::join!(add(), edit);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["error"]["code"], "conflict");
+    assert!(srv.seen().is_empty());
+
+    provider["proxy"] = Value::Null;
+    assert_eq!(
+        put(&c, "/feed-providers/repo", provider.clone()).await.0,
+        StatusCode::OK
+    );
+    let change_before_redirect = async {
+        tokio::time::timeout(deadline, entered.cancelled()).await.unwrap();
+        provider["proxy"] = json!("relay");
+        assert_eq!(put(&c, "/feed-providers/repo", provider).await.0, StatusCode::OK);
+        redirect.send(()).unwrap();
+    };
+    let ((status, result), ()) = tokio::join!(add(), change_before_redirect);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["error"]["code"], "conflict");
+    // A stable but unavailable proxy is an upstream failure.
+    let (status, result) = add().await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{result}");
+    assert_eq!(result["error"]["code"], "upstream");
+    assert_eq!(srv.seen().len(), 1);
+    assert_eq!(get_json(&c, "/feed-providers/repo").await["files"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_add_by_url_binds_discovery_and_save_to_the_same_direct_resolver() {
+    use picket_core::feeds::sqs::PausePoint;
+
+    let (srv, repo) = github::fake().await;
+    repo.lock().unwrap().set(1, &[("x.txt", "example.com")]);
+    let c = core_with(Some(&srv), None).await;
+    let provider = json!({
+        "id": "repo", "name": "Repo", "enabled": false, "module": "github",
+        "config": {"owner": "o", "repo": "r"}
+    });
+    assert_eq!(post(&c, "/feed-providers", provider).await.0, StatusCode::CREATED);
+    let add = || {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({"url": "https://raw.githubusercontent.com/o/r/main/x.txt"}),
+        )
+    };
+    let temporary =
+        json!({"protocol": "dot", "ip": "127.0.0.1", "port": 853, "tls_host": "resolver.example"});
+
+    // Change the resolver after the repository snapshot, before the pool is acquired.
+    let (snapshot, resume) = c
+        .state
+        .feeds
+        .sqs_pause_once(PausePoint::BeforeGithubDiscoveryRoute);
+    let edit = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), snapshot)
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, result) = put(&c, "/settings", json!({"resolver": temporary})).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        resume.send(()).unwrap();
+    };
+    let ((status, result), ()) = tokio::join!(add(), edit);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert!(
+        srv.seen().iter().all(|r| r.host != "github.com"),
+        "a different client resolver sent discovery"
+    );
+    assert_eq!(get_json(&c, "/feed-providers/repo").await["files"], json!([]));
+
+    // A fresh request can use that resolver. Restore system DNS while its reply is in flight.
+    let release = tokio_util::sync::CancellationToken::new();
+    repo.lock().unwrap().refs_release = Some(release.clone());
+    let restore = async {
+        wait_until("branch discovery through the prepared client", || async {
+            srv.seen().iter().any(|r| r.host == "github.com")
+        })
+        .await;
+        let (status, result) = put(&c, "/settings", json!({"resolver": "system"})).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        release.cancel();
+    };
+    let ((status, result), ()) = tokio::join!(add(), restore);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(get_json(&c, "/feed-providers/repo").await["files"], json!([]));
+
+    let (status, result) = add().await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["provider"], "repo");
+    assert_eq!(
+        get_json(&c, "/feed-providers/repo").await["files"][0]["match"],
+        "x.txt"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_add_by_url_preserves_the_repository_proxy_for_a_new_branch() {
+    let (srv, _) = github::fake().await;
+    let c = core_with(Some(&srv), None).await;
+    let (status, result) = post(
+        &c,
+        "/proxies",
+        json!({"id":"repo-proxy","name":"Repository proxy","address":"127.0.0.1:1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    let mut pinned = json!({
+        "id":"main", "name":"Main", "enabled":false, "module":"github", "proxy":"repo-proxy",
+        "config":{"owner":"o","repo":"r","branch":"main"}
+    });
+    assert_eq!(
+        post(&c, "/feed-providers", pinned.clone()).await.0,
+        StatusCode::CREATED
+    );
+    let add = |branch: &str| {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({
+                "url":format!("https://raw.githubusercontent.com/o/r/{branch}/x.txt"), "provider":branch
+            }),
+        )
+    };
+    let (status, result) = add("staging").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/staging").await["proxy"],
+        "repo-proxy"
+    );
+    pinned["id"] = json!("other");
+    pinned["proxy"] = Value::Null;
+    assert_eq!(post(&c, "/feed-providers", pinned).await.0, StatusCode::CREATED);
+    for branch in ["main", "dev"] {
+        let (status, result) = add(branch).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("different outbound routes")
+        );
+    }
+    assert_eq!(
+        ui(&c, Method::GET, "/feed-providers/dev")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 /// providers.md §3 "Adding a feed by URL": a raw.githubusercontent.com URL on the default branch

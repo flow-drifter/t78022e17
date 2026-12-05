@@ -261,7 +261,7 @@ function Queue({ crosscheckOn }: { crosscheckOn: boolean }) {
         </>
       ),
     },
-    { id: "next", header: "Next try", priority: "status", className: "text-small whitespace-nowrap", cell: (it) => (it.next_at ? <TimeAgo value={it.next_at} /> : "when a listener is reachable") },
+    { id: "next", header: "Next try", priority: "status", className: "text-small sm:whitespace-nowrap", cell: (it) => (it.next_at ? <TimeAgo value={it.next_at} /> : "when a listener is reachable") },
     { id: "kind", header: "What is checked", priority: "detail", from: "md", className: "text-small", cell: (it) => <span title={kindOf(it.kind)?.help}>{kindOf(it.kind)?.label}</span> },
     { id: "records", header: "Records", priority: "detail", from: "md", align: "right", className: "tabular-nums", cell: (it) => formatNumber(it.records) },
     { id: "attempts", header: "Attempts", priority: "detail", from: "md", align: "right", className: "tabular-nums", cell: (it) => it.attempts },
@@ -317,7 +317,7 @@ function Activity() {
     <Panel title="Audit activity" description="How many checks were waiting over time. The range applies to this chart only: the results and the queue above are as they are now.">
       <div className="space-y-3">
         <TimeRangeBar {...inv.bar} />
-        <MetricPanel title="Checks waiting" series={["queue_depth"]} investigation={inv} transform={(ls) => ls.filter((l) => l.labels.queue === "dnssec")} specs={[{ match: () => true, label: "DNSSEC checks waiting" }]} />
+        <MetricPanel headingLevel={3} title="Checks waiting" series={["queue_depth"]} investigation={inv} transform={(ls) => ls.filter((l) => l.labels.queue === "dnssec")} specs={[{ match: () => true, label: "DNSSEC checks waiting" }]} />
       </div>
     </Panel>
   );

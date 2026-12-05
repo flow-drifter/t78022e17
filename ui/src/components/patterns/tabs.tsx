@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 export interface ObjectTab<T extends string> {
   id: T;
   label: string;
+  groupStart?: boolean;
   /**
    * A figure beside the label: how many are inside. Null: not read yet (shown as nothing). A count
    * that is not exact says so: `atLeast` when the read behind it stopped at its bound, `unknown`
@@ -81,12 +82,20 @@ export function ObjectTabs<T extends string>({
   React.useEffect(() => {
     const strip = list.current;
     const tab = strip?.querySelector<HTMLElement>("[role=tab][aria-selected=true]");
-    if (!strip || !tab || strip.scrollWidth <= strip.clientWidth) return;
-    const box = strip.getBoundingClientRect();
-    const at = tab.getBoundingClientRect();
-    if (at.left < box.left) strip.scrollLeft -= box.left - at.left;
-    else if (at.right > box.right) strip.scrollLeft += at.right - box.right;
-  }, [value]);
+    if (!strip || !tab) return;
+    const reveal = () => {
+      if (strip.scrollWidth <= strip.clientWidth) return;
+      const box = strip.getBoundingClientRect();
+      const at = tab.getBoundingClientRect();
+      if (at.left < box.left) strip.scrollLeft -= box.left - at.left;
+      else if (at.right > box.right) strip.scrollLeft += at.right - box.right;
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    for (const item of strip.querySelectorAll('[role="tab"]')) observer.observe(item);
+    return () => observer.disconnect();
+  }, [value, tabs.length]);
   return (
     <div
       ref={list}
@@ -95,7 +104,7 @@ export function ObjectTabs<T extends string>({
       onKeyDown={onKeyDown}
       // The rule under the tabs is drawn inside the strip, so the open tab's own rule sits on it
       // without reaching outside a box that scrolls.
-      className={cn("flex gap-1 shadow-[inset_0_-1px_0_var(--color-border)] max-sm:overflow-x-auto max-sm:[scrollbar-width:none] sm:flex-wrap", className)}
+      className={cn("flex gap-1 shadow-[inset_0_-1px_0_var(--color-border)] overflow-x-auto max-sm:[scrollbar-width:none] sm:flex-wrap", className)}
       data-slot="object-tabs"
     >
       {tabs.map((t, i) => {
@@ -108,11 +117,12 @@ export function ObjectTabs<T extends string>({
             role="tab"
             id={`tab-${t.id}`}
             aria-selected={selected}
-            aria-controls={`tabpanel-${t.id}`}
+            aria-controls={selected ? `tabpanel-${t.id}` : undefined}
             tabIndex={selected ? 0 : -1}
             className={cn(
-              "inline-flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 py-1.5 text-body whitespace-nowrap transition-colors max-sm:px-2.5",
+              "inline-flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 py-1.5 text-body whitespace-nowrap transition-colors focus-visible:-outline-offset-2 max-sm:px-2.5",
               selected ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
+              t.groupStart && "relative before:absolute before:inset-y-2 before:-start-0.5 before:border-s",
             )}
           >
             {t.label}

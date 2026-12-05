@@ -26,7 +26,8 @@ use super::layers::{self, Resolved};
 use super::model::LookupProviderDef;
 
 /// The fields a provider's layers never set.
-pub const MANAGED: &[&str] = &["id", "name", "module", "cache_generation", "preset", "last_self_test"];
+/// `proxy` is reserved (#14): it goes to the definition, which refuses any value but null.
+pub const MANAGED: &[&str] = &["id", "name", "module", "cache_generation", "preset", "last_self_test", "proxy"];
 
 /// The code defaults (layer 1).
 pub fn defaults() -> Value {

@@ -59,7 +59,7 @@ export function StatusBadge({
     <span
       data-tone={tone}
       tabIndex={title ? 0 : undefined}
-      className={cn("inline-flex w-fit shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-caption font-medium whitespace-nowrap", TONE_SURFACE[tone], className)}
+      className={cn("inline-flex w-fit max-w-full shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-caption font-medium max-sm:gap-0.5 max-sm:px-1 sm:whitespace-nowrap", TONE_SURFACE[tone], className)}
     >
       <Icon className="size-3 shrink-0" aria-hidden />
       {children}

@@ -4,6 +4,7 @@
 // names the secret; an export can be downloaded and restored; the password can be changed.
 // Charts of core's own resources get plausible values, so limits and headroom have something to
 // show. Nothing here pretends a change it does not make: what it cannot do is refused.
+import type { components } from "../src/api/schema";
 import type { SecretView } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 
@@ -18,6 +19,63 @@ const ok = (body: unknown): Answer => ({ status: 200, body });
 const done: Answer = { status: 204, body: undefined };
 const refuse = (status: number, code: string, message: string, issues?: unknown[]): Answer => ({ status, body: { error: { code, message, ...(issues ? { issues } : {}) } } });
 const page = <T>(items: T[]) => ({ items, next_cursor: null });
+
+const QUEUE_WINDOWS = new Map([["1h", 3600], ["6h", 21600], ["24h", 86400], ["72h", 259200]]);
+
+type Queue = Omit<components["schemas"]["QueueRow"], "dropped">;
+
+function lightQueue(id: string, name: string, ready: number): Queue {
+  return {
+    id, name, lane: "light", ready, delayed: 0, in_flight: 0, oldest_ready_s: ready ? 2 : null,
+    status: { state: ready ? "ready" : "idle", waiting_reason: null },
+  };
+}
+
+const RUNNING_JOB = {
+  kind: "feed_ingest", name: "Feed ingest", target: "hagezi-tif", priority: 1, base_priority: 1,
+  phase: "Read feed entries", completed_steps: 2, wait_ms: 5,
+};
+const HEAVY_LANE: Queue = {
+  id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1,
+  oldest_ready_s: null, status: { state: "running", waiting_reason: null },
+};
+// Heavy kinds have their own detail view, even when no work of that kind is queued.
+const IDLE_HEAVY_KINDS = [
+  ["bundle_build", "Bundle builds and compaction"], ["feed_store_maintenance", "Feed store maintenance"],
+  ["feed_rebuild", "Feed store rebuilds"], ["retention", "Retention"], ["feed_reingest", "Feed re-ingest"],
+  ["feed_confirm", "Feed confirmations"], ["feed_regate", "Feed gate checks"], ["feed_accept", "Accepted feed runs"],
+  ["feed_expire", "Feed expiry"], ["feed_import", "Feed imports"], ["feed_purge", "Feed purges"],
+  ["browser_list", "Browser list builds"], ["tier_dry_run", "Tier dry runs"], ["cold_share", "Cold share checks"],
+  ["warnings_recheck", "Warning checks"], ["warnings_resolve", "Warning resolution"], ["verdict_base", "Verdict set bases"],
+  ["verdict_delta", "Verdict set deltas"],
+] as const;
+const QUEUE_ROWS: Queue[] = [
+  lightQueue("light", "Light lane", 2), HEAVY_LANE,
+  lightQueue("crosscheck", "Cross-check", 0), lightQueue("dnssec", "DNSSEC validation", 6),
+  lightQueue("lookup", "Async lookups", 0), lightQueue("attribution", "Log analysis", 14),
+  lightQueue("feed_check", "Feed checks", 0), lightQueue("retro_match", "Retro-match", 0),
+  { ...HEAVY_LANE, id: RUNNING_JOB.kind, name: RUNNING_JOB.name },
+  ...IDLE_HEAVY_KINDS.map(([id, name]): Queue => ({
+    ...HEAVY_LANE, id, name, in_flight: 0, status: { state: "idle", waiting_reason: null },
+  })),
+];
+
+function queues(window: string, now: number, id?: string): Answer {
+  const rows = QUEUE_ROWS.map(queue => ["attribution", "retro_match"].includes(queue.id) ? { ...queue, sampled_at: iso(now) } : queue);
+  const row = rows.find(queue => queue.id === id);
+  if (id !== undefined && !row) return refuse(404, "not_found", "unknown queue");
+  const seconds = QUEUE_WINDOWS.get(window);
+  if (seconds === undefined) return refuse(400, "bad_request", "window is 1h, 6h, 24h or 72h");
+  const dropped = { window_s: seconds, by_reason: {} };
+  if (!row) return ok(rows.map(queue => ({ ...queue, dropped })));
+  const running = row.in_flight > 0 ? RUNNING_JOB : null;
+  const detail: components["schemas"]["QueueDetail"] = {
+    ...row, dropped, retries: 0, next_retry: null,
+    wait_ms: running?.wait_ms ?? null, run_ms: null,
+    heavy: row.lane === "heavy" ? { running, waiting: [], waiting_total: 0 } : null,
+  };
+  return ok(detail);
+}
 
 const MIB = 1024 * 1024;
 
@@ -167,7 +225,8 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number) => ReturnTyp
         ["skipped", "unavailable", 1],
       ] as const
     ).map(([result, reason, base], k) => line("attribution_self_checks", { result, reason }, q, now, base, flat(0.3, k))),
-  queue_depth: (q, now) => ["attribution", "dnssec", "crosscheck", "ingest"].map((queue, k) => line("queue_depth", { queue }, q, now, [14, 6, 0, 3][k], flat(0.8, k))),
+  queue_depth: (q, now) => QUEUE_ROWS.filter(row => row.lane === "light" || row.id === "heavy")
+    .map((row, k) => line("queue_depth", { queue: row.id }, q, now, row.ready + row.in_flight, flat(0.8, k))),
   "job_ms.p50": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p50", { kind }, q, now, [900, 2_400][k], flat(0.2, k))),
   "job_ms.p99": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p99", { kind }, q, now, [3_800, 9_500][k], flat(0.3, k))),
   // The totals Overview computes, in proportion to each other.
@@ -205,6 +264,7 @@ export function withSystem(inner: Inner): Inner {
     };
 
     if (method === "GET") {
+      if (seg[0] === "queues" && seg.length <= 2) return queues(q.get("window") ?? "24h", now, seg[1]);
       if (path === "/secrets") {
         const items = st.secrets.map((secret): SecretView => ({
           ...secret,
@@ -218,7 +278,7 @@ export function withSystem(inner: Inner): Inner {
       if (path === "/config/issues") {
         return ok(page([{ severity: "warning", entity: "profile", id: "guests", field: null, code: "unused", message: "no client entry uses this profile, so it filters nothing" }]));
       }
-      if (path === "/jobs") return ok({ light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: "feed_ingest:hagezi-tif" });
+      if (path === "/jobs") return ok({ light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
       if (path === "/dnssec/queue") return ok({ items: [], depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
       if (path === "/config/export") {
         const captured = s.fixtures["GET /config/export"] as { configuration: Rec } & Rec;
@@ -273,7 +333,7 @@ export function withSystem(inner: Inner): Inner {
 
     if (method === "PUT" && path === "/config/export") {
       const doc = body as { format_version?: unknown; configuration?: { settings?: Rec; secrets?: { name: string; value?: string }[] } } | undefined;
-      if (!doc || typeof doc !== "object" || doc.format_version !== 1 || !doc.configuration) return refuse(422, "invalid", "the document is not a config export this core reads (format_version 1)");
+      if (!doc || typeof doc !== "object" || (doc.format_version !== 1 && doc.format_version !== 2) || !doc.configuration) return refuse(422, "invalid", "the document is not a config export this core reads (format_version 1 or 2)");
       // What the demo restores: the settings and the secrets' names. The rest of its data stays seeded.
       // A name with a value takes it; one without keeps its stored value; no other stored value survives.
       st.secrets = (doc.configuration.secrets ?? []).map((x) => ({ name: x.name, has_value: typeof x.value === "string" || st.secrets.some((y) => y.name === x.name && y.has_value) }));

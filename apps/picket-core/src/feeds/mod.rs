@@ -75,6 +75,7 @@ pub mod metrics;
 pub mod misp;
 pub mod pending;
 pub mod presets;
+mod proxy;
 pub mod purge;
 pub mod rebuild;
 pub mod restore;
@@ -107,6 +108,51 @@ use crate::state::SharedState;
 use ingest::{IngestJob, Work};
 pub use schedule::learner::Learner;
 use types::{IngestParams, RunStatus, TypeCounts};
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ProviderGenerations {
+    route: proxy::RouteRevision,
+    source: Option<i64>,
+    trigger: i64,
+}
+
+/// Pair definitions with their durable generations in a single read transaction.
+async fn feed_config(
+    state: &SharedState,
+) -> anyhow::Result<(crate::config::model::Model, HashMap<String, ProviderGenerations>)> {
+    let modules = state.config.modules.clone();
+    state
+        .db
+        .read(move |db| {
+            let tx = db.unchecked_transaction()?;
+            let kind = crate::config::EntityKind::Feed;
+            let model = crate::config::store::load_selected(&tx, Some(kind), &modules)?;
+            Ok((model, provider_generations(&tx)?))
+        })
+        .await
+}
+
+fn provider_generations(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<HashMap<String, ProviderGenerations>> {
+    let mut statement = tx.prepare(
+        "SELECT provider_id, creation_gen, proxy_gen, source_gen, trigger_gen
+         FROM feed_provider_state",
+    )?;
+    let rows = statement.query_map([], |row| {
+        let route = proxy::RouteRevision {
+            creation_gen: row.get(1)?,
+            proxy_gen: row.get(2)?,
+        };
+        let generations = ProviderGenerations {
+            route,
+            source: row.get(3)?,
+            trigger: row.get(4)?,
+        };
+        Ok((row.get(0)?, generations))
+    })?;
+    rows.collect()
+}
 
 /// What started a check of a provider (`feed_provider_checks.cause`, `due_cause`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,9 +325,7 @@ struct ProviderRt {
     setup_failures: u32,
     /// Loaded from the stored state at start, before the first reload gave it its definition.
     restored: bool,
-    /// The provider's source generation as the runtime last loaded it: another one with the
-    /// same config means the provider was deleted and created again between two reloads.
-    source_gen: Option<i64>,
+    generations: ProviderGenerations,
     /// Monotonic incarnation ID minted when a provider runtime is created or recreated, so a
     /// `trigger_edited` commit distinguishes delete/recreate from non-trigger reload edits.
     incarnation: u64,
@@ -446,6 +490,7 @@ pub struct Feeds {
     http_opts: HttpOptions,
     transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
     http: Mutex<Option<(Option<ResolverGroup>, Http)>>,
+    provider_pools: Mutex<HashMap<String, proxy::ProviderPools>>,
     inner: Mutex<Inner>,
     pub(crate) claims: Arc<crate::queues::Claims<String>>,
     checked: Notify,
@@ -511,6 +556,7 @@ impl Feeds {
             http_opts,
             transport,
             http: Mutex::new(None),
+            provider_pools: Mutex::default(),
             inner: Mutex::new(Inner::default()),
             claims: Default::default(),
             checked: Notify::new(),
@@ -1511,6 +1557,9 @@ impl Feeds {
     /// run). The feeds in `busy` come back busy with their save queued: the restore applies their
     /// applied blob first, then their file runs.
     pub(crate) fn forget_for_restore(&self, busy: &[String]) {
+        if let Ok(mut pools) = self.provider_pools.lock() {
+            pools.clear();
+        }
         self.with(|i| {
             i.providers.retain(|_, p| p.checking);
             i.feeds.retain(|_, f| f.busy);
@@ -2000,7 +2049,7 @@ impl Feeds {
     }
 
     async fn apply_reload(&self, state: &SharedState) {
-        let model = match state.config.model_of(crate::config::EntityKind::Feed).await {
+        let (model, gens) = match feed_config(state).await {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(error = %e, "cannot reload feeds");
@@ -2009,6 +2058,9 @@ impl Feeds {
         };
         #[cfg(feature = "testkit")]
         self.sqs.checkpoint(sqs::PausePoint::ReloadRead).await;
+        if let Ok(mut pool) = self.provider_pools.lock() {
+            pool.retain(|id, _| model.feed_providers.get(id).is_some_and(|p| p.enabled));
+        }
         // Deleted feeds' data to retire (written with each deletion): the feed id is taken for
         // the purge in the same step that loads a feed created again with that id, so the new
         // feed's first check can't start before the purge is done.
@@ -2024,17 +2076,6 @@ impl Feeds {
                 tracing::warn!(error = %format!("{e:#}"), "cannot close the deleted feeds' stores yet");
             }
         }
-        let gens: HashMap<String, Option<i64>> = state
-            .db
-            .read(|c| {
-                let mut st = c.prepare("SELECT provider_id, source_gen FROM feed_provider_state")?;
-                let v = st
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?
-                    .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-                Ok::<_, anyhow::Error>(v)
-            })
-            .await
-            .unwrap_or_default();
         let mut start_purges = Vec::new();
         let mut reingest = Vec::new();
         let mut regate = Vec::new();
@@ -2078,14 +2119,19 @@ impl Feeds {
             };
             for (id, def) in &model.feed_providers {
                 let p = i.providers.entry(id.clone()).or_default();
-                let sgen = gens.get(id).copied().flatten();
-                let recreated = p.def.as_ref().is_some_and(|old| {
-                    old.module == def.module
-                        && old.config == def.config
-                        && p.source_gen.is_some()
-                        && p.source_gen != sgen
-                });
-                p.source_gen = sgen;
+                let current = gens.get(id).copied().unwrap_or_default();
+                let previous = std::mem::replace(&mut p.generations, current);
+                let recreated = previous.route.creation_gen.is_some()
+                    && current.route.creation_gen.is_some()
+                    && previous.route.creation_gen != current.route.creation_gen;
+                if previous.route != current.route
+                    && let Ok(mut pool) = self.provider_pools.lock()
+                {
+                    pool.remove(id);
+                }
+                let source_changed = previous.source.is_some()
+                    && current.source.is_some()
+                    && previous.source != current.source;
                 if recreated {
                     // Deleted and created again between two reloads: a new provider.
                     p.def = None;
@@ -2116,7 +2162,11 @@ impl Feeds {
                     }
                     Some(old) => {
                         let mut edit = false;
-                        if old.module != def.module || old.config != def.config {
+                        if source_changed
+                            || old.module != def.module
+                            || old.config != def.config
+                            || old.proxy != def.proxy
+                        {
                             edit = true;
                             p.last_check = None;
                             if key(&old) != key(def) {
@@ -2316,6 +2366,13 @@ impl Feeds {
         stale::resolve_retargeted(state).await;
         for p in &touched {
             self.recompute_due(p);
+        }
+        if let Ok(mut pools) = self.provider_pools.lock() {
+            for (id, _) in &left_sqs {
+                if let Some(pool) = pools.get_mut(id) {
+                    pool.forget_sqs();
+                }
+            }
         }
         for (p, by) in &left_sqs {
             sqs::trigger_left(state, p, by).await;

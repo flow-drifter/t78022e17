@@ -4,7 +4,7 @@
 // form across tabs, and says why a provider cannot be deleted while a profile asks it. Creating
 // one is a page. Ported from pages/wave5-ops, review-fixes (UI8), ui-c58 (P4) and
 // review-fixes-e9a (X5).
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { clearFollows } from "@/features/rollout/follow";
@@ -14,6 +14,7 @@ import { T, entityStore, tab, type Rec } from "@/test/helpers";
 import { lookupCore } from "@/test/lookup-core";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
+import { formatTime } from "@/lib/format";
 import { bundleUses, lookupProviderUses } from "@/features/lists/delete";
 import { scopeRefusal } from "./settings";
 import { forProvider, providerWarnings, selfTestOf, type LookupModule } from "./data";
@@ -47,17 +48,19 @@ describe("the lookup provider collection", () => {
     const table = await screen.findByRole("table", { name: "Lookup providers" }, T);
     const row = within(table).getByRole("link", { name: String(PROVIDER.name) }).closest("tr")!;
     expect(within(row).getByRole("link", { name: String(PROVIDER.name) })).toHaveAttribute("href", "/lookup-providers/q9");
-    const result = selfTestOf(PROVIDER.last_self_test)?.result;
-    expect(row).toHaveTextContent(result === "pass" ? "Passed" : result === "wrong" ? "Wrong verdict" : result === "inconclusive" ? "No verdict" : "Not run yet");
+    expect(row).toHaveTextContent("Not run yet");
     await waitFor(() => expect(within(row).getByRole("link", { name: "default" })).toHaveAttribute("href", "/profiles/default?tab=protection"), T);
     expect(row).toHaveTextContent("default after answering");
     expect(screen.getByRole("link", { name: /New lookup provider/ })).toHaveAttribute("href", "/new/lookup-provider");
   });
 
   it("a failed call after a wrong verdict says the wrong verdict may be cached, and what clears it (unit)", () => {
-    expect(selfTestWords({ result: "inconclusive", why: "timed out" })).toBe("The self-test got no verdict: timed out.");
-    expect(selfTestWords({ result: "inconclusive", why: "timed out", wrong_since_pass: true })).toBe(
-      "The self-test got no verdict: timed out. A test since the last pass got a wrong verdict, which may be cached: Flush cached verdicts has every name asked again.",
+    expect(selfTestWords({ result: "error" })).toBe("The self-test failed.");
+    expect(selfTestWords({ result: "error", why: "timed out", wrong_since_pass: true })).toBe(
+      "The self-test failed (timed out). A test since the last pass got a wrong verdict, which may be cached: Flush cached verdicts has every name asked again.",
+    );
+    expect(selfTestWords({ result: "inconclusive", why: "circuit breaker open", wrong_since_pass: true })).toBe(
+      "The self-test got no verdict: circuit breaker open. A test since the last pass got a wrong verdict, which may be cached: Flush cached verdicts has every name asked again.",
     );
     // A wrong verdict says so itself.
     expect(selfTestWords({ result: "wrong", verdict: "allow", expect: "block", wrong_since_pass: true })).toBe("The self-test got a wrong verdict: allow where block was expected.");
@@ -68,9 +71,66 @@ describe("the lookup provider collection", () => {
     renderApp("/lookup-providers");
     expect(await screen.findByText("No profile: checks no query", undefined, T)).toBeInTheDocument();
   });
+
+  it("picks up a scheduled error while the provider list stays open", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const { providers } = core();
+      renderApp("/lookup-providers");
+      const table = within(await screen.findByRole("table", { name: "Lookup providers" }, T));
+      expect(table.getByText("Not run yet")).toBeInTheDocument();
+      providers.elsewhere("q9", (p) => ({ ...p, last_self_test: { result: "error", why: "timed out" } }));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(await table.findByText("Error", undefined, T)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("a lookup provider's overview (status, Test now, Flush)", () => {
+  it("shows a call error and its reason in the list and explains the pending confirmation on the overview", async () => {
+    const user = userEvent.setup();
+    const last = {
+      at: "2026-11-25T01:20:00Z",
+      name: "isitblocked.org",
+      expect: "block",
+      trigger: "schedule",
+      result: "error",
+      why: "Network is unreachable",
+      state: "suspect",
+      next_at: "2026-11-25T01:25:00Z",
+    };
+    const { providers } = core([{ method: "GET", path: "/lookup-providers/q9/status", body: { ...STATUS, last_self_test: last } }]);
+    providers.elsewhere("q9", (p) => ({ ...p, last_self_test: last }));
+    renderApp("/lookup-providers");
+    const table = await screen.findByRole("table", { name: "Lookup providers" }, T);
+    const provider = within(table).getByRole("link", { name: String(PROVIDER.name) });
+    const row = within(provider.closest("tr")!);
+    expect(row.getByText("Error").closest("[data-tone]")).toHaveAttribute("data-tone", "critical");
+    expect(row.getByText(last.why)).toHaveAttribute("title", last.why);
+    await user.click(provider);
+    const callout = (await screen.findByText("The last self-test failed", undefined, T)).closest('[role="status"]');
+    expect(callout).toHaveAttribute("data-tone", "critical");
+    expect(callout).toHaveTextContent(last.why);
+    expect(callout).toHaveTextContent(`The five-minute confirmation is due ${formatTime(last.next_at)}. Use Test now to check sooner.`);
+    expect(await screen.findByText("One failed test. A second failure raises an alert.", undefined, T)).toBeInTheDocument();
+    expect(screen.getByText("Error")).toHaveAttribute("data-tone", "critical");
+    expect(screen.getByText("Why the call failed")).toBeInTheDocument();
+    expect(screen.getByText(last.why)).toBeInTheDocument();
+  });
+
+  it("shows no verdict when the provider rate-limits a self-test", async () => {
+    const last = { result: "inconclusive", state: "ok", why: "rate-limited by the provider" };
+    core([{ method: "GET", path: "/lookup-providers/q9/status", body: { ...STATUS, last_self_test: last } }]);
+    renderApp("/lookup-providers/q9");
+    const callout = (await screen.findByText("The last self-test got no verdict", undefined, T)).closest('[role="status"]');
+    expect(callout).toHaveAttribute("data-tone", "attention");
+    expect(callout).toHaveTextContent(last.why);
+    expect(screen.getByText("No verdict")).toHaveAttribute("data-tone", "attention");
+    expect(screen.getByText("Why there was none")).toBeInTheDocument();
+  });
+
   it("shows core's status in words: calls, failures, latency, verdicts, the published set and the last self-test", async () => {
     core();
     renderApp("/lookup-providers/q9");
@@ -99,27 +159,40 @@ describe("a lookup provider's overview (status, Test now, Flush)", () => {
 
   it("runs Test now and keeps the result on the page; shows core's refusal when the module has no self-test", async () => {
     const user = userEvent.setup();
-    let refuse = false;
     const passed = captured("POST /lookup-providers/q9/test").body as Rec;
     expect(passed.result).toBe("pass");
-    const answers = [passed, { ...passed, result: "inconclusive", verdict: null, reason: null, detail: null, why: "no valid answer from any server" }];
+    const error = { ...passed, result: "error", verdict: null, reason: null, detail: null, why: "timed out", state: "suspect", next_at: "2026-11-25T01:24:12.259313Z" };
+    const confirmed = { ...error, at: "2026-11-25T01:20:00Z", state: "failing", next_at: "2026-11-25T02:00:00Z" };
+    const answers = [error, confirmed, { ...passed, at: "2026-11-25T01:21:00Z" }];
+    let latest = passed;
     const { calls } = core([
+      { method: "GET", path: "/lookup-providers/q9/status", body: () => ({ ...STATUS, last_self_test: latest }) },
       {
         method: "POST",
         path: "/lookup-providers/q9/test",
         refuses: true,
-        body: () => (refuse ? coreError(422, "invalid", "this provider's module names no self-test for its config") : answers.shift()),
+        body: () => {
+          const answer = answers.shift();
+          if (!answer) return coreError(422, "invalid", "this provider's module names no self-test for its config");
+          latest = answer;
+          return latest;
+        },
       },
     ]);
     renderApp("/lookup-providers/q9");
-    await user.click(await screen.findByRole("button", { name: /Test now/ }, T));
-    expect(await screen.findByText(/The self-test of isitblocked\.org passed/, undefined, T)).toBeInTheDocument();
+    const actions = within((await screen.findByRole("heading", { name: "Actions" }, T)).closest("section")!);
+    const testNow = actions.getByRole("button", { name: /Test now/ });
+    await user.click(testNow);
+    const result = await actions.findByText(/The self-test of isitblocked\.org failed \(timed out\)/, undefined, T);
+    expect(result.closest("[data-tone]")).toHaveAttribute("data-tone", "critical");
+    expect(result).toHaveTextContent(`The five-minute confirmation is due ${formatTime(error.next_at)}.`);
     expect(mutations(calls).find((c) => c.path === "/lookup-providers/q9/test")!.body).toEqual({});
-    // Core's answer when no server answers (as a core without network gave it at c58ba80).
-    await user.click(screen.getByRole("button", { name: /Test now/ }));
-    expect(await screen.findByText(/The self-test of isitblocked\.org got no verdict: no valid answer/, undefined, T)).toBeInTheDocument();
-    refuse = true;
-    await user.click(screen.getByRole("button", { name: /Test now/ }));
+    await user.click(testNow);
+    expect(await actions.findByText(/The failure was confirmed/, undefined, T)).toHaveTextContent("A passing self-test clears the alert.");
+    await user.click(testNow);
+    expect(await actions.findByText(/The self-test of isitblocked\.org passed/, undefined, T)).toHaveTextContent("A pass clears any self-test alert");
+    await waitFor(() => expect(screen.queryByText("The last self-test failed")).toBeNull(), T);
+    await user.click(testNow);
     expect(await screen.findByText(/this provider's module names no self-test for its config/, undefined, T)).toBeInTheDocument();
   });
 
@@ -139,8 +212,7 @@ describe("a lookup provider's overview (status, Test now, Flush)", () => {
     expect(screen.getAllByText(/provider is being reloaded/)).toHaveLength(1);
     reloading = false;
     await user.click(within(alert).getByRole("button", { name: /Retry/ }));
-    // The captured result (pass or inconclusive: the capture host's network decides).
-    expect(await screen.findByText(/The self-test of isitblocked\.org (passed|got no verdict|got a wrong verdict)/, undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText(/The self-test of isitblocked\.org passed/, undefined, T)).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByTestId("test-now-reloading")).toBeNull(), T);
     expect(mutations(calls).filter((c) => c.path === "/lookup-providers/q9/test")).toHaveLength(2);
   });

@@ -109,8 +109,8 @@ test("chart headings, technical text and standalone status messages use the shar
   });
 
   await page.goto("/lookup-providers/q9?tab=activity");
-  for (const name of ["On the edges", "Calls, timeouts and errors"]) {
-    assert.deepEqual(await typography(page.getByRole("heading", { name, exact: true })), ["15px", "22px", "600"], name);
+  for (const [name, level] of [["On the edges", 2], ["Calls, timeouts and errors", 3]]) {
+    assert.deepEqual(await typography(page.getByRole("heading", { name, level, exact: true })), ["15px", "22px", "600"], name);
   }
   const tick = page.locator(".recharts-cartesian-axis-tick-value").first();
   assert.equal((await typography(tick))[0], "12px", "chart caption");
@@ -242,5 +242,281 @@ test("a long edge name fits the page header and the expanded Query Log filter gr
   await page.goto("/queries");
   await page.locator("summary").filter({ hasText: "More filters" }).click();
   assert.ok(await edge.evaluate(el => el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right));
+  await page.close();
+});
+
+test("feed collection filters survive reload and Back, and clearing restores the unfiltered URL", async () => {
+  const page = await browser.newPage({ baseURL });
+  for (const [path, name] of [
+    ["/feeds", "Filter feeds by name, id or provider"],
+    ["/feed-providers", "Filter providers by name, id, module or URL"],
+  ]) {
+    await page.goto(path);
+    const input = page.getByRole("textbox", { name });
+    await page.evaluate(() => {
+      window.filterWrites = 0;
+      const replace = history.replaceState.bind(history);
+      history.replaceState = (...args) => { window.filterWrites++; return replace(...args); };
+    });
+    await input.pressSequentially("hagezi");
+    await page.waitForURL(url => url.searchParams.get("q") === "hagezi");
+    assert.equal(await page.evaluate(() => window.filterWrites), 1);
+    const resultCount = page.getByRole("search").getByRole("status");
+    const count = await resultCount.innerText();
+    assert.match(count, /of/);
+    await page.reload();
+    assert.equal(await input.inputValue(), "hagezi");
+    await resultCount.getByText(count, { exact: true }).waitFor();
+    const link = page.getByRole("table").locator(`td a[href^="${path}/"]`).first();
+    await link.click();
+    await page.waitForURL(url => url.pathname.startsWith(path + "/"));
+    await page.goBack();
+    await page.waitForURL(url => url.pathname === path && url.searchParams.get("q") === "hagezi");
+    assert.equal(await input.inputValue(), "hagezi");
+    await input.focus();
+    await input.evaluate(el => el.setSelectionRange(2, 2));
+    await input.pressSequentially("12");
+    assert.equal(await input.inputValue(), "ha12gezi");
+    await page.waitForURL(url => url.searchParams.get("q") === "ha12gezi");
+    assert.equal(await input.evaluate(el => el.selectionStart), 4);
+    await input.fill(" ");
+    await page.waitForURL(url => !url.searchParams.has("q"));
+  }
+  await page.goto("/feeds");
+  const feedText = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
+  await feedText.fill("manual");
+  const show = page.getByRole("combobox", { name: "Which feeds to show" });
+  await show.click();
+  await page.getByRole("option", { name: "Manual lists" }).click();
+  await page.waitForURL(url => url.searchParams.get("q") === "manual" && url.searchParams.get("show") === "manual");
+  await page.reload();
+  assert.equal(await show.innerText(), "Manual lists");
+  assert.equal(await feedText.inputValue(), "manual");
+  await show.click();
+  await page.getByRole("option", { name: "All feeds" }).click();
+  await page.waitForURL(url => !url.searchParams.has("show"));
+  await page.close();
+});
+
+test("Back discards a pending feed filter when only the list view changes", async () => {
+  const page = await browser.newPage({ baseURL });
+  await page.goto("/feeds");
+  const table = page.getByRole("table", { name: "Feeds", exact: true });
+  await table.getByRole("link", { name: "HaGeZi Light", exact: true }).waitFor();
+  const rows = table.getByRole("row");
+  const allRows = await rows.count();
+  const show = page.getByRole("combobox", { name: "Which feeds to show" });
+  await show.click();
+  await page.getByRole("option", { name: "Manual lists" }).click();
+  await page.waitForURL(url => url.searchParams.get("show") === "manual");
+
+  const input = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
+  // Navigate in the same input event, before the debounce and without blurring the field.
+  await input.evaluate(el => el.addEventListener("input", () => queueMicrotask(() => history.back()), { once: true }));
+  await input.fill("ha");
+  await page.waitForURL(url => url.pathname === "/feeds" && !url.search);
+  await show.getByText("All feeds", { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await rows.count(), allRows);
+  await page.goForward();
+  await show.getByText("Manual lists", { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), "");
+  await page.close();
+});
+
+test("feed filters wait for IME composition to finish", async () => {
+  const page = await browser.newPage({ baseURL });
+  await page.goto("/feeds");
+  const input = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
+  await input.focus();
+  const ime = await page.context().newCDPSession(page);
+  for (const text of ["に", "にほ"]) {
+    await ime.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+  }
+  // Keep the composition open beyond the URL debounce interval.
+  await page.waitForTimeout(300);
+  assert.equal(new URL(page.url()).searchParams.has("q"), false);
+  await ime.send("Input.insertText", { text: "日本" });
+  await page.waitForURL(url => url.searchParams.get("q") === "日本");
+  assert.equal(await input.inputValue(), "日本");
+  await page.close();
+});
+
+test("Back abandons an active IME composition and restores the previous feed filter", async () => {
+  const page = await browser.newPage({ baseURL });
+  await page.goto("/feeds?q=manual");
+  const show = page.getByRole("combobox", { name: "Which feeds to show" });
+  await show.click();
+  await page.getByRole("option", { name: "Manual lists" }).click();
+  await page.waitForURL(url => url.searchParams.get("show") === "manual");
+  const input = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
+  await input.focus();
+  await input.evaluate(el => el.select());
+  const ime = await page.context().newCDPSession(page);
+  await ime.send("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
+  assert.equal(await input.inputValue(), "に");
+  await page.goBack();
+  await show.getByText("All feeds", { exact: true }).waitFor();
+  await ime.send("Input.insertText", { text: "日本" });
+  assert.equal(await input.inputValue(), "manual");
+  assert.equal(new URL(page.url()).search, "?q=manual");
+  await input.fill("hagezi");
+  await page.waitForURL(url => url.searchParams.get("q") === "hagezi");
+  await page.close();
+});
+
+test("desktop object links, numeric columns and primary actions use the same presentation", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
+  for (const [path, tableName] of [["/feeds", "Feeds"], ["/bundles/block-common", "Bundle feeds"]]) {
+    await page.goto(path);
+    const table = page.getByRole("table", { name: tableName, exact: true });
+    const link = table.getByRole("link", { name: "Manual block", exact: true });
+    assert.equal(await link.evaluate(el => getComputedStyle(el).textDecorationLine), "underline");
+    const heading = table.getByRole("columnheader", { name: "Entries", exact: true });
+    assert.equal(await heading.evaluate(el => getComputedStyle(el.closest("table").tBodies[0].rows[0].cells[el.cellIndex]).textAlign), "right");
+  }
+  for (const [path, name] of [["/edges", "Add edge"], ["/listeners", "New listener"], ["/profiles", "New profile"]]) {
+    await page.goto(path);
+    const action = page.locator("main header").getByRole("link", { name, exact: true });
+    assert.equal((await action.boundingBox()).height, 36, name);
+  }
+  for (const [path, title] of [
+    ["/devices/emma-tablet", "Decisions over time"],
+    ["/profiles/default/trials/block-social-trial", "Would have blocked over time"],
+  ]) {
+    await page.goto(path);
+    const heading = page.getByRole("heading", { name: title, level: 2, exact: true });
+    assert.deepEqual(await heading.evaluate(el => {
+      const frame = el.closest("section"), header = el.getBoundingClientRect(), panel = frame.getBoundingClientRect();
+      const css = getComputedStyle(frame);
+      return [header.left - panel.left, header.top - panel.top, css.borderRadius, css.boxShadow];
+    }), [17, 15, "8px", "none"], title);
+  }
+  await page.close();
+});
+
+test("linked Settings tabs stay visible and the source-address choice labels both modes", async () => {
+  const page = await browser.newPage({ baseURL });
+  for (const width of [1024, 390]) {
+    await page.setViewportSize({ width, height: 850 });
+    await page.goto("/settings?tab=export");
+    await page.getByRole("heading", { name: "Export configuration", exact: true }).waitFor();
+    const active = page.getByRole("tab", { selected: true });
+    assert.equal(await active.innerText(), "Backup and restore");
+    assert.ok(await active.evaluate(el => {
+      const tab = el.getBoundingClientRect(), list = el.parentElement.getBoundingClientRect();
+      return tab.left >= list.left - 1 && tab.right <= list.right + 1;
+    }), "selected tab at " + width);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.reload();
+  await page.getByRole("heading", { name: "Export configuration", exact: true }).waitFor();
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.waitForFunction(() => {
+    const tab = document.querySelector('[role="tab"][aria-selected="true"]');
+    return tab && tab.getBoundingClientRect().right <= tab.parentElement.getBoundingClientRect().right + 1;
+  });
+  await page.goto("/settings?tab=dnssec");
+  const mode = page.getByRole("combobox", { name: "Addresses core's lookups come from", exact: true });
+  assert.ok(await mode.getAttribute("aria-describedby"));
+  await mode.click();
+  await page.getByRole("option", { name: "These addresses", exact: true }).click();
+  const addresses = page.getByRole("textbox", { name: "Source addresses", exact: true });
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await page.getByRole("link", { name: "Addresses core's lookups come from", exact: true }).click();
+  assert.ok(await addresses.evaluate(el => document.activeElement === el));
+  assert.equal(await addresses.getAttribute("aria-invalid"), "true");
+  assert.equal(await mode.getAttribute("aria-invalid"), null);
+  assert.ok(await addresses.getAttribute("aria-describedby"));
+  await addresses.fill("192.0.2.10");
+  await addresses.press("Enter");
+  await page.setViewportSize({ width: 1280, height: 900 });
+  for (const name of ["Password", "Backup and restore"]) {
+    await page.getByRole("tab", { name, exact: true }).click();
+    await page.getByRole("link", { name: "Feeds", exact: true }).click();
+    const confirm = page.getByRole("alertdialog", { name: "Discard your changes?" });
+    await confirm.getByRole("button", { name: "Keep editing" }).click();
+  }
+  await page.getByRole("tab", { name: /^Audits/ }).click();
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await page.getByRole("button", { name: "Remove 192.0.2.10", exact: true }).waitFor();
+  assert.equal(await addresses.getAttribute("aria-invalid"), null);
+  await page.close();
+});
+
+test("phone actions, badges and provider timestamps stay in their own table cells", async () => {
+  const page = await browser.newPage({ baseURL, hasTouch: true });
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const [path, name, selector] of [
+      ["/edges?tab=waiting", "Keys waiting for approval", "td a, td code, td button"],
+      ["/profiles", "Profiles", 'td [data-tone], td a[aria-label^="Duplicate"]'],
+      ["/feed-providers/hagezi?tab=activity", "Provider checks", "td:first-child > span, td [data-tone], td button, tr[data-slot=row-detail] dd"],
+    ]) {
+      await page.goto(path);
+      const table = page.getByRole("table", { name, exact: true });
+      const targets = table.locator(selector);
+      await targets.first().waitFor();
+      if (name === "Keys waiting for approval") {
+        const action = table.getByRole("link", { name: /^Review and approve key / }).first();
+        const lines = await action.evaluate(el => {
+          const text = document.createRange();
+          text.selectNodeContents(el);
+          return text.getClientRects().length;
+        });
+        assert.ok(lines <= 2, "Approval action wraps to " + lines + " lines at " + width);
+      }
+      if (name === "Profiles") {
+        const duplicate = table.getByRole("link", { name: "Duplicate Default", exact: true });
+        assert.ok((await duplicate.boundingBox()).height >= 36);
+      }
+      if (name === "Provider checks") {
+        const failed = table.getByRole("row").filter({ has: page.getByText("Failed", { exact: true }) }).first();
+        const more = failed.getByRole("button", { name: /^More about / });
+        await more.focus();
+        await page.keyboard.press("Enter");
+        await table.locator('tr[data-slot="row-detail"]').waitFor();
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width, path);
+      const overflow = await targets.evaluateAll(els => {
+        const bounds = (el) => {
+          const box = el.getBoundingClientRect(), css = getComputedStyle(el);
+          return [box.left + parseFloat(css.paddingLeft) + parseFloat(css.borderLeftWidth),
+            box.right - parseFloat(css.paddingRight) - parseFloat(css.borderRightWidth)];
+        };
+        const outside = (rect, [left, right]) => rect.width > 1 && (rect.left < left - 0.5 || rect.right > right + 0.5);
+        return els.filter(el => {
+          if (!el.getClientRects().length) return false;
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const content = [...range.getClientRects()];
+          const cell = bounds(el.closest("td"));
+          if ([...content, ...el.getClientRects()].some(r => outside(r, cell))) return true;
+          return el.matches('[data-tone], a[data-slot="button"]') && content.some(r => outside(r, bounds(el)));
+        }).map(el => el.getAttribute("aria-label") ?? el.textContent);
+      });
+      assert.deepEqual(overflow, [], name + " at " + width);
+    }
+  }
+  await page.close();
+});
+
+test("the Queues demo opens a queue detail using the selected drop window", async () => {
+  const page = await browser.newPage({ baseURL });
+  await page.goto("/system/queues?window=6h");
+  const table = page.getByRole("table", { name: "Background queues" });
+  const ready = table.getByRole("columnheader", { name: "Ready", exact: true });
+  assert.deepEqual(await ready.evaluate(el => {
+    const cell = el.closest("table").tBodies[0].rows[0].cells[el.cellIndex];
+    const style = getComputedStyle(cell);
+    return [style.textAlign, style.fontVariantNumeric];
+  }), ["right", "tabular-nums"]);
+  await table.getByRole("link", { name: "Heavy lane" }).click();
+  const detail = page.getByRole("dialog", { name: "Heavy lane" });
+  await detail.getByRole("heading", { name: "Heavy jobs" }).waitFor();
+  await detail.getByText("Over the last 6.0 h.", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("window"), "6h");
+  await page.keyboard.press("Escape");
+  await detail.waitFor({ state: "hidden" });
   await page.close();
 });

@@ -2,7 +2,7 @@ import * as React from "react";
 import { useMetrics } from "@/api/queries";
 import type { ChartLine, Window } from "@/api/types";
 import { isNotAvailable } from "@/api/errors";
-import { Section } from "@/components/common/page";
+import { Panel } from "@/components/patterns/page";
 import { ErrorState, LoadingState, NotAvailable, RefetchError } from "@/components/common/states";
 import type { Investigation } from "@/components/patterns/investigation";
 import type { Boundary } from "./boundaries";
@@ -20,6 +20,7 @@ import { TimeSeriesChart, type SeriesSpec } from "./time-series";
  */
 export function MetricPanel({
   title,
+  headingLevel,
   description,
   series,
   window,
@@ -44,6 +45,7 @@ export function MetricPanel({
   onSelectSpan?: (from: Date, to: Date) => void;
   refLines?: { y: number; label: string }[];
   title: string;
+  headingLevel?: 2 | 3;
   description?: React.ReactNode;
   series: string[];
   window?: Window;
@@ -76,10 +78,10 @@ export function MetricPanel({
     );
   }
   return (
-    <Section title={title} description={description} actions={actions} className={className}>
+    <Panel headingLevel={headingLevel} title={title} description={description} actions={actions} className={className}>
       {body}
       {!unavailable && missing.length > 0 && <p className="mt-2 text-xs text-muted-foreground">Not recorded by this core yet: {missing.join(", ")}.</p>}
       {note && <p className="mt-2 text-xs text-muted-foreground">{note}</p>}
-    </Section>
+    </Panel>
   );
 }

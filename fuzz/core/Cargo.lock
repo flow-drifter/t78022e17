@@ -2243,6 +2243,7 @@ dependencies = [
  "percent-encoding",
  "picket-api",
  "picket-lookup",
+ "picket-proxy",
  "picket-rules",
  "picket-schedule",
  "rand 0.10.4",
@@ -2260,6 +2261,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tower",
  "tracing",
  "url",
  "webpki-roots",
@@ -2305,6 +2307,19 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "picket-proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "percent-encoding",
+ "reqwest",
+ "rustls-pki-types",
+ "tokio",
  "url",
 ]
 

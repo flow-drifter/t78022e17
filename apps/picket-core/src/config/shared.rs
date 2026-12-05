@@ -297,6 +297,7 @@ mod tests {
             m.upstreams.insert(u.id.clone(), u);
         }
         let group = |id: &str, members: &[&str], strategy| UpstreamGroupDef {
+            proxy: Default::default(),
             id: id.into(),
             name: id.into(),
             upstreams: members.iter().map(|s| s.to_string()).collect(),

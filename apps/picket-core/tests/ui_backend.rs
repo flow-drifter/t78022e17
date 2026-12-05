@@ -468,6 +468,7 @@ async fn references_and_impact_preview() {
     targets.extend(m.listeners.keys().map(|i| (K::Listener, i.clone())));
     targets.extend(m.clients.iter().map(|c| (K::Client, c.name.clone())));
     targets.extend(m.profiles.keys().map(|i| (K::Profile, i.clone())));
+    targets.extend(m.proxies.keys().map(|i| (K::Proxy, i.clone())));
     targets.extend(m.upstreams.keys().map(|i| (K::Upstream, i.clone())));
     targets.extend(m.upstream_groups.keys().map(|i| (K::UpstreamGroup, i.clone())));
     targets.extend(m.forward_zones.keys().map(|i| (K::ForwardZone, i.clone())));
@@ -488,6 +489,7 @@ async fn references_and_impact_preview() {
                 n != cut.clients.len()
             }
             K::Profile => cut.profiles.remove(&id).is_some(),
+            K::Proxy => cut.proxies.remove(&id).is_some(),
             K::Upstream => cut.upstreams.remove(&id).is_some(),
             K::UpstreamGroup => cut.upstream_groups.remove(&id).is_some(),
             K::ForwardZone => cut.forward_zones.remove(&id).is_some(),

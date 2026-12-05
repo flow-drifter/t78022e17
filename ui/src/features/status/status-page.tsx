@@ -121,7 +121,7 @@ function JobsNow() {
       </div>
       {q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : null}
       {ended.length > 0 && (
-        <Panel title="Long jobs finished since this page opened" description="The newest ten, as core reported them.">
+        <Panel headingLevel={3} title="Long jobs finished since this page opened" description="The newest ten, as core reported them.">
           <table aria-label="Recently finished long jobs" className="w-full text-body">
             <thead>
               <tr className="border-b text-left text-small text-muted-foreground">
@@ -240,6 +240,7 @@ function EvidencePanel({ inv }: { inv: Investigation }) {
   const latest = latestValue(q.data, "evidence_bytes");
   return (
     <MetricPanel
+      headingLevel={3}
       title="Alert evidence"
       description="Disk space used by the query records kept with alerts."
       series={["evidence_bytes"]}
@@ -270,6 +271,7 @@ function DiskPanel({ inv }: { inv: Investigation }) {
   const alerts = useOpenAlerts();
   return (
     <MetricPanel
+      headingLevel={3}
       title="Disk"
       description="Picket's files, and the free space left on the disk they are on."
       series={["core_disk_used", "core_disk_free", "core_disk_size"]}
@@ -352,7 +354,7 @@ function Coverage({ inv }: { inv: Investigation }) {
     );
   }
   return (
-    <Panel title="How answers were checked" description="Of the answers devices got in this range (allowed, and failed lookups), how each was audited, or why it was not.">
+    <Panel headingLevel={3} title="How answers were checked" description="Of the answers devices got in this range (allowed, and failed lookups), how each was audited, or why it was not.">
       {body}
     </Panel>
   );
@@ -397,9 +399,10 @@ export function StatusPage() {
       <p className="text-small text-muted-foreground">The edge choice applies to the charts of what edges report (the log pipeline). Core's own charts are core's whichever edge is chosen.</p>
       <Heading>Resources</Heading>
       <div className="grid gap-4 xl:grid-cols-2">
-        <MetricPanel title="Memory" description="Memory picket-core holds." series={["core_rss"]} investigation={core} format={formatBytes} specs={[{ match: () => true, label: "picket-core" }]} />
-        <MetricPanel title="Processor" description="100% = one core fully used." series={["core_cpu_ms"]} investigation={core} transform={cpuPercent} format={(v) => `${formatNumber(v, 1)} %`} specs={[{ match: () => true, label: "picket-core" }]} />
+        <MetricPanel headingLevel={3} title="Memory" description="Memory picket-core holds." series={["core_rss"]} investigation={core} format={formatBytes} specs={[{ match: () => true, label: "picket-core" }]} />
+        <MetricPanel headingLevel={3} title="Processor" description="100% = one core fully used." series={["core_cpu_ms"]} investigation={core} transform={cpuPercent} format={(v) => `${formatNumber(v, 1)} %`} specs={[{ match: () => true, label: "picket-core" }]} />
         <MetricPanel
+          headingLevel={3}
           title="Memory of core's machine"
           description="What the machine core runs on has and has available, core or not, and the limit of core's unit where it has one (none: no line)."
           series={["core_host_mem_size", "core_host_mem_available", "core_cgroup_mem_limit"]}
@@ -412,6 +415,7 @@ export function StatusPage() {
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Swap of core's machine"
           description="Swap on the machine core runs on, split by backing (disk versus compressed RAM in zram), with the physical memory zram holds where available."
           series={["core_host_swap_used", "core_host_swap_size", "core_host_zram_mem_used"]}
@@ -424,6 +428,7 @@ export function StatusPage() {
           ]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Processor of core's machine"
           description="How busy all of the machine's cores were, core or not (100 % is every core), from two readings in a row; a restart starts again rather than showing a spike."
           series={["core_host_cpu_busy_ratio"]}
@@ -432,10 +437,11 @@ export function StatusPage() {
           format={(v) => `${formatNumber(v, 1)} %`}
           specs={[{ match: () => true, label: "busy" }]}
         />
-        <MetricPanel title="Cores of core's machine" series={["core_host_cpu_count"]} investigation={core} specs={[{ match: () => true, label: "cores" }]} />
+        <MetricPanel headingLevel={3} title="Cores of core's machine" series={["core_host_cpu_count"]} investigation={core} specs={[{ match: () => true, label: "cores" }]} />
         <DiskPanel inv={page} />
-        <MetricPanel title="Databases" description="The size of each of core's databases: configuration, charts, and the query log." series={["db_bytes"]} investigation={core} format={formatBytes} specs={[{ match: () => true, label: byLabel("db", "database") }]} />
+        <MetricPanel headingLevel={3} title="Databases" description="The size of each of core's databases: configuration, charts, and the query log." series={["db_bytes"]} investigation={core} format={formatBytes} specs={[{ match: () => true, label: byLabel("db", "database") }]} />
         <MetricPanel
+          headingLevel={3}
           title="Stored files"
           description="The files core keeps outside its databases: the entries of feeds, the files of feeds as they were downloaded or saved, the files of bundle versions and other stored files, and files still being written."
           series={["store_bytes"]}
@@ -444,6 +450,7 @@ export function StatusPage() {
           specs={[{ match: () => true, label: (l) => STORE_PART[l.labels.part ?? ""] ?? l.labels.part ?? "unknown" }]}
         />
         <MetricPanel
+          headingLevel={3}
           title="Database maintenance"
           description="What the last hourly maintenance of core's main database did: the free space inside the file before and after, what it gave back to the disk, what it keeps free so bundle builds reuse it instead of growing the file, and the write-ahead log before and after it was emptied."
           series={["core_db_maintenance"]}
@@ -455,9 +462,10 @@ export function StatusPage() {
       </div>
       <Heading>Work over time</Heading>
       <div className="grid gap-4 xl:grid-cols-2">
-        <MetricPanel title="Work dropped" series={["queue_dropped"]} investigation={core} specs={[{ match: () => true, label: (line) => `${queueName(line.labels.queue)} · ${label(QUEUE_DROP, line.labels.reason)}` }]} />
-        <MetricPanel title="Work waiting" description="How much each of core's queues holds." series={["queue_depth"]} investigation={core} specs={[{ match: () => true, label: (line) => queueName(line.labels.queue) }]} />
+        <MetricPanel headingLevel={3} title="Work dropped" series={["queue_dropped"]} investigation={core} specs={[{ match: () => true, label: (line) => `${queueName(line.labels.queue)} · ${label(QUEUE_DROP, line.labels.reason)}` }]} />
+        <MetricPanel headingLevel={3} title="Work waiting" description="How much each of core's queues holds." series={["queue_depth"]} investigation={core} specs={[{ match: () => true, label: (line) => queueName(line.labels.queue) }]} />
         <MetricPanel
+          headingLevel={3}
           title="How long jobs take"
           description="By kind of job: the median, and the slowest 1%."
           series={["job_ms.p50", "job_ms.p99"]}
@@ -472,6 +480,7 @@ export function StatusPage() {
       <Heading>Log pipeline</Heading>
       <div className="grid gap-4 xl:grid-cols-2">
         <MetricPanel
+          headingLevel={3}
           title="Query records received"
           description="Records core took from the edges, and the names edges sent only for core's checks: queries a profile's query log doesn't keep, which make no query record."
           series={["log_records", "log_checks"]}
@@ -481,9 +490,10 @@ export function StatusPage() {
             { match: (l) => l.name === "log_checks", label: withEdge("names sent for checks only") },
           ]}
         />
-        <MetricPanel title="Records waiting on edges" description="Disk space each edge uses for records core has not taken yet." series={["spool.bytes"]} investigation={perEdge} format={formatBytes} specs={[{ match: () => true, label: withEdge("waiting") }]} />
-        <MetricPanel title="Age of the oldest waiting record" description="Per edge. It grows while an edge cannot reach core." series={["spool.oldest_ts"]} investigation={perEdge} transform={spoolAge} format={formatSeconds} specs={[{ match: () => true, label: withEdge("oldest record") }]} />
+        <MetricPanel headingLevel={3} title="Records waiting on edges" description="Disk space each edge uses for records core has not taken yet." series={["spool.bytes"]} investigation={perEdge} format={formatBytes} specs={[{ match: () => true, label: withEdge("waiting") }]} />
+        <MetricPanel headingLevel={3} title="Age of the oldest waiting record" description="Per edge. It grows while an edge cannot reach core." series={["spool.oldest_ts"]} investigation={perEdge} transform={spoolAge} format={formatSeconds} specs={[{ match: () => true, label: withEdge("oldest record") }]} />
         <MetricPanel
+          headingLevel={3}
           title="Records lost"
           description="Records core dropped, by reason; records each edge dropped; and records stored without their answer."
           series={["log_dropped", "logs.dropped", "log_answer_missing"]}
@@ -494,21 +504,23 @@ export function StatusPage() {
             { match: (l) => l.name === "log_answer_missing", label: withEdge("stored without the answer") },
           ]}
         />
-        <MetricPanel title="Answers that differ from the rules" description="Core checks each recorded answer against what the rules should have given. By what differed." series={["wire_mismatch"]} investigation={perEdge} specs={[{ match: () => true, label: (l) => `${l.labels.kind ?? "unknown"}${l.edge ? ` · ${l.edge}` : ""}` }]} />
+        <MetricPanel headingLevel={3} title="Answers that differ from the rules" description="Core checks each recorded answer against what the rules should have given. By what differed." series={["wire_mismatch"]} investigation={perEdge} specs={[{ match: () => true, label: (l) => withEdge(l.labels.kind ?? "unknown")(l) }]} />
         <MetricPanel
+          headingLevel={3}
           title="Attribution self-checks"
           description="Core works out which rule decided each recorded answer, then checks that against what the edge recorded. By result: ok, mismatch (an alert follows), unverified or skipped, each of the last three with its reason."
           series={["attribution_self_checks"]}
           investigation={perEdge}
           specs={[{ match: () => true, label: selfCheckLabel }]}
         />
-        <MetricPanel title="Records waiting to be attributed" description="Records for which core has not yet worked out which rule decided." series={["queue_depth"]} investigation={core} transform={(ls) => ls.filter((l) => l.labels.queue === "attribution")} specs={[{ match: () => true, label: "waiting" }]} />
-        <MetricPanel title="Work skipped to stay within limits" description="What core gave up rather than fall behind: records past the analysis budget, evidence not copied, found-later and trial checks, and chart values that could not be stored." series={["analysis_skipped"]} investigation={core} specs={[{ match: () => true, label: byLabel("work") }]} />
+        <MetricPanel headingLevel={3} title="Records waiting to be attributed" description="Records for which core has not yet worked out which rule decided." series={["queue_depth"]} investigation={core} transform={(ls) => ls.filter((l) => l.labels.queue === "attribution")} specs={[{ match: () => true, label: "waiting" }]} />
+        <MetricPanel headingLevel={3} title="Work skipped to stay within limits" description="What core gave up rather than fall behind: records past the analysis budget, evidence not copied, found-later and trial checks, and chart values that could not be stored." series={["analysis_skipped"]} investigation={core} specs={[{ match: () => true, label: byLabel("work") }]} />
       </div>
       <Heading>DNSSEC audit</Heading>
       <div className="grid gap-4 xl:grid-cols-2">
-        <MetricPanel title="Audit results" series={["dnssec_results"]} investigation={core} kind="stacked" specs={[{ match: () => true, label: byLabel("outcome") }]} />
+        <MetricPanel headingLevel={3} title="Audit results" series={["dnssec_results"]} investigation={core} kind="stacked" specs={[{ match: () => true, label: byLabel("outcome") }]} />
         <MetricPanel
+          headingLevel={3}
           title="Answers waiting, and extra lookups"
           description="Answers waiting to be audited, and lookups the audit made itself because the edge's record was not enough."
           series={["queue_depth", "dnssec_fallback"]}
@@ -519,14 +531,14 @@ export function StatusPage() {
             { match: (l) => l.name === "dnssec_fallback", label: "extra lookups" },
           ]}
         />
-        <MetricPanel title="Answers not audited" description="Dropped from the queue because it was full, or because they waited longer than the query log is kept." series={["dnssec_dropped"]} investigation={core} specs={[{ match: () => true, label: byLabel("reason") }]} />
+        <MetricPanel headingLevel={3} title="Answers not audited" description="Dropped from the queue because it was full, or because they waited longer than the query log is kept." series={["dnssec_dropped"]} investigation={core} specs={[{ match: () => true, label: byLabel("reason") }]} />
       </div>
       <Coverage inv={page} />
       <Heading>Cross-check</Heading>
       {crosscheckOn ? (
         <div className="grid gap-4 xl:grid-cols-2">
-          <MetricPanel title="Cross-check results" description="By what was checked and how it came out." series={["crosscheck"]} investigation={core} specs={[{ match: () => true, label: (l) => `${l.labels.check ?? "check"}: ${l.labels.result ?? "unknown"}` }]} />
-          <MetricPanel title="Cross-check queue" description="Answers waiting to be compared." series={["queue_depth"]} investigation={core} transform={(ls) => ls.filter((l) => l.labels.queue === "crosscheck")} specs={[{ match: () => true, label: "waiting" }]} />
+          <MetricPanel headingLevel={3} title="Cross-check results" description="By what was checked and how it came out." series={["crosscheck"]} investigation={core} specs={[{ match: () => true, label: (l) => `${l.labels.check ?? "check"}: ${l.labels.result ?? "unknown"}` }]} />
+          <MetricPanel headingLevel={3} title="Cross-check queue" description="Answers waiting to be compared." series={["queue_depth"]} investigation={core} transform={(ls) => ls.filter((l) => l.labels.queue === "crosscheck")} specs={[{ match: () => true, label: "waiting" }]} />
         </div>
       ) : (
         <p className="text-body text-muted-foreground" data-slot="crosscheck-off">
@@ -547,9 +559,9 @@ export function StatusPage() {
       )}
       <Heading>Re-checks and found later</Heading>
       <div className="grid gap-4 xl:grid-cols-2">
-        <MetricPanel title="Re-checks by lookup providers" description="Names checked again after they were first answered: run, skipped and dropped, per provider." series={["rechecks"]} investigation={core} specs={[{ match: () => true, label: (l) => `${l.labels.provider ?? "provider"}: ${l.labels.result ?? "unknown"}` }]} />
-        <MetricPanel title="Blocks found by re-checks" series={["recheck_blocks"]} investigation={core} specs={[{ match: () => true, label: byLabel("provider", "provider") }]} />
-        <MetricPanel title="Found later in a feed" description="Names a device was answered for that a feed listed afterwards. Per feed, counted when the feed's update arrived." series={["retro_hits"]} investigation={core} specs={[{ match: () => true, label: byLabel("feed", "feed") }]} />
+        <MetricPanel headingLevel={3} title="Re-checks by lookup providers" description="Names checked again after they were first answered: run, skipped and dropped, per provider." series={["rechecks"]} investigation={core} specs={[{ match: () => true, label: (l) => `${l.labels.provider ?? "provider"}: ${l.labels.result ?? "unknown"}` }]} />
+        <MetricPanel headingLevel={3} title="Blocks found by re-checks" series={["recheck_blocks"]} investigation={core} specs={[{ match: () => true, label: byLabel("provider", "provider") }]} />
+        <MetricPanel headingLevel={3} title="Found later in a feed" description="Names a device was answered for that a feed listed afterwards. Per feed, counted when the feed's update arrived." series={["retro_hits"]} investigation={core} specs={[{ match: () => true, label: byLabel("feed", "feed") }]} />
       </div>
     </div>
   );

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use picket_core::modules::download::testkit::{Reply, Seen, TestServer};
+use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
 use serde_json::json;
 use sha1::Digest as _;
 
@@ -25,6 +25,8 @@ pub struct Repo {
     pub walkable: bool,
     /// Tree answers wait this long (a check in flight).
     pub slow_trees: Option<std::time::Duration>,
+    /// Hold the ls-refs response until the test finishes editing the repository providers.
+    pub refs_release: Option<tokio_util::sync::CancellationToken>,
     /// Every answer is a 503 (GitHub down).
     pub down: bool,
 }
@@ -72,21 +74,32 @@ fn past(path: &str, n: usize) -> &str {
         .unwrap_or("")
 }
 
+fn ls_refs(repo: &Repo) -> Reply {
+    // `main` and `gh-pages` (a preset's branch) at the head.
+    let answer = format!(
+        "{}{}{}0000",
+        pkt(&format!("{} HEAD symref-target:refs/heads/main\n", repo.head)),
+        pkt(&format!("{} refs/heads/gh-pages\n", repo.head)),
+        pkt(&format!("{} refs/heads/main\n", repo.head))
+    );
+    let mut reply = Reply::ok(answer).header("content-type", "application/x-git-upload-pack-result");
+    if let Some(release) = &repo.refs_release
+        && let ReplyBody::Bytes(chunk) = reply.body
+    {
+        reply.body = ReplyBody::Gated {
+            chunk,
+            release: release.clone(),
+        };
+    }
+    reply
+}
+
 fn handle(r: &Repo, s: &Seen) -> Reply {
     if r.down {
         return Reply::status(503);
     }
     match s.host.as_str() {
-        "github.com" => {
-            // `main` and `gh-pages` (a preset's branch) at the head.
-            let answer = format!(
-                "{}{}{}0000",
-                pkt(&format!("{} HEAD symref-target:refs/heads/main\n", r.head)),
-                pkt(&format!("{} refs/heads/gh-pages\n", r.head)),
-                pkt(&format!("{} refs/heads/main\n", r.head))
-            );
-            Reply::ok(answer).header("content-type", "application/x-git-upload-pack-result")
-        }
+        "github.com" => ls_refs(r),
         "api.github.com" => {
             let rest = past(&s.path, 3);
             if rest == "commits" {

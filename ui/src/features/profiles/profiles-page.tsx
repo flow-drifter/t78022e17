@@ -95,12 +95,13 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
     {
       id: "copy",
       header: "Duplicate",
+      className: "max-sm:w-14",
       headerHidden: true,
       priority: "action",
       cell: (p) => (
         <Button asChild variant="ghost" size="sm">
           <Link to="/new/profile" search={{ from: p.id ?? "" }} aria-label={`Duplicate ${escapeControl(p.name || p.id || "")}`}>
-            <CopyIcon /> Duplicate
+            <CopyIcon /> <span className="hidden sm:inline">Duplicate</span>
           </Link>
         </Button>
       ),

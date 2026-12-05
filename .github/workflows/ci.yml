@@ -583,11 +583,13 @@ jobs:
           --extract-to "$GITHUB_WORKSPACE"
 
   edge-arm64:
-    name: ${{ needs.changes.outputs.oracle == 'true' && needs.changes.outputs.edge != 'true' && 'Go oracle parity (arm64)' || 'Edge tests (arm64)' }}
+    name: ${{ needs.changes.outputs.oracle == 'true' && needs.changes.outputs.edge != 'true' && 'Go oracle parity (arm64)' || 'Build Edge tests (arm64)' }}
     needs: changes
     if: needs.changes.outputs.edge == 'true' || needs.changes.outputs.oracle == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    outputs:
+      archive: ${{ steps.archive.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -616,32 +618,72 @@ jobs:
         if: needs.changes.outputs.edge == 'true'
         run: scripts/install-ci-tool.sh cargo-nextest
 
-      - name: Compile the native Edge test binaries
-        id: edge-build
+      - name: Compile and archive the native Edge tests
         if: needs.changes.outputs.edge == 'true'
         run: |
           packages=()
           for package in $EDGE_PACKAGES; do packages+=(--package "$package"); done
-          cargo nextest list --list-type binaries-only --message-format json --profile ci --cargo-profile ci \
-            --locked "${packages[@]}" > "$RUNNER_TEMP/edge-binaries.json"
+          cargo nextest archive --profile ci --cargo-profile ci --locked "${packages[@]}" \
+            --archive-file "$RUNNER_TEMP/edge-tests.tar.zst"
 
-      - name: Edge-side tests on aarch64
+      - name: Upload the Edge test archive
+        id: archive
         if: needs.changes.outputs.edge == 'true'
-        run: cargo nextest run --profile ci --binaries-metadata "$RUNNER_TEMP/edge-binaries.json"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: edge-tests-arm64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/edge-tests.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+  edge-arm64-tests:
+    name: Edge tests (arm64, shard ${{ matrix.shard }})
+    needs: [changes, edge-arm64]
+    if: needs.changes.outputs.edge == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Download the compiled Edge test suite
+        id: fetch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.edge-arm64.outputs.archive }}
+          path: ${{ runner.temp }}/arm-suite
+
+      - name: Run archived Edge tests
+        env:
+          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
+        run: >-
+          cargo-nextest nextest run --profile ci --partition "$PARTITION"
+          --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE"
 
       - name: Check waterfall allocations on arm64 (unoptimized CI timings)
-        if: ${{ !cancelled() && steps.edge-build.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.fetch.outcome == 'success' }}
         run: >-
-          cargo nextest run --profile ci --binaries-metadata "$RUNNER_TEMP/edge-binaries.json"
-          --run-ignored only --no-tests fail --no-capture
+          cargo-nextest nextest run --profile ci --cargo-metadata target/nextest/cargo-metadata.json
+          --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE"
+          --target-dir-remap "$GITHUB_WORKSPACE/target" --run-ignored only --no-tests fail --no-capture
           -E 'binary_id(=picket-edge::alloc) & test(=waterfall_capture_cost)'
 
       - name: Helper real-kernel tests (legacy and nft iptables)
-        if: needs.changes.outputs.edge == 'true'
+        if: matrix.shard == 1
         run: |
-          HELPER_KERNEL_TEST_BIN=$(jq -er '.["rust-binaries"]["picket-edge-helper::kernel"]["binary-path"]' "$RUNNER_TEMP/edge-binaries.json")
-          export HELPER_KERNEL_TEST_BIN
-          scripts/helper-kernel-tests.sh legacy nft
+          kernel=$(jq -er '.["rust-build-meta"]["target-directory"] as $target
+            | .["rust-binaries"]["picket-edge-helper::kernel"]["binary-path"]
+            | select(startswith($target + "/")) | ltrimstr($target + "/")' target/nextest/binaries-metadata.json)
+          HELPER_KERNEL_TEST_BIN="$GITHUB_WORKSPACE/target/$kernel" scripts/helper-kernel-tests.sh legacy nft
 
   edge-aarch64:
     name: Edge aarch64 cross-build
@@ -955,6 +997,7 @@ jobs:
         if: steps.affected.outputs.workspaces != ''
         env:
           WORKSPACES: ${{ steps.affected.outputs.workspaces }}
+          FUZZ_SINGLE_WORKSPACE: ${{ matrix.group }}
         run: |
           # shellcheck disable=SC2086 # one word per workspace
           scripts/fuzz.sh build $WORKSPACES
@@ -1328,6 +1371,7 @@ jobs:
       - rust-test-build
       - rust-tests
       - edge-arm64
+      - edge-arm64-tests
       - edge-aarch64
       - deny
       - fuzz

@@ -16,7 +16,7 @@ import { LISTENERS_FOLLOW } from "./search";
 
 function NewListener() {
   return (
-    <Button asChild size="sm">
+    <Button asChild>
       <Link to="/new/listener">
         <PlusIcon /> New listener
       </Link>

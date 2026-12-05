@@ -19,22 +19,39 @@ import { errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { invalidateConfig, useEdges, useEntities } from "@/api/queries";
 import type { LookupProviderDef, LookupProviderStatus, SelfTestView } from "@/api/types";
-import { formatBytes, formatNumber, formatPercent } from "@/lib/format";
+import { formatBytes, formatNumber, formatPercent, formatTime } from "@/lib/format";
 import { LOOKUP_TIMING, SELF_TEST_RESULT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { SELF_TEST_TONE, isReloading, profilesAsking, selfTestOf, useLookupStatus } from "./data";
 
 const TRIGGER: Record<string, string> = { schedule: "its schedule", save: "a save of the provider", manual: "Test now" };
-const STATE_WORDS: Record<string, string> = { suspect: "One wrong verdict: it is tested again before an alert is raised", failing: "Failing: an alert is raised" };
+const STATE_WORDS: Record<string, string> = { suspect: "One failed test. A second failure raises an alert.", failing: "The failure was confirmed. A passing self-test clears the alert." };
+const PROBLEM_TITLE: Record<string, string> = { wrong: "The last self-test got a wrong verdict", error: "The last self-test failed" };
 
 /** What a self-test found, in a sentence. */
 export function selfTestWords(v: Partial<SelfTestView>): string {
-  const name = v.name ? ` of ${v.name}` : "";
+  const name = v.name ? ` of ${escapeControl(v.name)}` : "";
   if (v.result === "pass") return `The self-test${name} passed: the provider answered ${v.verdict ?? v.expect ?? "as expected"}.`;
   if (v.result === "wrong") return `The self-test${name} got a wrong verdict: ${v.verdict ?? "none"} where ${v.expect ?? "another"} was expected.`;
   // A wrong verdict earlier, since the last pass, may be cached although this test's call failed (core's `wrong_since_pass`).
   const earlier = v.wrong_since_pass ? " A test since the last pass got a wrong verdict, which may be cached: Flush cached verdicts has every name asked again." : "";
-  return `The self-test${name} got no verdict${v.why ? `: ${v.why}` : ""}.${earlier}`;
+  const failed = v.result === "error";
+  let outcome = failed ? "failed" : "got no verdict";
+  if (v.why) {
+    const why = escapeControl(v.why);
+    outcome += failed ? ` (${why})` : `: ${why}`;
+  }
+  return `The self-test${name} ${outcome}.${earlier}`;
+}
+
+function selfTestNext(v: Partial<SelfTestView>): string | undefined {
+  if (v.state === "suspect") {
+    if (v.next_at) return `The five-minute confirmation is due ${formatTime(v.next_at)}. Use Test now to check sooner.`;
+    return "Use Test now to check again.";
+  }
+  if (v.state === "failing") return v.next_at ? `${STATE_WORDS.failing} The next test is due ${formatTime(v.next_at)}.` : STATE_WORDS.failing;
+  if (v.result === "pass") return "A pass clears any self-test alert for this provider.";
+  return v.next_at ? "It is tested again on its schedule." : undefined;
 }
 
 /** Which profiles ask the provider, and whether the reply can change (terminology: lookup timing). */
@@ -85,7 +102,7 @@ function SelfTest({ value, module }: { value: unknown; module: unknown }) {
             ["Name tested", <SafeText mono>{v.name}</SafeText>],
             ["Expected verdict", escapeControl(v.expect ?? "Not stated")],
             ["Verdict got", v.verdict ? escapeControl(v.verdict) : "None"],
-            ...(v.why ? ([["Why there was none", <SafeText>{v.why}</SafeText>]] as [string, React.ReactNode][]) : []),
+            ...(v.why ? ([[v.result === "error" ? "Why the call failed" : "Why there was none", <SafeText key="why">{v.why}</SafeText>]] as [string, React.ReactNode][]) : []),
             ...(v.reason ? ([["The provider's reason", <SafeText>{v.reason}</SafeText>]] as [string, React.ReactNode][]) : []),
             ...(v.detail !== undefined && v.detail !== null ? ([["The answer in detail", <JsonBlock value={v.detail} className="max-h-32" />]] as [string, React.ReactNode][]) : []),
             ["Started by", escapeControl(TRIGGER[v.trigger ?? ""] ?? v.trigger ?? "Not stated")],
@@ -197,7 +214,7 @@ export function ProviderActions({ provider }: { provider: LookupProviderDef }) {
           <span className="text-small text-muted-foreground">Runs the self-test once on core, with the saved settings.</span>
         </div>
         <div role="status" className="space-y-2">
-          {tested && <StatusText tone={SELF_TEST_TONE[tested.result] ?? "attention"}>{selfTestWords(tested)}</StatusText>}
+          {tested && <StatusText tone={SELF_TEST_TONE[tested.result] ?? "attention"}>{selfTestWords(tested)} {selfTestNext(tested)}</StatusText>}
           {test.error && !isReloading(test.error) ? (
             <p className="text-body text-critical-foreground">
               The self-test did not run. <SafeText>{errorMessage(test.error)}</SafeText>
@@ -255,10 +272,10 @@ export function LookupOverview({ provider, warnings }: { provider: LookupProvide
       {last && last.result !== "pass" && (
         <AttentionCallout
           item={{
-            tone: last.state === "failing" || last.result === "wrong" ? "critical" : "attention",
-            title: last.result === "wrong" ? "The last self-test got a wrong verdict" : "The last self-test got no verdict",
+            tone: last.state === "failing" || SELF_TEST_TONE[last.result ?? ""] === "critical" ? "critical" : "attention",
+            title: PROBLEM_TITLE[last.result ?? ""] ?? "The last self-test got no verdict",
             effect: `${selfTestWords(last)} Profiles keep asking the provider; what happens to a query when it cannot answer is the provider's setting “When it cannot answer in time”.`,
-            next: last.next_at ? "It is tested again on its schedule." : undefined,
+            next: selfTestNext(last),
             since: last.at,
           }}
         />
