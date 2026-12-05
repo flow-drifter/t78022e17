@@ -323,7 +323,12 @@ pub fn key_delta(
     let mut ops = Vec::new();
     let mut mid = t.prev;
     let mut dels: Vec<(&[u8], Value)> = Vec::new();
-    for c in changes {
+    for (i, c) in changes.iter().enumerate() {
+        if c.old.is_some_and(|v| v.0 & !Value::DEFINED != 0)
+            || c.new.is_some_and(|v| v.0 & !Value::DEFINED != 0)
+        {
+            return Err(crate::delta::DeltaError::Op(i.saturating_add(1), "value"));
+        }
         match (c.old, c.new) {
             (o, Some(n)) if o != Some(n) => {
                 if let Some(o) = o {
@@ -372,17 +377,31 @@ pub fn ip_delta(
     deletes: &[Run],
     upserts: &[Run],
 ) -> Result<DeltaBlob, crate::delta::DeltaError> {
+    let total = deletes
+        .len()
+        .checked_add(upserts.len())
+        .filter(|&n| n <= crate::delta::MAX_OPS)
+        .ok_or(crate::delta::DeltaError::TooManyOps)?;
     let v4 = shard.is_v4();
     let mut cs = t.prev;
-    let mut ops = Vec::new();
-    for r in deletes {
+    let mut ops = Vec::with_capacity(total);
+    for (i, r) in deletes.iter().enumerate() {
+        if r.value.0 & !Value::DEFINED != 0 {
+            return Err(crate::delta::DeltaError::Op(i.saturating_add(1), "value"));
+        }
         cs = cs.minus(SetChecksum::ip_entry(v4, r.first, r.last, r.value.0));
         ops.push(RangeOp::Delete {
             first: r.first,
             last: r.last,
         });
     }
-    for r in upserts {
+    for (i, r) in upserts.iter().enumerate() {
+        if r.value.0 & !Value::DEFINED != 0 {
+            return Err(crate::delta::DeltaError::Op(
+                deletes.len().saturating_add(i).saturating_add(1),
+                "value",
+            ));
+        }
         cs = cs.plus(SetChecksum::ip_entry(v4, r.first, r.last, r.value.0));
         ops.push(RangeOp::Upsert {
             first: r.first,
@@ -402,11 +421,7 @@ pub fn ip_delta(
         new_checksum: cs,
         created_at: t.created_at.to_string(),
     };
-    if ops.len() > crate::delta::MAX_OPS {
-        return Err(crate::delta::DeltaError::TooManyOps);
-    }
-    let bytes = write_range_delta(&header, &ops);
-    let raw = crate::delta::DeltaInput::from(bytes.as_slice()).raw()?;
+    let (bytes, raw) = write_range_delta(&header, &ops)?;
     Ok(DeltaBlob {
         blob: Blob::new(bytes),
         header,
@@ -509,5 +524,59 @@ mod tests {
             SetChecksum::ZERO.add_domain(b"com.b", 3).add_domain(b"com.c", 2)
         );
         assert_eq!(d.header.cold_shard, Some(2));
+
+        // Reserved top 16 value bits are rejected in key_delta and ip_delta before hashing.
+        let bad_val = Value(1 | (1 << 48));
+        assert!(matches!(
+            key_delta(
+                &t,
+                PartKind::Hot,
+                0,
+                &[KeyChange {
+                    key: b"com.a".to_vec(),
+                    old: None,
+                    new: Some(bad_val),
+                }],
+            ),
+            Err(crate::delta::DeltaError::Op(1, "value"))
+        ));
+        assert!(matches!(
+            key_delta(
+                &t,
+                PartKind::Hot,
+                0,
+                &[KeyChange {
+                    key: b"com.a".to_vec(),
+                    old: Some(bad_val),
+                    new: None,
+                }],
+            ),
+            Err(crate::delta::DeltaError::Op(1, "value"))
+        ));
+        let shard = IpShardId::V4(198);
+        let a = u128::from(u32::from_be_bytes([198, 51, 100, 1]));
+        let bad_run = Run {
+            first: a,
+            last: a,
+            value: bad_val,
+        };
+        assert!(matches!(
+            ip_delta(&t, shard, &[bad_run], &[]),
+            Err(crate::delta::DeltaError::Op(1, "value"))
+        ));
+        assert!(matches!(
+            ip_delta(&t, shard, &[], &[bad_run]),
+            Err(crate::delta::DeltaError::Op(1, "value"))
+        ));
+        let ok_run = Run {
+            first: a,
+            last: a,
+            value: Value(1),
+        };
+        let too_many = vec![ok_run; crate::delta::MAX_OPS + 1];
+        assert!(matches!(
+            ip_delta(&t, shard, &too_many, &[]),
+            Err(crate::delta::DeltaError::TooManyOps)
+        ));
     }
 }

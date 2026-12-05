@@ -20,9 +20,9 @@ a92d0bd, results.
 | Cold pages | Front coding with restarts every 16 rows and no row cap used 11.92 B/key and averaged 13.5 row comparisons for both hits and misses. The capped prototype used 20.51 B/key. The hashfull control used 69 B/key. [Page measurements](../../tools/plan153/pages.md) |
 | SQLite cold shards | Reject the extra dependency and per-database cache. At scale13 the local lookup p99 was 24.6 µs against 1.8 µs for the page primitive. SQLite control, components.csv in evidence.zip |
 | Delta encoding | Choose gzip binary with front-coded keys. The prototype found plain binary larger on the wire than JSON on real keys. At the replay-ready boundary front coding matched plain binary's peak memory and used 51.0% and 42.8% less than JSON in the two cases. The earlier 81–88% saving measured cumulative allocation. [Prototype](../../tools/plan153/deltas.md), [decoder gate and live trials](../../tools/plan153/delta-replay-gate.md) |
-| IP and rich data | Keep gzip JSON lines for IP ranges. A fixed-width control won on generated ranges, but a production codec needs its own specification. Keep the charged rich JSON reader pending a representative comparison. [Range control](../../tools/plan153/delta-replay-gate.md), [plan §7](../plans/153-activation-plan.md) |
+| IP and rich data | Switch IP range deltas to gzip binary codec 2 (`PKTD\x02\x03`, `FORMAT` 5 → 6), replacing JSON lines so key, verdict and IP deltas share one bounded binary framing with fixed-width little-endian addresses and one op-table allocation. Keep `rich.json` for now and track in-memory `RichRule` / entity-trie overhead in #67 before reconsidering a binary wire format. [Range control](../../tools/plan153/delta-replay-gate.md), [plan §7](../plans/153-activation-plan.md) |
 | FST validation | Keep the current validator. The local node-once control used 490 MiB and 40.9 s against 137 MiB and 5.2 s for the current validator. components.csv in evidence.zip |
-| Base replacement | Keep incremental overlays. Fixed partitions, retiring overlays and replacing whole bases by default await real churn and write measurements. [Plan §6.2 and §7](../plans/153-activation-plan.md) |
+| Base replacement | Keep incremental overlays; whole-base replacement and partitions stay pending churn/write measurement (#29). [Plan §6.2 and §7](../plans/153-activation-plan.md) |
 
 ## Decision
 
@@ -38,6 +38,7 @@ core's incremental build input. Page files, binary deltas and rich JSON have ind
 | Binary deltas (3) | unversioned JSON lines → delta codec 2, FORMAT 2 → 3 | DeltaRef supplies ops and raw for bounded replay. |
 | Part budgets (4a) | FORMAT 3 → 4 | Per-part resident and scratch hints for preflight. |
 | Override layers (5) | FORMAT 4 → 5 | Overrides reference and costs, answers_digest, has_answers and ranked answer order. |
+| Binary IP range deltas | unversioned JSON lines → delta codec 2 (`PKTD\x02\x03`), FORMAT 5 → 6 | Unified binary framing with fixed-width LE IPv4/IPv6 addresses, varint values and single pre-admitted op-table allocation. |
 | Separate delivery channels | core.db 16 → 17 | Store edge manifests and secret envelopes independently (0131). |
 | Terminology (#246) | core.db 17 → 18 | Rename feed gate, safety check, bundle purpose and lookup timing columns. |
 | Transition replay (6b) | core.db 18 → 19 | Persist activation_windows for checking logged queries. |
@@ -48,9 +49,21 @@ The verified resident directory selects one page. Its entries are shortest separ
 rather than the plan's full first keys ([0140](0140-shortest-page-separators.md)).
 Cold manifests name the directory as `cold.idx`. Verdict manifests name it as `base_idx`.
 Verdict bases, checksums and overlays use log-text names. Verdict rows use variable-length
-prefix and tail lengths. Binary key and verdict deltas group sorted upserts then sorted deletes,
-restart prefix compression between groups, and bound decompression and allocation from the
-frame and reference before applying operations.
+prefix and tail lengths. Binary key (`PKTD\x02\x00`/`\x01`), verdict (`PKTD\x02\x02`) and IP
+range (`PKTD\x02\x03`) deltas group sorted upserts then sorted deletes, restart prefix
+compression between key/verdict groups, enforce strictly sorted disjoint ranges within each IP
+delta group (allowing upserts and deletes to overlap across groups for run value changes, splits
+and merges), and bound decompression and allocation from the frame and reference before applying
+operations.
+
+An IP range delta (`PKTD\x02\x03`) is a single gzip member containing little-endian fields in
+order: magic `"PKTD"` (4 B), version `2` (1 B), kind `3` (1 B), `up` (`u32`), `del` (`u32`),
+`ip_shard` (`u32`: `0..=255` for IPv4 first octet, `256` for IPv6), `seq` (`u64`), `base`
+(32 B BLAKE3), `prev_checksum` (`u128`), `new_checksum` (`u128`), `bundle` (`u8` len + UTF-8),
+and `created_at` (`u8` len + UTF-8), followed by `up` upserts (`first` `W` B, `last` `W` B,
+canonical LEB128 varint `value`) and `del` deletes (`first` `W` B, `last` `W` B), where `W = 4`
+for IPv4 and `W = 16` for IPv6. Writers reject reserved top 16 value bits; readers mask them
+via `Value::from_stored`.
 
 **Compiler and layers.** A block or lookup-scope head names a canonical allow-only
 `overrides.bin` containing keys, rich exceptions and their entities, admitted allow patterns
@@ -96,9 +109,6 @@ before its attempt starts, a successor arriving during pending undo, restart mid
 mid-revert, response-stage CNAME chains, and client/ctag contexts. Its degraded variant omits
 queries whose profile lists a split bundle, including union-mode and transitional-runtime coverage.
 
-The delta-only live trial does not settle the full activation window. The outstanding measurement
-work includes layered update RSS, CPU and DNS p99 against the batch reserve, SSD churn and
-compaction, cold probes on ARM, production IP ranges, rich-rule parse cost, realistic override
-sizes, batch peaks and revert time. See [§7](../plans/153-activation-plan.md),
-#165 and
-#149.
+The delta-only live trial does not settle every item in [§7](../plans/153-activation-plan.md).
+The remaining follow-ups are tracked in #29, #67 (rich-rule in-memory RAM and parse CPU on
+modifier-heavy bundles) and #68 (intermediate IP range-merge scratch peak accounting).

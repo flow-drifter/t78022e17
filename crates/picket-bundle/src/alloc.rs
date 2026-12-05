@@ -160,8 +160,8 @@ pub fn key_ops_bytes(ops: u64, key_bytes: u64) -> u64 {
     key_bytes.saturating_add(ops.saturating_mul(op))
 }
 
-/// The bytes a decoded IP delta of `ops` ops holds: its op table, reserved once at the count
-/// its head lists.
+/// The bytes a decoded IP delta of `ops` ops holds: its op table, reserved once from the counts
+/// in its header.
 pub fn range_ops_bytes(ops: u64) -> u64 {
     ops.saturating_mul(to_u64(std::mem::size_of::<crate::delta::RangeOp>()))
 }

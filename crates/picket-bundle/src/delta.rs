@@ -1,10 +1,12 @@
-//! Front-coded key deltas and JSON-lines IP range deltas.
+//! Codec 2 binary key and IP range deltas.
 
 #[cfg(feature = "delta-bench")]
 pub mod candidate;
 pub(crate) mod codec;
 
+#[cfg(feature = "delta-bench")]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(feature = "delta-bench")]
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,8 @@ use crate::value::Value;
 /// Largest decompressed delta the reader accepts: room for [`MAX_OPS`] ops of ~100 bytes
 /// (README §2 "Bounded"; review round 1, B8).
 pub const MAX_DELTA_BYTES: u64 = 64 * 1024 * 1024;
-/// Longest line.
+/// Longest line for historical JSON-lines controls.
+#[cfg(feature = "delta-bench")]
 pub const MAX_LINE: usize = 64 * 1024;
 /// Most ops in one delta: 512 Ki, the entries of a 16 MiB overlay at ~30 B each (the largest
 /// default `overlay_budget_mib`, edge.md §17). Core compacts before a delta would push an edge's
@@ -35,13 +38,15 @@ pub enum DeltaError {
     OverAllowance(u64),
     #[error("delta is larger than {MAX_DELTA_BYTES} bytes decompressed")]
     TooLarge,
+    #[cfg(feature = "delta-bench")]
     #[error("delta line {0} is too long")]
     LineTooLong(usize),
+    #[cfg(feature = "delta-bench")]
     #[error("delta line {line}: {source}")]
     Json { line: usize, source: serde_json::Error },
     #[error("delta has no header")]
     NoHeader,
-    #[error("delta line {0}: bad op: {1}")]
+    #[error("delta op {0}: {1}")]
     Op(usize, &'static str),
     #[error("delta has more than {MAX_OPS} ops")]
     TooManyOps,
@@ -85,11 +90,6 @@ impl<'a> DeltaInput<'a> {
             return Err(DeltaError::OverAllowance(self.limit));
         }
         Ok(())
-    }
-
-    /// The op count its head lists.
-    pub(crate) fn listed_ops(self) -> Option<u32> {
-        self.reference.map(|r| r.ops)
     }
 
     pub(crate) fn raw(self) -> Result<u64, DeltaError> {
@@ -177,13 +177,6 @@ impl<K: AsRef<[u8]>> KeyOp<K> {
 pub enum RangeOp {
     Upsert { first: u128, last: u128, value: Value },
     Delete { first: u128, last: u128 },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase")]
-enum RangeOpLine {
-    Upsert { range: [String; 2], value: u64 },
-    Delete { range: [String; 2] },
 }
 
 /// A bounded reference into an owned key arena.
@@ -282,6 +275,7 @@ pub fn valid_key(k: &[u8]) -> bool {
     !k.is_empty() && k.len() <= 253 && k.iter().all(|&b| (0x21..=0x7e).contains(&b))
 }
 
+#[cfg(feature = "delta-bench")]
 pub(crate) fn gzip(lines: &[Vec<u8>]) -> Vec<u8> {
     let mut enc = flate2::GzBuilder::new().write(Vec::new(), flate2::Compression::default());
     for l in lines {
@@ -301,6 +295,7 @@ pub(crate) fn gzip(lines: &[Vec<u8>]) -> Vec<u8> {
 
 /// Reads the lines of a gzip JSON-lines file within the limits, calling `f(line_no, line)` (1-based)
 /// for each non-empty line.
+#[cfg(feature = "delta-bench")]
 pub(crate) fn read_lines(
     input: DeltaInput<'_>,
     mut f: impl FnMut(usize, &[u8]) -> Result<(), DeltaError>,
@@ -343,6 +338,7 @@ pub(crate) fn read_lines(
     Ok(())
 }
 
+#[cfg(feature = "delta-bench")]
 fn json<'a, T: Deserialize<'a>>(line: usize, b: &'a [u8]) -> Result<T, DeltaError> {
     serde_json::from_slice(b).map_err(|source| DeltaError::Json { line, source })
 }
@@ -364,11 +360,8 @@ pub fn read_key_input(input: DeltaInput<'_>) -> Result<KeyDelta, DeltaError> {
     codec::decode(input, raw, codec::Encoding::Front)
 }
 
-fn addr_text(v4: bool, a: u128) -> String {
-    picket_rules::ip::go_ip_string(addr_ip(v4, a))
-}
-
 /// An address (IPv4 in the low 32 bits) as an `IpAddr`.
+#[cfg(feature = "delta-bench")]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "an IPv4 address is the low 32 bits"
@@ -381,121 +374,30 @@ pub fn addr_ip(v4: bool, a: u128) -> IpAddr {
     }
 }
 
-fn parse_addr(v4: bool, s: &str) -> Option<u128> {
-    match s.parse::<IpAddr>().ok()? {
-        IpAddr::V4(a) if v4 => Some(u128::from(u32::from(a))),
-        IpAddr::V6(a) if !v4 && a.to_ipv4_mapped().is_none() => Some(u128::from(a)),
-        _ => None,
-    }
+/// Writes an IP delta as codec 2 (`PKTD\x02\x03`): upserts then deletes, each sorted and disjoint
+/// within the shard, returning the compressed bytes and exact decompressed length.
+pub fn write_range_delta(header: &DeltaHeader, ops: &[RangeOp]) -> Result<(Vec<u8>, u64), DeltaError> {
+    codec::write_ranges(header, ops)
 }
 
-/// Writes an IP delta: upserts then deletes, each sorted by first address.
-pub fn write_range_delta(header: &DeltaHeader, ops: &[RangeOp]) -> Vec<u8> {
-    let v4 = header.ip_shard.is_some_and(IpShardId::is_v4);
-    let first = |o: &RangeOp| match o {
-        RangeOp::Upsert { first, .. } | RangeOp::Delete { first, .. } => *first,
-    };
-    let mut ups: Vec<&RangeOp> = ops
-        .iter()
-        .filter(|o| matches!(o, RangeOp::Upsert { .. }))
-        .collect();
-    let mut dels: Vec<&RangeOp> = ops
-        .iter()
-        .filter(|o| matches!(o, RangeOp::Delete { .. }))
-        .collect();
-    ups.sort_by_key(|o| first(o));
-    dels.sort_by_key(|o| first(o));
-    let mut lines = vec![serde_json::to_vec(header).unwrap_or_default()];
-    for op in ups.into_iter().chain(dels) {
-        let line = match *op {
-            RangeOp::Upsert { first, last, value } => RangeOpLine::Upsert {
-                range: [addr_text(v4, first), addr_text(v4, last)],
-                value: value.0,
-            },
-            RangeOp::Delete { first, last } => RangeOpLine::Delete {
-                range: [addr_text(v4, first), addr_text(v4, last)],
-            },
-        };
-        lines.push(serde_json::to_vec(&line).unwrap_or_default());
-    }
-    gzip(&lines)
-}
-
-/// Parses an IP delta; every range must be inside the header's shard.
+/// Parses a codec 2 IP delta; every range must be inside the header's shard, and each group
+/// (upserts, deletes) must be strictly sorted and disjoint.
 pub fn read_range_delta(data: &[u8]) -> Result<RangeDelta, DeltaError> {
     read_range_input(data.into())
 }
 
-/// Parses an IP delta within its listed bounds and limit. A listed delta's op table is reserved
-/// once, at its listed count; an unlisted one's grows by doubling, each growth admitted first.
+/// Parses a codec 2 IP delta within its head's listing (when it has one) and its limit
+/// ([`DeltaInput::within`]). Its op table is reserved once, from the counts in its header,
+/// admitted first.
 pub fn read_range_input(input: DeltaInput<'_>) -> Result<RangeDelta, DeltaError> {
-    let mut header: Option<DeltaHeader> = None;
-    let mut ops = Vec::new();
-    if let Some(listed) = input.listed_ops() {
-        input.admit(crate::alloc::range_ops_bytes(u64::from(listed)))?;
-        ops.reserve_exact(usize::try_from(listed).map_err(|_| DeltaError::TooManyOps)?);
-    }
-    read_lines(input, |n, line| {
-        let Some(h) = &header else {
-            let h: DeltaHeader = json(n, line)?;
-            if h.ip_shard.is_none() {
-                return Err(DeltaError::Header("no ip_shard"));
-            }
-            header = Some(h);
-            return Ok(());
-        };
-        if ops.len() >= MAX_OPS
-            || input
-                .reference
-                .is_some_and(|r| ops.len() as u64 >= u64::from(r.ops))
-        {
-            return Err(DeltaError::TooManyOps);
-        }
-        let shard = h.ip_shard.unwrap_or(IpShardId::V6);
-        let v4 = shard.is_v4();
-        let (lo, hi) = shard.bounds();
-        let range = |r: &[String; 2]| -> Result<(u128, u128), DeltaError> {
-            let a = parse_addr(v4, &r[0]).ok_or(DeltaError::Op(n, "address"))?;
-            let b = parse_addr(v4, &r[1]).ok_or(DeltaError::Op(n, "address"))?;
-            if a > b || a < lo || b > hi {
-                return Err(DeltaError::Op(n, "range"));
-            }
-            Ok((a, b))
-        };
-        let op = match json::<RangeOpLine>(n, line)? {
-            RangeOpLine::Upsert { range: r, value } => {
-                let (first, last) = range(&r)?;
-                RangeOp::Upsert {
-                    first,
-                    last,
-                    value: Value::from_stored(value),
-                }
-            }
-            RangeOpLine::Delete { range: r } => {
-                let (first, last) = range(&r)?;
-                RangeOp::Delete { first, last }
-            }
-        };
-        if ops.len() == ops.capacity() {
-            let grown = ops.capacity().saturating_mul(2).max(4);
-            input.admit(crate::alloc::range_ops_bytes(
-                u64::try_from(grown).unwrap_or(u64::MAX),
-            ))?;
-            ops.reserve_exact(grown.saturating_sub(ops.len()));
-        }
-        ops.push(op);
-        Ok(())
-    })?;
-    let header = header.ok_or(DeltaError::NoHeader)?;
-    if !input.matches(header.seq, ops.len()) {
-        return Err(DeltaError::Header("sequence or op count"));
-    }
-    Ok(RangeDelta { header, ops })
+    let raw = input.raw()?;
+    codec::decode_ranges(input, raw)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     fn header() -> DeltaHeader {
         DeltaHeader {
@@ -544,75 +446,371 @@ mod tests {
             .read_exact(&mut magic)
             .unwrap();
         assert_eq!(&magic, b"PKTD\x02\x00");
+        // Reserved top 16 value bits are refused by the key delta writer.
+        assert!(
+            write_key_delta(
+                &header(),
+                &[KeyOp::Upsert {
+                    key: b"com.a".to_vec(),
+                    value: Value(1 | (1 << 48)),
+                }],
+            )
+            .is_err()
+        );
+    }
+
+    fn range_header(shard: IpShardId) -> DeltaHeader {
+        let mut h = header();
+        h.shard = None;
+        h.ip_shard = Some(shard);
+        h
+    }
+
+    fn raw_range_frame(h: &DeltaHeader, up: u32, del: u32, shard_code: u32, body: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::from(*b"PKTD\x02\x03");
+        raw.extend_from_slice(&up.to_le_bytes());
+        raw.extend_from_slice(&del.to_le_bytes());
+        raw.extend_from_slice(&shard_code.to_le_bytes());
+        raw.extend_from_slice(&h.seq.to_le_bytes());
+        raw.extend_from_slice(&crate::bytes::from_hex::<32>(&h.base).unwrap());
+        raw.extend_from_slice(&h.prev_checksum.0.to_le_bytes());
+        raw.extend_from_slice(&h.new_checksum.0.to_le_bytes());
+        codec::put_text(&mut raw, &h.bundle).unwrap();
+        codec::put_text(&mut raw, &h.created_at).unwrap();
+        raw.extend_from_slice(body);
+        let mut frame = codec::FrameWriter::new();
+        frame.append(&raw).unwrap();
+        frame.finish().unwrap().0
     }
 
     #[test]
     fn range_delta_roundtrip() {
-        let mut h = header();
-        h.shard = None;
-        h.ip_shard = Some(IpShardId::V4(45));
+        let h = range_header(IpShardId::V4(45));
         let a = |s: &str| u128::from(u32::from(s.parse::<std::net::Ipv4Addr>().unwrap()));
+        // Upsert and delete may touch the same range (run value change / split / merge).
         let ops = vec![
             RangeOp::Upsert {
                 first: a("45.12.0.0"),
                 last: a("45.12.3.255"),
                 value: Value(1),
             },
+            RangeOp::Upsert {
+                first: a("45.12.8.0"),
+                last: a("45.12.8.255"),
+                value: Value(3),
+            },
+            RangeOp::Delete {
+                first: a("45.12.0.0"),
+                last: a("45.12.3.255"),
+            },
             RangeOp::Delete {
                 first: a("45.12.4.0"),
                 last: a("45.12.7.255"),
             },
         ];
-        let bytes = write_range_delta(&h, &ops);
+        let (bytes, raw) = write_range_delta(&h, &ops).unwrap();
+        let mut rev = ops.clone();
+        rev.reverse();
+        assert_eq!(
+            (bytes.clone(), raw),
+            write_range_delta(&h, &rev).unwrap(),
+            "byte-identical"
+        );
         let d = read_range_delta(&bytes).unwrap();
+        assert_eq!(d.header, h);
         assert_eq!(d.ops, ops);
+        assert_eq!(d.ops.capacity(), ops.len());
+        let mut magic = [0; 6];
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .read_exact(&mut magic)
+            .unwrap();
+        assert_eq!(&magic, b"PKTD\x02\x03");
+        // Key and verdict decoders refuse a range delta; range decoder refuses a key delta.
+        assert!(read_key_delta(&bytes).is_err());
+        assert!(crate::verdict::read_delta(&bytes).is_err());
+        let (key_bytes, _) = write_key_delta(&header(), &[]).unwrap();
+        assert!(matches!(
+            read_range_delta(&key_bytes),
+            Err(DeltaError::Header("range codec"))
+        ));
+
         let reference = crate::head::DeltaRef {
             seq: h.seq,
             blake3: crate::bytes::object_id(&bytes),
             size: bytes.len() as u64,
-            raw: DeltaInput::from(bytes.as_slice()).raw().unwrap(),
-            ops: 2,
+            raw,
+            ops: ops.len() as u32,
         };
         let read = |r: &crate::head::DeltaRef| read_range_input(DeltaInput::listed(&bytes, r));
         assert_eq!(read(&reference).unwrap(), d);
-        // A listed delta reserves its op table once, at its listed count, admitted first.
-        let need = crate::alloc::range_ops_bytes(2);
+        let need = crate::alloc::range_ops_bytes(ops.len() as u64);
         let listed = DeltaInput::listed(&bytes, &reference);
-        assert_eq!(read_range_input(listed.within(need)).unwrap().ops.capacity(), 2);
+        assert_eq!(
+            read_range_input(listed.within(need)).unwrap().ops.capacity(),
+            ops.len()
+        );
         assert!(matches!(
             read_range_input(listed.within(need - 1)),
             Err(DeltaError::OverAllowance(_))
         ));
         for wrong in [
             crate::head::DeltaRef {
-                ops: 1,
+                ops: ops.len() as u32 - 1,
                 ..reference.clone()
             },
             crate::head::DeltaRef {
-                ops: 3,
+                ops: ops.len() as u32 + 1,
                 ..reference.clone()
             },
             crate::head::DeltaRef {
                 raw: reference.raw + 1,
                 ..reference.clone()
             },
+            crate::head::DeltaRef {
+                seq: h.seq + 1,
+                ..reference.clone()
+            },
+            crate::head::DeltaRef {
+                size: reference.size - 1,
+                ..reference.clone()
+            },
         ] {
             assert!(read(&wrong).is_err());
         }
-        let mut text = String::new();
-        flate2::read::GzDecoder::new(bytes.as_slice())
-            .read_to_string(&mut text)
-            .unwrap();
-        assert!(text.contains(r#"{"op":"upsert","range":["45.12.0.0","45.12.3.255"],"value":1}"#));
-        // A range outside the shard is refused.
-        let bad = write_range_delta(
-            &h,
-            &[RangeOp::Delete {
-                first: a("46.0.0.0"),
-                last: a("46.0.0.1"),
-            }],
+
+        // Empty range delta roundtrips cleanly, even with a zero op-table allowance.
+        let (empty, empty_raw) = write_range_delta(&h, &[]).unwrap();
+        let empty_d = read_range_input(DeltaInput::from(empty.as_slice()).within(0)).unwrap();
+        assert!(empty_d.ops.is_empty());
+        assert_eq!(DeltaInput::from(empty.as_slice()).raw().unwrap(), empty_raw);
+
+        // IPv6 roundtrip including u128::MAX boundary.
+        let h6 = range_header(IpShardId::V6);
+        let v6_ops = vec![
+            RangeOp::Upsert {
+                first: 0,
+                last: 10,
+                value: Value(1),
+            },
+            RangeOp::Upsert {
+                first: u128::MAX - 5,
+                last: u128::MAX,
+                value: Value(7),
+            },
+            RangeOp::Delete {
+                first: 0,
+                last: u128::MAX,
+            },
+        ];
+        let (bytes6, _) = write_range_delta(&h6, &v6_ops).unwrap();
+        let d6 = read_range_delta(&bytes6).unwrap();
+        assert_eq!(d6.header, h6);
+        assert_eq!(d6.ops, v6_ops);
+
+        // Writer refuses out-of-shard, reversed, and intra-group overlapping ranges.
+        assert!(matches!(
+            write_range_delta(
+                &h,
+                &[RangeOp::Delete {
+                    first: a("46.0.0.0"),
+                    last: a("46.0.0.1"),
+                }],
+            ),
+            Err(DeltaError::Op(1, "range"))
+        ));
+        assert!(matches!(
+            write_range_delta(
+                &h,
+                &[RangeOp::Delete {
+                    first: a("45.0.0.2"),
+                    last: a("45.0.0.1"),
+                }],
+            ),
+            Err(DeltaError::Op(1, "range"))
+        ));
+        assert!(matches!(
+            write_range_delta(
+                &h,
+                &[
+                    RangeOp::Upsert {
+                        first: a("45.0.0.1"),
+                        last: a("45.0.0.5"),
+                        value: Value(1),
+                    },
+                    RangeOp::Upsert {
+                        first: a("45.0.0.5"),
+                        last: a("45.0.0.9"),
+                        value: Value(2),
+                    },
+                ],
+            ),
+            Err(DeltaError::Op(2, "range"))
+        ));
+
+        // Overlapping deletes report the encoded-stream 1-based op index (after upserts).
+        assert!(matches!(
+            write_range_delta(
+                &h,
+                &[
+                    RangeOp::Upsert {
+                        first: a("45.0.0.1"),
+                        last: a("45.0.0.1"),
+                        value: Value(1),
+                    },
+                    RangeOp::Delete {
+                        first: a("45.0.0.2"),
+                        last: a("45.0.0.5"),
+                    },
+                    RangeOp::Delete {
+                        first: a("45.0.0.5"),
+                        last: a("45.0.0.9"),
+                    },
+                ],
+            ),
+            Err(DeltaError::Op(3, "range"))
+        ));
+        assert!(matches!(
+            write_range_delta(
+                &h,
+                &[RangeOp::Upsert {
+                    first: a("45.0.0.1"),
+                    last: a("45.0.0.2"),
+                    value: Value(1 | (1 << 48)),
+                }],
+            ),
+            Err(DeltaError::Op(1, "value"))
+        ));
+        // Invalid header combinations are refused by the writer.
+        for bad_header in [
+            DeltaHeader {
+                ip_shard: None,
+                ..h.clone()
+            },
+            DeltaHeader {
+                shard: Some(1),
+                ..h.clone()
+            },
+            DeltaHeader {
+                cold_shard: Some(1),
+                ..h.clone()
+            },
+            DeltaHeader {
+                mid_checksum: Some(SetChecksum(9)),
+                ..h.clone()
+            },
+        ] {
+            assert!(matches!(
+                write_range_delta(&bad_header, &[]),
+                Err(DeltaError::Header("ip_shard"))
+            ));
+        }
+
+        // Reader refuses out-of-shard, reversed, unsorted, overlapping ranges, invalid shard
+        // codes, non-canonical varints, and trailing bytes inside or after the gzip member.
+        let mut out_of_shard = Vec::new();
+        out_of_shard.extend_from_slice(&(a("46.0.0.0") as u32).to_le_bytes());
+        out_of_shard.extend_from_slice(&(a("46.0.0.1") as u32).to_le_bytes());
+        let bad = raw_range_frame(&h, 0, 1, IpShardId::V4(45).code(), &out_of_shard);
+        assert!(matches!(read_range_delta(&bad), Err(DeltaError::Op(1, "range"))));
+
+        let mut reversed = Vec::new();
+        reversed.extend_from_slice(&(a("45.0.0.5") as u32).to_le_bytes());
+        reversed.extend_from_slice(&(a("45.0.0.4") as u32).to_le_bytes());
+        let bad_rev = raw_range_frame(&h, 0, 1, IpShardId::V4(45).code(), &reversed);
+        assert!(matches!(
+            read_range_delta(&bad_rev),
+            Err(DeltaError::Op(1, "range"))
+        ));
+
+        let mut unsorted = Vec::new();
+        for addr in [a("45.0.0.8"), a("45.0.0.9"), a("45.0.0.1"), a("45.0.0.2")] {
+            unsorted.extend_from_slice(&(addr as u32).to_le_bytes());
+        }
+        let bad_order = raw_range_frame(&h, 0, 2, IpShardId::V4(45).code(), &unsorted);
+        assert!(matches!(
+            read_range_delta(&bad_order),
+            Err(DeltaError::Op(2, "range"))
+        ));
+
+        let mut overlapping = Vec::new();
+        for addr in [a("45.0.0.1"), a("45.0.0.5"), a("45.0.0.5"), a("45.0.0.9")] {
+            overlapping.extend_from_slice(&(addr as u32).to_le_bytes());
+        }
+        let bad_overlap = raw_range_frame(&h, 0, 2, IpShardId::V4(45).code(), &overlapping);
+        assert!(matches!(
+            read_range_delta(&bad_overlap),
+            Err(DeltaError::Op(2, "range"))
+        ));
+
+        // Non-canonical varint ([0x81, 0x00]) is rejected.
+        let mut non_canon = Vec::new();
+        non_canon.extend_from_slice(&(a("45.0.0.1") as u32).to_le_bytes());
+        non_canon.extend_from_slice(&(a("45.0.0.2") as u32).to_le_bytes());
+        non_canon.extend_from_slice(&[0x81, 0x00]);
+        let bad_varint = raw_range_frame(&h, 1, 0, IpShardId::V4(45).code(), &non_canon);
+        assert!(matches!(read_range_delta(&bad_varint), Err(DeltaError::Io(_))));
+
+        // Trailing byte inside the uncompressed payload is rejected by finish().
+        let mut inner_trailing = Vec::new();
+        inner_trailing.extend_from_slice(&(a("45.0.0.1") as u32).to_le_bytes());
+        inner_trailing.extend_from_slice(&(a("45.0.0.2") as u32).to_le_bytes());
+        inner_trailing.push(0);
+        let bad_inner = raw_range_frame(&h, 0, 1, IpShardId::V4(45).code(), &inner_trailing);
+        assert!(matches!(read_range_delta(&bad_inner), Err(DeltaError::Io(_))));
+
+        // Reserved top 16 value bits from a future format are masked via Value::from_stored on read.
+        let mut future_val = Vec::new();
+        future_val.extend_from_slice(&(a("45.0.0.1") as u32).to_le_bytes());
+        future_val.extend_from_slice(&(a("45.0.0.2") as u32).to_le_bytes());
+        codec::put_varint(&mut future_val, 3 | (0xabcd << 48)).unwrap();
+        let masked_frame = raw_range_frame(&h, 1, 0, IpShardId::V4(45).code(), &future_val);
+        let masked = read_range_delta(&masked_frame).unwrap();
+        assert_eq!(
+            masked.ops,
+            vec![RangeOp::Upsert {
+                first: a("45.0.0.1"),
+                last: a("45.0.0.2"),
+                value: Value(3),
+            }]
         );
-        assert!(matches!(read_range_delta(&bad), Err(DeltaError::Op(2, "range"))));
+
+        let bad_shard = raw_range_frame(&h, 0, 0, 257, &[]);
+        assert!(matches!(
+            read_range_delta(&bad_shard),
+            Err(DeltaError::Header("ip_shard"))
+        ));
+
+        // Concatenating a second copy of the valid gzip member keeps the trailing ISIZE equal to
+        // the first member's raw length, exercising finish()'s single-member check directly.
+        let mut two_members = bytes.clone();
+        two_members.extend_from_slice(&bytes);
+        assert!(matches!(read_range_delta(&two_members), Err(DeltaError::Io(_))));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(read_range_delta(&trailing).is_err());
+    }
+
+    /// Every IP range op takes at least 8 bytes (IPv4) or 32 bytes (IPv6) plus 1 value byte for
+    /// upserts: a body shorter than that for its counts is refused before its op table is admitted
+    /// or reserved.
+    #[test]
+    fn a_range_body_shorter_than_minimum_is_refused_first() {
+        let up = 100u32;
+        let del = 50u32;
+        for (shard, pair) in [(IpShardId::V4(198), 8usize), (IpShardId::V6, 32usize)] {
+            let h = range_header(shard);
+            let min = (up as usize + del as usize) * pair + up as usize;
+            let short = raw_range_frame(&h, up, del, shard.code(), &vec![0u8; min - 1]);
+            assert!(matches!(
+                read_range_input(DeltaInput::from(short.as_slice()).within(0)),
+                Err(DeltaError::Io(_))
+            ));
+            let long_enough = raw_range_frame(&h, up, del, shard.code(), &vec![0u8; min]);
+            assert!(matches!(
+                read_range_input(DeltaInput::from(long_enough.as_slice()).within(0)),
+                Err(DeltaError::OverAllowance(0))
+            ));
+        }
     }
 
     /// Front coding lets a few bytes carry a long key, so the arena a delta decodes into is not
@@ -676,7 +874,7 @@ mod tests {
         ));
     }
 
-    /// The writer rejects an oversized operation count before sorting or checking keys.
+    /// The writer rejects an oversized operation count before sorting or checking entries.
     #[test]
     fn op_cap() {
         let ops = vec![KeyOp::Delete { key: b"a".to_vec() }; MAX_OPS + 1];
@@ -684,16 +882,22 @@ mod tests {
             write_key_delta(&header(), &ops),
             Err(DeltaError::TooManyOps)
         ));
+        let h = range_header(IpShardId::V4(198));
+        let first = u128::from(u32::from_be_bytes([198, 51, 100, 1]));
+        let range_ops = vec![RangeOp::Delete { first, last: first }; MAX_OPS + 1];
+        assert!(matches!(
+            write_range_delta(&h, &range_ops),
+            Err(DeltaError::TooManyOps)
+        ));
+        let over = raw_range_frame(&h, (MAX_OPS as u32) + 1, 0, IpShardId::V4(198).code(), &[]);
+        assert!(matches!(read_range_delta(&over), Err(DeltaError::TooManyOps)));
     }
 
     #[test]
-    fn ip_json_line_limits() {
+    fn range_malformed_inputs() {
+        assert!(matches!(read_range_delta(b""), Err(DeltaError::NoHeader)));
         assert!(read_range_delta(b"not gzip").is_err());
-        assert!(matches!(read_range_delta(&gzip(&[])), Err(DeltaError::NoHeader)));
-        let long = vec![b'x'; MAX_LINE + 10];
-        assert!(matches!(
-            read_range_delta(&gzip(&[long])),
-            Err(DeltaError::LineTooLong(1))
-        ));
+        let empty_gz = codec::FrameWriter::new().finish().unwrap().0;
+        assert!(read_range_delta(&empty_gz).is_err());
     }
 }

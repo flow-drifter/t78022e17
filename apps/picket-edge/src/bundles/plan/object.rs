@@ -362,6 +362,9 @@ pub struct ObjectPlan {
     pub overlay_budget: u64,
     /// Running verdict sets detached first so the staged step fits: (provider, head, bytes).
     pub detach: Vec<(String, String, u64)>,
+    /// True when phase 3 installs or replaces at least one verdict-set directory (including an
+    /// empty 0-byte directory). Dropped-only verdict sets do not set this.
+    pub staged_sets: bool,
     /// Everything fits at once: one batch publishing only the target, with no layer or union.
     pub all_at_once: bool,
     /// Each step its own batch ([`Start::step_by_step`]).
@@ -387,6 +390,20 @@ impl ObjectPlan {
             .filter(|(_, m)| matches!(m, Mode::Layer(Layer::Attach(_))))
             .map(|(b, _)| b.as_str())
             .collect()
+    }
+
+    /// True when phase 3 builds or installs staged work for the config swap: either a bundle in
+    /// [`Mode::Staged`], a changed verdict directory (`staged_sets`), or any work built on the
+    /// [`Phase::Staged`] step. Every plan ends with a [`Phase::Staged`] commit step, even when it
+    /// only frees layers or dropped bundles/sets, so checking only `step.phase == Phase::Staged`
+    /// does not distinguish a staged swap from a multi-batch layer/fast-path activation.
+    pub fn has_staged_work(&self) -> bool {
+        self.staged_sets
+            || self.modes.values().any(|m| matches!(m, Mode::Staged(_)))
+            || self
+                .steps
+                .iter()
+                .any(|s| s.phase == Phase::Staged && (s.builds > 0 || !s.built.is_empty()))
     }
 }
 
@@ -1244,6 +1261,7 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         overlays: 0,
         overlay_budget,
         detach: Vec::new(),
+        staged_sets: !set_changes(s).is_empty(),
         all_at_once: false,
         step_by_step: s.step_by_step,
     };

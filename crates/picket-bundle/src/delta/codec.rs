@@ -1,7 +1,10 @@
-//! Codec 2 binary framing and front-coded domain keys.
+//! Codec 2 binary framing for front-coded domain keys and fixed-width IP ranges.
 use std::io::{self, BufRead, BufReader, Read, Write};
 
-use super::{DeltaHeader, KeyDelta, KeyOp, KeyOps, KeySpan, MAX_DELTA_BYTES, MAX_OPS, valid_key};
+use super::{
+    DeltaHeader, KeyDelta, KeyOp, KeyOps, KeySpan, MAX_DELTA_BYTES, MAX_OPS, RangeDelta, RangeOp, valid_key,
+};
+use crate::ips::IpShardId;
 use crate::{SetChecksum, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +90,12 @@ pub fn write(
             .checked_add(u32::try_from(op.key().len()).map_err(|_| invalid())?)
             .ok_or_else(invalid)?;
         match op {
-            KeyOp::Upsert { .. } => up.push(op),
+            KeyOp::Upsert { value, .. } => {
+                if value.0 & !Value::DEFINED != 0 {
+                    return Err(invalid().into());
+                }
+                up.push(op);
+            }
             KeyOp::Delete { .. } => del.push(op),
         }
     }
@@ -252,6 +260,185 @@ pub(crate) fn decode(
     let keys = |op: &KeyOp<KeySpan>| span(op).read(&out.arena).unwrap_or_default();
     unique_runs(adds.iter().map(keys), removes.iter().map(keys))?;
     Ok(KeyDelta { header, ops: out })
+}
+
+fn put_addr(w: &mut Vec<u8>, v4: bool, addr: u128) -> io::Result<()> {
+    if v4 {
+        w.extend_from_slice(&u32::try_from(addr).map_err(|_| invalid())?.to_le_bytes());
+    } else {
+        w.extend_from_slice(&addr.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn read_addr(r: &mut impl Read, v4: bool) -> io::Result<u128> {
+    if v4 {
+        Ok(u128::from(u32::from_le_bytes(array::<4>(r)?)))
+    } else {
+        Ok(u128::from_le_bytes(array::<16>(r)?))
+    }
+}
+
+/// Gzip envelope, codec 2 (`PKTD\x02\x03`) and IP shard identity, followed by sorted disjoint
+/// upserts and sorted disjoint deletes.
+pub fn write_ranges(header: &DeltaHeader, ops: &[RangeOp]) -> Result<(Vec<u8>, u64), super::DeltaError> {
+    if ops.len() > MAX_OPS {
+        return Err(super::DeltaError::TooManyOps);
+    }
+    let shard = match (header.shard, header.cold_shard, header.ip_shard) {
+        (None, None, Some(s)) if header.mid_checksum.is_none() => s,
+        _ => return Err(super::DeltaError::Header("ip_shard")),
+    };
+    let v4 = shard.is_v4();
+    let (lo, hi) = shard.bounds();
+    let up_count = ops
+        .iter()
+        .filter(|op| matches!(op, RangeOp::Upsert { .. }))
+        .count();
+    let mut up: Vec<(u128, u128, Value)> = Vec::with_capacity(up_count);
+    let mut del: Vec<(u128, u128)> = Vec::with_capacity(ops.len().saturating_sub(up_count));
+    for (i, op) in ops.iter().enumerate() {
+        let (first, last) = match *op {
+            RangeOp::Upsert { first, last, .. } | RangeOp::Delete { first, last } => (first, last),
+        };
+        if first > last || first < lo || last > hi {
+            return Err(super::DeltaError::Op(i.saturating_add(1), "range"));
+        }
+        match *op {
+            RangeOp::Upsert { first, last, value } => {
+                if value.0 & !Value::DEFINED != 0 {
+                    return Err(super::DeltaError::Op(i.saturating_add(1), "value"));
+                }
+                up.push((first, last, value));
+            }
+            RangeOp::Delete { first, last } => del.push((first, last)),
+        }
+    }
+    up.sort_unstable_by_key(|&(first, last, _)| (first, last));
+    del.sort_unstable_by_key(|&(first, last)| (first, last));
+    let mut prev_last: Option<u128> = None;
+    for (i, &(first, last, _)) in up.iter().enumerate() {
+        if prev_last.is_some_and(|p| p >= first) {
+            return Err(super::DeltaError::Op(i.saturating_add(1), "range"));
+        }
+        prev_last = Some(last);
+    }
+    let mut prev_last: Option<u128> = None;
+    for (i, &(first, last)) in del.iter().enumerate() {
+        if prev_last.is_some_and(|p| p >= first) {
+            return Err(super::DeltaError::Op(
+                up.len().saturating_add(i).saturating_add(1),
+                "range",
+            ));
+        }
+        prev_last = Some(last);
+    }
+    let mut row = Vec::from(*b"PKTD");
+    row.extend_from_slice(&[2, 3]);
+    for count in [up.len(), del.len()] {
+        row.extend_from_slice(
+            &u32::try_from(count)
+                .map_err(|_| super::DeltaError::TooManyOps)?
+                .to_le_bytes(),
+        );
+    }
+    row.extend_from_slice(&shard.code().to_le_bytes());
+    row.extend_from_slice(&header.seq.to_le_bytes());
+    row.extend_from_slice(&crate::bytes::from_hex::<32>(&header.base).ok_or_else(invalid)?);
+    row.extend_from_slice(&header.prev_checksum.0.to_le_bytes());
+    row.extend_from_slice(&header.new_checksum.0.to_le_bytes());
+    put_text(&mut row, &header.bundle)?;
+    put_text(&mut row, &header.created_at)?;
+    let mut frame = FrameWriter::new();
+    frame.append(&row)?;
+    for (first, last, value) in up {
+        row.clear();
+        put_addr(&mut row, v4, first)?;
+        put_addr(&mut row, v4, last)?;
+        put_varint(&mut row, value.0)?;
+        frame.append(&row)?;
+    }
+    for (first, last) in del {
+        row.clear();
+        put_addr(&mut row, v4, first)?;
+        put_addr(&mut row, v4, last)?;
+        frame.append(&row)?;
+    }
+    frame.finish()
+}
+
+/// Decodes a codec 2 IP range delta (`PKTD\x02\x03`) into one reserved op table, checking its
+/// listed bounds, minimum body length, and allocation limit before reserving memory.
+pub(crate) fn decode_ranges(input: super::DeltaInput<'_>, raw: u64) -> Result<RangeDelta, super::DeltaError> {
+    if raw > MAX_DELTA_BYTES {
+        return Err(super::DeltaError::TooLarge);
+    }
+    let decoder = flate2::bufread::GzDecoder::new(input.data);
+    let mut r = BufReader::new(decoder.take(raw.saturating_add(1)));
+    if &array::<6>(&mut r)? != b"PKTD\x02\x03" {
+        return Err(super::DeltaError::Header("range codec"));
+    }
+    let mut count = || usize::try_from(u32::from_le_bytes(array(&mut r)?)).map_err(|_| invalid());
+    let up = count()?;
+    let del = count()?;
+    let total = up.checked_add(del).ok_or(super::DeltaError::TooManyOps)?;
+    if total > MAX_OPS {
+        return Err(super::DeltaError::TooManyOps);
+    }
+    let shard = IpShardId::from_code(u32::from_le_bytes(array(&mut r)?))
+        .ok_or(super::DeltaError::Header("ip_shard"))?;
+    let seq = u64::from_le_bytes(array(&mut r)?);
+    if !input.matches(seq, total) {
+        return Err(super::DeltaError::Header("sequence or op count"));
+    }
+    let base = crate::bytes::to_hex(&array::<32>(&mut r)?);
+    let prev_checksum = SetChecksum(u128::from_le_bytes(array(&mut r)?));
+    let new_checksum = SetChecksum(u128::from_le_bytes(array(&mut r)?));
+    let header = DeltaHeader {
+        bundle: text(&mut r)?,
+        created_at: text(&mut r)?,
+        shard: None,
+        cold_shard: None,
+        ip_shard: Some(shard),
+        seq,
+        base,
+        prev_checksum,
+        mid_checksum: None,
+        new_checksum,
+    };
+    let v4 = shard.is_v4();
+    let pair: u64 = if v4 { 8 } else { 32 };
+    let wide = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+    // Every op carries two fixed-width addresses; each upsert adds at least one value byte.
+    let minimum = wide(total).saturating_mul(pair).saturating_add(wide(up));
+    if minimum > remaining(&r) {
+        return Err(invalid().into());
+    }
+    input.admit(crate::alloc::range_ops_bytes(wide(total)))?;
+    let mut ops = Vec::with_capacity(total);
+    let (lo, hi) = shard.bounds();
+    for (is_upsert, n) in [(true, up), (false, del)] {
+        let mut prev_last: Option<u128> = None;
+        for _ in 0..n {
+            let first = read_addr(&mut r, v4)?;
+            let last = read_addr(&mut r, v4)?;
+            if first > last || first < lo || last > hi || prev_last.is_some_and(|p| p >= first) {
+                return Err(super::DeltaError::Op(ops.len().saturating_add(1), "range"));
+            }
+            prev_last = Some(last);
+            ops.push(if is_upsert {
+                RangeOp::Upsert {
+                    first,
+                    last,
+                    value: Value::from_stored(varint(&mut r)?),
+                }
+            } else {
+                RangeOp::Delete { first, last }
+            });
+        }
+    }
+    finish(r)?;
+    Ok(RangeDelta { header, ops })
 }
 
 pub(crate) type Reader<'a> = BufReader<std::io::Take<flate2::bufread::GzDecoder<&'a [u8]>>>;

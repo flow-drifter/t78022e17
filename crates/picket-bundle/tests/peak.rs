@@ -125,7 +125,7 @@ fn ip_chain_is_staged_one_delta_at_a_time() {
                 new_checksum: s.checksum(),
                 created_at: "2026-11-21T00:00:00Z".into(),
             };
-            write_range_delta(&h, &ops)
+            write_range_delta(&h, &ops).unwrap().0
         })
         .collect();
     drop(ops);

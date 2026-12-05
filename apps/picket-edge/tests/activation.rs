@@ -8826,6 +8826,10 @@ async fn the_fast_path_executes_what_the_preflight_approved() {
     assert_eq!(x.outcome, "at once", "{x:#?}");
     assert_eq!(x.approved.len(), 1, "one batch: {x:#?}");
     assert_ran_as_approved(&x, "at once");
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.by_mode.get("one_batch"), Some(&2), "{counts:?}");
+    assert_eq!(counts.by_mode.get("several"), None, "{counts:?}");
+    assert_eq!(counts.by_mode.get("staged"), None, "{counts:?}");
     case.r.shutdown().await;
 
     let case = PlanCase::start(&[("b", &o)], &cfg, step_by_step).await;
@@ -8833,6 +8837,9 @@ async fn the_fast_path_executes_what_the_preflight_approved() {
     assert_eq!(x.modes.get("b").map(String::as_str), Some("FastPath"), "{x:#?}");
     assert!(x.approved.len() > 3, "a batch per step: {x:#?}");
     assert_ran_as_approved(&x, "fast path");
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.by_mode.get("several"), Some(&2), "{counts:?}");
+    assert_eq!(counts.by_mode.get("staged"), None, "{counts:?}");
     case.r.shutdown().await;
 }
 
@@ -8875,6 +8882,9 @@ async fn a_layered_head_step_executes_what_the_preflight_approved() {
         Some(&(o_id.clone(), vec![o_id, t_id])),
         "phase 1 attaches both files while O's head serves: {seen:#?}"
     );
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.by_mode.get("several"), Some(&2), "{counts:?}");
+    assert_eq!(counts.by_mode.get("staged"), None, "{counts:?}");
     case.r.shutdown().await;
 }
 
@@ -8943,6 +8953,9 @@ async fn a_staged_bundle_executes_what_the_preflight_approved() {
         "the staged step goes out last, with the config: {x:#?}"
     );
     assert_ran_as_approved(&x, "staged");
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.by_mode.get("several"), Some(&1), "{counts:?}");
+    assert_eq!(counts.by_mode.get("staged"), Some(&1), "{counts:?}");
     case.r.shutdown().await;
 }
 
@@ -10159,19 +10172,56 @@ async fn unrecoverable_revert(then: Then) {
     })
     .await;
     let o_id = case.r.edge.bundles.record().heads["b"].active.clone();
-    let changed: Vec<&picket_bundle::head::ShardRef> = t
-        .head
-        .shards
+    let t_plan = {
+        let active_o = case.r.edge.active().bundles.get("b").unwrap().clone();
+        picket_edge::bundles::plan::plan(
+            &picket_edge::bundles::plan::Current {
+                bundle: Some(&active_o),
+                ..Default::default()
+            },
+            &t.head,
+            &t.head_blob.id,
+            false,
+            0,
+            u64::MAX,
+        )
+    };
+    let t_hot: Vec<&picket_edge::bundles::plan::StepKind> = t_plan
+        .steps
         .iter()
-        .filter(|s| o.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+        .map(|s| &s.kind)
+        .filter(|k| match k {
+            picket_edge::bundles::plan::StepKind::Hot(n) => t
+                .head
+                .shard(*n)
+                .is_some_and(|s| o.head.shard(*n).is_none_or(|x| x.base != s.base)),
+            picket_edge::bundles::plan::StepKind::HotGroup { .. } => true,
+            _ => false,
+        })
         .collect();
-    assert!(changed.len() > 1, "T swaps several hot shards");
-    let last = changed.last().unwrap();
-    let held = format!("blobs/{}", last.base);
-    // O's files for those shards: gone from the store, and core can't serve them.
-    let o_files: Vec<String> = changed
+    assert!(t_hot.len() > 1, "T swaps several hot shards: {t_hot:?}");
+    let (&last_step, earlier_steps) = t_hot.split_last().unwrap();
+    let last_shard = match last_step {
+        picket_edge::bundles::plan::StepKind::Hot(n) => *n,
+        picket_edge::bundles::plan::StepKind::HotGroup { add, .. } => add[0],
+        _ => unreachable!(),
+    };
+    let held = format!("blobs/{}", t.head.shard(last_shard).unwrap().base);
+    // O's files for the shards T actually replaces before failing on `held`: gone from the store,
+    // and core can't serve them. Any O shard left unreplaced stays part of T's leftover.
+    let mut replaced_o_shards: Vec<u32> = Vec::new();
+    for step in earlier_steps {
+        match step {
+            picket_edge::bundles::plan::StepKind::Hot(n) => replaced_o_shards.push(*n),
+            picket_edge::bundles::plan::StepKind::HotGroup { replaces, .. } => {
+                replaced_o_shards.extend_from_slice(replaces);
+            }
+            _ => {}
+        }
+    }
+    let o_files: Vec<String> = replaced_o_shards
         .iter()
-        .filter_map(|s| o.head.shard(s.shard))
+        .filter_map(|&n| o.head.shard(n))
         .map(|s| {
             let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&s.base]).unwrap();
             m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
@@ -10268,13 +10318,41 @@ async fn unrecoverable_revert(then: Then) {
     }
     if then == Then::NewerFailing {
         let t2 = excepted("b", 3, 4_000, 3, 1_000);
-        let t2_last = t2
-            .head
-            .shards
-            .iter()
-            .rfind(|s| t.head.shard(s.shard).is_none_or(|x| x.base != s.base))
-            .unwrap();
-        let t2_held = format!("blobs/{}", t2_last.base);
+        let t2_last_shard = {
+            let leftover_b = case.r.edge.active().bundles.get("b").unwrap().clone();
+            let t2_plan = picket_edge::bundles::plan::plan(
+                &picket_edge::bundles::plan::Current {
+                    bundle: Some(&leftover_b),
+                    ..Default::default()
+                },
+                &t2.head,
+                &t2.head_blob.id,
+                false,
+                0,
+                u64::MAX,
+            );
+            t2_plan
+                .steps
+                .iter()
+                .rev()
+                .find_map(|s| match &s.kind {
+                    picket_edge::bundles::plan::StepKind::Hot(n)
+                        if t2.head.shard(*n).is_some_and(|r| {
+                            leftover_b
+                                .hot_shards()
+                                .iter()
+                                .find(|h| h.number == *n)
+                                .is_none_or(|h| h.base_id() != r.base)
+                        }) =>
+                    {
+                        Some(*n)
+                    }
+                    picket_edge::bundles::plan::StepKind::HotGroup { add, .. } => add.first().copied(),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let t2_held = format!("blobs/{}", t2.head.shard(t2_last_shard).unwrap().base);
         case.core.with(|st| st.unavailable.insert(t2_held.clone()));
         let t2_id = publish(&case.core, &t2.head, &t2.blobs);
         let c2 = case.core.set_config(&cfg(&case.up, &[("b", t2_id.clone())]));

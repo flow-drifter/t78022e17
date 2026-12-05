@@ -473,6 +473,7 @@ mod tests {
             overlays: 0,
             overlay_budget: 0,
             detach: Vec::new(),
+            staged_sets: false,
             all_at_once: false,
             step_by_step: false,
         }

@@ -87,6 +87,9 @@ pub struct SetsState {
     last_delta: Mutex<HashMap<String, tokio::time::Instant>>,
     /// One verified index per provider. The file identity also detects repairs and in-place writes.
     verified_indexes: Mutex<HashMap<String, VerifiedIndex>>,
+    /// One verified `(head_id, hash_seed)` per provider whose stored head blob matched the current
+    /// `FORMAT` and derived seed, avoiding repeated head reads on unchanged ticks.
+    verified_heads: Mutex<HashMap<String, (String, u64)>>,
     /// Deltas deferred for a compaction, until.
     deferred: Mutex<HashMap<String, tokio::time::Instant>>,
 }
@@ -353,6 +356,81 @@ pub async fn run(state: SharedState) {
     }
 }
 
+/// Providers whose stored head blob fails to parse under the current bundle `FORMAT` or carries
+/// an outdated `hash_seed` (triggering a base rebuild on the first tick after a format cutover).
+async fn stale_verdict_heads(
+    state: &SharedState,
+    model: &Model,
+    sync: &[String],
+    rows: &BTreeMap<String, SetState>,
+) -> Result<HashSet<String>> {
+    let head_checks: Vec<(String, String, u64)> = {
+        let mut verified = state
+            .lookups
+            .sets
+            .verified_heads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        verified.retain(|provider, _| sync.iter().any(|p| p == provider));
+        sync.iter()
+            .filter_map(|p| {
+                let def = model.lookup_providers.get(p)?;
+                let s = rows.get(p)?;
+                if s.generation != def.cache_generation {
+                    return None;
+                }
+                let expected_seed = verdict_hash_seed(p, &def.cache_generation);
+                if verified
+                    .get(p)
+                    .is_some_and(|(id, seed)| id == &s.head_id && *seed == expected_seed)
+                {
+                    return None;
+                }
+                Some((p.clone(), s.head_id.clone(), expected_seed))
+            })
+            .collect()
+    };
+    if head_checks.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let data_dir = state.data_dir.clone();
+    let (ok_heads, stale): (Vec<(String, String, u64)>, HashSet<String>) =
+        tokio::task::spawn_blocking(move || {
+            let mut ok_heads = Vec::new();
+            let mut stale = HashSet::new();
+            for (p, head_id, expected_seed) in head_checks {
+                if head_matches_seed(&data_dir, &head_id, expected_seed) {
+                    ok_heads.push((p, head_id, expected_seed));
+                } else {
+                    stale.insert(p);
+                }
+            }
+            (ok_heads, stale)
+        })
+        .await?;
+    let mut verified = state
+        .lookups
+        .sets
+        .verified_heads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (p, head_id, seed) in ok_heads {
+        verified.insert(p, (head_id, seed));
+    }
+    for p in &stale {
+        verified.remove(p);
+    }
+    Ok(stale)
+}
+
+fn head_matches_seed(data_dir: &std::path::Path, head_id: &str, expected_seed: u64) -> bool {
+    crate::blobs::path(data_dir, head_id)
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| VerdictHead::from_bytes(&bytes).ok())
+        .is_some_and(|h| h.hash_seed == expected_seed)
+}
+
 /// One planning pass (module docs).
 pub async fn plan(state: &SharedState) -> Result<()> {
     let model = state.lookups.model();
@@ -410,6 +488,7 @@ pub async fn plan(state: &SharedState) -> Result<()> {
     }
     let interval = Duration::from_secs(u64::from(state.settings().lookups.verdict_delta_s.max(1)));
     let now = crate::util::now();
+    let stale_heads = stale_verdict_heads(state, &model, &sync, &rows).await?;
     for p in sync {
         let Some(def) = model.lookup_providers.get(&p) else {
             continue;
@@ -419,6 +498,7 @@ pub async fn plan(state: &SharedState) -> Result<()> {
             None => true,
             Some(s) => {
                 s.generation != def.cache_generation
+                    || stale_heads.contains(&p)
                     || s.deltas.as_ref().is_none_or(|ds| ds.len() >= MAX_DELTAS)
                     || crate::util::parse_ts(&s.base_at).is_none_or(|t| {
                         std::time::Duration::try_from(now - t).unwrap_or(Duration::ZERO) >= MAX_BASE_AGE
@@ -769,6 +849,7 @@ impl DiffBase {
     fn open(
         publisher: &SetsState,
         provider: &str,
+        expected_seed: u64,
         pages: BlobPages,
         manifest: VerdictManifest,
         cache: picket_api::edge_config::VerdictCacheSettings,
@@ -784,7 +865,9 @@ impl DiffBase {
         std::io::Read::read_exact(&mut page_file, &mut buf)?;
         let header = PageFileHeader::parse(&buf)?;
         anyhow::ensure!(
-            header.kind == page::PageFileKind::VerdictSet && header.file_len() == manifest.base_pages.size,
+            header.kind == page::PageFileKind::VerdictSet
+                && header.hash_seed == expected_seed
+                && header.file_len() == manifest.base_pages.size,
             "invalid verdict base header"
         );
         // Every new head names these files even when the entire diff is already in the overlay.
@@ -979,6 +1062,7 @@ impl DeltaBuild {
         if st.generation != generation {
             return rebuild_base(state, provider).await.map(Some);
         }
+        let expected_seed = verdict_hash_seed(provider, &generation);
         let pages = BlobPages {
             data_dir: state.data_dir.clone(),
         };
@@ -989,6 +1073,7 @@ impl DeltaBuild {
             DiffBase::open(
                 &publisher.lookups.sets,
                 &pid,
+                expected_seed,
                 pages,
                 manifest,
                 cache,
@@ -1499,8 +1584,31 @@ mod tests {
         let idx_path = crate::blobs::path(dir.path(), &base.index.id).unwrap();
         crate::blobs::write_file(dir.path(), &base.index.bytes).unwrap();
         let publisher = SetsState::default();
-        let mut b =
-            DiffBase::open(&publisher, "q9", pages, base.manifest(), Default::default(), now).unwrap();
+        // A base built under a prior FORMAT's hash seed is rejected so DeltaBuild rebuilds it.
+        assert!(
+            DiffBase::open(
+                &publisher,
+                "q9",
+                seed ^ 1,
+                BlobPages {
+                    data_dir: dir.path().to_path_buf(),
+                },
+                base.manifest(),
+                Default::default(),
+                now,
+            )
+            .is_err()
+        );
+        let mut b = DiffBase::open(
+            &publisher,
+            "q9",
+            seed,
+            pages,
+            base.manifest(),
+            Default::default(),
+            now,
+        )
+        .unwrap();
         let row = |name: &str, v: Option<&str>, m: i64, seq: i64| -> ChangedRow {
             (
                 name.to_string(),
