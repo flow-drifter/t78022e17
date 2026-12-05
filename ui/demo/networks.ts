@@ -59,45 +59,56 @@ function issuesOf(n: NetworkDef): unknown[] {
   return out;
 }
 
+/** Every network: the built-in ones, then the admin's. */
+const allOf = (s: DemoState) => [...builtIns(s), ...s.networks];
+
+function getNetwork(s: DemoState, id: string | undefined): Answer {
+  if (id === undefined) return ok(page(allOf(s)));
+  const n = allOf(s).find((x) => x.id === id);
+  return n ? ok(n) : refuse(404, "not_found", `no network "${id}"`);
+}
+
+function deleteNetwork(s: DemoState, inner: Inner, id: string, now: number): Answer {
+  const at = s.networks.findIndex((n) => n.id === id);
+  if (at < 0) return refuse(404, "not_found", `no network "${id}"`);
+  const named = users(s, inner, id, now);
+  if (named.length > 0) return refuse(409, "conflict", `network "${id}" is still used by ${named.join(", ")}; remove it there first`);
+  s.networks.splice(at, 1);
+  return ok({ id, entity: null, warnings: [] });
+}
+
+function createNetwork(s: DemoState, def: NetworkDef): Answer {
+  if (allOf(s).some((n) => n.id === def.id)) return refuse(409, "conflict", `network "${def.id}" already exists`);
+  const issues = issuesOf(def);
+  if (issues.length > 0) return refuse(422, "validation", "the network was refused", issues);
+  s.networks.push(def);
+  return { status: 201, body: { id: def.id, entity: def, warnings: [] } };
+}
+
+function replaceNetwork(s: DemoState, inner: Inner, republish: (s: DemoState, now: number) => void, id: string, def: NetworkDef, now: number): Answer {
+  const at = s.networks.findIndex((n) => n.id === id);
+  if (at < 0) return refuse(404, "not_found", `no network "${id}"`);
+  const issues = issuesOf({ ...def, id });
+  if (issues.length > 0) return refuse(422, "validation", "the network was refused", issues);
+  s.networks[at] = { ...def, id };
+  if (users(s, inner, id, now).length > 0) republish(s, now);
+  return ok({ id, entity: s.networks[at], warnings: [] });
+}
+
 /** `republish`: core names a new configuration for every edge (a network's edit reaches the edges that expand it). */
 export function withNetworks(inner: Inner, republish: (s: DemoState, now: number) => void): Inner {
   return (s, method, rawPath, q, body, now) => {
     const path = rawPath.replace(/\/$/, "") || "/";
     const seg = path.split("/").filter(Boolean).map(decodeURIComponent);
     if (seg[0] !== "networks" || seg.length > 2) return inner(s, method, rawPath, q, body, now);
-    const all = () => [...builtIns(s), ...s.networks];
-    if (method === "GET") {
-      if (seg.length === 1) return ok(page(all()));
-      const n = all().find((x) => x.id === seg[1]);
-      return n ? ok(n) : refuse(404, "not_found", `no network "${seg[1]}"`);
-    }
-    const id = seg[1];
-    if (id && builtIns(s).some((n) => n.id === id) && (method === "PUT" || method === "DELETE")) return refuse(403, "forbidden", `network "${id}" is built in: it can't be edited or deleted`);
-    if (method === "DELETE" && id) {
-      const at = s.networks.findIndex((n) => n.id === id);
-      if (at < 0) return refuse(404, "not_found", `no network "${id}"`);
-      const named = users(s, inner, id, now);
-      if (named.length > 0) return refuse(409, "conflict", `network "${id}" is still used by ${named.join(", ")}; remove it there first`);
-      s.networks.splice(at, 1);
-      return ok({ id, entity: null, warnings: [] });
-    }
+    const id: string | undefined = seg[1];
+    if (method === "GET") return getNetwork(s, id);
+    const builtIn = id !== undefined && builtIns(s).some((n) => n.id === id);
+    if (builtIn && (method === "PUT" || method === "DELETE")) return refuse(403, "forbidden", `network "${id}" is built in: it can't be edited or deleted`);
     const def = { ...(body as NetworkDef), system: false };
-    if (method === "POST" && seg.length === 1) {
-      if (all().some((n) => n.id === def.id)) return refuse(409, "conflict", `network "${def.id}" already exists`);
-      const issues = issuesOf(def);
-      if (issues.length > 0) return refuse(422, "validation", "the network was refused", issues);
-      s.networks.push(def);
-      return { status: 201, body: { id: def.id, entity: def, warnings: [] } };
-    }
-    if (method === "PUT" && id) {
-      const at = s.networks.findIndex((n) => n.id === id);
-      if (at < 0) return refuse(404, "not_found", `no network "${id}"`);
-      const issues = issuesOf({ ...def, id });
-      if (issues.length > 0) return refuse(422, "validation", "the network was refused", issues);
-      s.networks[at] = { ...def, id };
-      if (users(s, inner, id, now).length > 0) republish(s, now);
-      return ok({ id, entity: s.networks[at], warnings: [] });
-    }
+    if (method === "DELETE" && id) return deleteNetwork(s, inner, id, now);
+    if (method === "POST" && id === undefined) return createNetwork(s, def);
+    if (method === "PUT" && id) return replaceNetwork(s, inner, republish, id, def, now);
     return inner(s, method, rawPath, q, body, now);
   };
 }
