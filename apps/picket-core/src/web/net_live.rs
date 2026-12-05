@@ -146,7 +146,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/upstream-groups/{id}/resolved",
                 "getUpstreamGroupResolved",
-                "The group's stored intent, what it inherits, the definition it runs with (its preset's members first, then its own upstreams; `members` names the preset's), each field's source, and the layers (#12)",
+                "The group's stored intent, what it inherits, the definition it runs with (its preset's members first, then its own upstreams; `members` names the preset's; `preset_members` gives every member the preset offers, the ones left out marked, each with its slot, id, upstream preset and the upstream it is), each field's source, and the layers (#12)",
                 "upstreams",
             )
             .ok::<View>(),

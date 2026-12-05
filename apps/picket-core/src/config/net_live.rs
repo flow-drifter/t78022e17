@@ -206,6 +206,19 @@ pub fn resolve_group(
     Ok((def, r, preset))
 }
 
+/// The upstream a group preset's member is: built from its upstream preset, owned by the group.
+fn build_member(group: &str, m: &presets::Member) -> Option<UpstreamDef> {
+    let name = presets::build_upstream(m.preset["id"].as_str()?, &m.preset["params"])
+        .ok()?
+        .name;
+    let mut managed = Map::new();
+    managed.insert("id".into(), json!(presets::owned_id(group, &m.slot)));
+    managed.insert("name".into(), json!(name));
+    managed.insert("preset".into(), m.preset.clone());
+    managed.insert("owner".into(), json!(group));
+    resolve_upstream(&managed, &json!({})).ok().map(|(u, _, _)| u)
+}
+
 /// The members a group owns, built from its preset (none when it names none or the preset
 /// doesn't build).
 pub fn owned(g: &UpstreamGroupDef) -> Vec<UpstreamDef> {
@@ -215,17 +228,7 @@ pub fn owned(g: &UpstreamGroupDef) -> Vec<UpstreamDef> {
     p.members
         .iter()
         .filter(|m| !g.exclude.contains(&m.slot))
-        .filter_map(|m| {
-            let name = presets::build_upstream(m.preset["id"].as_str()?, &m.preset["params"])
-                .ok()?
-                .name;
-            let mut managed = Map::new();
-            managed.insert("id".into(), json!(presets::owned_id(&g.id, &m.slot)));
-            managed.insert("name".into(), json!(name));
-            managed.insert("preset".into(), m.preset.clone());
-            managed.insert("owner".into(), json!(g.id));
-            resolve_upstream(&managed, &json!({})).ok().map(|(u, _, _)| u)
-        })
+        .filter_map(|m| build_member(&g.id, m))
         .collect()
 }
 
@@ -358,10 +361,26 @@ pub fn view(kind: Kind, managed: &Map<String, Value>, stored: &Value) -> View {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // Every member the preset gives, the ones left out included, with what each is, so a
+        // form describes them without knowing how presets name their slots.
+        let preset_members: Vec<Value> = preset
+            .iter()
+            .flat_map(|p| p.members.iter())
+            .map(|m| {
+                json!({
+                    "slot": m.slot,
+                    "id": presets::owned_id(id, &m.slot),
+                    "preset": m.preset,
+                    "left_out": exclude.contains(&m.slot),
+                    "upstream": build_member(id, m),
+                })
+            })
+            .collect();
         if let Some(o) = effective.as_object_mut() {
             let all: Vec<Value> = members.iter().map(|m| json!(m)).chain(own).collect();
             o.insert("upstreams".into(), Value::Array(all));
             o.insert("members".into(), json!(members));
+            o.insert("preset_members".into(), Value::Array(preset_members));
         }
     }
     let mut chain = vec![Layer {
@@ -464,6 +483,13 @@ mod tests {
         assert_eq!(v.chain.len(), 3);
         assert_eq!(v.effective["members"].as_array().unwrap().len(), 4);
         assert_eq!(v.effective["upstreams"][0], "cf--dot-v4a");
+        // Every member the preset gives, the one left out marked, with what each is.
+        let pm = v.effective["preset_members"].as_array().unwrap();
+        assert_eq!(pm.len(), 5);
+        assert_eq!(pm[4]["slot"], "doh-v4a");
+        assert_eq!(pm[4]["left_out"], true);
+        assert_eq!(pm[4]["upstream"]["path"], "/dns-query");
+        assert_eq!(pm[0]["upstream"]["owner"], "cf");
         let bad = view(Kind::Upstream, &managed("x", json!({"id": "nope"})), &json!({}));
         assert!(bad.preset_problem.is_some());
     }
