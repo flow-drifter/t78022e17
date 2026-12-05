@@ -1203,6 +1203,24 @@ impl OpStage {
         }
     }
 
+    fn record_rich(&mut self, is_new: bool, val: u64, add: bool) {
+        if self.rich_overflowed || val & RICH == 0 {
+            return;
+        }
+        let map = if is_new {
+            &mut self.new_rich
+        } else {
+            &mut self.old_rich
+        };
+        if add && map.len() >= self.rich_limit && !map.contains_key(&val) {
+            self.rich_overflowed = true;
+            self.old_rich.clear();
+            self.new_rich.clear();
+        } else {
+            adjust_u64(map, val, add);
+        }
+    }
+
     fn apply_aggregates(&mut self, key: &str, op: &CompactOp, add: bool) {
         let delta = if add { 1i64 } else { -1i64 };
         if let Some((np, ns, nv)) = op.new {
@@ -1217,30 +1235,14 @@ impl OpStage {
                 }
                 Some(_) => {}
             }
-            if !self.rich_overflowed && nv & RICH != 0 {
-                if add && self.new_rich.len() >= self.rich_limit && !self.new_rich.contains_key(&nv) {
-                    self.rich_overflowed = true;
-                    self.old_rich.clear();
-                    self.new_rich.clear();
-                } else {
-                    adjust_u64(&mut self.new_rich, nv, add);
-                }
-            }
+            self.record_rich(true, nv, add);
         }
         if let Some((op_p, op_s, ov)) = op.old {
             let stays_same = op.new.is_some_and(|(np, ns, _)| np == op_p && ns == op_s);
             if !stays_same {
                 adjust_i64(&mut self.left[part_idx(op_p)], op_s, delta);
             }
-            if !self.rich_overflowed && ov & RICH != 0 {
-                if add && self.old_rich.len() >= self.rich_limit && !self.old_rich.contains_key(&ov) {
-                    self.rich_overflowed = true;
-                    self.old_rich.clear();
-                    self.new_rich.clear();
-                } else {
-                    adjust_u64(&mut self.old_rich, ov, add);
-                }
-            }
+            self.record_rich(false, ov, add);
         }
         let klen = key.len() as u64;
         let old_ps = op.old.map(|(p, s, _)| (p, s));
@@ -1611,6 +1613,64 @@ impl OpStage {
         })
     }
 
+    fn shard_changes_direct(&mut self, part: Part, shard: u32) -> Result<Vec<KeyChange>> {
+        let mut out = Vec::new();
+        self.for_each(|k, op| {
+            let side = |st: Option<(Part, u32, u64)>| {
+                st.filter(|(p, s, _)| *p == part && *s == shard)
+                    .map(|(_, _, v)| Value::from_stored(v))
+            };
+            let old = side(op.old);
+            let new = side(op.new);
+            if old != new {
+                out.push(KeyChange {
+                    key: k.as_bytes().to_vec(),
+                    old,
+                    new,
+                });
+            }
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    fn populate_change_spools(
+        &mut self,
+        fs: &FsRef,
+        staging: &Path,
+        part: Part,
+        shard: u32,
+        touched: &BTreeSet<u32>,
+    ) -> Result<()> {
+        let pi = part_idx(part);
+        // Populate a bounded window of up to MAX_SHARD_SPOOL_WRITERS touched shards in one scan.
+        self.change_spools[pi].clear();
+        let window: Vec<u32> = touched
+            .range(shard..)
+            .copied()
+            .take(MAX_SHARD_SPOOL_WRITERS)
+            .collect();
+        fs.create_dir_all(staging)
+            .map_err(StoreError::from)
+            .map_err(StoreError::scratch)?;
+        let tag = format!("{PREFIX}-opshard");
+        let mut writers: BTreeMap<u32, (SpoolWriter, Vec<u8>)> = BTreeMap::new();
+        for &s in &window {
+            let sw =
+                SpoolWriter::create(fs, staging.join(temp_name(&tag)), true).map_err(StoreError::scratch)?;
+            writers.insert(s, (sw, Vec::new()));
+        }
+        let mut buf = Vec::with_capacity(128);
+        self.for_each(|k, op| {
+            write_op_shard_change(&mut writers, &mut buf, k.as_bytes(), part, op)?;
+            Ok(true)
+        })?;
+        for (s, (sw, _)) in writers {
+            self.change_spools[pi].insert(s, sw.finish().map_err(StoreError::scratch)?);
+        }
+        Ok(())
+    }
+
     fn shard_changes(
         &mut self,
         fs: &FsRef,
@@ -1626,123 +1686,104 @@ impl OpStage {
         }
         // Fast path for small in-RAM builds or a single touched shard: zero spool disk.
         if (self.runs.is_empty() && self.total_rows < OP_SHARD_SPOOL_MIN_ROWS) || touched.len() <= 1 {
-            let mut out = Vec::new();
-            self.for_each(|k, op| {
-                let side = |st: Option<(Part, u32, u64)>| {
-                    st.filter(|(p, s, _)| *p == part && *s == shard)
-                        .map(|(_, _, v)| Value::from_stored(v))
-                };
-                let old = side(op.old);
-                let new = side(op.new);
-                if old != new {
-                    out.push(KeyChange {
-                        key: k.as_bytes().to_vec(),
-                        old,
-                        new,
-                    });
-                }
-                Ok(true)
-            })?;
-            return Ok(out);
+            return self.shard_changes_direct(part, shard);
         }
         if !self.change_spools[pi].contains_key(&shard) {
-            // Populate a bounded window of up to MAX_SHARD_SPOOL_WRITERS touched shards in one scan.
-            self.change_spools[pi].clear();
-            let window: Vec<u32> = touched
-                .range(shard..)
-                .copied()
-                .take(MAX_SHARD_SPOOL_WRITERS)
-                .collect();
-            fs.create_dir_all(staging)
-                .map_err(StoreError::from)
-                .map_err(StoreError::scratch)?;
-            let tag = format!("{PREFIX}-opshard");
-            let mut writers: BTreeMap<u32, (SpoolWriter, Vec<u8>)> = BTreeMap::new();
-            for &s in &window {
-                let sw = SpoolWriter::create(fs, staging.join(temp_name(&tag)), true)
-                    .map_err(StoreError::scratch)?;
-                writers.insert(s, (sw, Vec::new()));
-            }
-            let mut buf = Vec::with_capacity(128);
-            self.for_each(|k, op| {
-                let kb = k.as_bytes();
-                let old_s = op.old.filter(|(p, _, _)| *p == part);
-                let new_s = op.new.filter(|(p, _, _)| *p == part);
-                let shards = [old_s.map(|(_, s, _)| s), new_s.map(|(_, s, _)| s)];
-                for (idx, opt_s) in shards.into_iter().enumerate() {
-                    let Some(s) = opt_s else { continue };
-                    if idx == 1 && shards[0] == Some(s) {
-                        continue;
-                    }
-                    let old_v = old_s.filter(|(_, os, _)| *os == s).map(|(_, _, v)| v);
-                    let new_v = new_s.filter(|(_, ns, _)| *ns == s).map(|(_, _, v)| v);
-                    if old_v == new_v {
-                        continue;
-                    }
-                    if let Some((sw, last_key)) = writers.get_mut(&s) {
-                        let shared = last_key.iter().zip(kb).take_while(|(a, b)| a == b).count();
-                        buf.clear();
-                        put_var(&mut buf, shared as u64);
-                        put_bytes(&mut buf, &kb[shared..]);
-                        let mut mask = 0u8;
-                        if old_v.is_some() {
-                            mask |= 1;
-                        }
-                        if new_v.is_some() {
-                            mask |= 2;
-                        }
-                        buf.push(mask);
-                        if let Some(v) = old_v {
-                            put_var(&mut buf, v);
-                        }
-                        if let Some(v) = new_v {
-                            put_var(&mut buf, v);
-                        }
-                        sw.push(&buf).map_err(StoreError::scratch)?;
-                        last_key.clear();
-                        last_key.extend_from_slice(kb);
-                    }
-                }
-                Ok(true)
-            })?;
-            for (s, (sw, _)) in writers {
-                self.change_spools[pi].insert(s, sw.finish().map_err(StoreError::scratch)?);
-            }
+            self.populate_change_spools(fs, staging, part, shard, &touched)?;
         }
         let Some(sp) = self.change_spools[pi].get(&shard) else {
             return Ok(Vec::new());
         };
-        let mut rd = sp.reader().map_err(StoreError::scratch)?;
-        let mut out = Vec::new();
-        let mut last_key = Vec::new();
-        while let Some(rec) = rd.pull().map_err(StoreError::scratch)? {
-            let mut r = Reader::new(rec);
-            let shared = r.var_usize().map_err(StoreError::scratch)?;
-            let suffix = r.len_bytes().map_err(StoreError::scratch)?;
-            if shared > last_key.len() {
-                return Err(anyhow!("corrupt op shard spool front-coding"));
-            }
-            last_key.truncate(shared);
-            last_key.extend_from_slice(suffix);
-            let mask = r.u8().map_err(StoreError::scratch)?;
-            let old = if mask & 1 != 0 {
-                Some(Value::from_stored(r.var().map_err(StoreError::scratch)?))
-            } else {
-                None
-            };
-            let new = if mask & 2 != 0 {
-                Some(Value::from_stored(r.var().map_err(StoreError::scratch)?))
-            } else {
-                None
-            };
-            out.push(KeyChange {
-                key: last_key.clone(),
-                old,
-                new,
-            });
-        }
-        Ok(out)
+        read_change_spool(sp)
     }
+}
+
+fn write_op_shard_change(
+    writers: &mut BTreeMap<u32, (SpoolWriter, Vec<u8>)>,
+    buf: &mut Vec<u8>,
+    kb: &[u8],
+    part: Part,
+    op: &CompactOp,
+) -> Result<()> {
+    let old_s = op.old.filter(|(p, _, _)| *p == part);
+    let new_s = op.new.filter(|(p, _, _)| *p == part);
+    let shards = [old_s.map(|(_, s, _)| s), new_s.map(|(_, s, _)| s)];
+    for (idx, opt_s) in shards.into_iter().enumerate() {
+        let Some(s) = opt_s else { continue };
+        if idx == 1 && shards[0] == Some(s) {
+            continue;
+        }
+        let old_v = old_s.filter(|(_, os, _)| *os == s).map(|(_, _, v)| v);
+        let new_v = new_s.filter(|(_, ns, _)| *ns == s).map(|(_, _, v)| v);
+        if old_v == new_v {
+            continue;
+        }
+        let Some((sw, last_key)) = writers.get_mut(&s) else {
+            continue;
+        };
+        encode_op_change_rec(buf, last_key, kb, old_v, new_v);
+        sw.push(buf).map_err(StoreError::scratch)?;
+        last_key.clear();
+        last_key.extend_from_slice(kb);
+    }
+    Ok(())
+}
+
+fn encode_op_change_rec(
+    buf: &mut Vec<u8>,
+    last_key: &[u8],
+    kb: &[u8],
+    old_v: Option<u64>,
+    new_v: Option<u64>,
+) {
+    let shared = last_key.iter().zip(kb).take_while(|(a, b)| a == b).count();
+    buf.clear();
+    put_var(buf, shared as u64);
+    put_bytes(buf, &kb[shared..]);
+    let mask = u8::from(old_v.is_some()) | (u8::from(new_v.is_some()) << 1);
+    buf.push(mask);
+    if let Some(v) = old_v {
+        put_var(buf, v);
+    }
+    if let Some(v) = new_v {
+        put_var(buf, v);
+    }
+}
+
+fn read_change_spool(sp: &Spool) -> Result<Vec<KeyChange>> {
+    let mut rd = sp.reader().map_err(StoreError::scratch)?;
+    let mut out = Vec::new();
+    let mut last_key = Vec::new();
+    while let Some(rec) = rd.pull().map_err(StoreError::scratch)? {
+        let mut r = Reader::new(rec);
+        let shared = r.var_usize().map_err(StoreError::scratch)?;
+        let suffix = r.len_bytes().map_err(StoreError::scratch)?;
+        if shared > last_key.len() {
+            return Err(StoreError::scratch(StoreError::Corrupt(
+                "corrupt op shard spool front-coding".into(),
+            ))
+            .into());
+        }
+        last_key.truncate(shared);
+        last_key.extend_from_slice(suffix);
+        let mask = r.u8().map_err(StoreError::scratch)?;
+        let old = if mask & 1 != 0 {
+            Some(Value::from_stored(r.var().map_err(StoreError::scratch)?))
+        } else {
+            None
+        };
+        let new = if mask & 2 != 0 {
+            Some(Value::from_stored(r.var().map_err(StoreError::scratch)?))
+        } else {
+            None
+        };
+        out.push(KeyChange {
+            key: last_key.clone(),
+            old,
+            new,
+        });
+    }
+    Ok(out)
 }
 
 /// Pops all disk cursors currently on `key` and combines oldest `old` with newest `new`/`tier`/`rank_at`.
@@ -2223,6 +2264,27 @@ fn record_bounded_rich(
     }
 }
 
+fn normalize_ip_runs(incoming: &[Run]) -> std::borrow::Cow<'_, [Run]> {
+    // Fast check: production `ipfold` always passes strictly ascending runs.
+    if incoming.windows(2).all(|w| w[0].first < w[1].first) {
+        return std::borrow::Cow::Borrowed(incoming);
+    }
+    // Unsorted or duplicate `first`: preserve last-wins semantics (INSERT OR REPLACE).
+    let mut indexed: Vec<(usize, Run)> = incoming.iter().copied().enumerate().collect();
+    indexed.sort_by(|(i, a), (j, b)| a.first.cmp(&b.first).then_with(|| i.cmp(j)));
+    let mut dedup: Vec<Run> = Vec::with_capacity(indexed.len());
+    for (_, r) in indexed {
+        if let Some(last) = dedup.last_mut()
+            && last.first == r.first
+        {
+            *last = r;
+        } else {
+            dedup.push(r);
+        }
+    }
+    std::borrow::Cow::Owned(dedup)
+}
+
 impl IpRunsStage {
     fn new(mem_limit: usize) -> IpRunsStage {
         IpRunsStage {
@@ -2241,119 +2303,111 @@ impl IpRunsStage {
             if incoming.is_empty() {
                 continue;
             }
-            // Fast check: production `ipfold` always passes strictly ascending runs.
-            let strictly_sorted = incoming.windows(2).all(|w| w[0].first < w[1].first);
-            let sorted_owned: Vec<Run>;
-            let inc_slice: &[Run] = if strictly_sorted {
-                incoming.as_slice()
-            } else {
-                // Unsorted or duplicate `first`: preserve last-wins semantics (INSERT OR REPLACE).
-                let mut indexed: Vec<(usize, Run)> = incoming.iter().copied().enumerate().collect();
-                indexed.sort_by(|(i, a), (j, b)| a.first.cmp(&b.first).then_with(|| i.cmp(j)));
-                let mut dedup: Vec<Run> = Vec::with_capacity(indexed.len());
-                for (_, r) in indexed {
-                    if let Some(last) = dedup.last_mut()
-                        && last.first == r.first
-                    {
-                        *last = r;
-                    } else {
-                        dedup.push(r);
-                    }
-                }
-                sorted_owned = dedup;
-                &sorted_owned
-            };
-
-            let prev = self.shards.remove(id);
-            let prev_len = prev.as_ref().map_or(0, IpShardData::len);
-            if let Some(IpShardData::Mem(v)) = &prev {
-                self.mem_runs = self.mem_runs.saturating_sub(v.len());
-            }
-            self.total_runs = self.total_runs.saturating_sub(prev_len);
-
-            let est_total = usize::try_from(prev_len)
-                .unwrap_or(usize::MAX)
-                .saturating_add(inc_slice.len());
-            let spill = self.mem_runs.saturating_add(est_total) > self.mem_limit;
-            let mut sink = IpRunSink::new(fs, staging, spill, if spill { 0 } else { est_total })?;
-
-            let rich_limit = self.rich_limit;
-            let mut out_count = 0u64;
-            let mut emit = |r: Run, rich: &mut BTreeMap<u64, u64>, overflowed: &mut bool| -> Result<()> {
-                record_bounded_rich(rich, overflowed, rich_limit, r.value.0, true);
-                out_count += 1;
-                sink.push(r)
-            };
-
-            match prev {
-                None => {
-                    for &r in inc_slice {
-                        emit(r, &mut self.rich, &mut self.rich_overflowed)?;
-                    }
-                }
-                Some(prev_data) => {
-                    // 2-way streaming merge: incoming wins on equal `first` (INSERT OR REPLACE),
-                    // subtracting prev's rich counts as we stream so RAM stays O(1) extra.
-                    let mut pit = IpRunIter::from_data(prev_data)?;
-                    let mut p = pit.next()?;
-                    let mut i = 0usize;
-                    loop {
-                        match (p, inc_slice.get(i).copied()) {
-                            (None, None) => break,
-                            (Some(pr), None) => {
-                                record_bounded_rich(
-                                    &mut self.rich,
-                                    &mut self.rich_overflowed,
-                                    rich_limit,
-                                    pr.value.0,
-                                    false,
-                                );
-                                emit(pr, &mut self.rich, &mut self.rich_overflowed)?;
-                                p = pit.next()?;
-                            }
-                            (None, Some(ir)) => {
-                                emit(ir, &mut self.rich, &mut self.rich_overflowed)?;
-                                i += 1;
-                            }
-                            (Some(pr), Some(ir)) => match pr.first.cmp(&ir.first) {
-                                Ordering::Less => {
-                                    record_bounded_rich(
-                                        &mut self.rich,
-                                        &mut self.rich_overflowed,
-                                        rich_limit,
-                                        pr.value.0,
-                                        false,
-                                    );
-                                    emit(pr, &mut self.rich, &mut self.rich_overflowed)?;
-                                    p = pit.next()?;
-                                }
-                                Ordering::Greater => {
-                                    emit(ir, &mut self.rich, &mut self.rich_overflowed)?;
-                                    i += 1;
-                                }
-                                Ordering::Equal => {
-                                    record_bounded_rich(
-                                        &mut self.rich,
-                                        &mut self.rich_overflowed,
-                                        rich_limit,
-                                        pr.value.0,
-                                        false,
-                                    );
-                                    emit(ir, &mut self.rich, &mut self.rich_overflowed)?;
-                                    p = pit.next()?;
-                                    i += 1;
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-            let (data, added_mem) = sink.finish()?;
-            self.mem_runs = self.mem_runs.saturating_add(added_mem);
-            self.total_runs = self.total_runs.saturating_add(out_count);
-            self.shards.insert(*id, data);
+            let inc = normalize_ip_runs(incoming);
+            self.stage_shard(fs, staging, *id, &inc)?;
         }
         Ok(())
+    }
+
+    fn stage_shard(&mut self, fs: &FsRef, staging: &Path, id: IpShardId, inc_slice: &[Run]) -> Result<()> {
+        let prev = self.shards.remove(&id);
+        let prev_len = prev.as_ref().map_or(0, IpShardData::len);
+        if let Some(IpShardData::Mem(v)) = &prev {
+            self.mem_runs = self.mem_runs.saturating_sub(v.len());
+        }
+        self.total_runs = self.total_runs.saturating_sub(prev_len);
+
+        let est_total = usize::try_from(prev_len)
+            .unwrap_or(usize::MAX)
+            .saturating_add(inc_slice.len());
+        let spill = self.mem_runs.saturating_add(est_total) > self.mem_limit;
+        let mut sink = IpRunSink::new(fs, staging, spill, if spill { 0 } else { est_total })?;
+
+        let out_count = match prev {
+            None => self.emit_fresh_runs(inc_slice, &mut sink)?,
+            Some(prev_data) => self.merge_prev_runs(prev_data, inc_slice, &mut sink)?,
+        };
+        let (data, added_mem) = sink.finish()?;
+        self.mem_runs = self.mem_runs.saturating_add(added_mem);
+        self.total_runs = self.total_runs.saturating_add(out_count);
+        self.shards.insert(id, data);
+        Ok(())
+    }
+
+    fn emit_run(&mut self, r: Run, sink: &mut IpRunSink, out_count: &mut u64) -> Result<()> {
+        record_bounded_rich(
+            &mut self.rich,
+            &mut self.rich_overflowed,
+            self.rich_limit,
+            r.value.0,
+            true,
+        );
+        *out_count += 1;
+        sink.push(r)
+    }
+
+    fn remove_prev_rich(&mut self, r: Run) {
+        record_bounded_rich(
+            &mut self.rich,
+            &mut self.rich_overflowed,
+            self.rich_limit,
+            r.value.0,
+            false,
+        );
+    }
+
+    fn emit_fresh_runs(&mut self, inc_slice: &[Run], sink: &mut IpRunSink) -> Result<u64> {
+        let mut out_count = 0u64;
+        for &r in inc_slice {
+            self.emit_run(r, sink, &mut out_count)?;
+        }
+        Ok(out_count)
+    }
+
+    /// 2-way streaming merge: incoming wins on equal `first` (`INSERT OR REPLACE`), subtracting
+    /// `prev_data`'s rich counts as we stream so RAM stays O(1) extra.
+    fn merge_prev_runs(
+        &mut self,
+        prev_data: IpShardData,
+        inc_slice: &[Run],
+        sink: &mut IpRunSink,
+    ) -> Result<u64> {
+        let mut out_count = 0u64;
+        let mut pit = IpRunIter::from_data(prev_data)?;
+        let mut p = pit.next()?;
+        let mut i = 0usize;
+        loop {
+            match (p, inc_slice.get(i).copied()) {
+                (None, None) => break,
+                (Some(pr), None) => {
+                    self.remove_prev_rich(pr);
+                    self.emit_run(pr, sink, &mut out_count)?;
+                    p = pit.next()?;
+                }
+                (None, Some(ir)) => {
+                    self.emit_run(ir, sink, &mut out_count)?;
+                    i += 1;
+                }
+                (Some(pr), Some(ir)) => match pr.first.cmp(&ir.first) {
+                    Ordering::Less => {
+                        self.remove_prev_rich(pr);
+                        self.emit_run(pr, sink, &mut out_count)?;
+                        p = pit.next()?;
+                    }
+                    Ordering::Greater => {
+                        self.emit_run(ir, sink, &mut out_count)?;
+                        i += 1;
+                    }
+                    Ordering::Equal => {
+                        self.remove_prev_rich(pr);
+                        self.emit_run(ir, sink, &mut out_count)?;
+                        p = pit.next()?;
+                        i += 1;
+                    }
+                },
+            }
+        }
+        Ok(out_count)
     }
 
     fn runs_of(&self, shard: IpShardId) -> Result<Vec<Run>> {

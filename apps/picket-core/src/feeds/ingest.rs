@@ -2015,6 +2015,49 @@ impl HeavyJob for IngestJob {
 }
 
 impl IngestJob {
+    async fn finish_parse(&mut self, parsed: Parsed) -> anyhow::Result<Phase> {
+        let mut run = self.run.take().context("no run")?;
+        run.parse = ParseSummary::from_stats(&parsed.stats);
+        run.parse.misp_type = parsed.misp_type;
+        run.policy_counts = parsed.counts;
+        run.drops = parsed.drops;
+        let reg = self.state.entries.registry();
+        let import = matches!(self.work, Work::Import { .. });
+        let skip_entry_gates = run.manual || import;
+        let pushed = parsed.collapse.pushed();
+        let ug = &run.params.update_gates;
+        // Only stream Collapse -> Join when the pre-join gates (parse_errors, min_entries,
+        // max_entries) are provably satisfied before dedup:
+        // - deduped <= pushed, so max_entries passes iff pushed <= max;
+        // - deduped >= 1 iff pushed >= 1, so min_entries <= 1 passes iff pushed >= min;
+        //   for min_entries > 1, duplicates could collapse below min, so materialize first.
+        let entry_gates_provably_pass = skip_entry_gates
+            || (ug
+                .min_entries
+                .is_none_or(|min| min == 0 || (min == 1 && pushed >= 1))
+                && ug.max_entries.is_none_or(|max| pushed <= max));
+        let needs_held_diff = matches!(self.work, Work::Download(_)) && run.held.is_some();
+        let can_stream = !parsed.collapse.has_dates()
+            && run.stale_import.is_none()
+            && !needs_held_diff
+            && !reg.is_damaged(run.dir)
+            && run.parse.error_ratio() <= ug.max_parse_error_ratio
+            && entry_gates_provably_pass;
+        let next = if can_stream {
+            match parsed.collapse.try_into_stream() {
+                Ok(stream) => {
+                    run.streamed = true;
+                    self.start_join(&mut run, Some(stream)).await
+                }
+                Err(collapse) => Ok(Phase::Collapse(collapse)),
+            }
+        } else {
+            Ok(Phase::Collapse(Box::new(parsed.collapse)))
+        };
+        self.run = Some(run);
+        next
+    }
+
     async fn step_inner(&mut self) -> anyhow::Result<Step> {
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::Setup => {
@@ -2032,48 +2075,7 @@ impl IngestJob {
             Phase::Parse(mut p) => {
                 match parse_step(&mut p).await? {
                     None => self.phase = Phase::Parse(p),
-                    Some(parsed) => {
-                        let mut run = self.run.take().context("no run")?;
-                        run.parse = ParseSummary::from_stats(&parsed.stats);
-                        run.parse.misp_type = parsed.misp_type;
-                        run.policy_counts = parsed.counts;
-                        run.drops = parsed.drops;
-                        let reg = self.state.entries.registry();
-                        let import = matches!(self.work, Work::Import { .. });
-                        let skip_entry_gates = run.manual || import;
-                        let pushed = parsed.collapse.pushed();
-                        let ug = &run.params.update_gates;
-                        // Only stream Collapse -> Join when the pre-join gates (parse_errors,
-                        // min_entries, max_entries) are provably satisfied before dedup:
-                        // - deduped <= pushed, so max_entries passes iff pushed <= max;
-                        // - deduped >= 1 iff pushed >= 1, so min_entries <= 1 passes iff pushed >= min;
-                        //   for min_entries > 1, duplicates could collapse below min, so materialize first.
-                        let entry_gates_provably_pass = skip_entry_gates
-                            || (ug
-                                .min_entries
-                                .is_none_or(|min| min == 0 || (min == 1 && pushed >= 1))
-                                && ug.max_entries.is_none_or(|max| pushed <= max));
-                        let needs_held_diff = matches!(self.work, Work::Download(_)) && run.held.is_some();
-                        let can_stream = !parsed.collapse.has_dates()
-                            && run.stale_import.is_none()
-                            && !needs_held_diff
-                            && !reg.is_damaged(run.dir)
-                            && run.parse.error_ratio() <= ug.max_parse_error_ratio
-                            && entry_gates_provably_pass;
-                        let next = if can_stream {
-                            match parsed.collapse.try_into_stream() {
-                                Ok(stream) => {
-                                    run.streamed = true;
-                                    self.start_join(&mut run, Some(stream)).await
-                                }
-                                Err(collapse) => Ok(Phase::Collapse(collapse)),
-                            }
-                        } else {
-                            Ok(Phase::Collapse(Box::new(parsed.collapse)))
-                        };
-                        self.run = Some(run);
-                        self.phase = next?;
-                    }
+                    Some(parsed) => self.phase = self.finish_parse(parsed).await?,
                 }
                 Ok(Step::More)
             }

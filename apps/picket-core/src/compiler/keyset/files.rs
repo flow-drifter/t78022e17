@@ -426,51 +426,24 @@ impl BuildKeys for KvBuild<'_> {
             match (&head, &op) {
                 (None, None) => break,
                 (Some((hk, hrec)), None) => {
-                    if hrec.part == part {
-                        let hash = view.hash(hk.as_bytes());
-                        let s = view.shard_of(part, hash);
-                        if want.contains(&s) {
-                            f(s, hash);
-                        }
-                    }
+                    emit_head_hash(&view, part, &want, hk, hrec, f);
                     head = w.pull().map_err(r)?;
                 }
                 (None, Some((ok, o))) => {
-                    if let Some((np, ns, _)) = o.new
-                        && np == part
-                        && want.contains(&ns)
-                    {
-                        f(ns, view.hash(ok.as_bytes()));
-                    }
+                    emit_op_hash(&view, part, &want, ok, o, f);
                     op = ops.next()?;
                 }
                 (Some((hk, hrec)), Some((ok, o))) => match hk.cmp(ok) {
                     Ordering::Less => {
-                        if hrec.part == part {
-                            let hash = view.hash(hk.as_bytes());
-                            let s = view.shard_of(part, hash);
-                            if want.contains(&s) {
-                                f(s, hash);
-                            }
-                        }
+                        emit_head_hash(&view, part, &want, hk, hrec, f);
                         head = w.pull().map_err(r)?;
                     }
                     Ordering::Greater => {
-                        if let Some((np, ns, _)) = o.new
-                            && np == part
-                            && want.contains(&ns)
-                        {
-                            f(ns, view.hash(ok.as_bytes()));
-                        }
+                        emit_op_hash(&view, part, &want, ok, o, f);
                         op = ops.next()?;
                     }
                     Ordering::Equal => {
-                        if let Some((np, ns, _)) = o.new
-                            && np == part
-                            && want.contains(&ns)
-                        {
-                            f(ns, view.hash(ok.as_bytes()));
-                        }
+                        emit_op_hash(&view, part, &want, ok, o, f);
                         head = w.pull().map_err(r)?;
                         op = ops.next()?;
                     }
@@ -534,6 +507,40 @@ impl BuildKeys for KvBuild<'_> {
 }
 
 // --- commit ------------------------------------------------------------------------------------
+
+fn emit_head_hash(
+    view: &KeySetView,
+    part: Part,
+    want: &BTreeSet<u32>,
+    key: &str,
+    rec: &KeyRec,
+    f: &mut dyn FnMut(u32, KeyHash),
+) {
+    if rec.part != part {
+        return;
+    }
+    let hash = view.hash(key.as_bytes());
+    let s = view.shard_of(part, hash);
+    if want.contains(&s) {
+        f(s, hash);
+    }
+}
+
+fn emit_op_hash(
+    view: &KeySetView,
+    part: Part,
+    want: &BTreeSet<u32>,
+    key: &str,
+    op: &super::work::CompactOp,
+    f: &mut dyn FnMut(u32, KeyHash),
+) {
+    if let Some((np, ns, _)) = op.new
+        && np == part
+        && want.contains(&ns)
+    {
+        f(ns, view.hash(key.as_bytes()));
+    }
+}
 
 /// A commit's swap, once its transaction committed ([`Prepared::commit`]).
 pub struct Staged {
