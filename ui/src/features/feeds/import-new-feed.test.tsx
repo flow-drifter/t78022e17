@@ -8,6 +8,17 @@ import { importNewQuery } from "@/features/feeds/data";
 
 const T = { timeout: 8000 };
 
+/**
+ * The import leads to the new feed's page: the test ends once the router has settled there, so no
+ * pending transition of it runs after the test's environment is gone.
+ */
+async function landed(router: ReturnType<typeof renderApp>["router"], path: string) {
+  await waitFor(() => {
+    expect(router.state.location.pathname).toBe(path);
+    expect(router.state.status).toBe("idle");
+  }, T);
+}
+
 // ---------------------------------------------------------------------------------------------
 
 // UI5: a format or format_options edit warns and offers Export first (feeds.md §3):
@@ -63,7 +74,7 @@ describe("importing an export into a new feed keeps the export's settings", () =
     const user = userEvent.setup();
     created.length = 0;
     const { calls } = mockApi([importRoute]);
-    renderApp("/new/feed?start=import");
+    const { router } = renderApp("/new/feed?start=import");
     const dialog = await screen.findByRole("form", { name: "Import a list" }, T);
     await user.upload(within(dialog).getByLabelText("File"), new File([header], "sec-a.txt", { type: "text/plain" }));
     const declared = await within(dialog).findByLabelText("What the file declares", undefined, T);
@@ -84,13 +95,14 @@ describe("importing an export into a new feed keeps the export's settings", () =
     expect(post.body).toBe(header);
     expect(post.headers.get("content-type")).toBe("application/octet-stream");
     expect(created.at(-1)).toEqual({ id: "sec-b", format: "adblock", category: "security" });
+    await landed(router, "/feeds/sec-b");
   });
 
   it("sends the picked format, category and domains_as for a plain list", async () => {
     const user = userEvent.setup();
     created.length = 0;
     const { calls } = mockApi([importRoute]);
-    renderApp("/new/feed?start=import");
+    const { router } = renderApp("/new/feed?start=import");
     const dialog = await screen.findByRole("form", { name: "Import a list" }, T);
     await user.upload(within(dialog).getByLabelText("File"), new File(["ads.example\ntracker.example\n"], "my list.txt", { type: "text/plain" }));
     expect(await within(dialog).findByText(/a plain list file/, undefined, T)).toBeInTheDocument();
@@ -99,6 +111,7 @@ describe("importing an export into a new feed keeps the export's settings", () =
     await waitFor(() => expect(mutations(calls).some((c) => c.path === "/feeds/import")).toBe(true), T);
     const post = mutations(calls).find((c) => c.path === "/feeds/import")!;
     expect(Object.fromEntries(post.query)).toEqual({ id: "my-list", format: "plain", category: "mixed", domains_as: "exact" });
+    await landed(router, "/feeds/my-list");
   });
 
   it("builds the query from the file's kind", () => {

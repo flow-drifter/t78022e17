@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { afterEach, vi } from "vitest";
+import { afterAll, afterEach, vi } from "vitest";
 import { cleanup } from "@testing-library/react";
 import { noteViolations, takeViolations } from "./mock-api";
 import { eventViolations } from "./contract";
@@ -21,6 +21,16 @@ polyfill(Blob.prototype, "stream", function (this: Blob) {
       controller.close();
     },
   });
+});
+
+// The routers the file's tests rendered settle before its environment goes (test/render.tsx).
+afterAll(async () => {
+  const routers = (globalThis as { __picketTestRouters?: { routers: Set<{ state: { status: string } }> } }).__picketTestRouters?.routers;
+  const until = Date.now() + 2000;
+  while (routers && [...routers].some((r) => r.state.status !== "idle") && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  routers?.clear();
 });
 
 afterEach(() => {
