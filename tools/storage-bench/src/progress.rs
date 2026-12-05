@@ -71,6 +71,24 @@ struct Active {
 }
 
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+/// Tests: the [`checkpoint`] calls since the active scope was entered, and the call that fails
+/// as an expired deadline would (0: none), to expire one at an exact place.
+#[cfg(test)]
+static CHECKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static FAIL_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Tests: the [`checkpoint`] calls since the active scope was entered.
+#[cfg(test)]
+pub(crate) fn test_checks() -> u64 {
+    CHECKS.load(Ordering::Acquire)
+}
+
+/// Tests: the `n`-th [`checkpoint`] of the active scope fails as an expired deadline (0: none).
+#[cfg(test)]
+pub(crate) fn test_fail_at(n: u64) {
+    FAIL_AT.store(n, Ordering::Release);
+}
 static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
 static ACTIVE: OnceLock<Mutex<Option<Active>>> = OnceLock::new();
 
@@ -116,6 +134,8 @@ pub fn enter(
         last_report: now,
         last_stats: StoreStats::snapshot(),
     });
+    #[cfg(test)]
+    CHECKS.store(0, Ordering::Release);
     ACTIVE_FLAG.store(true, Ordering::Release);
     Scope { id }
 }
@@ -195,6 +215,14 @@ pub fn checkpoint_every(count: &mut u64) -> Result<()> {
 pub fn checkpoint() -> Result<()> {
     if !ACTIVE_FLAG.load(Ordering::Acquire) {
         return Ok(());
+    }
+    #[cfg(test)]
+    if CHECKS.fetch_add(1, Ordering::AcqRel) + 1 == FAIL_AT.load(Ordering::Acquire) {
+        return Err(TimeoutError {
+            kind: "phase_timeout",
+            detail: "a test expired the deadline here".to_string(),
+        }
+        .into());
     }
     let now = Instant::now();
     let mut g = slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner);

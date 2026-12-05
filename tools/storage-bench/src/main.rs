@@ -282,4 +282,65 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// #64: the last deadline check of a SQL build is inside its publication transaction, after
+    /// the key changes and the new version: a deadline that expires there leaves the published
+    /// head and keys as they were, and the build that follows gives what a build that never
+    /// expired gives.
+    #[test]
+    fn a_deadline_expiring_inside_the_publication_publishes_nothing() {
+        let _serial = progress::test_serial_lock();
+        let base = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-sql-publication"));
+        let wdir = base.join("workload");
+        let w = workload::generate(&wdir, 4, 149, 1000).unwrap();
+        let bundle = &w.bundles[0];
+        let prepared = |dir: &std::path::Path, layout: &str| {
+            let mut store = open_store(layout, dir, StoreMode::Fresh).unwrap();
+            for rev in [0, 1] {
+                for f in &w.feeds {
+                    if let Some(p) = rev_path(&wdir, f, rev) {
+                        store.ingest(&f.spec, &p).unwrap();
+                    }
+                }
+                if rev == 0 {
+                    store.build(bundle, BuildMode::Fresh).unwrap();
+                }
+            }
+            store
+        };
+        for layout in ["sql-current", "sql-compact", "sql-gen"] {
+            // A store that is never interrupted: how many checks its build makes, what it gives.
+            let mut control = prepared(&base.join(format!("{layout}-control")), layout);
+            let checks = {
+                let _scope = progress::enter("build", None, None, None);
+                control.build(bundle, BuildMode::Incremental).unwrap();
+                progress::test_checks()
+            };
+            let want = control.head(&bundle.id).unwrap();
+            // The same build, its last check expired: inside the publication transaction.
+            let mut store = prepared(&base.join(layout), layout);
+            let before = store.head(&bundle.id).unwrap();
+            assert_ne!(before, want, "{layout}: revision 1 changes the bundle");
+            {
+                let _scope = progress::enter("build", None, None, None);
+                progress::test_fail_at(checks);
+                let err = store.build(bundle, BuildMode::Incremental).err();
+                progress::test_fail_at(0);
+                let err = err.expect("the deadline stops the publication");
+                assert!(progress::is_timeout(&err), "{layout}: {err:#}");
+            }
+            assert_eq!(
+                store.head(&bundle.id).unwrap(),
+                before,
+                "{layout}: nothing published"
+            );
+            store.build(bundle, BuildMode::Incremental).unwrap();
+            assert_eq!(
+                store.head(&bundle.id).unwrap(),
+                want,
+                "{layout}: the keys were left as they were"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

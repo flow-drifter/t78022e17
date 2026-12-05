@@ -518,9 +518,10 @@ impl SqlCurrent {
                  WHERE bundle_id = ?1",
                 [b],
             )?;
-            // No head is published past the deadline: an error here rolls the publication back (#64).
-            crate::progress::checkpoint()?;
-            control::put_version(&self.c, b, &v)
+            control::put_version(&self.c, b, &v)?;
+            // The last thing before the commit: past the deadline, this rolls the keys and the
+            // head back together, and no head is published (#64).
+            crate::progress::checkpoint()
         })?;
         self.clear_work(b)?;
         Ok(BuildOut {
@@ -741,9 +742,10 @@ impl SqlCurrent {
                  WHERE bundle_id = ?1 AND new_value IS NOT NULL",
                 [b],
             )?;
-            // No head is published past the deadline: an error here rolls the publication back (#64).
-            crate::progress::checkpoint()?;
-            control::put_version(&self.c, b, &v)
+            control::put_version(&self.c, b, &v)?;
+            // The last thing before the commit: past the deadline, this rolls the keys and the
+            // head back together, and no head is published (#64).
+            crate::progress::checkpoint()
         })?;
         self.clear_work(b)?;
         Ok(BuildOut {

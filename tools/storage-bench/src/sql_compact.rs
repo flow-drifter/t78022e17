@@ -541,9 +541,10 @@ impl SqlCompact {
                     "UPDATE bundle_ids SET gen = ?2 WHERE id = ?1",
                     params![bid, gen_new],
                 )?;
-                // No head is published past the deadline: an error here rolls the publication back (#64).
-                crate::progress::checkpoint()?;
-                control::put_version(&self.c, b, &v)
+                control::put_version(&self.c, b, &v)?;
+                // The last thing before the commit: past the deadline, this rolls the keys and the
+                // head back together, and no head is published (#64).
+                crate::progress::checkpoint()
             })?;
             self.delete_gen(bid, gen_now)?;
         } else {
@@ -555,9 +556,10 @@ impl SqlCompact {
                     "INSERT INTO bundle_keys(bundle, gen, key, value) SELECT ?1, 0, key, value FROM stage.build_fresh ORDER BY key",
                     [bid],
                 )?;
-                // No head is published past the deadline: an error here rolls the publication back (#64).
-                crate::progress::checkpoint()?;
-                control::put_version(&self.c, b, &v)
+                control::put_version(&self.c, b, &v)?;
+                // The last thing before the commit: past the deadline, this rolls the keys and the
+                // head back together, and no head is published (#64).
+                crate::progress::checkpoint()
             })?;
         }
         self.reset_scratch()?;
@@ -779,9 +781,10 @@ impl SqlCompact {
                  SELECT ?1, ?2, key, new FROM stage.build_ops WHERE new IS NOT NULL ORDER BY key",
                 params![bid, generation],
             )?;
-            // No head is published past the deadline: an error here rolls the publication back (#64).
-            crate::progress::checkpoint()?;
-            control::put_version(&self.c, b, &v)
+            control::put_version(&self.c, b, &v)?;
+            // The last thing before the commit: past the deadline, this rolls the keys and the
+            // head back together, and no head is published (#64).
+            crate::progress::checkpoint()
         })?;
         self.reset_scratch()?;
         Ok(BuildOut {
