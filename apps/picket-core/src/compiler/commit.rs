@@ -5,8 +5,9 @@
 //! `feed_runs_json`), records the build in `bundle_builds`, applies the guardrail alerts and
 //! empties the work tables. So the version, the materialised state and the
 //! alerts follow one another in commit order, or none of them happens. The build of a bundle
-//! deleted meanwhile commits nothing (it is retired again). Then the edges'
-//! config objects are re-rendered (`changed`), and the browser lists and warnings follow. A bundle
+//! deleted meanwhile commits nothing (it is retired again). What the commit sets off outside the
+//! compiler goes through its [`super::publication::Publication`] (#18): the UI event, the edges'
+//! config objects, the browser lists and the warnings. A bundle
 //! deleted and created again with its id is another incarnation, retired the same way. A
 //! definition saved while the build ran, other than the one it built, asks for one more build
 //! (#168): the config watch compared it with the version before, so a change reverted
@@ -434,23 +435,12 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     state.alerts.announce(ch);
     tracing::info!(bundle = %bundle, mode = mode.as_str(), head = ?head_id.as_deref().map(picket_api::ids::short_id),
         changed = changed_keys, ms = picket_api::duration::as_millis_u64(started.elapsed()), "bundle built");
-    if let Ok(data) = serde_json::to_value(crate::web::events::BundleVersionEvent {
-        bundle: bundle.to_string(),
-        head: head_id.clone(),
-        published: published.is_some(),
-        stats: serde_json::to_value(&stats).unwrap_or_default(),
-    }) {
-        state.events.send("bundle_version", data);
-    }
     // Announced once everything the build sets off below has run.
     let built = super::BuildEvent::Built {
         bundle: bundle.to_string(),
         head: head_id.clone(),
         published: published.is_some(),
     };
-    if published.is_some() {
-        state.edges.publisher.trigger(None);
-    }
     // Other bundles' overlays this build found largest on an edge past its overlay budget: their
     // compaction builds (bundles.md §5; core.md §3 P2).
     for (other, parts) in compact_requests {
@@ -489,19 +479,23 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     } else {
         changed
     };
-    state
-        .lists
-        .bundle_built(
-            state,
-            bundle,
-            touched_browser,
-            changed.as_deref(),
+    // What it sets off outside the compiler (#18; `publication` module docs): the UI event, the
+    // edges' config objects naming a new head, the browser lists, and the block bundle's open
+    // warnings, checked again after a definition change (a feed may have left) or changed IP
+    // rules (one may have gone; bundles.md §3).
+    if let Some(p) = state.compiler.publication() {
+        p.committed(&super::publication::Committed {
+            bundle: bundle.to_string(),
+            head: head_id.clone(),
+            published: published.is_some(),
+            stats: serde_json::to_value(&stats).unwrap_or_default(),
+            browser_changed: touched_browser,
+            changed_keys: changed,
             segments_changed,
-        )
+            recheck_warnings: mode != Mode::Incremental || touched_ip,
+        })
         .await;
-    // A definition change (a feed may have left) or changed IP rules (one may have gone)
-    // re-checks the block bundle's open warnings (bundles.md §3).
-    super::warn::bundle_built(state, bundle, mode != Mode::Incremental || touched_ip).await;
+    }
     // A definition saved while the build ran, other than the one it built (#168): one more
     // build takes it. Read after the commit, so a save the config watch compared with the
     // previous version (and found nothing to do) is seen here, and a later one there.

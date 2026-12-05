@@ -53,6 +53,7 @@ pub mod compile;
 pub mod guard;
 pub mod ipfold;
 pub mod keyset;
+pub mod publication;
 pub mod retention;
 pub mod side_index;
 pub mod source;
@@ -154,6 +155,8 @@ pub struct Pending {
 #[derive(Default)]
 pub struct Compiler {
     inner: Mutex<Inner>,
+    /// What publishes a committed build ([`publication`]), set at start.
+    publication: std::sync::RwLock<Option<Arc<dyn publication::Publication>>>,
     /// A fixed `issued_at` / `created_at` (tests of byte-identical output).
     fixed_time: Mutex<Option<String>>,
     /// Rows per step of urlfilter's exact filing, when not the default (tests of paging).
@@ -280,6 +283,16 @@ impl Compiler {
                 },
             })
             .unwrap_or_default()
+    }
+
+    /// Gives the compiler what publishes its committed builds ([`publication`]): core's at
+    /// start; tests may watch them instead.
+    pub fn set_publication(&self, p: Arc<dyn publication::Publication>) {
+        *self.publication.write().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    }
+
+    pub(crate) fn publication(&self) -> Option<Arc<dyn publication::Publication>> {
+        self.publication.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Awaits `pause` inside the next build's commit, right before its write (tests).
@@ -750,6 +763,11 @@ fn damaged_key_set(state: &SharedState, bundle: &str, why: &str) {
 /// Starts the compiler: empties the work tables, registers with the feeds' dirty set, builds what
 /// is behind, and keeps the triggers and timers running.
 pub async fn start(state: &SharedState) -> anyhow::Result<()> {
+    if state.compiler.publication().is_none() {
+        state
+            .compiler
+            .set_publication(Arc::new(publication::CorePublication::new(state)));
+    }
     state
         .feeds
         .dirty()

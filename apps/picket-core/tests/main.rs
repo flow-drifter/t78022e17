@@ -29,6 +29,7 @@ test_modules!(
     bundles,
     compiler,
     compiler_lifecycle,
+    compiler_publication,
     compiler_tier_hold,
     core_metrics,
     datadir,
