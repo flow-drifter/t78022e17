@@ -226,7 +226,8 @@ fn note_exit(common: &Common) -> Result<()> {
         Some(d) => d.clone(),
         None => service::resolve(&common.options(), HostPlatform::detect()?)?.2,
     };
-    crate::oom::write_exit_note(&DataLayout::new(&data_dir), &crate::oom::ExitNote::from_env())
+    crate::oom::note_exit(&DataLayout::new(&data_dir), &crate::oom::ExitNote::from_env())
+        .map(|_| ())
         .with_context(|| format!("writing {}", DataLayout::new(&data_dir).exit_note().display()))
 }
 
@@ -539,19 +540,43 @@ async fn status(common: &Common, raw: bool) -> Result<()> {
         .map_or(0, |m| m.len());
     println!("bundles {bundles}");
     println!(
-        "memory rss {}  accounted {} of {}  available {}  unit {}",
+        "memory rss {}  accounted {} of {} ({} lingering)  available {}  unit {}",
         fmt_bytes(n("/memory/rss")),
         fmt_bytes(n("/memory/accounted")),
         fmt_bytes(n("/memory/budget")),
+        fmt_bytes(n("/memory/lingering")),
         fmt_bytes(n("/memory/mem_available")),
         fmt_bytes(n("/memory/cgroup"))
     );
+    let num = |p: &str| {
+        v.pointer(p)
+            .filter(|x| !x.is_null())
+            .map_or("-".to_owned(), Value::to_string)
+    };
+    println!(
+        "memory pressure some {}% (10 s) {}% (60 s)  full {}% (10 s)  events high {} max {} oom_kill {}",
+        num("/memory/pressure/some_avg10"),
+        num("/memory/pressure/some_avg60"),
+        num("/memory/pressure/full_avg10"),
+        num("/memory/events/high"),
+        num("/memory/events/max"),
+        num("/memory/events/oom_kill"),
+    );
     if let Some(at) = v.pointer("/oom_kill/at").and_then(Value::as_str) {
         println!(
-            "killed for want of memory: found {at} ({})",
+            "killed for want of memory: found {at} ({}{}){}",
             v.pointer("/oom_kill/source")
                 .and_then(Value::as_str)
-                .unwrap_or("-")
+                .unwrap_or("-"),
+            v.pointer("/oom_kill/during")
+                .and_then(Value::as_str)
+                .map(|c| format!(", activating config {}", picket_api::ids::short_id(c)))
+                .unwrap_or_default(),
+            if v.pointer("/oom_kill/delivered") == Some(&Value::Bool(false)) {
+                ", not reported to core yet"
+            } else {
+                ""
+            }
         );
     }
     if let Some(k) = v.pointer("/killed").filter(|k| !k.is_null()) {

@@ -191,9 +191,11 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
 
     // Step 1.
     let state = Arc::new(StateStore::load_or_reset(&layout.state_json())?);
+    // The release that last ran with its listeners bound, before this start clears it.
+    let ran = state.get().ready_version.clone();
     state.record_start().context("writing state.json at start")?;
     // How the previous run ended: a kill for memory, an activation attempt it cut short (#56).
-    let ended = crate::oom::at_start(&layout, &state).unwrap_or_else(|e| {
+    let ended = crate::oom::at_start(&layout, &state, ran.as_deref()).unwrap_or_else(|e| {
         tracing::warn!(
             "recording how the previous run ended: {}",
             crate::diag::cap_chain(&e)
@@ -431,10 +433,11 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
             firmware::self_check(Arc::clone(&e), ft)
         });
         let e = Arc::clone(&edge);
-        // A kill for memory this start found (#56): `oom_killed` holds for an hour of uptime.
-        let oom = ended.oom.and_then(|_| state.get().oom_kill.clone());
+        // A kill for memory (#56): `oom_killed` holds for an hour of uptime when this start found
+        // it, and until core has had it.
+        let found = ended.oom.is_some();
         sup.spawn("memory", Kind::Background, move || {
-            memory_monitor(Arc::clone(&e), oom.clone())
+            memory_monitor(Arc::clone(&e), found)
         });
         // UniFi features that fight Picket, checked in files (edge-unifi.md §7).
         if platform == HostPlatform::Unifi {
@@ -635,21 +638,15 @@ impl Running {
 }
 
 /// `memory_low` while MemAvailable is under 512 MiB (with 32 MiB of hysteresis); `oom_killed`
-/// for the first [`crate::oom::OOM_HOLD`] of uptime when this start found a kill for memory (#56).
-async fn memory_monitor(edge: Arc<Edge>, oom: Option<crate::oom::OomKill>) -> Result<()> {
+/// for the first [`crate::oom::OOM_HOLD`] of uptime when this start (`found`) found a kill for
+/// memory, and until a report carrying it reached core (#56, [`crate::oom::oom_held`]).
+async fn memory_monitor(edge: Arc<Edge>, found: bool) -> Result<()> {
     let mut low = false;
-    let mut killed = false;
     loop {
-        if let Some(o) = &oom {
-            let hold = edge.started.elapsed() < crate::oom::OOM_HOLD;
-            if hold && !killed {
-                edge.conditions
-                    .set(condition_kind::OOM_KILLED, None, Some(o.detail()));
-            } else if !hold && killed {
-                edge.conditions.clear(condition_kind::OOM_KILLED, None);
-            }
-            killed = hold;
-        }
+        let oom = edge.state.get().oom_kill.clone();
+        let hold = crate::oom::oom_held(oom.as_ref(), found, edge.started.elapsed());
+        edge.conditions
+            .set_if(hold, condition_kind::OOM_KILLED, None, oom.map(|o| o.detail()));
         if let (_, Some(avail)) = sysinfo::meminfo() {
             if !low && avail < MEMORY_LOW {
                 low = true;

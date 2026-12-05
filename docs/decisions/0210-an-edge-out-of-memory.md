@@ -32,13 +32,20 @@ The edge learns how its previous run ended from two sources.
   ignored). It writes `exit.json` with `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS`. The next
   start reads and removes it. `oom-kill` is a kill for memory, during an attempt or not. systemd
   reports it from the cgroup's `memory.events` (systemd 243+, cgroup v2), which UniFi OS and
-  current Debian have.
+  current Debian have. `ExecStopPost` also runs after a start that failed early, so `note-exit`
+  never replaces a note still there: that note is the end of the last run that got far enough
+  to read it.
 - **The attempt mark.** Before each attempt, `state.json` records it (`attempt`), with the kernel's
   out-of-memory kill counts: the unit cgroup's `memory.events` `oom_kill` and `/proc/vmstat`
   `oom_kill`. The mark is cleared when the attempt ends, and by a clean stop before anything
-  else. A mark found at start means the run ended mid-attempt. When no note says how, a count
-  that grew in the same boot says the kill was for memory. This covers an edge without the note
-  (no systemd, cgroup v1).
+  else. A mark found at start means the run ended mid-attempt. The kernel's counts are read only
+  where systemd couldn't say how the run ended: there is no note, or the note gives a plain
+  `SIGKILL`, which is how cgroup v1 reports an out-of-memory kill. Then a count that grew in the
+  same boot says the kill was for memory. A watchdog stop or a crash stays what the note says,
+  whatever else the kernel killed meanwhile.
+- **A rollback.** Each note and mark records the release that wrote it. A start sets one aside
+  when another release has bound its listeners since (`ready_version`). This covers a rollback to
+  a release that has neither the note nor the mark: it leaves them behind and lives on.
 
 PSI is not a kill signal. `status` shows memory pressure, with the cgroup's `memory.events`, for
 diagnosis.
@@ -49,9 +56,15 @@ diagnosis.
   Its detail gives `at`, `source` (`systemd`, `cgroup` or `vmstat`) and `during` (the config of
   the attempt it cut short). Core raises `edge_oom_killed` at once (warning). It resolves when the
   condition ends.
-- A kill mid-attempt also fails that attempt with stage `killed`. The `activation_failed` event
-  raises `edge_activation_failed` naming the config. `have.activation` shows `retrying` or
-  `blocked`, so the rollout status shows it too.
+- Core raises condition alerts only from a hello or a heartbeat, not from the condition's log
+  record. Until a welcomed hello or a sent heartbeat carries the condition, every start holds
+  it again. A restart, or an hour without core, therefore doesn't lose the kill.
+- A kill mid-attempt also fails the next attempt on those targets with stage `killed`.
+  - The failure names the config when the config changes. Otherwise it names the first bundle or
+    verdict set whose head changes. So `edge_activation_failed` stays open until that head runs,
+    not just until a heartbeat names the same config.
+  - `have.activation` shows `retrying` or `blocked`, so the rollout status shows it too.
+  - Another object with the same targets (a flush request, a release offer) reports nothing new.
 
 ### A restart after a kill mid-attempt
 
@@ -71,14 +84,35 @@ used: it changes with every flush request and release offer.
   `recovery_unavailable`.
 - **When the count ends.** It ends when the targets run, or when an attempt on other targets
   begins. A failure the edge lives through doesn't end it: the next attempt may kill it again.
+- **When nothing is held.** The edge doesn't hold back targets it already serves. A kill can come
+  after their config swap, or an older release can run them meanwhile; their count then just
+  ends. It doesn't wait while a revert is pending either, because only an attempt retries the
+  revert.
+- **Where the hold sits.** The target is known from the manifest, so the hold comes before the
+  config is fetched or parsed.
+- **What is marked.** An attempt on targets the edge already serves isn't marked: only requests
+  changed. Such an attempt can't be what kills the edge, and skipping it saves the `state.json`
+  writes.
+- **A mark that can't be written** doesn't stop the attempt. Otherwise a `data_dir` that takes no
+  writes would keep the edge from ever converging, which is worse than going without this
+  protection while it lasts.
+- **The staged group.** "Step by step" doesn't split it. Its changes must go live together, so a
+  staged step's peak is the same in a cautious attempt.
 
 A refused target isn't retried on a timer. It killed the edge three times, and a fourth try would
 most likely kill it again. Any change the admin makes in core changes the targets and ends the
 refusal, for example a smaller `bundle_budget_mib` or fewer bundles.
 
-A start from disk the edge doesn't live through isn't counted. It runs the last complete
-revision, and it already falls back to an older stored config only when that one can't run.
-`edge_oom_killed` and `edge_crash_loop` report a loop there.
+What this leaves out:
+
+- **A start from disk the edge doesn't live through** isn't counted. It runs the last complete
+  revision, and it already falls back to an older stored config only when that one can't run.
+  The core session starts after the start from disk, so a loop there sends no hello, and core
+  shows only `edge_offline`. If that happens in practice, the next step is to count those kills
+  too and fall back to the older stored config.
+- **A kill whose target core replaced while the edge was down** is reported only as
+  `oom_killed`, and only when the kill was for memory. Other causes are counted against targets
+  that are no longer sent.
 
 ### Freeing RAM: nothing more is dropped under pressure
 
@@ -88,10 +122,15 @@ revision, and it already falls back to an older stored config only when that one
   gate exists to prevent.
 - **Replaced parts held past their deadline.** Queries in flight hold them. They are freed when
   those queries end, and the planner already counts them (`lingering`).
-- **Caches.** The DNS answer cache (`cache.size_mib`, 8 MiB by default) and the lookup RAM tiers
-  are bounded by the config. They are small beside the bundle budget. Dropping the lookup tiers
-  would send a burst of calls to providers that may meter them. An admin can still drop both
-  (`picket-edge flush-cache`).
+- **Caches.** The DNS answer cache (`cache.size_mib`) and the lookup RAM tiers are bounded by the
+  config. The answer cache is 8 MiB by default, small beside the bundle budget, but the config
+  accepts up to 1 GiB. A size near the unit's limit is a config problem, which validation should
+  catch; dropping the cache under pressure is the wrong place to deal with it. Dropping the
+  lookup tiers would send a burst of calls to providers that may meter them. An admin can still
+  drop both (`picket-edge flush-cache`).
+- **The allocator.** glibc can keep freed heap in its arenas, so RSS can stay above what is
+  accounted. Trimming it between the steps of a cautious attempt (`malloc_trim`) is worth
+  measuring with #29's figures before adding it.
 - **The kernel.** On UniFi, `MemoryHigh` (640 MiB) already makes the kernel reclaim page cache
   (the cold pages are file-backed) before `MemoryMax`.
 
@@ -117,4 +156,5 @@ the series `bundle_mem` and charts it beside the edge process's RSS on the edge 
 - the cgroup's `events` and `pressure`;
 - `killed` and `oom_kill`.
 
-#29's measurement of `BATCH_RESERVE` against RSS can read these.
+#29's measurement of `BATCH_RESERVE` against RSS can read these. The cgroup's events and pressure
+stay in the local status. Core gets what it alerts on: the kill, and the activation it cut short.

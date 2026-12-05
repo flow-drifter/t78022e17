@@ -11355,19 +11355,16 @@ async fn a_revert_short_by_what_a_stuck_query_pins_stops_after_one_more_deadline
 /// The targets (config and heads) of core's current object, as the edge keys its killed
 /// attempts (#56).
 fn targets_of(core: &MockCore) -> String {
-    let (manifest, config) = core.with(|s| {
-        let id = s.config_id.clone().unwrap();
-        (s.config.clone().unwrap(), s.by_id[&id].clone())
-    });
-    let mut f = picket_edge::convergence::Fetched::from_bytes(&manifest, None).unwrap();
-    f.with_config(config, None).unwrap();
-    picket_edge::oom::target_key(&f.hash, f.config.as_ref().unwrap().as_ref().unwrap())
+    let manifest = core.with(|s| s.config.clone().unwrap());
+    let f = picket_edge::convergence::Fetched::from_bytes(&manifest, None).unwrap();
+    let t = f.targets.as_ref().unwrap();
+    picket_edge::oom::target_key(&f.hash, &t.bundles, &t.verdict_sets)
 }
 
-/// As a run that died mid-attempt on core's current object leaves things: the attempt marked
-/// in `state.json` (with `kills` such deaths before it on the same targets) and systemd's note
-/// saying the unit was killed for memory.
-fn died_in_attempt(d: &Dirs, core: &MockCore, kills: u32) {
+/// Writes into the stopped edge's `state.json` that `kills` attempts on core's current targets
+/// killed it; with `died`, also what a run that died mid-attempt on them leaves: the attempt
+/// marked and systemd's note saying the unit was killed for memory.
+fn seed_killed(d: &Dirs, core: &MockCore, kills: u32, died: bool) {
     use picket_edge::oom::{AttemptMark, ExitNote, KilledAttempts, cause, write_exit_note};
     let key = targets_of(core);
     let (object, config) = core.with(|s| {
@@ -11377,7 +11374,7 @@ fn died_in_attempt(d: &Dirs, core: &MockCore, kills: u32) {
     let state = picket_edge::state::StateStore::load(&d.data.join("state.json")).unwrap();
     state
         .update(|s| {
-            s.attempt = Some(AttemptMark::now(&key, &object, &config));
+            s.attempt = died.then(|| AttemptMark::now(&key, &object, &config));
             s.killed = (kills > 0).then(|| KilledAttempts {
                 target: key.clone(),
                 object: object.clone(),
@@ -11388,20 +11385,48 @@ fn died_in_attempt(d: &Dirs, core: &MockCore, kills: u32) {
             });
         })
         .unwrap();
-    let note = ExitNote {
-        result: "oom-kill".into(),
-        code: "killed".into(),
-        status: "KILL".into(),
-        at: None,
-    };
-    write_exit_note(&picket_edge::paths::DataLayout::new(&d.data), &note).unwrap();
+    if died {
+        let note = ExitNote {
+            result: "oom-kill".into(),
+            code: "killed".into(),
+            status: "KILL".into(),
+            at: None,
+            version: picket_api::release_version().to_owned(),
+        };
+        write_exit_note(&picket_edge::paths::DataLayout::new(&d.data), &note).unwrap();
+    }
+}
+
+/// Stops `r` once it has nothing more to write to `state.json`: the running config stored, no
+/// attempt marked, a kill for memory delivered. A test edge's tasks outlive its stop, and a late
+/// write of theirs would undo what the test writes there next.
+async fn settle_and_stop(r: Running) {
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || {
+            let st = edge.state.get();
+            st.attempt.is_none()
+                && st.oom_kill.as_ref().is_none_or(|o| o.delivered)
+                && st.configs.first().map(|c| c.hash.as_str()) == edge.active().config_hash.as_deref()
+        })
+        .await,
+        "settled: {:?}",
+        edge.state.get()
+    );
+    r.shutdown().await;
+    assert_eq!(
+        edge.state.get().attempt,
+        None,
+        "a clean stop leaves no attempt marked"
+    );
 }
 
 /// An edge the kernel killed during an activation attempt (#56): the start after reports the
-/// kill (`oom_killed`, `activation_failed` at stage `killed`, `retrying`), waits before trying
-/// the same targets again, runs that attempt step by step, and ends the count once they run.
-/// After three such deaths it refuses those targets (`blocked`) and keeps serving what it ran,
-/// until core sends others.
+/// kill (`oom_killed`, `activation_failed` at stage `killed` naming the bundle whose head
+/// changes, `retrying`), waits before trying the same targets again, runs that attempt step by
+/// step, and ends the count once they run. After three such deaths it refuses those targets
+/// (`blocked`) and keeps serving what it ran, until core sends others. Targets it already serves
+/// aren't held, whatever the count says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_three() {
     use picket_api::session::ActivationState;
@@ -11423,30 +11448,34 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     let c1 = core.set_config(&cfg(&up, &[("b", o_id.clone())]));
     let r = start(&d, tune(&d)).await;
     wait_live(&r, &c1).await;
-    r.shutdown().await;
-    assert_eq!(r_state(&d).attempt, None, "a clean stop leaves no attempt marked");
+    settle_and_stop(r).await;
 
-    // Killed during the attempt on v2.
+    // Killed during the attempt on v2: its config is v1's, only bundle b's head changes.
     let t_id = publish(&core, &t.head, &t.blobs);
     let c2 = core.set_config(&cfg(&up, &[("b", t_id.clone())]));
-    let c2_config = core.config_id();
-    died_in_attempt(&d, &core, 0);
+    let config = core.config_id();
+    seed_killed(&d, &core, 0, true);
     let started = std::time::Instant::now();
     let r = start(&d, tune(&d)).await;
     let st = r.edge.state.get();
     assert_eq!(st.attempt, None);
     let k = st.killed.clone().expect("the death is counted");
-    assert_eq!((k.kills, k.cause.as_str(), k.config.as_str()), (1, "oom_kill", c2_config.as_str()));
-    let o = st.oom_kill.clone().expect("the kill is recorded");
-    assert_eq!((o.source.as_str(), o.during.as_deref()), ("systemd", Some(c2_config.as_str())));
-    assert!(
-        !d.data.join("exit.json").exists(),
-        "systemd's note is read once"
+    assert_eq!(
+        (k.kills, k.cause.as_str(), k.config.as_str()),
+        (1, "oom_kill", config.as_str())
     );
+    let o = st.oom_kill.clone().expect("the kill is recorded");
+    assert_eq!(
+        (o.source.as_str(), o.during.as_deref()),
+        ("systemd", Some(config.as_str()))
+    );
+    assert!(!d.data.join("exit.json").exists(), "systemd's note is read once");
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || edge.conditions.snapshot().iter().any(|c| c.kind == "oom_killed"
-            && c.detail.as_ref().is_some_and(|x| x["during"] == picket_api::ids::short_id(&c2_config)
+        wait_until(T, || edge.conditions.snapshot().iter().any(|c| c.kind
+            == "oom_killed"
+            && c.detail.as_ref().is_some_and(|x| x["during"]
+                == picket_api::ids::short_id(&config)
                 && x["source"] == "systemd")))
         .await,
         "oom_killed is held: {:?}",
@@ -11454,15 +11483,25 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     );
     assert!(
         wait_until(T, || edge
-            .convergence
-            .load()
-            .activation
+            .state
+            .get()
+            .oom_kill
             .as_ref()
-            .is_some_and(|a| a.state == ActivationState::Retrying
+            .is_some_and(|o| o.delivered))
+        .await,
+        "core had a report carrying it"
+    );
+    assert!(
+        wait_until(T, || edge.convergence.load().activation.as_ref().is_some_and(
+            |a| a.state == ActivationState::Retrying
                 && a.failure.as_ref().is_some_and(|f| f.stage == "killed"
+                    && f.component == "bundle"
+                    && f.id.as_deref() == Some("b")
+                    && f.head.as_deref() == Some(t_id.as_str())
                     && f.attempts == 1
                     && f.retry_at.is_some()
-                    && f.reason.contains("killed for want of memory"))))
+                    && f.reason.contains("killed for want of memory"))
+        ))
         .await,
         "{:?}",
         edge.convergence.load()
@@ -11470,8 +11509,9 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     let failed = events_soon(&core, "activation_failed").await;
     assert!(
         failed.iter().any(|e| e["stage"] == "killed"
-            && e["config"] == picket_api::ids::short_id(&c2_config)),
-        "{failed:?}"
+            && e["bundle"] == "b"
+            && e["head"] == picket_api::ids::short_id(&t_id)),
+        "the bundle whose head changes, so the alert lasts until it runs: {failed:?}"
     );
     wait_live(&r, &c2).await;
     assert!(started.elapsed() >= wait, "it waited before trying again");
@@ -11484,54 +11524,65 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     assert_eq!(x.ran, x.planned, "{x:#?}");
     wait_head(&r, "b", &t_id).await;
     assert!(
-        wait_until(T, || edge.state.get().killed.is_none() && edge.state.get().attempt.is_none()).await,
+        wait_until(T, || edge.state.get().killed.is_none()).await,
         "the targets run: the count ends"
     );
-    r.shutdown().await;
+    settle_and_stop(r).await;
 
-    // A third death on v3's targets: refused, and v2 keeps serving.
+    // A third death on v3's targets: refused, and v2's head keeps serving.
     let t3 = excepted("b", 3, 4_000, 4, 1_000);
     let t3_id = publish(&core, &t3.head, &t3.blobs);
     let c3 = core.set_config(&cfg(&up, &[("b", t3_id.clone())]));
-    died_in_attempt(&d, &core, 2);
+    seed_killed(&d, &core, 2, true);
     let r = start(&d, tune(&d)).await;
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || edge
-            .convergence
-            .load()
-            .activation
-            .as_ref()
-            .is_some_and(|a| a.target.as_deref() == Some(c3.as_str())
+        wait_until(T, || edge.convergence.load().activation.as_ref().is_some_and(
+            |a| a.target.as_deref() == Some(c3.as_str())
                 && a.state == ActivationState::Blocked
-                && a.failure.as_ref().is_some_and(|f| f.stage == "killed"
-                    && f.attempts == 3
-                    && f.retry_at.is_none())))
+                && a.failure
+                    .as_ref()
+                    .is_some_and(|f| f.stage == "killed" && f.attempts == 3 && f.retry_at.is_none())
+        ))
         .await,
         "{:?}",
         edge.convergence.load()
     );
     assert_eq!(edge.state.get().killed.as_ref().map(|k| k.kills), Some(3));
     tokio::time::sleep(wait * 2).await;
-    assert_eq!(
-        edge.active().config_hash.as_deref(),
-        Some(c2_config.as_str()),
-        "nothing of v3 was tried"
-    );
-    assert_ne!(r.edge.bundles.executed().object, c3);
+    wait_head(&r, "b", &t_id).await;
+    assert_ne!(r.edge.bundles.executed().object, c3, "nothing of v3 was tried");
     // Other targets from core: they run, and the count ends.
     let c4 = core.set_config(&cfg(&up, &[("b", o_id.clone())]));
     core.changed(&c4);
     wait_live(&r, &c4).await;
     wait_head(&r, "b", &o_id).await;
     assert!(wait_until(T, || edge.state.get().killed.is_none()).await);
-    r.shutdown().await;
-}
+    settle_and_stop(r).await;
 
-fn r_state(d: &Dirs) -> picket_edge::state::State {
-    picket_edge::state::State::clone(
-        &picket_edge::state::StateStore::load(&d.data.join("state.json"))
-            .unwrap()
-            .get(),
-    )
+    // A count for targets the edge serves already (a kill after their config swap, or an older
+    // release that ran them meanwhile): nothing is held, and the count ends. The kill for memory
+    // was delivered: no start holds it again.
+    seed_killed(&d, &core, 3, false);
+    let r = start(&d, tune(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    wait_live(&r, &c4).await;
+    assert!(wait_until(T, || edge.state.get().killed.is_none()).await);
+    assert!(
+        wait_until(T, || edge
+            .convergence
+            .load()
+            .activation
+            .as_ref()
+            .is_some_and(|a| a.state == ActivationState::Applied))
+        .await,
+        "{:?}",
+        edge.convergence.load()
+    );
+    assert!(
+        !edge.conditions.snapshot().iter().any(|c| c.kind == "oom_killed"),
+        "{:?}",
+        edge.conditions.snapshot()
+    );
+    r.shutdown().await;
 }

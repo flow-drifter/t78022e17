@@ -19,8 +19,12 @@
 //!   clients, before and apart from any activation, so a rotation never waits on a bundle.
 //! - **The config** is fetched by id only when it changed (`config/<id>.json` keeps the last 3,
 //!   as served) and goes with the targets through the [`Activator`] until the edge runs what the
-//!   manifest names, retried with backoff. `config/<id>.json` and `state.json` are written only
-//!   when the config changes, never for new targets or requests.
+//!   manifest names, retried with backoff. `config/<id>.json` is written only when the config
+//!   changes; `state.json` then too, and around each attempt on targets the edge doesn't serve
+//!   yet, which it marks as under way (#56, [`crate::oom`]).
+//! - **Targets the edge didn't live through** (#56): an attempt on them waits after a restart,
+//!   runs one step per publication, and after three is refused until core sends others
+//!   ([`crate::oom`]); held back before their config is fetched or parsed.
 //! - Grants (`granted_allows`, UI need A-26) carry no request id: each is acted on once, and
 //!   `applied.grants` says what became of it (`made` or a refusal code) for as long as the
 //!   manifest carries it.
@@ -716,6 +720,12 @@ pub struct Convergence {
     rejected: bool,
     /// The targets of a killed attempt this run waits on, and until when (#56).
     killed_until: Option<(String, Instant)>,
+    /// The hold last reported for killed attempts (targets, kills, refused): another object
+    /// with the same targets reports nothing new (#56).
+    killed_reported: Option<(String, u32, bool)>,
+    /// The attempt count the next [`Self::note_failure`] reports in place of its own: kills
+    /// counted across restarts (#56).
+    attempts_override: Option<u32>,
 }
 
 impl Convergence {
@@ -745,6 +755,8 @@ impl Convergence {
             status,
             rejected: false,
             killed_until: None,
+            killed_reported: None,
+            attempts_override: None,
         }
     }
 
@@ -782,6 +794,7 @@ impl Convergence {
             }
             _ => (now, 1),
         };
+        let attempts = self.attempts_override.take().unwrap_or(attempts);
         self.status.failure = Some(ActivationFailure {
             component: at.kind.to_owned(),
             id: at.id,
@@ -809,6 +822,14 @@ impl Convergence {
     }
 
     pub async fn run(mut self) -> Result<()> {
+        // A mark this process left is a convergence task's that ended mid-attempt (a panic; the
+        // supervisor restarted this one): the start consumed any earlier run's already, and the
+        // edge lives, so nothing killed it (#56).
+        if self.edge.state.get().attempt.is_some()
+            && let Err(e) = self.edge.state.update_async(|s| s.attempt = None).await
+        {
+            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+        }
         loop {
             let wake = self.retry_at.map_or(self.next_fetch, |r| r.min(self.next_fetch));
             tokio::select! {
@@ -841,6 +862,11 @@ impl Convergence {
         }
         self.apply_secrets(&f).await;
         if self.retry_at.is_none_or(|t| Instant::now() >= t) {
+            // Targets the edge didn't live through are held back before their config is even
+            // fetched or parsed (#56).
+            if self.hold_if_killed(&f).await {
+                return;
+            }
             if f.config.is_none()
                 && let Err(e) = self.fetch_config().await
             {
@@ -1268,15 +1294,13 @@ impl Convergence {
             st.in_progress = Some(f.id.clone());
             edge.convergence.store(Arc::new(st));
         }
-        // Attempts on these targets the edge didn't live through (#56): it waits, then runs the
-        // next step by step, and refuses them after `KILLED_REFUSE_AFTER`.
-        let key = crate::oom::target_key(&f.hash, &config);
-        let killed = edge.state.get().killed.clone().filter(|k| k.target == key);
-        if let Some(k) = &killed
-            && self.hold_killed(f, k)
-        {
-            return;
-        }
+        // An attempt on targets the edge didn't live through, once the round's hold let it go,
+        // runs step by step (#56).
+        let key = crate::oom::target_key(&f.hash, &config.bundles, &config.verdict_sets);
+        let cautious = edge.state.get().killed.as_ref().is_some_and(|k| k.target == key);
+        // Targets it serves already (only requests changed, or a revert brings them back) can't
+        // be what kills it: no mark, and none of its writes.
+        let mark = !self.serves(&key);
         let attempt_id = picket_api::ids::new_id64();
         let target = ActivationTarget {
             object_id: f.id.clone(),
@@ -1286,9 +1310,11 @@ impl Convergence {
             config_changed,
             from_disk: false,
             attempt_id: Some(attempt_id.clone()),
-            cautious: killed.is_some(),
+            cautious,
         };
-        crate::oom::begin(&edge, crate::oom::AttemptMark::now(&key, &f.id, &f.hash)).await;
+        if mark {
+            crate::oom::begin(&edge, crate::oom::AttemptMark::now(&key, &f.id, &f.hash)).await;
+        }
         let outcome = edge.hooks.activator().activate(&edge, &target).await;
         let done = matches!(outcome, Activation::Active);
         match outcome {
@@ -1333,7 +1359,75 @@ impl Convergence {
         }
         // After the status: its write (an fsync) mustn't delay what the attempt's own events
         // already told.
-        crate::oom::end(&edge, &key, done).await;
+        if mark || (done && cautious) {
+            crate::oom::end(&edge, &key, done).await;
+        }
+    }
+
+    /// Holds back `f` when the edge didn't live through attempts on its targets (#56). True when
+    /// this round attempts nothing. Targets the edge already serves (a kill after their config
+    /// swap, or an older release that ran them meanwhile) aren't held, and their count ends.
+    async fn hold_if_killed(&mut self, f: &Fetched) -> bool {
+        let Ok(t) = &f.targets else { return false };
+        // It runs, or it was refused already: `converge` says so.
+        if self.failed.as_deref() == Some(f.id.as_str())
+            || (self.converged.as_deref() == Some(f.id.as_str()) && !self.edge.bundles.has_pending_revert())
+        {
+            return false;
+        }
+        let key = crate::oom::target_key(&f.hash, &t.bundles, &t.verdict_sets);
+        let Some(k) = self.edge.state.get().killed.clone().filter(|k| k.target == key) else {
+            return false;
+        };
+        if self.serves(&key) {
+            crate::oom::end(&self.edge, &key, true).await;
+            return false;
+        }
+        // A revert is pending: only an attempt tries it again (#153 §3.7), so none waits. (Three
+        // kills are counted at start, when nothing is pending: a refusal never meets one.)
+        if self.edge.bundles.has_pending_revert() && k.kills < crate::oom::KILLED_REFUSE_AFTER {
+            return false;
+        }
+        self.hold_killed(f, &k)
+    }
+
+    /// The edge serves the targets `key` names: a complete revision with that config and those
+    /// heads.
+    fn serves(&self, key: &str) -> bool {
+        let active = self.edge.active();
+        !self.edge.bundles.serving_leftover()
+            && active
+                .config_hash
+                .as_deref()
+                .zip(active.config.as_deref())
+                .is_some_and(|(h, c)| crate::oom::target_key(h, &c.bundles, &c.verdict_sets) == key)
+    }
+
+    /// What a hold names (#56): the config when it changes, else the first bundle or verdict set
+    /// whose head does, so the alert lasts until that head runs, not until a heartbeat names the
+    /// same config.
+    fn killed_part(&self, f: &Fetched) -> Component {
+        let active = self.edge.active();
+        let (Ok(t), Some(running)) = (&f.targets, active.config.as_deref()) else {
+            return Component::config();
+        };
+        if active.config_hash.as_deref() != Some(f.hash.as_str()) {
+            return Component::config();
+        }
+        let changed =
+            |kind: &'static str, want: &BTreeMap<String, String>, has: &BTreeMap<String, String>| {
+                want.iter()
+                    .find(|(id, head)| has.get(*id) != Some(*head))
+                    .map(|(id, head)| Component {
+                        kind,
+                        id: Some(id.clone()),
+                        head: Some(head.clone()),
+                        part: None,
+                    })
+            };
+        changed("bundle", &t.bundles, &running.bundles)
+            .or_else(|| changed("verdict_set", &t.verdict_sets, &running.verdict_sets))
+            .unwrap_or_else(Component::config)
     }
 
     /// Holds back an attempt on targets the edge didn't live through `k.kills` times (#56): after
@@ -1374,18 +1468,22 @@ impl Convergence {
             ),
             Some(_) => format!(
                 "picket-edge was {how} during an attempt on these targets ({} of {KILLED_REFUSE_AFTER}); \
-                 the next runs step by step",
+                 the next publishes one step at a time",
                 k.kills
             ),
         };
-        self.fail_with(f, None, Component::config(), STAGE_KILLED, &reason, retry);
-        // Counted across restarts, which the status's own count (this run's) can't see.
-        if let Some(fl) = self.status.failure.as_mut()
-            && fl.stage == STAGE_KILLED
-        {
-            fl.attempts = k.kills;
-            self.publish_status();
+        let at = self.killed_part(f);
+        // Reported once per targets and count: another object with the same targets (a flush
+        // request, a grant, a release offer) changes the status's object, not the event.
+        let reported = (k.target.clone(), k.kills, retry.is_none());
+        if self.killed_reported.as_ref() == Some(&reported) {
+            self.last_failure = Some((None, f.id.clone(), STAGE_KILLED.to_owned(), reason.clone()));
         }
+        self.killed_reported = Some(reported);
+        // Counted across restarts, which the status's own count (this run's) can't see.
+        self.attempts_override = Some(k.kills);
+        self.fail_with(f, None, at, STAGE_KILLED, &reason, retry);
+        self.attempts_override = None;
         true
     }
 
@@ -1457,6 +1555,15 @@ impl Convergence {
                             ("stage", stage.into()),
                             ("reason", crate::diag::cap(reason).into()),
                         ]);
+                        // A hold after a kill names the part whose head changes (#56), as the
+                        // activator's own events name the part they failed on.
+                        if stage == crate::oom::STAGE_KILLED
+                            && matches!(at.kind, "bundle" | "verdict_set")
+                            && let (Some(id), Some(head)) = (&at.id, &at.head)
+                        {
+                            map.insert(at.kind.into(), id.clone().into());
+                            map.insert("head".into(), picket_api::ids::short_id(head).into());
+                        }
                         if let Some(w) = &window {
                             map.insert("attempt_id".into(), w.id.clone().into());
                             if let Some(prev) = &w.previous_object {

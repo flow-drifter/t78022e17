@@ -6,13 +6,15 @@
 //!
 //! - **How the last run ended.** systemd runs `picket-edge note-exit` after every stop of the
 //!   unit (`ExecStopPost`). It writes `exit.json` with systemd's `SERVICE_RESULT`, `EXIT_CODE` and
-//!   `EXIT_STATUS` ([`ExitNote`]); the next start reads and removes it. `oom-kill` is a kill for
-//!   memory, whether or not an attempt ran.
+//!   `EXIT_STATUS` ([`ExitNote`]); the next start reads and removes it, and a later stop never
+//!   replaces one still there (a start that failed early). `oom-kill` is a kill for memory,
+//!   whether or not an attempt ran.
 //! - **The attempt under way.** `state.json`'s `attempt` ([`AttemptMark`]) names the activation
 //!   attempt under way, with the kernel's out-of-memory kill counts at its start. It is written
 //!   before the attempt and cleared when the attempt ends or the edge stops cleanly, so one found
-//!   at start ended with the process. Without a note (no systemd, cgroup v1), a kill count that
-//!   grew in the same boot says the kill was for memory.
+//!   at start ended with the process. Where systemd can't say (no note, or a plain SIGKILL as
+//!   cgroup v1 gives), a kill count that grew in the same boot says the kill was for memory. A
+//!   note or mark another release outlived (a rollback) is set aside.
 //! - **Killed attempts.** `state.json`'s `killed` ([`KilledAttempts`]) counts attempts on the same
 //!   targets (config and heads, [`target_key`]) the edge didn't live through. The convergence
 //!   loop waits before the next attempt on them and runs it step by step, and refuses them after
@@ -20,8 +22,8 @@
 //!   that completes, or one on other targets, ends the count. An attempt that fails without
 //!   killing the edge leaves it: the next may kill it again.
 //! - **Reporting.** A start that finds a kill for memory holds `oom_killed` for [`OOM_HOLD`] of
-//!   its uptime, so core raises `edge_oom_killed`; `state.json`'s `oom_kill` ([`OomKill`]) keeps
-//!   the last one for `status`.
+//!   its uptime, and every start holds it until a report carrying it reached core, so core raises
+//!   `edge_oom_killed`; `state.json`'s `oom_kill` ([`OomKill`]) keeps the last one for `status`.
 //!
 //! A start from disk isn't marked: what it runs is the stored config, the last revision that
 //! completed, and there is nothing safer to fall back to than what it already falls back to.
@@ -61,8 +63,11 @@ pub struct ExitNote {
     pub code: String,
     /// `EXIT_STATUS`: the exit status, or the signal's name.
     pub status: String,
+    /// When the stop was noted (for whoever reads the file).
     #[serde(with = "picket_api::time::micros_opt")]
     pub at: Option<Timestamp>,
+    /// The release that wrote it ([`at_start`] sets aside one another release outlived).
+    pub version: String,
 }
 
 impl ExitNote {
@@ -74,6 +79,7 @@ impl ExitNote {
             code: var("EXIT_CODE"),
             status: var("EXIT_STATUS"),
             at: Some(Timestamp::now()),
+            version: picket_api::release_version().to_owned(),
         }
     }
 
@@ -98,6 +104,17 @@ pub fn write_exit_note(layout: &DataLayout, note: &ExitNote) -> io::Result<()> {
     fsutil::atomic_write(&layout.exit_note(), &bytes, WriteOpts::mode(0o640))
 }
 
+/// `picket-edge note-exit`: writes `exit.json` unless one is there already. A start reads and
+/// removes it, so one still there is the last run that reached that point; a run that failed
+/// before it (`ExecStopPost` runs after a failed start too) mustn't replace that run's note, an
+/// `oom-kill` say, with its own. True when written.
+pub fn note_exit(layout: &DataLayout, note: &ExitNote) -> io::Result<bool> {
+    if layout.exit_note().try_exists()? {
+        return Ok(false);
+    }
+    write_exit_note(layout, note).map(|()| true)
+}
+
 /// Reads `exit.json`; `None` when there is none or it doesn't parse.
 fn read_exit_note(layout: &DataLayout) -> Option<ExitNote> {
     let bytes = fsutil::read_nofollow_bounded(&layout.exit_note(), MAX_NOTE).ok()?;
@@ -105,6 +122,7 @@ fn read_exit_note(layout: &DataLayout) -> Option<ExitNote> {
     n.result = clip(&n.result);
     n.code = clip(&n.code);
     n.status = clip(&n.status);
+    n.version = clip(&n.version);
     Some(n)
 }
 
@@ -126,6 +144,9 @@ pub struct AttemptMark {
     pub oom_kills: Option<u64>,
     #[serde(default)]
     pub cgroup_oom_kills: Option<u64>,
+    /// The release that wrote it ([`at_start`] sets aside one another release outlived).
+    #[serde(default)]
+    pub version: String,
 }
 
 impl AttemptMark {
@@ -140,6 +161,7 @@ impl AttemptMark {
             boot_id: k.boot_id,
             oom_kills: k.oom_kills,
             cgroup_oom_kills: k.cgroup_oom_kills,
+            version: picket_api::release_version().to_owned(),
         }
     }
 }
@@ -170,6 +192,10 @@ pub struct OomKill {
     /// The config of the attempt it cut short.
     #[serde(default)]
     pub during: Option<String>,
+    /// Core has had a report holding `oom_killed` for it ([`note_delivered`]): until then every
+    /// start holds the condition again, so a restart or an hour offline doesn't lose it.
+    #[serde(default)]
+    pub delivered: bool,
 }
 
 impl OomKill {
@@ -231,10 +257,14 @@ pub struct Ended {
 /// How the previous run ended, from systemd's note, the attempt mark it left and the kernel now.
 pub fn classify(note: Option<&ExitNote>, mark: Option<&AttemptMark>, now: &Kernel) -> Ended {
     let mut oom = note.filter(|n| n.result == "oom-kill").map(|_| "systemd");
+    // The kernel's counts speak only where systemd couldn't: no note, or a plain SIGKILL (cgroup
+    // v1 reports an out-of-memory kill so). A watchdog, a crash or another signal is what the
+    // note says it is, whatever else the kernel killed meanwhile.
+    let counts_speak = note.is_none_or(|n| n.result == "signal" && n.status == "KILL");
     let attempt = mark.filter(|_| !note.is_some_and(ExitNote::by_itself)).map(|m| {
         let same_boot = m.boot_id.is_some() && m.boot_id == now.boot_id;
         let grew = |then: Option<u64>, now: Option<u64>| matches!((then, now), (Some(a), Some(b)) if b > a);
-        if oom.is_none() && same_boot {
+        if oom.is_none() && same_boot && counts_speak {
             if grew(m.cgroup_oom_kills, now.cgroup_oom_kills) {
                 oom = Some("cgroup");
             } else if grew(m.oom_kills, now.oom_kills) {
@@ -259,9 +289,15 @@ pub fn classify(note: Option<&ExitNote>, mark: Option<&AttemptMark>, now: &Kerne
 /// Startup (before anything else runs): reads how the previous run ended, counts the attempt it
 /// cut short against its targets, records a kill for memory, and clears the mark. The note is
 /// removed only once `state.json` holds what it said.
-pub fn at_start(layout: &DataLayout, state: &StateStore) -> anyhow::Result<Ended> {
-    let note = read_exit_note(layout);
-    let ended = classify(note.as_ref(), state.get().attempt.as_ref(), &Kernel::read());
+///
+/// `ran`: the release whose listeners were last bound (`ready_version` before this start cleared
+/// it). A note or mark another release wrote is set aside: a rollback to a release without them
+/// left them behind, and the release that ran since lived on.
+pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> anyhow::Result<Ended> {
+    let fresh = |v: &str| ran.is_none_or(|r| v.is_empty() || v == r);
+    let note = read_exit_note(layout).filter(|n| fresh(&n.version));
+    let mark = state.get().attempt.clone().filter(|m| fresh(&m.version));
+    let ended = classify(note.as_ref(), mark.as_ref(), &Kernel::read());
     let at = Timestamp::now();
     let e = ended.clone();
     state.update(move |s| {
@@ -286,11 +322,12 @@ pub fn at_start(layout: &DataLayout, state: &StateStore) -> anyhow::Result<Ended
                 at,
                 source: source.to_owned(),
                 during: e.attempt.as_ref().map(|(m, _)| m.config.clone()),
+                delivered: false,
             });
         }
     })?;
-    if note.is_some()
-        && let Err(e) = std::fs::remove_file(layout.exit_note())
+    // Read (or unreadable, or set aside): gone either way.
+    if let Err(e) = std::fs::remove_file(layout.exit_note())
         && e.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!("removing {}: {e}", layout.exit_note().display());
@@ -309,12 +346,17 @@ pub fn at_start(layout: &DataLayout, state: &StateStore) -> anyhow::Result<Ended
     Ok(ended)
 }
 
-/// The targets of a config object: its config and the bundle and verdict-set heads it names. An
-/// object's id changes with every flush request or release offer; its targets don't.
-pub fn target_key(config_hash: &str, d: &crate::desired::Desired) -> String {
+/// The targets of a config object: its config and the bundle and verdict-set heads it names, as
+/// its manifest says (so known before the config is fetched or parsed). An object's id changes
+/// with every flush request or release offer; its targets don't.
+pub fn target_key(
+    config_hash: &str,
+    bundles: &std::collections::BTreeMap<String, String>,
+    verdict_sets: &std::collections::BTreeMap<String, String>,
+) -> String {
     let mut h = blake3::Hasher::new();
     h.update(config_hash.as_bytes());
-    for (tag, map) in [(b'b', &d.bundles), (b'v', &d.verdict_sets)] {
+    for (tag, map) in [(b'b', bundles), (b'v', verdict_sets)] {
         for (k, v) in map {
             h.update(&[0, tag]);
             h.update(k.as_bytes());
@@ -326,7 +368,9 @@ pub fn target_key(config_hash: &str, d: &crate::desired::Desired) -> String {
 }
 
 /// Marks an attempt on `mark.target` as under way, unless the edge is stopping; ends the count of
-/// killed attempts on other targets.
+/// killed attempts on other targets. A mark that can't be written doesn't stop the attempt: a
+/// `data_dir` that takes no writes would otherwise keep the edge from ever converging, which is
+/// worse than losing this protection while it lasts.
 pub async fn begin(edge: &Edge, mark: AttemptMark) {
     let stopping = std::sync::Arc::clone(&edge.stopping);
     let r = edge
@@ -364,6 +408,34 @@ pub async fn end(edge: &Edge, target: &str, done: bool) {
     }
 }
 
+/// A report core accepted carried `conditions` (a welcomed hello, a heartbeat sent): one holding
+/// `oom_killed` delivers the kill, so later starts don't hold it again.
+pub async fn note_delivered(edge: &Edge, conditions: &[picket_api::session::Condition]) {
+    use picket_api::session::condition_kind::OOM_KILLED;
+    if !conditions.iter().any(|c| c.kind == OOM_KILLED)
+        || !edge.state.get().oom_kill.as_ref().is_some_and(|o| !o.delivered)
+    {
+        return;
+    }
+    let r = edge
+        .state
+        .update_async(|s| {
+            if let Some(o) = s.oom_kill.as_mut() {
+                o.delivered = true;
+            }
+        })
+        .await;
+    if let Err(e) = r {
+        tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+    }
+}
+
+/// Whether `oom_killed` holds now: an hour of uptime from the start that found the kill
+/// (`found`), and until core has had it.
+pub fn oom_held(o: Option<&OomKill>, found: bool, up: Duration) -> bool {
+    o.is_some_and(|o| !o.delivered || (found && up < OOM_HOLD))
+}
+
 /// A clean stop: an attempt it cuts short wasn't killed, and none is marked after this.
 pub fn stop(edge: &Edge) {
     edge.stopping.store(true, SeqCst);
@@ -385,6 +457,7 @@ mod tests {
             boot_id: Some(boot.into()),
             oom_kills: Some(vm),
             cgroup_oom_kills: cg,
+            version: "1.0.0".into(),
         }
     }
 
@@ -466,7 +539,7 @@ mod tests {
         let layout = DataLayout::new(d.path());
         let state = StateStore::load(&layout.state_json()).unwrap();
         // A clean start: nothing found, nothing written.
-        assert_eq!(at_start(&layout, &state).unwrap(), Ended::default());
+        assert_eq!(at_start(&layout, &state, None).unwrap(), Ended::default());
         assert_eq!(state.get().killed, None);
 
         let mut m = AttemptMark::now("t1", "o1", "c1");
@@ -474,7 +547,7 @@ mod tests {
             let m2 = m.clone();
             state.update(move |s| s.attempt = Some(m2)).unwrap();
             write_exit_note(&layout, &note("oom-kill")).unwrap();
-            let e = at_start(&layout, &state).unwrap();
+            let e = at_start(&layout, &state, None).unwrap();
             assert_eq!(e.oom, Some("systemd"));
             let st = state.get();
             assert_eq!(st.attempt, None, "the mark is cleared");
@@ -491,7 +564,7 @@ mod tests {
         m.target = "t2".into();
         state.update(move |s| s.attempt = Some(m)).unwrap();
         write_exit_note(&layout, &note("watchdog")).unwrap();
-        at_start(&layout, &state).unwrap();
+        at_start(&layout, &state, None).unwrap();
         let k = state.get().killed.clone().unwrap();
         assert_eq!(
             (k.target.as_str(), k.kills, k.cause.as_str()),
@@ -499,7 +572,7 @@ mod tests {
         );
         // A kill while serving: recorded, nothing counted.
         write_exit_note(&layout, &note("oom-kill")).unwrap();
-        let e = at_start(&layout, &state).unwrap();
+        let e = at_start(&layout, &state, None).unwrap();
         assert_eq!((e.oom, e.attempt), (Some("systemd"), None));
         assert_eq!(state.get().oom_kill.clone().unwrap().during, None);
         assert_eq!(state.get().killed.clone().unwrap().kills, 1);
@@ -514,6 +587,7 @@ mod tests {
             code: "killed\n".into(),
             status: "KILL".into(),
             at: None,
+            version: "1.0.0".into(),
         };
         write_exit_note(&layout, &long).unwrap();
         let n = read_exit_note(&layout).unwrap();
@@ -521,20 +595,138 @@ mod tests {
         assert_eq!(n.code, "killed");
         std::fs::write(layout.exit_note(), b"not json").unwrap();
         assert_eq!(read_exit_note(&layout), None);
+        // A start removes even one it can't read: it would hold every later note back.
+        let state = StateStore::load(&layout.state_json()).unwrap();
+        at_start(&layout, &state, None).unwrap();
+        assert!(!layout.exit_note().exists());
+    }
+
+    #[test]
+    fn a_note_and_mark_another_release_outlived_are_set_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(d.path());
+        let state = StateStore::load(&layout.state_json()).unwrap();
+        let seed = |state: &StateStore| {
+            let m = mark("b", 5, None);
+            state.update(move |s| s.attempt = Some(m)).unwrap();
+            let n = ExitNote {
+                result: "oom-kill".into(),
+                version: "1.0.0".into(),
+                ..Default::default()
+            };
+            write_exit_note(&layout, &n).unwrap();
+        };
+        // 1.0.0 wrote them; 0.9.0 (rolled back to) ran with its listeners bound since.
+        seed(&state);
+        assert_eq!(
+            at_start(&layout, &state, Some("0.9.0")).unwrap(),
+            Ended::default()
+        );
+        let st = state.get();
+        assert_eq!(
+            (st.attempt.clone(), st.killed.clone(), st.oom_kill.clone()),
+            (None, None, None)
+        );
+        assert!(!layout.exit_note().exists(), "set aside for good");
+        // The release that wrote them ran last, or none did: they count.
+        for ran in [Some("1.0.0"), None] {
+            seed(&state);
+            let e = at_start(&layout, &state, ran).unwrap();
+            assert_eq!(e.oom, Some("systemd"), "{ran:?}");
+            assert!(e.attempt.is_some(), "{ran:?}");
+        }
     }
 
     #[test]
     fn targets_name_the_config_and_heads_not_the_object() {
-        let mut d = crate::desired::Desired::default();
-        d.bundles.insert("b".into(), "h1".into());
-        let a = target_key("cfg", &d);
-        assert_eq!(a, target_key("cfg", &d.clone()));
-        let mut d2 = d.clone();
-        d2.bundles.insert("b".into(), "h2".into());
-        assert_ne!(a, target_key("cfg", &d2));
-        let mut d3 = d.clone();
-        d3.verdict_sets.insert("b".into(), "h1".into());
-        assert_ne!(a, target_key("cfg", &d3));
-        assert_ne!(a, target_key("cfg2", &d));
+        use std::collections::BTreeMap;
+        let m = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
+            kv.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let a = target_key("cfg", &m(&[("b", "h1")]), &m(&[]));
+        assert_eq!(a, target_key("cfg", &m(&[("b", "h1")]), &m(&[])));
+        assert_ne!(a, target_key("cfg", &m(&[("b", "h2")]), &m(&[])));
+        assert_ne!(
+            a,
+            target_key("cfg", &m(&[]), &m(&[("b", "h1")])),
+            "a set isn't a bundle"
+        );
+        assert_ne!(a, target_key("cfg2", &m(&[("b", "h1")]), &m(&[])));
+        assert_ne!(
+            target_key("c", &m(&[("ab", "c")]), &m(&[])),
+            target_key("c", &m(&[("a", "bc")]), &m(&[])),
+            "names and heads stay apart"
+        );
+    }
+
+    #[test]
+    fn the_kernel_counts_never_override_what_systemd_says() {
+        let m = mark("b", 5, Some(0));
+        let grown = kernel("b", 6, Some(1));
+        for (result, why) in [("watchdog", cause::WATCHDOG), ("core-dump", cause::SIGNAL)] {
+            let e = classify(Some(&note(result)), Some(&m), &grown);
+            assert_eq!((e.oom, e.attempt.map(|a| a.1)), (None, Some(why)), "{result}");
+        }
+        let segv = ExitNote {
+            result: "signal".into(),
+            status: "SEGV".into(),
+            ..Default::default()
+        };
+        let e = classify(Some(&segv), Some(&m), &grown);
+        assert_eq!((e.oom, e.attempt.map(|a| a.1)), (None, Some(cause::SIGNAL)));
+        // A plain SIGKILL is how cgroup v1 reports an out-of-memory kill: the counts tell.
+        let kill = ExitNote {
+            result: "signal".into(),
+            status: "KILL".into(),
+            ..Default::default()
+        };
+        let e = classify(Some(&kill), Some(&m), &grown);
+        assert_eq!(
+            (e.oom, e.attempt.map(|a| a.1)),
+            (Some("cgroup"), Some(cause::OOM_KILL))
+        );
+    }
+
+    #[test]
+    fn a_failed_start_keeps_the_note_of_the_run_before() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(d.path());
+        assert!(note_exit(&layout, &note("oom-kill")).unwrap());
+        // A start that failed before reading it ends with its own result: the first stays.
+        assert!(!note_exit(&layout, &note("exit-code")).unwrap());
+        assert_eq!(read_exit_note(&layout).unwrap().result, "oom-kill");
+        let state = StateStore::load(&layout.state_json()).unwrap();
+        assert_eq!(at_start(&layout, &state, None).unwrap().oom, Some("systemd"));
+        assert!(
+            note_exit(&layout, &note("success")).unwrap(),
+            "read: the next is written"
+        );
+    }
+
+    #[test]
+    fn oom_killed_holds_for_an_hour_and_until_delivered() {
+        let o = |delivered| OomKill {
+            at: Timestamp::now(),
+            source: "systemd".into(),
+            during: None,
+            delivered,
+        };
+        let hour = OOM_HOLD;
+        let min = Duration::from_secs(60);
+        assert!(!oom_held(None, true, min));
+        assert!(oom_held(Some(&o(false)), true, min));
+        assert!(oom_held(Some(&o(false)), true, hour), "not delivered: held on");
+        assert!(
+            oom_held(Some(&o(false)), false, min),
+            "a later start holds it again"
+        );
+        assert!(oom_held(Some(&o(true)), true, min));
+        assert!(!oom_held(Some(&o(true)), true, hour));
+        assert!(
+            !oom_held(Some(&o(true)), false, min),
+            "delivered before this start"
+        );
     }
 }

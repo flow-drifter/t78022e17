@@ -1083,6 +1083,12 @@ impl BundleManager {
 
     /// A revert that stopped is pending (#153 §3.7): the edge serves a leftover of the failed
     /// attempt, not the object it last converged on.
+    /// What serves isn't a complete revision: a revert is pending, or a start from disk serves
+    /// heads other than its stored config's (#153 §3.7 Leftovers).
+    pub(crate) fn serving_leftover(&self) -> bool {
+        self.has_pending_revert() || self.disk_leftover.load(Relaxed)
+    }
+
     pub(crate) fn has_pending_revert(&self) -> bool {
         self.revert_pending
             .lock()
@@ -3585,7 +3591,8 @@ impl BundleManager {
         let cfg = self.revert_config(running);
         let budget = u64::from(cfg.memory.bundle_budget_mib).saturating_mul(1 << 20);
         let reserve = plan::batch::reserve(budget);
-        // The testkit's `step_by_step` undoes one publication at a time, as its attempts publish.
+        // A cautious activation (#56), or the testkit's `step_by_step`, undoes one publication at
+        // a time, as its attempts publish.
         let merge = !self.step_by_step();
         // After a publication undoing several didn't go through, the next undoes the last alone.
         let mut alone = false;

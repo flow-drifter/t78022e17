@@ -175,12 +175,9 @@ async fn session(
         at: tokio::time::Instant::now(),
         resend: t.interfaces_resend,
     };
-    send(
-        &mut sink,
-        &SessionMessage::Hello(Box::new(report::hello(edge))),
-        t.write,
-    )
-    .await?;
+    let hello = report::hello(edge);
+    let hello_conditions = hello.conditions.clone();
+    send(&mut sink, &SessionMessage::Hello(Box::new(hello)), t.write).await?;
 
     let welcome: Welcome = tokio::time::timeout(t.welcome, async {
         loop {
@@ -216,6 +213,8 @@ async fn session(
     {
         tracing::warn!("resetting starts: {}", crate::diag::cap_chain(&e));
     }
+    // Core raises condition alerts from a hello it took (#56: a kill for memory is delivered).
+    crate::oom::note_delivered(edge, &hello_conditions).await;
     // After every (re)connect: fetch the config object, and drain the spool now.
     edge.fetch_now.notify_one();
     edge.log_control.core_reachable();
@@ -247,11 +246,15 @@ async fn session(
             }
             _ = hb.tick() => {
                 let h = heartbeat(edge, helper_cpu, &mut interfaces_sent).await;
+                let conditions = h.conditions.clone();
                 send(&mut sink, &SessionMessage::Heartbeat(Box::new(h)), t.write).await?;
+                crate::oom::note_delivered(edge, &conditions).await;
             }
             _ = edge.heartbeat_now.notified() => {
                 let h = heartbeat(edge, helper_cpu, &mut interfaces_sent).await;
+                let conditions = h.conditions.clone();
                 send(&mut sink, &SessionMessage::Heartbeat(Box::new(h)), t.write).await?;
+                crate::oom::note_delivered(edge, &conditions).await;
             }
             _ = ping.tick() => {
                 if last_rx.elapsed() > t.ping * 3 {

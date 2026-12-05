@@ -146,8 +146,9 @@ pub fn batches(
 }
 
 /// Each step of `steps` from `from` its own batch, from `start` resident bytes: the
-/// publications of the step-by-step executor, a testkit tuning (`step_by_step`) the tests of
-/// single steps run with. A step whose undo doesn't fit `budget` has its `revert_headroom`, as
+/// publications of the step-by-step executor, which a cautious activation runs (an attempt on
+/// targets the edge didn't live through, #56), as do the tests of single steps (the testkit's
+/// `step_by_step`). A step whose undo doesn't fit `budget` has its `revert_headroom`, as
 /// in [`batches`].
 pub fn single(
     start: u64,
