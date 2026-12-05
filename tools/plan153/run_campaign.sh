@@ -5,12 +5,12 @@
 # `testkit` features/symbols before any test harnesses are compiled in `target-tests`.
 set -euo pipefail
 
-out_dir=$(mkdir -p "${1:?output directory}" && cd "$1" && pwd)
-# A run's results stand alone: never written over or beside another run's.
-if [[ -n $(ls -A "$out_dir") ]]; then
-  echo "ERROR: $out_dir isn't empty; give each run a directory of its own" >&2
-  exit 1
-fi
+# A run's results stand alone: the output directory must not exist yet, and the run claims it
+# with a plain mkdir, which only one run can win.
+out_arg=${1:?output directory, which must not exist yet}
+mkdir -p "$(dirname "$out_arg")"
+mkdir "$out_arg" || { echo "ERROR: $out_arg exists; give each run a directory of its own" >&2; exit 1; }
+out_dir=$(cd "$out_arg" && pwd)
 work_dir=$(mkdir -p "${2:?scratch directory}" && cd "$2" && pwd)
 repo=$(git rev-parse --show-toplevel)
 scripts="$repo/tools/plan153"
@@ -36,7 +36,7 @@ cp "$scripts/edge_heap_measure.rs" "$checkout/apps/picket-edge/tests/plan153_edg
   # so dev-dependency `testkit` features can NEVER contaminate it.
   CARGO_TARGET_DIR="$work_dir/target-prod" \
     cargo build --release --locked --message-format=json -p picket-edge --bin picket-edge \
-    > "$work_dir/prod_build.jsonl"
+    > "$scratch/prod_build.jsonl"
 )
 
 python3 -c '
@@ -60,7 +60,7 @@ for line in open(sys.argv[1]):
 if not found_bin:
     raise SystemExit("ERROR: picket-edge binary artifact not found in prod_build.jsonl")
 print("Verified prod features (zero testkit):", json.dumps(picket_features, sort_keys=True))
-' "$work_dir/prod_build.jsonl" | tee "$work_dir/prod_features.txt"
+' "$scratch/prod_build.jsonl" | tee "$scratch/prod_features.txt"
 
 EDGE_BIN="$scratch/picket-edge-prod"
 cp "$work_dir/target-prod/release/picket-edge" "$EDGE_BIN"
@@ -72,11 +72,11 @@ chmod 755 "$EDGE_BIN"
 # was readable (a known symbol is there) before trusting the absence of a testkit one.
 command -v nm >/dev/null || { echo "ERROR: nm is needed to check the production binary" >&2; exit 1; }
 nm -C "$EDGE_BIN" > "$scratch/edge.syms"
-grep -q "picket_edge" "$work_dir/edge.syms" || {
+grep -q "picket_edge" "$scratch/edge.syms" || {
   echo "ERROR: no picket_edge symbol in $EDGE_BIN's table; can't vouch for it" >&2
   exit 1
 }
-if grep -Eq 'testkit|PublicationObserver' "$work_dir/edge.syms"; then
+if grep -Eq 'testkit|PublicationObserver' "$scratch/edge.syms"; then
   echo "ERROR: a testkit symbol is in $EDGE_BIN" >&2
   exit 1
 fi
@@ -91,7 +91,7 @@ echo "Verified clean production picket-edge sha256=$EDGE_PROD_SHA256"
     cargo build --release --locked -p picket-bundle --features delta-bench --example plan153_bundle_measure
   CARGO_TARGET_DIR="$work_dir/target-tests" \
     cargo test --release --locked --no-run --message-format=json -p picket-edge \
-      --test plan153_edge_live --test plan153_edge_heap > "$work_dir/test_bins.jsonl"
+      --test plan153_edge_live --test plan153_edge_heap > "$scratch/test_bins.jsonl"
 )
 
 BUNDLE_BIN="$work_dir/target-tests/release/examples/plan153_bundle_measure"
@@ -102,7 +102,7 @@ for line in open(sys.argv[1]):
     if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "plan153_edge_live" and m.get("executable"):
         print(m["executable"])
         break
-' "$work_dir/test_bins.jsonl")
+' "$scratch/test_bins.jsonl")
 HEAP_BIN=$(python3 -c '
 import json, sys
 for line in open(sys.argv[1]):
@@ -110,7 +110,7 @@ for line in open(sys.argv[1]):
     if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "plan153_edge_heap" and m.get("executable"):
         print(m["executable"])
         break
-' "$work_dir/test_bins.jsonl")
+' "$scratch/test_bins.jsonl")
 for bin in "$BUNDLE_BIN" "$EDGE_BIN" "$LIVE_BIN" "$HEAP_BIN"; do
   [[ -x "$bin" ]] || { echo "ERROR: no executable at '$bin'" >&2; exit 1; }
 done
@@ -122,7 +122,7 @@ echo "=== Machine metadata (nodename-free) ==="
   echo "uname=$(uname -s -r -m -o)"
   echo "rustc=$(rustc --version)"
   echo "edge_prod_sha256=$EDGE_PROD_SHA256"
-  echo "edge_prod_features=$(cat "$work_dir/prod_features.txt")"
+  echo "edge_prod_features=$(cat "$scratch/prod_features.txt")"
   grep -m1 -E 'model name|Model' /proc/cpuinfo || true
   # aarch64's /proc/cpuinfo names no model; lscpu reads it from the vendor and part ids.
   lscpu 2>/dev/null | grep -E '^(Model name|Vendor ID|Architecture):' || true

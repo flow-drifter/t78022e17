@@ -12,13 +12,13 @@
 set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
-out_dir=$(mkdir -p "${2:?output directory}" && cd "$2" && pwd)
-# A run's results stand alone: never written over or beside another run's, the hosted
-# campaign's included (summarise.py reads only directories holding a machine.txt).
-if [[ -n $(ls -A "$out_dir") ]]; then
-  echo "ERROR: $out_dir isn't empty; give each run a directory of its own" >&2
-  exit 1
-fi
+# A run's results stand alone, apart from every other run's, the hosted campaign's included
+# (summarise.py reads only directories holding a machine.txt): the output directory must not
+# exist yet, and the run claims it with a plain mkdir, which only one run can win.
+out_arg=${2:?output directory, which must not exist yet}
+mkdir -p "$(dirname "$out_arg")"
+mkdir "$out_arg" || { echo "ERROR: $out_arg exists; give each run a directory of its own" >&2; exit 1; }
+out_dir=$(cd "$out_arg" && pwd)
 block_dev=${3:-nvme0n1}
 
 export PLAN153_FEEDS="$work_dir/feeds"
