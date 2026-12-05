@@ -2,14 +2,16 @@
 // (apps/picket-edge/src/dns/profiles.rs `Chooser::choose`): the client entry that lists the
 // device's MAC, if its profile admits the device; then the entries whose source ranges hold the
 // address, the most specific range first; then the default profile. A profile that does not
-// exist, or does not admit the device (`admitted_sources`), is passed over at each step.
+// exist, or does not admit the device (`admitted_sources`, its networks' entries and client
+// entries as core expands them for the edge), is passed over at each step.
 //
 // A record holds the source address and the name the edge logged for the device: the name of the
 // client entry that named it (the MAC entry before a range entry), else its MAC, else nothing. It
 // does not hold the MAC of a device an entry named. So the MAC entry is found by that name.
 import { normalizeMac } from "@/components/patterns/inputs";
-import type { ClientDef, ProfileDef } from "@/api/types";
+import type { ClientDef, NetworkDef, ProfileDef, SourceRef } from "@/api/types";
 import { inRange } from "@/features/devices/protection";
+import { EVERYONE, expandSources } from "@/features/networks/model";
 
 export type PassedOver = { entry: string; why: "no_profile" | "profile_missing" | "not_admitted"; profile?: string };
 
@@ -40,13 +42,15 @@ function holding(entry: Pick<ClientDef, "source_ips">, address: string): string 
   return ranges.length ? ranges.reduce((best, r) => (prefixLength(r) > prefixLength(best) ? r : best)) : null;
 }
 
-const DEFAULT_SOURCES = ["0.0.0.0/0", "::/0"];
+const DEFAULT_SOURCES: SourceRef[] = [{ network: EVERYONE }];
 
 export function chooseProfile(
   source: { /** The record's `device`: a client entry's name, a MAC, or nothing. */ device: string | null | undefined; /** The record's source address. */ address: string },
   clients: ClientDef[],
   profiles: ProfileDef[],
   defaultProfile: string | null | undefined,
+  /** The networks a profile's admitted sources name: they are expanded as core expands them for the edge. */
+  networks: NetworkDef[],
 ): ProfileChoice {
   const { address } = source;
   const loggedMac = source.device ? normalizeMac(source.device) : null;
@@ -60,7 +64,7 @@ export function chooseProfile(
   /** Whether a profile admits the device: an address range, a MAC, or a client entry's MACs and ranges. */
   const admits = (p: ProfileDef): boolean | "depends_on_mac" => {
     let depends = false;
-    for (const s of p.admitted_sources ?? DEFAULT_SOURCES) {
+    for (const s of expandSources(p.admitted_sources ?? DEFAULT_SOURCES, networks, clients)) {
       if (inRange(address, s)) return true;
       const mac = normalizeMac(s);
       const admitted = mac ? [mac] : (clients.find((c) => c.name === s)?.macs ?? []).map((m) => normalizeMac(m)).filter((m): m is string => !!m);

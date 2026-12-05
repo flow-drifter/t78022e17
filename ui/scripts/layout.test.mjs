@@ -35,6 +35,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/forward-zones/$zoneId": "/forward-zones/layout-zone",
     "/listeners/$listenerId": "/listeners/lan-dns",
     "/lookup-providers/$providerId": "/lookup-providers/q9",
+    "/networks/$networkId": "/networks/home-lan",
     "/profiles/$profileId": "/profiles/kids",
     "/profiles/$profileId/devices": "/profiles/kids/devices",
     "/profiles/$profileId/trials/$bundleId": "/profiles/default/trials/block-social-trial",

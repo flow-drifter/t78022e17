@@ -116,9 +116,8 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
     expect(problems({ "web.addresses": ["192.168.1.10", "fd00::10"] })).toEqual({});
     expect(problems({ "web.addresses": ["192.168.1.0/24"] })["web.addresses"]).toBe("Every entry must be one IP address, written out; a range is not accepted here. Not an address: 192.168.1.0/24.");
     for (const a of ["0.0.0.0", "255.255.255.255", "224.0.0.1", "::", "ff02::1"]) expect(problems({ "web.addresses": [a] })["web.addresses"], a).toMatch(/Not an address a server is reached at/);
-    // Where core takes ranges, so does the page.
-    expect(problems({ "web.allow_cidrs": ["192.168.1.0/24", "fd00::/8", "10.0.0.1"] })).toEqual({});
-    expect(problems({ "web.allow_cidrs": ["not-an-address"] })).toHaveProperty(["web.allow_cidrs"]);
+    // The allow lists name networks: what a network holds is checked on the network, and core refuses a name of nothing.
+    expect(problems({ "web.allow_networks": [{ network: "private" }, { network: "home" }] })).toEqual({});
   });
 
   it("takes only addresses, not ranges, as the cross-check's block page addresses (a list of `IpAddr`)", () => {

@@ -2507,6 +2507,14 @@
   "items": [],
   "next_cursor": null
  },
+ "/networks": {
+  "items": [
+   {"entries": ["0.0.0.0/0", "::/0"], "id": "everyone", "name": "Everyone", "system": true},
+   {"entries": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10"], "id": "private", "name": "Private networks", "system": true},
+   {"entries": ["127.0.0.0/8", "::1/128"], "id": "this-machine", "name": "This machine", "system": true}
+  ],
+  "next_cursor": null
+ },
  "/profiles": {
   "items": [
    {
@@ -2516,10 +2524,7 @@
     "allow": [
      "allow-common"
     ],
-    "admitted_sources": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "admitted_sources": [{"network": "everyone"}],
     "block": [
      "block-common"
     ],
@@ -2610,10 +2615,7 @@
   "allow": [
    "allow-common"
   ],
-  "admitted_sources": [
-   "0.0.0.0/0",
-   "::/0"
-  ],
+  "admitted_sources": [{"network": "everyone"}],
   "block": [
    "block-common"
   ],
@@ -2727,17 +2729,14 @@
     ]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "lookups": {
     "verdict_delta_s": 300
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "resolver": "system",
    "retention": {
@@ -2756,10 +2755,7 @@
     "safety_findings": "3d"
    },
    "web": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "cert_file": null,
     "http_port": null,
     "key_file": null,

@@ -6,6 +6,32 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Networks: shared address sets — part of #11 (decision record 0220, "Networks")
+
+A profile's admitted sources, an edge's firewall lists and Settings' allow lists name networks
+(and, for admitted sources, client entries) instead of holding addresses; the settings keys are
+`web.allow_networks`, `lists.allow_networks` and `metrics.allow_networks`. The fixtures
+(`test/fixtures/core.json`, `w5.json`) were changed by hand to core's new shapes (stored profiles,
+settings and the export; edges' rendered configs keep the expanded strings), and `core.json`
+gains `/networks` with core's built-in networks.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/edges/edges.test.tsx` › an edge's settings, checked before saving › accepts the captured edge and names each range core checks | The firewall lists name networks: the address check moved to the network's own form, and a list of references passes |
+| `features/settings/model.test.ts` › takes only IP addresses written out as this server's extra addresses, not ranges | The allow lists name networks; their ranges are checked on the network |
+| `features/profiles/model.test.ts` › fills in core's defaults, and sends back the saved profile's own keys | The default admitted sources are `[{network: "everyone"}]` |
+| `lib/provenance.test.ts` › reads a field's stated default… › gives a copy each time… › refuses a path that names no field… | The default and the comparison are of references |
+| `lib/schema.test.ts` › fills a new profile from the schema's defaults | The default admitted sources are `[{network: "everyone"}]` |
+| `features/queries/context.test.tsx` › the profile the client list gives a source, in the edge's order (unit) | `chooseProfile` takes the networks and expands a profile's references as core does; the test's profiles hold their ranges as a network of their own |
+
+Added: `features/networks/networks.test.tsx` › networks (unit): expanding references as core does,
+the summaries, what uses a network; › the Networks page: the built-in networks marked, entries in
+brief, Used by; a built-in network read-only; making a network with MAC addresses in core's form
+and its problems before a save; a network in use not deleted; › the network picker: chips,
+"Everyone" by default, the dialog's groups and search, toggling, saving references; a new network
+made in place and chosen; an empty metrics list reads that the export is off. `scripts/layout.test.mjs`
+covers `/networks`, `/networks/home-lan` and `/new/network`.
+
 ## Shared upstream groups and lookup providers' live defaults — #11, #12 (decision record 0220)
 
 Core's resolver, the cross-check and a `dns` lookup provider's servers name shared upstream

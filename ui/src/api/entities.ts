@@ -8,6 +8,7 @@ import type {
   ForwardZoneDef,
   ListenerDef,
   LookupProviderDef,
+  NetworkDef,
   Outcome,
   Page,
   ProfileDef,
@@ -21,6 +22,7 @@ export interface EntityTypes {
   listeners: ListenerDef;
   profiles: ProfileDef;
   proxies: ProxyDef;
+  networks: NetworkDef;
   upstreams: UpstreamDef;
   "upstream-groups": UpstreamGroupDef;
   "forward-zones": ForwardZoneDef;
@@ -38,6 +40,7 @@ export const ENTITY_SCHEMA: Record<EntityKind, string> = {
   listeners: "ListenerDef",
   profiles: "ProfileDef",
   proxies: "ProxyDef",
+  networks: "NetworkDef",
   upstreams: "UpstreamDef",
   "upstream-groups": "UpstreamGroupDef",
   "forward-zones": "ForwardZoneDef",
@@ -52,6 +55,7 @@ export const ENTITY_LABEL: Record<EntityKind, string> = {
   listeners: "listener",
   profiles: "profile",
   proxies: "proxy",
+  networks: "network",
   upstreams: "upstream",
   "upstream-groups": "upstream group",
   "forward-zones": "forward zone",

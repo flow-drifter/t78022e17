@@ -44,14 +44,21 @@ function Problems({ id, what, items }: { id: string; what: string; items: string
 
 const describedBy = (control: Partial<ControlProps>, extra: string | false) => [control["aria-describedby"], extra].filter(Boolean).join(" ") || undefined;
 
-/** A list of addresses and address ranges (CIDR). Entries that are neither are named under the input. */
-export function AddressListInput({ value, onChange, disabled, placeholder = "192.168.1.20 or 192.168.1.0/24", ...control }: { value: string[]; onChange: (v: string[]) => void; disabled?: boolean; placeholder?: string } & Partial<ControlProps>) {
+/** A MAC address as core reads one: six pairs of hex digits joined by `:` or `-`. */
+const isMac = (text: string) => /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i.test(text.trim());
+
+/**
+ * A list of addresses and address ranges (CIDR). Entries that are neither are named under the
+ * input. With `macs`, MAC addresses are taken too, stored in core's form (a network's entries).
+ */
+export function AddressListInput({ value, onChange, disabled, macs = false, placeholder = macs ? "192.168.1.0/24, 192.168.1.20 or aa:bb:cc:dd:ee:ff" : "192.168.1.20 or 192.168.1.0/24", ...control }: { value: string[]; onChange: (v: string[]) => void; disabled?: boolean; macs?: boolean; placeholder?: string } & Partial<ControlProps>) {
   const own = React.useId();
-  const bad = value.filter((v) => !isAddressOrRange(v));
+  const bad = value.filter((v) => !isAddressOrRange(v) && !(macs && isMac(v)));
+  const change = macs ? (v: string[]) => onChange([...new Set(v.map((x) => (isMac(x) ? (normalizeMac(x) ?? x) : x)))]) : onChange;
   return (
     <div className="space-y-1.5">
-      <TagInput id={control.id} value={value} onChange={onChange} disabled={disabled} placeholder={placeholder} invalid={bad.length > 0 || control["aria-invalid"]} aria-describedby={describedBy(control, bad.length > 0 && own)} />
-      <Problems id={own} what="Not an address or an address range" items={bad} />
+      <TagInput id={control.id} value={value} onChange={change} disabled={disabled} placeholder={placeholder} invalid={bad.length > 0 || control["aria-invalid"]} aria-describedby={describedBy(control, bad.length > 0 && own)} />
+      <Problems id={own} what={macs ? "Not an address, an address range or a MAC address" : "Not an address or an address range"} items={bad} />
     </div>
   );
 }

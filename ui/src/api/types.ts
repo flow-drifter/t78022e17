@@ -46,6 +46,12 @@ export type PendingEdge = S["PendingEdge"];
 export type PresetView = S["PresetView"];
 export type PresetPending = S["Pending"];
 export type ProxyDef = S["ProxyDef"];
+/** A named set of address ranges and MAC addresses (decision record 0220, "Networks"); `system`: built in, read-only. */
+export type NetworkDef = S["NetworkDef"];
+/** One entry of a list of networks and client entries: `{network}` or `{client}`. */
+export type SourceRef = S["SourceRef"];
+/** One entry of a list of networks only: `{network}`. */
+export type NetworkRef = S["NetworkRef"];
 export type ProfileDef = S["ProfileDef"];
 export type ProviderCheckView = S["ProviderCheckView"];
 export type ProviderFile = S["ProviderFile"];

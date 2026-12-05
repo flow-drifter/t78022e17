@@ -31,7 +31,7 @@ const MOVED = new Map<string, "/lan-ca" | "/secrets" | "/history">([
 const OWN_TABS: readonly SettingsTab[] = ["password", "export"];
 
 /** Changes to these can cut this browser off from the page: the save asks first. */
-const LOCK_OUT_KEYS = ["web.names", "web.addresses", "web.tls", "web.cert_file", "web.key_file", "web.port", "web.allow_cidrs"];
+const LOCK_OUT_KEYS = ["web.names", "web.addresses", "web.tls", "web.cert_file", "web.key_file", "web.port", "web.allow_networks"];
 
 function useSettingsTab(): { tab: SettingsTab; moved: "/lan-ca" | "/secrets" | "/history" | null } {
   const search: { tab?: unknown } = useSearch({ strict: false });
