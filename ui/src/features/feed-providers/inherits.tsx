@@ -94,7 +94,7 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
         </Button>
       )}
       {draftPreset && (
-        <Button type="button" variant="outline" size="sm" disabled={pending} title={pending ? "Reading what the chosen preset gives…" : undefined} onClick={() => setOpen("remove")}>
+        <Button type="button" variant="outline" size="sm" disabled={pending} title={pending ? "Core has not said yet what the chosen preset gives" : undefined} onClick={() => setOpen("remove")}>
           <XIcon /> Remove preset
         </Button>
       )}

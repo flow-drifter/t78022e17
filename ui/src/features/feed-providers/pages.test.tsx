@@ -18,6 +18,7 @@ import type { Alert, BundleDef, FeedDef, FeedProviderDef, ProviderStatus } from 
 import type { ResolvedView } from "@/api/types";
 import { EXCLUDE_CAP, checksPerHour, excludeFiles, globEscape, pendingByProvider, pendingReview, providerState, skippedFiles } from "./data";
 import { keptOnRemove } from "./inherits";
+import { providerIntentView } from "@/test/feed-core";
 import { withoutUnset } from "./settings";
 
 afterEach(() => clearFollows());
@@ -399,6 +400,37 @@ describe("a provider's live defaults (#70)", () => {
     expect(body.preset).toBeNull();
     expect(body.config).toEqual({ owner: "hagezi", repo: "dns-blocklists", branch: "main" });
     expect(body).not.toHaveProperty("trigger");
+  });
+
+  it("does not remove a preset chosen in the draft before core says what it gives, nor when core cannot say", async () => {
+    for (const fails of [false, true]) {
+      const user = userEvent.setup();
+      // Core answers the dialog's previews, then holds (or refuses) the page's read of the draft.
+      let hold = false;
+      const draft: Route = {
+        method: "POST",
+        path: "/download-modules/github/resolve",
+        refuses: true,
+        body: (c: Call) => {
+          if (!hold) return providerIntentView({ ...(c.body as Rec), module: "github" });
+          return fails ? reply(503, { error: { code: "busy", message: "try again" } }) : new Promise(() => {});
+        },
+      };
+      const { providers } = core({ extra: [draft] });
+      providers.elsewhere("hagezi", (p) => ({ ...p, preset: { id: "hagezi" } }));
+      const app = renderApp("/feed-providers/hagezi?tab=settings");
+      const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
+      const panel = within(form).getByRole("region", { name: "Inherits from" });
+      await user.click(await within(panel).findByRole("button", { name: "Change preset…" }, T));
+      const change = within(await screen.findByRole("dialog", { name: "Change preset" }, T));
+      await user.click(change.getByRole("radio", { name: /OISD big/ }));
+      await waitFor(() => expect(change.getByRole("button", { name: "Use this preset" })).toBeEnabled(), T);
+      hold = true;
+      await user.click(change.getByRole("button", { name: "Use this preset" }));
+      // What the chosen preset gives isn't known: nothing can be kept from it yet.
+      await waitFor(() => expect(within(panel).getByRole("button", { name: "Remove preset" })).toBeDisabled(), T);
+      app.unmount();
+    }
   });
 
   it("sets the trigger here as one value, and Reset gives it back to the default", async () => {
