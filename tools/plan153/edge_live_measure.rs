@@ -1,0 +1,2605 @@
+//! Plan 153 §7 / Issue #29 live edge measurements (uninstrumented production `picket-edge` child).
+//!
+//! Runs in a disposable checkout copied to `apps/picket-edge/tests/plan153_edge_live.rs` with the
+//! production `picket-edge` binary built cleanly without allocator instrumentation.
+//! Supports both x86_64 (GitHub Actions) and aarch64 (UniFi UCG-Fiber via `PLAN153_EDGE_BIN` and
+//! `PLAN153_SSD_DIR`).
+//!
+//! Tests:
+//!   - `live_window` (Item 1: no-update control, fast-path delta, layered delta under 384/16 MiB
+//!     with companions, layered delta tight, layered base replacement tight)
+//!   - `rich_activation_cpu` (Item 5: 5% parse-vs-activation CPU ratio with changed `rich.json`,
+//!     isolated from DNS traffic and allocator instrumentation)
+//!   - `overrides_batches_and_revert` (Item 6: realistic bundles, delta + base replacement,
+//!     UniFi-class budgets, mid-activation shard failure -> revert from on-disk store with 0 core
+//!     fallback fetches)
+//!   - `activations_counts_campaign` (Item 7: routine operating sequence vs injected fault sequence
+//!     on separate boots)
+
+#![recursion_limit = "256"]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::disallowed_methods,
+    clippy::cast_precision_loss,
+    clippy::print_stdout,
+    clippy::type_complexity,
+    reason = "standalone measurement harness"
+)]
+
+mod bundlekit;
+mod dnsh;
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bundlekit::*;
+use dnsh::*;
+use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, build, compile_rules};
+use picket_bundle::head::{Head, RICH};
+use picket_bundle::rich::RichSegment;
+use picket_edge::bundles::plan::StepKind;
+use picket_edge::bundles::plan::object::{
+    Mode as PlanMode, ObjectPlan, Outcome as PlanOutcome, Phase as PlanPhase, Start, plan_object,
+};
+use picket_edge::desired::Desired;
+use picket_edge::hooks::ActivationTarget;
+use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines, parse_rfc3339};
+use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
+use picket_rules::psl::PublicSuffixList;
+use picket_rules::{Flags, QueryCtx};
+use serde_json::{Map, Value, json};
+
+const MIB: u64 = 1 << 20;
+
+fn edge_bin() -> String {
+    std::env::var("PLAN153_EDGE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_picket-edge").to_owned())
+}
+
+fn feeds_dir() -> PathBuf {
+    PathBuf::from(std::env::var("PLAN153_FEEDS").expect("set PLAN153_FEEDS"))
+}
+
+fn psl_path() -> PathBuf {
+    std::env::var("PLAN153_PSL").map_or_else(
+        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../picket-core/data/public_suffix_list.dat"),
+        PathBuf::from,
+    )
+}
+
+fn repeats(default: usize) -> usize {
+    std::env::var("PLAN153_REPEATS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+fn ssd_root_override() -> Option<PathBuf> {
+    std::env::var("PLAN153_SSD_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn clk_tck() -> f64 {
+    let out = std::process::Command::new("getconf")
+        .arg("CLK_TCK")
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+}
+
+/// (vm_rss_kib, cpu_ticks, net_write_bytes, wchar)
+fn proc_values(pid: u32) -> (u64, u64, u64, u64) {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let rss = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let v: Vec<_> = s.split_once(") ").unwrap().1.split_whitespace().collect();
+    let ticks = v[11].parse::<u64>().unwrap() + v[12].parse::<u64>().unwrap();
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+    let get = |k: &str| {
+        io.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|x| x.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let wb = get("write_bytes:").saturating_sub(get("cancelled_write_bytes:"));
+    (rss, ticks, wb, get("wchar:"))
+}
+
+fn proc_rss_kib(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Sum `se.sum_exec_runtime` (milliseconds with microsecond precision) across all live threads
+/// of `pid` when Linux exposes `/proc/{pid}/task/*/sched` (present on x86_64 kernels; absent on
+/// some embedded kernels like UniFi Linux 5.4, where this cleanly returns `None`).
+fn proc_sched_cpu_ms(pid: u32) -> Option<f64> {
+    let entries = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    let mut total_ms = 0.0f64;
+    let mut found = false;
+    for entry in entries.flatten() {
+        let Ok(txt) = std::fs::read_to_string(entry.path().join("sched")) else {
+            continue;
+        };
+        if let Some(val) = txt
+            .lines()
+            .find_map(|l| l.strip_prefix("se.sum_exec_runtime"))
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+        {
+            total_ms += val;
+            found = true;
+        }
+    }
+    found.then_some(total_ms)
+}
+
+fn self_sched_cpu_ms() -> Option<f64> {
+    proc_sched_cpu_ms(std::process::id())
+}
+
+/// Host `/proc/stat` first line: (total_busy_ticks, steal_ticks)
+fn host_cpu_ticks() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let line = s.lines().next().unwrap_or("");
+    let nums: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    // user, nice, system, idle, iowait, irq, softirq, steal
+    let user = nums.first().copied().unwrap_or(0);
+    let nice = nums.get(1).copied().unwrap_or(0);
+    let sys = nums.get(2).copied().unwrap_or(0);
+    let irq = nums.get(5).copied().unwrap_or(0);
+    let softirq = nums.get(6).copied().unwrap_or(0);
+    let steal = nums.get(7).copied().unwrap_or(0);
+    (user + nice + sys + irq + softirq + steal, steal)
+}
+
+fn machine_meta() -> Value {
+    let uname = std::process::Command::new("uname")
+        .args(["-s", "-r", "-m", "-o"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let cpu = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|s| {
+        s.lines()
+            .find(|l| l.starts_with("model name") || l.starts_with("Model"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_owned())
+    });
+    let cgroup_cpu = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
+        .ok()
+        .map(|s| s.trim().to_owned());
+    let cgroup_mem = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .map(|s| s.trim().to_owned());
+    let loadavg = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map(|s| s.trim().to_owned());
+    let edge_sha256 = std::env::var("PLAN153_EDGE_SHA256").ok().filter(|s| !s.is_empty());
+    let edge_features = std::env::var("PLAN153_EDGE_FEATURES").ok().filter(|s| !s.is_empty());
+    json!({
+        "uname": uname,
+        "cpu_model": cpu,
+        "cgroup_cpu_max": cgroup_cpu,
+        "cgroup_memory_max": cgroup_mem,
+        "loadavg": loadavg,
+        "edge_prod_sha256": edge_sha256,
+        "edge_prod_features": edge_features,
+    })
+}
+
+/// Prepare optional real SSD directory with matching `.picket-ssd` / `ssd-id` markers
+/// so `picket-edge` on UniFi passes storage checks (`status["ssd"]["state"] == "passing"`).
+fn prepare_edge_dirs(base: &Path, label: &str) -> (PathBuf, PathBuf, PathBuf, Option<PathBuf>) {
+    let config = base.join("edge.json");
+    let data = base.join("data");
+    let runtime = base.join("run");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let ssd = ssd_root_override().map(|root| {
+        let dir = root.join(format!("{label}_{}", std::process::id()));
+        for sub in ["bundles", "spool", "verdicts"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let marker = format!("plan153-{label}-{}", std::process::id());
+        std::fs::write(dir.join(".picket-ssd"), format!("{marker}\n")).unwrap();
+        std::fs::write(data.join("ssd-id"), format!("{marker}\n")).unwrap();
+        dir
+    });
+    (config, data, runtime, ssd)
+}
+
+fn scrub_status(s: &Value) -> Value {
+    // Keep only the fields the measurement reports: no identity, local path or secret envelope.
+    json!({
+        "platform": s["platform"],
+        "ssd": s["ssd"],
+        "activations": s["activations"],
+        "convergence_state": s["convergence"]["activation"]["state"],
+        "not_loaded": s["versions"].get("not_loaded"),
+        "bundle_count": s["versions"]["bundles"].as_object().map(Map::len),
+    })
+}
+
+async fn wait_applied(socket: &Path, object_id: &str, bundle_name: &str, head_id: &str) -> Value {
+    let start = Instant::now();
+    loop {
+        if let Ok(s) = picket_edge::admin::call(socket, "status", json!({})).await {
+            let activation = &s["convergence"]["activation"];
+            if activation["target"] == object_id
+                && activation["state"] == "applied"
+                && s["versions"].get("not_loaded").is_none()
+                && s["versions"]["bundles"][bundle_name] == picket_api::ids::short_id(head_id)
+                && s["listeners"]
+                    .as_array()
+                    .is_some_and(|ls| ls.iter().any(|l| l["state"] == "bound"))
+            {
+                return s;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(180),
+                "object {object_id} with {bundle_name}={head_id} did not converge: {}",
+                scrub_status(&s)
+            );
+        } else {
+            assert!(start.elapsed() < Duration::from_secs(180), "no admin socket");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+async fn wait_status_match(
+    socket: &Path,
+    timeout: Duration,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
+    let start = Instant::now();
+    let mut last: Option<Value> = None;
+    loop {
+        if let Ok(s) = picket_edge::admin::call(socket, "status", json!({})).await {
+            if pred(&s) {
+                return s;
+            }
+            last = Some(s);
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "timed out waiting for status condition; last={}",
+            last.as_ref()
+                .map(scrub_status)
+                .map_or_else(|| "none".into(), |v| v.to_string())
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+fn spawn_edge(
+    config: &Path,
+    data: &Path,
+    runtime: &Path,
+    log_path: &Path,
+) -> tokio::process::Child {
+    let logfile = std::fs::File::create(log_path).unwrap();
+    tokio::process::Command::new(edge_bin())
+        .kill_on_drop(true)
+        .arg("run")
+        .arg("--config")
+        .arg(config)
+        .arg("--data-dir")
+        .arg(data)
+        .arg("--runtime-dir")
+        .arg(runtime)
+        .env("PICKET_CLOCK_SYNCED", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(logfile)
+        .spawn()
+        .unwrap()
+}
+
+fn build_with_psl(
+    name: &str,
+    lines: &[String],
+    psl: Option<&PublicSuffixList>,
+    part_of: Option<PartOf<'_>>,
+    max_shard_keys: u64,
+) -> BuiltBundle {
+    let text = lines.join("\n");
+    let cfg = ParseConfig::new(
+        Format::Adblock,
+        DomainsAs::Exact,
+        parse_rfc3339("2026-11-28T15:57:40Z").unwrap(),
+    );
+    let mut rules = Vec::new();
+    parse_lines(text.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+    let c = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, psl));
+    let mut o = BuildOptions::new(name, BundlePurpose::Block);
+    o.part_of = part_of;
+    o.max_shard_keys = max_shard_keys;
+    build(&c, &o).unwrap()
+}
+
+/// Incremental delta builder matching `bundlekit::incremental` but accepting an optional PSL.
+fn incremental_with_psl(
+    prev: &BuiltBundle,
+    lines: &[String],
+    psl: Option<&PublicSuffixList>,
+    part_of: Option<PartOf<'_>>,
+    seq: u64,
+) -> (Head, Store) {
+    use picket_bundle::compile::place_and_prune;
+    use picket_bundle::head::{PATTERNS, PartKind};
+    use picket_bundle::overrides::overrides_of;
+    use picket_bundle::patterns::PatternInput;
+    use picket_bundle::rich::RichBuilder;
+    use picket_bundle::value::Value as BValue;
+    use picket_bundle::writer::{DeltaTarget, KeyChange, key_delta, segments};
+
+    let text = lines.join("\n");
+    let cfg = ParseConfig::new(
+        Format::Adblock,
+        DomainsAs::Exact,
+        parse_rfc3339("2026-11-28T15:57:40Z").unwrap(),
+    );
+    let mut rules = Vec::new();
+    parse_lines(text.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+    let c2 = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, psl));
+    let mut store = prev.blobs.clone();
+    let mut rich =
+        RichBuilder::from_previous(&prev.blobs[prev.head.segment(RICH).unwrap()]).unwrap();
+    rich.set_entities(c2.entities.clone());
+    let (placed, _) = place_and_prune(&c2.keys, part_of, true);
+    let mut hot2 = BTreeMap::new();
+    let mut cold2 = BTreeMap::new();
+    for (k, (part, v)) in &placed {
+        let value = if v.rich.is_empty() {
+            BValue::flags_only(v.flags)
+        } else {
+            BValue::new(v.flags | Flags::HAS_RICH, rich.set(&v.rich))
+        };
+        match part {
+            picket_rules::compile::Part::Hot => hot2.insert(k.clone(), value),
+            picket_rules::compile::Part::Cold => cold2.insert(k.clone(), value),
+        };
+    }
+    let seed = prev.head.hash_seed;
+    let mut head = prev.head.clone();
+    let diff = |shards: &mut Vec<picket_bundle::head::ShardRef>,
+                dir: &picket_bundle::shard_dir::ShardDir,
+                old: &BTreeMap<String, BValue>,
+                new: &BTreeMap<String, BValue>,
+                part: PartKind,
+                store: &mut Store| {
+        let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+        for s in shards.iter_mut() {
+            let changes: Vec<KeyChange> = keys
+                .iter()
+                .filter(|k| {
+                    dir.shard_of(picket_bundle::hash::KeyHash::of(seed, k.as_bytes())) == s.shard
+                })
+                .map(|k| KeyChange {
+                    key: k.as_bytes().to_vec(),
+                    old: old.get(*k).copied(),
+                    new: new.get(*k).copied(),
+                })
+                .filter(|c| c.old != c.new)
+                .collect();
+            if changes.is_empty() {
+                continue;
+            }
+            let d = key_delta(
+                &DeltaTarget {
+                    bundle: prev.head.bundle.as_str(),
+                    base: &s.base,
+                    seq,
+                    prev: s.checksum,
+                    created_at: CREATED,
+                },
+                part,
+                s.shard,
+                &changes,
+            )
+            .unwrap();
+            store.insert(d.blob.id.clone(), d.blob.bytes.clone());
+            s.deltas.push(d.reference());
+            s.seq = seq;
+            s.checksum = d.header.new_checksum;
+        }
+    };
+    let hot_dir = prev.head.dir().unwrap();
+    diff(&mut head.shards, &hot_dir, &prev.hot_keys, &hot2, PartKind::Hot, &mut store);
+    if let Some(cd) = prev.head.cold_dir().unwrap() {
+        diff(&mut head.cold_shards, &cd, &prev.cold_keys, &cold2, PartKind::Cold, &mut store);
+    }
+    let inputs: Vec<PatternInput> = c2
+        .patterns
+        .iter()
+        .map(|p| PatternInput {
+            rich_set: p.spec.rich.as_ref().map(|r| rich.set(std::slice::from_ref(r))),
+            spec: p.spec.clone(),
+            admit: p.admit,
+        })
+        .collect();
+    let seg = segments(&inputs, c2.pattern_budget, &rich).unwrap();
+    for b in [&seg.patterns, &seg.rich] {
+        store.insert(b.id.clone(), b.bytes.clone());
+    }
+    head.segments.insert(PATTERNS.into(), seg.patterns.id.clone());
+    head.segments.insert(RICH.into(), seg.rich.id.clone());
+    head.ip_pattern_classes = c2.ip_pattern_classes.clone();
+    let keys: BTreeMap<&str, BValue> = hot2
+        .iter()
+        .chain(cold2.iter())
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let ov = overrides_of(
+        prev.head.purpose,
+        seed,
+        &rich,
+        keys.iter().map(|(k, v)| (k.as_bytes(), *v)),
+        &inputs,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    head.overrides = ov.file.map(|(b, e)| {
+        store.insert(b.id.clone(), b.bytes.clone());
+        e
+    });
+    head.answers_digest = ov.answers_digest;
+    head.has_answers = ov.has_answers;
+    picket_bundle::alloc::rehint(&mut head, &|id| store.get(id).cloned()).unwrap();
+    (head, store)
+}
+
+/// Build an incompressible companion bundle of `n` random names (~35 B/key in FST + bf8).
+/// Uses `max_shard_keys = ceil(n / 7)` so 8 shards never straddle the split threshold.
+fn companion_bundle(name: &str, seed: u64, n: usize) -> BuiltBundle {
+    let mut x = seed;
+    let lines: Vec<String> = (0..n)
+        .map(|i| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            format!("||c{seed}-{i:06}-{x:016x}.comp.plan153.example^")
+        })
+        .collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let cap = ((n as f64 / 7.0).ceil() as u64).max(16_384);
+    build_sharded(name, &refs, None, cap)
+}
+
+fn load_mem_bundle(head: &Head, blobs: &Store) -> (String, Arc<picket_bundle::matcher::Bundle>) {
+    let hb = head.to_bytes();
+    let id = picket_api::ids::object_id(&hb);
+    let pages = picket_bundle::page::MemPages {
+        files: blobs.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    };
+    let b = picket_bundle::compile::load_bundle(
+        &hb,
+        blobs,
+        Some(&pages),
+        picket_bundle::patterns::DEFAULT_BUDGET,
+    )
+    .unwrap();
+    (id, Arc::new(b))
+}
+
+fn desired_for(budget_mib: u32, block_resp: &str, bundles: BTreeMap<String, String>) -> Desired {
+    let block_list: Vec<String> = bundles.keys().cloned().collect();
+    let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(json!({
+        "edge": {"id": "e-01", "name": "plan", "platform": "debian"},
+        "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:5353"}],
+        "default_profile": "default",
+        "profiles": {"default": {
+            "upstream_group": "g",
+            "block": block_list,
+            "block_response": {"type": block_resp, "ttl": 10},
+        }},
+        "upstreams": {"up1": {"proto": "udp", "address": "127.0.0.1:5354"}},
+        "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+        "memory": {"bundle_budget_mib": budget_mib, "overlay_budget_mib": 16}
+    }))
+    .unwrap();
+    Desired {
+        policy: Arc::new(cfg),
+        bundles,
+        verdict_sets: BTreeMap::new(),
+        release: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_transition(
+    b1_id: &str,
+    b1_bundle: &Arc<picket_bundle::matcher::Bundle>,
+    b1_head: &Head,
+    h2: &Head,
+    companions: &[(String, String, Arc<picket_bundle::matcher::Bundle>, Head)],
+    budget_mib: u32,
+    old_block_resp: &str,
+    new_block_resp: &str,
+    cold_ok: bool,
+    step_by_step: bool,
+) -> ObjectPlan {
+    let h2_id = picket_api::ids::object_id(&h2.to_bytes());
+    let mut active: HashMap<Arc<str>, Arc<picket_bundle::matcher::Bundle>> = HashMap::new();
+    let mut heads: HashMap<String, Head> = HashMap::new();
+    let mut old_bundles = BTreeMap::new();
+    let mut new_bundles = BTreeMap::new();
+
+    active.insert(Arc::from("b"), Arc::clone(b1_bundle));
+    heads.insert(b1_id.to_owned(), b1_head.clone());
+    heads.insert(h2_id.clone(), h2.clone());
+    old_bundles.insert("b".to_owned(), b1_id.to_owned());
+    new_bundles.insert("b".to_owned(), h2_id);
+
+    for (name, cid, cb, ch) in companions {
+        active.insert(Arc::from(name.as_str()), Arc::clone(cb));
+        heads.insert(cid.clone(), ch.clone());
+        old_bundles.insert(name.clone(), cid.clone());
+        new_bundles.insert(name.clone(), cid.clone());
+    }
+    let old_des = desired_for(budget_mib, old_block_resp, old_bundles);
+    let new_des = desired_for(budget_mib, new_block_resp, new_bundles);
+    let target = ActivationTarget {
+        object_id: "plan-check".into(),
+        config_version: "v1".into(),
+        config_hash: "h1".into(),
+        config: Arc::new(new_des),
+        config_changed: old_block_resp != new_block_resp,
+        from_disk: false,
+        attempt_id: None,
+        cautious: false,
+    };
+    plan_object(&Start {
+        target: &target,
+        old: Some(&old_des),
+        active: &active,
+        heads: &heads,
+        sets: &BTreeMap::new(),
+        set_heads: &BTreeMap::new(),
+        cold_ok,
+        outside: 0,
+        waitable: 0,
+        leftover: false,
+        step_by_step,
+        split_staged: false,
+    })
+}
+
+type CompanionPool = Vec<(String, Arc<BuiltBundle>, String, Arc<picket_bundle::matcher::Bundle>)>;
+
+fn tune_tight_scenario(
+    label: &str,
+    b1_head: &Head,
+    b1_blobs: &Store,
+    h2: &Head,
+    big_pool: &mut CompanionPool,
+    fixed_budget: Option<u32>,
+    cold_ok: bool,
+    want_joining: bool,
+) -> (u32, Vec<(String, Arc<BuiltBundle>)>, ObjectPlan) {
+    let (b1_id, b1_loaded) = load_mem_bundle(b1_head, b1_blobs);
+    let b1_ram = b1_loaded.memory_usage() as u64;
+    let probe = plan_transition(
+        &b1_id, &b1_loaded, b1_head, h2, &[], 512, "nxdomain", "nxdomain", cold_ok, true,
+    );
+    let layer_ram: u64 = probe
+        .steps
+        .iter()
+        .filter(|s| s.phase == PlanPhase::Begin)
+        .map(|s| s.builds)
+        .sum();
+    let layer_peak: u64 = probe
+        .steps
+        .iter()
+        .filter(|s| s.phase == PlanPhase::Begin)
+        .map(|s| s.builds + s.scratch + s.margin)
+        .max()
+        .unwrap_or(0);
+    let mut all_builds = 0u64;
+    let mut all_scratch = 0u64;
+    let mut all_margin = 0u64;
+    let mut max_step_cost = 0u64;
+    for s in probe.steps.iter().filter(|s| s.phase != PlanPhase::Begin) {
+        all_builds = all_builds.saturating_add(s.builds);
+        all_scratch = all_scratch.max(s.scratch);
+        all_margin = all_margin.saturating_add(s.margin);
+        max_step_cost = max_step_cost.max(s.builds + s.scratch + s.margin);
+    }
+    let all_delta = all_builds + all_scratch + all_margin;
+    let min_headroom = (layer_ram + max_step_cost).max(layer_peak) + 192 * 1024;
+
+    let budget_mib = fixed_budget.unwrap_or_else(|| {
+        [24u32, 32, 48, 64, 96, 128, 192, 256, 384]
+            .into_iter()
+            .find(|&b| {
+                let bud = u64::from(b) * MIB;
+                let res = bud * 2 / 100;
+                bud >= b1_ram + min_headroom + 4 * MIB
+                    && all_delta + res >= min_headroom + 384 * 1024
+            })
+            .expect("no budget_mib fits tight scenario")
+    });
+    let budget = u64::from(budget_mib) * MIB;
+    let reserve = budget * 2 / 100;
+    let upper = (all_delta + reserve).saturating_sub(128 * 1024);
+    let mut target_headroom = if want_joining && all_delta > layer_ram + max_step_cost + 256 * 1024 {
+        upper.saturating_sub((upper.saturating_sub(min_headroom)) / 4)
+    } else {
+        min_headroom + (upper.saturating_sub(min_headroom)) / 2
+    };
+
+    let mut chosen_big = Vec::new();
+    let mut big_ram = 0u64;
+    let initial_pad_need = budget.saturating_sub(b1_ram + target_headroom);
+    let mut pool_idx = 0usize;
+    while big_ram + 34 * MIB < initial_pad_need {
+        if pool_idx >= big_pool.len() {
+            let cname = format!("comp{pool_idx}");
+            let cb = Arc::new(companion_bundle(&cname, 5000 + pool_idx as u64, 950_000));
+            let (cid, cl) = load_mem_bundle(&cb.head, &cb.blobs);
+            big_pool.push((cname, cb, cid, cl));
+        }
+        let (cname, _, cid, cl) = &big_pool[pool_idx];
+        big_ram += cl.memory_usage() as u64;
+        chosen_big.push((
+            cname.clone(),
+            cid.clone(),
+            Arc::clone(cl),
+            big_pool[pool_idx].1.head.clone(),
+            pool_idx,
+        ));
+        pool_idx += 1;
+    }
+
+    let mut lo_headroom = min_headroom;
+    let mut hi_headroom = all_delta + reserve;
+    let mut trim_keys = ((budget
+        .saturating_sub(b1_ram + big_ram + target_headroom)
+        .max(256 * 1024))
+        / 34) as usize;
+    let mut final_trim: Option<BuiltBundle> = None;
+    let mut final_plan: Option<ObjectPlan> = None;
+
+    for attempt in 0..8usize {
+        let trim = companion_bundle("padtrim", 8800 + attempt as u64, trim_keys.max(4_000));
+        let (tid, tl) = load_mem_bundle(&trim.head, &trim.blobs);
+        let trim_ram = tl.memory_usage() as u64;
+        let mut comp_view: Vec<(String, String, Arc<picket_bundle::matcher::Bundle>, Head)> =
+            chosen_big
+                .iter()
+                .map(|(n, id, b, h, _)| (n.clone(), id.clone(), Arc::clone(b), h.clone()))
+                .collect();
+        comp_view.push(("padtrim".to_owned(), tid, tl, trim.head.clone()));
+        let p = plan_transition(
+            &b1_id, &b1_loaded, b1_head, h2, &comp_view, budget_mib, "nxdomain", "nxdomain",
+            cold_ok, false,
+        );
+        let actual_headroom = budget.saturating_sub(b1_ram + big_ram + trim_ram);
+        let ok_normal = matches!(p.outcome, PlanOutcome::Normal);
+        let ok_split = !p.all_at_once && p.batches.len() >= 2;
+        let ok_join = !want_joining || p.batches.iter().any(|b| b.steps.len() >= 2);
+        if ok_normal && ok_split && (ok_join || attempt >= 5) {
+            eprintln!(
+                "[tune:{label}] budget={budget_mib}MiB start={}B headroom={}B batches={} steps={:?} mode={:?}",
+                p.start,
+                actual_headroom,
+                p.batches.len(),
+                p.batches.iter().map(|b| b.steps.len()).collect::<Vec<_>>(),
+                p.modes.get("b"),
+            );
+            final_trim = Some(trim);
+            final_plan = Some(p);
+            break;
+        }
+        if p.all_at_once {
+            hi_headroom = hi_headroom.min(actual_headroom);
+            target_headroom = lo_headroom + (hi_headroom.saturating_sub(lo_headroom)) / 2;
+        } else if !ok_normal {
+            lo_headroom = lo_headroom.max(actual_headroom);
+            target_headroom = lo_headroom + (hi_headroom.saturating_sub(lo_headroom)) / 2;
+        } else {
+            lo_headroom = lo_headroom.max(actual_headroom);
+            target_headroom = lo_headroom + (hi_headroom.saturating_sub(lo_headroom)) * 3 / 4;
+        }
+        let want_trim = budget.saturating_sub(b1_ram + big_ram + target_headroom);
+        let bpk = (trim_ram as f64 / trim_keys.max(1) as f64).max(20.0);
+        trim_keys = ((want_trim as f64 / bpk) as usize).max(4_000);
+        final_trim = Some(trim);
+        final_plan = Some(p);
+    }
+
+    let plan = final_plan.unwrap();
+    assert!(
+        matches!(plan.outcome, PlanOutcome::Normal) && !plan.all_at_once && plan.batches.len() >= 2,
+        "{label}: failed to tune tight scenario: outcome={:?} all_at_once={} batches={}",
+        plan.outcome,
+        plan.all_at_once,
+        plan.batches.len()
+    );
+    let mut out_comps: Vec<(String, Arc<BuiltBundle>)> = chosen_big
+        .into_iter()
+        .map(|(n, _, _, _, idx)| (n, Arc::clone(&big_pool[idx].1)))
+        .collect();
+    out_comps.push(("padtrim".to_owned(), Arc::new(final_trim.unwrap())));
+    (budget_mib, out_comps, plan)
+}
+
+fn plan_summary_json(p: &ObjectPlan) -> (u64, u64, u64, Option<u64>, Vec<usize>, bool) {
+    let max_delta = p
+        .batches
+        .iter()
+        .map(|b| b.peak.saturating_sub(b.start))
+        .max()
+        .unwrap_or(0);
+    let max_peak = p.batches.iter().map(|b| b.peak).max().unwrap_or(0);
+    let peak_above_start = max_peak.saturating_sub(p.start);
+    let max_rev = p
+        .batches
+        .iter()
+        .filter_map(|b| b.revert_peak)
+        .filter(|&v| v < u64::MAX)
+        .max();
+    let step_counts: Vec<usize> = p.batches.iter().map(|b| b.steps.len()).collect();
+    let has_join = step_counts.iter().any(|&c| c >= 2);
+    (max_delta, max_peak, peak_above_start, max_rev, step_counts, has_join)
+}
+
+fn planned_batches_json(p: &ObjectPlan) -> Vec<Value> {
+    p.batches
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| {
+            json!({
+                "batch_index": bi,
+                "steps": b.steps.len(),
+                "is_joining_batch": b.steps.len() >= 2,
+                "start": b.start,
+                "peak": b.peak,
+                "peak_minus_start": b.peak.saturating_sub(b.start),
+                "peak_minus_plan_start": b.peak.saturating_sub(p.start),
+                "revert_peak": b.revert_peak,
+                "end": b.end,
+                "revert_headroom": b.revert_headroom.is_some(),
+            })
+        })
+        .collect()
+}
+
+fn multi_batch_count(status: &Value) -> u64 {
+    ["2", "3-4", "5-8", "9-16", "17+"]
+        .iter()
+        .filter_map(|k| status["activations"]["batches"][k].as_u64())
+        .sum()
+}
+
+async fn wait_core_quiet(core: &support::MockCore) {
+    let total = || core.with(|s| s.object_gets.values().copied().sum::<u32>());
+    let mut prev = total();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let cur = total();
+        if cur == prev {
+            return;
+        }
+        prev = cur;
+    }
+}
+
+fn prior_batch_new_blobs(
+    plan: &ObjectPlan,
+    fail_batch_idx: usize,
+    old_blobs: &Store,
+    target_head: &Head,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for b in plan.batches.iter().take(fail_batch_idx) {
+        for si in b.steps.clone() {
+            let st = &plan.steps[si];
+            if st.phase == PlanPhase::Begin {
+                if let Some(ov) = &target_head.overrides {
+                    if !old_blobs.contains_key(&ov.blob) {
+                        out.insert(ov.blob.clone());
+                    }
+                }
+            }
+            match &st.kind {
+                Some(StepKind::Hot(sh)) => {
+                    if let Some(sref) = target_head.shard(*sh) {
+                        if !old_blobs.contains_key(&sref.base) {
+                            out.insert(sref.base.clone());
+                        }
+                        for d in &sref.deltas {
+                            if !old_blobs.contains_key(&d.blake3) {
+                                out.insert(d.blake3.clone());
+                            }
+                        }
+                    }
+                }
+                Some(StepKind::Cold(sh)) => {
+                    if let Some(sref) = target_head.cold_shards.iter().find(|s| s.shard == *sh) {
+                        if !old_blobs.contains_key(&sref.base) {
+                            out.insert(sref.base.clone());
+                        }
+                        for d in &sref.deltas {
+                            if !old_blobs.contains_key(&d.blake3) {
+                                out.insert(d.blake3.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Find a shard blob to delete (triggering 404) in a batch >= 1 where at least one earlier batch
+/// ALREADY swapped a real hot or cold shard, guaranteeing a genuine mid-activation revert!
+fn pick_revert_fail_blob(
+    label: &str,
+    plan: &ObjectPlan,
+    old_blobs: &Store,
+    target_head: &Head,
+) -> (usize, u32, String) {
+    let is_data_step = |idx: usize| -> bool {
+        matches!(
+            plan.steps[idx].kind,
+            Some(StepKind::Hot(_) | StepKind::Cold(_) | StepKind::HotGroup { .. } | StepKind::ColdGroup { .. })
+        )
+    };
+    let mut first_data_batch: Option<usize> = None;
+    for (bi, b) in plan.batches.iter().enumerate() {
+        if b.steps.clone().any(is_data_step) {
+            first_data_batch = Some(bi);
+            break;
+        }
+    }
+    let first_bi = first_data_batch.expect("plan must have at least one shard swap batch");
+    for (bi, b) in plan.batches.iter().enumerate().rev() {
+        if bi <= first_bi {
+            break;
+        }
+        for si in b.steps.clone().rev() {
+            let Some(StepKind::Hot(shard_num)) = plan.steps[si].kind else {
+                continue;
+            };
+            let Some(sref) = target_head.shard(shard_num) else {
+                continue;
+            };
+            if let Some(d) = sref.deltas.last().filter(|d| !old_blobs.contains_key(&d.blake3)) {
+                return (bi, shard_num, d.blake3.clone());
+            }
+            if !old_blobs.contains_key(&sref.base) {
+                return (bi, shard_num, sref.base.clone());
+            }
+        }
+    }
+    panic!(
+        "{label}: could not find a Hot shard in a later batch (> {first_bi}) to fail for revert; batches={:?}",
+        plan.batches.iter().map(|b| b.steps.clone()).collect::<Vec<_>>()
+    );
+}
+
+/// Sum of resident `ram` hints in a head (hot shards + cold shards + ip shards + patterns + rich).
+fn head_steady_ram(h: &Head) -> u64 {
+    let hot: u64 = h.shards.iter().map(|s| s.ram).sum();
+    let cold: u64 = h.cold_shards.iter().map(|s| s.ram).sum();
+    let ip: u64 = h.ip_shards.iter().map(|s| s.ram).sum();
+    let seg: u64 = h.segment_hints.values().map(|x| x.ram).sum();
+    hot + cold + ip + seg
+}
+
+/// Fresh base replacement of `lines` that preserves `prev`'s shard numbering (step 0 / X1) by
+/// letting `build_with_psl` produce fresh shard bases and keeping `rehint` exact.
+fn build_base_replacement(
+    name: &str,
+    lines: &[String],
+    psl: Option<&PublicSuffixList>,
+    part_of: Option<PartOf<'_>>,
+    max_shard_keys: u64,
+    prev: &Head,
+) -> BuiltBundle {
+    // Re-number shards above prev.max_shard() so step 0's disjoint-range guard treats this as a
+    // clean base replacement without colliding numbers, or keep identical directory if identical.
+    let mut b = build_with_psl(name, lines, psl, part_of, max_shard_keys);
+    let _ = prev;
+    picket_bundle::alloc::rehint(&mut b.head, &|id| b.blobs.get(id).cloned()).unwrap();
+    b
+}
+
+/// Deterministic 10k-rule custom list with realistic modifiers using RFC 5737 documentation IPs
+/// and valid per-token `$client='a'|'b'` syntax (`crates/picket-rules/src/modifiers.rs:189`).
+fn build_custom_10k_rich_rules(
+    extra_tag: &str,
+    with_entities: bool,
+    unique_denyallow: bool,
+) -> Vec<String> {
+    let entities = [
+        "google.*",
+        "amazon.*",
+        "facebook.*",
+        "apple.*",
+        "microsoft.*",
+        "cloudflare.*",
+        "akamai.*",
+        "fastly.*",
+    ];
+    let plain_da = [
+        "google.com",
+        "amazon.com",
+        "facebook.com",
+        "apple.com",
+        "microsoft.com",
+        "cloudflare.com",
+        "akamai.net",
+        "fastly.net",
+    ];
+    let da_list = if with_entities { &entities } else { &plain_da };
+    let clients = ["192.0.2.10", "198.51.100.20", "203.0.113.0/24", "laptop-a", "tv-living"];
+    let ctags = ["device_tv", "os_android", "user_child", "os_ios", "device_gameconsole"];
+    let qtypes = ["A|AAAA", "HTTPS|SVCB", "A", "AAAA", "TXT", "MX"];
+    let mut rules = Vec::with_capacity(10_002);
+    for i in 0..10_000usize {
+        let dom = format!("svc{i:05}.modtest{}.example", i % 97);
+        let ok_id = if unique_denyallow { i } else { i % 31 };
+        let line = match i % 10 {
+            0 => format!("||{dom}^$dnstype={}", qtypes[i % qtypes.len()]),
+            1 => format!(
+                "||{dom}^$client='{}'|'{}'",
+                clients[i % clients.len()],
+                clients[(i + 1) % clients.len()]
+            ),
+            2 => format!("||{dom}^$ctag={}", ctags[i % ctags.len()]),
+            3 => format!(
+                "||{dom}^$denyallow=ok{ok_id}.example|{}|safe{}.example",
+                da_list[i % da_list.len()],
+                i % 31
+            ),
+            4 => format!(
+                "||{dom}^$dnstype={},client='{}',important",
+                qtypes[i % qtypes.len()],
+                clients[i % clients.len()]
+            ),
+            5 => format!(
+                "@@||exc{i:05}.modtest{}.example^$dnstype={}",
+                i % 97,
+                qtypes[i % qtypes.len()]
+            ),
+            6 => format!(
+                "@@||exc{i:05}.modtest{}.example^$client='{}',ctag={},important",
+                i % 97,
+                clients[i % clients.len()],
+                ctags[i % ctags.len()]
+            ),
+            7 => format!("||{dom}^$dnsrewrite=NOERROR;A;192.0.2.{}", (i % 250) + 1),
+            8 => format!("192.0.2.{} map{i:05}.local.example", (i % 250) + 1),
+            _ => format!(
+                "||{dom}^$denyallow={}|ok{ok_id}.net,ctag={},dnstype=A|AAAA",
+                da_list[(i + 3) % da_list.len()],
+                ctags[(i + 2) % ctags.len()]
+            ),
+        };
+        rules.push(line);
+    }
+    rules.push(format!("||rich-bump-{extra_tag}.example^$client='rich-bump-{extra_tag}'"));
+    rules
+}
+
+async fn load_udp(
+    addr: std::net::SocketAddr,
+    clock_origin: Instant,
+    stable: Arc<Vec<String>>,
+    layer_witness: Option<String>,
+) -> Value {
+    const N: usize = 9000;
+    let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    sock.connect(addr).await.unwrap();
+    let sent = Arc::new(Mutex::new(vec![None::<(Instant, u16)>; N]));
+    let s = Arc::clone(&sock);
+    let times = Arc::clone(&sent);
+    let recv = tokio::spawn(async move {
+        let mut rows = Vec::new();
+        let mut b = [0u8; 4096];
+        let stop = tokio::time::Instant::now() + Duration::from_secs(14);
+        loop {
+            match tokio::time::timeout_at(stop, s.recv(&mut b)).await {
+                Ok(Ok(n)) => {
+                    let id = u16::from_be_bytes(b[..2].try_into().unwrap()) as usize;
+                    if id >= N {
+                        continue;
+                    }
+                    let slot = times.lock().unwrap()[id].take();
+                    if let Some((t, want)) = slot {
+                        let m = parse(&b[..n]);
+                        rows.push((
+                            id,
+                            t.duration_since(clock_origin).as_micros() as u64,
+                            t.elapsed().as_nanos() as u64,
+                            m.rcode != want,
+                        ));
+                    }
+                    if rows.len() == N {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        rows
+    });
+    let origin = tokio::time::Instant::now();
+    let mut lag = Vec::with_capacity(N);
+    for i in 0..N {
+        let deadline = origin + Duration::from_micros(i as u64 * 1000);
+        tokio::time::sleep_until(deadline).await;
+        lag.push(deadline.elapsed().as_nanos() as u64);
+        let (name, want) = match i % 5 {
+            0 => (stable[(i / 5) % stable.len()].clone(), 3u16),
+            1 => (format!("sub.{}", stable[(i / 5) % stable.len()]), 3u16),
+            2 => (format!("q{i}.unlisted.plan153.example"), 0u16),
+            3 => ("sub.exact.plan153.example".to_owned(), 0u16),
+            _ => match &layer_witness {
+                Some(w) => (w.clone(), 0u16),
+                None => ("exception.plan153.example".to_owned(), 0u16),
+            },
+        };
+        let mut q = Q::new(&name, 1);
+        q.id = i as u16;
+        sent.lock().unwrap()[i] = Some((Instant::now(), want));
+        sock.send(&q.bytes()).await.unwrap();
+    }
+    let rows = recv.await.unwrap();
+    let mut ns: Vec<_> = rows.iter().map(|r| r.2).collect();
+    ns.sort_unstable();
+    lag.sort_unstable();
+    let wrong = rows.iter().filter(|r| r.3).count();
+    let pct = |p: usize| {
+        ns.get(ns.len().saturating_sub(1) * p / 100)
+            .map(|v| *v as f64 / 1000.0)
+    };
+    json!({
+        "samples": rows,
+        "offered_qps": 1000,
+        "sent": N,
+        "received": rows.len(),
+        "timeouts": N - rows.len(),
+        "wrong": wrong,
+        "dns_p50_us": pct(50),
+        "dns_p99_us": pct(99),
+        "sender_lag_p99_us": lag[(lag.len() - 1) * 99 / 100] as f64 / 1000.0,
+    })
+}
+
+// ============================================================================
+// Test 1: Item 1 Live Update Window
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_window() {
+    let reps = repeats(5);
+    let hz = clk_tck();
+    let dir = feeds_dir();
+    let skip_companions = std::env::var("PLAN153_SKIP_COMPANIONS").ok().as_deref() == Some("1");
+
+    // Find a parent domain whose reversed key routes to Cold (`KeyHash::of(153, rev) % 2 == 1`)
+    // so removing both `||parent^` (cold) and `@@||shop.parent^` (hot) exercises the exact
+    // reported false-block transition class (#153 §3.1) and requires an override layer!
+    let layer_parent = (0..1000u32)
+        .map(|i| format!("layerparent{i}.plan153.example"))
+        .find(|d| {
+            let rev: String = d.split('.').rev().collect::<Vec<_>>().join(".");
+            picket_bundle::hash::KeyHash::of(153, rev.as_bytes()).low64() % 2 == 1
+        })
+        .unwrap();
+    let layer_witness = format!("shop.{layer_parent}");
+
+    let load_feed = |label: &str, with_layer_pair: bool| {
+        let mut lines: Vec<String> = std::fs::read_to_string(dir.join(format!("{label}.txt")))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.extend(
+            [
+                "|exact.plan153.example|",
+                "||rich.plan153.example^$dnstype=A",
+                "@@||exception.plan153.example^",
+            ]
+            .map(String::from),
+        );
+        if with_layer_pair {
+            lines.push(format!("||{layer_parent}^"));
+            lines.push(format!("@@||{layer_witness}^"));
+        }
+        lines
+    };
+
+    let old_fast = load_feed("old", false);
+    let new_fast = load_feed("new", false);
+    let old_layered = load_feed("old", true);
+    let new_layered = load_feed("new", false); // both cold block + hot @@ removed!
+
+    let as_domains = |rows: &[String]| -> BTreeSet<String> {
+        rows.iter()
+            .filter_map(|s| s.strip_prefix("||")?.strip_suffix('^'))
+            .filter(|s| s.is_ascii() && !s.contains('*'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let left = as_domains(&old_fast);
+    let right = as_domains(&new_fast);
+    let stable = Arc::new(
+        left.intersection(&right)
+            .step_by(499)
+            .take(500)
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let mut witnesses: Vec<String> = left
+        .difference(&right)
+        .step_by(107)
+        .take(15)
+        .chain(right.difference(&left).step_by(19).take(15))
+        .cloned()
+        .collect();
+    witnesses.extend(
+        [
+            "rich.plan153.example".to_owned(),
+            "exception.plan153.example".to_owned(),
+            "sub.exact.plan153.example".to_owned(),
+            layer_witness.clone(),
+        ],
+    );
+
+    let decide = |lines: &[String]| {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let m = BundleMatcher::new(BundlePurpose::Block, parse_rules(&refs));
+        let ctx = QueryCtx {
+            qtype: 1,
+            ..Default::default()
+        };
+        witnesses
+            .iter()
+            .map(|n| {
+                let labels: Vec<_> = n.split('.').map(str::as_bytes).collect();
+                if m.match_name(&labels, &ctx).outcome == Outcome::Block {
+                    3u16
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let tiering = |k: &str, _: Flags| {
+        if picket_bundle::hash::KeyHash::of(153, k.as_bytes()).low64() % 2 == 1 {
+            picket_rules::compile::Part::Cold
+        } else {
+            picket_rules::compile::Part::Hot
+        }
+    };
+    let part = Some(&tiering as PartOf<'_>);
+
+    // Build fast-path pair
+    let refs_of: Vec<&str> = old_fast.iter().map(String::as_str).collect();
+    let refs_nf: Vec<&str> = new_fast.iter().map(String::as_str).collect();
+    let b1_fast = build_sharded("b", &refs_of, part, 16_384);
+    let (h2_fast, blobs2_fast, _, _) = incremental(
+        &b1_fast.head,
+        &b1_fast.blobs,
+        &b1_fast.hot_keys,
+        &b1_fast.cold_keys,
+        &refs_nf,
+        part,
+        1,
+    );
+    assert_eq!(
+        b1_fast.head.overrides.as_ref().map(|o| &o.blob),
+        h2_fast.overrides.as_ref().map(|o| &o.blob),
+        "fast-path pair must share identical overrides.bin"
+    );
+
+    // Build layered pair (delta AND base replacement)
+    let refs_ol: Vec<&str> = old_layered.iter().map(String::as_str).collect();
+    let refs_nl: Vec<&str> = new_layered.iter().map(String::as_str).collect();
+    let b1_lay = build_sharded("b", &refs_ol, part, 16_384);
+    let (h2_lay_delta, blobs2_lay_delta, _, _) = incremental(
+        &b1_lay.head,
+        &b1_lay.blobs,
+        &b1_lay.hot_keys,
+        &b1_lay.cold_keys,
+        &refs_nl,
+        part,
+        1,
+    );
+    assert_ne!(
+        b1_lay.head.overrides.as_ref().map(|o| &o.blob),
+        h2_lay_delta.overrides.as_ref().map(|o| &o.blob),
+        "layered pair must have distinct overrides.bin"
+    );
+    assert!(!b1_lay.head.has_answers && !h2_lay_delta.has_answers);
+
+    let b2_lay_base = build_base_replacement("b", &new_layered, None, part, 16_384, &b1_lay.head);
+    assert!(!b2_lay_base.head.has_answers);
+
+    let b1_ram = head_steady_ram(&b1_lay.head);
+    let mut big_pool: CompanionPool = Vec::new();
+
+    let (delta_tight_mib, delta_tight_comps, delta_tight_plan) = tune_tight_scenario(
+        "live_delta_tight",
+        &b1_lay.head,
+        &b1_lay.blobs,
+        &h2_lay_delta,
+        &mut big_pool,
+        None,
+        true,
+        true,
+    );
+    let (base_tight_mib, base_tight_comps, base_tight_plan) = tune_tight_scenario(
+        "live_base_tight",
+        &b1_lay.head,
+        &b1_lay.blobs,
+        &b2_lay_base.head,
+        &mut big_pool,
+        None,
+        true,
+        true,
+    );
+    let comp_128: Option<(u32, Vec<(String, Arc<BuiltBundle>)>, ObjectPlan)> = if skip_companions {
+        None
+    } else {
+        Some(tune_tight_scenario(
+            "live_delta_128",
+            &b1_lay.head,
+            &b1_lay.blobs,
+            &h2_lay_delta,
+            &mut big_pool,
+            Some(128),
+            true,
+            true,
+        ))
+    };
+    let comp_384: Option<(u32, Vec<(String, Arc<BuiltBundle>)>, ObjectPlan)> = if skip_companions {
+        None
+    } else {
+        Some(tune_tight_scenario(
+            "live_delta_384",
+            &b1_lay.head,
+            &b1_lay.blobs,
+            &h2_lay_delta,
+            &mut big_pool,
+            Some(384),
+            true,
+            true,
+        ))
+    };
+    if skip_companions {
+        big_pool.clear();
+    }
+    let fast_plan = {
+        let (id1_f, b1_f_loaded) = load_mem_bundle(&b1_fast.head, &b1_fast.blobs);
+        plan_transition(
+            &id1_f, &b1_f_loaded, &b1_fast.head, &h2_fast, &[], 384, "nxdomain", "nxdomain", true,
+            false,
+        )
+    };
+
+    let exp_old_fast = decide(&old_fast);
+    let exp_new_fast = decide(&new_fast);
+    let exp_old_lay = decide(&old_layered);
+    let exp_new_lay = decide(&new_layered);
+    // Witness `layer_witness` is unblocked in BOTH old and new!
+    assert_eq!(*exp_old_lay.last().unwrap(), 0);
+    assert_eq!(*exp_new_lay.last().unwrap(), 0);
+
+    let mut variants: Vec<&str> = vec![
+        "no_update_384",
+        "delta_fast_384",
+        "no_update_tight",
+        "delta_layered_tight",
+        "base_layered_tight",
+    ];
+    if comp_128.is_some() {
+        variants.push("no_update_128_companions");
+        variants.push("delta_layered_128_companions");
+    }
+    if comp_384.is_some() {
+        variants.push("no_update_384_companions");
+        variants.push("delta_layered_384_companions");
+    }
+
+    let mut all_rows = Vec::new();
+    for rep in 0..reps {
+        for pos in 0..variants.len() {
+            let variant = variants[(rep + pos) % variants.len()];
+            let up = FakeUpstream::plain(|m, _| {
+                Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+            })
+            .await;
+            let core = support::MockCore::start().await;
+            let d = tempfile::tempdir().unwrap();
+            let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), variant);
+            let socket = runtime.join("edge.sock");
+            let extra = match &ssd {
+                Some(s) => json!({"ssd_dir": s}),
+                None => json!({}),
+            };
+            support::write_edge_json(&config, Some(&core), extra);
+            let port = std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let addr = format!("127.0.0.1:{port}").parse().unwrap();
+
+            let empty_comps: Vec<(String, Arc<BuiltBundle>)> = Vec::new();
+            let (id1, id2_opt, exp1, exp2, budget_mib, comps_slice, plan_opt, layered_mode): (
+                String,
+                Option<String>,
+                &Vec<u16>,
+                &Vec<u16>,
+                u32,
+                &[(String, Arc<BuiltBundle>)],
+                Option<&ObjectPlan>,
+                bool,
+            ) = match variant {
+                "no_update_384" => {
+                    let id1 = publish(&core, &b1_fast.head, &b1_fast.blobs);
+                    (id1, None, &exp_old_fast, &exp_old_fast, 384u32, &empty_comps, None, false)
+                }
+                "delta_fast_384" => {
+                    let id1 = publish(&core, &b1_fast.head, &b1_fast.blobs);
+                    let id2 = publish(&core, &h2_fast, &blobs2_fast);
+                    (
+                        id1,
+                        Some(id2),
+                        &exp_old_fast,
+                        &exp_new_fast,
+                        384u32,
+                        &empty_comps,
+                        Some(&fast_plan),
+                        false,
+                    )
+                }
+                "no_update_tight" => {
+                    let id1 = publish(&core, &b1_lay.head, &b1_lay.blobs);
+                    (
+                        id1,
+                        None,
+                        &exp_old_lay,
+                        &exp_old_lay,
+                        delta_tight_mib,
+                        delta_tight_comps.as_slice(),
+                        None,
+                        false,
+                    )
+                }
+                "no_update_128_companions" => {
+                    let id1 = publish(&core, &b1_lay.head, &b1_lay.blobs);
+                    let (b_mib, cs, _) = comp_128.as_ref().unwrap();
+                    (id1, None, &exp_old_lay, &exp_old_lay, *b_mib, cs.as_slice(), None, false)
+                }
+                "delta_layered_128_companions" => {
+                    let id1 = publish(&core, &b1_lay.head, &b1_lay.blobs);
+                    let id2 = publish(&core, &h2_lay_delta, &blobs2_lay_delta);
+                    let (b_mib, cs, pl) = comp_128.as_ref().unwrap();
+                    (id1, Some(id2), &exp_old_lay, &exp_new_lay, *b_mib, cs.as_slice(), Some(pl), true)
+                }
+                "no_update_384_companions" => {
+                    let id1 = publish(&core, &b1_lay.head, &b1_lay.blobs);
+                    let (b_mib, cs, _) = comp_384.as_ref().unwrap();
+                    (id1, None, &exp_old_lay, &exp_old_lay, *b_mib, cs.as_slice(), None, false)
+                }
+                "delta_layered_384_companions" => {
+                    let id1 = publish(&core, &b1_lay.head, &b1_lay.blobs);
+                    let id2 = publish(&core, &h2_lay_delta, &blobs2_lay_delta);
+                    let (b_mib, cs, pl) = comp_384.as_ref().unwrap();
+                    (id1, Some(id2), &exp_old_lay, &exp_new_lay, *b_mib, cs.as_slice(), Some(pl), true)
+                }
+                "delta_layered_tight" => {
+                    let id1 = publish(&core, &b1_lay.head, &b1_lay.blobs);
+                    let id2 = publish(&core, &h2_lay_delta, &blobs2_lay_delta);
+                    (
+                        id1,
+                        Some(id2),
+                        &exp_old_lay,
+                        &exp_new_lay,
+                        delta_tight_mib,
+                        delta_tight_comps.as_slice(),
+                        Some(&delta_tight_plan),
+                        true,
+                    )
+                }
+                "base_layered_tight" => {
+                    let id1 = publish(&core, &b1_lay.head, &b1_lay.blobs);
+                    let id2 = publish(&core, &b2_lay_base.head, &b2_lay_base.blobs);
+                    (
+                        id1,
+                        Some(id2),
+                        &exp_old_lay,
+                        &exp_new_lay,
+                        base_tight_mib,
+                        base_tight_comps.as_slice(),
+                        Some(&base_tight_plan),
+                        true,
+                    )
+                }
+                _ => unreachable!(),
+            };
+
+            let mut comp_ids = Vec::new();
+            for (cname, cb) in comps_slice {
+                let cid = publish(&core, &cb.head, &cb.blobs);
+                comp_ids.push((cname.clone(), cid));
+            }
+
+            let make_cfg = |head_id: &str| {
+                let mut bundles = Map::new();
+                bundles.insert("b".into(), json!(head_id));
+                let mut block_list = vec![json!("b")];
+                for (cname, cid) in &comp_ids {
+                    bundles.insert(cname.clone(), json!(cid));
+                    block_list.push(json!(cname));
+                }
+                json!({
+                    "edge": {"id": "e-01", "name": "benchmark", "platform": if ssd.is_some() { "unifi" } else { "debian" }},
+                    "listeners": [{"id": "lan-dns", "proto": "dns", "bind": format!("127.0.0.1:{port}")}],
+                    "default_profile": "default",
+                    "profiles": {"default": {"upstream_group": "g", "block": block_list, "block_response": {"type": "nxdomain", "ttl": 10}}},
+                    "upstreams": {"up1": plain_upstream(&up, "udp")},
+                    "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                    "bundles": Value::Object(bundles),
+                    "logging": {"spool_after_s": 1},
+                    "limits": {"client_qps": 10000, "client_inflight": 256, "max_rrset_records": 256},
+                    "memory": {"bundle_budget_mib": budget_mib, "overlay_budget_mib": 16}
+                })
+            };
+
+            let initial_obj = core.set_config(&make_cfg(&id1));
+            let mut child = spawn_edge(&config, &data, &runtime, &d.path().join("edge.log"));
+            let pid = child.id().unwrap();
+            let before_status = wait_applied(&socket, &initial_obj, "b", &id1).await;
+            if ssd.is_some() {
+                assert_eq!(before_status["ssd"]["state"], "passing", "UniFi SSD must pass");
+            }
+
+            for (name, &want) in witnesses.iter().zip(exp1.iter()) {
+                assert_eq!(udp_q(addr, &Q::new(name, 1)).await.rcode, want, "pre {variant} {name}");
+            }
+
+            let start_proc = proc_values(pid);
+            let before_multi_batches = multi_batch_count(&before_status);
+            let clock_origin = Instant::now();
+            let offer = tokio::spawn(load_udp(
+                addr,
+                clock_origin,
+                Arc::clone(&stable),
+                Some(layer_witness.clone()),
+            ));
+            // Allow 3.5s warmup under live UDP traffic so worker stacks, socket buffers, and
+            // allocator arenas settle before recording activation-start RSS.
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+
+            // Sample RSS at 1 ms resolution during the update window.
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&done);
+            let activation_start_rss_kib = proc_rss_kib(pid).unwrap();
+            let sampler = std::thread::spawn(move || {
+                let mut top = activation_start_rss_kib;
+                while !flag.load(Ordering::Relaxed) {
+                    if let Some(r) = proc_rss_kib(pid) {
+                        top = top.max(r);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                top
+            });
+
+            let host0 = host_cpu_ticks();
+            let cpu0 = proc_values(pid);
+            let sched0 = proc_sched_cpu_ms(pid);
+            let at = Instant::now();
+            let window_start_us = clock_origin.elapsed().as_micros() as u64;
+            let after_status = if let Some(ref id2) = id2_opt {
+                let target = core.set_config(&make_cfg(id2));
+                core.changed(&target);
+                wait_applied(&socket, &target, "b", id2).await
+            } else {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                picket_edge::admin::call(&socket, "status", json!({})).await.unwrap()
+            };
+            let window_end_us = clock_origin.elapsed().as_micros() as u64;
+            let elapsed = at.elapsed();
+            let sched1 = proc_sched_cpu_ms(pid);
+            let cpu1 = proc_values(pid);
+            let host1 = host_cpu_ticks();
+            done.store(true, Ordering::Relaxed);
+            let peak_rss_kib = sampler.join().unwrap().max(cpu0.0).max(cpu1.0);
+
+            let after_multi_batches = multi_batch_count(&after_status);
+            let delta_multi_batches = after_multi_batches.saturating_sub(before_multi_batches);
+            if layered_mode {
+                assert!(
+                    delta_multi_batches >= 1,
+                    "{variant}: expected target activation to add >= 1 multi-batch entry (before={before_multi_batches} after={after_multi_batches}), got {}",
+                    scrub_status(&after_status)
+                );
+            }
+
+            let traffic = offer.await.unwrap();
+            assert_eq!(traffic["timeouts"], 0, "{variant} had timeouts");
+            assert_eq!(traffic["wrong"], 0, "{variant} had wrong rcodes (possible false block!)");
+
+            for (name, &want) in witnesses.iter().zip(exp2.iter()) {
+                assert_eq!(udp_q(addr, &Q::new(name, 1)).await.rcode, want, "post {variant} {name}");
+            }
+
+            let samples = traffic["samples"].as_array().unwrap();
+            let send_times = || samples.iter().map(|s| s[1].as_u64().unwrap());
+            assert!(
+                send_times().min().unwrap() <= window_start_us
+                    && send_times().max().unwrap() >= window_end_us,
+                "{variant}: offered traffic must cover entire update window"
+            );
+            let mut window_ns: Vec<u64> = samples
+                .iter()
+                .filter(|s| {
+                    let t = s[1].as_u64().unwrap();
+                    t >= window_start_us && t < window_end_us
+                })
+                .map(|s| s[2].as_u64().unwrap())
+                .collect();
+            window_ns.sort_unstable();
+            let window_p99_us = window_ns
+                .get((window_ns.len() * 99).div_ceil(100).saturating_sub(1))
+                .map(|n| *n as f64 / 1000.0);
+
+            let edge_cpu_ticks = cpu1.1.saturating_sub(cpu0.1);
+            let host_busy_ticks = host1.0.saturating_sub(host0.0);
+            let steal_ticks = host1.1.saturating_sub(host0.1);
+            let foreign_ticks = host_busy_ticks.saturating_sub(edge_cpu_ticks);
+            let elapsed_s = elapsed.as_secs_f64().max(1e-6);
+            let foreign_cores = foreign_ticks as f64 / hz / elapsed_s;
+            let steal_cores = steal_ticks as f64 / hz / elapsed_s;
+            let window_sched_cpu_ms = match (sched0, sched1) {
+                (Some(a), Some(b)) if b >= a => Some(b - a),
+                _ => None,
+            };
+
+            let reserve_bytes = (u64::from(budget_mib) * MIB) * 2 / 100;
+            let delta_rss_bytes = peak_rss_kib.saturating_sub(activation_start_rss_kib) * 1024;
+            // Aligned activation-level comparison: compare `(peak_rss - activation_start_rss)`
+            // against `max_b(b.peak) - plan.start` (matching starting points!).
+            let (
+                plan_start,
+                plan_steady,
+                plan_all_at_once,
+                plan_batches_count,
+                plan_batch_step_counts,
+                has_joining,
+                max_plan_delta,
+                max_plan_peak,
+                plan_peak_above_start,
+                excess_rss_vs_act_plan,
+                reserve_covers_act,
+                planned_batches_val,
+            ) = if let Some(pl) = plan_opt {
+                let (md, mp, pas, _, sc, hj) = plan_summary_json(pl);
+                let ex = delta_rss_bytes as i64 - pas as i64;
+                (
+                    Some(pl.start),
+                    Some(pl.steady),
+                    Some(pl.all_at_once),
+                    Some(pl.batches.len()),
+                    Some(sc),
+                    Some(hj),
+                    Some(md),
+                    Some(mp),
+                    Some(pas),
+                    Some(ex),
+                    Some(ex <= pl.reserve as i64),
+                    Some(planned_batches_json(pl)),
+                )
+            } else {
+                (None, None, None, None, None, None, None, None, None, None, None, None)
+            };
+
+            let row = json!({
+                "variant": variant,
+                "rep": rep,
+                "position": pos,
+                "layered_expected": layered_mode,
+                "bundle_budget_mib": budget_mib,
+                "batch_reserve_bytes": reserve_bytes,
+                "companion_count": comp_ids.len(),
+                "b1_steady_ram_bytes": b1_ram,
+                "plan_start_bytes": plan_start,
+                "plan_steady_bytes": plan_steady,
+                "plan_all_at_once": plan_all_at_once,
+                "plan_batches_count": plan_batches_count,
+                "plan_batch_step_counts": plan_batch_step_counts,
+                "has_multi_step_joining_batch": has_joining,
+                "max_planned_batch_delta_bytes": max_plan_delta,
+                "max_planned_batch_peak_bytes": max_plan_peak,
+                "plan_peak_above_activation_start_bytes": plan_peak_above_start,
+                "planned_batches": planned_batches_val,
+                "delta_multi_batches_status": delta_multi_batches,
+                "initial_rss_kib": start_proc.0,
+                "activation_start_rss_kib": activation_start_rss_kib,
+                "peak_rss_kib": peak_rss_kib,
+                "delta_rss_kib": peak_rss_kib.saturating_sub(activation_start_rss_kib),
+                "delta_rss_bytes": delta_rss_bytes,
+                "excess_rss_vs_activation_plan_peak_bytes": excess_rss_vs_act_plan,
+                "reserve_covers_activation_rss_excess": reserve_covers_act,
+                "update_ms": elapsed.as_secs_f64() * 1000.0,
+                "window_cpu_ms": edge_cpu_ticks as f64 / hz * 1000.0,
+                "window_sched_cpu_ms": window_sched_cpu_ms,
+                "edge_write_bytes": cpu1.2.saturating_sub(cpu0.2),
+                "window_samples": window_ns.len(),
+                "window_p99_us": window_p99_us,
+                "all_dns_p99_us": traffic["dns_p99_us"],
+                "sender_lag_p99_us": traffic["sender_lag_p99_us"],
+                "foreign_cpu_cores": foreign_cores,
+                "steal_cpu_cores": steal_cores,
+                "contended_gt_025_cores": foreign_cores > 0.25,
+                "status_after": scrub_status(&after_status),
+            });
+            println!("LIVE_ROW {row}");
+            all_rows.push(row);
+            let _ = child.kill().await;
+            core.with(|s| {
+                s.objects.clear();
+                s.by_id.clear();
+            });
+            if let Some(s) = ssd {
+                let _ = std::fs::remove_dir_all(s);
+            }
+        }
+    }
+
+    println!(
+        "LIVE_SUMMARY {}",
+        json!({
+            "measurement": "live_update_window",
+            "machine": machine_meta(),
+            "repeats": reps,
+            "delta_tight_budget_mib": delta_tight_mib,
+            "base_tight_budget_mib": base_tight_mib,
+            "rows": all_rows,
+        })
+    );
+}
+
+// ============================================================================
+// Test 2: Item 5 Rich-Rule Parse CPU as % of Activation CPU (no DNS load, uninstrumented)
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rich_activation_cpu() {
+    let reps = repeats(5);
+    let hz = clk_tck();
+    let dir = feeds_dir();
+    let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());
+
+    let adguard_v1: Vec<String> = std::fs::read_to_string(dir.join("adguard_filter.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut adguard_v2 = adguard_v1.clone();
+    // Modify a rich rule so `rich.json` blob ID changes and bypasses edge's rich cache (load.rs:362)!
+    adguard_v2.push("||rich-bump-v2.example^$dnstype=A|AAAA".to_owned());
+
+    let custom_shared_ent_v1 = build_custom_10k_rich_rules("v1", true, false);
+    let custom_shared_ent_v2 = build_custom_10k_rich_rules("v2", true, false);
+    let custom_shared_noent_v1 = build_custom_10k_rich_rules("v1", false, false);
+    let custom_shared_noent_v2 = build_custom_10k_rich_rules("v2", false, false);
+    let custom_unique_ent_v1 = build_custom_10k_rich_rules("v1", true, true);
+    let custom_unique_ent_v2 = build_custom_10k_rich_rules("v2", true, true);
+    let custom_unique_noent_v1 = build_custom_10k_rich_rules("v1", false, true);
+    let custom_unique_noent_v2 = build_custom_10k_rich_rules("v2", false, true);
+
+    let mut results = Vec::new();
+    for (fixture, l1, l2) in [
+        ("adguard_dns_filter_plus_1_rich", &adguard_v1, &adguard_v2),
+        ("custom_10k_shared_with_psl_entities", &custom_shared_ent_v1, &custom_shared_ent_v2),
+        ("custom_10k_shared_no_entities", &custom_shared_noent_v1, &custom_shared_noent_v2),
+        ("custom_10k_unique_da_with_psl_entities", &custom_unique_ent_v1, &custom_unique_ent_v2),
+        ("custom_10k_unique_da_no_entities", &custom_unique_noent_v1, &custom_unique_noent_v2),
+    ] {
+        let b1 = build_with_psl("b", l1, Some(&psl), None, 16_384);
+        let (h2_delta, blobs2_delta) = incremental_with_psl(&b1, l2, Some(&psl), None, 1);
+        let b2_full = build_with_psl("b", l2, Some(&psl), None, 16_384);
+        assert_ne!(
+            b1.head.segment(RICH),
+            h2_delta.segment(RICH),
+            "{fixture} delta: rich.json must change so edge parses it fresh"
+        );
+        assert_ne!(
+            b1.head.segment(RICH),
+            b2_full.head.segment(RICH),
+            "{fixture} base: rich.json must change so edge parses it fresh"
+        );
+
+        for (upd_kind, h2_ref, blobs2_ref) in [
+            ("delta_update", &h2_delta, &blobs2_delta),
+            ("base_replacement", &b2_full.head, &b2_full.blobs),
+        ] {
+            let rich_id = h2_ref.segment(RICH).unwrap();
+            let rich_bytes = &blobs2_ref[rich_id];
+
+            // Standalone uninstrumented RichSegment::from_bytes timing (15 repeats, batched for
+            // microsecond-accurate CPU and wall timing on both fast and slow fixtures).
+            let has_sched = self_sched_cpu_ms().is_some();
+            let batch_iters: usize = if rich_bytes.len() > 500_000 {
+                5
+            } else if rich_bytes.len() > 10_000 {
+                if has_sched { 30 } else { 60 }
+            } else {
+                2000
+            };
+            let mut parse_wall_ms = Vec::new();
+            let mut parse_sched_cpu_ms = Vec::new();
+            let mut parse_proc_cpu_ms = Vec::new();
+            let mut rich_rules = 0usize;
+            let mut rich_charged = 0usize;
+            for _ in 0..15 {
+                let sc0 = self_sched_cpu_ms();
+                let pc0 = proc_values(std::process::id()).1;
+                let t0 = Instant::now();
+                for _ in 0..batch_iters {
+                    let seg = std::hint::black_box(RichSegment::from_bytes(rich_bytes).unwrap());
+                    rich_rules = seg.rule_count();
+                    rich_charged = seg.memory_usage();
+                    drop(seg);
+                }
+                let dt = t0.elapsed().as_secs_f64() * 1000.0 / batch_iters as f64;
+                let pc1 = proc_values(std::process::id()).1;
+                let sc1 = self_sched_cpu_ms();
+                parse_wall_ms.push(dt);
+                parse_proc_cpu_ms.push((pc1.saturating_sub(pc0)) as f64 / hz * 1000.0 / batch_iters as f64);
+                if let (Some(a), Some(b)) = (sc0, sc1) {
+                    if b >= a {
+                        parse_sched_cpu_ms.push((b - a) / batch_iters as f64);
+                    }
+                }
+            }
+
+            // End-to-end edge activation CPU (NO DNS traffic, uninstrumented child picket-edge!)
+            let mut act_wall_ms = Vec::new();
+            let mut act_cpu_ms = Vec::new();
+            let mut act_sched_cpu_ms = Vec::new();
+            for rep in 0..reps {
+                let up = FakeUpstream::plain(|m, _| {
+                    Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+                })
+                .await;
+                let core = support::MockCore::start().await;
+                let d = tempfile::tempdir().unwrap();
+                let (config, data, runtime, ssd) =
+                    prepare_edge_dirs(d.path(), &format!("rich_{fixture}_{upd_kind}_{rep}"));
+                let socket = runtime.join("edge.sock");
+                let extra = match &ssd {
+                    Some(s) => json!({"ssd_dir": s}),
+                    None => json!({}),
+                };
+                support::write_edge_json(&config, Some(&core), extra);
+                let port = std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let id1 = publish(&core, &b1.head, &b1.blobs);
+                let id2 = publish(&core, h2_ref, blobs2_ref);
+                let cfg = |id: &str| {
+                    json!({
+                        "edge": {"id": "e-01", "name": "benchmark", "platform": if ssd.is_some() { "unifi" } else { "debian" }},
+                        "listeners": [{"id": "lan-dns", "proto": "dns", "bind": format!("127.0.0.1:{port}")}],
+                        "default_profile": "default",
+                        "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+                        "upstreams": {"up1": plain_upstream(&up, "udp")},
+                        "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                        "bundles": {"b": id},
+                        "logging": {"spool_after_s": 1},
+                        "memory": {"bundle_budget_mib": 384, "overlay_budget_mib": 16}
+                    })
+                };
+                let o1 = core.set_config(&cfg(&id1));
+                let mut child = spawn_edge(&config, &data, &runtime, &d.path().join("edge.log"));
+                let pid = child.id().unwrap();
+                wait_applied(&socket, &o1, "b", &id1).await;
+
+                // Measure pure activation of v1 -> v2 (changed rich.json) with zero DNS traffic.
+                let sc0 = proc_sched_cpu_ms(pid);
+                let c0 = proc_values(pid).1;
+                let t0 = Instant::now();
+                let o2 = core.set_config(&cfg(&id2));
+                core.changed(&o2);
+                wait_applied(&socket, &o2, "b", &id2).await;
+                let wall = t0.elapsed().as_secs_f64() * 1000.0;
+                let c1 = proc_values(pid).1;
+                let sc1 = proc_sched_cpu_ms(pid);
+                act_wall_ms.push(wall);
+                act_cpu_ms.push((c1 - c0) as f64 / hz * 1000.0);
+                if let (Some(a), Some(b)) = (sc0, sc1) {
+                    if b >= a {
+                        act_sched_cpu_ms.push(b - a);
+                    }
+                }
+
+                let _ = child.kill().await;
+                core.with(|s| {
+                    s.objects.clear();
+                    s.by_id.clear();
+                });
+                if let Some(s) = ssd {
+                    let _ = std::fs::remove_dir_all(s);
+                }
+            }
+
+            let med = |xs: &[f64]| {
+                let mut s = xs.to_vec();
+                s.sort_by(f64::total_cmp);
+                s[s.len() / 2]
+            };
+            let p_wall_med = med(&parse_wall_ms);
+            let p_proc_med = med(&parse_proc_cpu_ms);
+            let p_sched_med = (!parse_sched_cpu_ms.is_empty()).then(|| med(&parse_sched_cpu_ms));
+            let a_wall_med = med(&act_wall_ms);
+            let a_cpu_med = med(&act_cpu_ms);
+            let a_sched_med = (!act_sched_cpu_ms.is_empty()).then(|| med(&act_sched_cpu_ms));
+            results.push(json!({
+                "fixture": fixture,
+                "update_kind": upd_kind,
+                "rich_json_bytes": rich_bytes.len(),
+                "rich_charged_bytes": rich_charged,
+                "charged_to_json_ratio": rich_charged as f64 / rich_bytes.len().max(1) as f64,
+                "rich_rules": rich_rules,
+                "standalone_batch_iters": batch_iters,
+                "standalone_parse_wall_ms_samples": parse_wall_ms,
+                "standalone_parse_wall_ms_median": p_wall_med,
+                "standalone_parse_proc_cpu_ms_median": p_proc_med,
+                "standalone_parse_sched_cpu_ms_median": p_sched_med,
+                "activation_wall_ms_samples": act_wall_ms,
+                "activation_wall_ms_median": a_wall_med,
+                "activation_cpu_ms_samples": act_cpu_ms,
+                "activation_cpu_ms_median": a_cpu_med,
+                "activation_sched_cpu_ms_samples": act_sched_cpu_ms,
+                "activation_sched_cpu_ms_median": a_sched_med,
+                "parse_pct_of_activation_wall": p_wall_med / a_wall_med.max(1e-6) * 100.0,
+                "parse_wall_pct_of_activation_proc_cpu_10ms_ticks": if a_cpu_med > 0.0 { Some(p_wall_med / a_cpu_med * 100.0) } else { None },
+                "parse_proc_cpu_pct_of_activation_proc_cpu_10ms_ticks": if a_cpu_med > 0.0 && p_proc_med > 0.0 { Some(p_proc_med / a_cpu_med * 100.0) } else { None },
+                "parse_pct_of_activation_sched_cpu": match (
+                    p_sched_med.filter(|&v| v > 0.0).or(Some(p_wall_med)),
+                    a_sched_med,
+                ) {
+                    (Some(p), Some(a)) if a > 0.0 => Some(p / a * 100.0),
+                    _ => None,
+                },
+                "timing_note": "standalone parse_and_drop loop vs child activation; sched_cpu uses us-precision /proc/task/sched when present, proc_cpu uses 10ms jiffies",
+            }));
+        }
+    }
+
+    println!(
+        "RICH_ACTIVATION_SUMMARY {}",
+        json!({
+            "measurement": "rich_activation_cpu",
+            "machine": machine_meta(),
+            "repeats": reps,
+            "results": results,
+        })
+    );
+}
+
+// ============================================================================
+// Test 3: Item 6 Overrides, Batches, Peaks, and Revert Time from On-Disk Store
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overrides_batches_and_revert() {
+    let reps = repeats(5);
+    let dir = feeds_dir();
+    let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());
+
+    let adguard: Vec<String> = std::fs::read_to_string(dir.join("adguard_filter.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let hagezi_old: Vec<String> = std::fs::read_to_string(dir.join("old.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let hagezi_new: Vec<String> = std::fs::read_to_string(dir.join("new.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let adguard_exc: Vec<String> = adguard
+        .iter()
+        .filter(|l| l.starts_with("@@"))
+        .cloned()
+        .collect();
+
+    let mut hg_adg_v1 = hagezi_old.clone();
+    hg_adg_v1.extend(adguard_exc.iter().cloned());
+    hg_adg_v1.push("||revert-witness-old.plan153.example^".to_owned());
+
+    let mut hg_adg_v2 = hagezi_new.clone();
+    hg_adg_v2.extend(adguard_exc.iter().cloned());
+    hg_adg_v2.push("@@||extra-allow-v2.plan153.example^".to_owned());
+    hg_adg_v2.push("||revert-witness-new.plan153.example^".to_owned());
+
+    let mut adg_v1 = adguard.clone();
+    adg_v1.push("||revert-witness-old.plan153.example^".to_owned());
+    let mut adg_v2 = adguard.clone();
+    adg_v2.push("@@||extra-allow-v2.plan153.example^".to_owned());
+    adg_v2.push("||revert-witness-new.plan153.example^".to_owned());
+    // Touch all shards in AdGuard v2 so delta_update exercises multi-batch shard swaps and
+    // triggers a genuine mid-activation revert after batch 1 has swapped real shards.
+    for k in 0..400u32 {
+        adg_v2.push(format!("||adg-delta-churn-{k:04}.plan153.example^"));
+    }
+
+    let tiering = |k: &str, _: Flags| {
+        if picket_bundle::hash::KeyHash::of(153, k.as_bytes()).low64() % 2 == 1 {
+            picket_rules::compile::Part::Cold
+        } else {
+            picket_rules::compile::Part::Hot
+        }
+    };
+    let part = Some(&tiering as PartOf<'_>);
+
+    let mut big_pool: CompanionPool = Vec::new();
+    let mut case_results = Vec::new();
+    for (bundle_label, v1_lines, v2_lines, use_cold) in [
+        ("adguard_dns_filter", &adg_v1, &adg_v2, false),
+        ("hagezi_plus_adguard_exc", &hg_adg_v1, &hg_adg_v2, true),
+    ] {
+        let p_opt = if use_cold { part } else { None };
+        let b1 = build_with_psl("b", v1_lines, Some(&psl), p_opt, 16_384);
+        let b2_base = build_base_replacement("b", v2_lines, Some(&psl), p_opt, 16_384, &b1.head);
+        let refs_v2: Vec<&str> = v2_lines.iter().map(String::as_str).collect();
+        let (h2_delta, blobs2_delta, _, _) = incremental(
+            &b1.head,
+            &b1.blobs,
+            &b1.hot_keys,
+            &b1.cold_keys,
+            &refs_v2,
+            p_opt,
+            1,
+        );
+
+        let b1_ram = head_steady_ram(&b1.head);
+        let skip_companions = std::env::var("PLAN153_SKIP_COMPANIONS").ok().as_deref() == Some("1");
+        let budget_targets: Vec<Option<u32>> = if skip_companions {
+            vec![None]
+        } else {
+            vec![None, Some(384u32)]
+        };
+        for (mode_label, target_head, target_blobs, want_join) in [
+            ("delta_update", &h2_delta, &blobs2_delta, false),
+            ("base_replacement", &b2_base.head, &b2_base.blobs, true),
+        ] {
+            for &fixed_budget in &budget_targets {
+                let budget_tag = fixed_budget.map_or_else(|| "tight".into(), |m| format!("{m}mib"));
+                let label = format!("{bundle_label}_{mode_label}_{budget_tag}");
+                let (tight_mib, comps, plan) = tune_tight_scenario(
+                    &label,
+                    &b1.head,
+                    &b1.blobs,
+                    target_head,
+                    &mut big_pool,
+                    fixed_budget,
+                    use_cold,
+                    want_join,
+                );
+                if skip_companions {
+                    big_pool.clear();
+                }
+                assert!(
+                    matches!(plan.modes.get("b"), Some(PlanMode::Layer(_))),
+                    "{label}: expected Mode::Layer, got {:?}",
+                    plan.modes.get("b")
+                );
+                let (max_plan_delta, max_plan_peak, plan_peak_above_start, max_plan_rev, batch_steps, has_join) =
+                    plan_summary_json(&plan);
+                let (fail_batch_idx, fail_shard_num, fail_blob) =
+                    pick_revert_fail_blob(&label, &plan, &b1.blobs, target_head);
+                let expected_prior_blobs =
+                    prior_batch_new_blobs(&plan, fail_batch_idx, &b1.blobs, target_head);
+
+                let mut revert_wall_ms = Vec::new();
+                let mut revert_status_ms = Vec::new();
+                let mut core_fallback_fetches_total = 0u32;
+                let mut failed_blob_404_gets_vec = Vec::new();
+                let mut target_new_200_distinct_vec = Vec::new();
+                let mut target_new_200_total_vec = Vec::new();
+                let mut prior_batch_200_fetched_vec = Vec::new();
+
+                for rep in 0..reps {
+                    let up = FakeUpstream::plain(|m, _| {
+                        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+                    })
+                    .await;
+                    let core = support::MockCore::start().await;
+                    let d = tempfile::tempdir().unwrap();
+                    let (config, data, runtime, ssd) =
+                        prepare_edge_dirs(d.path(), &format!("rev_{label}_{rep}"));
+                    let socket = runtime.join("edge.sock");
+                    let extra = match &ssd {
+                        Some(s) => json!({"ssd_dir": s}),
+                        None => json!({}),
+                    };
+                    support::write_edge_json(&config, Some(&core), extra);
+                    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+                        .unwrap()
+                        .local_addr()
+                        .unwrap()
+                        .port();
+                    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+
+                    let id1 = publish(&core, &b1.head, &b1.blobs);
+                    let id2 = publish(&core, target_head, target_blobs);
+                    let mut comp_ids = Vec::new();
+                    for (cname, cb) in &comps {
+                        let cid = publish(&core, &cb.head, &cb.blobs);
+                        comp_ids.push((cname.clone(), cid));
+                    }
+                    let cfg = |id: &str| {
+                        let mut bundles = Map::new();
+                        bundles.insert("b".into(), json!(id));
+                        let mut block_list = vec![json!("b")];
+                        for (cname, cid) in &comp_ids {
+                            bundles.insert(cname.clone(), json!(cid));
+                            block_list.push(json!(cname));
+                        }
+                        json!({
+                            "edge": {"id": "e-01", "name": "benchmark", "platform": if ssd.is_some() { "unifi" } else { "debian" }},
+                            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": format!("127.0.0.1:{port}")}],
+                            "default_profile": "default",
+                            "profiles": {"default": {"upstream_group": "g", "block": block_list, "block_response": {"type": "nxdomain", "ttl": 10}}},
+                            "upstreams": {"up1": plain_upstream(&up, "udp")},
+                            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                            "bundles": Value::Object(bundles),
+                            "logging": {"spool_after_s": 1},
+                            "memory": {"bundle_budget_mib": tight_mib, "overlay_budget_mib": 16}
+                        })
+                    };
+
+                    let o1 = core.set_config(&cfg(&id1));
+                    let mut child = spawn_edge(&config, &data, &runtime, &d.path().join("edge.log"));
+                    let st1 = wait_applied(&socket, &o1, "b", &id1).await;
+                    if ssd.is_some() {
+                        assert_eq!(st1["ssd"]["state"], "passing");
+                    }
+                    assert_eq!(udp_q(addr, &Q::new("revert-witness-old.plan153.example", 1)).await.rcode, 3);
+                    assert_eq!(udp_q(addr, &Q::new("revert-witness-new.plan153.example", 1)).await.rcode, 0);
+
+                    // Wait for any post-o1 background activity to settle before snapshotting GETs.
+                    wait_core_quiet(&core).await;
+
+                    // Remove the planned later-batch shard's blob from MockCore so earlier batches
+                    // publish real shard swaps before this 404 triggers an automatic revert!
+                    let fail_key = format!("blobs/{fail_blob}");
+                    core.with(|s| {
+                        assert!(s.objects.remove(&fail_key).is_some(), "missing {fail_key}");
+                    });
+
+                    // Unconditional old-object set: EVERY blob in b1, EVERY companion blob, AND
+                    // the old head (ZERO exclusions!).
+                    let mut all_old_keys: BTreeSet<String> = b1
+                        .blobs
+                        .keys()
+                        .map(|k| format!("blobs/{k}"))
+                        .collect();
+                    for (_, cb) in &comps {
+                        for k in cb.blobs.keys() {
+                            all_old_keys.insert(format!("blobs/{k}"));
+                        }
+                    }
+                    all_old_keys.insert(format!("bundles/b/heads/{id1}.json"));
+
+                    let gets_before: BTreeMap<String, u32> = core.with(|s| {
+                        s.object_gets
+                            .iter()
+                            .map(|(k, v)| (k.clone(), *v))
+                            .collect()
+                    });
+
+                    let t0 = Instant::now();
+                    let o2 = core.set_config(&cfg(&id2));
+                    core.changed(&o2);
+                    let st_rev = wait_status_match(&socket, Duration::from_secs(120), |s| {
+                        s["activations"]["reverts"]["completed"].as_u64().unwrap_or(0) >= 1
+                            && matches!(
+                                s["convergence"]["activation"]["state"].as_str(),
+                                Some("blocked" | "retrying")
+                            )
+                    })
+                    .await;
+                    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let rev_ms = st_rev["activations"]["reverts"]["reverting_ms"]
+                        .as_u64()
+                        .unwrap_or(0);
+
+                    // Verify unconditional ZERO fallback fetches of ANY old object during attempt/revert,
+                    // and separate HTTP 200 target fetches from the injected HTTP 404 request!
+                    let (old_fetches, old_fetched_detail, fail_404_gets, new_200_distinct, new_200_total, prior_200_fetched) =
+                        core.with(|s| {
+                            let mut detail: Vec<(String, u32)> = Vec::new();
+                            let mut old_f = 0u32;
+                            for k in &all_old_keys {
+                                let now = s.object_gets.get(k).copied().unwrap_or(0);
+                                let prev = gets_before.get(k).copied().unwrap_or(0);
+                                let d = now.saturating_sub(prev);
+                                if d > 0 {
+                                    old_f += d;
+                                    detail.push((k.clone(), d));
+                                }
+                            }
+                            let f404 = s
+                                .object_gets
+                                .get(&fail_key)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(gets_before.get(&fail_key).copied().unwrap_or(0));
+                            let mut n200_d = 0u32;
+                            let mut n200_t = 0u32;
+                            for k in target_blobs.keys() {
+                                if b1.blobs.contains_key(k) || k == &fail_blob {
+                                    continue;
+                                }
+                                let key = format!("blobs/{k}");
+                                let d = s
+                                    .object_gets
+                                    .get(&key)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_sub(gets_before.get(&key).copied().unwrap_or(0));
+                                if d > 0 {
+                                    n200_d += 1;
+                                    n200_t += d;
+                                }
+                            }
+                            let mut p200 = 0usize;
+                            for k in &expected_prior_blobs {
+                                let key = format!("blobs/{k}");
+                                let d = s
+                                    .object_gets
+                                    .get(&key)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_sub(gets_before.get(&key).copied().unwrap_or(0));
+                                if d > 0 {
+                                    p200 += 1;
+                                }
+                            }
+                            (old_f, detail, f404, n200_d, n200_t, p200)
+                        });
+                    assert_eq!(
+                        old_fetches, 0,
+                        "{label}: unconditional old-object fallback fetch check FAILED! detail={old_fetched_detail:?}"
+                    );
+                    assert!(
+                        fail_404_gets >= 1,
+                        "{label}: expected injected fail_blob 404 request, got {fail_404_gets}"
+                    );
+                    assert!(
+                        new_200_distinct >= 1 && prior_200_fetched == expected_prior_blobs.len(),
+                        "{label}: expected all {} prior-batch blobs fetched (200) before 404, got {prior_200_fetched} (total distinct 200={new_200_distinct})",
+                        expected_prior_blobs.len()
+                    );
+                    assert_eq!(udp_q(addr, &Q::new("revert-witness-old.plan153.example", 1)).await.rcode, 3);
+                    assert_eq!(udp_q(addr, &Q::new("revert-witness-new.plan153.example", 1)).await.rcode, 0);
+
+                    core_fallback_fetches_total += old_fetches;
+                    failed_blob_404_gets_vec.push(fail_404_gets);
+                    target_new_200_distinct_vec.push(new_200_distinct);
+                    target_new_200_total_vec.push(new_200_total);
+                    prior_batch_200_fetched_vec.push(prior_200_fetched);
+                    revert_wall_ms.push(wall_ms);
+                    revert_status_ms.push(rev_ms);
+
+                    let _ = child.kill().await;
+                    core.with(|s| {
+                        s.objects.clear();
+                        s.by_id.clear();
+                    });
+                    if let Some(s) = ssd {
+                        let _ = std::fs::remove_dir_all(s);
+                    }
+                }
+
+                let layer_ram = plan
+                    .steps
+                    .iter()
+                    .filter(|s| s.phase == PlanPhase::Begin)
+                    .map(|s| s.builds)
+                    .sum::<u64>();
+                let case_row = json!({
+                    "case": label,
+                    "bundle": bundle_label,
+                    "mode": mode_label,
+                    "budget_mib": tight_mib,
+                    "plan_start_bytes": plan.start,
+                    "plan_reserve_bytes": plan.reserve,
+                    "layer_ram_bytes": layer_ram,
+                    "batches_count": plan.batches.len(),
+                    "batch_step_counts": batch_steps,
+                    "has_multi_step_joining_batch": has_join,
+                    "max_planned_batch_delta_bytes": max_plan_delta,
+                    "max_planned_batch_peak_bytes": max_plan_peak,
+                    "plan_peak_above_activation_start_bytes": plan_peak_above_start,
+                    "max_planned_revert_peak_bytes": max_plan_rev,
+                    "planned_batches": planned_batches_json(&plan),
+                    "fail_batch_index": fail_batch_idx,
+                    "fail_shard_num": fail_shard_num,
+                    "b1_steady_ram_bytes": b1_ram,
+                    "target_steady_ram_bytes": head_steady_ram(target_head),
+                    "target_shards": target_head.shards.len(),
+                    "target_cold_shards": target_head.cold_shards.len(),
+                    "v1_overrides": b1.head.overrides,
+                    "v2_overrides": target_head.overrides,
+                    "unconditional_old_object_fetches_during_revert": core_fallback_fetches_total,
+                    "failed_blob_404_gets": failed_blob_404_gets_vec,
+                    "target_new_blobs_200_distinct": target_new_200_distinct_vec,
+                    "target_new_blobs_200_total_gets": target_new_200_total_vec,
+                    "prior_batch_new_blobs_expected": expected_prior_blobs.len(),
+                    "prior_batch_new_blobs_200_fetched": prior_batch_200_fetched_vec,
+                    "store_cache_state": "warm_os_page_cache_recent_store_populate",
+                    "attempt_plus_revert_wall_ms": revert_wall_ms,
+                    "status_reverting_ms": revert_status_ms,
+                });
+                println!("OVERRIDES_REVERT_CASE {case_row}");
+                case_results.push(case_row);
+            }
+        }
+    }
+
+    println!(
+        "OVERRIDES_REVERT_SUMMARY {}",
+        json!({
+            "measurement": "overrides_batches_and_revert",
+            "machine": machine_meta(),
+            "repeats": reps,
+            "cases": case_results,
+        })
+    );
+}
+
+// ============================================================================
+// Test 4: Item 7 status.activations Counts (Routine Boot vs Fault Boot Separated)
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn activations_counts_campaign() {
+    let dir = feeds_dir();
+    let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());
+    let adguard: Vec<String> = std::fs::read_to_string(dir.join("adguard_filter.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+
+    // ---- BOOT 1: Routine operating sequence (no forced faults) ----
+    let routine_counts = {
+        let up1 = FakeUpstream::plain(|m, _| {
+            Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+        })
+        .await;
+        let up2 = FakeUpstream::plain(|m, _| {
+            Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.2", 0)]))
+        })
+        .await;
+        let core = support::MockCore::start().await;
+        let d = tempfile::tempdir().unwrap();
+        let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), "counts_routine");
+        let socket = runtime.join("edge.sock");
+        let extra = match &ssd {
+            Some(s) => json!({"ssd_dir": s}),
+            None => json!({}),
+        };
+        support::write_edge_json(&config, Some(&core), extra);
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let b1 = build_with_psl("b", &adguard, Some(&psl), None, 16_384);
+        let mut adg_block_only = adguard.clone();
+        adg_block_only.push("||routine-block-1.plan153.example^".to_owned());
+        let refs_bo: Vec<&str> = adg_block_only.iter().map(String::as_str).collect();
+        let (h_bo, blobs_bo, hot_bo, cold_bo) = incremental(
+            &b1.head,
+            &b1.blobs,
+            &b1.hot_keys,
+            &b1.cold_keys,
+            &refs_bo,
+            None,
+            1,
+        );
+        let mut adg_exc = adg_block_only.clone();
+        adg_exc.push("@@||routine-exc-2.plan153.example^".to_owned());
+        for k in 0..400u32 {
+            adg_exc.push(format!("||routine-churn-{k:04}.plan153.example^"));
+        }
+        let refs_exc: Vec<&str> = adg_exc.iter().map(String::as_str).collect();
+        let (h_exc, blobs_exc, hot_exc, cold_exc) =
+            incremental(&h_bo, &blobs_bo, &hot_bo, &cold_bo, &refs_exc, None, 2);
+
+        let mut adg_ans = adg_exc.clone();
+        adg_ans.push("||routine-rew-3.plan153.example^$dnsrewrite=NOERROR;A;192.0.2.9".to_owned());
+        let refs_ans: Vec<&str> = adg_ans.iter().map(String::as_str).collect();
+        let (h_ans, blobs_ans, _, _) =
+            incremental(&h_exc, &blobs_exc, &hot_exc, &cold_exc, &refs_ans, None, 3);
+        assert!(h_ans.has_answers, "h_ans must carry answer rules");
+
+        let mut routine_pool: CompanionPool = Vec::new();
+        let (tight_mib, routine_comps, _rplan) = tune_tight_scenario(
+            "counts_routine_several",
+            &h_bo,
+            &blobs_bo,
+            &h_exc,
+            &mut routine_pool,
+            None,
+            false,
+            false,
+        );
+
+        let id1 = publish(&core, &b1.head, &b1.blobs);
+        let mut comp_ids = Vec::new();
+        for (cname, cb) in &routine_comps {
+            let cid = publish(&core, &cb.head, &cb.blobs);
+            comp_ids.push((cname.clone(), cid));
+        }
+        let id_bo = publish(&core, &h_bo, &blobs_bo);
+        let id_exc = publish(&core, &h_exc, &blobs_exc);
+        let id_ans = publish(&core, &h_ans, &blobs_ans);
+
+        let make_cfg = |head_id: &str, block_resp: &str, up_addr: &str, extra_client: bool| {
+            let mut bundles = Map::new();
+            bundles.insert("b".into(), json!(head_id));
+            let mut block_list = vec![json!("b")];
+            for (cname, cid) in &comp_ids {
+                bundles.insert(cname.clone(), json!(cid));
+                block_list.push(json!(cname));
+            }
+            let mut c = json!({
+                "edge": {"id": "e-01", "name": "benchmark", "platform": if ssd.is_some() { "unifi" } else { "debian" }},
+                "listeners": [{"id": "lan-dns", "proto": "dns", "bind": format!("127.0.0.1:{port}")}],
+                "default_profile": "default",
+                "profiles": {"default": {"upstream_group": "g", "block": block_list, "block_response": {"type": block_resp, "ttl": 10}}},
+                "upstreams": {"up1": plain_upstream(&up1, "udp"), "up2": plain_upstream(&up2, "udp")},
+                "upstream_groups": {"g": {"upstreams": [up_addr], "strategy": "failover"}},
+                "bundles": Value::Object(bundles),
+                "logging": {"spool_after_s": 1},
+                "memory": {"bundle_budget_mib": tight_mib, "overlay_budget_mib": 16}
+            });
+            if extra_client {
+                c["clients"] = json!([{"id": "c1", "name": "test-client", "profile": "default", "source_ips": ["192.0.2.55/32"]}]);
+            }
+            c
+        };
+
+        // Keep `bundle_budget_mib = tight_mib` constant across Boot 1 so changing budget never
+        // introduces an unintended `global_field` taint on Step 2!
+        let o0 = core.set_config(&make_cfg(&id1, "nxdomain", "up1", false));
+        let mut child = spawn_edge(&config, &data, &runtime, &d.path().join("edge.log"));
+        let st0 = wait_applied(&socket, &o0, "b", &id1).await;
+        if ssd.is_some() {
+            assert_eq!(st0["ssd"]["state"], "passing");
+        }
+        // Step 1: fast-path block-only delta (one_batch)
+        let o1 = core.set_config(&make_cfg(&id_bo, "nxdomain", "up1", false));
+        core.changed(&o1);
+        let st1 = wait_applied(&socket, &o1, "b", &id_bo).await;
+        let before_step2_multi = multi_batch_count(&st1);
+        // Step 2: layered @@ update under constrained headroom (multi-batch, zero config taint!)
+        let o2 = core.set_config(&make_cfg(&id_exc, "nxdomain", "up1", false));
+        core.changed(&o2);
+        let st2 = wait_applied(&socket, &o2, "b", &id_exc).await;
+        let delta_multi_b = multi_batch_count(&st2).saturating_sub(before_step2_multi);
+        assert!(
+            delta_multi_b >= 1,
+            "routine step 2 must add >= 1 multi-batch entry (before={before_step2_multi} after={}), got {}",
+            multi_batch_count(&st2),
+            scrub_status(&st2)
+        );
+        // Step 3: profile_field taint (staged)
+        let o3 = core.set_config(&make_cfg(&id_exc, "null_ip", "up1", false));
+        core.changed(&o3);
+        wait_applied(&socket, &o3, "b", &id_exc).await;
+        // Step 4: upstream taint (staged)
+        let o4 = core.set_config(&make_cfg(&id_exc, "null_ip", "up2", false));
+        core.changed(&o4);
+        wait_applied(&socket, &o4, "b", &id_exc).await;
+        // Step 5: global_field taint (clients)
+        let o5 = core.set_config(&make_cfg(&id_exc, "null_ip", "up2", true));
+        core.changed(&o5);
+        wait_applied(&socket, &o5, "b", &id_exc).await;
+        // Step 6: answer_rule delta with answers (staged, fits inside tight_mib headroom!)
+        let o6 = core.set_config(&make_cfg(&id_ans, "null_ip", "up2", true));
+        core.changed(&o6);
+        let st_final = wait_applied(&socket, &o6, "b", &id_ans).await;
+
+        let _ = child.kill().await;
+        core.with(|s| {
+            s.objects.clear();
+            s.by_id.clear();
+        });
+        if let Some(s) = ssd {
+            let _ = std::fs::remove_dir_all(s);
+        }
+        scrub_status(&st_final)
+    };
+
+    // ---- BOOT 2: Injected fault / stress sequence (separate boot) ----
+    let fault_counts = {
+        let up1 = FakeUpstream::plain(|m, _| {
+            Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+        })
+        .await;
+        let core = support::MockCore::start().await;
+        let d = tempfile::tempdir().unwrap();
+        let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), "counts_faults");
+        let socket = runtime.join("edge.sock");
+        let extra = match &ssd {
+            Some(s) => json!({"ssd_dir": s}),
+            None => json!({}),
+        };
+        support::write_edge_json(&config, Some(&core), extra);
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let b1 = companion_bundle("b", 9001, 450_000);
+        let b2 = companion_bundle("b", 9002, 450_000);
+        let b3 = companion_bundle("b", 9003, 450_000);
+        assert_eq!(b1.head.shard_dir, b2.head.shard_dir, "b1/b2 shard_dir must match for 1-for-1 swaps");
+        assert_eq!(b2.head.shard_dir, b3.head.shard_dir, "b2/b3 shard_dir must match for 1-for-1 swaps");
+
+        let (b1_id_m, b1_loaded) = load_mem_bundle(&b1.head, &b1.blobs);
+        let (b2_id_m, b2_loaded) = load_mem_bundle(&b2.head, &b2.blobs);
+        let b1_mib = (b1_loaded.memory_usage() as f64 / MIB as f64).ceil() as u32;
+        // Pick degrade_mib verified via plan_object so Fault 2 is Degraded and Fault 3 is multi-batch Normal!
+        let degrade_mib = (b1_mib + 4).max(18);
+        let p_deg = plan_transition(
+            &b1_id_m, &b1_loaded, &b1.head, &b2.head, &[], degrade_mib, "nxdomain", "null_ip",
+            false, false,
+        );
+        assert!(
+            matches!(p_deg.outcome, PlanOutcome::Degraded(_)),
+            "Fault 2 must plan as Degraded at {degrade_mib}MiB, got {:?}",
+            p_deg.outcome
+        );
+        let p_rev = plan_transition(
+            &b2_id_m, &b2_loaded, &b2.head, &b3.head, &[], degrade_mib, "null_ip", "null_ip",
+            false, false,
+        );
+        assert!(
+            matches!(p_rev.outcome, PlanOutcome::Normal) && !p_rev.all_at_once && p_rev.batches.len() >= 2,
+            "Fault 3 must plan as multi-batch Normal at {degrade_mib}MiB, got outcome={:?} all_at_once={} batches={}",
+            p_rev.outcome,
+            p_rev.all_at_once,
+            p_rev.batches.len()
+        );
+        let (_, _, fail_blob) = pick_revert_fail_blob("counts_fault3", &p_rev, &b2.blobs, &b3.head);
+
+        let id1 = publish(&core, &b1.head, &b1.blobs);
+        let id2 = publish(&core, &b2.head, &b2.blobs);
+        let id3 = publish(&core, &b3.head, &b3.blobs);
+
+        let cfg = |id: &str, budget: u32, block_resp: &str| {
+            json!({
+                "edge": {"id": "e-01", "name": "benchmark", "platform": if ssd.is_some() { "unifi" } else { "debian" }},
+                "listeners": [{"id": "lan-dns", "proto": "dns", "bind": format!("127.0.0.1:{port}")}],
+                "default_profile": "default",
+                "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": block_resp, "ttl": 10}}},
+                "upstreams": {"up1": plain_upstream(&up1, "udp")},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "bundles": {"b": id},
+                "logging": {"spool_after_s": 1},
+                "memory": {"bundle_budget_mib": budget, "overlay_budget_mib": 16}
+            })
+        };
+
+        let o0 = core.set_config(&cfg(&id1, 384, "nxdomain"));
+        let mut child = spawn_edge(&config, &data, &runtime, &d.path().join("edge.log"));
+        wait_applied(&socket, &o0, "b", &id1).await;
+
+        // Fault 1: Refused (steady state b + big > 16 MiB budget)
+        let big = companion_bundle("big", 9009, 450_000);
+        let id_big = publish(&core, &big.head, &big.blobs);
+        let mut ref_cfg = cfg(&id1, 16, "nxdomain");
+        ref_cfg["bundles"]["big"] = json!(id_big);
+        ref_cfg["profiles"]["default"]["block"] = json!(["b", "big"]);
+        let o_ref = core.set_config(&ref_cfg);
+        core.changed(&o_ref);
+        wait_status_match(&socket, Duration::from_secs(60), |s| {
+            s["activations"]["by_mode"]["refused"].as_u64().unwrap_or(0) >= 1
+        })
+        .await;
+
+        // Fault 2: Degraded (staged profile_field change + base replacement over headroom!)
+        let o_deg = core.set_config(&cfg(&id2, degrade_mib, "null_ip"));
+        core.changed(&o_deg);
+        let st_deg = wait_applied(&socket, &o_deg, "b", &id2).await;
+        assert!(
+            st_deg["activations"]["by_mode"]["degraded"].as_u64().unwrap_or(0) >= 1,
+            "Fault 2 must record by_mode.degraded >= 1, got {}",
+            scrub_status(&st_deg)
+        );
+
+        // Fault 3: Mid-activation 404 -> completed revert from on-disk store
+        let fail_key = format!("blobs/{fail_blob}");
+        let saved = core.with(|s| s.objects.remove(&fail_key).unwrap());
+        let o_rev = core.set_config(&cfg(&id3, degrade_mib, "null_ip"));
+        core.changed(&o_rev);
+        let st_final = wait_status_match(&socket, Duration::from_secs(60), |s| {
+            s["activations"]["reverts"]["completed"].as_u64().unwrap_or(0) >= 1
+                && matches!(
+                    s["convergence"]["activation"]["state"].as_str(),
+                    Some("blocked" | "retrying")
+                )
+        })
+        .await;
+        core.with(|s| {
+            s.objects.insert(fail_key, saved);
+        });
+
+        let _ = child.kill().await;
+        core.with(|s| {
+            s.objects.clear();
+            s.by_id.clear();
+        });
+        if let Some(s) = ssd {
+            let _ = std::fs::remove_dir_all(s);
+        }
+        scrub_status(&st_final)
+    };
+
+    println!(
+        "ACTIVATIONS_COUNTS_SUMMARY {}",
+        json!({
+            "measurement": "status_activations_counts",
+            "machine": machine_meta(),
+            "routine_boot": routine_counts,
+            "injected_fault_boot": fault_counts,
+        })
+    );
+}

@@ -1047,7 +1047,9 @@ async fn secrets_resolved_redacted_and_missing() {
         &secrets,
     );
     sync(&f.client, "x.example").await;
-    let new_secrets = BTreeMap::from([("tok".to_owned(), "rotated".to_owned())]);
+    // Distinctive: every value resolved here joins the process-wide record that redacts the
+    // other tests' `Debug` output (`secrets::redact_resolved`).
+    let new_secrets = BTreeMap::from([("tok".to_owned(), "rotated-token-2".to_owned())]);
     let eff = f.client.update(
         spec(
             "p1",
@@ -2147,7 +2149,11 @@ fn detail_must_be_an_object() {
 }
 
 /// README §2 Secrets: a detail echoing a secret with `"` or `\` is dropped (the check sees the
-/// JSON-escaped form), and a one-character secret doesn't drop every detail.
+/// JSON-escaped form), and a short secret (redacted only as a whole token) doesn't drop a detail
+/// that holds it only inside a word. The short value is one no other test's text holds as a
+/// token: it joins the process-wide record that redacts their `Debug` output
+/// (`secrets::redact_resolved`), so "o" turned any standalone "o" there into a reference. The
+/// redactor's own tests cover a one-character secret.
 #[tokio::test]
 async fn secret_redaction_sees_escaped_forms_and_spares_short_secrets() {
     let secrets = BTreeMap::from([("tok".to_owned(), "quote\"and\\backslash".to_owned())]);
@@ -2162,7 +2168,7 @@ async fn secret_redaction_sees_escaped_forms_and_spares_short_secrets() {
         SyncResult::Verdict { detail, .. } => assert!(detail.is_none(), "{detail:?}"),
         other => panic!("{other:?}"),
     }
-    let secrets = BTreeMap::from([("tok".to_owned(), "o".to_owned())]);
+    let secrets = BTreeMap::from([("tok".to_owned(), "rovi".to_owned())]);
     let f = fixture_with(
         Role::Edge,
         configurable(),
@@ -2171,7 +2177,7 @@ async fn secret_redaction_sees_escaped_forms_and_spares_short_secrets() {
         &secrets,
     );
     match sync(&f.client, "x.example").await.result {
-        // {"from": "provider"} holds "o" only inside words.
+        // {"from": "provider"} holds "rovi" only inside a word.
         SyncResult::Verdict { detail, .. } => assert!(detail.is_some()),
         other => panic!("{other:?}"),
     }

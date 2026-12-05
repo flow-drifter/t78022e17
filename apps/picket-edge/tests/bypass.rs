@@ -1172,26 +1172,48 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
     let stored = || edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
     assert_eq!(stored().device, format_mac(&a));
     assert!(h.has("picket4", Some("127.0.0.1"), "1.2.3.4"));
-    // The address moves to device b: a's allow stops covering it.
+    // A DNS answer to device a too: its grant is the firewall's own per-device state, which only
+    // the firewall's neighbour task carries to a's new address below, so seeing it there marks
+    // that task's handling of the change as done (the bypass re-check handles the IP allow).
+    udp_q(e.dns(), &Q::new("ok.example", 1)).await;
+    assert!(
+        wait_until(T, || h.has("picket4", Some("127.0.0.1"), "93.184.216.34")).await,
+        "{:?}",
+        h.members("picket4")
+    );
+    // The address moves to device b: a's allow and grant stop covering it.
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: b }]);
     assert!(
         wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")
+            && !h.has("picket4", Some("127.0.0.1"), "93.184.216.34")
             && stored().addresses.is_empty())
         .await,
         "{:?} {:?}",
         h.members("picket4"),
         stored().addresses
     );
-    // Device a gains another address: its allow covers that one, and b's address stays out.
+    // Device a gains another address: its allow and grant cover that one, and b's stays out.
     edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
+    // The synchronisation point for the checks below is each of the change's two handlers having
+    // finished, shown by its positive effect alone (never by the absence of b's entries, which
+    // would wait a regression out): the bypass re-check's entry for a's new address and its
+    // stored allow listing that address — it grants new entries, and waits for the helper's acks,
+    // before it stores them — and the firewall's backfill of a's grant to that address. b's
+    // address holding a's allow or grant after that is the regression this test guards
+    // (edge-firewall.md §1), not a lag: the fixed 500 ms sleep this replaces failed on a slow
+    // runner whose store write (two fsyncs) took longer.
     assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")).await,
-        "{:?}",
-        h.members("picket4")
+        wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")
+            && h.has("picket4", Some("127.0.0.2"), "93.184.216.34")
+            && stored().addresses.iter().any(|s| s == "127.0.0.2"))
+        .await,
+        "a's new address isn't covered: {:?} {:?}",
+        h.members("picket4"),
+        stored().addresses
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
-        !h.has("picket4", Some("127.0.0.1"), "1.2.3.4"),
+        !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")
+            && !h.has("picket4", Some("127.0.0.1"), "93.184.216.34"),
         "b got a's allow back: {:?}",
         h.members("picket4")
     );
