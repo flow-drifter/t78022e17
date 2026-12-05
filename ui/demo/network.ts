@@ -6,6 +6,7 @@
 import { createHash } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
+import { NetStore, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
 
 interface Answer {
   status: number;
@@ -36,6 +37,24 @@ interface Network {
   webNames: string[];
   /** Requests an admin made of an edge (Update, Flush), by edge: the demo's edges never confirm them. */
   requests: Record<string, Rec[]>;
+  /** Upstreams and groups as core keeps them (#12): intents, read back resolved, with each group's members built from its preset. */
+  net: NetStore;
+}
+
+/**
+ * The demo's upstreams and groups, as intents (decision record 0220): the system Cloudflare group;
+ * Quad9 from its preset over DoT with its IPv6 members left out and an upstream of the admin's own
+ * (Quad9's ECS resolver, from the Quad9 preset with its address and TLS name set here), which the
+ * q9 lookup provider asks; and the home router as a plain group of its own.
+ */
+function demoNet(): NetStore {
+  return new NetStore(
+    [
+      { id: "quad9-ecs", name: "Quad9 with ECS", preset: { id: "quad9", params: {} }, ip: "9.9.9.11", tls_host: "dns11.quad9.net" },
+      { id: "router", name: "Home router", protocol: "udp", ip: "192.168.1.1", port: 53, operator: "lan" },
+    ],
+    [SYSTEM_GROUP, { id: "quad9", name: "Quad9", preset: { id: "quad9", params: {} }, exclude: ["v6a", "v6b"], upstreams: ["quad9-ecs"] }, { id: "lan", name: "Home router", upstreams: ["router"], strategy: "failover" }],
+  );
 }
 
 const states = new WeakMap<DemoState, Network>();
@@ -82,6 +101,7 @@ function network(s: DemoState): Network {
     replaced: null,
     webNames: ["picket.home.arpa"],
     requests: {},
+    net: demoNet(),
   };
   states.set(s, n);
   return n;
@@ -340,8 +360,15 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
         return l ? ok(l) : refuse(404, "not_found", "no such listener");
       }
       if (path === "/edges/pending") return ok(page(n.pending));
-      // One upstream, group or forward zone: from the captured collection (core's fixtures hold the lists).
-      if ((seg[0] === "upstreams" || seg[0] === "upstream-groups" || seg[0] === "forward-zones") && seg.length === 2) {
+      // Upstreams and groups with live defaults (#12): the store's, resolved as core resolves them.
+      if (path === "/upstreams") return ok(page(n.net.allUpstreams()));
+      if (path === "/upstream-groups") return ok(page(n.net.allGroups()));
+      if (seg[0] === "upstreams" && seg.length === 2) return n.net.upstream(seg[1]) ? ok(n.net.upstream(seg[1])) : refuse(404, "not_found", "no such upstream");
+      if (seg[0] === "upstream-groups" && seg.length === 2) return n.net.group(seg[1]) ? ok(n.net.group(seg[1])) : refuse(404, "not_found", "no such upstream group");
+      if (seg[0] === "upstreams" && seg[2] === "resolved") return n.net.upstreamView(seg[1]) ? ok(n.net.upstreamView(seg[1])) : refuse(404, "not_found", "no such upstream");
+      if (seg[0] === "upstream-groups" && seg[2] === "resolved") return n.net.groupView(seg[1]) ? ok(n.net.groupView(seg[1])) : refuse(404, "not_found", "no such upstream group");
+      // One forward zone: from the captured collection (core's fixtures hold the list).
+      if (seg[0] === "forward-zones" && seg.length === 2) {
         const all = (s.fixtures[`/${seg[0]}`] as { items: { id?: string }[] } | undefined)?.items ?? [];
         const one = all.find((x) => x.id === seg[1]);
         return one ? ok(one) : refuse(404, "not_found", `no such ${seg[0].replace(/s$/, "").replace("-", " ")}`);
@@ -359,6 +386,10 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (path === "/metrics" && q.get("edge")) return ok(edgeMetrics(a.body as Parameters<typeof edgeMetrics>[0]));
       return a;
     }
+
+    // A draft upstream's or group's view (#12): its overrides applied over its preset, as core does.
+    if (method === "POST" && path === "/upstream-drafts/resolve") return ok(viewOf("upstream", body));
+    if (method === "POST" && path === "/upstream-group-drafts/resolve") return ok(viewOf("group", body));
 
     // A zones change: a new root, as core makes one, refused as core refuses.
     const patch = body as { lanca?: { zones?: string[]; rotate_from?: string } } | undefined;

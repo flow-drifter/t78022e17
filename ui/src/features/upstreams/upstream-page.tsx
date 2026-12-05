@@ -1,27 +1,39 @@
+// One upstream (#11, #12; decision record 0220 "Upstreams and groups"). A standalone upstream may
+// inherit its endpoint from an upstream preset (Cloudflare, Quad9, NextDNS by address slot) and set
+// any field itself; the page shows each field's source with Reset, and a save sends only what is
+// set here. A group's member (`owner`) is built from the group's preset: read-only here.
 import * as React from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { InfoIcon, PencilIcon, XIcon } from "lucide-react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
 import { ImpactNote } from "@/components/patterns/impact";
-import { PageHeader, Panel } from "@/components/patterns/page";
+import { AddressListInput } from "@/components/patterns/inputs";
+import { Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
-import { SettingField } from "@/components/patterns/setting-field";
+import { ProvenanceAside, ProvenanceTag, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
 import { QueryView } from "@/components/patterns/states";
-import { SafeText } from "@/components/patterns/text";
+import { Mono, SafeText } from "@/components/patterns/text";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { StaleEntity } from "@/api/errors";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
-import type { UpstreamDef } from "@/api/types";
+import type { ResolvedView, UpstreamDef } from "@/api/types";
 import { UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { UPSTREAM_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
+import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
 import { isIpAddress, isUnspecified, joinBind, parsePort } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
 import { consumersFrom, groupUsers, isPlainUpstream, upstreamUsers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
+import { OWNED_SEP, getUpstreamResolved, ownerOf, resolveUpstreamDraft, useDraftView, useUpstreamPresets, useUpstreamResolved } from "./data";
+import { PresetLink } from "@/features/presets/preset-link";
 
 /** The key an upstream's change is followed under (features/rollout/follow.ts). */
 export const upstreamFollowKey = (id: string) => `upstream:${id}`;
@@ -30,82 +42,140 @@ export const UPSTREAMS_FOLLOW = "upstreams:list";
 
 type Protocol = NonNullable<UpstreamDef["protocol"]>;
 
-/** What the form edits. The port is the text typed, so a half-typed one is still a draft. */
+/** The fields an upstream inherits (from Picket's defaults or its preset) and can set itself. */
+type Live = "protocol" | "ip" | "port" | "tls_host" | "path" | "operator" | "block_page_ips";
+const LIVE: readonly Live[] = ["protocol", "ip", "port", "tls_host", "path", "operator", "block_page_ips"];
+
+/** What the form edits. The fields set here are kept as typed (the port as text, so a half-typed one is still a draft); the others inherit. */
 interface UpstreamValues {
   id: string;
   name: string;
-  protocol: Protocol;
-  ip: string;
-  port: string;
-  tls_host: string;
-  path: string;
-  operator: string;
+  preset: PresetRef | null;
+  own: Partial<Record<Live, string | string[]>>;
   trust_store: string;
 }
 
 const LABELS: Record<string, string> = {
   id: "Id",
   name: "Name",
+  preset: "Preset",
   protocol: "Protocol",
   ip: "IP address",
   port: "Port",
   tls_host: "TLS name",
   path: "DNS-over-HTTPS path",
   operator: "Operator",
+  block_page_ips: "Block page addresses",
   trust_store: "Certificate authorities to trust",
 };
 
 /** The port a protocol is usually served on. */
 const DEFAULT_PORT: Record<Protocol, string> = { dot: "853", doh: "443", udp: "53", tcp: "53" };
 
-const valuesOf = (u: UpstreamDef | undefined): UpstreamValues => ({
-  id: u?.id ?? "",
-  name: u?.name ?? "",
-  protocol: u?.protocol ?? "dot",
-  ip: u ? (u.ip ?? "") : "",
-  port: String(u?.port ?? 853),
-  tls_host: u?.tls_host ?? "",
-  path: u?.path ?? "",
-  operator: u?.operator ?? "",
-  trust_store: u?.trust_store ?? "",
-});
+/** A field's value as its control holds it: text, or a list of addresses. */
+function textOf(k: Live, v: unknown): string | string[] {
+  if (k === "block_page_ips") return Array.isArray(v) ? v.map(String) : [];
+  if (v === null || v === undefined) return "";
+  if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") return JSON.stringify(v);
+  // Picket's default address is none (0.0.0.0): an upstream without a preset has its address typed.
+  if (k === "ip" && (v === "0.0.0.0" || v === "::")) return "";
+  return String(v);
+}
 
-function validate(v: UpstreamValues, isNew: boolean): Record<string, string> {
+/** A field's value in words, for Reset and the source tags. */
+function sayField(k: Live, v: unknown): string {
+  if (k === "protocol") return label(UPSTREAM_PROTOCOL, typeof v === "string" ? v : "");
+  if (k === "block_page_ips") return Array.isArray(v) && v.length > 0 ? v.join(", ") : "none";
+  if (v === null || v === undefined || v === "" || (k === "ip" && v === "0.0.0.0")) return "none";
+  return typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v);
+}
+
+/** The form's values from core's view of the saved upstream: what it stores is what is set here. */
+function valuesOf(view: ResolvedView | undefined): UpstreamValues {
+  const stored = isPlain(view?.stored) ? view.stored : {};
+  const own: UpstreamValues["own"] = {};
+  for (const k of LIVE) if (Object.hasOwn(stored, k)) own[k] = textOf(k, stored[k]);
+  return {
+    id: typeof stored.id === "string" ? stored.id : "",
+    name: typeof stored.name === "string" ? stored.name : "",
+    preset: presetRefOf(stored),
+    own,
+    trust_store: typeof stored.trust_store === "string" ? stored.trust_store : "",
+  };
+}
+
+const START: UpstreamValues = { id: "", name: "", preset: null, own: {}, trust_store: "" };
+
+/** The values in effect: what is set here over what the view says is inherited, as the controls hold them. */
+function shownOf(v: UpstreamValues, view: ResolvedView | undefined) {
+  const f = liveFields<Live>({ own: v.own, onChange: () => undefined, view, layers: UPSTREAM_LAYERS });
+  const text = (k: Exclude<Live, "block_page_ips">) => textOf(k, f.value(k)) as string;
+  return {
+    protocol: (text("protocol") || "dot") as Protocol,
+    ip: text("ip"),
+    port: text("port"),
+    tls_host: text("tls_host"),
+    path: text("path"),
+    operator: text("operator"),
+    block_page_ips: textOf("block_page_ips", f.value("block_page_ips")) as string[],
+  };
+}
+
+function validate(v: UpstreamValues, view: ResolvedView | undefined, isNew: boolean, presets: PresetInfo[] | undefined): Record<string, string> {
   const out: Record<string, string> = {};
+  const s = shownOf(v, view);
   if (v.name.trim() === "") out.name = "Give the upstream a name: groups list it by this.";
   if (isNew) {
     const id = idProblem(v.id);
     if (id) out.id = id;
+    else if (v.id.includes(OWNED_SEP)) out.id = "An id may not hold --: it is kept for the members of a group's preset.";
   }
-  if (!isIpAddress(v.ip.trim())) out.ip = "Write the resolver's IP address, such as 1.1.1.1 or 2606:4700:4700::1111. An upstream is never looked up by name.";
-  else if (isUnspecified(v.ip.trim())) out.ip = "0.0.0.0 and :: are not a resolver's address.";
-  if (parsePort(v.port) === null) out.port = "A port is a whole number from 1 to 65535.";
-  if (!isPlainUpstream(v) && v.tls_host.trim() === "") out.tls_host = "DNS over TLS and DNS over HTTPS need the name on the upstream's certificate.";
-  if (v.protocol === "doh" && v.path.trim() !== "" && !v.path.trim().startsWith("/")) out.path = "The path starts with /, such as /dns-query.";
-  if (v.operator.trim() === "") out.operator = "Say who runs this resolver, such as cloudflare, quad9 or lan.";
-  else if (!/^[A-Za-z0-9._-]{1,64}$/.test(v.operator.trim())) out.operator = "1 to 64 letters, digits, dots, underscores and hyphens.";
+  const schema = presets?.find((p) => p.id === v.preset?.id)?.params_schema;
+  const params = v.preset && schema ? paramsProblem(schema, v.preset.params) : null;
+  if (params) out.preset = params;
+  if (!isIpAddress(s.ip.trim())) out.ip = "Write the resolver's IP address, such as 1.1.1.1 or 2606:4700:4700::1111. An upstream is never looked up by name.";
+  else if (isUnspecified(s.ip.trim())) out.ip = "0.0.0.0 and :: are not a resolver's address.";
+  if (parsePort(s.port) === null) out.port = "A port is a whole number from 1 to 65535.";
+  if (!isPlainUpstream(s) && s.tls_host.trim() === "") out.tls_host = "DNS over TLS and DNS over HTTPS need the name on the upstream's certificate.";
+  if (s.protocol === "doh" && s.path.trim() !== "" && !s.path.trim().startsWith("/")) out.path = "The path starts with /, such as /dns-query.";
+  if (s.operator.trim() === "") out.operator = "Say who runs this resolver, such as cloudflare, quad9 or lan.";
+  else if (!/^[A-Za-z0-9._-]{1,64}$/.test(s.operator.trim())) out.operator = "1 to 64 letters, digits, dots, underscores and hyphens.";
+  const ips = s.block_page_ips.map((x) => x.trim());
+  if (ips.some((x) => !isIpAddress(x))) out.block_page_ips = "Each entry is one IP address: a range is not accepted here.";
+  else if (ips.length > 16) out.block_page_ips = "At most 16 addresses.";
+  else if (new Set(ips).size !== ips.length) out.block_page_ips = "Each address once.";
   return out;
 }
 
-function bodyOf(v: UpstreamValues, saved: UpstreamDef | undefined): UpstreamDef {
-  const encrypted = !isPlainUpstream(v);
-  return {
-    ...(saved ?? {}),
-    id: saved?.id ?? v.id,
-    name: v.name.trim(),
-    protocol: v.protocol,
-    ip: v.ip.trim(),
-    port: parsePort(v.port) ?? 0,
-    // A value that does not apply to the protocol is not sent: core refuses a path on anything but DoH.
-    tls_host: encrypted ? v.tls_host.trim() || null : null,
-    path: v.protocol === "doh" ? v.path.trim() || null : null,
-    operator: v.operator.trim() || null,
-    trust_store: encrypted && v.trust_store.trim() !== "" ? v.trust_store : null,
-  };
+/**
+ * What a save sends (decision record 0220): the managed fields (id, name, preset) and each field
+ * set here, in core's types. A value that does not apply to the protocol is not sent, or is sent
+ * as none where the preset gives one (core refuses a TLS name on plain DNS, a path on anything but
+ * DoH).
+ */
+function bodyOf(v: UpstreamValues, view: ResolvedView | undefined): Record<string, unknown> {
+  const s = shownOf(v, view);
+  const encrypted = !isPlainUpstream(s);
+  const inherited = isPlain(view?.inherited) ? view.inherited : {};
+  const body: Record<string, unknown> = { id: v.id, name: v.name.trim(), preset: v.preset };
+  for (const k of LIVE) {
+    if (!Object.hasOwn(v.own, k)) continue;
+    if (k === "protocol") body.protocol = s.protocol;
+    else if (k === "ip") body.ip = s.ip.trim();
+    else if (k === "port") body.port = parsePort(s.port) ?? 0;
+    else if (k === "tls_host") body.tls_host = encrypted ? s.tls_host.trim() || null : null;
+    else if (k === "path") body.path = s.protocol === "doh" ? s.path.trim() || null : null;
+    else if (k === "operator") body.operator = s.operator.trim() || null;
+    else body.block_page_ips = s.block_page_ips.map((x) => x.trim()).filter(Boolean);
+  }
+  if (!encrypted && inherited.tls_host != null && !("tls_host" in body)) body.tls_host = null;
+  if (s.protocol !== "doh" && inherited.path != null && !("path" in body)) body.path = null;
+  if (encrypted && v.trust_store.trim() !== "") body.trust_store = v.trust_store;
+  return body;
 }
 
 /** Which groups and, through them, which profiles a change to this upstream reaches. */
-function Impact({ draft, saved }: { draft: UpstreamValues; saved: UpstreamDef | undefined }) {
+function Impact({ protocol, saved }: { protocol: Protocol; saved: UpstreamDef | undefined }) {
   const groups = useEntities("upstream-groups");
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
@@ -123,42 +193,144 @@ function Impact({ draft, saved }: { draft: UpstreamValues; saved: UpstreamDef | 
           : `${mine.length === 1 ? "The group" : `${mine.length} groups:`} ${mine.map((g) => g.name || g.id).join(", ")} ${mine.length === 1 ? "sends" : "send"} queries to it${
               users.size > 0 ? `, for ${[...users].slice(0, 6).join(", ")}${users.size > 6 ? ` and ${users.size - 6} more` : ""}` : ", but no profile or forward zone uses those groups"
             }.`,
-        isPlainUpstream(draft) && "Queries to it are not encrypted, so core accepts it only on a private or loopback address.",
+        isPlainUpstream({ protocol }) && "Queries to it are not encrypted, so core accepts it only on a private or loopback address.",
         mine.length > 0 && "Edges use the change once they apply it; an offline edge follows when it reconnects. Answers cached from its groups are fetched again.",
       ]}
     />
   );
 }
 
-function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSaved: (id: string) => void; onDeleted?: () => void }) {
+/** The fields a preset change can change, for its preview. */
+const PRESET_FIELDS: PresetField[] = LIVE.map((k) => ({ path: k, label: LABELS[k] ?? k, say: (v: unknown) => sayField(k, v) }));
+
+/** "Start from": a preset with its parameters, or none (every field typed here). For a new upstream. */
+function StartFrom({ presets, value, onChange, error }: { presets: PresetInfo[]; value: PresetRef | null; onChange: (p: PresetRef | null) => void; error: { id: string; error: string | null } }) {
+  const info = presets.find((p) => p.id === value?.id);
+  return (
+    <FormSection title="Start from" description="A preset gives the endpoint of one of a service's resolver addresses. The upstream inherits it as Picket builds it: a release that changes the service's address, TLS name or path changes this upstream too, except where a field is set here.">
+      <Choice
+        legend="Preset"
+        options={[...presets.map((p) => ({ value: p.id, label: `${p.title} (${p.id})`, help: p.help })), { value: "", label: "No preset", help: "Type the resolver's address, protocol and TLS name yourself." }]}
+        value={value?.id ?? ""}
+        onChange={(id) => onChange(id ? { id, params: {} } : null)}
+        field={error}
+      />
+      {info && value && <PresetParams schema={info.params_schema} value={value.params} onChange={(params) => onChange({ id: value.id, params })} idPrefix="upstream-preset" />}
+    </FormSection>
+  );
+}
+
+/** Change preset… and Remove preset, on a saved upstream's "Inherits from". */
+function PresetActions({ presets, v, view, source, set, isSet }: { presets: PresetInfo[]; v: UpstreamValues; view: ResolvedView; source: ResolvedView | undefined; set: (p: PresetRef | null) => void; isSet: (k: string) => boolean }) {
+  const [open, setOpen] = React.useState<"change" | "remove" | null>(null);
+  const current = presetOfView(source);
+  return (
+    <>
+      <Button type="button" variant="outline" size="sm" onClick={() => setOpen("change")}>
+        <PencilIcon /> {v.preset ? "Change preset…" : "Inherit from a preset…"}
+      </Button>
+      {v.preset && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("remove")}>
+          <XIcon /> Remove preset
+        </Button>
+      )}
+      {open === "change" && (
+        <ChangePresetDialog
+          heading={v.preset ? "Change preset" : "Inherit from a preset"}
+          description="Every field not set here follows the preset you choose. Nothing is saved until you save the upstream."
+          presets={presets}
+          current={v.preset}
+          view={source ?? view}
+          resolve={(preset) => resolveUpstreamDraft({ ...bodyOf(v, source), preset })}
+          queryKey={["upstream-draft", "change", v.id]}
+          fields={PRESET_FIELDS}
+          isSet={isSet}
+          onApply={(p) => {
+            set(p);
+            setOpen(null);
+          }}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open === "remove" && (
+        <RemovePresetDialog
+          title={current ? `Preset ${current.title} (${current.id})` : "The preset"}
+          view={source ?? view}
+          resolve={() => resolveUpstreamDraft({ ...bodyOf(v, source), preset: null })}
+          queryKey={["upstream-draft", "remove", v.id]}
+          fields={PRESET_FIELDS}
+          isSet={isSet}
+          onApply={() => {
+            set(null);
+            setOpen(null);
+          }}
+          onClose={() => setOpen(null)}
+        />
+      )}
+    </>
+  );
+}
+
+function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef; view?: ResolvedView; onSaved: (id: string) => void; onDeleted?: () => void }) {
   const groups = useEntities("upstream-groups");
+  const presets = useUpstreamPresets();
   const edges = useEdgeStatuses();
   const save = useSaveEntity("upstreams");
   const remove = useDeleteEntity("upstreams");
   const guard = usePageDraftGuard();
-  const start = React.useMemo(() => valuesOf(saved), [saved]);
-  const form = useFormState<UpstreamValues, UpstreamDef | undefined>({
+  const start = React.useMemo(() => (view ? valuesOf(view) : START), [view]);
+  // What the draft inherits: core's view of the saved upstream, or of the draft while it names
+  // another preset (or is new).
+  const [preset, setPreset] = React.useState<PresetRef | null>(start.preset);
+  const changed = !saved || !sameJson(preset, presetRefOf(view?.stored));
+  const draft = useDraftView("upstream", changed ? { id: "draft", name: "draft", preset } : null);
+  const draftView = draft.data && sameJson(presetRefOf(draft.data.stored), preset) ? draft.data : undefined;
+  const source = changed ? draftView : view;
+  const form = useFormState<UpstreamValues, ResolvedView | undefined>({
     initial: start,
-    source: saved,
-    validate: (v) => validate(v, !saved),
+    source: view,
+    validate: (v) => validate(v, source, !saved, presets.data),
     save: async (v, { overwrite, base }) => {
-      const body = bodyOf(v, saved);
-      const key = upstreamFollowKey(body.id ?? "");
+      const body = bodyOf(v, source);
+      const id = v.id;
+      const key = upstreamFollowKey(id);
       followConfigChange(key, saved ? "Upstream saved" : "Upstream created", edges);
       try {
-        const outcome = await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
+        let outcome;
+        if (!saved) outcome = await save.mutateAsync({ body });
+        else {
+          // Core's stored intent is what a save checks and "Save mine over it" merges (#12).
+          let against = base ?? view;
+          let send = body;
+          if (overwrite) {
+            const current = await getUpstreamResolved(id);
+            send = mergeIntents(storedIntent(against?.stored, UPSTREAM_LAYERS), body, storedIntent(current.stored, UPSTREAM_LAYERS), UPSTREAM_LAYERS);
+            against = current;
+          }
+          const check = async () => {
+            const now = await getUpstreamResolved(id);
+            if (!sameJson(storedIntent(now.stored, UPSTREAM_LAYERS), storedIntent(against?.stored, UPSTREAM_LAYERS))) throw new StaleEntity(now.effective);
+          };
+          outcome = await save.mutateAsync({ id, body: send, check });
+        }
         followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
       } catch (e) {
         endFollow(key);
         throw e;
       }
       guard.allowNext();
-      onSaved(body.id ?? "");
+      onSaved(id);
     },
   });
   const v = form.values;
-  const names = useNameAndId(form.set);
-  const encrypted = !isPlainUpstream(v);
+  if (!sameJson(v.preset, preset)) setPreset(v.preset);
+  const names = useNameAndId((k, x) => form.set(k, x));
+  const live = liveFields<Live>({ own: v.own, onChange: (own) => form.set("own", own as UpstreamValues["own"]), view: source, layers: UPSTREAM_LAYERS });
+  const shown = shownOf(v, source);
+  const encrypted = !isPlainUpstream(shown);
+  const setText = (k: Live, x: string | string[]) => live.set(k, x);
+  const prov = (k: Live) => live.prov(k, (x) => sayField(k, x));
+  const fieldProps = (k: Live) => ({ live: true, provenance: prov(k), onReset: () => live.reset(k), ...form.field(k) });
   const del = useDelete({
     what: "upstream",
     name: saved?.name || saved?.id || "",
@@ -177,28 +349,77 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
       onDeleted?.();
     },
   });
+  const presetName = presetOfView(source);
+  const setLabels = [...LIVE.filter((k) => live.isSet(k)).map((k) => LABELS[k] ?? k), ...(encrypted && v.trust_store.trim() !== "" ? [LABELS.trust_store ?? "Certificate authorities to trust"] : [])];
   return (
     <>
+      {saved && view && (
+        <InheritsPanel
+          view={source ?? view}
+          own="This upstream"
+          what="upstream"
+          setLabels={setLabels}
+          preset={(l) => <PresetLink kind="upstream" title={l.title || l.id || ""} id={l.id ?? ""} />}
+          problem={
+            source?.preset_problem ? (
+              <p role="alert" className="text-small text-critical-foreground">
+                Core cannot apply the preset {v.preset?.id}: {source.preset_problem}. Change its parameters or remove it.
+              </p>
+            ) : null
+          }
+        >
+          {presets.data && <PresetActions presets={presets.data} v={v} view={view} source={source} set={(p) => form.set("preset", p)} isSet={(k) => live.isSet(k as Live)} />}
+          {!sameJson(v.preset, presetRefOf(view.stored)) && (
+            <span className="text-small text-muted-foreground" data-slot="preset-note">
+              {v.preset ? "Saving makes it inherit from this preset: every field not set here follows it." : "Saving removes the preset: where nothing is set here, Picket's defaults apply."}
+            </span>
+          )}
+        </InheritsPanel>
+      )}
       <FormShell form={form} label={saved ? "Edit upstream" : "New upstream"} labels={LABELS} saveLabel={saved ? "Save upstream" : "Create upstream"} guard={guard} actions={saved && del.button}>
+        {!saved && presets.data && <StartFrom presets={presets.data} value={v.preset} onChange={(p) => form.set("preset", p)} error={form.field("preset")} />}
         <FormSection title="Basics">
-          <Field label="Name" required help="How the upstream is listed in its groups." {...form.field("name")}>
+          <Field label="Name" required help="How the upstream is listed in its groups. It is the upstream's own: a preset never sets it." {...form.field("name")}>
             {(control) => <Input {...control} value={v.name} onChange={(e) => (saved ? form.set("name", e.target.value) : names.setName(e.target.value))} autoComplete="off" className="max-w-md" />}
           </Field>
           {!saved && <IdField value={v.id} onChange={names.setId} field={form.field("id")} />}
+        </FormSection>
+        <FormSection
+          title="Endpoint"
+          tally={live.tally(LIVE.filter((k) => k !== "block_page_ips" && (k !== "tls_host" || encrypted) && (k !== "path" || shown.protocol === "doh")))}
+          description={
+            presetName ? (
+              <>
+                Where the resolver is and who runs it. Each field follows <PresetLink kind="upstream" title={presetName.title} id={presetName.id} /> until you type a value of your own; Reset gives it back.
+              </>
+            ) : (
+              "Where the resolver is and who runs it."
+            )
+          }
+        >
           <Choice
             legend="Protocol"
             help="How edges reach this resolver. A group holds either encrypted or plain upstreams, never both."
             options={options(UPSTREAM_PROTOCOL).map((o) => ({ value: o.value as Protocol, label: o.label, help: o.help }))}
-            value={v.protocol}
+            value={shown.protocol}
             onChange={(p) => {
               // The port follows the protocol while it is still the one the previous protocol suggested.
-              if (v.port === DEFAULT_PORT[v.protocol]) form.set("port", DEFAULT_PORT[p]);
-              form.set("protocol", p);
+              if (shown.port === DEFAULT_PORT[shown.protocol]) {
+                const next = DEFAULT_PORT[p];
+                const own = { ...v.own, protocol: p };
+                if (textOf("port", live.inherited("port")) === next) Reflect.deleteProperty(own, "port");
+                else own.port = next;
+                form.set("own", own);
+              } else setText("protocol", p);
             }}
             field={form.field("protocol")}
+            live={liveState(true, prov("protocol"))}
+            className={liveClass(liveState(true, prov("protocol")))}
+            aside={<ProvenanceAside label="Protocol" provenance={prov("protocol")} onReset={() => live.reset("protocol")} live />}
           />
           <div className="grid max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
-            <Field
+            <SettingField
+              {...fieldProps("ip")}
               label="IP address"
               required
               help={
@@ -206,38 +427,49 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
                   ? "The resolver's address. An upstream is reached by address and never looked up by name, so resolving never depends on itself."
                   : "The resolver's address on your own network: core accepts a plain upstream only on a private or loopback address."
               }
-              {...form.field("ip")}
             >
-              {(control) => <Input {...control} value={v.ip} onChange={(e) => form.set("ip", e.target.value)} autoComplete="off" spellCheck={false} placeholder={encrypted ? "1.1.1.1" : "192.168.1.2"} className="font-mono" />}
-            </Field>
-            <Field label="Port" required {...form.field("port")}>
-              {(control) => <Input {...control} value={v.port} onChange={(e) => form.set("port", e.target.value)} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
-            </Field>
+              {(control) => <Input {...control} value={shown.ip} onChange={(e) => setText("ip", e.target.value)} autoComplete="off" spellCheck={false} placeholder={encrypted ? "1.1.1.1" : "192.168.1.2"} className="font-mono" />}
+            </SettingField>
+            <SettingField {...fieldProps("port")} label="Port" required>
+              {(control) => <Input {...control} value={shown.port} onChange={(e) => setText("port", e.target.value)} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
+            </SettingField>
           </div>
           <When applies={encrypted}>
-            <Field label="TLS name" required help="The name on the upstream's certificate, such as one.one.one.one. The edge refuses the upstream when its certificate does not carry this name." {...form.field("tls_host")}>
-              {(control) => <Input {...control} value={v.tls_host} onChange={(e) => form.set("tls_host", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-md font-mono" />}
-            </Field>
-          </When>
-          <When applies={v.protocol === "doh"}>
-            <SettingField
-              label="DNS-over-HTTPS path"
-              help="The path the resolver serves queries on."
-              provenance={v.path.trim() === "" ? { source: "default" } : { source: "override", inherited: "/dns-query" }}
-              onReset={() => form.set("path", "")}
-              {...form.field("path")}
-            >
-              {(control) => <Input {...control} value={v.path} onChange={(e) => form.set("path", e.target.value)} placeholder="/dns-query" autoComplete="off" spellCheck={false} className="max-w-md font-mono" />}
+            <SettingField {...fieldProps("tls_host")} label="TLS name" required help="The name on the upstream's certificate, such as one.one.one.one. The edge refuses the upstream when its certificate does not carry this name.">
+              {(control) => <Input {...control} value={shown.tls_host} onChange={(e) => setText("tls_host", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-md font-mono" />}
             </SettingField>
           </When>
-          <Field
+          <When applies={shown.protocol === "doh"}>
+            <SettingField {...fieldProps("path")} label="DNS-over-HTTPS path" help="The path the resolver serves queries on. Empty: /dns-query.">
+              {(control) => <Input {...control} value={shown.path} onChange={(e) => setText("path", e.target.value)} placeholder="/dns-query" autoComplete="off" spellCheck={false} className="max-w-md font-mono" />}
+            </SettingField>
+          </When>
+          <SettingField
+            {...fieldProps("operator")}
             label="Operator"
             required
             help="Who runs this resolver, in one word: cloudflare, quad9, lan. Core uses it to keep the cross-check independent: it refuses a cross-check upstream run by the same operator as an upstream that forwards queries."
-            {...form.field("operator")}
           >
-            {(control) => <Input {...control} value={v.operator} onChange={(e) => form.set("operator", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-md" />}
-          </Field>
+            {(control) => <Input {...control} value={shown.operator} onChange={(e) => setText("operator", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-md" />}
+          </SettingField>
+        </FormSection>
+        <FormSection title="What its answers mean" tally={live.tally(["block_page_ips"])} description="How the cross-check reads this resolver's answers.">
+          <SettingField
+            {...fieldProps("block_page_ips")}
+            label="Block page addresses"
+            help="Addresses this resolver answers with when it blocks a name; the cross-check treats an answer holding one like a sinkhole answer."
+            effective={
+              shown.block_page_ips.length === 0
+                ? live.isSet("block_page_ips")
+                  ? "None: set here."
+                  : live.origin("block_page_ips").source === "preset"
+                    ? "None: the preset says this resolver doesn't answer with a block page."
+                    : "None."
+                : undefined
+            }
+          >
+            {(control) => <AddressListInput {...control} value={shown.block_page_ips} onChange={(x) => setText("block_page_ips", x)} placeholder="Add an address, such as 146.112.61.104" />}
+          </SettingField>
         </FormSection>
         <When applies={encrypted}>
           <FormSection title="Advanced" advanced description="Which certificate authorities the edge accepts for this upstream." notes={v.trust_store.trim() !== "" ? [{ label: "Certificate authorities to trust", value: "set here" }] : []} errors={form.field("trust_store").error ? 1 : 0}>
@@ -253,9 +485,52 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
             </SettingField>
           </FormSection>
         </When>
-        <Impact draft={v} saved={saved} />
+        <Impact protocol={shown.protocol} saved={saved} />
       </FormShell>
       {del.dialogs}
+    </>
+  );
+}
+
+/**
+ * A group's member (`owner`): built from the group's preset on every read, with no settings of its
+ * own (decision record 0220). Read-only, with why, and the way to leave it out.
+ */
+function OwnedUpstream({ view, owner }: { view: ResolvedView; owner: string }) {
+  const groups = useEntities("upstream-groups");
+  const group = groups.data?.find((g) => g.id === owner);
+  const eff = isPlain(view.effective) ? view.effective : {};
+  const preset = presetOfView(view);
+  const live = liveFields<Live>({ own: {}, onChange: () => undefined, view, layers: UPSTREAM_LAYERS });
+  const shown = (k: Live) => sayField(k, eff[k]);
+  const row = (k: Live): [React.ReactNode, React.ReactNode] => [
+    LABELS[k],
+    <span key={k} className="flex flex-wrap items-baseline gap-x-2">
+      {k === "protocol" || k === "operator" ? <SafeText>{shown(k)}</SafeText> : <Mono>{shown(k)}</Mono>}
+      <ProvenanceTag provenance={live.prov(k, (x) => sayField(k, x))} />
+    </span>,
+  ];
+  const rows = LIVE.filter((k) => (k !== "path" || eff.protocol === "doh") && (k !== "tls_host" || eff.tls_host)).map(row);
+  return (
+    <>
+      <section role="note" aria-label="Member of a group" className="flex gap-3 rounded-lg border border-primary/40 bg-accent/40 p-3 text-body" data-slot="owned-banner">
+        <InfoIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
+        <div className="space-y-1">
+          <p className="font-semibold">
+            Member of group{" "}
+            <Link to="/upstream-groups/$groupId" params={{ groupId: owner }} className="underline underline-offset-2">
+              <SafeText>{group?.name || owner}</SafeText>
+            </Link>{" "}
+            — built from its preset; change the group to leave it out.
+          </p>
+          <p className="text-small text-muted-foreground">
+            A group&apos;s member takes no settings of its own: Picket builds it from the group&apos;s preset every time it is read, so it follows the service&apos;s addresses. To use another port or trust store, make an upstream of your own from the same preset and add it to the group.
+          </p>
+        </div>
+      </section>
+      <Panel title="Endpoint" description={preset ? <>Every field comes from <PresetLink kind="upstream" title={preset.title} id={preset.id} />.</> : undefined}>
+        <Facts items={rows} />
+      </Panel>
     </>
   );
 }
@@ -276,8 +551,11 @@ export function UpstreamPage() {
   const { upstreamId = "" } = useParams({ strict: false });
   const navigate = useNavigate();
   const upstream = useEntity("upstreams", upstreamId);
+  const resolved = useUpstreamResolved(upstreamId);
   const groups = useEntities("upstream-groups");
   const u = upstream.data;
+  const owner = ownerOf(u);
+  const preset = presetOfView(resolved.data);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -290,6 +568,12 @@ export function UpstreamPage() {
         badges={
           u && (
             <PairBadges label="This upstream">
+              {owner && (
+                <PairBadge k="Member of" to="/upstream-groups/$groupId" params={{ groupId: owner }}>
+                  {groups.data?.find((g) => g.id === owner)?.name || owner}
+                </PairBadge>
+              )}
+              {preset && <PresetLink kind="upstream" title={preset.title} id={preset.id} badge />}
               <PairBadge k="Protocol">{label(UPSTREAM_PROTOCOL, u.protocol)}</PairBadge>
               <PairBadge k="Address" mono>
                 {joinBind(u.ip ?? "", u.port ?? 0)}
@@ -320,7 +604,17 @@ export function UpstreamPage() {
         />
       </Panel>
       <QueryView query={upstream} what="The upstream" rows={6}>
-        {(saved) => <UpstreamForm key={saved.id} saved={saved} onSaved={() => undefined} onDeleted={() => void navigate({ to: "/upstreams" })} />}
+        {(saved) => (
+          <QueryView query={resolved} what="Where the upstream's settings come from" rows={6}>
+            {(view) =>
+              ownerOf(saved) ? (
+                <OwnedUpstream view={view} owner={ownerOf(saved) ?? ""} />
+              ) : (
+                <UpstreamForm key={saved.id} saved={saved} view={view} onSaved={() => undefined} onDeleted={() => void navigate({ to: "/upstreams" })} />
+              )
+            }
+          </QueryView>
+        )}
       </QueryView>
     </div>
   );

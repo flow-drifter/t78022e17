@@ -4,10 +4,12 @@
 import { describe, expect, it } from "vitest";
 import { W5 } from "@/test/core-w5";
 import type { ResolvedView } from "@/api/types";
-import { LOOKUP_LAYERS, at, changedLeaves, intentOf, keysOf, leafPaths, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, segment, storedIntent } from "./inherit";
+import { GROUP_LAYERS, LOOKUP_LAYERS, UPSTREAM_LAYERS, at, byPath, changedLeaves, intentOf, keysOf, leafPaths, mergeIntents, normalize, originOf, overlay, overridesOf, presetRefOf, put, rebase, sameJson, segment, storedIntent, tallyOf, tallyWords } from "./inherit";
 
 const VIEW = W5["/lookup-providers/q9/resolved"] as ResolvedView;
 const MANAGED = { id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} } };
+/** What the captured q9 sets: its servers are an upstream group (a `dns` provider names one, and only that: #11, #12). */
+const GROUP = { config: { servers: { group: "quad9" } } };
 
 describe("the paths set here", () => {
   it("takes lists, scalars, null and an empty object as leaves", () => {
@@ -34,9 +36,9 @@ describe("the paths set here", () => {
   });
 
   it("reads what a stored intent sets: its leaves outside the managed fields", () => {
-    expect(overridesOf(VIEW, LOOKUP_LAYERS)).toEqual([]);
+    expect(overridesOf(VIEW, LOOKUP_LAYERS)).toEqual(["config.servers.group"]);
     const stored = { ...VIEW.stored as object, cache: { block_ttl_s: 3600 }, config: { servers: { group: "g" }, self_test: null }, recheck: {} };
-    expect(overridesOf({ ...VIEW, stored }, LOOKUP_LAYERS)).toEqual(["cache.block_ttl_s", "config.servers.group", "config.self_test"]);
+    expect(overridesOf({ ...VIEW, stored }, LOOKUP_LAYERS).sort(byPath)).toEqual(["cache.block_ttl_s", "config.self_test", "config.servers.group"]);
   });
 });
 
@@ -51,7 +53,7 @@ describe("what a save sends", () => {
   });
 
   it("compares stored intents without what core sets on its own", () => {
-    expect(storedIntent(VIEW.stored, LOOKUP_LAYERS)).toEqual(MANAGED);
+    expect(storedIntent(VIEW.stored, LOOKUP_LAYERS)).toEqual({ ...MANAGED, ...GROUP });
   });
 });
 
@@ -143,14 +145,18 @@ describe("what a form shows over what is inherited", () => {
   });
 
   it("says where an inherited value comes from: the preset by title, or Picket's default", () => {
-    expect(originOf(VIEW, "config.servers", LOOKUP_LAYERS.presetGives)).toEqual({ source: "preset", preset: "Quad9" });
-    expect(originOf(VIEW, "config.self_test", LOOKUP_LAYERS.presetGives)).toEqual({ source: "preset", preset: "Quad9" });
+    expect(originOf(VIEW, "config.rules", LOOKUP_LAYERS.presetGives)).toEqual({ source: "preset", preset: "Quad9", id: "quad9" });
+    expect(originOf(VIEW, "config.self_test", LOOKUP_LAYERS.presetGives)).toEqual({ source: "preset", preset: "Quad9", id: "quad9" });
     expect(originOf(VIEW, "cache.block_ttl_s", LOOKUP_LAYERS.presetGives)).toEqual({ source: "default" });
+    // The group set here replaces nothing inherited: the preset gives no servers (they are the group's).
+    expect(originOf(VIEW, "config.servers", LOOKUP_LAYERS.presetGives)).toEqual({ source: "default" });
     // Set here, core says what Reset brings back, not from where: the layers tell.
-    const set = { ...VIEW, provenance: { ...VIEW.provenance, "config.servers.group": { source: "override" as const } } };
-    Reflect.deleteProperty(set.provenance, "config.servers");
-    expect(originOf(set, "config.servers", LOOKUP_LAYERS.presetGives)).toEqual({ source: "preset", preset: "Quad9" });
-    expect(originOf({ ...set, preset_problem: "no such preset" }, "config.servers", LOOKUP_LAYERS.presetGives)).toEqual({ source: "default" });
+    const set = { ...VIEW, provenance: { ...VIEW.provenance, "config.qtype": { source: "override" as const } } };
+    expect(originOf(set, "config.qtype", LOOKUP_LAYERS.presetGives)).toEqual({ source: "preset", preset: "Quad9", id: "quad9" });
+    expect(originOf({ ...set, preset_problem: "no such preset" }, "config.qtype", LOOKUP_LAYERS.presetGives)).toEqual({ source: "default" });
+    // Core says it itself when it says it (`inherited_from`): the branch production takes.
+    const told = { ...VIEW, provenance: { ...VIEW.provenance, "config.qtype": { source: "override" as const, inherited: "A", inherited_from: "preset" as const } } };
+    expect(originOf(told, "config.qtype", () => false)).toEqual({ source: "preset", preset: "Quad9", id: "quad9" });
   });
 });
 
@@ -164,5 +170,32 @@ describe("keys with dots", () => {
     expect(changedLeaves({ "a.b": 1 }, { "a.b": 2 }, "config")).toEqual(["config.a~1b"]);
     expect(keysOf("config.a~1b~0c")).toEqual(["config", "a.b~c"]);
     expect(segment("a.b~c")).toBe("a~1b~0c");
+  });
+});
+
+describe("upstreams and groups (#12, decision record 0220)", () => {
+  it("keep their identity, preset and read-only fields out of the layers, and send the managed ones", () => {
+    const view = { stored: { id: "q", name: "Q", preset: { id: "quad9", params: {} }, owner: "g", port: 8853 }, inherited: { port: 853 } };
+    expect(overridesOf(view, UPSTREAM_LAYERS)).toEqual(["port"]);
+    expect(storedIntent(view.stored, UPSTREAM_LAYERS)).toEqual({ id: "q", name: "Q", preset: { id: "quad9", params: {} }, port: 8853 });
+    expect(intentOf({ id: "g", name: "G", members: ["g--v4a"], strategy: "failover" }, ["strategy"], GROUP_LAYERS)).toEqual({ id: "g", name: "G", preset: null, strategy: "failover" });
+    // The preset gives an upstream its endpoint and a group its strategy and cache setting; nothing else.
+    expect(UPSTREAM_LAYERS.presetGives("tls_host", "dns.quad9.net")).toBe(true);
+    expect(UPSTREAM_LAYERS.presetGives("trust_store", null)).toBe(false);
+    expect(GROUP_LAYERS.presetGives("strategy", "fastest")).toBe(true);
+    expect(GROUP_LAYERS.presetGives("upstreams", [])).toBe(false);
+  });
+
+  it("reads a preset reference, with no parameters as none", () => {
+    expect(presetRefOf({ preset: { id: "cloudflare" } })).toEqual({ id: "cloudflare", params: {} });
+    expect(presetRefOf({ preset: null })).toBeNull();
+  });
+
+  it("counts a section's settings by where their values come from, for its head", () => {
+    const set = new Set(["a", "b"]);
+    const t = tallyOf(["a", "b", "c", "d", "e"], (p) => set.has(p), (p) => (p === "e" ? { source: "default" } : { source: "preset", preset: "Quad9" }));
+    expect(t).toEqual({ set: 2, preset: 2, default: 1 });
+    expect(tallyWords(t)).toBe("2 set here · 2 from preset · 1 default");
+    expect(tallyWords({ set: 0, preset: 0, default: 3 })).toBe("3 defaults");
   });
 });

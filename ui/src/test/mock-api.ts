@@ -2,6 +2,7 @@ import { vi } from "vitest";
 import fixtures from "./fixtures/core.json";
 import alertKinds from "./fixtures/alert-kinds.json";
 import { resolveIntent } from "./lookup-core";
+import { NetStore, viewOf } from "./net-model";
 import { answerViolations, contractViolations, isJsonType, refusalViolations } from "./contract";
 import { protectionAnswer, reachAnswer, withConfigured } from "./devices";
 import { withRollout } from "./rollout";
@@ -167,6 +168,18 @@ export function mockApi(routes: Route[] = []) {
     const resolvedOf = req.method === "GET" ? /^\/lookup-providers\/([^/]+)\/resolved$/.exec(path) : null;
     const adopted = resolvedOf ? lookup(`/lookup-providers/${resolvedOf[1]}`) : undefined;
     if (adopted && typeof adopted === "object") return respond(200, resolveIntent(adopted as Record<string, unknown>));
+    // Upstreams and groups with live defaults (#12) by a core holding the upstreams and groups served
+    // here (test/net-model.ts): a group's intent is its own upstreams (its preset's members left
+    // out), an upstream's every field it holds; an owned member's view carries its `owner`.
+    if (req.method === "POST" && path === "/upstream-drafts/resolve") return respond(200, viewOf("upstream", body));
+    if (req.method === "POST" && path === "/upstream-group-drafts/resolve") return respond(200, viewOf("group", body));
+    const netView = req.method === "GET" ? /^\/(upstreams|upstream-groups)\/([^/]+)\/resolved$/.exec(path) : null;
+    if (netView) {
+      const store = netStoreOf(lookup);
+      const id = decodeURIComponent(netView[2]!);
+      const v = netView[1] === "upstreams" ? store.upstreamView(id) : store.groupView(id);
+      if (v) return respond(200, v);
+    }
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
     if (w5 !== undefined) return respond(200, withConfigured(path, w5, lookup));
     if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
@@ -197,7 +210,23 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
   };
 }
 
-/** The calls that change something: exclude GETs, the read-only listener and interface checks, and a lookup provider draft's view (#12). */
+/** The calls that change something: exclude GETs, the read-only listener and interface checks, and a draft's view (#12: a lookup provider's, an upstream's, a group's). */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || /^\/lookup-modules\/[^/]+\/resolve$/.test(c.path) || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || /^\/lookup-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path) || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
+}
+
+/**
+ * The upstreams and groups a mock serves (its routes, else the captured ones) as core holds them:
+ * stored upstreams (not a group's members) with every field they hold, and groups with their own
+ * upstreams (the members their preset gives left out).
+ */
+function netStoreOf(lookup: (p: string) => unknown): NetStore {
+  const items = (p: string) => ((lookup(p) as { items?: Record<string, unknown>[] } | undefined)?.items ?? []);
+  const upstreams = items("/upstreams").filter((u) => !u.owner);
+  const groups = items("/upstream-groups").map((g) => {
+    const members = (g.members as string[] | undefined) ?? [];
+    const rest = Object.fromEntries(Object.entries(g).filter(([k]) => k !== "members"));
+    return { ...rest, upstreams: ((g.upstreams as string[] | undefined) ?? []).filter((u) => !members.includes(u)) };
+  });
+  return new NetStore(upstreams, groups);
 }

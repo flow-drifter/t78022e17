@@ -6,6 +6,49 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Upstreams' and groups' live defaults, group-only `dns` servers, Presets — #11, #12 (decision record 0220)
+
+Upstreams and groups store their intent and inherit from presets; a `dns` lookup provider's
+servers are an upstream group and nothing else; block page addresses moved from Settings onto
+upstreams. Mock cores now resolve as core's `config::layers` does, `inherited_from` and
+`inherited_path` included (`test/layers.ts`); `test/net-model.ts` builds the presets and keeps
+upstreams and groups as intents (also the demo's), `test/net-core.ts` serves it to tests, and
+`mockApi` answers the upstream and group views and drafts from the entities it serves. The fixtures'
+`cf-dot-*` / `cf-doh` upstreams are the system group's members `cloudflare--…`; the `dns` defaults
+capture holds the module's `qtype` and `rules` (no `transport`).
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/upstreams/upstreams.test.tsx` › leads with the groups… | Members link to `cloudflare--dot-v4a`; also checks the preset badges and "From group Cloudflare" |
+| `features/upstreams/upstreams.test.tsx` › shows only what applies to its protocol, and sends none of what does not | Against a preset upstream (`q9-ecs`): the body is the stored form, the TLS name it set sent as none for plain DNS |
+| `features/upstreams/upstreams.test.tsx` › names its problems by field before sending anything | Renamed "…and sends only what it sets": "No preset" by default; protocol and port inherit and are not sent |
+| `features/upstreams/upstreams.test.tsx` › a half-typed port is a draft… / › in a group it cannot be deleted… | On `q9-ecs`, which the Quad9 group lists (the system group's members are read-only) |
+| `features/upstreams/upstreams.test.tsx` › orders its upstreams, refuses a mix of encrypted and plain in place, and saves the order | Renamed "a group of its own upstreams orders them…": a group with no preset; the body is its stored form |
+| `features/upstreams/upstreams.test.tsx` › keeps the keyboard focus in its list of upstreams… | On a group of five own upstreams |
+| `features/upstreams/upstreams.test.tsx` › a new group needs an upstream… | "Start empty" by default; the body is `{id, name, preset: null, upstreams}` |
+| `features/upstreams/upstreams.test.tsx` › warns, before saving, that core's resolver and a lookup provider would refuse… | The extra upstreams are added as the group's own, after its preset's five members |
+| `features/lookup-providers/pages.test.tsx` › offers the module's list or a group, takes no transport with a group… | Replaced by "asks for one upstream group, with no server list and no transport…" (`servers_group_only`) |
+| `features/lookup-providers/pages.test.tsx` › sets the transport here with the servers it lists… / › forgets a list typed while servers came from a group… | Deleted: a `dns` provider lists no servers and stores no transport (`transport_from_group`) |
+| `features/lookup-providers/pages.test.tsx` › changes or detaches the preset of a saved provider… | Replaced by "changes or removes the preset of a saved provider, previewing what changes…" (Change preset…, Remove preset) |
+| `features/lookup-providers/pages.test.tsx` › names a preset core cannot apply by its reference, and offers to detach it | Renamed "…offers to remove it": Remove preset instead of Detach |
+| `features/lookup-providers/pages.test.tsx` › is created from a name and a module… / › inherits from a preset… / › keeps a setting set here when the preset changes… / › puts the module and the preset back on Discard… | A group is chosen (required); the origin checked is a module setting the preset gives (`qtype`, `rules`); the second makes the group from the Quad9 group preset in place; the third changes to a preset the mock core cannot build |
+| `features/lookup-providers/pages.test.tsx` › shows the chain it inherits from, and resets the connection… | "Preset: Quad9 (quad9)" in the chain; Reset the connection keeps the provider's group |
+| `features/lookup-providers/pages.test.tsx` and `features/lists/inherit.test.ts` (live defaults) | Bodies carry the provider's group; Reset says what it brings back ("Reset to 86,400 seconds (default)") |
+| `features/settings/settings.test.tsx` › the group picker tests | Rows read name then id; a new group made in place starts empty and saves its stored form ("Create and choose") |
+| `features/settings/model.test.ts` › takes only addresses, not ranges, as the cross-check's block page addresses | Deleted with the setting: block page addresses are each upstream's (on its page, inheritable from its preset) |
+
+Added: `test/layers.test.ts` (the mocks' provenance, the `dns` module defaults, group members and
+upstream overrides), `features/presets/presets.test.tsx` (each kind's presets with parameters, what
+they set and Used by; a badge leads to its entry), `demo/net.test.ts` (draft views apply their
+overrides in the demo; the system group's members), and in `features/upstreams/upstreams.test.tsx`
+› where each upstream field comes from with Reset, › a new upstream from a preset, › Change preset…
+and Remove preset on an upstream, › a group's member read-only, › a group's preset members with
+Leave out, its own upstreams and the strategy with Reset, › removing a group's preset warns its
+members go, › a new group from the NextDNS preset; in `features/lookup-providers/pages.test.tsx` ›
+a NextDNS provider's new group starts on the NextDNS group preset; in `features/lists/inherit.test.ts`
+› upstream and group layers, preset references, section tallies. `scripts/layout.test.mjs` covers
+the Presets tabs, a group's preset members, the upstream page and the new-group dialog at phone width.
+
 ## Shared upstream groups and lookup providers' live defaults — #11, #12 (decision record 0220)
 
 Core's resolver, the cross-check and a `dns` lookup provider's servers name shared upstream

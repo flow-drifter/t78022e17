@@ -497,8 +497,8 @@ describe("the tabs", () => {
     expect(within(document.querySelector("[data-slot=error-summary]") as HTMLElement).getByRole("link", { name: /Cross-check/ })).toHaveAttribute("href", `#${screen.getByRole("button", { name: "Upstream group that answers the cross-check" }).id}`);
     await user.click(screen.getByRole("button", { name: "Upstream group that answers the cross-check" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
-    expect(dialog.getByRole("button", { name: /^Home router 1 upstream, plain DNS · not taken: it holds plain DNS upstreams/ })).toBeDisabled();
-    expect(dialog.getByRole("button", { name: /^Many 9 upstreams, encrypted · not taken: it has 9 upstreams; at most 8/ })).toBeDisabled();
+    expect(dialog.getByRole("button", { name: /^Home router home 1 upstream, plain DNS · not taken: it holds plain DNS upstreams/ })).toBeDisabled();
+    expect(dialog.getByRole("button", { name: /^Many many 9 upstreams, encrypted · not taken: it has 9 upstreams; at most 8/ })).toBeDisabled();
     // Searched by an upstream's address, too.
     await user.type(dialog.getByLabelText("Search upstream groups"), "9.9.9.9");
     expect(dialog.queryByRole("button", { name: /^Home router/ })).toBeNull();
@@ -538,7 +538,7 @@ describe("the tabs", () => {
     expect(choice).toHaveTextContent("A shared upstream group");
     expect(await screen.findByRole("list", { name: "Upstreams of Quad9" }, T)).toHaveTextContent("Quad9 DoT · DNS over TLS · 9.9.9.9:853");
     expect(screen.getByRole("link", { name: "Open the group Quad9" })).toHaveAttribute("href", "/upstream-groups/quad9");
-    expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Quad9 · 1 upstream, encrypted");
+    expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Quad9 (quad9) · 1 upstream, encrypted");
     // No endpoint is typed here any more: the group holds it.
     expect(screen.queryByLabelText("IP address")).toBeNull();
     expect(screen.queryByLabelText("Certificate authorities")).toBeNull();
@@ -586,7 +586,9 @@ describe("the tabs", () => {
     await user.type(within(form).getByLabelText(/^Name/), "LAN router");
     await user.click(within(form).getByRole("combobox", { name: /Upstreams/ }));
     await user.click(await screen.findByRole("option", { name: /^Router/ }, T));
-    await user.click(within(form).getByRole("button", { name: "Create upstream group" }));
+    // Of the admin's own upstreams: "Start empty" is where a new group starts without a suggested preset.
+    expect(within(form).getByRole("radio", { name: "Start empty" })).toBeChecked();
+    await user.click(within(form).getByRole("button", { name: "Create and choose" }));
     // Made, but core's resolver takes no plain group: back in the list, not chosen, with why.
     const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
     expect(await dialog.findByText(/The group LAN router was made, but it is not taken here: it holds plain DNS upstreams/, undefined, T)).toBeInTheDocument();
@@ -645,11 +647,12 @@ describe("the tabs", () => {
     await user.type(within(form).getByLabelText(/^Name/), "Quad9 again");
     await user.click(within(form).getByRole("combobox", { name: /Upstreams/ }));
     await user.click(await screen.findByRole("option", { name: /^Quad9 DoT/ }, T));
-    await user.click(within(form).getByRole("button", { name: "Create upstream group" }));
+    await user.click(within(form).getByRole("button", { name: "Create and choose" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
-    expect(mutations(calls).find((c) => c.path === "/upstream-groups")!.body).toMatchObject({ id: "quad9-again", name: "Quad9 again", upstreams: ["q9-dot"] });
+    // The stored form: no preset, its own upstreams.
+    expect(mutations(calls).find((c) => c.path === "/upstream-groups")!.body).toEqual({ id: "quad9-again", name: "Quad9 again", preset: null, upstreams: ["q9-dot"] });
     // Chosen, still on Settings, with the draft as it was.
-    await waitFor(() => expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Quad9 again · 1 upstream, encrypted"), T);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Quad9 again (quad9-again) · 1 upstream, encrypted"), T);
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toEqual({ resolver: { group: "quad9-again" } });

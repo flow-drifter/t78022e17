@@ -67,7 +67,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -78,7 +80,6 @@
     "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -302,7 +303,7 @@
       "type": "object"
      },
      "RawServer": {
-      "description": "A server, by IP (never resolved), as for upstreams (edge.md \u00a76).",
+      "description": "A server, by IP (never resolved), as for upstreams (edge.md §6).",
       "properties": {
        "ip": {
         "format": "ip",
@@ -454,7 +455,7 @@
       "type": "string"
      },
      "SelfTest": {
-      "description": "A self-test (providers.md \u00a74 \"Self-tests\"): `cron` is UTC and parsed with `croner`.",
+      "description": "A self-test (providers.md §4 \"Self-tests\"): `cron` is UTC and parsed with `croner`.",
       "properties": {
        "cron": {
         "type": "string"
@@ -581,7 +582,7 @@
      },
      "servers": {
       "$ref": "#/$defs/RawServers",
-      "description": "Where the questions go: 1\u20138 servers listed here, tried in order, or `{\"group\": \"<id>\"}`,\nthe members of a shared upstream group in the group's order (at most 8; core puts them\nhere before the provider runs, with each member's own protocol, so an edge never needs the\ngroup). A server that failed is skipped for 30 s while another works."
+      "description": "Where the questions go: 1–8 servers listed here, tried in order, or `{\"group\": \"<id>\"}`,\nthe members of a shared upstream group in the group's order (at most 8; core puts them\nhere before the provider runs, with each member's own protocol, so an edge never needs the\ngroup). A server that failed is skipped for 30 s while another works."
      },
      "transport": {
       "$ref": "#/$defs/UpstreamProtocol",
@@ -607,25 +608,10 @@
      "id": "quad9",
      "title": "Quad9",
      "params_schema": {
-      "$defs": {
-       "Encrypted": {
-        "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
-        "enum": [
-         "dot",
-         "doh"
-        ],
-        "type": "string"
-       }
-      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "`quad9` parameters.",
-      "properties": {
-       "transport": {
-        "$ref": "#/$defs/Encrypted",
-        "description": "`dot` (default) or `doh`."
-       }
-      },
-      "title": "Quad9Params",
+      "additionalProperties": false,
+      "description": "`quad9` preset parameters: none (the servers come from the provider's group).",
+      "title": "Quad9PresetParams",
       "type": "object"
      }
     },
@@ -633,24 +619,10 @@
      "id": "nextdns",
      "title": "NextDNS",
      "params_schema": {
-      "$defs": {
-       "Encrypted": {
-        "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
-        "enum": [
-         "dot",
-         "doh"
-        ],
-        "type": "string"
-       }
-      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "`nextdns` parameters.",
+      "additionalProperties": false,
+      "description": "`nextdns` preset parameters (the profile is the group's: core's `nextdns` group preset).",
       "properties": {
-       "profile": {
-        "description": "The NextDNS configuration ID (e.g. `abc123`).",
-        "pattern": "^[A-Za-z0-9]{1,32}$",
-        "type": "string"
-       },
        "self_test": {
         "default": null,
         "description": "A name on the profile's denylist, checked hourly (catches the free plan's monthly limit,\npast which NextDNS answers without filtering).",
@@ -658,16 +630,9 @@
          "string",
          "null"
         ]
-       },
-       "transport": {
-        "$ref": "#/$defs/Encrypted",
-        "description": "`dot` (default) or `doh`."
        }
       },
-      "required": [
-       "profile"
-      ],
-      "title": "NextDnsParams",
+      "title": "NextDnsPresetParams",
       "type": "object"
      }
     }
@@ -794,26 +759,7 @@
      "cron": "0 * * * *",
      "expect": "block",
      "name": "isitblocked.org"
-    },
-    "servers": [
-     {
-      "ip": "9.9.9.9",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "149.112.112.112",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "2620:fe::fe",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "2620:fe::9",
-      "tls_host": "dns.quad9.net"
-     }
-    ],
-    "transport": "dot"
+    }
    },
    "category": "security"
   }
@@ -1026,16 +972,16 @@
      "optimistic": true,
      "strategy": "fastest",
      "upstreams": [
-      "cf-dot-1",
-      "cf-dot-2",
-      "cf-dot-3",
-      "cf-dot-4",
-      "cf-doh"
+      "cloudflare--dot-v4a",
+      "cloudflare--dot-v4b",
+      "cloudflare--dot-v6a",
+      "cloudflare--dot-v6b",
+      "cloudflare--doh-v4a"
      ]
     }
    },
    "upstreams": {
-    "cf-doh": {
+    "cloudflare--doh-v4a": {
      "ip": "1.1.1.1",
      "path": "/dns-query",
      "port": 443,
@@ -1043,28 +989,28 @@
      "tls_host": "cloudflare-dns.com",
      "trust_store": null
     },
-    "cf-dot-1": {
+    "cloudflare--dot-v4a": {
      "ip": "1.1.1.1",
      "port": 853,
      "protocol": "dot",
      "tls_host": "one.one.one.one",
      "trust_store": null
     },
-    "cf-dot-2": {
+    "cloudflare--dot-v4b": {
      "ip": "1.0.0.1",
      "port": 853,
      "protocol": "dot",
      "tls_host": "one.one.one.one",
      "trust_store": null
     },
-    "cf-dot-3": {
+    "cloudflare--dot-v6a": {
      "ip": "2606:4700:4700::1111",
      "port": 853,
      "protocol": "dot",
      "tls_host": "one.one.one.one",
      "trust_store": null
     },
-    "cf-dot-4": {
+    "cloudflare--dot-v6b": {
      "ip": "2606:4700:4700::1001",
      "port": 853,
      "protocol": "dot",
@@ -13487,25 +13433,9 @@
       "expect": "block",
       "name": "isitblocked.org"
      },
-     "servers": [
-      {
-       "ip": "9.9.9.9",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "149.112.112.112",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "2620:fe::fe",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "2620:fe::9",
-       "tls_host": "dns.quad9.net"
-      }
-     ],
-     "transport": "dot"
+     "servers": {
+      "group": "quad9"
+     }
     },
     "fail_mode": "open",
     "id": "q9",
@@ -13618,25 +13548,9 @@
     "expect": "block",
     "name": "isitblocked.org"
    },
-   "servers": [
-    {
-     "ip": "9.9.9.9",
-     "tls_host": "dns.quad9.net"
-    },
-    {
-     "ip": "149.112.112.112",
-     "tls_host": "dns.quad9.net"
-    },
-    {
-     "ip": "2620:fe::fe",
-     "tls_host": "dns.quad9.net"
-    },
-    {
-     "ip": "2620:fe::9",
-     "tls_host": "dns.quad9.net"
-    }
-   ],
-   "transport": "dot"
+   "servers": {
+    "group": "quad9"
+   }
   },
   "fail_mode": "open",
   "id": "q9",
@@ -13679,6 +13593,11 @@
  "/lookup-providers/q9/resolved": {
   "stored": {
    "cache_generation": "35cd8a1720ca00f1",
+   "config": {
+    "servers": {
+     "group": "quad9"
+    }
+   },
    "id": "q9",
    "last_self_test": null,
    "module": "dns",
@@ -13751,26 +13670,7 @@
      "cron": "0 * * * *",
      "expect": "block",
      "name": "isitblocked.org"
-    },
-    "servers": [
-     {
-      "ip": "9.9.9.9",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "149.112.112.112",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "2620:fe::fe",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "2620:fe::9",
-      "tls_host": "dns.quad9.net"
-     }
-    ],
-    "transport": "dot"
+    }
    },
    "fail_mode": "open",
    "limits": {
@@ -13867,25 +13767,9 @@
      "expect": "block",
      "name": "isitblocked.org"
     },
-    "servers": [
-     {
-      "ip": "9.9.9.9",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "149.112.112.112",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "2620:fe::fe",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "2620:fe::9",
-      "tls_host": "dns.quad9.net"
-     }
-    ],
-    "transport": "dot"
+    "servers": {
+     "group": "quad9"
+    }
    },
    "fail_mode": "open",
    "id": "q9",
@@ -13983,13 +13867,8 @@
     "source": "preset",
     "preset": "quad9"
    },
-   "config.servers": {
-    "source": "preset",
-    "preset": "quad9"
-   },
-   "config.transport": {
-    "source": "preset",
-    "preset": "quad9"
+   "config.servers.group": {
+    "source": "override"
    },
    "fail_mode": {
     "source": "default"
@@ -14116,26 +13995,7 @@
       "cron": "0 * * * *",
       "expect": "block",
       "name": "isitblocked.org"
-     },
-     "servers": [
-      {
-       "ip": "9.9.9.9",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "149.112.112.112",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "2620:fe::fe",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "2620:fe::9",
-       "tls_host": "dns.quad9.net"
-      }
-     ],
-     "transport": "dot"
+     }
     },
     "fail_mode": "open",
     "limits": {
@@ -14230,26 +14090,7 @@
       "cron": "0 * * * *",
       "expect": "block",
       "name": "isitblocked.org"
-     },
-     "servers": [
-      {
-       "ip": "9.9.9.9",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "149.112.112.112",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "2620:fe::fe",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "2620:fe::9",
-       "tls_host": "dns.quad9.net"
-      }
-     ],
-     "transport": "dot"
+     }
     },
     "fail_mode": "open",
     "limits": {
@@ -14344,14 +14185,6 @@
      "source": "preset",
      "preset": "quad9"
     },
-    "config.servers": {
-     "source": "preset",
-     "preset": "quad9"
-    },
-    "config.transport": {
-     "source": "preset",
-     "preset": "quad9"
-    },
     "fail_mode": {
      "source": "default"
     },
@@ -14428,7 +14261,10 @@
      "unknown_ttl_s": 60
     },
     "category": "security",
-    "config": {},
+    "config": {
+     "qtype": "A",
+     "rules": []
+    },
     "fail_mode": "open",
     "limits": {
      "burst": 300,
@@ -14476,7 +14312,10 @@
      "unknown_ttl_s": 60
     },
     "category": "security",
-    "config": {},
+    "config": {
+     "qtype": "A",
+     "rules": []
+    },
     "fail_mode": "open",
     "limits": {
      "burst": 300,
@@ -14546,7 +14385,10 @@
     "category": {
      "source": "default"
     },
-    "config": {
+    "config.qtype": {
+     "source": "default"
+    },
+    "config.rules": {
      "source": "default"
     },
     "fail_mode": {
@@ -26801,9 +26643,12 @@
       "rate_per_hour": 20
      },
      "trial_bundles": [],
-     "traffic_alerts": { "feed_categories": [
-      "security"
-     ] ,  "lookup_providers": null },
+     "traffic_alerts": {
+      "feed_categories": [
+       "security"
+      ],
+      "lookup_providers": null
+     },
      "browser_list": {
       "enabled": false
      }
@@ -26844,7 +26689,10 @@
       "rate_per_hour": 20
      },
      "trial_bundles": [],
-     "traffic_alerts": { "feed_categories": [] ,  "lookup_providers": [] },
+     "traffic_alerts": {
+      "feed_categories": [],
+      "lookup_providers": []
+     },
      "browser_list": {
       "enabled": false
      }
@@ -26892,86 +26740,71 @@
      "trial_bundles": [
       "trial-b"
      ],
-     "traffic_alerts": { "feed_categories": [
-      "security"
-     ] ,  "lookup_providers": null },
+     "traffic_alerts": {
+      "feed_categories": [
+       "security"
+      ],
+      "lookup_providers": null
+     },
      "browser_list": {
       "enabled": false
      }
     }
    ],
-   "upstreams": [
-    {
-     "id": "cf-doh",
-     "name": "Cloudflare DoH 1.1.1.1",
-     "protocol": "doh",
-     "ip": "1.1.1.1",
-     "port": 443,
-     "tls_host": "cloudflare-dns.com",
-     "path": "/dns-query",
-     "trust_store": null,
-     "operator": "cloudflare"
-    },
-    {
-     "id": "cf-dot-1",
-     "name": "Cloudflare DoT 1.1.1.1",
-     "protocol": "dot",
-     "ip": "1.1.1.1",
-     "port": 853,
-     "tls_host": "one.one.one.one",
-     "path": null,
-     "trust_store": null,
-     "operator": "cloudflare"
-    },
-    {
-     "id": "cf-dot-2",
-     "name": "Cloudflare DoT 1.0.0.1",
-     "protocol": "dot",
-     "ip": "1.0.0.1",
-     "port": 853,
-     "tls_host": "one.one.one.one",
-     "path": null,
-     "trust_store": null,
-     "operator": "cloudflare"
-    },
-    {
-     "id": "cf-dot-3",
-     "name": "Cloudflare DoT 2606:4700:4700::1111",
-     "protocol": "dot",
-     "ip": "2606:4700:4700::1111",
-     "port": 853,
-     "tls_host": "one.one.one.one",
-     "path": null,
-     "trust_store": null,
-     "operator": "cloudflare"
-    },
-    {
-     "id": "cf-dot-4",
-     "name": "Cloudflare DoT 2606:4700:4700::1001",
-     "protocol": "dot",
-     "ip": "2606:4700:4700::1001",
-     "port": 853,
-     "tls_host": "one.one.one.one",
-     "path": null,
-     "trust_store": null,
-     "operator": "cloudflare"
-    }
-   ],
+   "upstreams": [],
    "upstream_groups": [
     {
+     "exclude": [],
      "id": "cloudflare",
-     "name": "Cloudflare",
-     "upstreams": [
-      "cf-dot-1",
-      "cf-dot-2",
-      "cf-dot-3",
-      "cf-dot-4",
-      "cf-doh"
+     "members": [
+      "cloudflare--dot-v4a",
+      "cloudflare--dot-v4b",
+      "cloudflare--dot-v6a",
+      "cloudflare--dot-v6b",
+      "cloudflare--doh-v4a"
      ],
+     "name": "Cloudflare",
+     "optimistic": true,
+     "preset": {
+      "id": "cloudflare"
+     },
      "strategy": "fastest",
-     "optimistic": true
+     "upstreams": [
+      "cloudflare--dot-v4a",
+      "cloudflare--dot-v4b",
+      "cloudflare--dot-v6a",
+      "cloudflare--dot-v6b",
+      "cloudflare--doh-v4a"
+     ]
+    },
+    {
+     "exclude": [],
+     "id": "quad9",
+     "members": [
+      "quad9--v4a",
+      "quad9--v4b",
+      "quad9--v6a",
+      "quad9--v6b"
+     ],
+     "name": "Quad9",
+     "optimistic": true,
+     "preset": {
+      "id": "quad9",
+      "params": {}
+     },
+     "strategy": "fastest",
+     "upstreams": [
+      "quad9--v4a",
+      "quad9--v4b",
+      "quad9--v6a",
+      "quad9--v6b"
+     ]
     }
    ],
+   "upstream_group_intents": {
+    "cloudflare": {},
+    "quad9": {}
+   },
    "forward_zones": [],
    "feed_providers": [
     {
@@ -27429,25 +27262,9 @@
        "expect": "block",
        "name": "isitblocked.org"
       },
-      "servers": [
-       {
-        "ip": "9.9.9.9",
-        "tls_host": "dns.quad9.net"
-       },
-       {
-        "ip": "149.112.112.112",
-        "tls_host": "dns.quad9.net"
-       },
-       {
-        "ip": "2620:fe::fe",
-        "tls_host": "dns.quad9.net"
-       },
-       {
-        "ip": "2620:fe::9",
-        "tls_host": "dns.quad9.net"
-       }
-      ],
-      "transport": "dot"
+      "servers": {
+       "group": "quad9"
+      }
      },
      "before_answer_timeout_ms": 150,
      "after_answer_timeout_ms": 10000,
@@ -28106,46 +27923,6 @@
     "source_ip": null
    },
    {
-    "at": "2026-11-25T01:19:06.157203Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-dot-1",
-    "id": 10,
-    "source_ip": null
-   },
-   {
-    "at": "2026-11-25T01:19:06.157210Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-dot-2",
-    "id": 11,
-    "source_ip": null
-   },
-   {
-    "at": "2026-11-25T01:19:06.157216Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-dot-3",
-    "id": 12,
-    "source_ip": null
-   },
-   {
-    "at": "2026-11-25T01:19:06.157223Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-dot-4",
-    "id": 13,
-    "source_ip": null
-   },
-   {
-    "at": "2026-11-25T01:19:06.157229Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-doh",
-    "id": 14,
-    "source_ip": null
-   },
-   {
     "at": "2026-11-25T01:19:06.157235Z",
     "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
     "entity": "upstream_group",
@@ -28492,7 +28269,9 @@
      "verdict_delta_s": 300
     },
     "dnssec": {
-     "audit": { "enabled": true },
+     "audit": {
+      "enabled": true
+     },
      "listener": null,
      "source_ips": null,
      "dedupe_window": "1d",
@@ -28503,7 +28282,6 @@
      "group": null,
      "negative": true,
      "sinkhole": true,
-     "block_page_ips": [],
      "dedupe_window": "1d",
      "max_per_minute": 60
     },
@@ -28613,7 +28391,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -28624,7 +28404,6 @@
     "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -28743,7 +28522,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -28754,7 +28535,6 @@
     "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -28856,7 +28636,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -28867,7 +28649,6 @@
     "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -28982,7 +28763,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -28993,7 +28776,6 @@
     "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -30646,7 +30428,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -30657,7 +30441,6 @@
     "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },

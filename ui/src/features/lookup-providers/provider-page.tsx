@@ -3,8 +3,7 @@
 import * as React from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowRightIcon, RotateCcwIcon } from "lucide-react";
-import { SchemaForm } from "@/components/schema-form/schema-form";
+import { PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { Field } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
@@ -12,7 +11,7 @@ import { FormShell } from "@/components/patterns/form-shell";
 import { ImpactNote, type Consumers } from "@/components/patterns/impact";
 import { useInvestigation } from "@/components/patterns/investigation";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
-import { Explain, PageHeader, Panel } from "@/components/patterns/page";
+import { Explain, PageHeader } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { IdSelect } from "@/components/patterns/select";
 import { LoadingState, QueryView } from "@/components/patterns/states";
@@ -23,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { errorMessage } from "@/api/errors";
 import { invalidateConfig, useDeleteEntity, useEntities, useEntity } from "@/api/queries";
-import type { LookupProviderDef, ResolvedLayer, ResolvedView } from "@/api/types";
+import type { LookupProviderDef, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
@@ -34,11 +33,13 @@ import { DeleteObject, useUses } from "@/features/lists/delete";
 import { EditFrame, LockNote, draftLock, marked } from "@/features/lists/edit-frame";
 import { useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { checkNameId } from "@/features/lists/id-field";
-import { LOOKUP_LAYERS, isPlain, keysOf, overridesOf, presetLayer, presetTitle, sameJson, under } from "@/features/lists/inherit";
+import { LOOKUP_LAYERS, keysOf, overridesOf, presetLayer, presetRefOf, presetTitle, sameJson, under, type PresetRef } from "@/features/lists/inherit";
+import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
+import { PresetLink } from "@/features/presets/preset-link";
 import { LookupActivity } from "./activity";
-import { getResolved, lookupFollowKey, profilesAsking, providerWarnings, resetConnection, useDraftResolved, useLookupModules, useResolvedProvider, type LookupModule, type Network } from "./data";
+import { getResolved, lookupFollowKey, profilesAsking, providerWarnings, resetConnection, resolveDraft, useDraftResolved, useLookupModules, useResolvedProvider, type LookupModule, type Network } from "./data";
 import { LookupOverview } from "./overview";
-import { LOOKUP_LABELS, LookupBasics, LookupBehaviour, LookupConnection, validateLookup, type LookupForm } from "./settings";
+import { LOOKUP_LABELS, LookupBasics, LookupBehaviour, LookupConnection, configWords, validateLookup, type LookupForm } from "./settings";
 
 /** The profiles that ask the provider, as the things a change to it reaches. */
 function useConsumers(id: string, effect: (timing: "before_answer" | "after_answer") => string): Consumers {
@@ -84,107 +85,135 @@ export function settingLabel(path: string): string {
   return humanize(path);
 }
 
-/** One layer of the chain in words. */
-function layerWords(l: ResolvedLayer, set: number): string {
-  if (l.layer === "defaults") return "Picket's defaults";
-  if (l.layer === "preset") return `Preset ${l.title || l.id || ""}`;
-  return set === 0 ? "This provider (nothing set here)" : `This provider (${set} set here)`;
+/** The settings a preset gives a provider, for a preset change's preview: the category and the module's settings (not its servers, which are a group). */
+function presetFields(module: LookupModule | undefined): PresetField[] {
+  const schema = module?.config_schema as SchemaRoot | undefined;
+  const keys = Object.keys((schema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {}).filter((k) => k !== "servers" && k !== "transport");
+  return [{ path: "category", label: LOOKUP_LABELS.category ?? "Category", say: (v) => label(CATEGORY, typeof v === "string" ? v : "") }, ...keys.map((k) => ({ path: `config.${k}`, label: settingLabel(`config.${k}`), say: configWords }))];
 }
 
 /**
  * Where the provider's settings come from (#12, decision record 0220): the chain of layers, what
- * is set here, why a preset it names is not applied, and Reset the connection to the preset.
- * A preset's changes in a later release reach the provider on their own, so there is nothing to
- * take from it by hand.
+ * is set here, why a preset it names is not applied, Change preset… and Remove preset (saved with
+ * the form), and Reset the connection to the preset (saved at once). A preset's changes in a later
+ * release reach the provider on their own, so there is nothing to take from it by hand.
  */
-function InheritsPanel({
-  view,
-  locked,
-  onDetach,
-  detached,
-}: {
-  view: ResolvedView;
-  /** Why the connection cannot be reset now (the Settings hold a draft). */
-  locked: string | null;
-  /** Takes the preset out of the draft (it is saved with the form). */
-  onDetach?: () => void;
-  /** The draft names no preset any more. */
-  detached?: boolean;
-}) {
+function ProviderInherits({ view, source, api, module, locked }: { view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: LookupForm; module: LookupModule | undefined; /** Why the connection cannot be reset now (the Settings hold a draft). */ locked: string | null }) {
   const qc = useQueryClient();
   const action = useOutcome();
+  const [open, setOpen] = React.useState<"change" | "remove" | null>(null);
   const stored = (view.stored ?? {}) as { id?: unknown };
   const id = typeof stored.id === "string" ? stored.id : "";
   const set = overridesOf(view, LOOKUP_LAYERS);
-  const inConnection = set.filter((p) => under(p, "config"));
-  const preset = presetLayer(view);
+  // The group a `dns` provider names is its own, not the preset's: Reset the connection keeps it.
+  const inConnection = set.filter((p) => under(p, "config") && !under(p, "config.servers"));
+  const savedPreset = presetLayer(view);
   const title = presetTitle(view);
-  // A preset core cannot apply is no layer of the chain: the reference says which it is.
   const named = presetRefOf(view.stored)?.id ?? null;
+  const draftPreset = presetRefOf(api.v);
+  const changed = !sameJson(draftPreset, presetRefOf(view.stored));
+  const current = presetOfView(source);
+  const fields = presetFields(module);
+  const isSet = (p: string) => api.inheritance?.isSet(p) ?? false;
+  const intent = api.inheritance?.intent ?? {};
   return (
-    <Panel
-      title="Inherits from"
-      description="Core works out what this provider runs with from these layers, a later one winning where it sets a value. A Picket release that changes a default or the preset changes every setting the provider inherits, with no save here; a setting set here keeps its value."
+    <InheritsPanel
+      view={source}
+      own="This provider"
+      what="provider"
+      setLabels={(api.inheritance?.overrides ?? set).map(settingLabel)}
+      preset={(l) => <PresetLink kind="lookup" module={module?.id} title={l.title || l.id || ""} id={l.id ?? ""} />}
     >
-      <ol aria-label="Where its settings come from" className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body" data-slot="chain">
-        {view.chain.map((l, i) => (
-          <li key={`${l.layer}-${i}`} className="flex items-center gap-1.5">
-            {i > 0 && <ArrowRightIcon className="size-3.5 text-muted-foreground" aria-label="then" />}
-            <span className="rounded-md border px-2 py-0.5">{layerWords(l, set.length)}</span>
-          </li>
-        ))}
-      </ol>
-      <p className="mt-2 text-small text-muted-foreground" data-slot="set-here">
-        {set.length === 0 ? "Nothing is set here: every setting is inherited." : `Set here: ${set.map(settingLabel).join(", ")}.`}
-      </p>
       {view.preset_problem && (
         <AttentionCallout
-          className="mt-3"
+          className="w-full"
           item={{
             tone: "critical",
             title: `The preset ${title || named || ""} is not applied`,
             effect: `${view.preset_problem}. Core keeps running the provider with the last definition it applied until the preset builds again.`,
-            next: detached ? "Detached in the draft: save to run without a preset." : "Choose its parameters again, or another preset, under Preset below, or detach it.",
+            next: changed && draftPreset === null ? "Removed in the draft: save to run without a preset." : "Choose its parameters again, or another preset, with Change preset…, or remove it.",
           }}
-          actions={
-            onDetach && (
-              <Button type="button" variant="outline" size="sm" onClick={onDetach} disabled={detached}>
-                Detach the preset
-              </Button>
-            )
-          }
         />
       )}
-      {preset && (
-        <div className="mt-3 space-y-2">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={action.busy || !!locked || inConnection.length === 0}
-            title={locked ?? undefined}
-            onClick={() =>
-              void action.run(
-                { doing: "Resetting the connection to the preset…", done: `The connection follows the preset ${title} again`, failed: "The connection was not reset" },
-                async () => {
-                  const outcome = await resetConnection(id);
-                  invalidateConfig(qc, "lookup-providers");
-                  return outcome;
-                },
-              )
-            }
-          >
-            <RotateCcwIcon /> Reset the connection to the preset
-          </Button>
-          <p className="text-small text-muted-foreground">
-            {inConnection.length === 0
-              ? `Nothing in the connection is set here: it is the preset ${title}'s.`
-              : `Saves at once: the ${connectionCount(inConnection.length)} set here go, and the preset ${title}'s apply. Verdicts already cached stay until they expire; Flush cached verdicts on Overview has every name asked again.`}
-          </p>
-          {locked && <LockNote locked={locked} what="resetting the connection saves this provider too" />}
-        </div>
+      {module && module.presets.length > 0 && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("change")}>
+          <PencilIcon /> {draftPreset ? "Change preset…" : "Inherit from a preset…"}
+        </Button>
       )}
-      <OutcomeNote outcome={action.outcome} onDismiss={action.clear} className="mt-3" />
-    </Panel>
+      {draftPreset && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("remove")}>
+          <XIcon /> Remove preset
+        </Button>
+      )}
+      {savedPreset && !changed && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={action.busy || !!locked || inConnection.length === 0}
+          title={locked ?? undefined}
+          onClick={() =>
+            void action.run(
+              { doing: "Resetting the connection to the preset…", done: `The connection follows the preset ${title} again`, failed: "The connection was not reset" },
+              async () => {
+                const outcome = await resetConnection(id);
+                invalidateConfig(qc, "lookup-providers");
+                return outcome;
+              },
+            )
+          }
+        >
+          <RotateCcwIcon /> Reset the connection to the preset
+        </Button>
+      )}
+      {changed && (
+        <p className="w-full text-small text-muted-foreground" data-slot="preset-note">
+          {presetNote(draftPreset)}
+        </p>
+      )}
+      {savedPreset && !changed && (
+        <p className="w-full text-small text-muted-foreground">
+          {inConnection.length === 0
+            ? `Nothing in the connection is set here: it is the preset ${title}'s.`
+            : `Reset the connection saves at once: the ${connectionCount(inConnection.length)} set here go, and the preset ${title}'s apply. Verdicts already cached stay until they expire; Flush cached verdicts on Overview has every name asked again.`}
+        </p>
+      )}
+      {locked && savedPreset && !changed && <LockNote locked={locked} what="resetting the connection saves this provider too" />}
+      <OutcomeNote outcome={action.outcome} onDismiss={action.clear} className="w-full" />
+      {open === "change" && module && (
+        <ChangePresetDialog
+          heading={draftPreset ? "Change preset" : "Inherit from a preset"}
+          description="Every setting not set here follows the preset you choose. Nothing is saved until you save the provider."
+          presets={module.presets}
+          current={draftPreset}
+          view={source}
+          resolve={(preset) => resolveDraft({ ...intent, module: module.id, preset })}
+          queryKey={["lookup-resolve", "change", id]}
+          fields={fields}
+          isSet={isSet}
+          onApply={(p) => {
+            api.set("preset", p);
+            setOpen(null);
+          }}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open === "remove" && module && (
+        <RemovePresetDialog
+          title={current ? `Preset ${current.title} (${current.id})` : "The preset"}
+          view={source}
+          resolve={() => resolveDraft({ ...intent, module: module.id, preset: null })}
+          queryKey={["lookup-resolve", "remove", id]}
+          fields={fields}
+          isSet={isSet}
+          onApply={() => {
+            api.set("preset", null);
+            setOpen(null);
+          }}
+          onClose={() => setOpen(null)}
+        />
+      )}
+    </InheritsPanel>
   );
 }
 
@@ -277,17 +306,8 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
         }
         fields={
           <>
-            <InheritsPanel view={view} locked={draftLock(api)} onDetach={() => api.set("preset", null)} detached={changed && preset === null} />
+            <ProviderInherits view={view} source={draft ?? view} api={api} module={module} locked={draftLock(api)} />
             <LookupBasics api={api} />
-            {module && (
-              <PresetChoice
-                module={module}
-                value={preset}
-                onChange={(p) => api.set("preset", p)}
-                problem={changed ? draft?.preset_problem : view.preset_problem}
-                note={changed ? presetNote(preset) : null}
-              />
-            )}
             <LookupConnection api={api} module={module} />
             <LookupBehaviour api={api} />
             <DeleteProvider provider={provider} api={api} />
@@ -348,15 +368,6 @@ export function LookupProviderPage() {
   );
 }
 
-/** A preset reference: its id and the parameters it is built from. */
-type PresetRef = { id: string; params: unknown };
-
-/** The preset an intent or a definition names, or null. */
-function presetRefOf(v: unknown): PresetRef | null {
-  const p = isPlain(v) ? v.preset : undefined;
-  return isPlain(p) && typeof p.id === "string" ? { id: p.id, params: p.params ?? {} } : null;
-}
-
 /**
  * A preset the new provider inherits from (#12): only the reference is saved. Core builds its
  * connection settings and category from the parameters, as each release does; what it gives
@@ -384,7 +395,7 @@ function PresetChoice({ module, value, onChange, problem, note }: { module: Look
           />
         )}
       </Field>
-      {schema && value && <SchemaForm schema={schema} root={schema} value={value.params} onChange={(params) => onChange({ id: value.id, params })} idPrefix="preset" />}
+      {schema && value && <PresetParams schema={schema} value={value.params} onChange={(params) => onChange({ id: value.id, params })} idPrefix="preset" />}
       {note && (
         <p className="text-small text-muted-foreground" data-slot="preset-note">
           {note}

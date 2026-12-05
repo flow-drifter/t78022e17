@@ -6,8 +6,9 @@
 // with what each is.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, ChevronsUpDownIcon, PlusIcon } from "lucide-react";
-import { useEntities } from "@/api/queries";
+import { qk, useEntities } from "@/api/queries";
 import type { UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { Field } from "@/components/patterns/field";
 import { ErrorState } from "@/components/patterns/states";
@@ -17,8 +18,19 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, label } from "@/lib/terms";
 import { joinBind } from "@/features/network/addresses";
+import { presetRefOf } from "@/features/lists/inherit";
+import type { PresetInfo } from "@/features/lists/live";
 import { groupTransport } from "@/features/network/references";
+import { useGroupPresets } from "./data";
 import { GroupForm } from "./group-page";
+import { PresetLink } from "@/features/presets/preset-link";
+
+/** A group's preset by title and id, from the group presets core lists; null without one. */
+function presetOf(g: UpstreamGroupDef, presets: PresetInfo[] | undefined): { id: string; title: string } | null {
+  const ref = presetRefOf(g);
+  if (!ref) return null;
+  return { id: ref.id, title: presets?.find((p) => p.id === ref.id)?.title ?? ref.id };
+}
 
 /** What a group's upstreams are, in words. */
 const KIND = { encrypted: "encrypted", plain: "plain DNS", mixed: "mixed", unknown: "not known", empty: "empty" } as const;
@@ -81,7 +93,7 @@ function groupText(g: UpstreamGroupDef, by: Map<string, UpstreamDef>): string[] 
 
 /** The trigger's words: the chosen group, or what choosing one means while none is. */
 function chosenWords(value: string | null, chosen: UpstreamGroupDef | undefined, all: UpstreamDef[], reading: boolean, noneLabel: string): string {
-  if (chosen) return `${chosen.name || chosen.id} · ${groupWords(chosen, all)}`;
+  if (chosen) return `${chosen.name || chosen.id} (${chosen.id}) · ${groupWords(chosen, all)}`;
   if (!value) return noneLabel;
   return reading ? value : `${value} (not found)`;
 }
@@ -95,17 +107,21 @@ function GroupDialog({
   value,
   purpose,
   problem,
+  suggest,
   onChoose,
   onClose,
 }: {
   value: string | null;
   purpose: React.ReactNode;
   problem: (ids: string[], upstreams: UpstreamDef[]) => string | null;
+  suggest?: string | null;
   onChoose: (id: string) => void;
   onClose: () => void;
 }) {
+  const qc = useQueryClient();
   const groups = useEntities("upstream-groups");
   const upstreams = useEntities("upstreams");
+  const presets = useGroupPresets();
   const [creating, setCreating] = React.useState(false);
   // A group made here that this use does not take: made, not chosen, and said why.
   const [refused, setRefused] = React.useState<{ name: string; why: string } | null>(null);
@@ -117,7 +133,9 @@ function GroupDialog({
   // Until the upstreams are read, whether a group is taken here is not known: none is offered.
   const why = (g: UpstreamGroupDef) => (upstreams.data ? problem(g.upstreams ?? [], upstreams.data) : "its upstreams are not read yet");
   const made = (id: string, g: UpstreamGroupDef) => {
-    const no = why(g);
+    // The new group's members are upstreams core has just made: judged with the upstreams read again.
+    const fresh = qc.getQueryData<UpstreamDef[]>(qk.config("upstreams")) ?? upstreams.data;
+    const no = fresh ? problem(g.upstreams ?? [], fresh) : "its upstreams are not read yet";
     if (no === null) {
       onChoose(id);
       return;
@@ -125,7 +143,7 @@ function GroupDialog({
     setCreating(false);
     setRefused({ name: g.name || id, why: no });
   };
-  if (creating) return <NewGroupDialog onClose={() => setCreating(false)} onSaved={made} />;
+  if (creating) return <NewGroupDialog suggest={suggest} onClose={() => setCreating(false)} onSaved={made} />;
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
@@ -141,7 +159,7 @@ function GroupDialog({
         )}
         <ul aria-label="Upstream groups" className="max-h-72 space-y-1 overflow-y-auto">
           {matches.map((g) => (
-            <GroupOption key={g.id} group={g} upstreams={all} why={upstreams.data ? why(g) : null} offered={upstreams.data !== undefined} chosen={value === g.id} onChoose={() => onChoose(g.id ?? "")} />
+            <GroupOption key={g.id} group={g} upstreams={all} preset={presetOf(g, presets.data)} why={upstreams.data ? why(g) : null} offered={upstreams.data !== undefined} chosen={value === g.id} onChoose={() => onChoose(g.id ?? "")} />
           ))}
         </ul>
         <ReadNotes groups={groups} upstreams={upstreams} empty={!!groups.data && !!term && matches.length === 0} />
@@ -153,14 +171,21 @@ function GroupDialog({
   );
 }
 
-/** One group to choose: offered when this use takes it (the chosen one stays choosable), else not, with why. */
-function GroupOption({ group, upstreams, why, offered, chosen, onChoose }: { group: UpstreamGroupDef; upstreams: UpstreamDef[]; why: string | null; offered: boolean; chosen: boolean; onChoose: () => void }) {
+/**
+ * One group to choose, by name and id, with how many upstreams of which kind and its preset
+ * ("Preset: Quad9 (`quad9`)", a link to the presets): offered when this use takes it (the chosen
+ * one stays choosable), else not, with why.
+ */
+function GroupOption({ group, upstreams, preset, why, offered, chosen, onChoose }: { group: UpstreamGroupDef; upstreams: UpstreamDef[]; preset: { id: string; title: string } | null; why: string | null; offered: boolean; chosen: boolean; onChoose: () => void }) {
   return (
-    <li>
-      <Button type="button" variant="ghost" className="h-auto w-full justify-between gap-3 py-2 text-left whitespace-normal" disabled={(!offered || why !== null) && !chosen} onClick={onChoose}>
+    <li className="flex items-center gap-2" data-slot="group-option">
+      <Button type="button" variant="ghost" className="h-auto min-w-0 flex-1 justify-between gap-3 py-2 text-left whitespace-normal" disabled={(!offered || why !== null) && !chosen} onClick={onChoose}>
         <span className="min-w-0">
-          <span className="block font-medium">
-            <SafeText>{group.name || group.id}</SafeText>
+          <span className="block">
+            <span className="font-medium">
+              <SafeText>{group.name || group.id}</SafeText>
+            </span>{" "}
+            <Mono className="text-small text-muted-foreground">{group.id}</Mono>
           </span>{" "}
           <span className="block text-small text-muted-foreground">
             {offered ? groupWords(group, upstreams) : `${(group.upstreams ?? []).length} upstreams`}
@@ -169,6 +194,7 @@ function GroupOption({ group, upstreams, why, offered, chosen, onChoose }: { gro
         </span>
         {chosen && <CheckIcon aria-label="chosen" />}
       </Button>
+      {preset && <PresetLink kind="group" title={preset.title} id={preset.id} badge className="shrink-0" />}
     </li>
   );
 }
@@ -187,16 +213,20 @@ function ReadNotes({ groups, upstreams, empty }: { groups: Read; upstreams: Read
   );
 }
 
-/** A new upstream group made where it is needed, with the group page's own form; once saved, it is the one chosen if this use takes it. */
-function NewGroupDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (id: string, group: UpstreamGroupDef) => void }) {
+/**
+ * A new upstream group made where it is needed (#12): from a group preset (its parameters, a name
+ * and an id, and a preview of the members core will build) or of the admin's own upstreams. Once
+ * saved, it is the one chosen if this use takes it. `suggest` is the preset it starts on.
+ */
+function NewGroupDialog({ suggest, onClose, onSaved }: { suggest?: string | null; onClose: () => void; onSaved: (id: string, group: UpstreamGroupDef) => void }) {
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>New upstream group</DialogTitle>
-          <DialogDescription>Its upstreams are chosen from those under Upstreams. Saving it chooses it here.</DialogDescription>
+          <DialogDescription>Start from a preset: the group inherits its upstreams and settings and follows the preset&apos;s later changes. Or start empty and choose your own upstreams. Saving it chooses it here.</DialogDescription>
         </DialogHeader>
-        <GroupForm onSaved={onSaved} onCancel={onClose} />
+        <GroupForm compact suggest={suggest} onSaved={onSaved} onCancel={onClose} />
       </DialogContent>
     </Dialog>
   );
@@ -207,10 +237,15 @@ function ReadingNote({ failed }: { failed: boolean }) {
 }
 
 /** The chosen group: why this use refuses it, if it does, its upstreams in order, what the use says about them, and a link to open it. */
-function ChosenGroup({ group, upstreams, why, operators, children }: { group: UpstreamGroupDef; upstreams: UpstreamDef[]; why: string | null; operators?: boolean; children?: React.ReactNode }) {
+function ChosenGroup({ group, upstreams, preset, why, operators, children }: { group: UpstreamGroupDef; upstreams: UpstreamDef[]; preset: { id: string; title: string } | null; why: string | null; operators?: boolean; children?: React.ReactNode }) {
   const name = group.name || group.id;
   return (
     <>
+      {preset && (
+        <p className="text-small text-muted-foreground">
+          <PresetLink kind="group" title={preset.title} id={preset.id} badge />
+        </p>
+      )}
       {why && (
         <p role="alert" className="text-small text-critical-foreground" data-slot="group-refused">
           Core refuses this group here: {why}.
@@ -245,6 +280,7 @@ export function GroupPicker({
   problem,
   noneLabel = "Choose an upstream group",
   operators,
+  suggest,
   children,
 }: {
   label: string;
@@ -259,10 +295,13 @@ export function GroupPicker({
   noneLabel?: string;
   /** Show who runs each upstream (the cross-check's independence). */
   operators?: boolean;
+  /** The group preset a new group made here starts on (a lookup provider from the same service's preset). */
+  suggest?: string | null;
   children?: (group: UpstreamGroupDef, upstreams: UpstreamDef[]) => React.ReactNode;
 }) {
   const groups = useEntities("upstream-groups");
   const upstreams = useEntities("upstreams");
+  const presets = useGroupPresets();
   const [open, setOpen] = React.useState(false);
   const all = upstreams.data ?? [];
   const chosen = (groups.data ?? []).find((g) => g.id === value);
@@ -280,7 +319,7 @@ export function GroupPicker({
       </Field>
       {value && !reading && !chosen && <p className="text-small text-critical-foreground">No upstream group has the id {value}: choose another one.</p>}
       {chosen && (
-        <ChosenGroup group={chosen} upstreams={all} why={upstreams.data ? problem(chosen.upstreams ?? [], all) : null} operators={operators}>
+        <ChosenGroup group={chosen} upstreams={all} preset={presetOf(chosen, presets.data)} why={upstreams.data ? problem(chosen.upstreams ?? [], all) : null} operators={operators}>
           {children?.(chosen, all)}
         </ChosenGroup>
       )}
@@ -289,6 +328,7 @@ export function GroupPicker({
           value={value}
           purpose={purpose}
           problem={problem}
+          suggest={suggest}
           onClose={() => setOpen(false)}
           onChoose={(id) => {
             onChange(id);

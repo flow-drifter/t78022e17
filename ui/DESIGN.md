@@ -38,7 +38,7 @@ tasks, not schema objects. On narrow screens the sidebar becomes a sheet behind 
 | **Protect** | Devices · Profiles | Who gets which protection? |
 | **Lists and lookups** | Feed providers · Feeds · Bundles · Safety checks · Lookup providers | What do we block, and where does it come from? |
 | **Network** | Edges · Listeners · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
-| **System** | Status · Secrets (#122) · *Queues* (A-22) · *Application logs* (A-23) · Browser extension · Settings · History | Is Picket itself healthy? |
+| **System** | Status · Secrets (#122) · *Queues* (A-22) · Proxies · Presets · *Application logs* (A-23) · Browser extension · Settings · History | Is Picket itself healthy? What does this release ship? |
 
 Items in italics appear when their page exists. Changes from today:
 
@@ -282,37 +282,77 @@ of showing a schema default. A collapsed form section lists the consequential se
 that are set here (or differ from the default, below), and any warning or validation error inside
 it, so a section explains behaviour without being opened.
 
-**Live defaults (A-11, lookup providers)** (`features/lists/inherit.ts`, `useListsForm`'s
-`inherit`). A lookup provider stores its intent (#12, decision record 0220): its managed fields
-(`id`, `name`, `module`, `preset` as `{id, params}`) and the fields set on it. Core resolves the
-rest from Picket's code defaults and the preset it names, on every read, and a release that
-changes a default or a preset changes every provider that inherits it. The form reads
-`/lookup-providers/{id}/resolved` and shows `effective`; it keeps the dotted leaf paths set here
-beside the values (initially the leaves of `stored` outside the managed fields; lists, scalars,
-`null` and a value of another type are leaves). An edit sets the leaves it changed and nothing
-else: the module's own settings form hands over its whole object, and the paths that differ are
-set. `prov` says Set here (with core's `inherited`, in the caller's words, from "Default" or "The
-preset _title_"), From preset _title_ (the chain's title) or Default, from core's `provenance`;
-where core reported a path set here, the layers tell where its inherited value comes from (a
-preset gives the module's settings and the category it suggests). **Reset** removes what is set
-at the path and inside it and puts back the inherited value; a save sends the managed fields and
-the paths set here as a sparse nested object, `null` included as a value. "Save mine over it"
-merges the stored intents path by path (a path set elsewhere stays set, one reset elsewhere stays
-reset), and a save checks that the stored intent is still the one the draft started from (a
-self-test's result or a flush aside). A new provider names its preset by reference only:
-`POST /lookup-modules/{module}/resolve` with `{preset}` says what it inherits, and the draft
-follows that under the paths set here. A saved provider's preset is changed or detached
-(`preset: null`) the same way, in the draft: core is asked what the draft would inherit, the form
-follows it, and the save sends the new reference. The provider's page shows the chain (Picket's
-defaults → Preset _title_ → this provider), what is set here, a preset that is not applied
-(`preset_problem`: named from the stored reference, since it is no layer of the chain, with
-Detach) and **Reset the connection to the preset**, which saves the intent without `config` at
-once. A module setting shows where its value comes from under it, with Reset. Servers listed
-here and the transport they are asked over move together: listing them sets the transport here
-too, with the one in effect, as core does when it saves, so a preset's later change cannot
-change how they are asked. Intents are compared strictly (`sameJson`): an explicit `null` is a
-value set here, never the same as a key left out. Nothing is copied from a preset, so there is
-no "take the preset's settings" step: its changes arrive on their own.
+**Live defaults (A-11: lookup providers, upstreams, upstream groups)** (`features/lists/inherit.ts`,
+`features/lists/live.tsx`; `useListsForm`'s `inherit` for lookup providers, `liveFields` for the
+upstream and group forms). An entity that adopts live defaults stores its intent (#12, decision
+record 0220): its managed fields (identity and the preset reference `{id, params}`) and the fields
+set on it. Core resolves the rest from Picket's code defaults and the preset it names, on every
+read, and a release that changes a default or a preset changes every entity that inherits it. The
+form reads the entity's `/resolved` view and shows `effective`; it keeps what is set here beside
+the values (the leaves of `stored` outside the managed fields; lists, scalars, `null` and a value of
+another type are leaves). An edit sets the leaves it changed and nothing else. **Reset** removes
+what is set at the path and inside it and puts back the inherited value; a save sends the managed
+fields and what is set here as a sparse object, `null` included as a value. "Save mine over it"
+merges the stored intents path by path, and a save checks that the stored intent is still the one
+the draft started from. Intents are compared strictly (`sameJson`): an explicit `null` is a value
+set here, never the same as a key left out.
+
+How it looks, everywhere live defaults show (`SettingField live`, `ProvenanceAside`, `Choice
+aside`, `FormSection tally`):
+
+- **Every inheritable field is editable.** An inherited value shows in its control in a muted
+  style with a small "From preset Quad9 (`quad9`)" or "Default" tag (`data-live="inherited"`).
+  Typing or choosing a value makes it an override at once; there is no unlock step.
+- **Overrides stand out**: an accent bar at the field's left (`data-live="override"`), normal
+  text, a "Set here" tag, and a Reset that says what it brings back ("Reset to 853 from the preset
+  Quad9"; a value too long for a button is said under the control instead).
+- **Each section's head says where its values come from**, open or closed: "2 set here · 3 from
+  preset · 1 default".
+- **"Inherits from"** shows the chain — Picket's defaults → Preset: Quad9 (`quad9`) → this group
+  (2 set here) — with what is set here, why a named preset is not applied (`preset_problem`), and
+  the preset's actions: **Change preset…** (the presets with their parameters, previewed through
+  core's draft endpoint before anything is saved, listing each inherited value that changes and
+  which ones are set here and keep their value) and **Remove preset** (confirming what stops being
+  inherited, from core's view of the draft without it, and, for a group, that its members go).
+  Both change the draft; the save sends the reference. A new entity chooses its preset in a
+  "Start from" section instead.
+- A preset is always named **"Preset: _title_ (`id`)"**, never "Inherits from _title_" (next to an
+  object of the same name that read as one object inheriting from another), and the name links to
+  the preset's entry on the **Presets** page (`features/presets/preset-link.tsx`).
+
+Lookup providers: a new provider names its preset by reference only; `POST
+/lookup-modules/{module}/resolve` with `{preset}` says what it inherits, and the draft follows it
+under the paths set here. A module setting shows where its value comes from under it. **Reset the
+connection to the preset** saves the intent without the module settings at once, keeping the
+upstream group a `dns` provider names. A `dns` provider's servers are an upstream group and only
+that (`servers_group_only`): one required group picker, no server list and no transport (it
+follows the group's members). Its "New upstream group" starts on the group preset of the same
+service as the provider's preset (`quad9`, `nextdns`).
+
+Upstreams (`features/upstreams/upstream-page.tsx`): a standalone upstream may name an upstream
+preset (a service's address by slot, over DoT or DoH); protocol, address, port, TLS name, path,
+operator and block page addresses each show their source with Reset; the name stays the
+upstream's own. A group's member (`owner`, `<group>--<slot>`) is read-only: a banner says it is a
+member of the group, built from its preset, and how to leave it out; there is no Save or Delete.
+The Upstreams list badges members "From group _X_" after the admin's own upstreams.
+
+Upstream groups (`features/upstreams/group-page.tsx`): a group may name a group preset. The
+preset's members are read-only rows (slot, address, protocol, TLS name, a link to the member),
+each with **Leave out / Include** (`exclude`); the group's own upstreams are a separate ordered
+list (the stored `upstreams`); strategy and the cache setting show their source with Reset. The
+group picker lists each group by name and id, with its member count, transport and preset badge;
+**New upstream group** starts from a preset choice (the group presets, or "Start empty"), its
+parameters, a name and id, and a preview of the members core will build. The API gives a group's
+members by id only, so a member core has not built yet (a draft's, one left out) is described from
+core's view of its upstream preset (API-NEEDS A-11, "Upstreams and groups").
+
+**Presets** (`features/presets/presets-page.tsx`, `/presets`, under System): every preset the
+release ships, one tab per kind (upstream groups, upstreams, lookup providers, feed providers),
+each entry with its title and id, its parameters, what it sets (a group preset's members and an
+upstream preset's endpoint from the draft endpoints with default parameters, a NextDNS preset once
+a profile ID is typed; a lookup preset's settings from `POST lookup-modules/{module}/resolve`; a
+feed preset's provider and feeds) and **Used by** (from the entity lists' `preset` fields).
+Read-only; an object chooses a preset on its own page.
 
 **Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`). The other kinds store a default
 the same way as a value typed in and core does not say which fields the admin set.

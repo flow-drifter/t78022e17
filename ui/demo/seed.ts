@@ -252,7 +252,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       tc: false,
       answer_missing: false,
       do: false,
-      upstream: decision === "allow" ? { cached: rand() < 0.4, group: "cloudflare", ms: Math.floor(rand() * 40), stale: false, upstream: "cloudflare-dot" } : null,
+      upstream: decision === "allow" ? { cached: rand() < 0.4, group: "cloudflare", ms: Math.floor(rand() * 40), stale: false, upstream: "cloudflare--dot-v4a" } : null,
       us: { filter: 4 + Math.floor(rand() * 20), total: 30 + Math.floor(rand() * 400) },
       cold_unchecked: [],
       wire_check: "ok",

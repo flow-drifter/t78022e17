@@ -7,7 +7,7 @@
 // The merge rules are core's (`config::layers`): objects merge key by key, at any depth; arrays,
 // scalars and `null` are leaves, replaced whole, as is a value of another JSON type. A missing
 // key inherits; a present key is an override even when it equals the inherited value, and
-// `null` is a value. Lookup providers are the one kind that adopts this so far.
+// `null` is a value. Lookup providers, upstreams and upstream groups adopt this so far.
 import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
 import type { ResolvedView } from "@/api/types";
@@ -147,6 +147,31 @@ export const LOOKUP_LAYERS: Layers = {
   presetGives: (path, inherited) => (under(path, "config") ? inherited !== undefined : path === "category" && inherited !== undefined && !deepEqual(inherited, schemaDefault("LookupProviderDef", "category"))),
 };
 
+/** An upstream's preset sets its endpoint (decision record 0220, "Upstreams and groups"). */
+export const UPSTREAM_PRESET_FIELDS = ["protocol", "ip", "port", "tls_host", "path", "operator", "block_page_ips"] as const;
+
+/**
+ * An upstream's (decision record 0220, "Upstreams and groups"; core's `config::net_live`). The
+ * preset sets the endpoint; `owner` (a group's member) is read-only. The defaults are
+ * `UpstreamDef`'s.
+ */
+export const UPSTREAM_LAYERS: Layers = {
+  managed: ["id", "name", "preset", "owner", "proxy"],
+  sent: ["id", "name", "preset"],
+  presetGives: (path, inherited) => (UPSTREAM_PRESET_FIELDS as readonly string[]).includes(path) && inherited !== undefined,
+};
+
+/**
+ * An upstream group's. The preset sets `strategy` and `optimistic` and gives the group its
+ * members (read-only `members`); `upstreams` in what a group stores are its own, and `exclude`
+ * leaves preset members out by slot.
+ */
+export const GROUP_LAYERS: Layers = {
+  managed: ["id", "name", "preset", "members", "proxy"],
+  sent: ["id", "name", "preset"],
+  presetGives: (path) => path === "strategy" || path === "optimistic",
+};
+
 const isManaged = (layers: Layers, path: string) => layers.managed.some((m) => under(path, m));
 
 /** The paths an entity's stored intent sets, by core's view: its leaves outside the managed fields. An empty object over an inherited object sets nothing. */
@@ -242,8 +267,8 @@ export function rebase(values: unknown, overrides: readonly string[], inherited:
   return next;
 }
 
-/** Where an inherited value comes from: the release's default or the preset the entity names. */
-export type Origin = { source: "default" } | { source: "preset"; preset: string };
+/** Where an inherited value comes from: the release's default or the preset the entity names (by title, with its id). */
+export type Origin = { source: "default" } | { source: "preset"; preset: string; id?: string };
 
 /** The preset layer of a view's chain, if it names one. */
 export function presetLayer(view: Pick<ResolvedView, "chain"> | undefined) {
@@ -264,12 +289,46 @@ export const presetTitle = (view: Pick<ResolvedView, "chain"> | undefined) => {
 export function originOf(view: ResolvedView | undefined, path: string, presetGives: (path: string, inherited: unknown) => boolean): Origin {
   const title = presetTitle(view);
   if (!view) return { source: "default" };
+  const id = presetLayer(view)?.id ?? undefined;
+  const preset = (t: string): Origin => (id ? { source: "preset", preset: t, id } : { source: "preset", preset: t });
   const reported = Object.entries(view.provenance).find(([p]) => under(p, path) || under(path, p))?.[1];
-  if (reported?.source === "preset") return { source: "preset", preset: title || reported.preset || "" };
+  if (reported?.source === "preset") return preset(title || reported.preset || "");
   if (reported?.source === "default") return { source: "default" };
   // An override: core says which layer its inherited value comes from.
-  if (reported?.source === "override" && reported.inherited_from === "preset" && title !== null) return { source: "preset", preset: title };
+  if (reported?.source === "override" && reported.inherited_from === "preset" && title !== null) return preset(title);
   if (reported?.source === "override" && reported.inherited_from === "default") return { source: "default" };
   if (title === null || view.preset_problem) return { source: "default" };
-  return presetGives(path, at(view.inherited, path)) ? { source: "preset", preset: title } : { source: "default" };
+  return presetGives(path, at(view.inherited, path)) ? preset(title) : { source: "default" };
+}
+
+/** A preset reference: its id and the parameters it is built from. */
+export type PresetRef = { id: string; params: unknown };
+
+/** The preset an intent or a definition names, or null. */
+export function presetRefOf(v: unknown): PresetRef | null {
+  const p = isPlain(v) ? v.preset : undefined;
+  return isPlain(p) && typeof p.id === "string" ? { id: p.id, params: p.params ?? {} } : null;
+}
+
+/** How many of a section's settings are set here, come from the preset, or are Picket's defaults. */
+export interface Tally {
+  set: number;
+  preset: number;
+  default: number;
+}
+
+/** Counts a section's settings by where their values come from. */
+export function tallyOf(paths: readonly string[], isSet: (path: string) => boolean, origin: (path: string) => Origin): Tally {
+  const t: Tally = { set: 0, preset: 0, default: 0 };
+  for (const p of paths) {
+    if (isSet(p)) t.set += 1;
+    else if (origin(p).source === "preset") t.preset += 1;
+    else t.default += 1;
+  }
+  return t;
+}
+
+/** A tally in words, for a section's head: "2 set here · 4 from preset · 1 default"; empty for no settings. */
+export function tallyWords(t: Tally): string {
+  return [t.set > 0 && `${t.set} set here`, t.preset > 0 && `${t.preset} from preset`, t.default > 0 && `${t.default} ${t.default === 1 ? "default" : "defaults"}`].filter(Boolean).join(" · ");
 }

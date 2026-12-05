@@ -22,7 +22,7 @@ import { deepEqual, mergeKeepingMine } from "@/lib/merge";
 import { schemaDefault, schemaProvenance } from "@/lib/provenance";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { OVERRIDES, at, byPath, changedLeaves, intentOf, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, under as inside, type Layers, type Origin } from "./inherit";
+import { OVERRIDES, at, byPath, changedLeaves, intentOf, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, tallyOf, tallyWords, under as inside, type Layers, type Origin } from "./inherit";
 
 export type ListsKind = "bundles" | "feeds" | "feed-providers" | "lookup-providers";
 
@@ -108,6 +108,8 @@ export interface ListsFormApi<K extends ListsKind> {
   reset: (path: string) => void;
   /** Problems under any of these paths, for a section's head. */
   errorsIn: (paths: string[]) => number;
+  /** Where these settings' values come from, in words for a section's head (#12): "2 set here · 4 from preset"; undefined outside the inheritance mode. */
+  tallyIn: (paths: string[]) => string | undefined;
   /** Which of these settings are set here (differ from the default, outside the inheritance mode), for a collapsed section's head. */
   notesIn: (specs: { path: string; label: string; say?: (v: unknown) => string }[]) => SectionNote[];
   /** Field path → label, for the error summary. */
@@ -487,7 +489,7 @@ export function useListsForm<K extends ListsKind>({
         if (back !== undefined) inherited = say ? say(back) : words(back);
         return { source: "override", inherited, inheritedFrom: inheritedFrom(o) };
       }
-      return o.source === "preset" ? { source: "preset", preset: o.preset } : { source: "default" };
+      return o.source === "preset" ? { source: "preset", preset: o.preset, id: o.id } : { source: "default" };
     },
     reset: (path) => {
       if (!layers) {
@@ -502,6 +504,7 @@ export function useListsForm<K extends ListsKind>({
       write({ ...next, [OVERRIDES]: overridesIn(cur).filter((p) => !inside(p, path)) }, path.split(".")[0]);
     },
     errorsIn: (paths) => Object.keys(form.errors).filter((e) => paths.some((p) => under(e, p))).length,
+    tallyIn: (paths) => (layers ? tallyWords(tallyOf(paths, isSet, origin)) || undefined : undefined),
     notesIn: (specs) =>
       specs
         .filter((s) => {

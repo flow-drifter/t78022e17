@@ -121,11 +121,6 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
     expect(problems({ "web.allow_cidrs": ["not-an-address"] })).toHaveProperty(["web.allow_cidrs"]);
   });
 
-  it("takes only addresses, not ranges, as the cross-check's block page addresses (a list of `IpAddr`)", () => {
-    expect(problems({ crosscheck: { ...cc, block_page_ips: ["146.112.61.104"] } })).toEqual({});
-    expect(problems({ crosscheck: { ...cc, block_page_ips: ["146.112.61.0/24"] } }).crosscheck).toMatch(/every block page address must be one IP address, not a range/i);
-  });
-
   it("asks for the shared upstream group core's resolver and the cross-check name, as core does (#11)", () => {
     expect(problems({ resolver: { group: "quad9-dot" } })).toEqual({});
     expect(problems({ resolver: { group: "" } }).resolver).toBe("Choose the upstream group core asks, or use the host's resolver.");

@@ -674,6 +674,19 @@ comes from, so the UI tells a preset's value from a default by the layers (a pre
 module's settings and the category it suggests). Feed providers (#12 phase 2) and settings keep
 the fallback until they adopt the same view.
 
+**Served and used for upstreams and groups** (#12, decision record 0220 "Upstreams and groups",
+`config::net_live`): `GET upstreams/{id}/resolved`, `GET upstream-groups/{id}/resolved`, `POST
+upstream-drafts/resolve` and `POST upstream-group-drafts/resolve` answer the same view, with
+`inherited_from` on overrides; `GET upstream-presets` and `GET upstream-group-presets` list the
+presets (`{id, title, params_schema}`). The upstream and group forms send the stored form (`id`,
+`name`, `preset`, the overrides; for a group its own `upstreams` and the slots it `exclude`s) and
+preview a preset choice through the draft endpoints. **Still needed:** a group's view names its
+preset's members by id only (`effective.members`). The UI describes a member core has not built (a
+draft group's, one the group leaves out) by asking `upstream-drafts/resolve` for the upstream preset
+it guesses from the slot (`v4a`, or `dot-v4a` with the transport first) and naming it as core names
+members. Wanted: `members` as `[{slot, id, preset, effective}]` for every slot the preset gives,
+the excluded ones marked, so no slot convention is copied into the UI.
+
 ## A-12 Presentation metadata — P1
 
 **Issue:** #132.

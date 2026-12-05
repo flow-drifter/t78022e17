@@ -36,6 +36,7 @@ export function FormSection({
   advanced,
   notes = [],
   inherits,
+  tally,
   errors = 0,
   warning,
   open: openProp,
@@ -52,6 +53,11 @@ export function FormSection({
    * object, and the summary says "Set here" and "inherited" rather than "default".
    */
   inherits?: boolean;
+  /**
+   * Where the section's values come from, said in its head whether it is open or not (#12): "2 set
+   * here · 4 from preset Quad9", so a reviewer sees what is custom at a glance.
+   */
+  tally?: React.ReactNode;
   /** Validation errors inside the section. */
   errors?: number;
   /** A warning about a setting inside, shown while collapsed too. */
@@ -69,6 +75,11 @@ export function FormSection({
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <h3 className="text-section font-semibold">{title}</h3>
+        {tally && (
+          <span className="text-small text-muted-foreground" data-slot="section-tally">
+            {tally}
+          </span>
+        )}
         {errors > 0 && (
           <span className="text-small font-medium text-critical-foreground">
             {errors} {errors === 1 ? "problem" : "problems"}

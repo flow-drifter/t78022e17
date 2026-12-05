@@ -20,7 +20,7 @@ import { formatSeconds, parseDuration, parseTime } from "@/lib/format";
 import { schemaDefault } from "@/lib/provenance";
 import { delayRows } from "./alert-delays";
 import { NumberInput, Setting, type SettingsFormApi } from "./settings-form";
-import { SETTING, firmwareVersion, isAddress, isDefault, type Crosscheck, type FirmwareMin, type ResolverGroup, type ResolverValue } from "./model";
+import { SETTING, firmwareVersion, isDefault, type Crosscheck, type FirmwareMin, type ResolverGroup, type ResolverValue } from "./model";
 import { MAX_ASKED_MEMBERS, crosscheckConflicts, encryptedGroupProblem, forwardingUpstreams } from "@/features/network/references";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 
@@ -265,16 +265,8 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
         <SettingField label="Check answers that say a name does not exist" help="Answers of no such name, an error or no address are compared. This check also needs the DNSSEC audit to be on." provenance={part("negative", onOff)} onReset={() => set({ negative: def.negative })} effective={cc.negative ? "On." : "Off."}>
           {(c) => <Switch {...c} checked={cc.negative} onCheckedChange={(negative) => set({ negative })} />}
         </SettingField>
-        <SettingField label="Check answers that point to a sinkhole or private address" help="Answers with an address such as 0.0.0.0, a private address, or one of the block page addresses below are compared." provenance={part("sinkhole", onOff)} onReset={() => set({ sinkhole: def.sinkhole })} effective={cc.sinkhole ? "On." : "Off."}>
+        <SettingField label="Check answers that point to a sinkhole or private address" help="Answers with an address such as 0.0.0.0, a private address, or one of the block page addresses an upstream names (on its page under Upstreams) are compared." provenance={part("sinkhole", onOff)} onReset={() => set({ sinkhole: def.sinkhole })} effective={cc.sinkhole ? "On." : "Off."}>
           {(c) => <Switch {...c} checked={cc.sinkhole} onCheckedChange={(sinkhole) => set({ sinkhole })} />}
-        </SettingField>
-        <SettingField label="Block page addresses" help="Addresses your upstreams answer with when they block a name. An answer with one of them is treated like a sinkhole answer." provenance={part("block_page_ips", () => "none")} onReset={() => set({ block_page_ips: def.block_page_ips })}>
-          {(c) => (
-            <div className="space-y-1.5">
-              <AddressListInput {...c} value={cc.block_page_ips} onChange={(block_page_ips) => set({ block_page_ips })} placeholder="146.112.61.104" />
-              {cc.block_page_ips.some((x) => x.includes("/") && !isAddress(x)) && <p className="text-small text-critical-foreground">Each entry must be one address: a range is not accepted here.</p>}
-            </div>
-          )}
         </SettingField>
         <SettingField label="Check the same answer again after" help="An answer already checked is not sent again within this time." provenance={part("dedupe_window", (d) => formatSeconds(parseDuration(d)))} onReset={() => set({ dedupe_window: def.dedupe_window })}>
           {(c) => <DurationInput {...c} value={cc.dedupe_window} onChange={(x) => set({ dedupe_window: x ?? "" })} units={["m", "h", "d"]} unitLabel="Check the same answer again after, unit" />}

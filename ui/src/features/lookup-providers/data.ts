@@ -95,15 +95,18 @@ export function useDraftResolved(module: string | undefined, preset: unknown) {
 }
 
 /**
- * Takes out every connection setting the provider sets itself, so its whole connection follows
- * its preset (#12): read in the provider's write queue from its stored intent, and saved
- * without `config`. Nothing else it sets changes.
+ * Takes out every connection setting the provider sets itself, so its connection follows its
+ * preset (#12): read in the provider's write queue from its stored intent, and saved without
+ * `config`, except the upstream group a `dns` provider names (its servers are always its own:
+ * `servers_group_only`). Nothing else it sets changes.
  */
 export function resetConnection(id: string) {
   return entityWrite("lookup-providers", id, async () => {
     const view = await getResolved(id);
     const body = storedIntent(view.stored, LOOKUP_LAYERS);
-    Reflect.deleteProperty(body, "config");
+    const config = isPlain(body.config) ? body.config : {};
+    if (isPlain(config.servers)) body.config = { servers: config.servers };
+    else Reflect.deleteProperty(body, "config");
     return updateEntity("lookup-providers", id, body as LookupProviderDef);
   });
 }

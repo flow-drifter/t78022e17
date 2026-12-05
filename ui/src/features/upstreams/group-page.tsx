@@ -1,34 +1,45 @@
+// One upstream group (#11, #12; decision record 0220 "Upstreams and groups"). A group may name a
+// group preset (Cloudflare, Quad9, NextDNS): the preset gives it members (upstreams the group owns,
+// `<group>--<slot>`, built from the preset on every read) and its strategy; the group leaves members
+// out by slot, adds upstreams of its own, and may set the strategy and the cache setting itself.
+// A save sends the stored form: the managed fields, its own upstreams, the slots it leaves out and
+// its overrides.
 import * as React from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { ArrowDownIcon, ArrowUpIcon, XIcon } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { ArrowDownIcon, ArrowUpIcon, EyeOffIcon, PencilIcon, PlusIcon, XIcon } from "lucide-react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
 import { ImpactNote } from "@/components/patterns/impact";
 import { useListFocus } from "@/components/patterns/list-focus";
-import { Explain, PageHeader, Panel } from "@/components/patterns/page";
+import { PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { IdSelect } from "@/components/patterns/select";
-import { SettingField } from "@/components/patterns/setting-field";
+import { ProvenanceAside, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
 import { QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { AttentionCallout } from "@/components/patterns/attention";
-import { useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
-import type { LookupProviderDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
-import { schemaProvenance } from "@/lib/provenance";
+import { StaleEntity } from "@/api/errors";
+import { qk, useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
+import type { LookupProviderDef, ResolvedView, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { GROUP_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
+import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
 import { joinBind } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
 import { MAX_ASKED_MEMBERS, consumersFrom, encryptedGroupProblem, groupTransport, groupUsers, isPlainUpstream, lookupGroupOf, lookupGroupProblem, resolverGroupOf, type GroupNamers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
+import { MAX_PRESET_GROUP_ID, OWNED_SEP, getGroupResolved, resolveGroupDraft, useDraftView, useGroupPresets, useGroupResolved, usePresetMembers, type PresetMember } from "./data";
+import { PresetLink } from "@/features/presets/preset-link";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
 
 export const groupFollowKey = (id: string) => `upstream-group:${id}`;
@@ -38,42 +49,100 @@ export const SYSTEM_GROUP = "cloudflare";
 
 type Strategy = NonNullable<UpstreamGroupDef["strategy"]>;
 
+/** The settings a group inherits (from Picket's defaults or its preset) and can set itself. */
+type Live = "strategy" | "optimistic";
+
 interface GroupValues {
   id: string;
   name: string;
-  strategy: Strategy;
+  preset: PresetRef | null;
+  /** The settings set here; the others inherit. */
+  own: Partial<Record<Live, Strategy | boolean>>;
+  /** Its own upstreams, after the preset's members. */
   upstreams: string[];
-  optimistic: boolean;
+  /** The preset's members it leaves out, by slot. */
+  exclude: string[];
 }
 
-const LABELS: Record<string, string> = { id: "Id", name: "Name", strategy: "How an upstream is picked", upstreams: "Upstreams", optimistic: "Answer from an expired cache entry while refreshing it" };
+const LABELS = {
+  id: "Id",
+  name: "Name",
+  preset: "Preset",
+  strategy: "How an upstream is picked",
+  upstreams: "Your own upstreams",
+  exclude: "Members from the preset",
+  optimistic: "Answer from an expired cache entry while refreshing it",
+} satisfies Record<string, string>;
 
-const valuesOf = (g: UpstreamGroupDef | undefined): GroupValues => ({ id: g?.id ?? "", name: g?.name ?? "", strategy: g?.strategy ?? "fastest", upstreams: g?.upstreams ?? [], optimistic: g?.optimistic ?? true });
+const START: GroupValues = { id: "", name: "", preset: null, own: {}, upstreams: [], exclude: [] };
+
+/** The form's values from core's view of the saved group: what it stores is what is set here. */
+function valuesOf(view: ResolvedView): GroupValues {
+  const stored = isPlain(view.stored) ? view.stored : {};
+  const own: GroupValues["own"] = {};
+  if (typeof stored.strategy === "string") own.strategy = stored.strategy as Strategy;
+  if (typeof stored.optimistic === "boolean") own.optimistic = stored.optimistic;
+  return {
+    id: typeof stored.id === "string" ? stored.id : "",
+    name: typeof stored.name === "string" ? stored.name : "",
+    preset: presetRefOf(stored),
+    own,
+    upstreams: Array.isArray(stored.upstreams) ? stored.upstreams.map(String) : [],
+    exclude: Array.isArray(stored.exclude) ? stored.exclude.map(String) : [],
+  };
+}
+
+/** What a save sends: the managed fields, the settings set here, its own upstreams and the slots it leaves out (each only when it has some). */
+function bodyOf(v: GroupValues): Record<string, unknown> {
+  const body: Record<string, unknown> = { id: v.id, name: v.name.trim(), preset: v.preset, ...v.own };
+  if (v.upstreams.length > 0) body.upstreams = v.upstreams;
+  if (v.preset && v.exclude.length > 0) body.exclude = v.exclude;
+  return body;
+}
 
 /** What a transport is called in a sentence. */
 export const TRANSPORT_WORD = { encrypted: "Encrypted", plain: "Plain (not encrypted)", mixed: "Mixed", unknown: "Not known", empty: "No upstreams" } as const;
 
-function validate(v: GroupValues, isNew: boolean, all: UpstreamDef[] | undefined): Record<string, string> {
+/** The group's upstreams as core will run them: the preset's members it keeps, then its own. */
+function effectiveIds(v: GroupValues, members: PresetMember[]): string[] {
+  return [...members.filter((m) => !m.excluded).map((m) => m.id), ...v.upstreams];
+}
+
+/** The upstreams known here, with the preset's members (a draft's are not served by core yet). */
+function withMembers(all: UpstreamDef[] | undefined, members: PresetMember[]): UpstreamDef[] | undefined {
+  if (!all) return undefined;
+  const extra = members.filter((m) => m.def && !all.some((u) => u.id === m.id)).map((m) => ({ ...m.def, id: m.id }));
+  return [...all, ...extra];
+}
+
+function validate(v: GroupValues, isNew: boolean, all: UpstreamDef[] | undefined, members: PresetMember[], presets: PresetInfo[] | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (v.name.trim() === "") out.name = "Give the group a name: profiles and forward zones choose it by this.";
   if (isNew) {
     const id = idProblem(v.id);
     if (id) out.id = id;
+    else if (v.id.includes(OWNED_SEP)) out.id = "An id may not hold --: it is kept for the members of a group's preset.";
+    else if (v.preset && v.id.length > MAX_PRESET_GROUP_ID) out.id = `A group with a preset has an id of at most ${MAX_PRESET_GROUP_ID} characters, so its members' ids fit.`;
   }
-  if (v.upstreams.length === 0) out.upstreams = "A group needs at least one upstream.";
-  else if (all && groupTransport(v.upstreams, all) === "mixed") out.upstreams = "A group's upstreams are all encrypted (DNS over TLS, DNS over HTTPS) or all plain. Remove the ones of the other kind.";
+  const schema = presets?.find((p) => p.id === v.preset?.id)?.params_schema;
+  const params = v.preset && schema ? paramsProblem(schema, v.preset.params) : null;
+  if (params) out.preset = params;
+  const ids = effectiveIds(v, members);
+  const known = withMembers(all, members);
+  if (ids.length === 0 && !(v.preset && members.length === 0)) out.upstreams = v.preset ? "Every member of the preset is left out: include one, or add an upstream of your own." : "A group needs at least one upstream.";
+  else if (known && groupTransport(ids, known) === "mixed") out.upstreams = "A group's upstreams are all encrypted (DNS over TLS, DNS over HTTPS) or all plain. Remove the ones of the other kind.";
   return out;
 }
 
 /**
- * The group's upstreams in order, with moving and removing, and adding one that is not in it yet.
- * After a move the focus stays on the row's button; after a removal it goes to the next row's
- * Remove, else the previous one's, else the control that adds an upstream (`useListFocus`). What
- * changed is announced once.
+ * The group's own upstreams in order, with moving and removing, and adding one that is not in it
+ * yet. A group's member (`owner`) is never offered: it belongs to its group. After a move the focus
+ * stays on the row's button; after a removal it goes to the next row's Remove, else the previous
+ * one's, else the control that adds an upstream (`useListFocus`). What changed is announced once.
  */
-function Members({ value, onChange, all, strategy, control }: { value: string[]; onChange: (v: string[]) => void; all: UpstreamDef[]; strategy: Strategy; control: { id: string; "aria-describedby"?: string } }) {
+export function Members({ value, onChange, all, strategy, control, kindOf, own }: { value: string[]; onChange: (v: string[]) => void; all: UpstreamDef[]; strategy: Strategy; control: { id: string; "aria-describedby"?: string }; /** The group's kind with the preset's members. */ kindOf?: ReturnType<typeof groupTransport>; /** They come after a preset's members. */ own?: boolean }) {
   const by = new Map(all.map((u) => [u.id ?? "", u]));
-  const kind = groupTransport(value, all);
+  const kind = kindOf ?? groupTransport(value, all);
   const [said, setSaid] = React.useState("");
   const focus = useListFocus(value, () => document.getElementById(control.id));
   const name = (id: string) => by.get(id)?.name || id;
@@ -92,7 +161,7 @@ function Members({ value, onChange, all, strategy, control }: { value: string[];
   return (
     <div className="space-y-2">
       {value.length > 0 && (
-        <ol aria-label={strategy === "failover" ? "Upstreams in this group, in the order they are tried" : "Upstreams in this group"} className="divide-y rounded-md border">
+        <ol aria-label={`${own ? "Your own upstreams" : "Upstreams in this group"}${strategy === "failover" ? ", in the order they are tried" : ""}`} className="divide-y rounded-md border">
           {value.map((id, i) => {
             const u = by.get(id);
             return (
@@ -137,13 +206,96 @@ function Members({ value, onChange, all, strategy, control }: { value: string[];
         noneLabel="Add an upstream…"
         onChange={(id) => id && onChange([...value, id])}
         options={all
-          .filter((u) => !value.includes(u.id ?? ""))
+          .filter((u) => !value.includes(u.id ?? "") && !u.owner)
           .map((u) => {
             const other = (kind === "encrypted" && isPlainUpstream(u)) || (kind === "plain" && !isPlainUpstream(u));
             return { value: u.id ?? "", label: `${u.name || u.id} (${label(UPSTREAM_PROTOCOL, u.protocol)}${other ? `; this group is ${kind}` : ""})`, disabled: other };
           })}
       />
     </div>
+  );
+}
+
+/** One member a preset gives the group, read-only: its slot, address, protocol and TLS name, and Leave out / Include. */
+function PresetMemberRow({ m, linked, onToggle }: { m: PresetMember; linked: boolean; onToggle: () => void }) {
+  const u = m.def;
+  const name = u?.name || m.id;
+  return (
+    <li className={m.excluded ? "flex flex-wrap items-center gap-x-3 gap-y-1 bg-muted/40 px-3 py-1.5 text-body" : "flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 text-body"} data-slot="preset-member" data-excluded={m.excluded ? "" : undefined}>
+      <Mono className="w-16 text-small text-muted-foreground">{m.slot}</Mono>
+      <span className={m.excluded ? "min-w-0 flex-1 text-muted-foreground line-through" : "min-w-0 flex-1"}>
+        {linked && !m.excluded ? (
+          <Link to="/upstreams/$upstreamId" params={{ upstreamId: m.id }} className="font-medium underline-offset-2 hover:underline">
+            <SafeText>{name}</SafeText>
+          </Link>
+        ) : (
+          <span className="font-medium">
+            <SafeText>{name}</SafeText>
+          </span>
+        )}{" "}
+        {u ? (
+          <span className="text-small text-muted-foreground">
+            · {label(UPSTREAM_PROTOCOL, u.protocol)} · <Mono>{joinBind(u.ip ?? "", u.port ?? 0)}</Mono>
+            {u.tls_host ? (
+              <>
+                {" "}
+                · <Mono>{u.tls_host}</Mono>
+              </>
+            ) : null}
+          </span>
+        ) : (
+          <span className="text-small text-muted-foreground">· reading what it is…</span>
+        )}
+      </span>
+      {m.excluded && <span className="text-caption font-medium text-muted-foreground">Left out</span>}
+      <Button type="button" variant="outline" size="sm" onClick={onToggle} aria-label={`${m.excluded ? "Include" : "Leave out"} ${name}`}>
+        {m.excluded ? (
+          <>
+            <PlusIcon /> Include
+          </>
+        ) : (
+          <>
+            <EyeOffIcon /> Leave out
+          </>
+        )}
+      </Button>
+    </li>
+  );
+}
+
+/** The members a preset gives the group, in the preset's order, each with Leave out / Include (`exclude`). */
+function PresetMembers({ members, reading, problem, presetTitle, presetId, linked, onToggle, field }: { members: PresetMember[]; reading: boolean; problem: string | null; presetTitle: string; presetId: string; linked: boolean; onToggle: (slot: string) => void; field: { id: string; error: string | null } }) {
+  const left = members.filter((m) => m.excluded).length;
+  return (
+    <FormSection
+      title="Members from the preset"
+      tally={members.length > 0 ? `${members.length - left} of ${members.length} asked${left > 0 ? ` · ${left} left out` : ""}` : undefined}
+      description={
+        <>
+          The upstreams this group gets from <PresetLink kind="group" title={presetTitle} id={presetId} />, in the preset&apos;s order. Picket builds them on every read, so a release that changes the service&apos;s addresses changes them with no save here. They take no settings of their own; leave one out to stop asking it.
+        </>
+      }
+      errors={field.error ? 1 : 0}
+    >
+      {problem ? (
+        <p role="alert" className="text-small text-critical-foreground">
+          Core cannot build the preset: {problem}
+        </p>
+      ) : members.length === 0 ? (
+        <p className="text-small text-muted-foreground">{reading ? "Asking core which members the preset gives…" : "The preset gives no members."}</p>
+      ) : (
+        <ol aria-label="Members from the preset" className="divide-y rounded-md border" id={field.id} tabIndex={-1}>
+          {members.map((m) => (
+            <PresetMemberRow key={m.id} m={m} linked={linked} onToggle={() => onToggle(m.slot)} />
+          ))}
+        </ol>
+      )}
+      {field.error && (
+        <p role="alert" className="text-small text-critical-foreground">
+          {field.error}
+        </p>
+      )}
+    </FormSection>
   );
 }
 
@@ -196,9 +348,9 @@ function Impact({ saved, namers, namersKnown }: { saved: UpstreamGroupDef | unde
   );
 }
 
-/** What the order of a group's upstreams means, under its list. */
-const membersHelp = (strategy: Strategy) =>
-  strategy === "failover" ? "Tried from the top: the first one that answers gets the queries. All encrypted or all plain." : "The resolvers this group asks. With Fastest their order does not matter. All encrypted or all plain.";
+/** What the order of a group's own upstreams means, under their list. */
+const membersHelp = (strategy: Strategy, preset: boolean) =>
+  `${preset ? "Asked after the preset's members. " : ""}${strategy === "failover" ? "Tried from the top: the first one that answers gets the queries." : "With Fastest their order does not matter."} All encrypted or all plain.`;
 
 const TRANSPORT_NOTE: Partial<Record<ReturnType<typeof groupTransport>, string>> = {
   plain: "Plain group: queries leave the edge unencrypted, and a device's DNSSEC request is passed on as the device sent it.",
@@ -225,8 +377,9 @@ function RefusalsNote({ refusals }: { refusals: string[] }) {
   );
 }
 
-/** The words of the group's form: editing a saved group or making a new one. */
-const formWords = (saved: UpstreamGroupDef | undefined) => (saved ? { label: "Edit upstream group", save: "Save upstream group" } : { label: "New upstream group", save: "Create upstream group" });
+/** The words of the group's form: editing a saved group, making a new one, or making one where it is needed. */
+const formWords = (saved: UpstreamGroupDef | undefined, inPlace: boolean) =>
+  saved ? { label: "Edit upstream group", save: "Save upstream group" } : { label: "New upstream group", save: inPlace ? "Create and choose" : "Create upstream group" };
 
 /** The save bar's other action: Delete for a saved group (none for the built-in one), Cancel for a new one made in place. */
 function GroupFormActions({ saved, system, del, onCancel }: { saved?: UpstreamGroupDef; system: boolean; del: React.ReactNode; onCancel?: () => void }) {
@@ -238,47 +391,204 @@ function GroupFormActions({ saved, system, del, onCancel }: { saved?: UpstreamGr
   ) : null;
 }
 
+/** The fields a group preset change can change, for its preview. */
+const PRESET_FIELDS: PresetField[] = [
+  { path: "strategy", label: LABELS.strategy, say: (v) => label(GROUP_STRATEGY, typeof v === "string" ? v : "") },
+  { path: "optimistic", label: LABELS.optimistic, say: (v) => (v ? "on" : "off") },
+];
+
+/** "Start from": a group preset with its parameters, or none (the admin's own upstreams). For a new group. */
+function StartFrom({ presets, value, onChange, field }: { presets: PresetInfo[]; value: PresetRef | null; onChange: (p: PresetRef | null) => void; field: { id: string; error: string | null } }) {
+  const info = presets.find((p) => p.id === value?.id);
+  return (
+    <FormSection title="Start from" description="A preset gives the group its upstreams and settings, and the group follows the preset's later changes. You can still leave members out, add upstreams of your own, and set any setting yourself." errors={field.error ? 1 : 0}>
+      <Choice
+        legend="Start from"
+        options={[...presets.map((p) => ({ value: p.id, label: `${p.title} (${p.id})`, help: p.help })), { value: "", label: "Start empty", help: "Choose your own upstreams, from those under Upstreams." }]}
+        value={value?.id ?? ""}
+        onChange={(id) => onChange(id ? { id, params: {} } : null)}
+        field={{ id: `${field.id}-choice`, error: null }}
+      />
+      {info && value && <PresetParams schema={info.params_schema} value={value.params} onChange={(params) => onChange({ id: value.id, params })} idPrefix="group-preset" />}
+      {field.error && (
+        <p role="alert" id={field.id} className="text-small text-critical-foreground">
+          {field.error}
+        </p>
+      )}
+    </FormSection>
+  );
+}
+
+/** The name a group from a preset suggests: the preset's title, with the NextDNS profile. */
+function suggestedName(presets: PresetInfo[] | undefined, p: PresetRef | null): string {
+  const title = presets?.find((x) => x.id === p?.id)?.title ?? "";
+  const profile = isPlain(p?.params) && typeof p.params.profile === "string" ? p.params.profile : "";
+  return profile ? `${title} ${profile}` : title;
+}
+
+/** Change preset… and Remove preset on a saved group's "Inherits from". */
+function PresetActions({ presets, v, view, source, members, onPreset, isSet }: { presets: PresetInfo[]; v: GroupValues; view: ResolvedView; source: ResolvedView | undefined; members: PresetMember[]; onPreset: (p: PresetRef | null) => void; isSet: (k: string) => boolean }) {
+  const [open, setOpen] = React.useState<"change" | "remove" | null>(null);
+  const current = presetOfView(source);
+  const kept = members.filter((m) => !m.excluded);
+  return (
+    <>
+      <Button type="button" variant="outline" size="sm" onClick={() => setOpen("change")}>
+        <PencilIcon /> {v.preset ? "Change preset…" : "Inherit from a preset…"}
+      </Button>
+      {v.preset && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("remove")}>
+          <XIcon /> Remove preset
+        </Button>
+      )}
+      {open === "change" && (
+        <ChangePresetDialog
+          heading={v.preset ? "Change preset" : "Inherit from a preset"}
+          description="The group takes the preset's members and follows its settings where nothing is set here. Nothing is saved until you save the group."
+          presets={presets}
+          current={v.preset}
+          view={source ?? view}
+          resolve={(preset) => resolveGroupDraft({ ...bodyOf({ ...v, exclude: [] }), preset })}
+          queryKey={["upstream-group-draft", "change", v.id]}
+          fields={PRESET_FIELDS}
+          isSet={isSet}
+          extra={(draft) => {
+            const ids = (draft?.effective as { members?: string[] } | undefined)?.members ?? [];
+            return (
+              <p className="text-small" data-slot="preset-members-change">
+                Members: {kept.length} now → {ids.length} from this preset{v.exclude.length > 0 ? " (the members left out now are included again)" : ""}.
+              </p>
+            );
+          }}
+          onApply={(p) => {
+            onPreset(p);
+            setOpen(null);
+          }}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open === "remove" && (
+        <RemovePresetDialog
+          title={current ? `Preset ${current.title} (${current.id})` : "The preset"}
+          view={source ?? view}
+          resolve={() => resolveGroupDraft({ ...bodyOf({ ...v, exclude: [] }), preset: null })}
+          queryKey={["upstream-group-draft", "remove", v.id]}
+          fields={PRESET_FIELDS}
+          isSet={isSet}
+          extra={
+            <p className="text-small font-medium text-critical-foreground" data-slot="members-go">
+              {kept.length === 1 ? "Its 1 member from the preset goes with it" : `Its ${kept.length} members from the preset go with it`}
+              {kept.length > 0 ? `: ${kept.map((m) => m.def?.name || m.id).join(", ")}.` : "."}
+              {v.upstreams.length === 0 ? " The group has no upstreams of its own, so add one before saving." : ` Its own ${v.upstreams.length === 1 ? "upstream stays" : `${v.upstreams.length} upstreams stay`}.`}
+            </p>
+          }
+          onApply={() => {
+            onPreset(null);
+            setOpen(null);
+          }}
+          onClose={() => setOpen(null)}
+        />
+      )}
+    </>
+  );
+}
+
 /**
- * An upstream group's form: on its page, and in the group picker for a group made at the point
- * of use (`onCancel`: the picker's dialog closes; `onSaved` gets the new group's id).
+ * An upstream group's form: on its page (`saved`, with core's view of it), on the new group page,
+ * and in the group picker for a group made where it is needed (`onCancel`: the picker's dialog
+ * closes; `onSaved` gets the new group's id; `compact` keeps to what making one needs; `suggest`
+ * is the preset it starts on).
  */
-export function GroupForm({ saved, onSaved, onDeleted, onCancel }: { saved?: UpstreamGroupDef; onSaved: (id: string, group: UpstreamGroupDef) => void; onDeleted?: () => void; onCancel?: () => void }) {
+export function GroupForm({
+  saved,
+  view,
+  onSaved,
+  onDeleted,
+  onCancel,
+  compact,
+  suggest,
+}: {
+  saved?: UpstreamGroupDef;
+  view?: ResolvedView;
+  onSaved: (id: string, group: UpstreamGroupDef) => void;
+  onDeleted?: () => void;
+  onCancel?: () => void;
+  compact?: boolean;
+  suggest?: string | null;
+}) {
+  const qc = useQueryClient();
   const upstreams = useEntities("upstreams");
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
+  const presets = useGroupPresets();
   const { namers, queries } = useNamers();
   const edges = useEdgeStatuses();
   const save = useSaveEntity("upstream-groups");
   const remove = useDeleteEntity("upstream-groups");
   const guard = usePageDraftGuard();
-  const start = React.useMemo(() => valuesOf(saved), [saved]);
+  const start = React.useMemo(() => (view ? valuesOf(view) : { ...START, preset: suggest ? { id: suggest, params: {} } : null }), [view, suggest]);
+  // What the draft inherits: core's view of the saved group, or of the draft while it names
+  // another preset (or is new).
+  const [preset, setPreset] = React.useState<PresetRef | null>(start.preset);
+  const changed = !saved || !sameJson(preset, presetRefOf(view?.stored));
+  const draft = useDraftView("group", changed ? { id: "draft", name: "draft", preset } : null);
+  const draftView = draft.data && sameJson(presetRefOf(draft.data.stored), preset) ? draft.data : undefined;
+  const source = changed ? draftView : view;
   const all = upstreams.data;
-  const form = useFormState<GroupValues, UpstreamGroupDef | undefined>({
+  const membersRef = React.useRef<PresetMember[]>([]);
+  const form = useFormState<GroupValues, ResolvedView | undefined>({
     initial: start,
-    source: saved,
-    validate: (v) => validate(v, !saved, all),
+    source: view,
+    validate: (v) => validate(v, !saved, all, membersRef.current, presets.data),
     save: async (v, { overwrite, base }) => {
-      const body: UpstreamGroupDef = { ...(saved ?? {}), id: saved?.id ?? v.id, name: v.name.trim(), strategy: v.strategy, upstreams: v.upstreams, optimistic: v.optimistic };
-      const key = groupFollowKey(body.id ?? "");
+      const body = bodyOf(v);
+      const id = v.id;
+      const key = groupFollowKey(id);
       followConfigChange(key, saved ? "Upstream group saved" : "Upstream group created", edges);
+      let entity = body as UpstreamGroupDef;
       try {
-        await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
+        if (!saved) entity = ((await save.mutateAsync({ body: entity })).entity as UpstreamGroupDef | null) ?? entity;
+        else {
+          // Core's stored intent is what a save checks and "Save mine over it" merges (#12).
+          let against = base ?? view;
+          let send = body;
+          if (overwrite) {
+            const current = await getGroupResolved(id);
+            send = mergeIntents(storedIntent(against?.stored, GROUP_LAYERS), body, storedIntent(current.stored, GROUP_LAYERS), GROUP_LAYERS);
+            against = current;
+          }
+          const check = async () => {
+            const now = await getGroupResolved(id);
+            if (!sameJson(storedIntent(now.stored, GROUP_LAYERS), storedIntent(against?.stored, GROUP_LAYERS))) throw new StaleEntity(now.effective);
+          };
+          await save.mutateAsync({ id, body: send, check });
+        }
       } catch (e) {
         endFollow(key);
         throw e;
       }
+      // The group's members are upstreams too: they come and go with its preset and `exclude`.
+      await qc.invalidateQueries({ queryKey: qk.config("upstreams") });
       guard.allowNext();
-      onSaved(body.id ?? "", body);
+      onSaved(id, entity);
     },
   });
   const v = form.values;
-  const names = useNameAndId(form.set);
+  if (!sameJson(v.preset, preset)) setPreset(v.preset);
+  const { members, reading, problem } = usePresetMembers({ id: saved?.id ?? "draft", preset: v.preset, exclude: v.exclude }, all);
+  React.useLayoutEffect(() => {
+    membersRef.current = members;
+  });
+  const names = useNameAndId((k, x) => form.set(k, x));
+  const live = liveFields<Live>({ own: v.own, onChange: (own) => form.set("own", own as GroupValues["own"]), view: source, layers: GROUP_LAYERS });
+  const strategy = (live.value("strategy") as Strategy | undefined) ?? "fastest";
+  const optimistic = (live.value("optimistic") as boolean | undefined) ?? true;
   const system = saved?.id === SYSTEM_GROUP;
   const del = useDelete({
     what: "upstream group",
     name: saved?.name || saved?.id || "",
     consumers: consumersFrom([profiles, zones, ...queries], () => groupUsers(saved?.id ?? "", profiles.data ?? [], zones.data ?? [], namers)),
-    effect: "Its upstreams stay; they are only no longer asked through this group.",
+    effect: v.preset ? "Its members from the preset go with it; its own upstreams stay, only no longer asked through this group." : "Its upstreams stay; they are only no longer asked through this group.",
     none: "Nothing uses it, so nothing changes for any device or lookup.",
     fixed: system ? "built in" : undefined,
     run: () => {
@@ -293,58 +603,114 @@ export function GroupForm({ saved, onSaved, onDeleted, onCancel }: { saved?: Ups
       onDeleted?.();
     },
   });
-  const refusals = saved && all ? consumerRefusals(saved.id ?? "", v.upstreams, all, namers.settings, namers.lookupProviders) : [];
-  const words = formWords(saved);
+  const ids = effectiveIds(v, members);
+  const known = withMembers(all, members);
+  const refusals = saved && known ? consumerRefusals(saved.id ?? "", ids, known, namers.settings, namers.lookupProviders) : [];
+  const words = formWords(saved, !!onCancel);
+  const presetName = presetOfView(source);
+  const setPresetIn = (p: PresetRef | null) => {
+    form.set("preset", p);
+    // Slots are the preset's: another preset's, or none, leaves nothing out.
+    if (v.exclude.length > 0) form.set("exclude", []);
+    // A name that is still the one the previous preset suggested follows the new one.
+    if (!saved && (v.name === "" || v.name === suggestedName(presets.data, v.preset))) names.setName(suggestedName(presets.data, p));
+  };
+  React.useEffect(() => {
+    // A group made from a suggested preset starts with its name.
+    if (!saved && start.preset && v.name === "" && presets.data) names.setName(suggestedName(presets.data, start.preset));
+    // Once, when the presets are read.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presets.data]);
+  const setLabels = (["strategy", "optimistic"] as const).filter((k) => live.isSet(k)).map((k) => LABELS[k]);
+  const strategyProv = live.prov("strategy", (x) => label(GROUP_STRATEGY, typeof x === "string" ? x : ""));
+  const showOwn = !compact || !v.preset;
   return (
     <>
-      <FormShell
-        form={form}
-        label={words.label}
-        labels={LABELS}
-        saveLabel={words.save}
-        guard={guard}
-        actions={<GroupFormActions saved={saved} system={system} del={del.button} onCancel={onCancel} />}
-      >
+      {saved && view && (
+        <InheritsPanel
+          view={source ?? view}
+          own="This group"
+          what="group"
+          setLabels={setLabels}
+          preset={(l) => <PresetLink kind="group" title={l.title || l.id || ""} id={l.id ?? ""} />}
+          problem={
+            source?.preset_problem ? (
+              <p role="alert" className="text-small text-critical-foreground">
+                Core cannot apply the preset {v.preset?.id}: {source.preset_problem}. Change its parameters or remove it.
+              </p>
+            ) : null
+          }
+        >
+          {presets.data && <PresetActions presets={presets.data} v={v} view={view} source={source} members={members} onPreset={setPresetIn} isSet={(k) => live.isSet(k as Live)} />}
+          {!sameJson(v.preset, presetRefOf(view.stored)) && (
+            <span className="text-small text-muted-foreground" data-slot="preset-note">
+              {v.preset ? "Saving makes the group inherit from this preset: its members and every setting not set here follow it." : "Saving removes the preset and its members: where nothing is set here, Picket's defaults apply."}
+            </span>
+          )}
+        </InheritsPanel>
+      )}
+      <FormShell form={form} label={words.label} labels={LABELS} saveLabel={words.save} guard={guard} actions={<GroupFormActions saved={saved} system={system} del={del.button} onCancel={onCancel} />}>
+        {!saved && presets.data && <StartFrom presets={presets.data} value={v.preset} onChange={setPresetIn} field={form.field("preset")} />}
         <FormSection title="Basics">
-          <Field label="Name" required help="How profiles and forward zones list the group." {...form.field("name")}>
+          <Field label="Name" required help="How profiles, forward zones and lookup providers list the group." {...form.field("name")}>
             {(control) => <Input {...control} value={v.name} onChange={(e) => (saved ? form.set("name", e.target.value) : names.setName(e.target.value))} autoComplete="off" className="max-w-md" />}
           </Field>
           {!saved && <IdField value={v.id} onChange={names.setId} field={form.field("id")} />}
-          <Field
-            label="Upstreams"
-            required
-            help={membersHelp(v.strategy)}
-            {...form.field("upstreams")}
-            after={<TransportNote ids={v.upstreams} all={all} />}
-          >
-            {(control) => (all ? <Members value={v.upstreams} onChange={(x) => form.set("upstreams", x)} all={all} strategy={v.strategy} control={control} /> : <p className="text-small text-muted-foreground">Reading the upstreams…</p>)}
-          </Field>
-          <RefusalsNote refusals={refusals} />
-          <Choice
-            legend="How an upstream is picked"
-            options={options(GROUP_STRATEGY).map((o) => ({ value: o.value as Strategy, label: o.label, help: o.help }))}
-            value={v.strategy}
-            onChange={(s) => form.set("strategy", s)}
-            field={form.field("strategy")}
+        </FormSection>
+        {v.preset && presetName && (
+          <PresetMembers
+            members={members}
+            reading={reading}
+            problem={problem}
+            presetTitle={presetName.title}
+            presetId={presetName.id}
+            linked={!!saved && sameJson(v.preset, presetRefOf(view?.stored))}
+            onToggle={(slot) => form.set("exclude", v.exclude.includes(slot) ? v.exclude.filter((x) => x !== slot) : [...v.exclude, slot])}
+            field={v.upstreams.length === 0 ? form.field("upstreams") : { id: "preset-members", error: null }}
           />
-        </FormSection>
-        <FormSection title="Advanced" advanced notes={v.optimistic ? [] : [{ label: "Answer from an expired cache entry while refreshing it", value: "off" }]}>
-          <SettingField
-            label="Answer from an expired cache entry while refreshing it"
-            help="A name asked again just after its cached answer expired gets that answer at once while the edge fetches a fresh one. Off: the device waits for the upstream."
-            provenance={schemaProvenance("UpstreamGroupDef", "optimistic", v.optimistic, (d) => (d ? "on" : "off")) ?? undefined}
-            onReset={() => form.set("optimistic", true)}
-            {...form.field("optimistic")}
-          >
-            {(control) => (
-              <span className="flex items-center gap-2 text-body">
-                <Checkbox {...control} checked={v.optimistic} onCheckedChange={(c) => form.set("optimistic", c === true)} />
-                <span aria-hidden>{v.optimistic ? "On" : "Off"}</span>
-              </span>
-            )}
-          </SettingField>
-        </FormSection>
-        <Impact saved={saved} namers={namers} namersKnown={queries.every((q) => q.data !== undefined)} />
+        )}
+        {showOwn && (
+          <FormSection title={v.preset ? "Your own upstreams" : "Upstreams"} tally={v.preset ? (v.upstreams.length === 0 ? "none" : `${v.upstreams.length} added`) : undefined}>
+            <Field label={v.preset ? "Your own upstreams" : "Upstreams"} required={!v.preset} help={membersHelp(strategy, !!v.preset)} {...(v.preset && v.upstreams.length === 0 ? { id: "own-upstreams", error: null } : form.field("upstreams"))} after={<TransportNote ids={ids} all={known} />}>
+              {(control) => (all ? <Members value={v.upstreams} onChange={(x) => form.set("upstreams", x)} all={all} strategy={strategy} control={control} kindOf={known ? groupTransport(ids, known) : undefined} own={!!v.preset} /> : <p className="text-small text-muted-foreground">Reading the upstreams…</p>)}
+            </Field>
+            <RefusalsNote refusals={refusals} />
+          </FormSection>
+        )}
+        {!compact && (
+          <FormSection title="How it picks" tally={live.tally(["strategy"])}>
+            <Choice
+              legend="How an upstream is picked"
+              options={options(GROUP_STRATEGY).map((o) => ({ value: o.value as Strategy, label: o.label, help: o.help }))}
+              value={strategy}
+              onChange={(s) => live.set("strategy", s)}
+              field={form.field("strategy")}
+              live={liveState(true, strategyProv)}
+              className={liveClass(liveState(true, strategyProv))}
+              aside={<ProvenanceAside label={LABELS.strategy} provenance={strategyProv} onReset={() => live.reset("strategy")} live />}
+            />
+          </FormSection>
+        )}
+        {!compact && (
+          <FormSection title="Advanced" advanced inherits tally={live.tally(["optimistic"])} notes={live.isSet("optimistic") ? [{ label: LABELS.optimistic, value: optimistic ? "on" : "off" }] : []}>
+            <SettingField
+              label={LABELS.optimistic}
+              help="A name asked again just after its cached answer expired gets that answer at once while the edge fetches a fresh one. Off: the device waits for the upstream."
+              provenance={live.prov("optimistic", (d) => (d ? "on" : "off"))}
+              onReset={() => live.reset("optimistic")}
+              live
+              {...form.field("optimistic")}
+            >
+              {(control) => (
+                <span className="flex items-center gap-2 text-body">
+                  <Checkbox {...control} checked={optimistic} onCheckedChange={(c) => live.set("optimistic", c === true)} />
+                  <span aria-hidden>{optimistic ? "On" : "Off"}</span>
+                </span>
+              )}
+            </SettingField>
+          </FormSection>
+        )}
+        {!compact && <Impact saved={saved} namers={namers} namersKnown={queries.every((q) => q.data !== undefined)} />}
       </FormShell>
       {del.dialogs}
     </>
@@ -367,12 +733,14 @@ export function UpstreamGroupPage() {
   const { groupId = "" } = useParams({ strict: false });
   const navigate = useNavigate();
   const group = useEntity("upstream-groups", groupId);
+  const resolved = useGroupResolved(groupId);
   const upstreams = useEntities("upstreams");
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
   const { namers, queries } = useNamers();
   const g = group.data;
   const transport = g && upstreams.data ? groupTransport(g.upstreams ?? [], upstreams.data) : null;
+  const preset = presetOfView(resolved.data);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -385,6 +753,7 @@ export function UpstreamGroupPage() {
         badges={
           g && (
             <PairBadges label="This upstream group">
+              {preset && <PresetLink kind="group" title={preset.title} id={preset.id} badge />}
               <PairBadge k="Picks">{label(GROUP_STRATEGY, g.strategy)}</PairBadge>
               {transport && (
                 <PairBadge k="Transport" tone={transport === "mixed" ? "critical" : transport === "plain" ? "attention" : "neutral"}>
@@ -408,15 +777,12 @@ export function UpstreamGroupPage() {
         />
       </Panel>
       <QueryView query={group} what="The upstream group" rows={6}>
-        {(saved) => <GroupForm key={saved.id} saved={saved} onSaved={() => undefined} onDeleted={() => void navigate({ to: "/upstreams" })} />}
+        {(saved) => (
+          <QueryView query={resolved} what="Where the group's settings come from" rows={6}>
+            {(view) => <GroupForm key={saved.id} saved={saved} view={view} onSaved={() => undefined} onDeleted={() => void navigate({ to: "/upstreams" })} />}
+          </QueryView>
+        )}
       </QueryView>
-      <Explain>
-        Its upstreams are edited on{" "}
-        <Link to="/upstreams" className="underline underline-offset-2">
-          Upstreams
-        </Link>
-        .
-      </Explain>
     </div>
   );
 }

@@ -363,7 +363,6 @@ export function validate(v: Values): Record<string, string> {
     if (!(Number.isInteger(cc.max_per_minute) && cc.max_per_minute >= 1 && cc.max_per_minute <= 100_000)) problems.push("the lookup limit must be from 1 to 100,000 per minute");
     const w = parseDuration(cc.dedupe_window);
     if (w === null || w < WINDOW_S.min || w > WINDOW_S.max) problems.push("the repeat time must be between 1 minute and 30 days");
-    if (cc.block_page_ips.some((r) => !isAddress(r))) problems.push("every block page address must be one IP address, not a range");
     if (problems.length > 0) bad.crosscheck = `${problems.join("; ")}.`.replace(/^./, (c) => c.toUpperCase());
   }
   const r = v.resolver as ResolverValue | undefined;
@@ -388,7 +387,6 @@ export type Crosscheck = NonNullable<Settings["crosscheck"]> & {
   sinkhole: boolean;
   dedupe_window: string;
   max_per_minute: number;
-  block_page_ips: string[];
   group?: string | null;
 };
 export type ResolverValue = NonNullable<Settings["resolver"]>;

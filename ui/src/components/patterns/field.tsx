@@ -26,6 +26,7 @@ export function Field({
   aside,
   after,
   id: idProp,
+  live,
   children,
   className,
 }: {
@@ -40,6 +41,8 @@ export function Field({
   after?: React.ReactNode;
   /** The control's id, when a test or a link needs a stable one. */
   id?: string;
+  /** A setting with live defaults (#12): whether its value is inherited or set here (`data-live`). */
+  live?: "inherited" | "override";
   children: (control: ControlProps) => React.ReactNode;
   className?: string;
 }) {
@@ -53,7 +56,7 @@ export function Field({
   if (error) control["aria-invalid"] = true;
   if (required) control["aria-required"] = true;
   return (
-    <div data-slot="field" data-invalid={error ? "" : undefined} className={cn("grid min-w-0 max-w-3xl gap-1.5", className)}>
+    <div data-slot="field" data-invalid={error ? "" : undefined} data-live={live} className={cn("grid min-w-0 max-w-3xl gap-1.5", className)}>
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
         <span>
           <label id={`${id}-label`} htmlFor={id} className="text-body font-medium">
