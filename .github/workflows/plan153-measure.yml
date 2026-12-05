@@ -1,0 +1,63 @@
+name: plan153-measure
+
+# Temporary measurement workflow for issue #29 (removed before merging results).
+on:
+  push:
+    branches:
+      - bench/plan153-measurements
+
+permissions:
+  contents: read
+
+jobs:
+  measure-x86:
+    name: Plan 153 §7 measurements (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      RUST_BACKTRACE: '1'
+      PLAN153_REPEATS: '5'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo downloads cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: true
+          save-if: false
+
+      - name: Run standardized x86_64 measurement campaign
+        run: |
+          mkdir -p /tmp/plan153-out /tmp/plan153-work
+          tools/plan153/run_campaign.sh /tmp/plan153-out /tmp/plan153-work
+
+      - name: Upload measurement artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: plan153-x86-results
+          path: |
+            /tmp/plan153-out/machine.txt
+            /tmp/plan153-out/ip_deltas.json
+            /tmp/plan153-out/rich_and_overrides.json
+            /tmp/plan153-out/compaction_ssd_x86.json
+            /tmp/plan153-out/rich_activation_cpu.log
+            /tmp/plan153-out/heap_verify.log
+            /tmp/plan153-out/live_window.log
+            /tmp/plan153-out/overrides_revert.log
+            /tmp/plan153-out/activations_counts.log
+          retention-days: 14
