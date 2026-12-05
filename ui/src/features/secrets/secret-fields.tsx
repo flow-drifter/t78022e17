@@ -240,7 +240,10 @@ export function SecretField({ control, label, value, onChange, optional, disable
   const name = schemed?.name ?? secretNameOf(value);
   const [word, setWord] = React.useState(schemed?.scheme ?? "");
   const store = (w: string, n: string | null) => {
-    if (n === null) return onChange(null);
+    if (n === null) {
+      onChange(null);
+      return;
+    }
     const prefix = scheme ? w : "";
     onChange(schemedReference(prefix, n));
   };
