@@ -1470,6 +1470,7 @@ impl BundleManager {
             .saturating_add(self.retired_directory_bytes(running))
             .saturating_add(self.lingering_bytes())
             .saturating_add(self.staged_bytes(edge, None))
+            .saturating_add(self.entities.metadata_bytes())
     }
 
     /// The bytes the staged group built so far holds beyond the active bundles, `except`'s own

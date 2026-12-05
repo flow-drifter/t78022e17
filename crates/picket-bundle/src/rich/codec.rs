@@ -15,14 +15,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use picket_rules::Flags;
-use picket_rules::entity::{EntityExpansion, EntityTable, entity_covers};
+use picket_rules::entity::{EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, entity_covers_trie};
 use picket_rules::ip::{canonical_ip, is_go_ip_string};
 use picket_rules::modifiers::{
     ClientCond, ClientSet, DnsTypeCond, NameSemantics, QueryCtx, TagCond, client_net_matches,
 };
 use picket_rules::name::{RuleName, labels_within_str, text_within};
 use picket_rules::order::{GRAM, MatchOrder};
-use picket_rules::psl::PublicSuffixList;
+use picket_rules::psl::PublicSuffixTrie;
 use picket_rules::rewrite::{DnsRewrite, RewriteValue};
 use picket_rules::rule::{RichRule, Suppressor};
 
@@ -62,8 +62,8 @@ const HEADER_LEN: usize = 4;
 /// One linked `$denyallow` entity held by a [`super::RichSegment`].
 #[derive(Clone, Debug)]
 pub(super) struct EntitySlot {
-    pub(super) prefix: String,
-    pub(super) list: Arc<PublicSuffixList>,
+    pub(super) prefix: Arc<str>,
+    pub(super) list: Arc<PublicSuffixTrie>,
 }
 
 pub(super) fn put_varint(out: &mut Vec<u8>, mut v: usize) {
@@ -81,6 +81,31 @@ pub(super) fn put_varint(out: &mut Vec<u8>, mut v: usize) {
 pub(super) fn put_str(out: &mut Vec<u8>, s: &str) {
     put_varint(out, s.len());
     out.extend_from_slice(s.as_bytes());
+}
+
+pub(super) fn encoded_dnsrewrite_len(rw: &DnsRewrite) -> usize {
+    let str_len = |s: &str| 10usize.saturating_add(s.len());
+    let mut n = 5usize; // rcode (2) + rrtype (2) + flags (1)
+    n = n.saturating_add(match &rw.value {
+        None => 0,
+        Some(RewriteValue::Ip(IpAddr::V4(_))) => 4,
+        Some(RewriteValue::Ip(IpAddr::V6(_))) => 16,
+        Some(RewriteValue::Text(t)) => str_len(t),
+        Some(RewriteValue::Ptr(p)) => str_len(p),
+        Some(RewriteValue::Mx { exchange, .. }) => 2usize.saturating_add(str_len(exchange)),
+        Some(RewriteValue::Srv { target, .. }) => 6usize.saturating_add(str_len(target)),
+        Some(RewriteValue::Svcb { target, params, .. }) => {
+            let mut m = 2usize.saturating_add(str_len(target)).saturating_add(10);
+            for (k, v) in params {
+                m = m.saturating_add(str_len(k)).saturating_add(str_len(v));
+            }
+            m
+        }
+    });
+    if let Some(c) = &rw.cname {
+        n = n.saturating_add(str_len(c));
+    }
+    n
 }
 
 pub(super) fn encode_dnsrewrite(out: &mut Vec<u8>, rw: &DnsRewrite) {
@@ -418,11 +443,39 @@ fn eval_client(c: &mut Cursor<'_>, ctx: &QueryCtx<'_>) -> Option<bool> {
     Some(!rest_hit && (perm_empty || perm_hit))
 }
 
+fn cursor_at_entities(bytes: &[u8], present: u16) -> Option<Cursor<'_>> {
+    let mut c = cursor_at_conditions(bytes, present)?;
+    if present & BIT_DNSTYPE != 0 {
+        c.skip_dnstype()?;
+    }
+    if present & BIT_CTAG != 0 {
+        c.skip_ctag()?;
+    }
+    if present & BIT_CLIENT != 0 {
+        c.skip_client()?;
+    }
+    if present & BIT_DENYALLOW != 0 {
+        c.skip_denyallow()?;
+    }
+    Some(c)
+}
+
+fn skip_supp_pre_entities(c: &mut Cursor<'_>, mask: u8) -> Option<()> {
+    if mask & SUPP_DNSTYPE != 0 {
+        c.skip_dnstype()?;
+    }
+    if mask & SUPP_DENYALLOW != 0 {
+        c.skip_denyallow()?;
+    }
+    Some(())
+}
+
 fn eval_denyallow_names(
     c: &mut Cursor<'_>,
     labels: &[&[u8]],
     text: &str,
     sem: NameSemantics,
+    early_exit: bool,
 ) -> Option<bool> {
     let n = c.varint()?;
     let mut blocked = false;
@@ -433,6 +486,9 @@ fn eval_denyallow_names(
                 NameSemantics::Labels => labels_within_str(labels, d),
                 NameSemantics::Text => text_within(text, d),
             };
+            if blocked && early_exit {
+                return Some(true);
+            }
         }
     }
     Some(blocked)
@@ -444,6 +500,7 @@ fn eval_denyallow_entities(
     labels: &[&[u8]],
     text: &str,
     sem: NameSemantics,
+    early_exit: bool,
 ) -> Option<bool> {
     let n = c.varint()?;
     let mut covered = false;
@@ -453,8 +510,11 @@ fn eval_denyallow_entities(
             c.skip_str()?;
         } else if !covered
             && let Some(e) = entities.get(usize::from(slot))
-            && entity_covers(&e.prefix, labels, text, sem, &e.list)
+            && entity_covers_trie(&e.prefix, labels, text, sem, &e.list)
         {
+            if early_exit {
+                return Some(true);
+            }
             covered = true;
         }
     }
@@ -468,6 +528,7 @@ fn eval_suppressor(
     text: &str,
     ctx: &QueryCtx<'_>,
     sem: NameSemantics,
+    more_suppressors: bool,
 ) -> Option<bool> {
     let mask = c.u8()?;
     let mut ok = true;
@@ -480,19 +541,24 @@ fn eval_suppressor(
     }
     if mask & SUPP_DENYALLOW != 0 {
         if ok {
-            if eval_denyallow_names(c, labels, text, sem)? {
+            if eval_denyallow_names(c, labels, text, sem, !more_suppressors)? {
                 ok = false;
+                if !more_suppressors {
+                    return Some(false);
+                }
             }
-        } else {
+        } else if more_suppressors {
             c.skip_denyallow()?;
+        } else {
+            return Some(false);
         }
     }
     if mask & SUPP_ENTITIES != 0 {
         if ok {
-            if eval_denyallow_entities(c, entities, labels, text, sem)? {
+            if eval_denyallow_entities(c, entities, labels, text, sem, !more_suppressors)? {
                 ok = false;
             }
-        } else {
+        } else if more_suppressors {
             c.skip_entities()?;
         }
     }
@@ -527,11 +593,13 @@ pub(super) fn conditions_match(
         if is_go_ip_string(text) {
             return false;
         }
-        if present & BIT_DENYALLOW != 0 && eval_denyallow_names(&mut c, labels, text, sem).unwrap_or(true) {
+        if present & BIT_DENYALLOW != 0
+            && eval_denyallow_names(&mut c, labels, text, sem, true).unwrap_or(true)
+        {
             return false;
         }
         if present & BIT_ENTITIES != 0
-            && eval_denyallow_entities(&mut c, entities, labels, text, sem).unwrap_or(true)
+            && eval_denyallow_entities(&mut c, entities, labels, text, sem, true).unwrap_or(true)
         {
             return false;
         }
@@ -540,8 +608,9 @@ pub(super) fn conditions_match(
         let Some(n) = c.varint() else {
             return false;
         };
-        for _ in 0..n {
-            if eval_suppressor(&mut c, entities, labels, text, ctx, sem).unwrap_or(false) {
+        for i in 0..n {
+            let more = i.saturating_add(1) < n;
+            if eval_suppressor(&mut c, entities, labels, text, ctx, sem, more).unwrap_or(false) {
                 return false;
             }
         }
@@ -608,19 +677,7 @@ pub(super) fn read_dnsrewrite(bytes: &[u8], present: u16) -> Option<DnsRewrite> 
     if present & BIT_DNSREWRITE == 0 {
         return None;
     }
-    let mut c = cursor_at_conditions(bytes, present)?;
-    if present & BIT_DNSTYPE != 0 {
-        c.skip_dnstype()?;
-    }
-    if present & BIT_CTAG != 0 {
-        c.skip_ctag()?;
-    }
-    if present & BIT_CLIENT != 0 {
-        c.skip_client()?;
-    }
-    if present & BIT_DENYALLOW != 0 {
-        c.skip_denyallow()?;
-    }
+    let mut c = cursor_at_entities(bytes, present)?;
     if present & BIT_ENTITIES != 0 {
         c.skip_entities()?;
     }
@@ -639,21 +696,9 @@ pub(super) fn for_each_entity_prefix<'a>(
     if present & (BIT_ENTITIES | BIT_UNLESS) == 0 {
         return;
     }
-    let Some(mut c) = cursor_at_conditions(bytes, present) else {
+    let Some(mut c) = cursor_at_entities(bytes, present) else {
         return;
     };
-    if present & BIT_DNSTYPE != 0 && c.skip_dnstype().is_none() {
-        return;
-    }
-    if present & BIT_CTAG != 0 && c.skip_ctag().is_none() {
-        return;
-    }
-    if present & BIT_CLIENT != 0 && c.skip_client().is_none() {
-        return;
-    }
-    if present & BIT_DENYALLOW != 0 && c.skip_denyallow().is_none() {
-        return;
-    }
     if present & BIT_ENTITIES != 0 && visit_entity_list(&mut c, entities, &mut f).is_none() {
         return;
     }
@@ -665,10 +710,7 @@ pub(super) fn for_each_entity_prefix<'a>(
             let Some(mask) = c.u8() else {
                 return;
             };
-            if mask & SUPP_DNSTYPE != 0 && c.skip_dnstype().is_none() {
-                return;
-            }
-            if mask & SUPP_DENYALLOW != 0 && c.skip_denyallow().is_none() {
+            if skip_supp_pre_entities(&mut c, mask).is_none() {
                 return;
             }
             if mask & SUPP_ENTITIES != 0 && visit_entity_list(&mut c, entities, &mut f).is_none() {
@@ -747,7 +789,10 @@ fn decode_entities(
             {
                 out.push(full.clone());
             } else {
-                out.push(EntityExpansion::from_list(e.prefix.clone(), Arc::clone(&e.list)));
+                out.push(EntityExpansion::from_trie(
+                    e.prefix.to_string(),
+                    Arc::clone(&e.list),
+                ));
             }
         }
     }
@@ -898,30 +943,10 @@ pub(super) fn rules_eq(a: &[u8], ea: &[EntitySlot], b: &[u8], eb: &[EntitySlot])
     if pa & (BIT_ENTITIES | BIT_UNLESS) == 0 {
         return a == b;
     }
-    let Some(mut ca) = cursor_at_conditions(a, pa) else {
-        return false;
-    };
-    let Some(mut cb) = cursor_at_conditions(b, pb) else {
+    let (Some(mut ca), Some(mut cb)) = (cursor_at_entities(a, pa), cursor_at_entities(b, pb)) else {
         return false;
     };
     if a.get(..ca.pos) != b.get(..cb.pos) {
-        return false;
-    }
-    let start_a = ca.pos;
-    let start_b = cb.pos;
-    if pa & BIT_DNSTYPE != 0 && (ca.skip_dnstype().is_none() || cb.skip_dnstype().is_none()) {
-        return false;
-    }
-    if pa & BIT_CTAG != 0 && (ca.skip_ctag().is_none() || cb.skip_ctag().is_none()) {
-        return false;
-    }
-    if pa & BIT_CLIENT != 0 && (ca.skip_client().is_none() || cb.skip_client().is_none()) {
-        return false;
-    }
-    if pa & BIT_DENYALLOW != 0 && (ca.skip_denyallow().is_none() || cb.skip_denyallow().is_none()) {
-        return false;
-    }
-    if a.get(start_a..ca.pos) != b.get(start_b..cb.pos) {
         return false;
     }
     if pa & BIT_ENTITIES != 0 && !entity_lists_eq(&mut ca, ea, &mut cb, eb).unwrap_or(false) {
@@ -943,10 +968,8 @@ pub(super) fn rules_eq(a: &[u8], ea: &[EntitySlot], b: &[u8], eb: &[EntitySlot])
             }
             let sa = ca.pos;
             let sb = cb.pos;
-            if ma & SUPP_DNSTYPE != 0 && (ca.skip_dnstype().is_none() || cb.skip_dnstype().is_none()) {
-                return false;
-            }
-            if ma & SUPP_DENYALLOW != 0 && (ca.skip_denyallow().is_none() || cb.skip_denyallow().is_none()) {
+            if skip_supp_pre_entities(&mut ca, ma).is_none() || skip_supp_pre_entities(&mut cb, mb).is_none()
+            {
                 return false;
             }
             if a.get(sa..ca.pos) != b.get(sb..cb.pos) {
@@ -960,7 +983,8 @@ pub(super) fn rules_eq(a: &[u8], ea: &[EntitySlot], b: &[u8], eb: &[EntitySlot])
     a.get(ca.pos..) == b.get(cb.pos..)
 }
 
-/// Remaps linked entity slots in-place when unused entities are pruned from `RichSegment::entities`.
+/// Remaps linked entity slots directly in-place with zero temporary allocations when unused
+/// entities are pruned from `RichSegment::entities`.
 pub(super) fn remap_entity_slots_in_place(
     rule_data: &mut [u8],
     rule_offsets: &[u32],
@@ -985,78 +1009,61 @@ pub(super) fn remap_entity_slots_in_place(
         if present & (BIT_ENTITIES | BIT_UNLESS) == 0 {
             continue;
         }
-        let mut pos = after_hosts_ip(present);
-        if present & BIT_ORDER != 0 {
-            let Some(&has_gram) = slice.get(pos) else {
+        let Some(mut pos) = cursor_at_entities(slice, present).map(|c| c.pos) else {
+            continue;
+        };
+        if present & BIT_ENTITIES != 0 {
+            let Some(next) = remap_entity_list_in_place(slice, pos, remap) else {
                 continue;
             };
-            pos = pos.saturating_add(1);
-            if has_gram != 0 {
-                pos = pos.saturating_add(GRAM);
-            }
-            pos = pos.saturating_add(4);
-        }
-        let mut c = Cursor { bytes: slice, pos };
-        if present & BIT_DNSTYPE != 0 && c.skip_dnstype().is_none() {
-            continue;
-        }
-        if present & BIT_CTAG != 0 && c.skip_ctag().is_none() {
-            continue;
-        }
-        if present & BIT_CLIENT != 0 && c.skip_client().is_none() {
-            continue;
-        }
-        if present & BIT_DENYALLOW != 0 && c.skip_denyallow().is_none() {
-            continue;
-        }
-        // Collect byte positions of slot u16s to patch (at most a handful per rule).
-        let mut patches: smallvec::SmallVec<[(usize, u16); 8]> = smallvec::SmallVec::new();
-        if present & BIT_ENTITIES != 0 && collect_slot_patches(&mut c, remap, &mut patches).is_none() {
-            continue;
+            pos = next;
         }
         if present & BIT_UNLESS != 0 {
-            let Some(n) = c.varint() else {
+            let Some((n, next)) = read_varint_at(slice, pos, slice.len()) else {
                 continue;
             };
+            pos = next;
             for _ in 0..n {
-                let Some(mask) = c.u8() else {
+                let Some(&mask) = slice.get(pos) else {
                     break;
                 };
-                if mask & SUPP_DNSTYPE != 0 && c.skip_dnstype().is_none() {
+                pos = pos.saturating_add(1);
+                let Some(after_conds) = ({
+                    let mut c = Cursor { bytes: slice, pos };
+                    skip_supp_pre_entities(&mut c, mask).map(|()| c.pos)
+                }) else {
                     break;
+                };
+                pos = after_conds;
+                if mask & SUPP_ENTITIES != 0 {
+                    let Some(next_pos) = remap_entity_list_in_place(slice, pos, remap) else {
+                        break;
+                    };
+                    pos = next_pos;
                 }
-                if mask & SUPP_DENYALLOW != 0 && c.skip_denyallow().is_none() {
-                    break;
-                }
-                if mask & SUPP_ENTITIES != 0 && collect_slot_patches(&mut c, remap, &mut patches).is_none() {
-                    break;
-                }
-            }
-        }
-        for (off, new_slot) in patches {
-            if let Some(dst) = slice.get_mut(off..off.saturating_add(2)) {
-                dst.copy_from_slice(&new_slot.to_le_bytes());
             }
         }
     }
 }
 
-fn collect_slot_patches(
-    c: &mut Cursor<'_>,
-    remap: &[u16],
-    patches: &mut smallvec::SmallVec<[(usize, u16); 8]>,
-) -> Option<()> {
-    let n = c.varint()?;
+fn remap_entity_list_in_place(buf: &mut [u8], pos: usize, remap: &[u16]) -> Option<usize> {
+    let (n, mut cur) = read_varint_at(buf, pos, buf.len())?;
     for _ in 0..n {
-        let off = c.pos;
-        let slot = c.u16()?;
+        let slot_bytes: [u8; 2] = buf.get(cur..cur.saturating_add(2))?.try_into().ok()?;
+        let slot = u16::from_le_bytes(slot_bytes);
         if slot == UNLINKED_SLOT {
-            c.skip_str()?;
-        } else if let Some(&new_slot) = remap.get(usize::from(slot)) {
-            patches.push((off, new_slot));
+            let (len, str_start) = read_varint_at(buf, cur.saturating_add(2), buf.len())?;
+            cur = str_start.checked_add(len)?;
+        } else {
+            if let Some(&new_slot) = remap.get(usize::from(slot))
+                && let Some(dst) = buf.get_mut(cur..cur.saturating_add(2))
+            {
+                dst.copy_from_slice(&new_slot.to_le_bytes());
+            }
+            cur = cur.saturating_add(2);
         }
     }
-    Some(())
+    Some(cur)
 }
 
 /// Re-encodes rules whose `"rules"` array appeared before `"entities"` in JSON so inline unlinked
@@ -1068,8 +1075,8 @@ pub(super) fn relink_out_of_order(
     rule_data: &mut Vec<u8>,
     rule_count: usize,
     entities: &[EntitySlot],
-) -> (usize, Vec<bool>) {
-    let mut used = vec![false; entities.len()];
+) -> (usize, [bool; MAX_ENTITIES_PER_BUNDLE]) {
+    let mut used = [false; MAX_ENTITIES_PER_BUNDLE];
     let mut unlinked = 0usize;
     let orig_len = rule_data.len();
     let mut w = 0usize;
@@ -1099,28 +1106,13 @@ pub(super) fn relink_out_of_order(
             w = w.saturating_add(len);
             continue;
         }
-        let prefix_end_rel = {
-            let Some(mut c) = cursor_at_conditions(slice, present) else {
-                let len = end.saturating_sub(start);
-                if w != start {
-                    rule_data.copy_within(start..end, w);
-                }
-                w = w.saturating_add(len);
-                continue;
-            };
-            let ok = (present & BIT_DNSTYPE == 0 || c.skip_dnstype().is_some())
-                && (present & BIT_CTAG == 0 || c.skip_ctag().is_some())
-                && (present & BIT_CLIENT == 0 || c.skip_client().is_some())
-                && (present & BIT_DENYALLOW == 0 || c.skip_denyallow().is_some());
-            if !ok {
-                let len = end.saturating_sub(start);
-                if w != start {
-                    rule_data.copy_within(start..end, w);
-                }
-                w = w.saturating_add(len);
-                continue;
+        let Some(prefix_end_rel) = cursor_at_entities(slice, present).map(|c| c.pos) else {
+            let len = end.saturating_sub(start);
+            if w != start {
+                rule_data.copy_within(start..end, w);
             }
-            c.pos
+            w = w.saturating_add(len);
+            continue;
         };
         let header_at = w;
         let mut new_present = present & !(BIT_UNEXPANDED_OWN | BIT_UNEXPANDED_UNLESS);

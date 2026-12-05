@@ -1,10 +1,10 @@
 //! Streaming, memory-bounded JSON parser for `rich.json` and cross-update [`EntityCache`].
 //!
-//! Rules stream directly into compact flat byte storage ([`super::codec`]) via a single reusable
-//! [`RuleDraft`] scratch buffer, avoiding per-rule struct, `Vec` and `String` heap allocations.
-//! Entities stream into a single reusable [`PslTrieBuilder`], deduplicate identical rule sets by
-//! BLAKE3 hash within a segment, and optionally reuse live [`PublicSuffixList`] tries across
-//! `rich.json` updates via [`EntityCache`].
+//! Rules stream directly into compact flat byte storage ([`super::codec`]) via reusable scratch
+//! buffers whose every allocation and reallocation overlap is charged to [`Budget`] before
+//! reserving. Entities stream into a reusable [`PslTrieBuilder`] with fallible per-allocation
+//! budget enforcement, deduplicate identical rule sets by BLAKE3 hash within a segment, and
+//! optionally reuse live [`PublicSuffixTrie`]s across `rich.json` updates via [`EntityCache`].
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex, Weak};
 
 use picket_rules::Flags;
 use picket_rules::entity::{
-    EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, MAX_EXPANSION_RULES, list_memory_usage,
+    EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, MAX_EXPANSION_RULES, trie_memory_usage,
 };
-use picket_rules::mem::{string_bytes, vec_bytes};
+use picket_rules::mem::{alloc_bytes, hash_map_bytes, string_bytes, vec_bytes};
 use picket_rules::name::RuleName;
 use picket_rules::order::MatchOrder;
-use picket_rules::psl::{PslTrieBuilder, PublicSuffixList, SuffixRule};
+use picket_rules::psl::{PslTrieBuilder, PublicSuffixList, PublicSuffixTrie, SuffixRule, TrieBudget};
 use picket_rules::rewrite::DnsRewrite;
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -27,12 +27,12 @@ use smallvec::SmallVec;
 use super::codec::{
     BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,
     BIT_HOSTS_V6, BIT_ORDER, BIT_UNEXPANDED_OWN, BIT_UNEXPANDED_UNLESS, BIT_UNLESS, EntitySlot,
-    SUPP_DENYALLOW, SUPP_DNSTYPE, SUPP_ENTITIES, UNLINKED_SLOT, encode_dnsrewrite, put_str, put_varint,
-    relink_out_of_order, remap_entity_slots_in_place,
+    SUPP_DENYALLOW, SUPP_DNSTYPE, SUPP_ENTITIES, UNLINKED_SLOT, encode_dnsrewrite, encoded_dnsrewrite_len,
+    put_str, put_varint, relink_out_of_order, remap_entity_slots_in_place,
 };
 use super::{
     FORMAT, MAX_RICH_BYTES, MAX_RICH_MEMORY, MAX_RULES, MAX_SET_ELEMENTS, MAX_SET_LEN, MAX_SETS,
-    MAX_SUFFIX_RULE, RichError, RichSegment,
+    MAX_SUFFIX_RULE, RichError, RichSegment, arc_str_bytes, rich_arc_shell,
 };
 use crate::charge::{Budget, Charge, LIMITS};
 
@@ -40,28 +40,63 @@ use crate::charge::{Budget, Charge, LIMITS};
 const RAW_ENTITIES_PREFIX: &[u8] = b"{\"format\":1,\"entities\":";
 /// Same prefix with the opening `[` of the entities array.
 const RAW_ENTITIES_ARRAY_PREFIX: &[u8] = b"{\"format\":1,\"entities\":[";
-/// Cap on cached weak entries so adversarial churn cannot grow metadata unboundedly.
+/// Synthetic prefix prepended to the rules/sets tail on a validated raw-section cache hit.
+const SYNTH_PREFIX: &[u8] = b"{\"format\":1,\"entities\":[]";
+/// Upper bound on tail bytes copied for the `from_slice` fast path (falls back to `from_reader`).
+const MAX_SLICE_COPY: usize = 1024 * 1024;
+/// Cap on cached weak entries per map.
 const MAX_CACHE_ENTRIES: usize = 256;
-/// Scratch buffers in `RuleDraft` larger than this after one rule are shrunk back down.
+/// Byte budget on retained metadata in [`EntityCache`].
+const MAX_CACHE_META_BYTES: usize = 64 * 1024;
+/// Skip caching raw-section metadata for a single section larger than this.
+const MAX_SINGLE_SECTION_META_BYTES: usize = 4 * 1024;
+/// Scratch buffers in `RuleDraft`/`SuppScratch` larger than this after one rule are freed.
 const DRAFT_RETAIN_CAP: usize = 4096;
 
-/// Weak cache of compiled [`PublicSuffixList`] lookup tries shared across `rich.json` updates.
+type EntitySlotBuf = SmallVec<[EntitySlot; MAX_ENTITIES_PER_BUNDLE]>;
+type CachedSection = Vec<(Arc<str>, Weak<PublicSuffixTrie>)>;
+
+/// Weak cache of compiled [`PublicSuffixTrie`] lookup structures shared across `rich.json` updates.
 ///
-/// Entries hold only [`Weak`] pointers: once every [`RichSegment`] referencing an entity drops,
-/// its trie is freed immediately and the stale cache entry is pruned on the next insert.
+/// Entries hold only [`Weak`] trie pointers: once every [`RichSegment`] referencing an entity
+/// drops, its trie is freed immediately and stale entries are pruned on the next insert. Cache
+/// metadata is strictly bounded by [`MAX_CACHE_META_BYTES`] and reported via
+/// [`EntityCache::metadata_bytes`].
 #[derive(Debug, Default)]
 pub struct EntityCache {
     inner: Mutex<EntityCacheInner>,
 }
 
-type CachedSection = Vec<(String, Weak<PublicSuffixList>)>;
-
 #[derive(Debug, Default)]
 struct EntityCacheInner {
     /// Per-entity tries keyed by BLAKE3 of the canonical `(icann, rule)` stream.
-    by_rules_hash: HashMap<[u8; 32], Weak<PublicSuffixList>>,
+    by_rules_hash: HashMap<[u8; 32], Weak<PublicSuffixTrie>>,
     /// Validated raw `"entities":[...]` JSON array slices keyed by `(byte_len, blake3(slice))`.
     by_raw_section: HashMap<(usize, [u8; 32]), CachedSection>,
+}
+
+impl EntityCacheInner {
+    fn section_meta_bytes(entries: &[(Arc<str>, Weak<PublicSuffixTrie>)], cap: usize) -> usize {
+        entries.iter().fold(
+            vec_bytes::<(Arc<str>, Weak<PublicSuffixTrie>)>(cap),
+            |acc, (p, _)| acc.saturating_add(arc_str_bytes(p)),
+        )
+    }
+
+    fn meta_bytes(&self) -> usize {
+        let mut total =
+            hash_map_bytes(&self.by_rules_hash).saturating_add(hash_map_bytes(&self.by_raw_section));
+        for entries in self.by_raw_section.values() {
+            total = total.saturating_add(Self::section_meta_bytes(entries, entries.capacity()));
+        }
+        total
+    }
+
+    fn prune_dead(&mut self) {
+        self.by_rules_hash.retain(|_, w| w.strong_count() > 0);
+        self.by_raw_section
+            .retain(|_, v| v.iter().all(|(_, w)| w.strong_count() > 0));
+    }
 }
 
 impl EntityCache {
@@ -69,15 +104,22 @@ impl EntityCache {
         EntityCache::default()
     }
 
-    fn get_list(&self, hash: &[u8; 32]) -> Option<Arc<PublicSuffixList>> {
+    /// Bytes currently held by the cache's own lookup maps and retained prefix metadata (bounded
+    /// by `MAX_CACHE_META_BYTES`).
+    pub fn metadata_bytes(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.meta_bytes()
+    }
+
+    fn get_list(&self, hash: &[u8; 32]) -> Option<Arc<PublicSuffixTrie>> {
         let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.by_rules_hash.get(hash).and_then(Weak::upgrade)
     }
 
-    fn insert_list(&self, hash: [u8; 32], list: &Arc<PublicSuffixList>) {
+    fn insert_list(&self, hash: [u8; 32], list: &Arc<PublicSuffixTrie>) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.by_rules_hash.retain(|_, w| w.strong_count() > 0);
-        if g.by_rules_hash.len() >= MAX_CACHE_ENTRIES {
+        g.prune_dead();
+        if g.by_rules_hash.len() >= MAX_CACHE_ENTRIES || g.meta_bytes() >= MAX_CACHE_META_BYTES {
             g.by_rules_hash.clear();
         }
         g.by_rules_hash.insert(hash, Arc::downgrade(list));
@@ -85,76 +127,84 @@ impl EntityCache {
 
     /// Checks whether `data` starts with `{"format":1,"entities":[...]` whose raw `[...]` slice
     /// was already fully validated and whose live tries are still resident.
-    fn lookup_raw_section(&self, data: &[u8]) -> Option<(usize, Vec<EntitySlot>)> {
+    ///
+    /// Probes cached lengths in O(1) by checking that `data[end - 1] == b']'` and `data[end..]`
+    /// begins with a top-level canonical field boundary (`,"rules":`, `,"sets":`, or final `}`),
+    /// avoiding a multi-megabyte byte scan and avoiding hashing overlapping non-boundary prefixes.
+    /// Upgrades live slots into a stack-allocated buffer (zero heap allocations) so the caller can
+    /// charge [`Budget`] before accepting them.
+    fn lookup_raw_section(&self, data: &[u8]) -> Option<(usize, usize, EntitySlotBuf)> {
         if !data.starts_with(RAW_ENTITIES_ARRAY_PREFIX) {
             return None;
         }
         let start = RAW_ENTITIES_PREFIX.len();
-        // Copy only candidate lengths under the lock; hash outside the lock.
-        let mut lengths: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut candidate_end: Option<usize> = None;
         {
             let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if g.by_raw_section.is_empty() {
+                return None;
+            }
             for &(len, _) in g.by_raw_section.keys() {
-                if !lengths.contains(&len) {
-                    lengths.push(len);
+                let Some(end) = start.checked_add(len) else {
+                    continue;
+                };
+                if end == 0 || data.get(end.saturating_sub(1)) != Some(&b']') {
+                    continue;
+                }
+                let tail = data.get(end..).unwrap_or(&[]);
+                let at_top_boundary =
+                    tail.starts_with(b",\"rules\":") || tail.starts_with(b",\"sets\":") || tail == b"}";
+                if at_top_boundary {
+                    candidate_end = Some(end);
+                    break;
                 }
             }
         }
-        for len in lengths {
-            let Some(end) = start.checked_add(len) else {
-                continue;
-            };
-            let Some(&next) = data.get(end) else {
-                continue;
-            };
-            if next != b',' && next != b'}' {
-                continue;
-            }
-            let Some(slice) = data.get(start..end) else {
-                continue;
-            };
-            let hash = *blake3::hash(slice).as_bytes();
-            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entries) = g.by_raw_section.get(&(len, hash)) {
-                let mut slots = Vec::with_capacity(entries.len());
-                let mut all_live = true;
-                for (prefix, weak) in entries {
-                    match weak.upgrade() {
-                        Some(list) => slots.push(EntitySlot {
-                            prefix: prefix.clone(),
-                            list,
-                        }),
-                        None => {
-                            all_live = false;
-                            break;
-                        }
-                    }
-                }
-                if all_live {
-                    return Some((end, slots));
-                }
-            }
+        let end = candidate_end?;
+        let slice = data.get(start..end)?;
+        let hash = *blake3::hash(slice).as_bytes();
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entries = g.by_raw_section.get(&(slice.len(), hash))?;
+        let mut slots = EntitySlotBuf::new();
+        for (prefix, weak) in entries {
+            let list = weak.upgrade()?;
+            slots.push(EntitySlot {
+                prefix: Arc::clone(prefix),
+                list,
+            });
         }
-        None
+        let pre_mem = entity_slots_memory(&slots);
+        Some((end, pre_mem, slots))
     }
 
     fn insert_raw_section(&self, len: usize, hash: [u8; 32], slots: &[EntitySlot]) {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.by_raw_section
-            .retain(|_, v| v.iter().all(|(_, w)| w.strong_count() > 0));
-        if g.by_raw_section.len() >= MAX_CACHE_ENTRIES {
-            g.by_raw_section.clear();
+        let entry_meta = slots.iter().fold(
+            vec_bytes::<(Arc<str>, Weak<PublicSuffixTrie>)>(slots.len()),
+            |acc, e| acc.saturating_add(arc_str_bytes(&e.prefix)),
+        );
+        if entry_meta > MAX_SINGLE_SECTION_META_BYTES {
+            return;
         }
-        let entries = slots
-            .iter()
-            .map(|e| (e.prefix.clone(), Arc::downgrade(&e.list)))
-            .collect();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.prune_dead();
+        if g.by_raw_section.len() >= MAX_CACHE_ENTRIES
+            || g.meta_bytes().saturating_add(entry_meta) > MAX_CACHE_META_BYTES
+        {
+            g.by_raw_section.clear();
+            if g.meta_bytes().saturating_add(entry_meta) > MAX_CACHE_META_BYTES {
+                return;
+            }
+        }
+        let mut entries = Vec::new();
+        entries.reserve_exact(slots.len());
+        for e in slots {
+            entries.push((Arc::clone(&e.prefix), Arc::downgrade(&e.list)));
+        }
         g.by_raw_section.insert((len, hash), entries);
     }
 }
 
-/// Finds the byte index right after the matching `]` for a JSON array starting at `start` in an
-/// already `serde_json`-validated byte slice.
+/// Finds the byte index right after the matching `]` for a JSON array starting at `start`.
 fn find_validated_array_end(data: &[u8], start: usize) -> Option<usize> {
     if data.get(start) != Some(&b'[') {
         return None;
@@ -201,7 +251,8 @@ fn limits<E: de::Error>() -> E {
 }
 
 /// Reserves room for `extra` items with 1.5× growth past 16 KiB, charging the new allocation
-/// BEFORE reserving so `Budget` enforces the limit and records the realloc peak accurately.
+/// BEFORE reserving and refunding the previous allocation AFTER so `Budget` enforces the limit
+/// and records the simultaneous realloc overlap peak accurately.
 fn reserve_charged<T, E: de::Error>(v: &mut Vec<T>, extra: usize, b: &Budget) -> Result<(), E> {
     if v.capacity().saturating_sub(v.len()) >= extra {
         return Ok(());
@@ -220,13 +271,13 @@ fn reserve_charged<T, E: de::Error>(v: &mut Vec<T>, extra: usize, b: &Budget) ->
     let next_bytes = vec_bytes::<T>(next_cap);
     b.charge::<E>(next_bytes)?;
     v.reserve_exact(next_cap.saturating_sub(v.len()));
+    b.refund(before);
     let actual = vec_bytes::<T>(v.capacity());
     if actual > next_bytes {
         b.charge::<E>(actual.saturating_sub(next_bytes))?;
     } else {
         b.refund(next_bytes.saturating_sub(actual));
     }
-    b.refund(before);
     Ok(())
 }
 
@@ -236,63 +287,69 @@ fn push_charged<T, E: de::Error>(v: &mut Vec<T>, x: T, b: &Budget) -> Result<(),
     Ok(())
 }
 
-/// Ensures `v` can hold `extra` more items, charging incremental capacity growth into `charged`.
-fn grow_scratch<T, E: de::Error>(
-    v: &mut Vec<T>,
-    extra: usize,
-    b: &Budget,
-    charged: &mut usize,
-) -> Result<(), E> {
-    if v.capacity().saturating_sub(v.len()) >= extra {
-        return Ok(());
+fn trim_vec<T>(v: &mut Vec<T>, max_bytes: usize, b: &Budget) {
+    let cur = vec_bytes::<T>(v.capacity());
+    if cur > max_bytes {
+        *v = Vec::new();
+        b.refund(cur);
     }
-    let before = vec_bytes::<T>(v.capacity());
-    let needed = v.len().saturating_add(extra);
-    let elem = std::mem::size_of::<T>().max(1);
-    let cur = v.capacity();
-    let target = if cur == 0 {
-        needed.max(4)
-    } else if cur.saturating_mul(elem) < 16 * 1024 {
-        cur.saturating_mul(2).max(needed)
-    } else {
-        cur.saturating_add(cur / 2).max(needed)
-    };
-    let delta = vec_bytes::<T>(target).saturating_sub(before);
-    b.charge::<E>(delta)?;
-    *charged = charged.saturating_add(delta);
-    v.reserve_exact(target.saturating_sub(v.len()));
-    Ok(())
 }
 
-fn shrink_charged<T>(v: &mut Vec<T>, b: &Budget) {
+/// Converts a charged `Vec<T>` into an exact-size `Box<[T]>`, charging any brief shrinking copy
+/// before reallocating and refunding the old buffer afterward.
+fn into_boxed_charged<T>(mut v: Vec<T>, b: &Budget) -> Result<Box<[T]>, RichError> {
+    if v.is_empty() {
+        let before = vec_bytes::<T>(v.capacity());
+        drop(v);
+        b.refund(before);
+        return Ok(Box::default());
+    }
     let before = vec_bytes::<T>(v.capacity());
     let exact = vec_bytes::<T>(v.len());
-    if exact >= before {
-        return;
+    if v.len() == v.capacity() {
+        return Ok(v.into_boxed_slice());
     }
-    // Only shrink if the brief copy fits inside the budget limit.
-    let copy_peak = b.used().saturating_add(exact);
-    if copy_peak > b.limit() {
-        return;
-    }
-    b.note_peak(copy_peak);
+    b.charge::<serde_json::Error>(exact)
+        .map_err(|_| RichError::Limits)?;
     v.shrink_to_fit();
-    let after = vec_bytes::<T>(v.capacity());
-    b.refund(before.saturating_sub(after));
+    let boxed = v.into_boxed_slice();
+    b.refund(before);
+    Ok(boxed)
 }
 
-fn entity_slots_memory(slots: &[EntitySlot], cap: usize) -> usize {
-    let mut total = vec_bytes::<EntitySlot>(cap);
-    let mut seen: SmallVec<[*const PublicSuffixList; 8]> = SmallVec::new();
+fn entity_slots_memory(slots: &[EntitySlot]) -> usize {
+    let mut total = vec_bytes::<EntitySlot>(slots.len());
+    let mut seen_prefix: SmallVec<[*const u8; MAX_ENTITIES_PER_BUNDLE]> = SmallVec::new();
+    let mut seen_trie: SmallVec<[*const PublicSuffixTrie; MAX_ENTITIES_PER_BUNDLE]> = SmallVec::new();
     for e in slots {
-        total = total.saturating_add(string_bytes(&e.prefix, e.prefix.capacity()));
-        let ptr = Arc::as_ptr(&e.list);
-        if !seen.contains(&ptr) {
-            seen.push(ptr);
-            total = total.saturating_add(list_memory_usage(&e.list));
+        let p_ptr = e.prefix.as_ptr();
+        if !seen_prefix.contains(&p_ptr) {
+            seen_prefix.push(p_ptr);
+            total = total.saturating_add(arc_str_bytes(&e.prefix));
+        }
+        let t_ptr = Arc::as_ptr(&e.list);
+        if !seen_trie.contains(&t_ptr) {
+            seen_trie.push(t_ptr);
+            total = total.saturating_add(trie_memory_usage(&e.list));
         }
     }
     total
+}
+
+struct BudgetTrieAdapter<'b>(&'b Budget);
+
+impl TrieBudget for BudgetTrieAdapter<'_> {
+    type Error = ();
+    fn charge(&mut self, bytes: usize) -> Result<(), ()> {
+        self.0.charge::<serde_json::Error>(bytes).map_err(|_| ())
+    }
+    fn refund(&mut self, bytes: usize) {
+        self.0.refund(bytes);
+    }
+}
+
+fn is_limits_json_error(e: &serde_json::Error) -> bool {
+    e.to_string().contains(LIMITS)
 }
 
 /// Parses, checks, links and measures a `rich.json` segment.
@@ -305,25 +362,26 @@ pub(super) fn load(
     if data.len() > MAX_RICH_BYTES {
         return Err(RichError::TooLarge);
     }
-    let budget = Budget::new(limit.min(MAX_RICH_MEMORY));
+    let effective_limit = limit.min(MAX_RICH_MEMORY);
+    let mut budget = Budget::new(effective_limit);
     let mut raw_cache_hit = false;
+
     let parsed = if !keep_rules
         && let Some(c) = cache
-        && let Some((end, preloaded)) = c.lookup_raw_section(data)
+        && let Some((end, pre_mem, preloaded)) = c.lookup_raw_section(data)
     {
         raw_cache_hit = true;
-        let pre_mem = entity_slots_memory(&preloaded, preloaded.capacity());
         budget
             .charge::<serde_json::Error>(pre_mem)
             .map_err(|_| RichError::Limits)?;
         let tail = data.get(end..).unwrap_or(&[]);
-        const SYNTH_PREFIX: &[u8] = b"{\"format\":1,\"entities\":[]";
-        const MAX_SLICE_COPY: usize = 1024 * 1024;
         let synth_len = SYNTH_PREFIX.len().saturating_add(tail.len());
+        let synth_bytes = vec_bytes::<u8>(synth_len);
         let headroom_ok = synth_len <= MAX_SLICE_COPY
-            && budget.used().saturating_add(synth_len.saturating_mul(2)) <= budget.limit();
-        if headroom_ok && budget.charge::<serde_json::Error>(synth_len).is_ok() {
-            let mut buf = Vec::with_capacity(synth_len);
+            && budget.used().saturating_add(synth_bytes.saturating_mul(2)) <= budget.limit();
+        let slice_attempt = if headroom_ok && budget.charge::<serde_json::Error>(synth_bytes).is_ok() {
+            let mut buf = Vec::new();
+            buf.reserve_exact(synth_len);
             buf.extend_from_slice(SYNTH_PREFIX);
             buf.extend_from_slice(tail);
             let mut de = serde_json::Deserializer::from_slice(&buf);
@@ -331,25 +389,51 @@ pub(super) fn load(
                 budget: &budget,
                 cache: Some(c),
                 keep_rules: false,
-                preloaded: Some(preloaded),
+                preloaded: Some(preloaded.clone()),
             }
             .deserialize(&mut de)
             .and_then(|o| de.end().map(|()| o));
             drop(buf);
-            budget.refund(synth_len);
-            res?
+            budget.refund(synth_bytes);
+            Some(res)
         } else {
-            let reader = SYNTH_PREFIX.chain(tail);
-            let mut de = serde_json::Deserializer::from_reader(reader);
-            let out = FileSeed {
-                budget: &budget,
-                cache: Some(c),
-                keep_rules: false,
-                preloaded: Some(preloaded),
+            None
+        };
+        match slice_attempt {
+            Some(Ok(out)) => out,
+            // If the temporary slice copy pushed a tight allowance over `Limits`, retry cleanly on
+            // the copy-free `from_reader` path so a warm cache hit never fails a valid activation.
+            Some(Err(e)) if is_limits_json_error(&e) => {
+                budget = Budget::new(effective_limit);
+                budget
+                    .charge::<serde_json::Error>(pre_mem)
+                    .map_err(|_| RichError::Limits)?;
+                let reader = SYNTH_PREFIX.chain(tail);
+                let mut de = serde_json::Deserializer::from_reader(reader);
+                let out = FileSeed {
+                    budget: &budget,
+                    cache: Some(c),
+                    keep_rules: false,
+                    preloaded: Some(preloaded),
+                }
+                .deserialize(&mut de)?;
+                de.end()?;
+                out
             }
-            .deserialize(&mut de)?;
-            de.end()?;
-            out
+            Some(Err(e)) => return Err(RichError::from(e)),
+            None => {
+                let reader = SYNTH_PREFIX.chain(tail);
+                let mut de = serde_json::Deserializer::from_reader(reader);
+                let out = FileSeed {
+                    budget: &budget,
+                    cache: Some(c),
+                    keep_rules: false,
+                    preloaded: Some(preloaded),
+                }
+                .deserialize(&mut de)?;
+                de.end()?;
+                out
+            }
         }
     } else {
         let mut de = serde_json::Deserializer::from_slice(data);
@@ -401,48 +485,101 @@ pub(super) fn load(
         c.insert_raw_section(slice.len(), hash, &entities);
     }
 
-    // Drop any entity no rule referenced so steady-state RAM holds only linked entities.
-    if !entities.is_empty() && used.iter().any(|&u| !u) {
-        if used.iter().all(|&u| !u) {
+    // Drop any entity no rule referenced in-place using stack arrays (zero heap allocations).
+    let ent_len = entities.len();
+    if ent_len > 0 && used.get(..ent_len).is_some_and(|u| u.iter().any(|&x| !x)) {
+        let before_ent_mem = entity_slots_memory(&entities);
+        if used.get(..ent_len).is_some_and(|u| u.iter().all(|&x| !x)) {
             entities.clear();
-            entities.shrink_to_fit();
         } else {
-            let mut remap = vec![UNLINKED_SLOT; entities.len()];
-            let mut kept = Vec::with_capacity(used.iter().filter(|&&u| u).count());
-            for (old, (slot, &is_used)) in entities.into_iter().zip(&used).enumerate() {
+            let mut remap = [UNLINKED_SLOT; MAX_ENTITIES_PER_BUNDLE];
+            let mut next_idx = 0u16;
+            for (old, &is_used) in used.iter().take(ent_len).enumerate() {
                 if is_used {
-                    let new_idx = u16::try_from(kept.len()).unwrap_or(UNLINKED_SLOT);
                     if let Some(r) = remap.get_mut(old) {
-                        *r = new_idx;
+                        *r = next_idx;
                     }
-                    kept.push(slot);
+                    next_idx = next_idx.saturating_add(1);
                 }
             }
             remap_entity_slots_in_place(&mut rule_data, &rule_offsets, parsed.rule_count, &remap);
-            entities = kept;
+            let mut idx = 0usize;
+            entities.retain(|_| {
+                let keep = used.get(idx).copied().unwrap_or(false);
+                idx = idx.saturating_add(1);
+                keep
+            });
         }
+        let after_ent_mem = entity_slots_memory(&entities);
+        budget.refund(before_ent_mem.saturating_sub(after_ent_mem));
     }
 
-    shrink_charged(&mut rule_offsets, &budget);
-    shrink_charged(&mut rule_data, &budget);
-    let mut set_ends = parsed.set_ends;
-    let mut set_elems = parsed.set_elems;
-    shrink_charged(&mut set_ends, &budget);
-    shrink_charged(&mut set_elems, &budget);
+    let is_non_empty = parsed.rule_count > 0 || parsed.set_count > 0 || !entities.is_empty();
+    if is_non_empty {
+        budget
+            .charge::<serde_json::Error>(rich_arc_shell())
+            .map_err(|_| RichError::Limits)?;
+    }
+
+    // Pack rule_offsets + set_ends + set_elems into one contiguous `Box<[u32]>`.
+    let set_ends = parsed.set_ends;
+    let set_elems = parsed.set_elems;
+    let total_index = rule_offsets
+        .len()
+        .saturating_add(set_ends.len())
+        .saturating_add(set_elems.len());
+    let index = if total_index == 0 {
+        let old_mem = vec_bytes::<u32>(rule_offsets.capacity())
+            .saturating_add(vec_bytes::<u32>(set_ends.capacity()))
+            .saturating_add(vec_bytes::<u32>(set_elems.capacity()));
+        drop(rule_offsets);
+        drop(set_ends);
+        drop(set_elems);
+        budget.refund(old_mem);
+        Box::default()
+    } else {
+        let idx_bytes = vec_bytes::<u32>(total_index);
+        budget
+            .charge::<serde_json::Error>(idx_bytes)
+            .map_err(|_| RichError::Limits)?;
+        let mut idx_vec = Vec::new();
+        idx_vec.reserve_exact(total_index);
+        idx_vec.extend_from_slice(&rule_offsets);
+        idx_vec.extend_from_slice(&set_ends);
+        idx_vec.extend_from_slice(&set_elems);
+        let old_mem = vec_bytes::<u32>(rule_offsets.capacity())
+            .saturating_add(vec_bytes::<u32>(set_ends.capacity()))
+            .saturating_add(vec_bytes::<u32>(set_elems.capacity()));
+        drop(rule_offsets);
+        drop(set_ends);
+        drop(set_elems);
+        budget.refund(old_mem);
+        idx_vec.into_boxed_slice()
+    };
+
+    let rule_data = into_boxed_charged(rule_data, &budget)?;
+    let entities_box: Box<[EntitySlot]> = if entities.is_empty() {
+        Box::default()
+    } else {
+        // `entity_slots_memory` already charged `vec_bytes::<EntitySlot>(entities.len())`.
+        let mut v = Vec::new();
+        v.reserve_exact(entities.len());
+        v.extend(entities);
+        v.into_boxed_slice()
+    };
 
     let mut seg = RichSegment {
-        rule_count: parsed.rule_count,
-        rule_offsets,
-        rule_data,
-        set_count: parsed.set_count,
-        set_ends,
-        set_elems,
-        entities,
-        unlinked,
+        rule_count: u32::try_from(parsed.rule_count).map_err(|_| RichError::Limits)?,
+        set_count: u32::try_from(parsed.set_count).map_err(|_| RichError::Limits)?,
+        unlinked: u32::try_from(unlinked).map_err(|_| RichError::Limits)?,
         memory: 0,
+        index,
+        rule_data,
+        entities: entities_box,
     };
-    seg.memory = seg.compute_memory();
-    let peak_memory = budget.peak().max(seg.memory);
+    let mem = seg.compute_memory();
+    seg.memory = u32::try_from(mem).map_err(|_| RichError::Limits)?;
+    let peak_memory = budget.peak().max(mem);
     Ok(LoadOutcome {
         segment: seg,
         table: parsed.table,
@@ -477,7 +614,7 @@ fn check_set_indices(
 
 struct ParsedFile {
     format: u32,
-    entities: Vec<EntitySlot>,
+    entities: EntitySlotBuf,
     table: Option<EntityTable>,
     rule_count: usize,
     rule_offsets: Vec<u32>,
@@ -486,7 +623,7 @@ struct ParsedFile {
     set_ends: Vec<u32>,
     set_elems: Vec<u32>,
     unlinked: usize,
-    entity_used: Vec<bool>,
+    entity_used: [bool; MAX_ENTITIES_PER_BUNDLE],
     needs_relink: bool,
 }
 
@@ -505,7 +642,7 @@ struct FileSeed<'b> {
     budget: &'b Budget,
     cache: Option<&'b EntityCache>,
     keep_rules: bool,
-    preloaded: Option<Vec<EntitySlot>>,
+    preloaded: Option<EntitySlotBuf>,
 }
 
 impl<'de> DeserializeSeed<'de> for FileSeed<'_> {
@@ -523,11 +660,11 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<ParsedFile, A::Error> {
         let b = self.budget;
         let mut format = None;
-        let mut entities: Option<Vec<EntitySlot>> = None;
+        let mut entities: Option<EntitySlotBuf> = None;
         let mut table: Option<EntityTable> = None;
         let mut rules: Option<ParsedRules> = None;
         let mut sets: Option<(usize, Vec<u32>, Vec<u32>)> = None;
-        let mut entity_used: Vec<bool> = Vec::new();
+        let mut entity_used = [false; MAX_ENTITIES_PER_BUNDLE];
         let mut needs_relink = false;
 
         while let Some(k) = map.next_key::<FileField>()? {
@@ -537,7 +674,6 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
                     if let Some(pre) = self.preloaded.take() {
                         // Consume the synthetic `[]` from the fast-path prefix.
                         let _ = map.next_value::<de::IgnoredAny>()?;
-                        entity_used = vec![false; pre.len()];
                         entities = Some(pre);
                     } else {
                         let (slots, tbl) = map.next_value_seed(EntitiesSeed {
@@ -545,7 +681,6 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
                             cache: self.cache,
                             keep_rules: self.keep_rules,
                         })?;
-                        entity_used = vec![false; slots.len()];
                         entities = Some(slots);
                         table = tbl;
                     }
@@ -605,7 +740,7 @@ struct EntitiesSeed<'b> {
 }
 
 impl<'de> DeserializeSeed<'de> for EntitiesSeed<'_> {
-    type Value = (Vec<EntitySlot>, Option<EntityTable>);
+    type Value = (EntitySlotBuf, Option<EntityTable>);
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_seq(self)
     }
@@ -615,7 +750,6 @@ impl<'de> DeserializeSeed<'de> for EntitiesSeed<'_> {
 struct RawRulesScratch {
     bytes: Vec<u8>,
     meta: Vec<(u32, u16, bool)>,
-    charged: usize,
 }
 
 impl RawRulesScratch {
@@ -627,22 +761,6 @@ impl RawRulesScratch {
     fn current_bytes(&self) -> usize {
         vec_bytes::<u8>(self.bytes.capacity())
             .saturating_add(vec_bytes::<(u32, u16, bool)>(self.meta.capacity()))
-    }
-
-    fn sync_charge<E: de::Error>(&mut self, b: &Budget) -> Result<(), E> {
-        let now = self.current_bytes();
-        if now > self.charged {
-            b.charge::<E>(now.saturating_sub(self.charged))?;
-        } else {
-            b.refund(self.charged.saturating_sub(now));
-        }
-        self.charged = now;
-        Ok(())
-    }
-
-    fn refund_all(&mut self, b: &Budget) {
-        b.refund(self.charged);
-        self.charged = 0;
     }
 
     fn iter(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
@@ -659,86 +777,129 @@ impl RawRulesScratch {
     }
 }
 
+struct RawGuard<'b> {
+    budget: &'b Budget,
+    raw: RawRulesScratch,
+}
+
+impl Drop for RawGuard<'_> {
+    fn drop(&mut self) {
+        self.budget.refund(self.raw.current_bytes());
+    }
+}
+
+struct BuilderGuard<'b> {
+    budget: &'b Budget,
+    builder: PslTrieBuilder,
+}
+
+impl Drop for BuilderGuard<'_> {
+    fn drop(&mut self) {
+        let mut tb = BudgetTrieAdapter(self.budget);
+        self.builder.refund_all(&mut tb);
+    }
+}
+
 impl<'de> Visitor<'de> for EntitiesSeed<'_> {
-    type Value = (Vec<EntitySlot>, Option<EntityTable>);
+    type Value = (EntitySlotBuf, Option<EntityTable>);
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a list of entities")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let b = self.budget;
-        let mut slots: Vec<EntitySlot> = Vec::new();
+        let mut slots = EntitySlotBuf::new();
         let mut table = self.keep_rules.then(EntityTable::default);
-        let mut seen_lists: HashMap<[u8; 32], Arc<PublicSuffixList>> = HashMap::new();
-        let mut raw = RawRulesScratch::default();
-        let mut builder = PslTrieBuilder::new();
-        let mut builder_charged = 0usize;
+        let mut seen_lists: SmallVec<[([u8; 32], Arc<PublicSuffixTrie>); MAX_ENTITIES_PER_BUNDLE]> =
+            SmallVec::new();
+        let mut raw_guard = RawGuard {
+            budget: b,
+            raw: RawRulesScratch::default(),
+        };
+        let mut builder_guard = BuilderGuard {
+            budget: b,
+            builder: PslTrieBuilder::new(),
+        };
+        let mut slots_vec_charged = 0usize;
 
         while let Some((prefix, rules_hash)) = seq.next_element_seed(EntitySeed {
             budget: b,
-            raw: &mut raw,
+            raw: &mut raw_guard.raw,
         })? {
             if slots.len() >= MAX_ENTITIES_PER_BUNDLE {
-                raw.refund_all(b);
-                b.refund(builder_charged);
                 return Err(de::Error::custom(format!(
                     "more than {MAX_ENTITIES_PER_BUNDLE} entities"
                 )));
             }
             if slots.iter().any(|e| e.prefix == prefix) {
-                raw.refund_all(b);
-                b.refund(builder_charged);
                 return Err(de::Error::custom(format!("entity {prefix:?} listed twice")));
             }
-            let list = if self.keep_rules {
-                let rules: Vec<SuffixRule> = raw
-                    .iter()
-                    .map(|(r, icann)| SuffixRule {
+            let trie = if self.keep_rules {
+                let mut tb = BudgetTrieAdapter(b);
+                let rule_count = raw_guard.raw.meta.len();
+                b.charge::<A::Error>(vec_bytes::<SuffixRule>(rule_count))?;
+                let mut rules = Vec::new();
+                rules.reserve_exact(rule_count);
+                for (r, icann) in raw_guard.raw.iter() {
+                    b.charge::<A::Error>(string_bytes(r, r.len()))?;
+                    rules.push(SuffixRule {
                         rule: r.to_owned(),
                         icann,
-                    })
-                    .collect();
-                let list = Arc::new(PublicSuffixList::from_rules(rules));
-                let mem = list_memory_usage(&list);
-                b.charge::<A::Error>(mem)?;
-                if let Some(t) = table.as_mut() {
-                    t.insert(&EntityExpansion::from_list(prefix.clone(), Arc::clone(&list)));
+                    });
+                    builder_guard
+                        .builder
+                        .try_push(r, icann, &mut tb)
+                        .map_err(|()| limits::<A::Error>())?;
                 }
-                list
-            } else if let Some(shared) = seen_lists.get(&rules_hash) {
+                let built_trie = builder_guard
+                    .builder
+                    .try_finish(&mut tb)
+                    .map_err(|()| limits::<A::Error>())?;
+                let trie_arc_shell =
+                    alloc_bytes(16usize.saturating_add(std::mem::size_of::<PublicSuffixTrie>()));
+                b.charge::<A::Error>(trie_arc_shell)?;
+                let trie = Arc::new(built_trie);
+                let list_arc_shell =
+                    alloc_bytes(16usize.saturating_add(std::mem::size_of::<PublicSuffixList>()));
+                b.charge::<A::Error>(list_arc_shell)?;
+                let list = Arc::new(PublicSuffixList::from_parts(rules, Arc::clone(&trie)));
+                if let Some(t) = table.as_mut() {
+                    t.insert(&EntityExpansion::from_list(prefix.to_string(), list));
+                }
+                trie
+            } else if let Some((_, shared)) = seen_lists.iter().find(|(h, _)| *h == rules_hash) {
                 Arc::clone(shared)
             } else if let Some(cached) = self.cache.and_then(|c| c.get_list(&rules_hash)) {
-                let mem = list_memory_usage(&cached);
-                b.charge::<A::Error>(mem)?;
-                seen_lists.insert(rules_hash, Arc::clone(&cached));
+                b.charge::<A::Error>(trie_memory_usage(&cached))?;
+                seen_lists.push((rules_hash, Arc::clone(&cached)));
                 cached
             } else {
-                // Upper bound for the flat trie + any additional builder scratch before building.
-                let est_trie = raw.meta.len().saturating_mul(24).saturating_add(raw.bytes.len());
-                let est_builder = raw.meta.len().saturating_mul(64).saturating_add(raw.bytes.len());
-                let est = est_trie.saturating_add(est_builder.saturating_sub(builder_charged));
-                b.charge::<A::Error>(est)?;
-                for (r, icann) in raw.iter() {
-                    builder.push(r, icann);
+                let mut tb = BudgetTrieAdapter(b);
+                for (r, icann) in raw_guard.raw.iter() {
+                    builder_guard
+                        .builder
+                        .try_push(r, icann, &mut tb)
+                        .map_err(|()| limits::<A::Error>())?;
                 }
-                let built = Arc::new(builder.finish(None));
-                let mem = list_memory_usage(&built);
-                let b_now = builder.scratch_bytes();
-                b.refund(est);
-                if b_now > builder_charged {
-                    b.charge::<A::Error>(b_now.saturating_sub(builder_charged))?;
-                    builder_charged = b_now;
-                }
-                b.charge::<A::Error>(mem)?;
-                seen_lists.insert(rules_hash, Arc::clone(&built));
+                let built_trie = builder_guard
+                    .builder
+                    .try_finish(&mut tb)
+                    .map_err(|()| limits::<A::Error>())?;
+                let arc_shell = alloc_bytes(16usize.saturating_add(std::mem::size_of::<PublicSuffixTrie>()));
+                b.charge::<A::Error>(arc_shell)?;
+                let built = Arc::new(built_trie);
+                seen_lists.push((rules_hash, Arc::clone(&built)));
                 if let Some(c) = self.cache {
                     c.insert_list(rules_hash, &built);
                 }
                 built
             };
-            push_charged(&mut slots, EntitySlot { prefix, list }, b)?;
+            let next_slots_mem = vec_bytes::<EntitySlot>(slots.len().saturating_add(1));
+            if next_slots_mem > slots_vec_charged {
+                b.charge::<A::Error>(next_slots_mem.saturating_sub(slots_vec_charged))?;
+                slots_vec_charged = next_slots_mem;
+            }
+            slots.push(EntitySlot { prefix, list: trie });
         }
-        raw.refund_all(b);
-        b.refund(builder_charged);
         Ok((slots, table))
     }
 }
@@ -752,20 +913,40 @@ enum EntityField {
     Other,
 }
 
+struct ArcStrSeed<'b>(&'b Budget);
+
+impl<'de> DeserializeSeed<'de> for ArcStrSeed<'_> {
+    type Value = Arc<str>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Arc<str>, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ArcStrSeed<'_> {
+    type Value = Arc<str>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string")
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Arc<str>, E> {
+        self.0.charge::<E>(arc_str_bytes(v))?;
+        Ok(Arc::<str>::from(v))
+    }
+}
+
 struct EntitySeed<'a, 'b> {
     budget: &'b Budget,
     raw: &'a mut RawRulesScratch,
 }
 
 impl<'de> DeserializeSeed<'de> for EntitySeed<'_, '_> {
-    type Value = (String, [u8; 32]);
+    type Value = (Arc<str>, [u8; 32]);
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_map(self)
     }
 }
 
 impl<'de> Visitor<'de> for EntitySeed<'_, '_> {
-    type Value = (String, [u8; 32]);
+    type Value = (Arc<str>, [u8; 32]);
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("an entity")
     }
@@ -775,7 +956,7 @@ impl<'de> Visitor<'de> for EntitySeed<'_, '_> {
         while let Some(k) = map.next_key::<EntityField>()? {
             match k {
                 EntityField::Prefix if prefix.is_none() => {
-                    prefix = Some(map.next_value_seed(Charge::<String>::new(b))?);
+                    prefix = Some(map.next_value_seed(ArcStrSeed(b))?);
                 }
                 EntityField::Rules if rules_hash.is_none() => {
                     self.raw.clear();
@@ -867,6 +1048,7 @@ impl<'de> Visitor<'de> for SuffixRuleItemSeed<'_, '_> {
                 SuffixRuleField::Rule if rule_span.is_none() => {
                     let off = u32::try_from(self.raw.bytes.len()).map_err(|_| limits::<A::Error>())?;
                     let len = map.next_value_seed(AppendSuffixStrSeed {
+                        budget: self.budget,
                         out: &mut self.raw.bytes,
                     })?;
                     rule_span = Some((off, len));
@@ -882,8 +1064,7 @@ impl<'de> Visitor<'de> for SuffixRuleItemSeed<'_, '_> {
         }
         let (off, len) = rule_span.ok_or_else(|| de::Error::missing_field("rule"))?;
         let icann = icann.unwrap_or(false);
-        self.raw.meta.push((off, len, icann));
-        self.raw.sync_charge::<A::Error>(self.budget)?;
+        push_charged(&mut self.raw.meta, (off, len, icann), self.budget)?;
         let s = usize::try_from(off).unwrap_or(0);
         let e = s.saturating_add(usize::from(len));
         let text = self.raw.bytes.get(s..e).unwrap_or(&[]);
@@ -894,18 +1075,19 @@ impl<'de> Visitor<'de> for SuffixRuleItemSeed<'_, '_> {
     }
 }
 
-struct AppendSuffixStrSeed<'a> {
+struct AppendSuffixStrSeed<'a, 'b> {
+    budget: &'b Budget,
     out: &'a mut Vec<u8>,
 }
 
-impl<'de> DeserializeSeed<'de> for AppendSuffixStrSeed<'_> {
+impl<'de> DeserializeSeed<'de> for AppendSuffixStrSeed<'_, '_> {
     type Value = u16;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<u16, D::Error> {
         d.deserialize_str(self)
     }
 }
 
-impl<'de> Visitor<'de> for AppendSuffixStrSeed<'_> {
+impl<'de> Visitor<'de> for AppendSuffixStrSeed<'_, '_> {
     type Value = u16;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a suffix rule string")
@@ -914,13 +1096,14 @@ impl<'de> Visitor<'de> for AppendSuffixStrSeed<'_> {
         if v.is_empty() || v.len() > MAX_SUFFIX_RULE {
             return Err(E::custom("a suffix rule is empty or too long"));
         }
+        reserve_charged(self.out, v.len(), self.budget)?;
         self.out.extend_from_slice(v.as_bytes());
         u16::try_from(v.len()).map_err(|_| E::custom("a suffix rule is empty or too long"))
     }
 }
 
 // ============================================================================
-// Rules streaming parser (zero per-rule heap allocations)
+// Rules streaming parser (zero per-rule heap allocations, exact scratch budgets)
 // ============================================================================
 
 #[derive(Default)]
@@ -943,10 +1126,8 @@ impl StrListBuf {
         self.bytes.clear();
     }
 
-    fn shrink_if_large(&mut self) {
-        if self.bytes.capacity() > DRAFT_RETAIN_CAP {
-            self.bytes = Vec::new();
-        }
+    fn trim(&mut self, b: &Budget) {
+        trim_vec(&mut self.bytes, DRAFT_RETAIN_CAP, b);
     }
 
     fn mem(&self) -> usize {
@@ -974,7 +1155,6 @@ struct RuleDraft {
     unless_count: usize,
     unless_bytes: Vec<u8>,
     dnsrewrite_bytes: Vec<u8>,
-    charged: usize,
 }
 
 impl RuleDraft {
@@ -1000,33 +1180,18 @@ impl RuleDraft {
     }
 
     fn trim_large_buffers(&mut self, b: &Budget) {
-        if self.dnstype_perm.capacity().saturating_mul(2) > DRAFT_RETAIN_CAP {
-            self.dnstype_perm = Vec::new();
-        }
-        if self.dnstype_rest.capacity().saturating_mul(2) > DRAFT_RETAIN_CAP {
-            self.dnstype_rest = Vec::new();
-        }
-        self.ctag_perm.shrink_if_large();
-        self.ctag_rest.shrink_if_large();
-        self.client_perm_names.shrink_if_large();
-        self.client_perm_nets.shrink_if_large();
-        self.client_rest_names.shrink_if_large();
-        self.client_rest_nets.shrink_if_large();
-        self.denyallow.shrink_if_large();
-        if self.entities_bytes.capacity() > DRAFT_RETAIN_CAP {
-            self.entities_bytes = Vec::new();
-        }
-        if self.unless_bytes.capacity() > DRAFT_RETAIN_CAP {
-            self.unless_bytes = Vec::new();
-        }
-        if self.dnsrewrite_bytes.capacity() > DRAFT_RETAIN_CAP {
-            self.dnsrewrite_bytes = Vec::new();
-        }
-        let now = self.scratch_bytes();
-        if now < self.charged {
-            b.refund(self.charged.saturating_sub(now));
-            self.charged = now;
-        }
+        trim_vec(&mut self.dnstype_perm, DRAFT_RETAIN_CAP, b);
+        trim_vec(&mut self.dnstype_rest, DRAFT_RETAIN_CAP, b);
+        self.ctag_perm.trim(b);
+        self.ctag_rest.trim(b);
+        self.client_perm_names.trim(b);
+        self.client_perm_nets.trim(b);
+        self.client_rest_names.trim(b);
+        self.client_rest_nets.trim(b);
+        self.denyallow.trim(b);
+        trim_vec(&mut self.entities_bytes, DRAFT_RETAIN_CAP, b);
+        trim_vec(&mut self.unless_bytes, DRAFT_RETAIN_CAP, b);
+        trim_vec(&mut self.dnsrewrite_bytes, DRAFT_RETAIN_CAP, b);
     }
 
     fn scratch_bytes(&self) -> usize {
@@ -1042,22 +1207,6 @@ impl RuleDraft {
             .saturating_add(vec_bytes::<u8>(self.entities_bytes.capacity()))
             .saturating_add(vec_bytes::<u8>(self.unless_bytes.capacity()))
             .saturating_add(vec_bytes::<u8>(self.dnsrewrite_bytes.capacity()))
-    }
-
-    fn sync_charge<E: de::Error>(&mut self, b: &Budget) -> Result<(), E> {
-        let now = self.scratch_bytes();
-        if now > self.charged {
-            b.charge::<E>(now.saturating_sub(self.charged))?;
-        } else {
-            b.refund(self.charged.saturating_sub(now));
-        }
-        self.charged = now;
-        Ok(())
-    }
-
-    fn refund_all(&mut self, b: &Budget) {
-        b.refund(self.charged);
-        self.charged = 0;
     }
 
     fn write_to<E: de::Error>(&self, out: &mut Vec<u8>, b: &Budget) -> Result<(), E> {
@@ -1159,10 +1308,23 @@ impl RuleDraft {
     }
 }
 
+struct DraftGuard<'b> {
+    budget: &'b Budget,
+    draft: RuleDraft,
+    supp: SuppScratch,
+}
+
+impl Drop for DraftGuard<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .refund(self.draft.scratch_bytes().saturating_add(self.supp.mem()));
+    }
+}
+
 struct RulesSeed<'a, 'b> {
     budget: &'b Budget,
     entities: &'a [EntitySlot],
-    entity_used: &'a mut [bool],
+    entity_used: &'a mut [bool; MAX_ENTITIES_PER_BUNDLE],
 }
 
 impl<'de> DeserializeSeed<'de> for RulesSeed<'_, '_> {
@@ -1180,39 +1342,38 @@ impl<'de> Visitor<'de> for RulesSeed<'_, '_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ParsedRules, A::Error> {
         let b = self.budget;
         let mut out = ParsedRules::default();
-        let mut draft = RuleDraft::default();
-        let mut supp_scratch = SuppScratch::default();
+        let mut guard = DraftGuard {
+            budget: b,
+            draft: RuleDraft::default(),
+            supp: SuppScratch::default(),
+        };
 
         while seq
             .next_element_seed(RuleItemSeed {
                 budget: b,
                 entities: self.entities,
                 entity_used: self.entity_used,
-                draft: &mut draft,
-                supp_scratch: &mut supp_scratch,
+                draft: &mut guard.draft,
+                supp_scratch: &mut guard.supp,
             })?
             .is_some()
         {
             if out.count >= MAX_RULES {
-                draft.refund_all(b);
-                supp_scratch.refund_all(b);
                 return Err(limits());
             }
             if out.count > 0 {
                 let off = u32::try_from(out.data.len()).map_err(|_| limits::<A::Error>())?;
                 push_charged(&mut out.offsets, off, b)?;
             }
-            draft.write_to::<A::Error>(&mut out.data, b)?;
-            if draft.present & (BIT_UNEXPANDED_OWN | BIT_UNEXPANDED_UNLESS) != 0 {
+            guard.draft.write_to::<A::Error>(&mut out.data, b)?;
+            if guard.draft.present & (BIT_UNEXPANDED_OWN | BIT_UNEXPANDED_UNLESS) != 0 {
                 out.unlinked = out.unlinked.saturating_add(1);
             }
             out.count = out.count.saturating_add(1);
-            draft.clear();
-            draft.trim_large_buffers(b);
-            supp_scratch.trim_large_buffers(b);
+            guard.draft.clear();
+            guard.draft.trim_large_buffers(b);
+            guard.supp.trim_large_buffers(b);
         }
-        draft.refund_all(b);
-        supp_scratch.refund_all(b);
         Ok(out)
     }
 }
@@ -1237,7 +1398,7 @@ enum RuleField {
 struct RuleItemSeed<'a, 'b> {
     budget: &'b Budget,
     entities: &'a [EntitySlot],
-    entity_used: &'a mut [bool],
+    entity_used: &'a mut [bool; MAX_ENTITIES_PER_BUNDLE],
     draft: &'a mut RuleDraft,
     supp_scratch: &'a mut SuppScratch,
 }
@@ -1284,7 +1445,6 @@ impl<'de> Visitor<'de> for RuleItemSeed<'_, '_> {
                     {
                         self.draft.present |= BIT_DNSTYPE;
                     }
-                    self.draft.sync_charge::<A::Error>(b)?;
                 }
                 RuleField::Client if !seen_client => {
                     seen_client = true;
@@ -1300,7 +1460,6 @@ impl<'de> Visitor<'de> for RuleItemSeed<'_, '_> {
                     {
                         self.draft.present |= BIT_CLIENT;
                     }
-                    self.draft.sync_charge::<A::Error>(b)?;
                 }
                 RuleField::Ctag if !seen_ctag => {
                     seen_ctag = true;
@@ -1314,7 +1473,6 @@ impl<'de> Visitor<'de> for RuleItemSeed<'_, '_> {
                     {
                         self.draft.present |= BIT_CTAG;
                     }
-                    self.draft.sync_charge::<A::Error>(b)?;
                 }
                 RuleField::Denyallow if !seen_denyallow => {
                     seen_denyallow = true;
@@ -1322,7 +1480,6 @@ impl<'de> Visitor<'de> for RuleItemSeed<'_, '_> {
                         budget: b,
                         out: &mut self.draft.denyallow,
                     })?;
-                    self.draft.sync_charge::<A::Error>(b)?;
                 }
                 RuleField::DenyallowEntities if !seen_entities => {
                     seen_entities = true;
@@ -1336,18 +1493,26 @@ impl<'de> Visitor<'de> for RuleItemSeed<'_, '_> {
                     if unexp {
                         self.draft.present |= BIT_UNEXPANDED_OWN;
                     }
-                    self.draft.sync_charge::<A::Error>(b)?;
                 }
                 RuleField::Dnsrewrite if !seen_dnsrewrite => {
                     seen_dnsrewrite = true;
                     let before = b.used();
                     let rw = map.next_value_seed(Charge::<Option<DnsRewrite>>::new(b))?;
+                    let rw_charge = b.used().saturating_sub(before);
                     if let Some(rw) = rw {
                         self.draft.present |= BIT_DNSREWRITE;
+                        let need = encoded_dnsrewrite_len(&rw);
+                        if let Err(e) =
+                            reserve_charged::<u8, A::Error>(&mut self.draft.dnsrewrite_bytes, need, b)
+                        {
+                            drop(rw);
+                            b.refund(rw_charge);
+                            return Err(e);
+                        }
                         encode_dnsrewrite(&mut self.draft.dnsrewrite_bytes, &rw);
+                        drop(rw);
                     }
-                    b.refund(b.used().saturating_sub(before));
-                    self.draft.sync_charge::<A::Error>(b)?;
+                    b.refund(rw_charge);
                 }
                 RuleField::HostsIp if !seen_hosts_ip => {
                     seen_hosts_ip = true;
@@ -1370,7 +1535,6 @@ impl<'de> Visitor<'de> for RuleItemSeed<'_, '_> {
                     if unexp {
                         self.draft.present |= BIT_UNEXPANDED_UNLESS;
                     }
-                    self.draft.sync_charge::<A::Error>(b)?;
                 }
                 RuleField::Other => {
                     let _ = map.next_value::<de::IgnoredAny>()?;
@@ -1438,13 +1602,9 @@ impl<'de> Visitor<'de> for U16ListSeed<'_, '_> {
         f.write_str("a list of u16")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let mut charged = 0usize;
         while let Some(v) = seq.next_element::<u16>()? {
-            grow_scratch::<u16, A::Error>(self.out, 1, self.budget, &mut charged)?;
-            self.out.push(v);
+            push_charged(self.out, v, self.budget)?;
         }
-        // Caller's `sync_charge` accounts for the buffer; refund our incremental guard charge.
-        self.budget.refund(charged);
         Ok(())
     }
 }
@@ -1513,16 +1673,13 @@ impl<'de> Visitor<'de> for StrListSeed<'_, '_> {
         f.write_str("a list of strings")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let mut charged = 0usize;
         while seq
             .next_element_seed(AppendStrSeed {
                 budget: self.budget,
                 out: self.out,
-                charged: &mut charged,
             })?
             .is_some()
         {}
-        self.budget.refund(charged);
         Ok(())
     }
 }
@@ -1530,7 +1687,6 @@ impl<'de> Visitor<'de> for StrListSeed<'_, '_> {
 struct AppendStrSeed<'a, 'b> {
     budget: &'b Budget,
     out: &'a mut StrListBuf,
-    charged: &'a mut usize,
 }
 
 impl<'de> DeserializeSeed<'de> for AppendStrSeed<'_, '_> {
@@ -1547,7 +1703,7 @@ impl<'de> Visitor<'de> for AppendStrSeed<'_, '_> {
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
         let need = v.len().saturating_add(10);
-        grow_scratch::<u8, E>(&mut self.out.bytes, need, self.budget, self.charged)?;
+        reserve_charged(&mut self.out.bytes, need, self.budget)?;
         put_str(&mut self.out.bytes, v);
         self.out.count = self.out.count.saturating_add(1);
         Ok(())
@@ -1723,16 +1879,13 @@ impl<'de> Visitor<'de> for DenyallowSeed<'_, '_> {
         f.write_str("a list of denyallow names")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let mut charged = 0usize;
         while seq
             .next_element_seed(RuleNameItemSeed {
                 budget: self.budget,
                 out: self.out,
-                charged: &mut charged,
             })?
             .is_some()
         {}
-        self.budget.refund(charged);
         Ok(())
     }
 }
@@ -1740,7 +1893,6 @@ impl<'de> Visitor<'de> for DenyallowSeed<'_, '_> {
 struct RuleNameItemSeed<'a, 'b> {
     budget: &'b Budget,
     out: &'a mut StrListBuf,
-    charged: &'a mut usize,
 }
 
 impl<'de> DeserializeSeed<'de> for RuleNameItemSeed<'_, '_> {
@@ -1758,7 +1910,7 @@ impl<'de> Visitor<'de> for RuleNameItemSeed<'_, '_> {
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
         let norm = RuleName::parse_cow(v).map_err(de::Error::custom)?;
         let need = norm.len().saturating_add(10);
-        grow_scratch::<u8, E>(&mut self.out.bytes, need, self.budget, self.charged)?;
+        reserve_charged(&mut self.out.bytes, need, self.budget)?;
         put_str(&mut self.out.bytes, &norm);
         self.out.count = self.out.count.saturating_add(1);
         Ok(())
@@ -1776,7 +1928,7 @@ enum EntityRefField {
 struct EntityRefsSeed<'a, 'b> {
     budget: &'b Budget,
     entities: &'a [EntitySlot],
-    entity_used: &'a mut [bool],
+    entity_used: &'a mut [bool; MAX_ENTITIES_PER_BUNDLE],
     out: &'a mut Vec<u8>,
 }
 
@@ -1795,18 +1947,15 @@ impl<'de> Visitor<'de> for EntityRefsSeed<'_, '_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(usize, bool), A::Error> {
         let mut count = 0usize;
         let mut any_unexpanded = false;
-        let mut charged = 0usize;
         while let Some(unexp) = seq.next_element_seed(EntityRefItemSeed {
             budget: self.budget,
             entities: self.entities,
             entity_used: self.entity_used,
             out: self.out,
-            charged: &mut charged,
         })? {
             count = count.saturating_add(1);
             any_unexpanded |= unexp;
         }
-        self.budget.refund(charged);
         Ok((count, any_unexpanded))
     }
 }
@@ -1814,9 +1963,8 @@ impl<'de> Visitor<'de> for EntityRefsSeed<'_, '_> {
 struct EntityRefItemSeed<'a, 'b> {
     budget: &'b Budget,
     entities: &'a [EntitySlot],
-    entity_used: &'a mut [bool],
+    entity_used: &'a mut [bool; MAX_ENTITIES_PER_BUNDLE],
     out: &'a mut Vec<u8>,
-    charged: &'a mut usize,
 }
 
 impl<'de> DeserializeSeed<'de> for EntityRefItemSeed<'_, '_> {
@@ -1841,7 +1989,6 @@ impl<'de> Visitor<'de> for EntityRefItemSeed<'_, '_> {
                         entities: self.entities,
                         entity_used: self.entity_used,
                         out: self.out,
-                        charged: self.charged,
                     })?);
                 }
                 EntityRefField::Other => {
@@ -1857,9 +2004,8 @@ impl<'de> Visitor<'de> for EntityRefItemSeed<'_, '_> {
 struct EntityPrefixResolveSeed<'a, 'b> {
     budget: &'b Budget,
     entities: &'a [EntitySlot],
-    entity_used: &'a mut [bool],
+    entity_used: &'a mut [bool; MAX_ENTITIES_PER_BUNDLE],
     out: &'a mut Vec<u8>,
-    charged: &'a mut usize,
 }
 
 impl<'de> DeserializeSeed<'de> for EntityPrefixResolveSeed<'_, '_> {
@@ -1875,12 +2021,12 @@ impl<'de> Visitor<'de> for EntityPrefixResolveSeed<'_, '_> {
         f.write_str("an entity prefix")
     }
     fn visit_str<E: de::Error>(self, prefix: &str) -> Result<bool, E> {
-        let found = self.entities.iter().position(|e| e.prefix == prefix);
+        let found = self.entities.iter().position(|e| &*e.prefix == prefix);
         let need = match found {
             Some(_) => 2,
             None => 2usize.saturating_add(10).saturating_add(prefix.len()),
         };
-        grow_scratch::<u8, E>(self.out, need, self.budget, self.charged)?;
+        reserve_charged(self.out, need, self.budget)?;
         match found {
             Some(idx) => {
                 if let Some(u) = self.entity_used.get_mut(idx) {
@@ -1910,7 +2056,6 @@ struct SuppScratch {
     denyallow: StrListBuf,
     entities_count: usize,
     entities_bytes: Vec<u8>,
-    charged: usize,
 }
 
 impl SuppScratch {
@@ -1929,38 +2074,11 @@ impl SuppScratch {
             .saturating_add(vec_bytes::<u8>(self.entities_bytes.capacity()))
     }
 
-    fn sync_charge<E: de::Error>(&mut self, b: &Budget) -> Result<(), E> {
-        let now = self.mem();
-        if now > self.charged {
-            b.charge::<E>(now.saturating_sub(self.charged))?;
-        } else {
-            b.refund(self.charged.saturating_sub(now));
-        }
-        self.charged = now;
-        Ok(())
-    }
-
     fn trim_large_buffers(&mut self, b: &Budget) {
-        if self.dnstype_perm.capacity().saturating_mul(2) > DRAFT_RETAIN_CAP {
-            self.dnstype_perm = Vec::new();
-        }
-        if self.dnstype_rest.capacity().saturating_mul(2) > DRAFT_RETAIN_CAP {
-            self.dnstype_rest = Vec::new();
-        }
-        self.denyallow.shrink_if_large();
-        if self.entities_bytes.capacity() > DRAFT_RETAIN_CAP {
-            self.entities_bytes = Vec::new();
-        }
-        let now = self.mem();
-        if now < self.charged {
-            b.refund(self.charged.saturating_sub(now));
-            self.charged = now;
-        }
-    }
-
-    fn refund_all(&mut self, b: &Budget) {
-        b.refund(self.charged);
-        self.charged = 0;
+        trim_vec(&mut self.dnstype_perm, DRAFT_RETAIN_CAP, b);
+        trim_vec(&mut self.dnstype_rest, DRAFT_RETAIN_CAP, b);
+        self.denyallow.trim(b);
+        trim_vec(&mut self.entities_bytes, DRAFT_RETAIN_CAP, b);
     }
 }
 
@@ -1977,7 +2095,7 @@ enum SuppField {
 struct UnlessSeed<'a, 'b> {
     budget: &'b Budget,
     entities: &'a [EntitySlot],
-    entity_used: &'a mut [bool],
+    entity_used: &'a mut [bool; MAX_ENTITIES_PER_BUNDLE],
     out: &'a mut Vec<u8>,
     scratch: &'a mut SuppScratch,
 }
@@ -1997,19 +2115,16 @@ impl<'de> Visitor<'de> for UnlessSeed<'_, '_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(usize, bool), A::Error> {
         let mut count = 0usize;
         let mut any_unexp = false;
-        let mut charged = 0usize;
         while let Some(unexp) = seq.next_element_seed(SuppItemSeed {
             budget: self.budget,
             entities: self.entities,
             entity_used: self.entity_used,
             out: self.out,
             scratch: self.scratch,
-            out_charged: &mut charged,
         })? {
             count = count.saturating_add(1);
             any_unexp |= unexp;
         }
-        self.budget.refund(charged);
         Ok((count, any_unexp))
     }
 }
@@ -2017,10 +2132,9 @@ impl<'de> Visitor<'de> for UnlessSeed<'_, '_> {
 struct SuppItemSeed<'a, 'b> {
     budget: &'b Budget,
     entities: &'a [EntitySlot],
-    entity_used: &'a mut [bool],
+    entity_used: &'a mut [bool; MAX_ENTITIES_PER_BUNDLE],
     out: &'a mut Vec<u8>,
     scratch: &'a mut SuppScratch,
-    out_charged: &'a mut usize,
 }
 
 impl<'de> DeserializeSeed<'de> for SuppItemSeed<'_, '_> {
@@ -2055,7 +2169,6 @@ impl<'de> Visitor<'de> for SuppItemSeed<'_, '_> {
                     {
                         mask |= SUPP_DNSTYPE;
                     }
-                    self.scratch.sync_charge::<A::Error>(b)?;
                 }
                 SuppField::Denyallow if !seen_da => {
                     seen_da = true;
@@ -2063,7 +2176,6 @@ impl<'de> Visitor<'de> for SuppItemSeed<'_, '_> {
                         budget: b,
                         out: &mut self.scratch.denyallow,
                     })?;
-                    self.scratch.sync_charge::<A::Error>(b)?;
                 }
                 SuppField::DenyallowEntities if !seen_ent => {
                     seen_ent = true;
@@ -2075,7 +2187,6 @@ impl<'de> Visitor<'de> for SuppItemSeed<'_, '_> {
                     })?;
                     self.scratch.entities_count = count;
                     unexp = u;
-                    self.scratch.sync_charge::<A::Error>(b)?;
                 }
                 SuppField::Other => {
                     let _ = map.next_value::<de::IgnoredAny>()?;
@@ -2094,7 +2205,7 @@ impl<'de> Visitor<'de> for SuppItemSeed<'_, '_> {
             .saturating_add(self.scratch.dnstype_rest.len().saturating_mul(2))
             .saturating_add(self.scratch.denyallow.bytes.len())
             .saturating_add(self.scratch.entities_bytes.len());
-        grow_scratch::<u8, A::Error>(self.out, need, b, self.out_charged)?;
+        reserve_charged(self.out, need, b)?;
         self.out.push(mask);
         if mask & SUPP_DNSTYPE != 0 {
             put_varint(self.out, self.scratch.dnstype_perm.len());

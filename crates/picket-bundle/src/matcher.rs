@@ -770,19 +770,14 @@ impl Bundle {
         &self.layer
     }
 
-    /// The bytes the layer holds, each shared file once: what the config swap gives back, so a
-    /// steady state leaves it out (#153 §5.2).
+    /// The bytes only the layer holds: what the config swap gives back, so a steady state leaves
+    /// it out (#153 §5.2).
     pub fn layer_bytes(&self) -> usize {
-        let mut seen: Vec<*const ()> = Vec::new();
-        self.layer.iter().fold(0usize, |n, o| {
-            let (id, bytes) = o.allocation();
-            if seen.contains(&id) {
-                n
-            } else {
-                seen.push(id);
-                n.saturating_add(bytes)
-            }
-        })
+        if self.layer.is_empty() {
+            return 0;
+        }
+        self.memory_usage()
+            .saturating_sub(self.without_overrides().memory_usage())
     }
 
     /// The bundle with `parts` added to its layer (#153 §3.2, phase 1): `L = L_existing ∪ parts`,
@@ -1171,8 +1166,7 @@ impl Bundle {
             self.patterns.patterns.memory_usage(),
         );
         for o in self.layer.iter() {
-            let (id, bytes) = o.allocation();
-            seen.insert(id, bytes);
+            o.allocations(seen);
         }
         if let Some(p) = &self.previous {
             p.allocations(seen);
@@ -1185,7 +1179,7 @@ impl Bundle {
             .chain(std::iter::once(&self.patterns.rich))
             .chain(self.head_rich.iter())
         {
-            seen.insert(Arc::as_ptr(r).cast(), r.memory_usage());
+            r.allocations(seen);
         }
     }
 

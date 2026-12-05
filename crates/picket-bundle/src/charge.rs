@@ -71,13 +71,6 @@ impl Budget {
     pub fn limit(&self) -> usize {
         self.limit
     }
-
-    /// Records a transient peak (such as a `shrink_to_fit` copy) without changing `used`.
-    pub fn note_peak(&self, bytes: usize) {
-        if bytes > self.peak.get() {
-            self.peak.set(bytes);
-        }
-    }
 }
 
 /// The capacity std's `Vec` ends with after `n` pushes from empty with no size hint (doubling from

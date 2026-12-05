@@ -53,11 +53,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use picket_rules::Flags;
-use picket_rules::entity::{EntityTable, list_memory_usage};
-use picket_rules::mem::{string_bytes, vec_bytes};
+use picket_rules::entity::{EntityTable, MAX_ENTITIES_PER_BUNDLE, trie_memory_usage};
+use picket_rules::mem::{alloc_bytes, vec_bytes};
 use picket_rules::modifiers::{NameSemantics, QueryCtx};
 use picket_rules::order::MatchOrder;
-use picket_rules::psl::PublicSuffixList;
+use picket_rules::psl::PublicSuffixTrie;
 use picket_rules::rewrite::DnsRewrite;
 use picket_rules::rule::RichRule;
 use serde::Serialize;
@@ -88,6 +88,16 @@ pub const MAX_SET_LEN: usize = 65_536;
 pub const MAX_SET_ELEMENTS: usize = 1024 * 1024;
 /// Longest suffix rule an entity may carry: a name of at most 253 bytes with its `*.` or `!`.
 pub const MAX_SUFFIX_RULE: usize = 256;
+
+/// Heap bytes of an `Arc<str>` allocation (16-byte refcount header + UTF-8 bytes, glibc rounded).
+pub(super) fn arc_str_bytes(s: &str) -> usize {
+    alloc_bytes(16usize.saturating_add(s.len()))
+}
+
+/// Heap bytes of the `Arc<RichSegment>` outer allocation (16-byte refcount header + `RichSegment`).
+pub(super) fn rich_arc_shell() -> usize {
+    alloc_bytes(16usize.saturating_add(std::mem::size_of::<RichSegment>()))
+}
 
 /// Why a `rich.json` is refused.
 #[derive(Debug, thiserror::Error)]
@@ -314,9 +324,10 @@ impl RichBuilder {
         if b.len() > MAX_RICH_BYTES {
             return Err(RichError::TooLarge);
         }
-        // Parsed as the reader parses it, under the same budget, so a segment whose parsed form
-        // the edge would refuse is never written (review round 2, CR1).
-        let _ = parse::load(&b, MAX_RICH_MEMORY, None, false)?;
+        // Parsed with retained rules under the same budget so any segment the writer accepts can
+        // both load on the edge and seed the next incremental `RichBuilder::from_previous` build
+        // within `MAX_RICH_MEMORY` (review round 2, CR1).
+        let _ = parse::load(&b, MAX_RICH_MEMORY, None, true)?;
         Ok(b)
     }
 }
@@ -460,23 +471,21 @@ impl fmt::Debug for RichRuleRef<'_> {
     }
 }
 
-/// A loaded `rich.json` stored in flat arenas.
+/// A loaded `rich.json` stored in flat arenas (64 bytes inline so `Arc<RichSegment>` stays
+/// compact even on 1-rule segments).
 #[derive(Debug, Default)]
 pub struct RichSegment {
-    rule_count: usize,
-    /// Byte end offset of rule `i` in `rule_data`, for `0..rule_count - 1` (rule 0 starts at 0;
-    /// the last rule ends at `rule_data.len()`). Empty for 0 or 1 rules.
-    rule_offsets: Vec<u32>,
-    rule_data: Vec<u8>,
-    set_count: usize,
-    /// Element end offset of set `i` in `set_elems`, for `0..set_count - 1` (set 0 starts at 0;
-    /// the last set ends at `set_elems.len()`). Empty for 0 or 1 sets.
-    set_ends: Vec<u32>,
-    set_elems: Vec<u32>,
-    entities: Vec<EntitySlot>,
-    unlinked: usize,
-    memory: usize,
+    rule_count: u32,
+    set_count: u32,
+    unlinked: u32,
+    memory: u32,
+    /// Packed `u32` index: `[rule_offsets (rule_count - 1) | set_ends (set_count - 1) | set_elems]`.
+    index: Box<[u32]>,
+    rule_data: Box<[u8]>,
+    entities: Box<[EntitySlot]>,
 }
+
+const _: () = assert!(std::mem::size_of::<RichSegment>() <= 64);
 
 impl RichSegment {
     /// An empty segment (a bundle without rich rules).
@@ -516,25 +525,71 @@ impl RichSegment {
     /// hints (`alloc::rich_cost` and `overrides_entry`).
     pub fn measure_cost(data: &[u8]) -> Result<(usize, usize), RichError> {
         let out = parse::load(data, MAX_RICH_MEMORY, None, false)?;
-        Ok((out.segment.memory, out.peak_memory))
+        Ok((out.segment.memory_usage(), out.peak_memory))
+    }
+
+    fn rule_offsets_slice(&self) -> &[u32] {
+        let len = usize::try_from(self.rule_count.saturating_sub(1)).unwrap_or(0);
+        self.index.get(..len).unwrap_or(&[])
+    }
+
+    fn set_ends_slice(&self) -> &[u32] {
+        let off = usize::try_from(self.rule_count.saturating_sub(1)).unwrap_or(0);
+        let len = usize::try_from(self.set_count.saturating_sub(1)).unwrap_or(0);
+        self.index.get(off..off.saturating_add(len)).unwrap_or(&[])
+    }
+
+    fn set_elems_slice(&self) -> &[u32] {
+        let off = usize::try_from(self.rule_count.saturating_sub(1))
+            .unwrap_or(0)
+            .saturating_add(usize::try_from(self.set_count.saturating_sub(1)).unwrap_or(0));
+        self.index.get(off..).unwrap_or(&[])
+    }
+
+    /// Bytes owned exclusively by this segment (its `Arc` shell, flat index, rule arena and
+    /// entity slot array), excluding shared `Arc<str>` prefixes and `Arc<PublicSuffixTrie>`s.
+    fn own_memory_usage(&self) -> usize {
+        if self.rule_count == 0 && self.set_count == 0 && self.entities.is_empty() {
+            return 0;
+        }
+        rich_arc_shell()
+            .saturating_add(vec_bytes::<u32>(self.index.len()))
+            .saturating_add(vec_bytes::<u8>(self.rule_data.len()))
+            .saturating_add(vec_bytes::<EntitySlot>(self.entities.len()))
     }
 
     pub(super) fn compute_memory(&self) -> usize {
-        let mut total = vec_bytes::<u32>(self.rule_offsets.capacity())
-            .saturating_add(vec_bytes::<u8>(self.rule_data.capacity()))
-            .saturating_add(vec_bytes::<u32>(self.set_ends.capacity()))
-            .saturating_add(vec_bytes::<u32>(self.set_elems.capacity()))
-            .saturating_add(vec_bytes::<EntitySlot>(self.entities.capacity()));
-        let mut seen: SmallVec<[*const PublicSuffixList; 8]> = SmallVec::new();
+        let mut total = self.own_memory_usage();
+        let mut seen_prefix: SmallVec<[*const u8; MAX_ENTITIES_PER_BUNDLE]> = SmallVec::new();
+        let mut seen_trie: SmallVec<[*const PublicSuffixTrie; MAX_ENTITIES_PER_BUNDLE]> = SmallVec::new();
         for e in &self.entities {
-            total = total.saturating_add(string_bytes(&e.prefix, e.prefix.capacity()));
-            let ptr = Arc::as_ptr(&e.list);
-            if !seen.contains(&ptr) {
-                seen.push(ptr);
-                total = total.saturating_add(list_memory_usage(&e.list));
+            let p_ptr = e.prefix.as_ptr();
+            if !seen_prefix.contains(&p_ptr) {
+                seen_prefix.push(p_ptr);
+                total = total.saturating_add(arc_str_bytes(&e.prefix));
+            }
+            let t_ptr = Arc::as_ptr(&e.list);
+            if !seen_trie.contains(&t_ptr) {
+                seen_trie.push(t_ptr);
+                total = total.saturating_add(trie_memory_usage(&e.list));
             }
         }
         total
+    }
+
+    /// Adds this segment's own allocation plus each shared entity prefix and trie allocation to
+    /// `seen` by pointer address so shared entity tries across bundles, overrides and staged
+    /// revisions count once in [`crate::matcher::Bundle::memory_of`].
+    pub fn allocations(&self, seen: &mut HashMap<*const (), usize>) {
+        let own = self.own_memory_usage();
+        if own == 0 {
+            return;
+        }
+        seen.insert(std::ptr::from_ref(self).cast(), own);
+        for e in &self.entities {
+            seen.insert(e.prefix.as_ptr().cast(), arc_str_bytes(&e.prefix));
+            seen.insert(Arc::as_ptr(&e.list).cast(), trie_memory_usage(&e.list));
+        }
     }
 
     /// The rules of set `idx` (empty for an unknown set; parts check their indices against
@@ -543,40 +598,45 @@ impl RichSegment {
         let Ok(i) = usize::try_from(idx) else {
             return &[];
         };
-        if i >= self.set_count {
+        let sc = self.set_count();
+        if i >= sc {
             return &[];
         }
+        let ends = self.set_ends_slice();
+        let elems = self.set_elems_slice();
         let start = if i == 0 {
             0usize
         } else {
-            usize::try_from(self.set_ends.get(i.saturating_sub(1)).copied().unwrap_or(0)).unwrap_or(0)
+            usize::try_from(ends.get(i.saturating_sub(1)).copied().unwrap_or(0)).unwrap_or(0)
         };
-        let end = if i.saturating_add(1) < self.set_count {
-            usize::try_from(self.set_ends.get(i).copied().unwrap_or(0)).unwrap_or(self.set_elems.len())
+        let end = if i.saturating_add(1) < sc {
+            usize::try_from(ends.get(i).copied().unwrap_or(0)).unwrap_or(elems.len())
         } else {
-            self.set_elems.len()
+            elems.len()
         };
-        self.set_elems.get(start..end).unwrap_or(&[])
+        elems.get(start..end).unwrap_or(&[])
     }
 
     /// True when `idx` names a set.
     pub fn has_set(&self, idx: u32) -> bool {
-        usize::try_from(idx).is_ok_and(|i| i < self.set_count)
+        usize::try_from(idx).is_ok_and(|i| i < self.set_count())
     }
 
     /// Rule `idx` as a zero-allocation borrowed view into the flat arena.
     pub fn rule(&self, idx: u32) -> Option<RichRuleRef<'_>> {
         let i = usize::try_from(idx).ok()?;
-        if i >= self.rule_count {
+        let rc = self.rule_count();
+        if i >= rc {
             return None;
         }
+        let offsets = self.rule_offsets_slice();
         let start = if i == 0 {
             0usize
         } else {
-            usize::try_from(self.rule_offsets.get(i.saturating_sub(1)).copied().unwrap_or(0)).ok()?
+            usize::try_from(offsets.get(i.saturating_sub(1)).copied().unwrap_or(0)).ok()?
         };
-        let end = if i.saturating_add(1) < self.rule_count {
-            usize::try_from(self.rule_offsets.get(i).copied().unwrap_or(0)).ok()?
+        let end = if i.saturating_add(1) < rc {
+            usize::try_from(offsets.get(i).copied().unwrap_or(0)).ok()?
         } else {
             self.rule_data.len()
         };
@@ -589,23 +649,23 @@ impl RichSegment {
 
     /// Rules naming an entity the table doesn't carry (they fail safe).
     pub fn unlinked(&self) -> usize {
-        self.unlinked
+        usize::try_from(self.unlinked).unwrap_or(0)
     }
 
     /// Rules held.
     pub fn rule_count(&self) -> usize {
-        self.rule_count
+        usize::try_from(self.rule_count).unwrap_or(0)
     }
 
     /// Sets held.
     pub fn set_count(&self) -> usize {
-        self.set_count
+        usize::try_from(self.set_count).unwrap_or(0)
     }
 
-    /// Bytes held by the parsed segment: every allocation of its flat arenas and linked entity
-    /// tries, each shared trie counted once (see the module docs).
+    /// Bytes held by the parsed segment: its `Arc` shell, flat arenas, entity prefixes and linked
+    /// entity tries, each shared trie counted once (see the module docs).
     pub fn memory_usage(&self) -> usize {
-        self.memory
+        usize::try_from(self.memory).unwrap_or(0)
     }
 }
 
@@ -676,7 +736,7 @@ mod tests {
         let seg = RichSegment::from_bytes(doc).unwrap();
         assert_eq!(seg.unlinked(), 0);
         assert_eq!(seg.entities.len(), 1);
-        assert_eq!(seg.entities[0].prefix, "used");
+        assert_eq!(&*seg.entities[0].prefix, "used");
         let r = seg.rule(0).unwrap();
         assert!(!r.has_unexpanded_entity());
         let ctx = QueryCtx {
