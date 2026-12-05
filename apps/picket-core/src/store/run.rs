@@ -418,25 +418,32 @@ impl Collapse {
         )
     }
 
-    /// True when streaming directly into `Join` will not raise peak scratch above materializing
-    /// `staged-*.tmp` first. Always true for an empty head or when no sort run spilled to disk;
-    /// on non-empty replacements with spilled runs, falls back to materialized collapse when high
-    /// duplication or a much larger existing head could keep excess sort bytes alive alongside
-    /// close records.
+    /// True when streaming directly into `Join` is bounded at or below the materialized collapse
+    /// path's peak scratch for any duplicate distribution:
+    ///
+    /// - Empty head (`existing_head_bytes == 0`): `Join` writes no close records, so streaming
+    ///   walks the same sort runs as `Collapse` while writing compact `changed-*.tmp` records
+    ///   directly without materializing `staged-*.tmp`.
+    /// - At most one spilled run (`spilled_runs() <= 1`): because [`Stage`] deduplicates inside
+    ///   each sort buffer before spilling (keeping the oldest `seq`), a single spilled run holds
+    ///   only distinct surviving identities whose on-disk size never exceeds the collapsed
+    ///   `staged-*.tmp` spool even when the existing head is arbitrarily large.
+    ///
+    /// Multi-run spills (`spilled_runs() >= 2`) over a non-empty head fall back to materialized
+    /// collapse so cross-run duplicates are collapsed and sort runs are unlinked before `Join`
+    /// writes close records for the existing head.
     pub fn should_stream_for_head(&self, existing_head_bytes: u64) -> bool {
-        if existing_head_bytes == 0 {
-            return true;
-        }
-        let Phase::Collapse { sorted, .. } = &self.phase else {
+        let Phase::Collapse {
+            sorted,
+            cur: None,
+            out: None,
+            by_raw: None,
+            dates: None,
+        } = &self.phase
+        else {
             return false;
         };
-        if sorted.spilled_runs() == 0 {
-            return true;
-        }
-        if sorted.in_buf_dups().saturating_mul(4) >= self.pushed {
-            return false;
-        }
-        existing_head_bytes <= sorted.spilled_bytes().saturating_mul(2)
+        existing_head_bytes == 0 || sorted.spilled_runs() <= 1
     }
 
     /// Turns an unstarted, dateless collapse into a streaming iterator for [`Join::start_streaming`],
@@ -2970,12 +2977,27 @@ mod tests {
         assert_eq!(seen, vec![2_000_000, 2_000_000]);
     }
 
+    fn adblock_host(name: &str, now: i64) -> Staged {
+        let raw = format!("||{name}^");
+        let value_json = format!("{{\"pattern\":\"{raw}\"}}");
+        let mut s = entry(
+            RuleType::Dns,
+            Kind::Name,
+            &reverse_dotted(name),
+            3,
+            &value_json,
+            now,
+        );
+        s.raw = raw;
+        s
+    }
+
     fn shuffled_z_staged(unique: u64, reps: u64, at: i64) -> Vec<Staged> {
         let mut rng = Rng(0x5eed_cafe);
         let mut out = Vec::with_capacity(usize::try_from(unique * reps).unwrap_or(0));
         for rep in 0..reps {
             for i in 0..unique {
-                let mut s = host(&format!("z{i:05}.example"), at - i64::try_from(rep).unwrap());
+                let mut s = adblock_host(&format!("z{i:05}.example"), at - i64::try_from(rep).unwrap());
                 s.line_no = Some(rep * unique + i + 1);
                 out.push(s);
             }
@@ -3014,46 +3036,76 @@ mod tests {
         }
     }
 
+    fn repeated_passes_z_staged(unique: u64, passes: u64, at: i64) -> Vec<Staged> {
+        let mut out = Vec::with_capacity(usize::try_from(unique * passes).unwrap_or(0));
+        for pass in 0..passes {
+            for i in 0..unique {
+                let mut s = adblock_host(&format!("z{i:05}.example"), at - i64::try_from(pass).unwrap());
+                s.line_no = Some(pass * unique + i + 1);
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    #[derive(Clone, Copy)]
+    enum StreamChoice {
+        Materialize,
+        Gated,
+        ForceStream,
+    }
+
     fn run_replacement_ingest(
         seed_a: &[Staged],
         z_lines: &[Staged],
+        budget: usize,
         r1: RunRef,
         r2: RunRef,
-        allow_stream: bool,
-    ) -> (u64, bool, Vec<Rec>) {
+        choice: StreamChoice,
+    ) -> (u64, bool, usize, Vec<Rec>) {
         let mut store = Store::new();
         let mut rng = Rng(99);
         let staging = Path::new("/d/staging");
 
-        // 1. Seed initial `a*.example` head.
-        let mut s1 = Stage::with_budget(&store.fs, staging, 128 * 1024);
-        for s in seed_a {
-            s1.push(s).unwrap();
+        // 1. Seed initial `a*.example` head when non-empty.
+        if !seed_a.is_empty() {
+            let mut s1 = Stage::with_budget(&store.fs, staging, 128 * 1024);
+            for s in seed_a {
+                s1.push(s).unwrap();
+            }
+            let set1 = drain_collapse(s1.finish().unwrap());
+            let j1 = Join::start(
+                &store.fs,
+                staging,
+                store.view.clone(),
+                Some(&set1),
+                full_replace_plan(r1),
+            )
+            .unwrap();
+            let d1 = drain_join(j1);
+            drop(set1);
+            store.publish(d1, r1, &mut rng);
         }
-        let set1 = drain_collapse(s1.finish().unwrap());
-        let j1 = Join::start(
-            &store.fs,
-            staging,
-            store.view.clone(),
-            Some(&set1),
-            full_replace_plan(r1),
-        )
-        .unwrap();
-        let d1 = drain_join(j1);
-        drop(set1);
-        store.publish(d1, r1, &mut rng);
 
         // 2. Measure peak allocated bytes across full replacement ingest (Stage + Collapse/Stream + Join + publish).
         let baseline = store.mem.used_bytes();
         store.mem.reset_peak();
-        let mut s2 = Stage::with_budget(&store.fs, staging, 128 * 1024);
+        let mut s2 = Stage::with_budget(&store.fs, staging, budget);
         for s in z_lines {
             s2.push(s).unwrap();
         }
         let head_bytes: u64 = store.view.segs.iter().map(|s| s.meta().bytes).sum();
         let collapse = s2.finish().unwrap();
+        let spilled_runs = match &collapse.phase {
+            Phase::Collapse { sorted, .. } => sorted.spilled_runs(),
+            _ => 0,
+        };
         let plan = full_replace_plan(r2);
-        let streamed = allow_stream && collapse.should_stream_for_head(head_bytes);
+        let streamed = match choice {
+            StreamChoice::Materialize => false,
+            StreamChoice::Gated => collapse.should_stream_for_head(head_bytes),
+            StreamChoice::ForceStream => true,
+        };
         let (staged_set, j2) = if streamed {
             let stream = collapse.try_into_stream().ok().unwrap();
             let join = Join::start_streaming(&store.fs, staging, store.view.clone(), stream, plan).unwrap();
@@ -3067,15 +3119,11 @@ mod tests {
         drop(staged_set);
         store.publish(d2, r2, &mut rng);
         let peak_delta = store.mem.peak_bytes().saturating_sub(baseline);
-        (peak_delta, streamed, store.records())
+        (peak_delta, streamed, spilled_runs, store.records())
     }
 
     #[test]
     fn replacement_ingest_peak_scratch_never_exceeds_materialized_path() {
-        // Large `a*.example` listing replaced by a shuffled `z*.example` listing across multiple
-        // spilled sort runs: verify full-ingest peak bytes (including segment write) on both a
-        // 0-dup replacement (streams) and a 5x duplicate-heavy replacement (falls back to
-        // materialized collapse) never exceed the materialized Collapse + Join path.
         let r1 = RunRef {
             id: 1,
             at: 10_000_000,
@@ -3085,26 +3133,122 @@ mod tests {
             at: 20_000_000,
         };
         let seed_a: Vec<Staged> = (0..6_000u64)
-            .map(|i| host(&format!("a{i:05}.example"), r1.at))
+            .map(|i| adblock_host(&format!("a{i:05}.example"), r1.at))
             .collect();
 
-        for (label, z_lines, expect_stream) in [
-            ("zero-dup", shuffled_z_staged(6_000, 1, r2.at), true),
-            ("dup-heavy-5x", shuffled_z_staged(1_200, 5, r2.at), false),
-        ] {
-            let (mat_peak, mat_streamed, mat_recs) = run_replacement_ingest(&seed_a, &z_lines, r1, r2, false);
-            let (gated_peak, gated_streamed, gated_recs) =
-                run_replacement_ingest(&seed_a, &z_lines, r1, r2, true);
-            assert!(!mat_streamed);
-            assert_eq!(
-                gated_streamed, expect_stream,
-                "{label}: unexpected streaming gate choice"
+        // 1. Empty head with multi-run cross-run-only duplicates streams safely (`<= materialized`).
+        // 2. Large `a*` head with a single spilled run (plus tail duplicates) streams safely.
+        // 3. Large `a*` head with multi-run cross-run-only duplicates (`in_buf_dups == 0`) and
+        //    shuffled multi-run duplicates fall back to materialized collapse so sort runs do not
+        //    overlap with close records.
+        struct ReplacementCase<'a> {
+            label: &'a str,
+            head: &'a [Staged],
+            z_lines: Vec<Staged>,
+            budget: usize,
+            min_runs: usize,
+            max_runs: usize,
+            expect_stream: bool,
+        }
+
+        let cross_run_dups = repeated_passes_z_staged(2_500, 4, r2.at);
+        let cases = [
+            ReplacementCase {
+                label: "empty-head-cross-run-dups",
+                head: &[],
+                z_lines: cross_run_dups.clone(),
+                budget: 128 * 1024,
+                min_runs: 2,
+                max_runs: usize::MAX,
+                expect_stream: true,
+            },
+            ReplacementCase {
+                label: "single-spill-large-head",
+                head: &seed_a,
+                z_lines: repeated_passes_z_staged(1_200, 2, r2.at),
+                budget: 200 * 1024,
+                min_runs: 1,
+                max_runs: 1,
+                expect_stream: true,
+            },
+            ReplacementCase {
+                label: "cross-run-dups-large-head",
+                head: &seed_a,
+                z_lines: cross_run_dups.clone(),
+                budget: 128 * 1024,
+                min_runs: 2,
+                max_runs: usize::MAX,
+                expect_stream: false,
+            },
+            ReplacementCase {
+                label: "shuffled-5x-large-head",
+                head: &seed_a,
+                z_lines: shuffled_z_staged(1_200, 5, r2.at),
+                budget: 128 * 1024,
+                min_runs: 2,
+                max_runs: usize::MAX,
+                expect_stream: false,
+            },
+        ];
+        for case in cases {
+            let (mat_peak, mat_streamed, mat_runs, mat_recs) = run_replacement_ingest(
+                case.head,
+                &case.z_lines,
+                case.budget,
+                r1,
+                r2,
+                StreamChoice::Materialize,
             );
-            assert_eq!(mat_recs, gated_recs, "{label}: committed records must match");
+            let (gated_peak, gated_streamed, gated_runs, gated_recs) =
+                run_replacement_ingest(case.head, &case.z_lines, case.budget, r1, r2, StreamChoice::Gated);
+            assert!(!mat_streamed);
+            assert_eq!(mat_runs, gated_runs);
+            assert!(
+                (case.min_runs..=case.max_runs).contains(&gated_runs),
+                "{}: expected spilled runs in {}..={}, got {gated_runs}",
+                case.label,
+                case.min_runs,
+                case.max_runs
+            );
+            assert_eq!(
+                gated_streamed, case.expect_stream,
+                "{}: unexpected streaming gate choice",
+                case.label
+            );
+            assert_eq!(
+                mat_recs, gated_recs,
+                "{}: committed records must match",
+                case.label
+            );
             assert!(
                 gated_peak <= mat_peak,
-                "{label}: gated streaming peak ({gated_peak}) exceeded materialized peak ({mat_peak})"
+                "{}: gated streaming peak ({gated_peak}) exceeded materialized peak ({mat_peak})",
+                case.label
             );
         }
+
+        // Verify the cross-run-only duplicate case genuinely reproduces the streaming peak overrun
+        // that `should_stream_for_head` avoids.
+        let (mat_peak, _, _, _) = run_replacement_ingest(
+            &seed_a,
+            &cross_run_dups,
+            128 * 1024,
+            r1,
+            r2,
+            StreamChoice::Materialize,
+        );
+        let (forced_peak, forced_streamed, _, _) = run_replacement_ingest(
+            &seed_a,
+            &cross_run_dups,
+            128 * 1024,
+            r1,
+            r2,
+            StreamChoice::ForceStream,
+        );
+        assert!(forced_streamed);
+        assert!(
+            forced_peak > mat_peak,
+            "expected forced streaming ({forced_peak}) on cross-run-only dups to exceed materialized ({mat_peak})"
+        );
     }
 }

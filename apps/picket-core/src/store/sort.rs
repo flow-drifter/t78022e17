@@ -233,7 +233,6 @@ pub struct Sorter {
     slots: Vec<(usize, usize)>,
     runs: Vec<Spool>,
     pushed: u64,
-    in_buf_dups: u64,
 }
 
 impl Sorter {
@@ -252,7 +251,6 @@ impl Sorter {
             slots: Vec::new(),
             runs: Vec::new(),
             pushed: 0,
-            in_buf_dups: 0,
         }
     }
 
@@ -311,14 +309,12 @@ impl Sorter {
         Ok(())
     }
 
-    fn write_deduped_buffer(&mut self, w: &mut SpoolWriter, merge: MergeDup) -> Result<()> {
+    fn write_deduped_buffer(&self, w: &mut SpoolWriter, merge: MergeDup) -> Result<()> {
         let mut cur: Option<Vec<u8>> = None;
         for &(at, len) in &self.slots {
             let rec = &self.arena[at..at + len];
             if let Some(prev) = cur.as_mut() {
-                if merge(prev, rec) {
-                    self.in_buf_dups += 1;
-                } else {
+                if !merge(prev, rec) {
                     w.push(prev)?;
                     prev.clear();
                     prev.extend_from_slice(rec);
@@ -350,7 +346,6 @@ impl Sorter {
             runs: std::collections::VecDeque::from(self.runs),
             next_round: Vec::new(),
             pushed: self.pushed,
-            in_buf_dups: self.in_buf_dups,
             active: None,
             failed: false,
             done: false,
@@ -388,7 +383,6 @@ pub struct SorterMerge {
     runs: std::collections::VecDeque<Spool>,
     next_round: Vec<Spool>,
     pushed: u64,
-    in_buf_dups: u64,
     /// Wrapped in `Mutex` solely so `SorterMerge: Sync` (for `&Ctx` across `.await`); accessed
     /// lock-free via `into_inner` under `&mut self`.
     active: Option<std::sync::Mutex<ActiveMerge>>,
@@ -423,7 +417,6 @@ impl SorterMerge {
             readers,
             all_runs,
             self.pushed,
-            self.in_buf_dups,
         )
     }
 
@@ -441,7 +434,7 @@ impl SorterMerge {
             total = total.saturating_add(run.records());
             readers.push(run.reader()?);
         }
-        let merged = Sorted::from_parts(self.cmp, Vec::new(), Vec::new(), readers, batch, total, 0)?;
+        let merged = Sorted::from_parts(self.cmp, Vec::new(), Vec::new(), readers, batch, total)?;
         let path = self.dir.join(temp_name(&self.tag));
         let writer = SpoolWriter::create(&self.fs, path, self.compress)?;
         self.active = Some(std::sync::Mutex::new(ActiveMerge { merged, writer }));
@@ -534,8 +527,6 @@ pub struct Sorted {
     cur: Vec<u8>,
     total: u64,
     spilled_runs: usize,
-    spilled_bytes: u64,
-    in_buf_dups: u64,
 }
 
 impl Sorted {
@@ -546,10 +537,8 @@ impl Sorted {
         readers: Vec<SpoolReader>,
         runs: Vec<Spool>,
         total: u64,
-        in_buf_dups: u64,
     ) -> Result<Sorted> {
         let spilled_runs = runs.len();
-        let spilled_bytes: u64 = runs.iter().map(Spool::bytes).sum();
         let ways = readers.len() + usize::from(!slots.is_empty());
         let mut s = Sorted {
             cmp,
@@ -564,8 +553,6 @@ impl Sorted {
             cur: Vec::new(),
             total,
             spilled_runs,
-            spilled_bytes,
-            in_buf_dups,
         };
         for way in 0..ways {
             if s.refill(way)? {
@@ -585,16 +572,6 @@ impl Sorted {
     /// Number of spilled run files created before merging.
     pub fn spilled_runs(&self) -> usize {
         self.spilled_runs
-    }
-
-    /// Initial total bytes of spilled run files before merging.
-    pub fn spilled_bytes(&self) -> u64 {
-        self.spilled_bytes
-    }
-
-    /// Duplicates collapsed inside sort buffers before spilling.
-    pub fn in_buf_dups(&self) -> u64 {
-        self.in_buf_dups
     }
 
     /// Loads way `way`'s next record into its head; false at its end.
