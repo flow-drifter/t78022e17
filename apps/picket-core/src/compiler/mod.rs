@@ -172,8 +172,8 @@ pub struct Compiler {
     dry_runs_paused: std::sync::atomic::AtomicBool,
     /// Per bundle, the lock one tiering dry-run step holds ([`tier::DryRunJob`]).
     dry_run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Awaited inside the next build's commit, right before its write (tests: a config restore
-    /// that commits after the build's step checked the restore generation, core.md §2).
+    /// Awaited inside the next build's commit, right before its write (tests: a bundle deleted
+    /// after the build's step read it).
     commit_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// Awaited by the next [`tier::submit_dry_runs`] right before it registers a due proposal
     /// (tests: a pause set while it is suspended there).

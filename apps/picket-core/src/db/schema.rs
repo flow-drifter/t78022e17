@@ -1096,7 +1096,7 @@ CREATE TABLE lookup_verdicts (
 ) STRICT, WITHOUT ROWID;
 
 -- id: AUTOINCREMENT, never reused, so a Block check that began before its Block was deleted (a
--- flush, a restore) can never mark or alert for another one that took its id.
+-- flush) can never mark or alert for another one that took its id.
 CREATE TABLE lookup_blocks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     provider_id TEXT NOT NULL,

@@ -152,7 +152,8 @@ fn plain_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('.')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn lower_hex(s: &str, len: usize) -> bool {
@@ -160,7 +161,11 @@ fn lower_hex(s: &str, len: usize) -> bool {
 }
 
 fn dir_number(s: &str) -> Option<u64> {
-    if s.is_empty() || s.len() > 19 || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+    if s.is_empty()
+        || s.len() > 19
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
         return None;
     }
     s.parse().ok()
@@ -179,12 +184,16 @@ pub fn classify(rel: &str) -> Option<Kind> {
             Some(Kind::Blob((*name).to_string()))
         }
         ["blobs", xx, name]
-            if name.strip_suffix(".gz").is_some_and(|b| lower_hex(b, 64) && b.starts_with(xx))
+            if name
+                .strip_suffix(".gz")
+                .is_some_and(|b| lower_hex(b, 64) && b.starts_with(xx))
                 && lower_hex(xx, 2) =>
         {
             Some(Kind::BlobGz(name.trim_end_matches(".gz").to_string()))
         }
-        ["feeds", dir, file] if plain_name(file) => dir_number(dir).map(|d| Kind::Segment(d, (*file).to_string())),
+        ["feeds", dir, file] if plain_name(file) => {
+            dir_number(dir).map(|d| Kind::Segment(d, (*file).to_string()))
+        }
         ["bundles", dir, file] if plain_name(file) => {
             dir_number(dir).map(|d| Kind::KeySetFile(d, (*file).to_string()))
         }
@@ -245,7 +254,10 @@ impl TarStream {
         let body = serde_json::to_vec_pretty(manifest)?;
         let pad = padding(body.len() as u64);
         let mut queue = std::collections::VecDeque::new();
-        queue.push_back(Piece::Bytes(io::Cursor::new(header(MANIFEST, body.len() as u64)?)));
+        queue.push_back(Piece::Bytes(io::Cursor::new(header(
+            MANIFEST,
+            body.len() as u64,
+        )?)));
         queue.push_back(Piece::Bytes(io::Cursor::new(body)));
         queue.push_back(Piece::Zeros(pad));
         Ok(Self {
@@ -275,8 +287,10 @@ impl TarStream {
                 s.size
             )));
         }
-        self.queue
-            .push_back(Piece::Bytes(io::Cursor::new(header(&format!("{DATA}/{}", s.rel), s.size)?)));
+        self.queue.push_back(Piece::Bytes(io::Cursor::new(header(
+            &format!("{DATA}/{}", s.rel),
+            s.size,
+        )?)));
         self.queue.push_back(Piece::File { f, left: s.size });
         self.queue.push_back(Piece::Zeros(padding(s.size)));
         Ok(())
@@ -592,13 +606,18 @@ fn read_entries<R: Read>(
         let size = entry.size();
         let Some(m) = manifest.as_ref() else {
             if name != MANIFEST {
-                return Err(invalid(format!("not a backup: its first entry is {name}, not {MANIFEST}")));
+                return Err(invalid(format!(
+                    "not a backup: its first entry is {name}, not {MANIFEST}"
+                )));
             }
             if size > MAX_MANIFEST {
                 return Err(invalid("the backup's manifest is too large"));
             }
             let mut body = Vec::new();
-            (&mut entry).take(MAX_MANIFEST).read_to_end(&mut body).map_err(io_refusal)?;
+            (&mut entry)
+                .take(MAX_MANIFEST)
+                .read_to_end(&mut body)
+                .map_err(io_refusal)?;
             let m = check_manifest(&body, limits)?;
             // Room for everything it says it holds, before any of it is written.
             room(m.bytes)?;
@@ -614,7 +633,10 @@ fn read_entries<R: Read>(
             .ok_or_else(|| invalid(format!("{name}: not a path a backup holds")))?;
         let kind = classify(rel).ok_or_else(|| invalid(format!("{name}: not a path a backup holds")))?;
         if size > limits.entry {
-            return Err(invalid(format!("{name} is larger than {} MiB", limits.entry >> 20)));
+            return Err(invalid(format!(
+                "{name} is larger than {} MiB",
+                limits.entry >> 20
+            )));
         }
         bytes = bytes.saturating_add(size);
         if bytes > m.bytes {
@@ -656,7 +678,9 @@ fn read_entries<R: Read>(
             if n == 0 {
                 return Err(invalid(format!("{name} is cut off")));
             }
-            let in_body = usize::try_from(body.saturating_sub(at)).unwrap_or(usize::MAX).min(n);
+            let in_body = usize::try_from(body.saturating_sub(at))
+                .unwrap_or(usize::MAX)
+                .min(n);
             hasher.update(&buf[..in_body]);
             trailer.extend_from_slice(&buf[in_body..n]);
             at += n as u64;
@@ -664,7 +688,10 @@ fn read_entries<R: Read>(
                 t.write_all(&buf[..n])
                     .map_err(|e| invalid(format!("{name} isn't gzip: {e}")))?;
                 if t.get_ref().1 > limits.entry {
-                    return Err(invalid(format!("{name} is larger than {} MiB unpacked", limits.entry >> 20)));
+                    return Err(invalid(format!(
+                        "{name} is larger than {} MiB unpacked",
+                        limits.entry >> 20
+                    )));
                 }
             }
             f.write_all(&buf[..n])?;
@@ -673,13 +700,17 @@ fn read_entries<R: Read>(
         f.sync_all()?;
         let (size, blake3) = match text {
             Some(t) => {
-                let HashCount(h, n) = t.finish().map_err(|e| invalid(format!("{name} isn't gzip: {e}")))?;
+                let HashCount(h, n) = t
+                    .finish()
+                    .map_err(|e| invalid(format!("{name} isn't gzip: {e}")))?;
                 (n, *h.finalize().as_bytes())
             }
             None => (size, *hasher.finalize().as_bytes()),
         };
         if self_hashed && trailer.as_slice() != blake3.as_slice() {
-            return Err(invalid(format!("{name} is damaged: it doesn't match its own hash")));
+            return Err(invalid(format!(
+                "{name} is damaged: it doesn't match its own hash"
+            )));
         }
         let u = Unpacked {
             rel: rel.to_string(),
@@ -707,10 +738,12 @@ fn read_entries<R: Read>(
 }
 
 fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
-    let m: Manifest =
-        serde_json::from_slice(body).map_err(|e| invalid(format!("the backup's manifest is unreadable: {e}")))?;
+    let m: Manifest = serde_json::from_slice(body)
+        .map_err(|e| invalid(format!("the backup's manifest is unreadable: {e}")))?;
     if m.format != FORMAT {
-        return Err(invalid("not a picket-core backup (its manifest names another format)"));
+        return Err(invalid(
+            "not a picket-core backup (its manifest names another format)",
+        ));
     }
     if !READS.contains(&m.format_version) {
         return Err(invalid(format!(
@@ -742,7 +775,10 @@ fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
     }
     for f in &m.files {
         if classify(&f.path) != Some(Kind::Listed) {
-            return Err(invalid(format!("the manifest lists {}, which a backup doesn't hold", f.path)));
+            return Err(invalid(format!(
+                "the manifest lists {}, which a backup doesn't hold",
+                f.path
+            )));
         }
     }
     for r in REQUIRED {
@@ -799,11 +835,24 @@ mod tests {
         let b = "ab".to_string() + &"0".repeat(62);
         assert_eq!(classify("core.db"), Some(Kind::Listed));
         assert_eq!(classify(&format!("blobs/ab/{b}")), Some(Kind::Blob(b.clone())));
-        assert_eq!(classify(&format!("blobs/cd/{b}")), None, "the prefix is the hash's");
-        assert_eq!(classify(&format!("blobs/ab/{b}.gz")), Some(Kind::BlobGz(b.clone())));
+        assert_eq!(
+            classify(&format!("blobs/cd/{b}")),
+            None,
+            "the prefix is the hash's"
+        );
+        assert_eq!(
+            classify(&format!("blobs/ab/{b}.gz")),
+            Some(Kind::BlobGz(b.clone()))
+        );
         assert_eq!(classify(&format!("blobs/ab/{b}.zip")), None);
-        assert_eq!(classify("feeds/12/3-b.seg"), Some(Kind::Segment(12, "3-b.seg".into())));
-        assert_eq!(classify("bundles/4/1-b.kv"), Some(Kind::KeySetFile(4, "1-b.kv".into())));
+        assert_eq!(
+            classify("feeds/12/3-b.seg"),
+            Some(Kind::Segment(12, "3-b.seg".into()))
+        );
+        assert_eq!(
+            classify("bundles/4/1-b.kv"),
+            Some(Kind::KeySetFile(4, "1-b.kv".into()))
+        );
         for bad in [
             "../core.db",
             "/core.db",
@@ -898,16 +947,31 @@ mod tests {
         let l = Limits::default();
         assert!(refusal(src.path(), &[("data/core.db", b"db", reg)], &l).contains("first entry"));
         assert!(
-            refusal(src.path(), &[(MANIFEST, &mj, reg), ("data/../escape", b"xx", reg)], &l)
-                .contains("not a path")
+            refusal(
+                src.path(),
+                &[(MANIFEST, &mj, reg), ("data/../escape", b"xx", reg)],
+                &l
+            )
+            .contains("not a path")
         );
         assert!(
-            refusal(src.path(), &[(MANIFEST, &mj, reg), ("data/core.db", b"", tar::EntryType::Symlink)], &l)
-                .contains("only regular files")
+            refusal(
+                src.path(),
+                &[
+                    (MANIFEST, &mj, reg),
+                    ("data/core.db", b"", tar::EntryType::Symlink)
+                ],
+                &l
+            )
+            .contains("only regular files")
         );
         assert!(
-            refusal(src.path(), &[(MANIFEST, &mj, reg), ("data/logs/x", b"xx", reg)], &l)
-                .contains("not a path")
+            refusal(
+                src.path(),
+                &[(MANIFEST, &mj, reg), ("data/logs/x", b"xx", reg)],
+                &l
+            )
+            .contains("not a path")
         );
         let mut two = m.clone();
         two.entries = 2;
@@ -916,20 +980,32 @@ mod tests {
         assert!(
             refusal(
                 src.path(),
-                &[(MANIFEST, &tj, reg), ("data/core.db", b"db", reg), ("data/core.db", b"db", reg)],
+                &[
+                    (MANIFEST, &tj, reg),
+                    ("data/core.db", b"db", reg),
+                    ("data/core.db", b"db", reg)
+                ],
                 &l
             )
             .contains("twice")
         );
         assert!(
-            refusal(src.path(), &[(MANIFEST, &mj, reg), ("data/core.db", b"too long", reg)], &l)
-                .contains("larger than its manifest")
+            refusal(
+                src.path(),
+                &[(MANIFEST, &mj, reg), ("data/core.db", b"too long", reg)],
+                &l
+            )
+            .contains("larger than its manifest")
         );
         // Bounds: per entry, and the manifest's own claims.
         let small = Limits { entry: 1, ..l };
         assert!(
-            refusal(src.path(), &[(MANIFEST, &mj, reg), ("data/core.db", b"db", reg)], &small)
-                .contains("larger than")
+            refusal(
+                src.path(),
+                &[(MANIFEST, &mj, reg), ("data/core.db", b"db", reg)],
+                &small
+            )
+            .contains("larger than")
         );
         let few = Limits { entries: 1, ..l };
         assert!(refusal(src.path(), &[(MANIFEST, &mj, reg)], &few).contains("at most"));
@@ -971,7 +1047,13 @@ mod tests {
         let p = src.path().join("c.tar.zst");
         fs::write(&p, &out[..out.len() / 2]).unwrap();
         assert!(matches!(
-            unpack(&p, &src.path().join("o3"), &Limits::default(), &mut no_room(), &mut |_| Ok(())),
+            unpack(
+                &p,
+                &src.path().join("o3"),
+                &Limits::default(),
+                &mut no_room(),
+                &mut |_| Ok(())
+            ),
             Err(Refusal::Invalid(_))
         ));
     }

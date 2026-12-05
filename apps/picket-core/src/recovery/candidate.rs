@@ -78,10 +78,19 @@ fn validate_in(
         index
             .execute(
                 "INSERT INTO files(rel, kind, dir, name, size, blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![u.rel, kind, dir, name, crate::util::sat_i64(u.size), u.blake3.as_slice()],
+                params![
+                    u.rel,
+                    kind,
+                    dir,
+                    name,
+                    crate::util::sat_i64(u.size),
+                    u.blake3.as_slice()
+                ],
             )
             .map_err(|e| match e {
-                rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
+                rusqlite::Error::SqliteFailure(f, _)
+                    if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
                     invalid(format!("data/{} is in the backup twice", u.rel))
                 }
                 e => Refusal::Other(e.into()),
@@ -107,15 +116,20 @@ fn validate_in(
             None => return Err(invalid(format!("the backup has no data/{}", f.path))),
         }
     }
-    let listed: i64 = index.query_row("SELECT count(*) FROM files WHERE kind = 'listed'", [], |r| r.get(0))?;
+    let listed: i64 = index.query_row("SELECT count(*) FROM files WHERE kind = 'listed'", [], |r| {
+        r.get(0)
+    })?;
     if crate::util::nonneg(listed) != manifest.files.len() as u64 {
         return Err(invalid("the backup holds files its manifest doesn't list"));
     }
 
     // 3. core.db.
     let db = data.join("core.db");
-    let c = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .context("open the backup's core.db")?;
+    let c = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .context("open the backup's core.db")?;
     c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .context("open the backup's core.db defensively")?;
     c.execute_batch("PRAGMA trusted_schema = OFF")
@@ -129,7 +143,10 @@ fn validate_in(
             .map_err(|e| invalid(format!("the backup's core.db is damaged: {e}")))?
     };
     if check != ["ok"] {
-        return Err(invalid(format!("the backup's core.db is damaged: {}", check.join("; "))));
+        return Err(invalid(format!(
+            "the backup's core.db is damaged: {}",
+            check.join("; ")
+        )));
     }
     same_schema(&c)?;
     index_rows(&c, index_path)?;
@@ -139,7 +156,9 @@ fn validate_in(
         serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?)
             .map_err(|e| invalid(format!("the backup's marker is unreadable: {e}")))?;
     if marker.format < 1 || marker.instance_id.is_empty() || marker.instance_id != manifest.instance_id {
-        return Err(invalid("the backup's marker doesn't name the instance its manifest names"));
+        return Err(invalid(
+            "the backup's marker doesn't name the instance its manifest names",
+        ));
     }
     let identity = crate::identity::Identity::load(&data.join(crate::identity::IDENTITY_DIR))
         .map_err(|e| invalid(format!("the backup's identity is unusable: {e:#}")))?;
@@ -214,9 +233,7 @@ fn same_schema(c: &Connection) -> Result<(), Refusal> {
             .collect()
     };
     if objects(c)? != objects(&want)? {
-        return Err(invalid(
-            "the backup's core.db doesn't have this release's schema",
-        ));
+        return Err(invalid("the backup's core.db doesn't have this release's schema"));
     }
     Ok(())
 }
@@ -248,7 +265,9 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
         "SELECT f.rel FROM idx.files f LEFT JOIN blobs b ON b.blake3 = f.name
          WHERE f.kind IN ('blob', 'blob_gz') AND b.blake3 IS NULL LIMIT 1",
     )? {
-        return Err(invalid(format!("the backup holds data/{f}, which its database doesn't name")));
+        return Err(invalid(format!(
+            "the backup holds data/{f}, which its database doesn't name"
+        )));
     }
     if let Some(s) = first(
         "SELECT s.dir || '/' || s.file FROM feed_segments s JOIN feed_store st ON st.dir = s.dir
@@ -265,14 +284,18 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
              SELECT 1 FROM feed_segments s JOIN feed_store st ON st.dir = s.dir
              WHERE s.dir = f.dir AND s.file = f.name AND st.damaged IS NULL) LIMIT 1",
     )? {
-        return Err(invalid(format!("the backup holds data/{f}, which its database doesn't name")));
+        return Err(invalid(format!(
+            "the backup holds data/{f}, which its database doesn't name"
+        )));
     }
     // Key-set files: named in each row's JSON list.
     let mut named = std::collections::HashSet::new();
     {
         let mut st = c.prepare("SELECT dir, files_json FROM bundle_store WHERE damaged IS NULL")?;
         let mut rows = st.query([])?;
-        let mut look = c.prepare("SELECT size, blake3 FROM idx.files WHERE kind = 'key_set_file' AND dir = ?1 AND name = ?2")?;
+        let mut look = c.prepare(
+            "SELECT size, blake3 FROM idx.files WHERE kind = 'key_set_file' AND dir = ?1 AND name = ?2",
+        )?;
         while let Some(r) = rows.next()? {
             let dir: i64 = r.get(0)?;
             let files: Vec<crate::store::keys::FileRow> = serde_json::from_str(&r.get::<_, String>(1)?)
@@ -282,7 +305,8 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
                     .query_row(params![dir, f.file], |r| Ok((r.get(0)?, r.get(1)?)))
                     .ok();
                 match got {
-                    Some((size, b3)) if crate::util::nonneg(size) == f.bytes && hex::encode(&b3) == f.blake3 => {}
+                    Some((size, b3))
+                        if crate::util::nonneg(size) == f.bytes && hex::encode(&b3) == f.blake3 => {}
                     _ => {
                         return Err(invalid(format!(
                             "the backup lacks key-set file bundles/{dir}/{}, or holds another file under its name",
@@ -300,7 +324,9 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
         let key: (i64, String) = (r.get(0)?, r.get(1)?);
         if !named.contains(&key) {
             let rel: String = r.get(2)?;
-            return Err(invalid(format!("the backup holds data/{rel}, which its database doesn't name")));
+            return Err(invalid(format!(
+                "the backup holds data/{rel}, which its database doesn't name"
+            )));
         }
     }
     drop(rows);

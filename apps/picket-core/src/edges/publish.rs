@@ -718,7 +718,7 @@ impl Publisher {
                 },
             };
             if let Some(p) = current.filter(|p| p.id == cand.manifest_id) {
-                // The same manifest; what it lacks may be known better now (a restored one).
+                // The same manifest; what it lacks may be known better now (one read back at start).
                 let r = &cand.r;
                 let now = (
                     &r.missing_heads,

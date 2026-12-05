@@ -946,11 +946,7 @@ fn seq_i64(seq: u64) -> i64 {
 /// whose `ts` is in a later hour than the run's back to it, `ts` at the end of that hour: a
 /// retry after the hour turns lands in the same partition, where (edge, boot, seq) dedupes it
 /// (core.md §6). Only the batch's own seqs are looked up.
-async fn pin_clamped_hours(
-    state: &AppState,
-    edge: &str,
-    batch: &mut Batch,
-) -> Result<(), IngestError> {
+async fn pin_clamped_hours(state: &AppState, edge: &str, batch: &mut Batch) -> Result<(), IngestError> {
     let mut wanted: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     let mut fresh: BTreeMap<(String, String), BTreeSet<i64>> = BTreeMap::new();
     for r in &batch.records {

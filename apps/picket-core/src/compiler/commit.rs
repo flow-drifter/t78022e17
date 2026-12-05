@@ -4,9 +4,8 @@
 //! bookkeeping, registers the version's blobs, inserts the `bundle_versions` row (with
 //! `feed_runs_json`), records the build in `bundle_builds`, applies the guardrail alerts and
 //! empties the work tables. So the version, the materialised state and the
-//! alerts follow one another in commit order, or none of them happens. A build whose setup came
-//! before a config restore's commit commits nothing (core.md §2): it read pre-restore entries.
-//! Nor does the build of a bundle deleted meanwhile (it is retired again). Then the edges'
+//! alerts follow one another in commit order, or none of them happens. The build of a bundle
+//! deleted meanwhile commits nothing (it is retired again). Then the edges'
 //! config objects are re-rendered (`changed`), and the browser lists and warnings follow. A bundle
 //! deleted and created again with its id is another incarnation, retired the same way. A
 //! definition saved while the build ran, other than the one it built, asks for one more build

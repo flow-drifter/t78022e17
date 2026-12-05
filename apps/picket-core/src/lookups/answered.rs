@@ -12,11 +12,9 @@
 //! - **A Block arrives** (a new `lookup_blocks` row): this module's worker claims it
 //!   (`answers_checked` 1), scans the hourly partitions in the window for real answers of the name
 //!   in those profiles, raises the alert when it finds any not yet counted, and marks the Block
-//!   done (2). A restart resumes claimed Blocks. The claim reads the restore generation in its own
-//!   transaction, so it never claims a Block of a restored state under the generation before it
-//!   (core.md §2). The alert and the mark commit only while the Block is still the one claimed,
-//!   of its provider's current generation, and no restore committed since the claim
-//!   (providers.md §4 Cache generation): a flush or restore during the scan deletes the Block,
+//!   done (2). A restart resumes claimed Blocks. The alert and the mark commit only while the
+//!   Block is still the one claimed, of its provider's current generation (providers.md §4 Cache
+//!   generation): a flush during the scan deletes the Block,
 //!   and Block ids are never reused, so a stale scan raises nothing and marks no other Block. A
 //!   pass gives back every claim it didn't finish (an error, a rejected commit), so no Block stays
 //!   claimed until a restart.
@@ -751,15 +749,15 @@ async fn check_claimed(
                     // The Block must still be the one claimed, of its provider's current generation
                     // (module docs); otherwise nothing is written.
                     let still: bool = tx
-                            .query_row(
-                                "SELECT 1 FROM lookup_blocks b JOIN lookup_providers p
+                        .query_row(
+                            "SELECT 1 FROM lookup_blocks b JOIN lookup_providers p
                                ON p.id = b.provider_id AND p.cache_generation = b.generation
                              WHERE b.id = ?1 AND b.generation = ?2 AND b.answers_checked = 1",
-                                params![id, generation],
-                                |_| Ok(()),
-                            )
-                            .optional()?
-                            .is_some();
+                            params![id, generation],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
                     if !still {
                         return Ok::<_, anyhow::Error>((ch, false, false));
                     }

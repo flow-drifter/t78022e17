@@ -228,7 +228,7 @@ fn size_rules(m: &Model, o: &mut Out) {
                 None,
                 "too_large",
                 format!(
-                    "the configuration is larger than {} MiB as JSON, the most an export can hold for a restore: remove clients, tags or other entities",
+                    "the configuration is larger than {} MiB as JSON, the most core keeps: remove clients, tags or other entities",
                     MAX_CONFIG_BYTES / (1024 * 1024)
                 ),
             );

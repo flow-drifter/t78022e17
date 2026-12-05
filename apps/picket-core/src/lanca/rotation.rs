@@ -178,17 +178,6 @@ fn current_fingerprint(conn: &Connection) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// The zones of the root `core.db` names as current (the restore checks a document against them
-/// inside its transaction, core.md §2). None before the first start.
-pub fn current_zones(conn: &Connection) -> Result<Option<Vec<String>>> {
-    Ok(conn
-        .query_row("SELECT zones_json FROM lanca_roots", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?
-        .map(|z| serde_json::from_str(&z).unwrap_or_default()))
-}
-
 /// What an assigned managed listener serves, as its edge reports it now (module docs, Listener
 /// certificates).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]

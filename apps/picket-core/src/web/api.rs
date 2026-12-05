@@ -1057,7 +1057,7 @@ pub struct SettingsView {
     pub settings: crate::settings::Settings,
     /// The settings' version: pass it as `base_version` to `PUT settings`, which then refuses
     /// the write (409, `settings_changed`) if the settings changed since. It changes with every
-    /// write that changes a value, a restore and a LAN CA rotation included.
+    /// write that changes a value, a LAN CA rotation included.
     pub version: String,
     /// The compiled-in release keys (`release_keys`).
     pub release_keys: Vec<String>,

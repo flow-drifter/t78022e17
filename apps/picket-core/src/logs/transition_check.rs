@@ -2067,12 +2067,7 @@ async fn check_window(
     (Some(cache), res)
 }
 
-async fn check_window_records(
-    state: &AppState,
-    model: Model,
-    w: WindowRow,
-    page: WindowPage,
-) -> Result<()> {
+async fn check_window_records(state: &AppState, model: Model, w: WindowRow, page: WindowPage) -> Result<()> {
     let WindowPage {
         records,
         has_more,

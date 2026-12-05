@@ -401,7 +401,7 @@ impl Lookups {
             rt.retain(|id, _| model.lookup_providers.contains_key(id));
         }
         self.model.store(Arc::new(model));
-        // A provider's deletion and a restore empty queue rows without moving the depths.
+        // A provider's deletion empties queue rows without moving the depths.
         if let Err(e) = queue::refresh_depths(state).await {
             tracing::debug!(error = %format!("{e:#}"), "counting the lookup queue after a reload failed");
         }

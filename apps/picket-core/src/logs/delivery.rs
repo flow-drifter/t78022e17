@@ -58,13 +58,7 @@ impl Deliveries {
     }
 
     /// Returns the number shed at admission. The worker accounts for later failures.
-    pub(super) fn enqueue(
-        &self,
-        state: &AppState,
-        edge: &str,
-        key: &str,
-        mut hours: Hours,
-    ) -> usize {
+    pub(super) fn enqueue(&self, state: &AppState, edge: &str, key: &str, mut hours: Hours) -> usize {
         if hours.is_empty() {
             return 0;
         }

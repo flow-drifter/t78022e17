@@ -440,9 +440,15 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
             Ok(())
         }
         Err(e) => {
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort removal of a partial file")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort removal of a partial file"
+            )]
             let _ = std::fs::remove_file(output);
-            Err(ExitError::failed(format!("cannot write {}: {e:#}", output.display())))
+            Err(ExitError::failed(format!(
+                "cannot write {}: {e:#}",
+                output.display()
+            )))
         }
     }
 }
@@ -494,7 +500,10 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
             op.error = Some(e.to_string());
             op.phase = crate::recovery::Phase::Rejected;
             op.finished_at = Some(crate::util::now_ts());
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort removal of a refused candidate")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort removal of a refused candidate"
+            )]
             let _ = crate::recovery::remove_any(&out);
             false
         }

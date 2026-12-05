@@ -627,8 +627,8 @@ pub async fn forget_hour(state: &AppState, hour: Timestamp) -> anyhow::Result<()
 }
 
 /// Drops the progress rows of hours that ended before the retention window and have no partition
-/// file (deleted by retention before a stop let it drop them; a restore empties these tables in
-/// its own transaction). Only such hours: ingest stores no record older than the window
+/// file (deleted by retention before a stop let it drop them; a backup leaves these tables empty,
+/// decision record 0240). Only such hours: ingest stores no record older than the window
 /// (core.md §6), so no partition can appear for them again, while an hour inside the window may
 /// get its file at any moment — the progress of a partition made right after a listing, whose
 /// first batch committed before this write, is never taken (README §2 Restarts: nothing analysed
@@ -1023,8 +1023,7 @@ async fn read_scan_counts(state: &AppState) -> anyhow::Result<[crate::queues::re
             };
             let hk = hour_key(&hour);
             let after = analysis.get(&hk).copied().unwrap_or(0);
-            let (n, running, oldest) =
-                analysis_depth(&p.conn, after, batches.get(&hour).copied())?;
+            let (n, running, oldest) = analysis_depth(&p.conn, after, batches.get(&hour).copied())?;
             counts[0].in_flight += running;
             let (seen, closed, run, in_progress) = retro.get(&hk).copied().unwrap_or_default();
             let late: bool = p.conn.query_row(

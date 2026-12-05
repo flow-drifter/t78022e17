@@ -630,7 +630,9 @@ fn reexec() -> ExitError {
     let err = std::process::Command::new(exe)
         .args(std::env::args_os().skip(1))
         .exec();
-    failed(format!("cannot restart in place ({err}); exiting so the supervisor starts core again"))
+    failed(format!(
+        "cannot restart in place ({err}); exiting so the supervisor starts core again"
+    ))
 }
 
 async fn wait_for_signal() {

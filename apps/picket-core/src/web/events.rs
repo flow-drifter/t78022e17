@@ -394,7 +394,7 @@ pub struct DnssecEvent {
 /// changed since the previous `dnssec_queued` event (coalesced: at most one a second). Refetch
 /// the DNSSEC queue (`GET dnssec/queue`). Every change to what it shows sends one, except a
 /// validation result stored, which sends `dnssec` instead (the item leaves the queue then), and
-/// a restore, which sends `restore`.
+/// a recovery, which restarts core.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct DnssecQueuedEvent {
     /// Answers queued for validation (`dnssec_queue`, core.md §8).
@@ -440,8 +440,7 @@ impl DnssecQueuedEvent {
 
 /// A `lanca_served` event's data (api.md §7): edges' sessions started (a `hello`) or ended, or
 /// their reports of the root each managed listener's certificate comes from changed, since the
-/// previous `lanca_served` event (coalesced: at most one a second, plus one when a restore
-/// commits). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,
+/// previous `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,
 /// `other_root`, `none`, `offline`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct LancaServedEvent {
@@ -476,8 +475,7 @@ pub struct BundleVersionEvent {
 
 /// A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event
 /// (coalesced: at most one a second). Refetch the feeds' and providers' statuses and runs;
-/// `GET feeds/{id}/runs/{run}` has each run's counts, errors and samples. A run stored before a
-/// config restore is listed in an event sent before the `restore` event, never after it.
+/// `GET feeds/{id}/runs/{run}` has each run's counts, errors and samples.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[schemars(transform = crate::web::openapi::sent_always)]
 pub struct FeedRunEvent {
@@ -516,8 +514,7 @@ pub struct FeedRunItem {
 /// An `alert` event's data (api.md §7): alerts raised, repeated, updated, resolved or deleted,
 /// or whose evidence changed, since the previous `alert` event (coalesced: at most one a second).
 /// Refetch the alert lists (and an alert's evidence that is shown, when `alerts` lists it not
-/// deleted, or is truncated). Changes made before a config restore go out in an event sent
-/// before the `restore` event, never after it.
+/// deleted, or is truncated).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[schemars(transform = crate::web::openapi::sent_always)]
 pub struct AlertEvent {
@@ -612,7 +609,7 @@ pub fn frame_schema(c: &mut Components) -> serde_json::Value {
         .collect();
     c.define("UiEventFrame", |_| {
         serde_json::json!({
-            "description": "One UI WebSocket frame (api.md §7 `/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, plus one per type when a restore commits, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
+            "description": "One UI WebSocket frame (api.md §7 `/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
             "oneOf": variants
         })
     })
@@ -670,7 +667,7 @@ pub struct Coalesced {
     dnssec_queued: std::sync::Mutex<Option<DnssecQueuedEvent>>,
     lanca_served: std::sync::Mutex<Option<LancaServedEvent>>,
     /// Held across a whole take-and-send pass ([`Coalesced::send_waiting`]), so the forwarder
-    /// and a restore's flush are ordered, while notes (on the core.db writer) only ever hold a
+    /// and a flush (tests) are ordered, while notes (on the core.db writer) only ever hold a
     /// slot's lock for a moment and never wait for a send.
     send_order: std::sync::Mutex<()>,
     wake: tokio::sync::Notify,
@@ -699,8 +696,8 @@ impl Default for Coalesced {
 }
 
 /// Takes the event waiting in `slot`, if any (holding the slot's lock only for the take), and
-/// sends it. Called only under [`Coalesced::send_order`], so a flush ([`Coalesced::send_waiting`]
-/// at a restore's commit) is ordered with the forwarder: an event taken before the flush has been
+/// sends it. Called only under [`Coalesced::send_order`], so a flush ([`Coalesced::send_waiting`])
+/// is ordered with the forwarder: an event taken before the flush has been
 /// sent when the flush returns. True when one was sent.
 fn send_slot<T: serde::Serialize>(
     slot: &std::sync::Mutex<Option<T>>,
@@ -718,8 +715,8 @@ fn send_slot<T: serde::Serialize>(
 impl Coalesced {
     /// Notes an alert's change (sent with the next `alert` event): listed once, with its latest
     /// state, while fewer than [`MAX_EVENT_ALERTS`] are. Notes come in commit order (module
-    /// docs), so the latest is the alert's state: a raise after a deletion lists it live (a
-    /// restore brought it back; ids are never reused otherwise).
+    /// docs), so the latest is the alert's state: a raise after a deletion lists it live (ids
+    /// are never reused).
     pub fn alert(&self, item: AlertEventItem) {
         {
             let mut g = self.alert.lock().unwrap_or_else(|p| p.into_inner());

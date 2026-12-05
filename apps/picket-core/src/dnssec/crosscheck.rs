@@ -87,7 +87,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 /// The items one turn takes at `crosscheck.max_per_minute` (core.md §8: work beyond the rate
 /// waits): about a minute of resolver queries (one per item), at least one and at most
 /// [`TURN_ITEMS`]. With [`TURN_BUDGET`] and each result stored as its check ends, a turn stays
-/// short at any rate: a restart or a restore loses only the check in flight, and the queue's
+/// short at any rate: a restart loses only the check in flight, and the queue's
 /// state follows each check.
 pub fn turn_items(max_per_minute: u32) -> usize {
     usize::try_from(max_per_minute)

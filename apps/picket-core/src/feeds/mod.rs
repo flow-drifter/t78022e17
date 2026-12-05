@@ -53,8 +53,7 @@
 //!
 //! `feed_hits` comes from attribution (`logs::analysis`, core.md §6). The learner's acceptance
 //! backtests on recorded OISD, AdGuard and jpgpi250 histories are [`schedule::backtest`]'s tests
-//! (feed-scheduling.md §6). The config export document and restore endpoint are
-//! `config::export`'s ([`restore`] holds the feed side).
+//! (feed-scheduling.md §6).
 //!
 //! **Clocks:** due times are wall-clock (cron, phases), but the loop sleeps for durations and
 //! re-reads the clock at least every 30 s. The expiry sweep waits for a synchronised clock (it
@@ -1540,7 +1539,7 @@ impl Feeds {
     }
 
     /// Starts (or queues) the run of a manual feed's current file (a save, or the run core makes
-    /// at start and after a restore for a file no run has read yet; feeds.md §1).
+    /// at start for a file no run has read yet; feeds.md §1).
     pub fn trigger_manual(&self, state: &SharedState, feed: &str) -> Triggered {
         let decision = self.with(|i| {
             let Some(f) = i.feeds.get_mut(feed) else {

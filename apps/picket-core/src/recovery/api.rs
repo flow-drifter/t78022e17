@@ -71,7 +71,10 @@ pub async fn get_backup(
     Ok((
         [
             (header::CONTENT_TYPE, "application/zstd".to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
         body,
@@ -203,9 +206,10 @@ pub async fn post_recovery(
             "a backup file (Content-Type: application/zstd or application/octet-stream)",
         ));
     }
-    let _slot = s.recovery.begin_upload().ok_or_else(|| {
-        ApiError::new(StatusCode::CONFLICT, "busy", "another backup is being uploaded")
-    })?;
+    let _slot = s
+        .recovery
+        .begin_upload()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "busy", "another backup is being uploaded"))?;
     if let Some(op) = current(&s).await? {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -235,7 +239,10 @@ pub async fn post_recovery(
     }
     let id = super::new_id();
     let path = super::upload_path(&s.data_dir, &id);
-    let dir = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let dir = path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
     super::ensure_private_dir(&dir).map_err(other)?;
     let idle = s.recovery.stream_idle();
     let received = async {
@@ -255,7 +262,10 @@ pub async fn post_recovery(
                 return Err(ApiError::new(
                     StatusCode::REQUEST_TIMEOUT,
                     "timeout",
-                    format!("the upload stalled for {} s; send the backup again", idle.as_secs()),
+                    format!(
+                        "the upload stalled for {} s; send the backup again",
+                        idle.as_secs()
+                    ),
                 ));
             };
             let Some(chunk) = next else { break };
@@ -281,7 +291,10 @@ pub async fn post_recovery(
     let n = match received {
         Ok(n) => n,
         Err(e) => {
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort removal of a partial upload")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort removal of a partial upload"
+            )]
             let _ = tokio::fs::remove_file(&path).await;
             return Err(e);
         }
@@ -348,7 +361,9 @@ pub fn spawn_validation(s: SharedState, id: String) {
         .await;
         let outcome = match r {
             Ok(r) => r,
-            Err(e) => Err(archive::Refusal::Other(anyhow::anyhow!("the validation stopped: {e}"))),
+            Err(e) => Err(archive::Refusal::Other(anyhow::anyhow!(
+                "the validation stopped: {e}"
+            ))),
         };
         if let Err(e) = finish_validation(&s, &id, outcome).await {
             tracing::error!(operation = %id, error = %format!("{e:#}"), "cannot record the backup's validation");
@@ -366,7 +381,11 @@ async fn finish_validation(
     let id2 = id.to_string();
     let accepted = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let mut st = super::read_state(&dir)?;
-        let Some(op) = st.current.as_mut().filter(|o| o.id == id2 && o.phase == Phase::Validating) else {
+        let Some(op) = st
+            .current
+            .as_mut()
+            .filter(|o| o.id == id2 && o.phase == Phase::Validating)
+        else {
             return Ok(false);
         };
         let accepted = match outcome {

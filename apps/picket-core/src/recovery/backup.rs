@@ -166,7 +166,11 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             let dir: i64 = r.get(0)?;
             let file: String = r.get(1)?;
             let rel = format!("feeds/{dir}/{file}");
-            links.push((rel.clone(), from.store_root.join(&rel), crate::util::nonneg(r.get(2)?)));
+            links.push((
+                rel.clone(),
+                from.store_root.join(&rel),
+                crate::util::nonneg(r.get(2)?),
+            ));
         }
         drop(rows);
         drop(st);
@@ -230,11 +234,7 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             Some("feeds") => segments += 1,
             _ => key_files += 1,
         }
-        snap.sources.push(Source {
-            rel,
-            path: dst,
-            size,
-        });
+        snap.sources.push(Source { rel, path: dst, size });
     }
     // The listed files: the marker and the key material.
     let mut listed = vec!["core.db".to_string()];
@@ -269,10 +269,10 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             size,
         });
     }
-    let marker: crate::instance::Marker = serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?)
-        .context("the marker is unreadable")?;
-    let fingerprint =
-        crate::identity::fingerprint_from_cert_file(&data.join(crate::identity::IDENTITY_DIR))?;
+    let marker: crate::instance::Marker =
+        serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?)
+            .context("the marker is unreadable")?;
+    let fingerprint = crate::identity::fingerprint_from_cert_file(&data.join(crate::identity::IDENTITY_DIR))?;
     let lanca = crate::lanca::LanCa::load(&data.join(crate::lanca::LANCA_DIR))?;
     snap.manifest = Manifest {
         format: archive::FORMAT.into(),

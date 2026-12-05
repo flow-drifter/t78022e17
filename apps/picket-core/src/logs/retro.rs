@@ -1065,10 +1065,7 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
         next.seen = stopped_at.unwrap_or(seen);
         let close_now = !prog.closed && !full;
         let hits = commit.tally.hits;
-        let committed = commit_step(
-            state, &hk, &prog, next, close_now, hour, model, commit,
-        )
-        .await?;
+        let committed = commit_step(state, &hk, &prog, next, close_now, hour, model, commit).await?;
         return Ok(StepOutcome {
             hits: if committed { hits } else { 0 },
             more: true,

@@ -17,7 +17,7 @@
 //!   time, continuing from step 3 of feeds.md §3; the run's result follows as a `feed_run` event
 //!   (with `version` and `saved_at`). A write returns the file's `version` and `saved_at` (the
 //!   string the run carries as `updated_at`), so the UI matches a save to its run.
-//! - **Lost saves:** at start (and after a restore) core runs each manual feed whose file isn't
+//! - **Lost saves:** at start core runs each manual feed whose file isn't
 //!   its newest run's blob ([`run`]), so a save whose run was lost is still ingested.
 //! - An append adds each line, with a `\n` first if the file doesn't end with one; the result,
 //!   separators included, past the size cap is `413` before anything changes. Each item is one

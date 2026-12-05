@@ -868,9 +868,7 @@ impl Adapter {
             }
         }
         if !is_fallback {
-            self.shared
-                .cache
-                .put(key, wire.clone(), cache_ttl(&msg));
+            self.shared.cache.put(key, wire.clone(), cache_ttl(&msg));
             self.record_chain(&q, &wire);
         }
         self.respond(&q, wire, is_fallback, false)
@@ -1095,7 +1093,6 @@ impl CryptoMemo {
             g.1.clear();
         }
     }
-
 }
 
 /// What to validate.

@@ -15,7 +15,7 @@
 //!   and counts each new row against both caps as it writes it ([`Room`]), so a batch that starts
 //!   one row short of a cap adds one row, not a batch's worth. The room comes from approximate
 //!   depths: counted from the table at start, every 30 s and after every reload of the
-//!   configuration (a provider's deletion or a restore empties rows without moving them), and
+//!   configuration (a provider's deletion empties rows without moving them), and
 //!   moved by each commit that adds or removes a row, right after it commits. A count that such a
 //!   commit overtook is not applied (`QueueState::depths`), so the depths never miss a row a
 //!   commit added; it is read again at once, a few times, so a busy queue still gets counted.

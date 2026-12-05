@@ -341,7 +341,10 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                         tracing::error!(operation = %op.id, error = %format!("{e:#}"), "the backup can't be installed");
                         op.error = Some(format!("the backup can't be installed: {e:#}"));
                         op.set(Phase::Failed);
-                        #[expect(clippy::let_underscore_must_use, reason = "best-effort cleanup; expire() retries")]
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort cleanup; expire() retries"
+                        )]
                         let _ = remove_any(&candidate_dir(data_dir, &op.id));
                     }
                     Err(e) => return Err(fail(e)),
@@ -435,7 +438,10 @@ fn expire(data_dir: &Path, st: &State) {
             if current.is_some_and(|c| name == format!("{c}.tar.zst")) {
                 continue;
             }
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort cleanup of an orphaned upload")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of an orphaned upload"
+            )]
             let _ = remove_any(&e.path());
         }
     }
@@ -447,7 +453,11 @@ pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
         return Ok(());
     };
     let mut st = read_state(data_dir)?;
-    let Some(op) = st.current.as_mut().filter(|o| o.id == id && o.phase == Phase::Starting) else {
+    let Some(op) = st
+        .current
+        .as_mut()
+        .filter(|o| o.id == id && o.phase == Phase::Starting)
+    else {
         return Ok(());
     };
     op.set(Phase::Completed);
@@ -576,7 +586,9 @@ impl Runtime {
             dataset,
             limits: std::sync::Mutex::new(archive::Limits::default()),
             margins: std::sync::Mutex::new((DISK_MARGIN_FLOOR, DISK_MARGIN)),
-            stream_idle_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(STREAM_IDLE)),
+            stream_idle_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
+                STREAM_IDLE,
+            )),
             at_start,
         }
     }
@@ -615,8 +627,10 @@ impl Runtime {
 
     #[doc(hidden)]
     pub fn set_stream_idle(&self, d: Duration) {
-        self.stream_idle_ms
-            .store(u64::try_from(d.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.stream_idle_ms.store(
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -706,7 +720,14 @@ mod tests {
         remove_any(&cand.join("logs")).unwrap();
         let mut op = Operation::new(id.clone(), "cli", 1);
         op.phase = Phase::Accepted;
-        write_state(dir, &State { current: Some(op), recent: vec![] }).unwrap();
+        write_state(
+            dir,
+            &State {
+                current: Some(op),
+                recent: vec![],
+            },
+        )
+        .unwrap();
         id
     }
 
@@ -727,7 +748,10 @@ mod tests {
         assert_eq!(file(&prev, "feeds/x"), "old");
         assert_eq!(file(&prev, "logs/x"), "old");
         assert_eq!(tag_of(&prev), "old");
-        assert!(!candidate_dir(d.path(), &id).exists(), "the candidate's leftovers go");
+        assert!(
+            !candidate_dir(d.path(), &id).exists(),
+            "the candidate's leftovers go"
+        );
         let st = read_state(d.path()).unwrap();
         assert_eq!(st.current.as_ref().unwrap().phase, Phase::Starting);
         confirm_start(d.path(), &at).unwrap();
@@ -764,8 +788,15 @@ mod tests {
             assert!(r.is_err(), "step {stop_after}");
             at_start(d.path()).unwrap();
             assert_eq!(file(d.path(), "feeds/x"), "new", "step {stop_after}");
-            assert_eq!(file(&previous_dir(d.path(), &id), "feeds/x"), "old", "step {stop_after}");
-            assert_eq!(read_state(d.path()).unwrap().current.unwrap().phase, Phase::Starting);
+            assert_eq!(
+                file(&previous_dir(d.path(), &id), "feeds/x"),
+                "old",
+                "step {stop_after}"
+            );
+            assert_eq!(
+                read_state(d.path()).unwrap().current.unwrap().phase,
+                Phase::Starting
+            );
         }
     }
 
@@ -777,13 +808,19 @@ mod tests {
         let id = accepted(d.path());
         let at = at_start(d.path()).unwrap();
         let e = start_failed(d.path(), &at, ExitError::config("core.db is broken"));
-        assert_eq!(e.code, 1, "never 78: the supervisor must start core again to roll back");
+        assert_eq!(
+            e.code, 1,
+            "never 78: the supervisor must start core again to roll back"
+        );
         at_start(d.path()).unwrap();
         assert_eq!(file(d.path(), "feeds/x"), "old");
         assert_eq!(file(d.path(), "logs/x"), "old");
         assert_eq!(tag_of(d.path()), "old");
         assert_eq!(
-            crate::instance::read_marker(d.path()).unwrap().unwrap().instance_id,
+            crate::instance::read_marker(d.path())
+                .unwrap()
+                .unwrap()
+                .instance_id,
             "i-old"
         );
         assert_eq!(file(&failed_dir(d.path(), &id), "feeds/x"), "new");
@@ -791,7 +828,10 @@ mod tests {
         assert!(st.current.is_none());
         let op = &st.recent[0];
         assert_eq!(op.phase, Phase::Failed);
-        assert!(op.error.as_deref().unwrap().contains("core.db is broken"), "{op:?}");
+        assert!(
+            op.error.as_deref().unwrap().contains("core.db is broken"),
+            "{op:?}"
+        );
         let again = at_start(d.path()).unwrap();
         assert!(again.unconfirmed.is_none());
         assert_eq!(file(d.path(), "feeds/x"), "old");

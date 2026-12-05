@@ -81,7 +81,8 @@ fn move_items(from: &Path, to: &Path) -> Result<()> {
 
 /// Rewrites the data directory's marker with the one in `from` (a copy: `from` keeps it).
 fn put_marker(from: &Path, data_dir: &Path) -> Result<()> {
-    let bytes = fs::read(from.join(MARKER)).with_context(|| format!("read {}", from.join(MARKER).display()))?;
+    let bytes =
+        fs::read(from.join(MARKER)).with_context(|| format!("read {}", from.join(MARKER).display()))?;
     serde_json::from_slice::<crate::instance::Marker>(&bytes).context("the marker is unreadable")?;
     crate::util::write_atomic(&data_dir.join(MARKER), &bytes, 0o600)
 }
@@ -189,14 +190,18 @@ pub fn carry(data_dir: &Path, cand_db: &Path) -> Result<String> {
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     let current = data_dir.join("core.db");
     let attached = exists(&current)?
-        && match c.execute("ATTACH DATABASE ?1 AS cur", [current.to_string_lossy()]).and_then(|_| {
-            let v: i64 = c.query_row("PRAGMA cur.user_version", [], |r| r.get(0))?;
-            let w: i64 = c.query_row("PRAGMA main.user_version", [], |r| r.get(0))?;
-            Ok(v == w)
-        }) {
+        && match c
+            .execute("ATTACH DATABASE ?1 AS cur", [current.to_string_lossy()])
+            .and_then(|_| {
+                let v: i64 = c.query_row("PRAGMA cur.user_version", [], |r| r.get(0))?;
+                let w: i64 = c.query_row("PRAGMA main.user_version", [], |r| r.get(0))?;
+                Ok(v == w)
+            }) {
             Ok(true) => true,
             Ok(false) => {
-                tracing::warn!("the current core.db has another schema version; nothing is carried into the recovered instance");
+                tracing::warn!(
+                    "the current core.db has another schema version; nothing is carried into the recovered instance"
+                );
                 false
             }
             Err(e) => {
@@ -223,10 +228,7 @@ pub fn carry(data_dir: &Path, cand_db: &Path) -> Result<String> {
             .with_context(|| format!("carry {t}"))?;
         }
     }
-    tx.execute(
-        "UPDATE edge_named SET active_at = NULL, named_at = ?1",
-        [&now],
-    )?;
+    tx.execute("UPDATE edge_named SET active_at = NULL, named_at = ?1", [&now])?;
     tx.execute("DELETE FROM dataset", [])?;
     tx.execute(
         "INSERT INTO dataset(id, since, source) VALUES (?1, ?2, 'recovery')",

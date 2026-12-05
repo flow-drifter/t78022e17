@@ -19,7 +19,7 @@
 //! partial key set, README §2 Restarts), every shard a new base. A previous head that doesn't
 //! read (a damaged blob, another format) fails the build instead. Every mode plans from the
 //! previous head's directories and counters, so a shard number keeps naming one hash range
-//! (#153 step 0); without one (a config restore, a lost head blob, a bundle created again under
+//! (#153 step 0); without one (a lost head blob, a bundle created again under
 //! its id) a fresh build plans from the newest head `bundle_versions` still keeps, such as one an
 //! edge runs, with the highest counters of the kept heads (`layout_seed`). *Full* (a definition
 //! change, or a member feed whose store was rebuilt since the last build, so its changes since
@@ -127,8 +127,7 @@ const SEED_HEADS: usize = 16;
 /// The head a fresh build without a previous head plans its directories from (#153 step 0): the
 /// newest head of the bundle that `bundle_versions` keeps and that reads, in this format and with
 /// the bundle's seed, carrying the highest counters of those heads (of the [`SEED_HEADS`] newest).
-/// A config restore drops the build rows but keeps the heads edges run or are pinned to, with
-/// their blobs, and `retire` keeps versions until retention ages them out. Numbering from 1 would
+/// `retire` keeps versions, with their blobs, until retention ages them out. Numbering from 1 would
 /// give the numbers those heads use other hash ranges: answers stay right (an edge swaps such
 /// shards together, with the new directory), but nearly the whole hot part would swap at once on
 /// every edge. A head that doesn't read is passed over: it only seeds the numbering.
