@@ -1204,7 +1204,12 @@ impl Store for SqlCompact {
 
     fn feed_digest(&mut self, feed: &str) -> Result<FeedDigest> {
         let mut acc = DigestAcc::default();
+        let mut pulled = 0u64;
         let id = self.scan_feed(feed, |r| {
+            pulled += 1;
+            if pulled.is_multiple_of(4096) {
+                crate::progress::checkpoint()?;
+            }
             acc.add(
                 r.id as u64,
                 r.rt(),

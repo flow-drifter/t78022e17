@@ -1057,4 +1057,109 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
             .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
         "targeted recheck must not open warning for plain IpRange under DNS rule: {open:?}"
     );
+
+    // 6. Newer `Kind::IpRange` (`|https://[::ffff:1.2.3.4]^`) added in a later segment of the
+    // same feed alongside an existing `Kind::IpLiteral` (`||1.2.3.4^`) must NOT cause `listed_modes`
+    // to break early and drop the valid keyed warning during build or recheck.
+    save(
+        &c,
+        "f_ip",
+        "||1.2.3.4^\n||5.6.7.8^\n|https://[::ffff:1.2.3.4]^\n",
+    )
+    .await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    picket_core::compiler::warn::recheck(&c.state, Some("ref-mix"))
+        .await
+        .unwrap();
+    let open = open_findings(&c).await;
+    assert!(
+        open.iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
+        "co-located newer IpRange must not mask IpLiteral keyed warning: {open:?}"
+    );
+
+    // 7. A valid DNS hostname that also parses as an IP range (`||1.2.3.4-1.2.3.6^`) must retain
+    // its keyed warning across builds and rechecks (`listed_modes` + `holds`).
+    save(&c, "f_dns", "||unrelated.example^\n||1.2.3.4-1.2.3.6^\n").await;
+    save(&c, "ref_dns", "||3.4^\n||1.2.3.4-1.2.3.6^\n").await;
+    build(&c, "ref-mix").await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    picket_core::compiler::warn::recheck(&c.state, Some("ref-mix"))
+        .await
+        .unwrap();
+    let open = open_findings(&c).await;
+    assert!(
+        open.iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4-1.2.3.6" && f == "f_dns"),
+        "range-like DNS hostname warning must stay open across recheck: {open:?}"
+    );
+
+    // 8. A pattern-only reference bundle (zero IP rules) must discover `IpLiteral` rules on a
+    // fresh recheck from an empty warnings table without matching plain `IpRange` entries.
+    manual_feed(&c, "ref_pat_feed", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "ref-pat",
+        json!({
+            "id": "ref-pat",
+            "name": "ref-pat",
+            "purpose": "reference",
+            "feeds": [{"feed": "ref_pat_feed"}]
+        }),
+    )
+    .await;
+    save(&c, "ref_pat_feed", "/1[.]2[.]3[.]4/\n").await;
+    build(&c, "ref-pat").await;
+    put_entity(
+        &c,
+        "feeds",
+        "f_ip",
+        json!({
+            "id": "f_ip",
+            "name": "f_ip",
+            "kind": "manual",
+            "safety_check_against": ["ref-mix", "ref-pat"]
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "feeds",
+        "f_plain_ip",
+        json!({
+            "id": "f_plain_ip",
+            "name": "f_plain_ip",
+            "kind": "manual",
+            "format": "plain",
+            "safety_check_against": ["ref-mix", "ref-pat"]
+        }),
+    )
+    .await;
+    idle(&c).await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM warnings", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::compiler::warn::recheck(&c.state, Some("ref-pat"))
+        .await
+        .unwrap();
+    let open = open_findings(&c).await;
+    assert!(
+        open.iter()
+            .any(|(by, val, f, _)| by == "ref-pat" && val == "1.2.3.4" && f == "f_ip"),
+        "pattern-only reference recheck must discover IpLiteral warning: {open:?}"
+    );
+    assert!(
+        !open
+            .iter()
+            .any(|(by, val, f, _)| by == "ref-pat" && val == "1.2.3.4" && f == "f_plain_ip"),
+        "pattern-only reference recheck must not match plain IpRange: {open:?}"
+    );
 }

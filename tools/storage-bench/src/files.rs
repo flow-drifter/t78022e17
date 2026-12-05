@@ -1538,7 +1538,12 @@ impl Store for FileStore {
         let mut closed = 0u64;
         if let Some((_, _, view)) = self.head_view(feed)? {
             let mut both = Both::new(&view, 0)?;
+            let mut pulled = 0u64;
             while let Some(r) = both.next()? {
+                pulled += 1;
+                if pulled.is_multiple_of(4096) {
+                    crate::progress::checkpoint()?;
+                }
                 if !r.is_open() {
                     closed += 1;
                     continue;

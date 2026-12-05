@@ -1145,27 +1145,38 @@ fn check_key_ordered(
     Ok(())
 }
 
-/// Checks whether a single IPv4 row also has a valid keyed match against `m` (either because the
-/// row itself is `Kind::IpLiteral`, or because the same feed also lists a keyed rule at `value`).
-fn ip_row_keyed_match(
+enum IpKeyedOutcome {
+    /// Row `r` itself (`Kind::IpLiteral`) matches `m` by domain key.
+    HoldOwn(String),
+    /// Another keyed entry in the same feed matches `m` for `value`: keep it without overwriting `raw`.
+    KeepOther,
+    /// No keyed match exists for `value` in `r.feed`.
+    NoMatch,
+}
+
+/// Checks whether a row in `check_ip_rows` also has a valid keyed match against `m` (either because
+/// the row itself is `Kind::IpLiteral`, or because the same feed also lists a keyed rule at `value`).
+fn ip_row_keyed_outcome(
     c: &Connection,
     view: &View<'_>,
     m: &Matcher,
     r: &super::source::Row,
     range: &IpRange,
     value: &str,
-) -> Result<Option<String>> {
-    if !(range.v4 && range.first == range.last) {
-        return Ok(None);
-    }
-    let Some(by_feed) = m.matches_key(&reverse_dotted(value)) else {
-        return Ok(None);
+) -> Result<IpKeyedOutcome> {
+    let keyed_domain = if range.v4 && range.first == range.last {
+        Some(reverse_dotted(value))
+    } else {
+        picket_rules::RuleName::parse(value).ok().map(|n| n.reversed())
+    };
+    let Some(by_feed) = keyed_domain.and_then(|k| m.matches_key(&k)) else {
+        return Ok(IpKeyedOutcome::NoMatch);
     };
     if r.rule.kind == Kind::IpLiteral {
-        return Ok(Some(by_feed));
+        return Ok(IpKeyedOutcome::HoldOwn(by_feed));
     }
     let Some(member) = view.spec.member(&r.feed) else {
-        return Ok(None);
+        return Ok(IpKeyedOutcome::NoMatch);
     };
     let types = view.spec.compiled_types(member);
     let run = view
@@ -1173,7 +1184,11 @@ fn ip_row_keyed_match(
         .find_map(|(f, run)| (f == r.feed).then_some(run))
         .unwrap_or(0);
     let modes = listed_modes(&view.entries().open(c), &r.feed, run, value, &types)?;
-    Ok(modes.keyed.then_some(by_feed))
+    Ok(if modes.keyed {
+        IpKeyedOutcome::KeepOther
+    } else {
+        IpKeyedOutcome::NoMatch
+    })
 }
 
 /// A page of the block bundle's IP rules against the matchers' ranges. A rule that left its feed
@@ -1203,7 +1218,11 @@ fn check_ip_rows(
             let value = range.to_text();
             let hit = match m.matches_ip(&range) {
                 Some(by_feed) => Some(by_feed),
-                None => ip_row_keyed_match(c, view, m, r, &range, &value)?,
+                None => match ip_row_keyed_outcome(c, view, m, r, &range, &value)? {
+                    IpKeyedOutcome::HoldOwn(by_feed) => Some(by_feed),
+                    IpKeyedOutcome::KeepOther => continue,
+                    IpKeyedOutcome::NoMatch => None,
+                },
             };
             match hit {
                 Some(by_feed) => {
@@ -1655,6 +1674,7 @@ type KeyedBatchResult = (
     Option<(String, Option<String>)>,
     Option<OrderedEntries>,
 );
+type PatternBatchResult = (Vec<WarnOp>, Option<(usize, Option<KeyCursor>)>);
 
 impl RecheckJob {
     pub fn new(state: SharedState, by: Option<String>) -> Self {
@@ -1780,6 +1800,62 @@ impl RecheckJob {
                 below = Some(String::new());
             }
         }
+    }
+
+    fn recheck_patterns_batch(
+        c: &Connection,
+        view: &View<'_>,
+        block: &str,
+        matcher: &Matcher,
+        warn: &BTreeMap<String, BTreeSet<String>>,
+        (feed, cursor): (usize, Option<KeyCursor>),
+    ) -> Result<PatternBatchResult> {
+        let mut targets: Vec<(String, i64, picket_rules::RuleType)> =
+            feeds_taking(view.spec, view, picket_rules::RuleType::Dns)
+                .into_iter()
+                .map(|(f, run)| (f, run, picket_rules::RuleType::Dns))
+                .collect();
+        targets.extend(
+            feeds_taking(view.spec, view, picket_rules::RuleType::Ip)
+                .into_iter()
+                .map(|(f, run)| (f, run, picket_rules::RuleType::Ip)),
+        );
+        let Some((f, run, rt)) = targets.get(feed) else {
+            return Ok((Vec::new(), None));
+        };
+        let rt = *rt;
+        let filter = if rt == picket_rules::RuleType::Ip {
+            KeyFilter::KeyedBlocks
+        } else {
+            KeyFilter::All
+        };
+        let page = view.entries().open(c).feed_keys(
+            (f.as_str(), *run),
+            rt,
+            None,
+            filter,
+            cursor.as_ref(),
+            SCAN_ROWS_PER_STEP,
+        )?;
+        let mut ops = Vec::new();
+        let mut prev_key = String::new();
+        for e in page.entries {
+            let key = if rt == picket_rules::RuleType::Ip {
+                reverse_dotted(&e.key)
+            } else {
+                e.key
+            };
+            if key == prev_key {
+                continue;
+            }
+            check_key_one(c, view, block, matcher, warn, &key, &mut ops)?;
+            prev_key = key;
+        }
+        let next = match page.next {
+            Some(n) => Some((feed, Some(n))),
+            None => Some((feed + 1, None)),
+        };
+        Ok((ops, next))
     }
 
     pub async fn run_step(&mut self) -> Result<Step> {
@@ -1931,32 +2007,7 @@ impl RecheckJob {
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
                         let (warn, _) = concerned(&model, &block);
-                        let feeds = feeds_taking(&spec, &view, picket_rules::RuleType::Dns);
-                        let Some((f, run)) = feeds.get(feed) else {
-                            return Ok::<_, anyhow::Error>((Vec::new(), None));
-                        };
-                        let page = entries.open(c).feed_keys(
-                            (f, *run),
-                            picket_rules::RuleType::Dns,
-                            None,
-                            KeyFilter::All,
-                            cursor.as_ref(),
-                            SCAN_ROWS_PER_STEP,
-                        )?;
-                        let mut ops = Vec::new();
-                        let mut prev_key = String::new();
-                        for e in page.entries {
-                            if e.key == prev_key {
-                                continue;
-                            }
-                            check_key_one(c, &view, &block, &matcher, &warn, &e.key, &mut ops)?;
-                            prev_key = e.key;
-                        }
-                        let next = match page.next {
-                            Some(n) => Some((feed, Some(n))),
-                            None => Some((feed + 1, None)),
-                        };
-                        Ok((ops, next))
+                        Self::recheck_patterns_batch(c, &view, &block, &matcher, &warn, (feed, cursor))
                     })
                     .await?;
                 apply_ops(
@@ -2367,21 +2418,18 @@ fn holds(
         // Paired, but not checked here (too large to load): it stays.
         return Ok(true);
     };
-    Ok(match IpRange::from_text(&o.value) {
-        Some(r) => {
-            (modes.ip && m.matches_ip(&r).is_some())
-                || (modes.keyed
-                    && r.v4
-                    && r.first == r.last
-                    && m.matches_key(&reverse_dotted(&o.value)).is_some())
-        }
-        None => {
-            modes.keyed
-                && picket_rules::RuleName::parse(&o.value)
-                    .ok()
-                    .is_some_and(|n| m.matches_key(&n.reversed()).is_some())
-        }
-    })
+    let ip_match = modes.ip && IpRange::from_text(&o.value).is_some_and(|r| m.matches_ip(&r).is_some());
+    let key_match = modes.keyed
+        && picket_rules::RuleName::parse(&o.value)
+            .ok()
+            .map(|n| n.reversed())
+            .or_else(|| {
+                IpRange::from_text(&o.value)
+                    .filter(|r| r.v4 && r.first == r.last)
+                    .map(|_| reverse_dotted(&o.value))
+            })
+            .is_some_and(|k| m.matches_key(&k).is_some());
+    Ok(ip_match || key_match)
 }
 
 /// [`check_key_ordered`] against one matcher (holds only), using a persistent [`OrderedEntries`]
@@ -2487,7 +2535,12 @@ fn listed_modes(
     types: &[picket_rules::RuleType],
 ) -> Result<ListedModes> {
     let mut modes = ListedModes::default();
-    let scan = |modes: &mut ListedModes, k: &str, allow_ip: bool, allow_name: bool| -> Result<()> {
+    let scan = |modes: &mut ListedModes,
+                k: &str,
+                allow_ip: bool,
+                allow_name: bool,
+                want_keyed: bool|
+     -> Result<()> {
         src.at_key(&[(feed, run)], k, false, &mut |_, e| {
             if e.kind == Kind::Badfilter
                 || e.flags & entries::ALLOW_FLAGS != 0
@@ -2504,31 +2557,30 @@ fn listed_modes(
                 Kind::Name | Kind::HostMapping if allow_name => modes.keyed = true,
                 _ => {}
             }
-            if (!allow_ip || modes.ip) && (!allow_name || modes.keyed) {
+            if (!allow_ip || modes.ip) && (!want_keyed || modes.keyed) {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         })?;
         Ok(())
     };
-    match IpRange::from_text(value) {
-        Some(r) => {
-            let rev = (r.v4 && r.first == r.last).then(|| reverse_dotted(value));
-            let same_key = rev.as_deref() == Some(value);
-            scan(&mut modes, value, true, same_key)?;
-            // A name rule on an address (`||1.2.3.4^`) is stored under the reversed address.
-            if let Some(rev) = rev
-                && !same_key
-                && !modes.keyed
-            {
-                scan(&mut modes, &rev, false, true)?;
-            }
-        }
-        None => {
-            if let Ok(n) = picket_rules::RuleName::parse(value) {
-                scan(&mut modes, &n.reversed(), false, true)?;
-            }
-        }
+    let ip = IpRange::from_text(value);
+    let ipv4_single = ip.is_some_and(|r| r.v4 && r.first == r.last);
+    let rev = picket_rules::RuleName::parse(value)
+        .ok()
+        .map(|n| n.reversed())
+        .or_else(|| ipv4_single.then(|| reverse_dotted(value)));
+    if ip.is_some() {
+        let same_key = rev.as_deref() == Some(value);
+        // Keep scanning for a co-located `Kind::IpLiteral` on single IPv4 values even after
+        // seeing a newer `Kind::IpRange` at the same key.
+        scan(&mut modes, value, true, same_key, ipv4_single || same_key)?;
+    }
+    if let Some(rev) = rev
+        && !modes.keyed
+        && !(ip.is_some() && rev == value)
+    {
+        scan(&mut modes, &rev, false, true, true)?;
     }
     Ok(modes)
 }

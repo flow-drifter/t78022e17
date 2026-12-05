@@ -753,7 +753,6 @@ impl<'a> ProdRunner<'a> {
         if let Some(obj) = phase.detail.as_object_mut() {
             obj.insert("probe_enabled".to_string(), json!(self.opts.probe_enabled));
         }
-        measure::print_phase(phase);
     }
 
     fn run_ingest_phase(&mut self, ph_name: &str) -> Result<measure::ControlledOut<()>> {
@@ -805,6 +804,7 @@ impl<'a> ProdRunner<'a> {
         }
         self.finish_probe(db_probe, &mut res.phase);
         self.check_post_teardown_deadline(&mut res);
+        measure::print_phase(&res.phase);
         Ok(res)
     }
 
@@ -1002,6 +1002,7 @@ impl<'a> ProdRunner<'a> {
                 Err(err) => return Err(err),
             }
         }
+        measure::print_phase(&res.phase);
         Ok(res)
     }
 

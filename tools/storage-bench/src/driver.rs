@@ -237,6 +237,7 @@ impl Ctx {
                 serde_json::to_value(self.store.feed_digest(&f.spec.id)?)?,
             );
         }
+        crate::progress::checkpoint()?;
         Ok(Value::Object(out))
     }
 }
