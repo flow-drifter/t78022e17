@@ -258,10 +258,11 @@ loop of its own, and the denominator is an activation of that bundle alone:
 is the per-rule structure, not anything the wire could fix; the parse also peaks at 1.6–2.0× what
 it ends up charging on the no-entity fixtures.
 
-**The CPU half fails for lists with PSL entities.** The rule is on the parse. The parse alone
-takes 22–25 ms of wall time (the parse-only harness above, on fixtures two rules smaller than the
-activation's): far past 5% of any activation measured here, 44–51 ms of scheduler CPU for the
-bundle alone or 44–149 ms of net CPU in item 1. The table's 58–62% (55–62% on arm64) is parse
+**The CPU half fails for lists with PSL entities, as an estimate.** The rule is on the parse's
+CPU, which no run measured inside an activation. The parse alone takes 22–25 ms of wall time in
+the parse-only harness above, on fixtures two rules smaller than the activation's, and its
+tick-based CPU reads 20 and 30 ms. Either is far past 5% of any activation measured here: 44–51 ms
+of scheduler CPU for the bundle alone, 44–149 ms of net CPU in item 1. The table's 58–62% (55–62% on arm64) is parse
 plus drop, 26–30 ms of scheduler CPU, against the bundle-alone activation; this campaign can't
 separate the drop from the parse.
 
