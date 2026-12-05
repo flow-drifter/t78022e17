@@ -382,16 +382,18 @@ jobs:
 
       # Last, so this job's own failure steps run first. On a PR, a failed job cancels the rest of
       # the run so its queued and running jobs free their runners for other runs; the `ci` gate
-      # still runs and fails. Pushes to main and the weekly run finish every job (CodeQL included).
+      # still runs, fails and names the failed job, which GitHub shows as cancelled too. Pushes to
+      # main and the weekly run finish every job (CodeQL included).
       - &cancel-run
         name: Cancel the rest of the run (PR fail-fast)
         if: failure() && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           CANCEL_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel
-        run: >-
+        run: |
+          echo '::error title=PR fail-fast::This job failed and cancelled the rest of the run, so it shows as cancelled.'
           curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$CANCEL_URL" ||
-          echo '::warning title=PR fail-fast::could not cancel the run (a fork PR has a read-only token)'
+            echo '::warning title=PR fail-fast::Could not cancel the run (a fork PR has a read-only token).'
 
   rust:
     name: ${{ needs.changes.outputs.full == 'true' && 'Rust (x86_64)' || 'Rust formatting' }}
@@ -1460,7 +1462,21 @@ jobs:
     if: always()
     runs-on: ubuntu-slim  # jq over the jobs' results
     timeout-minutes: 5
+    permissions:
+      actions: read  # lists the run's jobs to name the failed ones
     steps:
+      # A job that cancels the run on a PR shows as cancelled, like the jobs it stopped: name each
+      # job with a failed step, on the check and in the run's annotations.
+      - name: Name the failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+        run: |
+          curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$JOBS_URL" |
+            jq -r '.jobs[] | (.name | gsub("%"; "%25") | gsub(":"; "%3A") | gsub(","; "%2C")) as $job
+              | .steps[]? | select(.conclusion == "failure") | "::error title=\($job) failed::Failed step: \(.name)"' ||
+            echo '::warning title=CI::Could not list the failed jobs.'
+
       - name: Require the selected jobs
         env:
           NEEDS: ${{ toJSON(needs) }}
