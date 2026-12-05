@@ -98,14 +98,13 @@ struct KeyScan<'v> {
 }
 
 impl KeyScan<'_> {
-    /// Counts a group of `n` records examined, when it is past the cursor.
-    fn count(&mut self, past: bool, n: usize) {
-        if past {
-            self.scanned = self.scanned.saturating_add(n);
-        }
+    /// Counts `n` records examined, re-read ones (up to the cursor, after the seek) included.
+    fn count(&mut self, n: usize) {
+        self.scanned = self.scanned.saturating_add(n);
     }
 
-    /// True when the page ends here: a group past the cursor spent the budget.
+    /// True when the page ends here: the budget is spent, and the group is past the cursor (a
+    /// page never ends on one at or before it, so every page moves its cursor forward).
     fn spent(&self, past: bool) -> bool {
         past && self.scanned >= self.scan
     }
@@ -229,10 +228,10 @@ impl<'c> SegEntries<'c> {
             if page.range.is_some_and(|(_, hi)| key.as_str() >= hi) {
                 break;
             }
-            // The group at the cursor's key was examined by the page before: it neither counts
-            // nor ends this one, so every bounded page moves its cursor forward.
+            // The group at the cursor's key, read again after the seek, counts but cannot end
+            // this page.
             let past = cursor.is_none_or(|c| key.as_str() > c.key.as_str());
-            page.count(past, group.len());
+            page.count(group.len());
             group.retain(|r| r.rule_type == rule_type && r.addr.is_none() && v.live(r, run));
             let before = |id: i64| cursor.is_some_and(|c| (key.as_str(), id) <= (c.key.as_str(), c.id));
             if let Some(id) = page.take(&mut group, before, |_| true) {
@@ -267,7 +266,7 @@ impl<'c> SegEntries<'c> {
         let mut group: Vec<Rec> = Vec::new();
         while let Some(head) = self.st(v, m.pull())? {
             let Some(addr) = head.addr else {
-                page.count(true, 1);
+                page.count(1);
                 continue;
             };
             let key = head.key.clone();
@@ -279,10 +278,13 @@ impl<'c> SegEntries<'c> {
             {
                 group.extend(self.st(v, m.pull())?);
             }
-            // The seek lands on the first address: the groups up to the cursor's were examined
-            // by the pages before, so they neither count nor end this one.
+            // The seek goes by first address only (the blocks are indexed by it): the groups of
+            // that address up to the cursor's are read again. They count, so a page reads at
+            // most its budget past them, but cannot end this page. There are few: one per range
+            // that starts at that address and key spelling it (a CIDR start has at most 33 in
+            // IPv4, 129 in IPv6).
             let past = after.is_none_or(|(ip, k, _)| (addr, key.as_str()) > (ip, k));
-            page.count(past, group.len());
+            page.count(group.len());
             group.retain(|r| r.rule_type == RuleType::Ip && v.live(r, run));
             let before = |id: i64| after.is_some_and(|at| (addr, key.as_str(), id) <= at);
             let in_range = |k: &str| range.is_none_or(|(lo, hi)| k >= lo && k < hi);
@@ -1907,7 +1909,8 @@ const RESIDENT_BLOCK_BYTES: usize = 4 << 20;
 struct Resident {
     budget: usize,
     held: usize,
-    kept: Vec<usize>,
+    /// The kept walks and the block bytes each was last charged.
+    kept: HashMap<usize, usize>,
     active: Option<usize>,
 }
 
@@ -1916,7 +1919,7 @@ impl Resident {
         Resident {
             budget,
             held: 0,
-            kept: Vec::new(),
+            kept: HashMap::new(),
             active: None,
         }
     }
@@ -1926,17 +1929,35 @@ impl Resident {
         let fits = self.held.saturating_add(bytes) <= self.budget;
         if fits {
             self.held += bytes;
-            self.kept.push(idx);
+            self.kept.insert(idx, bytes);
         }
         fits
     }
 
     /// Walk `idx` is advanced: the parked walk that was active before it, if another, to park.
     fn activate(&mut self, idx: usize) -> Option<usize> {
-        if self.kept.contains(&idx) {
+        if self.kept.contains_key(&idx) {
             return None;
         }
         self.active.replace(idx).filter(|&prev| prev != idx)
+    }
+
+    /// Walk `idx` was advanced and now holds `bytes`: a kept walk is charged what it holds now.
+    /// False when that no longer fits: the walk is no longer kept, and is to be parked (a
+    /// walk that moved into larger blocks would otherwise hold more than the budget says).
+    fn recharge(&mut self, idx: usize, bytes: usize) -> bool {
+        let Some(charged) = self.kept.get_mut(&idx) else {
+            return true;
+        };
+        let held = self.held.saturating_sub(*charged).saturating_add(bytes);
+        if held <= self.budget {
+            self.held = held;
+            *charged = bytes;
+            return true;
+        }
+        self.held = self.held.saturating_sub(*charged);
+        self.kept.remove(&idx);
+        false
     }
 
     /// The read is over: the parked walk that was active, to park.
@@ -1993,6 +2014,9 @@ fn keys_between_heap(
             }
             if let Some(next_key) = walks[idx].next_live_dns(reg, report_damage, None, hi)? {
                 heap.push(Reverse((next_key, idx)));
+            }
+            if !resident.recharge(idx, walks[idx].walk.block_bytes()) {
+                walks[idx].walk.park();
             }
         }
     }
@@ -2185,6 +2209,9 @@ impl RangeHeap {
             .map_err(|e| fail_view(reg, report_damage, &s.view, e))?
         {
             self.heap.push(Reverse((k, tag, idx)));
+        }
+        if !self.resident.recharge(idx, s.keyed.block_bytes()) {
+            s.keyed.park();
         }
         Ok(())
     }
@@ -3800,6 +3827,43 @@ mod tests {
         );
     }
 
+    /// #64: a bounded page resumes an address scan by first address, so the ranges that share
+    /// one (CIDRs of every length from one start) are read again on each page. They count
+    /// toward its budget, and every page still moves forward and the pages together hold the
+    /// unbounded read.
+    #[test]
+    fn a_bounded_address_scan_resumes_across_ranges_sharing_a_first_address() {
+        use crate::store::record::tests::cidr;
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, _mem) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let mut recs: Vec<Rec> = (8..=32u64)
+            .map(|len| cidr(len, &format!("10.0.0.0/{len}"), 1))
+            .collect();
+        recs.extend((1..20u64).map(|i| cidr(100 + i, &format!("10.0.{i}.0/24"), 1)));
+        write(&fs, "/d/staging/starts.seg", recs);
+        let seg = Segment::open(&fs, Path::new("/d/staging/starts.seg"), None).unwrap();
+        let row = control::ensure_store(&w.c, "ips").unwrap();
+        reg.install(row.view(vec![seg]));
+        let s = SegEntries::new(&w.c, reg);
+        let at = ("ips", HEAD);
+        let all = s
+            .feed_keys(at, RuleType::Ip, None, KeyFilter::All, None, 1000)
+            .unwrap()
+            .entries;
+        assert_eq!(all.len(), 25 + 19);
+        for (limit, scan) in [(1000, 1), (1000, 3), (2, 4), (7, 2)] {
+            let (got, pages) = drain_bounded(limit, |c| {
+                s.feed_keys_bounded(at, RuleType::Ip, None, KeyFilter::All, c, limit, scan)
+                    .unwrap()
+            });
+            assert_eq!(got, all, "limit {limit} scan {scan}");
+            assert!(pages <= all.len() + 1, "limit {limit} scan {scan}: {pages} pages");
+        }
+    }
+
     #[test]
     fn diagnostic_reads_report_damage_without_marking_the_live_store() {
         use crate::entries::Entries;
@@ -4951,5 +5015,72 @@ mod tests {
         let mut kept = OrderedEntries::open(reader.reg.clone(), &feeds, true).unwrap();
         kept.keys_between("example.sub.", "example.sub/", 1).unwrap();
         assert_eq!(pinned(&kept), 40);
+    }
+
+    /// #64: a stream kept within the resident budget is charged again as it advances: one that
+    /// moves into larger blocks than it was admitted with stops being kept once the total no
+    /// longer fits, so the blocks the heap holds between queries stay within the budget.
+    #[test]
+    fn range_heap_streams_kept_within_the_budget_are_charged_as_they_advance() {
+        use crate::store::record::tests::name;
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, _mem) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let mut pairs = Vec::new();
+        let mut next_id = 1u64;
+        for f in 0..6u64 {
+            let feed = format!("f{f}");
+            // Short records first, then long ones: the later blocks hold more bytes.
+            let recs: Vec<Rec> = (0..600u64)
+                .map(|k| {
+                    next_id += 1;
+                    let mut r = name(next_id, &format!("h{k:04}-{f}.sub.example"), 1);
+                    if k >= 300 {
+                        r.raw = format!("{}{}", r.raw, " ".repeat(900));
+                    }
+                    r
+                })
+                .collect();
+            let path = format!("/d/staging/{feed}.seg");
+            write(&fs, &path, recs);
+            let seg = Segment::open(&fs, Path::new(&path), None).unwrap();
+            let row = control::ensure_store(&w.c, &feed).unwrap();
+            reg.install(row.view(vec![seg]));
+            pairs.push(feed);
+        }
+        let feeds: Vec<FeedRun<'_>> = pairs.iter().map(|f| (f.as_str(), HEAD)).collect();
+        let held = |r: &OrderedEntries| -> usize {
+            r.range
+                .as_ref()
+                .unwrap()
+                .streams
+                .iter()
+                .map(|s| s.keyed.block_bytes())
+                .sum()
+        };
+        // What the streams hold once sought: the budget, so every one is admitted.
+        let mut probe = OrderedEntries::open(reg.clone(), &feeds, true).unwrap();
+        probe.keys_between("example.sub.", "example.sub/", 1).unwrap();
+        let budget = held(&probe);
+        assert!(budget > 0);
+
+        let mut reader = OrderedEntries::open(reg, &feeds, true).unwrap();
+        reader.set_resident_block_bytes(budget);
+        let mut after = "example.sub.".to_string();
+        let mut grew = false;
+        loop {
+            let page = reader.keys_between(&after, "example.sub/", 97).unwrap();
+            let now = held(&reader);
+            assert!(now <= budget, "{now} block bytes held past a budget of {budget}");
+            grew |= reader.range.as_ref().unwrap().resident.kept.len() < 6;
+            let Some(last) = page.last() else { break };
+            after.clone_from(last);
+        }
+        assert!(
+            grew,
+            "the streams moved into larger blocks and some stopped being kept"
+        );
     }
 }

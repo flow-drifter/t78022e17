@@ -304,7 +304,7 @@ pub trait EntrySource {
     ) -> Result<Page<KeyCursor>>;
 
     /// [`Self::feed_keys`] that stops once it has examined `scan` stored records, whether or not
-    /// `filter` took them: a heavy step stays bounded on a feed whose records the filter mostly
+    /// `filter` took them (at the end of the key's, or address's, group that reaches it): a heavy step stays bounded on a feed whose records the filter mostly
     /// skips (core.md §3), such as the plain addresses of an `ip` feed under
     /// [`KeyFilter::KeyedBlocks`]. Such a page holds fewer than `limit` entries, possibly none,
     /// and still has a cursor: the paging rule of the module docs holds only for pages that end

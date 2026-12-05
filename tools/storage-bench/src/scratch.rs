@@ -17,6 +17,10 @@ use picket_core::instance::{self, DataDirLock};
 /// The ownership marker.
 pub const MARKER: &str = ".storage-bench";
 
+/// The `core` layout's marker before [`MARKER`]: still the benchmark's, so a store an older
+/// build left (an interrupted crash test, say) opens and recovers; a reset replaces it.
+const LEGACY_MARKERS: &[&str] = &[".storage-bench-core"];
+
 /// How [`prepare`] treats the directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
@@ -60,13 +64,12 @@ pub fn prepare(root: &Path, open: Open) -> Result<DataDirLock> {
             root.display()
         );
     }
-    let owned = match entries.iter().find(|e| e.file_name() == MARKER) {
-        Some(e) => {
-            let md = std::fs::symlink_metadata(e.path())?;
-            md.is_file() && md.len() == 0
-        }
-        None => false,
+    let marker = |e: &&std::fs::DirEntry, names: &[&str]| {
+        names.iter().any(|n| e.file_name() == *n)
+            && std::fs::symlink_metadata(e.path()).is_ok_and(|md| md.is_file() && md.len() == 0)
     };
+    let current = entries.iter().any(|e| marker(&e, &[MARKER]));
+    let owned = current || entries.iter().any(|e| marker(&e, LEGACY_MARKERS));
     match (open, owned) {
         (Open::Fresh, false) if entries.is_empty() => {
             std::fs::File::create_new(root.join(MARKER))
@@ -92,6 +95,13 @@ pub fn prepare(root: &Path, open: Open) -> Result<DataDirLock> {
                     let p = entry.path();
                     held.push(instance::lock_data_dir(&p).map_err(|e| anyhow!("lock {}: {e}", p.display()))?);
                 }
+            }
+            // Owned by a legacy marker only: the current one goes in first, so the directory
+            // is never without one.
+            if !current {
+                std::fs::File::create_new(root.join(MARKER))
+                    .with_context(|| format!("write {MARKER} in {}", root.display()))?;
+                picket_core::util::fsync_dir(root)?;
             }
             for entry in entries {
                 if entry.file_name() == MARKER {
@@ -204,6 +214,21 @@ mod tests {
         assert_eq!(std::fs::read(target.join("core.db")).unwrap(), b"keep");
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir_all(&target).unwrap();
+
+        // A store an older build marked: opened as it is, and reset under the current marker.
+        let legacy = temp("scratch-legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join(".storage-bench-core"), b"").unwrap();
+        std::fs::write(legacy.join("core.db"), b"kept").unwrap();
+        drop(prepare(&legacy, Open::Existing).unwrap());
+        assert_eq!(std::fs::read(legacy.join("core.db")).unwrap(), b"kept");
+        drop(prepare(&legacy, Open::Fresh).unwrap());
+        let left: Vec<_> = std::fs::read_dir(&legacy)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from(MARKER)]);
+        std::fs::remove_dir_all(&legacy).unwrap();
 
         // A missing directory is created only for a fresh store.
         let missing = temp("scratch-missing");

@@ -569,9 +569,10 @@ impl<'a> View<'a> {
     /// literal rules that aren't exceptions), after `cursor` (`None`: from the start) in the
     /// order of [`EntrySource::feed_keys`]: the cross-feed scan's sweep of every key (core.md §3:
     /// a bounded step). Every entry read moves the cursor; only the view's rows are returned. The
-    /// read examines at most [`KEYED_BLOCKS_SCAN_FACTOR`] stored records per row of `limit`
-    /// ([`EntrySource::feed_keys_bounded`]), so a page can be short, or empty, with a cursor: an
-    /// `ip` feed of plain addresses holds no keyed block. The next cursor is `None` at the end.
+    /// read stops once it has examined [`KEYED_BLOCKS_SCAN_FACTOR`] stored records per row of
+    /// `limit` ([`EntrySource::feed_keys_bounded`], at the end of the key's or address's group
+    /// that reaches it), so a page can be short, or empty, with a cursor: an `ip` feed of plain
+    /// addresses holds no keyed block. The next cursor is `None` at the end.
     pub fn keyed_blocks_page(
         &self,
         c: &Connection,
