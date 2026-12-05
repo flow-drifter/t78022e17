@@ -286,7 +286,17 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
             .upstream_groups
             .get(id)
             .and_then(|g| preset_layer(Kind::Group, g.preset.as_ref()).err()),
-        _ => None,
+        EntityKind::Edge
+        | EntityKind::Listener
+        | EntityKind::Client
+        | EntityKind::Profile
+        | EntityKind::Proxy
+        | EntityKind::ForwardZone
+        | EntityKind::FeedProvider
+        | EntityKind::Feed
+        | EntityKind::Bundle
+        | EntityKind::Secret
+        | EntityKind::Settings => None,
     };
     if let Some(why) = why {
         o.err(

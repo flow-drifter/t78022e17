@@ -210,7 +210,7 @@ async fn a_dns_lookup_provider_asks_its_own_group_not_the_forwarding_one() {
         .apply(
             EntityKind::LookupProvider,
             Op::Create(json!({"id": "filter", "name": "Filter", "module": "dns",
-                "config": {"transport": "udp", "servers": {"group": "verdicts"},
+                "config": {"servers": {"group": "verdicts"},
                            "self_test": {"name": "selftest.example", "expect": "clean", "cron": "0 * * * *"}},
                 "recheck": {"enabled": false}})),
             Actor::cli(),

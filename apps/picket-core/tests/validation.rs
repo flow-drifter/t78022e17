@@ -205,10 +205,14 @@ fn mixed_group_refused() {
         EntityKind::Upstream,
         json!({"id": "dnsmasq", "name": "d", "protocol": "udp", "ip": "127.0.0.1", "port": 53, "operator": "lan"}),
     );
+    c.ok(
+        EntityKind::Upstream,
+        json!({"id": "pub-dot", "name": "p", "protocol": "dot", "ip": "1.1.1.1", "port": 853, "tls_host": "one.one.one.one", "operator": "cloudflare"}),
+    );
     refused(
         c.create(
             EntityKind::UpstreamGroup,
-            json!({"id": "g", "name": "g", "upstreams": ["dnsmasq", "cf-dot-1"]}),
+            json!({"id": "g", "name": "g", "upstreams": ["dnsmasq", "pub-dot"]}),
         ),
         "mixed_group",
     );
@@ -220,7 +224,7 @@ fn mixed_group_refused() {
     refused(
         c.update(
             EntityKind::Upstream,
-            "cf-dot-1",
+            "pub-dot",
             json!({"name": "x", "protocol": "udp", "ip": "1.1.1.1", "port": 53, "operator": "cloudflare"}),
         ),
         "plain_public",
@@ -579,10 +583,16 @@ fn crosscheck_group_independence_in_either_order() {
     refused(c.create(EntityKind::Profile, p.clone()), "crosscheck_domain");
     p["upstream_group"] = json!("checker");
     refused(c.create(EntityKind::Profile, p.clone()), "crosscheck_forwards");
-    // A member added to the checker's group is checked too.
+    // A member added to the checker's group is checked too (1.1.1.1 forwards for the default
+    // profile, as a member of the `cloudflare` group's preset).
     refused(
-        c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10", "cf-dot-1"])),
-        "crosscheck_forwards",
+        c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10", "cc-ip"])),
+        "crosscheck_ip",
+    );
+    // A preset's member is its group's: no other group names it.
+    refused(
+        c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10", "cloudflare--dot-v4a"])),
+        "owned_member",
     );
     // A group the cross-check uses can't be deleted.
     refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("checker".into())), "unknown_upstream_group");
@@ -2124,8 +2134,11 @@ fn lookup_provider_configs_follow_their_module_schema() {
     // A dns provider's config is checked too.
     let mut d = provider("dq");
     d["module"] = json!("dns");
-    d["config"] = json!({"servers": []});
-    refused(c.create(EntityKind::LookupProvider, d), "bad_config");
+    d["config"] = json!({"servers": {"group": "cloudflare"}, "rules": "nope"});
+    refused(c.create(EntityKind::LookupProvider, d.clone()), "bad_config");
+    // Its servers are a group, never a list of its own (#11).
+    d["config"] = json!({"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]});
+    refused(c.create(EntityKind::LookupProvider, d), "servers_group_only");
     let mut u = provider("um");
     u["module"] = json!("nope");
     refused(c.create(EntityKind::LookupProvider, u), "unknown_module");

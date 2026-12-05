@@ -488,7 +488,7 @@ async fn mandatory_protections() {
     let c = start_core(plain()).await;
     let pw = c.cookie();
     let url = format!("{}/api/ui/v1/upstream-groups", c.base("http"));
-    let body = json!({"id": "g1", "name": "G", "upstreams": ["cf-dot-1"]});
+    let body = json!({"id": "g1", "name": "G", "preset": {"id": "quad9"}});
     // Mutations without X-Picket-UI: 403.
     let r = client()
         .post(&url)

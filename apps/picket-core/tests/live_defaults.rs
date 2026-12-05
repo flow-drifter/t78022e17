@@ -1,6 +1,7 @@
-//! #12: lookup providers store their intent and inherit live defaults. A provider made from a
-//! preset (or from the code defaults alone) stores only what the admin set; the rest follows the
-//! release's defaults and the preset as it builds it, with each field's provenance.
+//! #12: lookup providers, upstreams and upstream groups store their intent and inherit live
+//! defaults. One made from a preset (or from the code defaults alone) stores only what the admin
+//! set; the rest follows the release's defaults and the preset as it builds it, with each field's
+//! provenance. A group preset's members are the group's own upstreams, built on every read.
 
 use crate::common;
 
@@ -40,58 +41,64 @@ async fn restarted(c: common::Core) -> common::Core {
     .await
 }
 
-fn quad9(transport: &str) -> Value {
-    json!({"id": "q9", "name": "Quad9", "module": "dns", "preset": {"id": "quad9", "params": {"transport": transport}}})
+/// A group from the `quad9` group preset (#12), as a `dns` provider names it.
+async fn quad9_group(c: &common::Core, id: &str, transport: &str) {
+    ok(
+        c,
+        Method::POST,
+        "/upstream-groups",
+        json!({"id": id, "name": id, "preset": {"id": "quad9", "params": {"transport": transport}}}),
+    )
+    .await;
+}
+
+/// A `dns` provider from the `quad9` preset, asking group `q9`.
+fn quad9() -> Value {
+    json!({"id": "q9", "name": "Quad9", "module": "dns", "preset": {"id": "quad9"}, "config": {"servers": {"group": "q9"}}})
 }
 
 /// Both inheritance paths for a new provider, sparse saves, explicit overrides that equal the
-/// inherited value, explicit `null`, reset, and the provenance the UI shows.
+/// inherited value, explicit `null`, reset, a swapped preset, and the provenance the UI shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn providers_inherit_from_defaults_and_presets() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    quad9_group(&c, "q9", "dot").await;
     // Defaults → Preset → provider: only the overrides are sent.
-    let mut body = quad9("dot");
+    let mut body = quad9();
     body["cache"] = json!({"clean_ttl_s": 60});
     ok(&c, Method::POST, "/lookup-providers", body.clone()).await;
     let (_, p) = get(&c, "/lookup-providers/q9").await;
-    assert_eq!(p["config"]["servers"].as_array().unwrap().len(), 4, "from the preset: {p}");
-    assert_eq!(p["config"]["transport"], "dot");
+    assert_eq!(p["config"]["servers"], json!({"group": "q9"}), "its group: {p}");
+    assert!(p["config"].get("transport").is_none(), "the group's members say");
+    assert_eq!(p["config"]["rules"].as_array().unwrap().len(), 4, "from the preset");
     assert_eq!(p["category"], "security", "the preset's category");
     assert_eq!(p["cache"]["clean_ttl_s"], 60);
     assert_eq!(p["cache"]["block_ttl_s"], 86_400, "the code default");
     let (st, v) = get(&c, "/lookup-providers/q9/resolved").await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["stored"]["cache"], json!({"clean_ttl_s": 60}), "only the override is stored: {v}");
-    assert!(v["stored"].get("config").is_none(), "the preset's config isn't copied");
+    assert_eq!(v["stored"]["cache"], json!({"clean_ttl_s": 60}), "only the overrides are stored: {v}");
+    assert_eq!(v["stored"]["config"], json!({"servers": {"group": "q9"}}), "the preset's config isn't copied");
     assert_eq!(v["stored"]["preset"]["id"], "quad9");
     let prov = &v["provenance"];
-    assert_eq!(prov["config.servers"]["source"], "preset");
-    assert_eq!(prov["config.servers"]["preset"], "quad9");
+    assert_eq!(prov["config.rules"]["source"], "preset");
+    assert_eq!(prov["config.rules"]["preset"], "quad9");
+    assert_eq!(prov["config.servers.group"]["source"], "override");
     assert_eq!(prov["cache.block_ttl_s"]["source"], "default");
     assert_eq!(prov["cache.clean_ttl_s"], json!({"source": "override", "inherited": 21_600, "inherited_from": "default"}));
     let layers: Vec<&str> = v["chain"].as_array().unwrap().iter().map(|l| l["layer"].as_str().unwrap()).collect();
     assert_eq!(layers, ["defaults", "preset", "provider"]);
     assert_eq!(v["chain"][1]["title"], "Quad9");
 
-    // A change of preset parameters changes the inherited config; the override stays.
-    let mut doh = quad9("doh");
-    doh["cache"] = json!({"clean_ttl_s": 60});
-    ok(&c, Method::PUT, "/lookup-providers/q9", doh).await;
-    let (_, p) = get(&c, "/lookup-providers/q9").await;
-    assert_eq!(p["config"]["transport"], "doh");
-    assert_eq!(p["config"]["servers"][0]["path"], "/dns-query");
-    assert_eq!(p["cache"]["clean_ttl_s"], 60);
-
     // A sparse save of other fields keeps the overrides it sends and inherits the rest; an
     // explicit value equal to the inherited one stays an override; `null` is a value.
-    let mut edit = quad9("doh");
-    edit["name"] = json!("Quad9 (DoH)");
+    let mut edit = quad9();
+    edit["name"] = json!("Quad9 (filtering)");
     edit["cache"] = json!({"block_ttl_s": 86_400});
     edit["recheck"] = json!({"max_per_day": null});
-    edit["config"] = json!({"self_test": null});
+    edit["config"]["self_test"] = Value::Null;
     ok(&c, Method::PUT, "/lookup-providers/q9", edit).await;
     let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
-    assert_eq!(v["effective"]["name"], "Quad9 (DoH)");
+    assert_eq!(v["effective"]["name"], "Quad9 (filtering)");
     assert_eq!(v["effective"]["cache"]["clean_ttl_s"], 21_600, "left out: inherited again (reset)");
     assert_eq!(v["provenance"]["cache.clean_ttl_s"]["source"], "default");
     assert_eq!(v["provenance"]["cache.block_ttl_s"]["source"], "override", "equal, but set here");
@@ -100,56 +107,153 @@ async fn providers_inherit_from_defaults_and_presets() {
     assert_eq!(v["effective"]["config"]["self_test"], Value::Null, "the preset's self-test is turned off");
     assert_eq!(v["provenance"]["config.self_test"]["inherited"]["name"], "isitblocked.org");
 
+    // Swapping the preset swaps what is inherited; the overrides stay.
+    let mut nx = quad9();
+    nx["preset"] = json!({"id": "nextdns", "params": {"self_test": "denied.example"}});
+    nx["cache"] = json!({"block_ttl_s": 86_400});
+    ok(&c, Method::PUT, "/lookup-providers/q9", nx).await;
+    let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
+    assert_eq!(v["effective"]["category"], "mixed");
+    assert_eq!(v["effective"]["config"]["self_test"]["name"], "denied.example");
+    assert_eq!(v["effective"]["config"]["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(v["provenance"]["cache.block_ttl_s"]["source"], "override");
+
     // Defaults → provider, no preset.
     ok(
         &c,
         Method::POST,
         "/lookup-providers",
-        json!({"id": "own", "name": "Own", "module": "dns", "config": {"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]}}),
+        json!({"id": "own", "name": "Own", "module": "dns", "config": {"servers": {"group": "cloudflare"}}}),
     )
     .await;
     let (_, v) = get(&c, "/lookup-providers/own/resolved").await;
     assert_eq!(v["chain"].as_array().unwrap().len(), 2, "{v}");
-    assert_eq!(v["provenance"]["config.servers"]["source"], "override");
+    assert_eq!(v["provenance"]["config.servers.group"]["source"], "override");
     assert_eq!(v["provenance"]["fail_mode"]["source"], "default");
     // The module's own defaults are resolved on core: the effective config (and so the edge's)
-    // holds them, as defaults.
+    // holds them, as defaults; the transport is the group's.
     assert_eq!(v["effective"]["config"]["qtype"], "A");
-    assert_eq!(v["effective"]["config"]["transport"], "dot");
+    assert!(v["effective"]["config"].get("transport").is_none(), "{v}");
     assert_eq!(v["provenance"]["config.qtype"]["source"], "default");
     // An unknown setting is refused at any depth, never stored unread.
     let (st, v) = send(&c, Method::PUT, "/lookup-providers/own", json!({"id": "own", "name": "Own", "module": "dns",
-        "config": {"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]}, "cache": {"api_key": "x"}}))
+        "config": {"servers": {"group": "cloudflare"}}, "cache": {"api_key": "x"}}))
     .await;
     assert!(st.is_client_error() && v.to_string().contains("cache.api_key"), "{st} {v}");
+    // A server list of its own, or a transport, is refused: a provider names a group (#11).
+    for config in [
+        json!({"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]}),
+        json!({"servers": {"group": "cloudflare"}, "transport": "dot"}),
+    ] {
+        let (st, v) = send(&c, Method::PUT, "/lookup-providers/own", json!({"id": "own", "name": "Own", "module": "dns", "config": config})).await;
+        assert!(st.is_client_error(), "{st} {v}");
+        assert!(v.to_string().contains("servers_group_only") || v.to_string().contains("transport_from_group"), "{v}");
+    }
 
     // A draft's view changes nothing.
-    let (st, v) = send(&c, Method::POST, "/lookup-modules/dns/resolve", json!({"preset": {"id": "nextdns", "params": {"profile": "abc123"}}})).await;
+    let (st, v) = send(&c, Method::POST, "/lookup-modules/dns/resolve", json!({"preset": {"id": "nextdns", "params": {"self_test": "x.example"}}})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["effective"]["config"]["servers"][0]["tls_host"], "abc123.dns.nextdns.io");
+    assert_eq!(v["effective"]["config"]["self_test"]["name"], "x.example");
     assert_eq!(v["effective"]["category"], "mixed");
     let (st, v) = send(&c, Method::POST, "/lookup-modules/dns/resolve", json!({"preset": {"id": "nope"}})).await;
     assert_eq!(st, StatusCode::OK);
     assert!(v["preset_problem"].as_str().unwrap().contains("no preset"), "{v}");
     // A provider may be called `resolve`: the draft view lives outside the providers' ids.
-    ok(&c, Method::POST, "/lookup-providers", json!({"id": "resolve", "name": "R", "module": "dns", "config": {"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]}})).await;
+    ok(&c, Method::POST, "/lookup-providers", json!({"id": "resolve", "name": "R", "module": "dns", "config": {"servers": {"group": "q9"}}})).await;
     let (st, _) = get(&c, "/lookup-providers/resolve").await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = send(&c, Method::POST, "/lookup-modules/nope/resolve", json!({})).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     // A preset that doesn't exist or doesn't build is refused on save.
     let (st, v) = send(&c, Method::POST, "/lookup-providers", json!({"id": "bad", "name": "Bad", "module": "dns", "preset": {"id": "nope"},
-        "config": {"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]}}))
+        "config": {"servers": {"group": "q9"}}}))
     .await;
     assert!(st.is_client_error(), "{v}");
     assert!(v.to_string().contains("bad_preset"), "{v}");
     // Only inheritable fields are stored: an unknown one is refused, never kept unread.
-    let mut extra = quad9("dot");
+    let mut extra = quad9();
     extra["$overrides"] = json!(["cache"]);
     let (st, v) = send(&c, Method::PUT, "/lookup-providers/q9", extra).await;
     assert!(st.is_client_error() && v.to_string().contains("unknown field"), "{st} {v}");
     let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
     assert_eq!(v["provenance"]["cache.block_ttl_s"]["inherited_from"], "default", "{v}");
+}
+
+/// Upstreams and groups (#12, `config::net_live`): an upstream preset sets the endpoint, a group
+/// preset gives the group its members, which the group owns; overrides, excluded slots and the
+/// group's own upstreams stay the admin's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upstreams_and_groups_inherit_from_presets() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let (_, presets) = get(&c, "/upstream-group-presets").await;
+    let ids: Vec<&str> = presets.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["cloudflare", "quad9", "nextdns"]);
+    let (_, presets) = get(&c, "/upstream-presets").await;
+    assert_eq!(presets.as_array().unwrap().len(), 3);
+    // A standalone upstream from a preset, with an override.
+    ok(&c, Method::POST, "/upstreams", json!({"id": "nx", "name": "NextDNS 2", "port": 8853,
+        "preset": {"id": "nextdns", "params": {"profile": "abc123", "address": "v4b"}}}))
+    .await;
+    let (_, u) = get(&c, "/upstreams/nx").await;
+    assert_eq!((u["ip"].as_str(), u["tls_host"].as_str(), u["operator"].as_str()), (Some("45.90.30.0"), Some("abc123.dns.nextdns.io"), Some("nextdns")), "{u}");
+    assert_eq!(u["port"], 8853);
+    let (_, v) = get(&c, "/upstreams/nx/resolved").await;
+    assert_eq!(v["provenance"]["port"]["source"], "override");
+    assert_eq!(v["provenance"]["port"]["inherited"], 853);
+    assert_eq!(v["provenance"]["ip"]["source"], "preset");
+    assert_eq!(v["stored"], json!({"id": "nx", "name": "NextDNS 2", "port": 8853, "preset": {"id": "nextdns", "params": {"profile": "abc123", "address": "v4b"}}}));
+    // A group from a preset, leaving its IPv6 members out, with an upstream of its own.
+    ok(&c, Method::POST, "/upstream-groups", json!({"id": "q9", "name": "Quad9", "strategy": "failover",
+        "preset": {"id": "quad9", "params": {"transport": "dot"}}, "exclude": ["v6a", "v6b"], "upstreams": ["nx"]}))
+    .await;
+    let (_, g) = get(&c, "/upstream-groups/q9").await;
+    assert_eq!(g["members"], json!(["q9--v4a", "q9--v4b"]), "{g}");
+    assert_eq!(g["upstreams"], json!(["q9--v4a", "q9--v4b", "nx"]));
+    assert_eq!(g["strategy"], "failover");
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert_eq!(v["stored"]["upstreams"], json!(["nx"]), "its own only: {v}");
+    assert_eq!(v["provenance"]["optimistic"]["source"], "preset");
+    assert_eq!(v["provenance"]["strategy"]["source"], "override");
+    assert_eq!(v["chain"][1]["id"], "quad9");
+    // Its members are built from their presets and are the group's own.
+    let (_, m) = get(&c, "/upstreams/q9--v4b").await;
+    assert_eq!((m["ip"].as_str(), m["owner"].as_str(), m["protocol"].as_str()), (Some("149.112.112.112"), Some("q9"), Some("dot")), "{m}");
+    let (st, v) = send(&c, Method::PUT, "/upstreams/q9--v4b", json!({"name": "mine", "port": 54})).await;
+    assert!(st.is_client_error() && v.to_string().contains("q9"), "{st} {v}");
+    let (st, _) = send(&c, Method::DELETE, "/upstreams/q9--v4b", Value::Null).await;
+    assert!(st.is_client_error(), "{st}");
+    // No other group names them, and `--` is kept for them.
+    let (st, v) = send(&c, Method::POST, "/upstream-groups", json!({"id": "other", "name": "o", "upstreams": ["q9--v4a"]})).await;
+    assert!(st.is_client_error() && v.to_string().contains("owned_member"), "{st} {v}");
+    let (st, v) = send(&c, Method::POST, "/upstreams", json!({"id": "a--b", "name": "x", "ip": "192.0.2.1", "tls_host": "a.example", "operator": "me"})).await;
+    assert!(st.is_client_error() && v.to_string().contains("--"), "{st} {v}");
+    // New preset parameters change the members; what the group set stays.
+    ok(&c, Method::PUT, "/upstream-groups/q9", json!({"id": "q9", "name": "Quad9", "strategy": "failover",
+        "preset": {"id": "quad9", "params": {"transport": "doh"}}, "exclude": ["v6a", "v6b"], "upstreams": ["nx"]}))
+    .await;
+    let (_, m) = get(&c, "/upstreams/q9--v4a").await;
+    assert_eq!((m["protocol"].as_str(), m["path"].as_str(), m["port"].as_u64()), (Some("doh"), Some("/dns-query"), Some(443)), "{m}");
+    // A provider asks the group's members.
+    ok(&c, Method::POST, "/lookup-providers", quad9()).await;
+    // They survive a restart (never stored: built from the group again).
+    let c = restarted(c).await;
+    let (_, g) = get(&c, "/upstream-groups/q9").await;
+    assert_eq!(g["upstreams"], json!(["q9--v4a", "q9--v4b", "nx"]), "{g}");
+    let (st, _) = get(&c, "/upstreams/q9--v4a").await;
+    assert_eq!(st, StatusCode::OK);
+    // The system group names the `cloudflare` preset.
+    let (_, g) = get(&c, "/upstream-groups/cloudflare").await;
+    assert_eq!(g["preset"]["id"], "cloudflare");
+    assert_eq!(g["members"].as_array().unwrap().len(), 5);
+    // Removing a group's preset removes its members: a provider left asking it is refused.
+    let (st, v) = send(&c, Method::PUT, "/upstream-groups/q9", json!({"id": "q9", "name": "Quad9", "upstreams": []})).await;
+    assert!(st.is_client_error(), "{st} {v}");
+    // A draft's view shows the members a preset would give.
+    let (st, v) = send(&c, Method::POST, "/upstream-group-drafts/resolve", json!({"id": "nd", "preset": {"id": "nextdns", "params": {"profile": "abc123"}}})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["effective"]["members"].as_array().unwrap().len(), 4);
+    let (_, v) = send(&c, Method::POST, "/upstream-drafts/resolve", json!({"preset": {"id": "quad9", "params": {"transport": "doh"}}})).await;
+    assert_eq!(v["effective"]["path"], "/dns-query");
 }
 
 /// A release that ships other defaults or presets changes inherited values at its first start,
@@ -158,7 +262,8 @@ async fn providers_inherit_from_defaults_and_presets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_update_changes_inherited_values_only() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    let mut body = quad9("dot");
+    quad9_group(&c, "q9", "dot").await;
+    let mut body = quad9();
     body["cache"] = json!({"clean_ttl_s": 60});
     ok(&c, Method::POST, "/lookup-providers", body).await;
     // What an earlier release resolved and wrote: other defaults and another preset build.
@@ -169,9 +274,10 @@ async fn a_release_update_changes_inherited_values_only() {
                 "UPDATE lookup_providers SET cache_json = ?1, config_json = ?2 WHERE id = 'q9'",
                 [
                     json!({"block_ttl_s": 7, "clean_ttl_s": 60, "unknown_ttl_s": 7, "error_ttl_s": 7, "max_mib": 1}).to_string(),
-                    json!({"transport": "dot", "servers": [{"ip": "192.0.2.9", "tls_host": "old.example"}]}).to_string(),
+                    json!({"servers": {"group": "q9"}, "rules": []}).to_string(),
                 ],
             )?;
+            db.execute("UPDATE upstream_groups SET members_json = '[]' WHERE id = 'q9'", [])?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -180,7 +286,9 @@ async fn a_release_update_changes_inherited_values_only() {
     let (_, p) = get(&c, "/lookup-providers/q9").await;
     assert_eq!(p["cache"]["block_ttl_s"], 86_400, "this release's default: {p}");
     assert_eq!(p["cache"]["clean_ttl_s"], 60, "the override stays");
-    assert_eq!(p["config"]["servers"][0]["ip"], "9.9.9.9", "this release's preset");
+    assert_eq!(p["config"]["rules"].as_array().unwrap().len(), 4, "this release's preset");
+    let (_, g) = get(&c, "/upstream-groups/q9").await;
+    assert_eq!(g["upstreams"].as_array().unwrap().len(), 4, "this release's group preset: {g}");
     let row: String = c
         .state
         .db
@@ -194,20 +302,26 @@ async fn a_release_update_changes_inherited_values_only() {
     assert_eq!(client.settings().cache.block_ttl_s, 86_400);
 }
 
-/// The config export keeps each provider's intent beside its effective definition; a restore
-/// stores the intent, so the provider keeps inheriting. A document without intents (from before
-/// #12) restores every field as set.
+/// The config export keeps each provider's, upstream's and group's intent beside its effective
+/// definition, and no group preset's members; a restore stores the intents, so they keep
+/// inheriting, and builds the members again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn export_and_restore_keep_the_intent() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    let mut body = quad9("dot");
+    ok(&c, Method::POST, "/upstream-groups", json!({"id": "q9", "name": "Quad9", "preset": {"id": "quad9"}, "exclude": ["v6b"]})).await;
+    let mut body = quad9();
     body["cache"] = json!({"clean_ttl_s": 60});
     ok(&c, Method::POST, "/lookup-providers", body).await;
     let r = ui(&c, Method::GET, "/config/export").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let doc: Value = r.json().await.unwrap();
     let cfg = &doc["configuration"];
-    assert_eq!(cfg["lookup_provider_intents"]["q9"], json!({"cache": {"clean_ttl_s": 60}}), "{cfg}");
+    assert_eq!(cfg["lookup_provider_intents"]["q9"], json!({"cache": {"clean_ttl_s": 60}, "config": {"servers": {"group": "q9"}}}), "{cfg}");
+    assert_eq!(cfg["upstream_group_intents"]["q9"], json!({"exclude": ["v6b"]}), "{cfg}");
+    assert!(
+        !cfg["upstreams"].as_array().unwrap().iter().any(|u| u["id"].as_str().unwrap().contains("--")),
+        "no group preset's members: {cfg}"
+    );
     let full = cfg["lookup_providers"].as_array().unwrap().iter().find(|p| p["id"] == "q9").unwrap();
     assert_eq!(full["cache"]["block_ttl_s"], 86_400, "the effective definition too");
 
@@ -221,38 +335,16 @@ async fn export_and_restore_keep_the_intent() {
     restore(doc.clone()).await;
     let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
     assert_eq!(v["stored"]["cache"], json!({"clean_ttl_s": 60}), "{v}");
-    assert_eq!(v["provenance"]["config.servers"]["source"], "preset");
-
-    let mut old = doc.clone();
-    old["configuration"].as_object_mut().unwrap().remove("lookup_provider_intents");
-    restore(old).await;
-    let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
-    assert_eq!(v["provenance"]["config.servers"]["source"], "override", "an older document's fields stay set: {v}");
-    assert_eq!(v["provenance"]["cache.block_ttl_s"]["source"], "override");
-    assert_eq!(v["effective"]["cache"]["block_ttl_s"], 86_400);
-
-    // An older document's provider that copied a preset and then dropped its rules and its
-    // self-test keeps them dropped: what was left out isn't brought back by the live preset.
-    let mut old = doc;
-    let cfg = old["configuration"].as_object_mut().unwrap();
-    cfg.remove("lookup_provider_intents");
-    for p in cfg["lookup_providers"].as_array_mut().unwrap() {
-        if p["id"] == "q9" {
-            let c = p["config"].as_object_mut().unwrap();
-            c.remove("rules");
-            c.remove("self_test");
-        }
-    }
-    restore(old).await;
-    let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
-    assert_eq!(v["effective"]["config"]["rules"], json!([]), "{v}");
-    assert_eq!(v["effective"]["config"]["self_test"], Value::Null, "{v}");
+    assert_eq!(v["provenance"]["config.rules"]["source"], "preset");
+    let (_, g) = get(&c, "/upstream-groups/q9").await;
+    assert_eq!(g["upstreams"], json!(["q9--v4a", "q9--v4b", "q9--v6a"]), "{g}");
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert_eq!(v["provenance"]["strategy"]["source"], "preset", "{v}");
     // A document whose intent a save would refuse is refused before anything is replaced.
-    let r = ui(&c, Method::GET, "/config/export").send().await.unwrap();
-    let mut bad: Value = r.json().await.unwrap();
+    let mut bad = doc;
     bad["configuration"]["lookup_provider_intents"]["q9"] = json!({"before_answer_timeout_ms": "soon"});
     let r = ui(&c, Method::PUT, "/config/export").json(&bad).send().await.unwrap();
     assert!(r.status().is_client_error(), "{}", r.status());
     let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
-    assert_eq!(v["effective"]["config"]["rules"], json!([]), "unchanged");
+    assert_eq!(v["stored"]["cache"], json!({"clean_ttl_s": 60}), "unchanged");
 }
