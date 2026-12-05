@@ -38,18 +38,16 @@ async fn provider_resolved(
     );
     // A preset that no longer builds, or an intent this release can't resolve, leaves core
     // running the last definition it resolved: that is what `effective` shows.
-    // Its `trigger` as the definition holds it (a kind's defaults filled in), as `GET
-    // feed-providers/{id}` shows it.
-    if v.preset_problem.is_some() || feed_live::resolve_provider_definition(&m.modules, p).is_err() {
+    // What core runs when it keeps the last definition (as a load decides it): that is what
+    // `effective` shows, and why, where no preset problem says it already.
+    if let Err(why) = feed_live::running_provider_definition(&m.modules, p) {
         v.effective = crate::config::store::for_ui(
             EntityKind::FeedProvider,
             serde_json::to_value(p).unwrap_or_default(),
         );
-    } else if let Some(o) = v.effective.as_object_mut() {
-        o.insert(
-            "trigger".into(),
-            feed_live::masked_provider(&serde_json::json!({"trigger": p.trigger}))["trigger"].clone(),
-        );
+        if v.preset_problem.is_none() && p.preset.is_some() {
+            v.preset_problem = Some(why);
+        }
     }
     Ok(Json(v))
 }
@@ -86,11 +84,8 @@ async fn feed_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such feed"))?;
     let mut v = feed_live::feed_view(&feed_live::managed_of_feed(f), &feed_live::stored_of_feed(f));
-    if feed_live::resolve_feed_definition(f).is_err() {
+    if feed_live::running_feed_definition(f).is_err() {
         v.effective = serde_json::to_value(f).unwrap_or_default();
-    } else if let Some(o) = v.effective.as_object_mut() {
-        // Each rule type's handling as the definition holds it, as `GET feeds/{id}` shows it.
-        o.insert("modes".into(), serde_json::to_value(&f.modes).unwrap_or_default());
     }
     Ok(Json(v))
 }

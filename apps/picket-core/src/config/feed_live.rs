@@ -313,23 +313,57 @@ pub fn resolve_provider_definition(
     Ok(def)
 }
 
-/// [`resolve_provider_definition`] for a load: kept as it is when it can't be resolved.
-pub fn refreshed_provider(modules: &crate::modules::Catalogues, p: FeedProviderDef) -> FeedProviderDef {
-    // A release whose module or preset no longer takes what the provider sets (a setting it
-    // dropped) leaves it with the last definition it ran with, as a preset it dropped does.
-    let resolved = resolve_provider_definition(modules, &p).and_then(|def| {
-        match (
-            modules.downloads.normalize(&def.module, &def.config),
-            modules.downloads.normalize(&p.module, &p.config),
-        ) {
-            (Err(e), Ok(_)) => Err(format!("its config: {e}")),
-            _ => Ok(def),
+/// Why a provider runs its last definition `p` rather than what its intent resolves to now: a
+/// preset this release drops, a setting it no longer takes, or a source its credentials were
+/// never approved for; `Ok` with the definition otherwise. [`refreshed_provider`] and the
+/// provider's `/resolved` view decide alike.
+pub fn running_provider_definition(
+    modules: &crate::modules::Catalogues,
+    p: &FeedProviderDef,
+) -> Result<FeedProviderDef, String> {
+    let def = resolve_provider_definition(modules, p)?;
+    // A release whose module no longer takes what the provider sets (a setting it dropped)
+    // leaves it with the last definition it ran with, as a preset it dropped does.
+    if let (Err(e), Ok(_)) = (
+        modules.downloads.normalize(&def.module, &def.config),
+        modules.downloads.normalize(&p.module, &p.config),
+    ) {
+        return Err(format!("its config: {e}"));
+    }
+    // A release that moves an inherited source to another host never takes the provider's
+    // credentials there unasked: the credentials set here were approved for the old one. The
+    // provider keeps its last definition until it is saved again (#70).
+    if p.module == def.module && destination(modules, p) != destination(modules, &def) {
+        let own = stored_of_provider(p);
+        if !super::model::secret_refs_in(own.get("config").unwrap_or(&Value::Null)).is_empty() {
+            return Err(
+                "its preset now reads from another host, and it sends credentials set here: it keeps its last source until it is saved, so they never go to the new host unasked"
+                    .into(),
+            );
         }
-    });
-    match resolved {
+    }
+    Ok(def)
+}
+
+/// The host a provider's config sends its requests to, as far as its module's location says.
+fn destination(modules: &crate::modules::Catalogues, p: &FeedProviderDef) -> String {
+    let location = modules
+        .downloads
+        .get(&p.module)
+        .map(|m| m.location(&p.config))
+        .unwrap_or_default();
+    url::Url::parse(&location)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or(location)
+}
+
+/// [`running_provider_definition`] for a load: kept as it is when it can't be resolved.
+pub fn refreshed_provider(modules: &crate::modules::Catalogues, p: FeedProviderDef) -> FeedProviderDef {
+    match running_provider_definition(modules, &p) {
         Ok(def) => def,
         Err(e) => {
-            tracing::warn!(provider = %p.id, error = %e, "a feed provider's stored intent doesn't resolve; keeping its last definition");
+            tracing::warn!(provider = %p.id, error = %e, "a feed provider keeps its last definition");
             p
         }
     }
@@ -431,10 +465,17 @@ pub fn provider_view(
         .as_object()
         .cloned()
         .unwrap_or_default();
+    let mut effective = with_managed(&r.effective, &managed_masked);
+    // The trigger as the definition holds it (its kind's defaults filled in), where it resolves.
+    if let Ok((def, _, _)) = resolve_provider(modules, managed, stored)
+        && let (Some(o), Ok(t)) = (effective.as_object_mut(), serde_json::to_value(&def.trigger))
+    {
+        o.insert("trigger".into(), t);
+    }
     View {
         stored: with_managed(&stored_masked, &managed_masked),
         inherited: r.inherited.clone(),
-        effective: masked_provider(&with_managed(&r.effective, &managed_masked)),
+        effective: masked_provider(&effective),
         provenance: r.provenance,
         chain,
         preset_problem,
@@ -577,9 +618,24 @@ pub fn resolve_feed_definition(f: &FeedDef) -> Result<FeedDef, String> {
     Ok(def)
 }
 
-/// [`resolve_feed_definition`] for a load: kept as it is when it can't be resolved.
+/// Why a feed runs its last definition `f` rather than what its intent resolves to now: an intent
+/// this release can't read, or settings that would be invalid together (a release's new default
+/// beside a gate the feed sets, such as a `min_entries` above its own `max_entries`); `Ok` with
+/// the definition otherwise. [`refreshed_feed`] and the feed's `/resolved` view decide alike.
+pub fn running_feed_definition(f: &FeedDef) -> Result<FeedDef, String> {
+    let def = resolve_feed_definition(f)?;
+    let now = super::validate::feed_setting_issues(&def);
+    if let Some(i) = now.first()
+        && super::validate::feed_setting_issues(f).is_empty()
+    {
+        return Err(format!("its settings would be invalid: {}", i.message));
+    }
+    Ok(def)
+}
+
+/// [`running_feed_definition`] for a load: kept as it is when it can't be resolved.
 pub fn refreshed_feed(f: FeedDef) -> FeedDef {
-    match resolve_feed_definition(&f) {
+    match running_feed_definition(&f) {
         Ok(def) => def,
         Err(e) => {
             tracing::warn!(feed = %f.id, error = %e, "a feed's stored intent doesn't resolve; keeping its last definition");
@@ -611,10 +667,17 @@ pub fn new_provider_feed(managed: Map<String, Value>, template: Option<&Value>) 
 pub fn feed_view(managed: &Map<String, Value>, stored: &Value) -> View {
     let (format, manual) = feed_kind(managed);
     let r = layers::resolve_with(&feed_defaults(format, manual), None, stored, FEED_LEAVES);
+    let mut effective = with_managed(&r.effective, managed);
+    // Each rule type's handling as the definition holds it, where it resolves.
+    if let Ok((def, _)) = resolve_feed(managed, stored)
+        && let (Some(o), Ok(m)) = (effective.as_object_mut(), serde_json::to_value(&def.modes))
+    {
+        o.insert("modes".into(), m);
+    }
     View {
         stored: with_managed(stored, managed),
         inherited: r.inherited.clone(),
-        effective: with_managed(&r.effective, managed),
+        effective,
         provenance: r.provenance,
         chain: vec![
             Layer {
@@ -907,6 +970,67 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(stored_of_feed(&f)["format_options"]["domains_as"], "exact");
+    }
+
+    /// A release's new default beside a gate the feed sets that would make them invalid together
+    /// leaves the feed with its last definition.
+    #[test]
+    fn a_new_default_that_conflicts_with_a_feeds_own_gate_keeps_the_last_definition() {
+        let f = FeedDef {
+            id: "f".into(),
+            update_gates: UpdateGates {
+                min_entries: None,
+                max_entries: Some(0),
+                ..Default::default()
+            },
+            stored: Some(json!({"update_gates": {"max_entries": 0}})),
+            ..Default::default()
+        };
+        assert!(running_feed_definition(&f).unwrap_err().contains("min_entries"));
+        assert_eq!(refreshed_feed(f.clone()), f);
+    }
+
+    /// A release that moves an inherited source to another host keeps a provider that sends
+    /// credentials set here on its last source; one without credentials follows the preset.
+    #[test]
+    fn credentials_never_follow_an_inherited_source_to_another_host() {
+        let modules = crate::modules::Catalogues::default();
+        let p = |headers: Value| FeedProviderDef {
+            id: "firehol".into(),
+            module: "http".into(),
+            config: json!({"url": "https://old.example/l.netset", "headers": headers}),
+            preset: Some(json!({"id": "firehol-level1"})),
+            stored: Some(json!({"config": {"headers": headers}})),
+            ..Default::default()
+        };
+        let with_key = p(json!({"Authorization": "${secret:firehol}"}));
+        assert!(
+            running_provider_definition(&modules, &with_key)
+                .unwrap_err()
+                .contains("another host")
+        );
+        assert_eq!(refreshed_provider(&modules, with_key.clone()), with_key);
+        let plain = p(json!({"Accept": "text/plain"}));
+        assert_eq!(
+            refreshed_provider(&modules, plain).config["url"],
+            "https://iplists.firehol.org/files/firehol_level1.netset"
+        );
+    }
+
+    #[test]
+    fn a_drafts_effective_trigger_has_its_kinds_defaults() {
+        let modules = crate::modules::Catalogues::default();
+        let v = provider_view(
+            &modules,
+            &managed(json!({"module": "github"})),
+            &json!({"config": {"owner": "o", "repo": "r"}, "trigger": {"kind": "cron", "cron": "0 3 * * *"}}),
+        );
+        assert_eq!(v.effective["trigger"]["min_interval"], "2m", "{}", v.effective);
+        assert_eq!(
+            v.stored["trigger"],
+            json!({"kind": "cron", "cron": "0 3 * * *"}),
+            "as stored"
+        );
     }
 
     #[test]

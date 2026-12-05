@@ -69,7 +69,9 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
   // What Remove preset keeps, set here: each leaf core says comes from the preset, whatever the
   // module's schema lists (read or not yet); for a preset core cannot build, each setting of the
   // last definition core keeps running that is not set here.
-  const kept = keptOnRemove(source, view.preset_problem ? view : null, isSet);
+  // The broken preset's fallback while it is still the one named; another chosen in the draft
+  // gives its own values (the draft's view).
+  const kept = keptOnRemove(source, view.preset_problem && !changed ? view : null, isSet);
   return (
     <InheritsPanel view={source} own="This provider" what="provider" setLabels={(api.inheritance?.overrides ?? []).map(providerSettingLabel)} preset={presetLayerLink("feed")}>
       {view.preset_problem && (

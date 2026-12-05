@@ -26,6 +26,16 @@ interface Lists {
   checkAt: Record<string, number>;
   /** How an admin ended a feed's held update (API-NEEDS A-7): accepted or discarded, and when. */
   ended: Record<string, { how: "accepted" | "discarded"; at: number }>;
+  /**
+   * What a save stored (#70), by `feeds/<id>` and `feed-providers/<id>`: a value set here equal to
+   * what is inherited stays set here, beside the definition it runs with.
+   */
+  intents: Record<string, Record<string, unknown>>;
+}
+
+/** The intent a save stored for `kind`/`id` in the demo, if any (#70). */
+export function savedIntent(s: DemoState, kind: "feeds" | "feed-providers", id: string): Record<string, unknown> | undefined {
+  return listsOf(s).intents[`${kind}/${id}`];
 }
 
 const state = new WeakMap<DemoState, Lists>();
@@ -57,6 +67,7 @@ function listsOf(s: DemoState): Lists {
     },
     checkAt: {},
     ended: {},
+    intents: {},
   };
   state.set(s, l);
   return l;
@@ -264,7 +275,9 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     }
     if (seg[0] === "feeds" && seg[2] === "resolved") {
       const f = s.feeds.find((x) => x.id === seg[1]);
-      return f ? ok(feedView(f as Record<string, unknown>)) : notFound("feed");
+      if (!f) return notFound("feed");
+      const intent = l.intents[`feeds/${f.id}`];
+      return ok(intent ? feedIntentView(intent) : feedView(f as Record<string, unknown>));
     }
     if (path === "/feed-providers") return ok(page(l.providers));
     if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
@@ -276,7 +289,10 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
       if (!provider) return notFound("feed provider");
       if (seg.length === 2) return ok(provider);
       // Live defaults (#70): core's view, as the mock core resolves it (src/test/feed-core.ts).
-      if (seg[2] === "resolved") return ok(providerView(provider as Record<string, unknown>));
+      if (seg[2] === "resolved") {
+        const intent = l.intents[`feed-providers/${provider.id}`];
+        return ok(intent ? providerIntentView(intent) : providerView(provider as Record<string, unknown>));
+      }
       if (seg[2] === "status") return ok(providerStatus(s, l, provider, now));
       if (seg[2] === "checks") return ok(page(provider.id === "hagezi" ? checks(now) : checks(now).slice(0, 12).map((c) => ({ ...c, ok: true, error: null, duration_ms: 610 }))));
       if (seg[2] === "listing") return ok(listing(s, l, provider, q));
@@ -301,6 +317,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
       // The body is the feed's intent (#70): what it runs with is resolved as core resolves it;
       // its provider and file are core's to keep.
       const intent = { ...(body as Record<string, unknown>), id: f.id, provider: f.provider ?? null, file: f.file ?? null, system: f.system ?? false };
+      l.intents[`feeds/${f.id}`] = intent;
       s.feeds[i] = feedIntentView(intent).effective as FeedDef;
       reconcile(s);
       publish();
@@ -317,7 +334,8 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
   }
   if (provider && method === "PUT" && seg.length === 2) {
     // The body is the provider's intent (#70): what it runs with is resolved as core resolves it.
-    const next = providerIntentView({ ...(body as Record<string, unknown>), id: provider.id, system: provider.system ?? false }).effective as FeedProviderDef;
+    const intent = { ...(body as Record<string, unknown>), id: provider.id, system: provider.system ?? false };
+    const next = providerIntentView(intent).effective as FeedProviderDef;
     const gone = s.feeds.filter((f) => f.provider === provider.id && f.file && !selects(next, f.file));
     if (gone.length > 0 && q.get("delete_unselected") !== "true")
       return { status: 409, body: { error: { code: "conflict", message: `this edit stops selecting feeds ${gone.map((f) => f.id).join(", ")}; they will be deleted: save again with delete_unselected=true to confirm` } } };
@@ -325,6 +343,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     s.feeds = s.feeds.filter((f) => !ids.has(f.id));
     for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };
     l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
+    l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
     reconcile(s);
     publish();
     return ok({ id: provider.id, entity: next, warnings: [], feeds_deleted: [...ids] });

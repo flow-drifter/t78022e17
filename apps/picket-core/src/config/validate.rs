@@ -2809,6 +2809,90 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
     }
 }
 
+/// The rules on a feed's parsing settings and update gates alone (#70: what a release's new
+/// defaults could break in a feed that sets some of them itself).
+fn feed_setting_rules(o: &mut Out, id: &str, f: &FeedDef) {
+    let e = "feed";
+    if f.format_options.domains_as.is_some() && f.format != FeedFormat::Plain {
+        o.err(
+            e,
+            id,
+            Some("format_options.domains_as"),
+            "plain_only",
+            "domains_as applies to the plain format only".into(),
+        );
+    }
+    for (field, spec) in [
+        ("modes.dns", &f.modes.dns),
+        ("modes.ip", &f.modes.ip),
+        ("modes.browser", &f.modes.browser),
+    ] {
+        if let Some(x) = spec.expire_after {
+            if spec.mode != Mode::Aggregate {
+                o.err(
+                    e,
+                    id,
+                    Some(field),
+                    "expire_needs_aggregate",
+                    "expire_after applies to aggregate mode only".into(),
+                );
+            }
+            if x.as_secs() < 3600 || x.as_secs() > 366 * 86_400 {
+                o.err(e, id, Some(field), "range", "expire_after must be 1h–366d".into());
+            }
+        }
+    }
+    let s = &f.update_gates;
+    let ratio_ok = |r: f64| r.is_finite() && (0.0..=1.0).contains(&r);
+    if !ratio_ok(s.max_change_ratio) || !ratio_ok(s.max_parse_error_ratio) {
+        o.err(
+            e,
+            id,
+            Some("update_gates"),
+            "range",
+            "ratios must be between 0 and 1".into(),
+        );
+    }
+    if s.reject_drop_ratio.is_some_and(|r| !ratio_ok(r) || r <= 0.0) {
+        o.err(
+            e,
+            id,
+            Some("update_gates.reject_drop_ratio"),
+            "range",
+            "reject_drop_ratio must be above 0 and at most 1".into(),
+        );
+    }
+    if let (Some(a), Some(b)) = (s.min_entries, s.max_entries)
+        && a > b
+    {
+        o.err(
+            e,
+            id,
+            Some("update_gates"),
+            "range",
+            "min_entries must be ≤ max_entries".into(),
+        );
+    }
+    if s.confirm_after.as_secs() > 7 * 86_400 {
+        o.err(
+            e,
+            id,
+            Some("update_gates.confirm_after"),
+            "range",
+            "confirm_after must be ≤ 7d".into(),
+        );
+    }
+}
+
+/// The errors of a feed's parsing settings and update gates alone (see [`feed_setting_rules`]).
+pub fn feed_setting_issues(f: &FeedDef) -> Vec<Issue> {
+    let mut o = Out(Vec::new());
+    feed_setting_rules(&mut o, &f.id, f);
+    o.0.into_iter()
+        .filter(|i| i.severity == Severity::Error)
+        .collect()
+}
+
 fn feed_rules(m: &Model, o: &mut Out) {
     let e = "feed";
     let reg = &m.modules.downloads;
@@ -2875,75 +2959,7 @@ fn feed_rules(m: &Model, o: &mut Out) {
                 "system feeds stay manual feeds".into(),
             );
         }
-        if f.format_options.domains_as.is_some() && f.format != FeedFormat::Plain {
-            o.err(
-                e,
-                id,
-                Some("format_options.domains_as"),
-                "plain_only",
-                "domains_as applies to the plain format only".into(),
-            );
-        }
-        for (field, spec) in [
-            ("modes.dns", &f.modes.dns),
-            ("modes.ip", &f.modes.ip),
-            ("modes.browser", &f.modes.browser),
-        ] {
-            if let Some(x) = spec.expire_after {
-                if spec.mode != Mode::Aggregate {
-                    o.err(
-                        e,
-                        id,
-                        Some(field),
-                        "expire_needs_aggregate",
-                        "expire_after applies to aggregate mode only".into(),
-                    );
-                }
-                if x.as_secs() < 3600 || x.as_secs() > 366 * 86_400 {
-                    o.err(e, id, Some(field), "range", "expire_after must be 1h–366d".into());
-                }
-            }
-        }
-        let s = &f.update_gates;
-        let ratio_ok = |r: f64| r.is_finite() && (0.0..=1.0).contains(&r);
-        if !ratio_ok(s.max_change_ratio) || !ratio_ok(s.max_parse_error_ratio) {
-            o.err(
-                e,
-                id,
-                Some("update_gates"),
-                "range",
-                "ratios must be between 0 and 1".into(),
-            );
-        }
-        if s.reject_drop_ratio.is_some_and(|r| !ratio_ok(r) || r <= 0.0) {
-            o.err(
-                e,
-                id,
-                Some("update_gates.reject_drop_ratio"),
-                "range",
-                "reject_drop_ratio must be above 0 and at most 1".into(),
-            );
-        }
-        if let (Some(a), Some(b)) = (s.min_entries, s.max_entries)
-            && a > b
-        {
-            o.err(
-                e,
-                id,
-                Some("update_gates"),
-                "range",
-                "min_entries must be ≤ max_entries".into(),
-            );
-        }
-        if s.confirm_after.as_secs() > 7 * 86_400 {
-            o.err(
-                e,
-                id,
-                Some("update_gates.confirm_after"),
-                "range",
-                "confirm_after must be ≤ 7d".into(),
-            );
-        }
+        feed_setting_rules(o, id, f);
         // feeds.md §1: safety_check_against names only warn bundles.
         for w in f.effective_safety_check_against() {
             match m.bundles.get(&w) {

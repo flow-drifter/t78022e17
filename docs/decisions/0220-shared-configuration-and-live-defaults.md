@@ -324,9 +324,16 @@ provenance entry. An override therefore never keeps a field of another variant (
     start, so no feed is created or deleted then.
 
   A row adopted without a recorded intent gets one written and is no change of its own. A stored
-  intent this release can't take (a module setting it dropped, a value of the wrong type) leaves
-  the provider or feed with the last definition it ran with, as a dropped preset does, so core
-  still starts.
+  intent this release can't take leaves the provider or feed with the last definition it ran
+  with, as a dropped preset does, so core still starts:
+  - a module setting the release dropped, or a value of the wrong type;
+  - a feed's settings that would be invalid together, such as a new default `min_entries` above a
+    `max_entries` the feed sets;
+  - a provider whose preset now reads from another host while it sends credentials set here
+    (`${secret:…}` in its own `config`): those were approved for the old host, so it keeps its
+    last source until it is saved again. Its view says why (`preset_problem`).
+
+  The `/resolved` views decide alike and show the definition core runs.
 
   No bundled preset or default sets an `sqs` trigger, so an inherited trigger change never starts
   or stops an SQS task.
