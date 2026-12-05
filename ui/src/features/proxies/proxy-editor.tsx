@@ -38,7 +38,9 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
   const [authenticated, setAuthenticated] = React.useState(Boolean(saved?.authentication));
   // Typed text or a stored secret's reference; the password is always a stored secret's.
   const [username, setUsername] = React.useState(initialUsername(saved?.authentication));
-  const isPlain = secretNameOf(username) === null;
+  // A stored literal that reads as a reference stays a literal until the field is changed.
+  const [literal, setLiteral] = React.useState(Boolean(saved?.authentication && !("username_secret" in saved.authentication)));
+  const isPlain = literal || secretNameOf(username) === null;
   const usernameError = isPlain ? validatePlainUsername(username, protocol) : undefined;
   const validUsername = Boolean(username) && !usernameError;
   const [password, setPassword] = React.useState(saved?.authentication?.password_secret ?? "");
@@ -97,7 +99,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
           </label>
           {authenticated && <>
             <Field label="Username" required help={isPlain ? "Typed here, visible in configuration and exports; or a stored secret." : undefined} error={usernameError}>
-              {(control) => <TextOrSecretField control={control} label="Username" value={username} onChange={(v) => setUsername(v ?? "")} />}
+              {(control) => <TextOrSecretField control={control} label="Username" value={username} literal={literal} onChange={(v) => { setLiteral(false); setUsername(v ?? ""); }} />}
             </Field>
             <Field label="Password" required help="Always a stored secret.">
               {(control) => <SecretField control={control} label="Password" value={password} onChange={(v) => setPassword(v ?? "")} />}

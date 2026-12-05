@@ -108,7 +108,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
           [
             "By the client list now",
             !ready ? (
-              clients.error || profiles.error || settings.error ? (
+              clients.error || profiles.error || networks.error || settings.error ? (
                 "could not be read"
               ) : (
                 "reading…"

@@ -199,3 +199,23 @@ describe("upstreams and groups (#12, decision record 0220)", () => {
     expect(tallyWords({ set: 0, preset: 0, default: 3 })).toBe("3 defaults");
   });
 });
+
+describe("keys that name object members (CodeRabbit)", () => {
+  it("are kept as own keys through put, overlay and a save, without touching a prototype", () => {
+    const headers = Object.fromEntries([["constructor", "a"], ["prototype", "b"], ["__proto__", "c"]]);
+    const values = { id: "h", name: "H", module: "http_json", preset: null, config: { headers } };
+    const body = intentOf(values, leafPaths({ config: values.config }), LOOKUP_LAYERS) as { config: { headers: Record<string, unknown> } };
+    expect(Object.entries(body.config.headers)).toEqual(Object.entries(headers));
+    expect(Object.entries(overlay({}, headers) as object)).toEqual(Object.entries(headers));
+    expect(put({}, "__proto__.polluted", 1)).toBeTruthy();
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+  });
+
+  it("merges a group's preset and its exclusions as one", () => {
+    const base = { id: "g", name: "G", preset: { id: "quad9", params: {} } };
+    const mine = { ...base, preset: { id: "nextdns", params: {} } };
+    const theirs = { ...base, exclude: ["v4a"] };
+    expect(mergeIntents(base, mine, theirs, GROUP_LAYERS)).toEqual(mine);
+    expect(mergeIntents(base, { ...base, name: "Mine" }, theirs, GROUP_LAYERS)).toEqual({ ...theirs, name: "Mine" });
+  });
+});

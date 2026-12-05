@@ -15,6 +15,7 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useIfMounted } from "@/lib/if-mounted";
 import { cn } from "@/lib/utils";
 import { clientSummary, entrySummary, isClientRef, networksWithMacs, orderNetworks, refKey, refLabel, sameRef } from "./model";
 import { NetworkForm } from "./network-page";
@@ -74,6 +75,22 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
 const networkText = (n: NetworkDef) => [n.id, n.name, ...n.entries];
 const clientText = (c: ClientDef) => [c.name ?? "", ...(c.macs ?? []), ...(c.source_ips ?? [])];
 
+/** A new network made where it is needed; one saved after the dialog was dismissed is not added. */
+function NewNetworkDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (n: NetworkDef) => void }) {
+  const ifOpen = useIfMounted();
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>New network</DialogTitle>
+          <DialogDescription>A named set of address ranges and MAC addresses. Profiles, edges and Settings refer to it by name, so a change here reaches all of them.</DialogDescription>
+        </DialogHeader>
+        <NetworkForm saveLabel="Create and add" onCancel={onClose} onSaved={ifOpen(onSaved)} />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /**
  * The dialog: a search, then the built-in networks, the admin's networks and (where taken) the
  * client entries, each toggled in or out of the list at once; "New network" makes one in place.
@@ -93,22 +110,13 @@ function PickerDialog({ title, purpose, value, onChange, allowClients, onClose }
   const toggle = (r: SourceRef) => onChange(has(r) ? value.filter((x) => !sameRef(x, r)) : [...value, r]);
   if (creating) {
     return (
-      <Dialog open onOpenChange={(open) => !open && setCreating(false)}>
-        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>New network</DialogTitle>
-            <DialogDescription>A named set of address ranges and MAC addresses. Profiles, edges and Settings refer to it by name, so a change here reaches all of them.</DialogDescription>
-          </DialogHeader>
-          <NetworkForm
-            saveLabel="Create and add"
-            onCancel={() => setCreating(false)}
-            onSaved={(n) => {
-              if (!has({ network: n.id })) onChange([...value, { network: n.id }]);
-              setCreating(false);
-            }}
-          />
-        </DialogContent>
-      </Dialog>
+      <NewNetworkDialog
+        onClose={() => setCreating(false)}
+        onSaved={(n) => {
+          if (!has({ network: n.id })) onChange([...value, { network: n.id }]);
+          setCreating(false);
+        }}
+      />
     );
   }
   const none = networks.data && (!allowClients || clients.data) && term !== "" && builtIn.length + mine.length + people.length === 0;

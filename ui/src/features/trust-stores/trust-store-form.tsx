@@ -55,7 +55,7 @@ function CertificateLine({ c, index }: { c: Certificate; index: number }) {
       </p>
       <p className="flex flex-wrap items-center gap-x-2 pl-7 text-small">
         <span>Valid until {formatTime(c.not_after)}</span>
-        {state === "expired" && <StatusText tone="critical">Expired: servers it vouches for are refused</StatusText>}
+        {state === "expired" && <StatusText tone="critical">Expired: replace it. Servers it vouches for are still accepted while their own certificates are valid</StatusText>}
         {state === "soon" && <StatusText tone="attention">Expires within 30 days</StatusText>}
       </p>
     </li>
@@ -83,7 +83,7 @@ export function CertificateList({ store }: { store: TrustStoreDef }) {
  * typed); a saved one keeps its id. `onCancel` puts a Cancel button in the save bar (a picker's
  * dialog); `onSaved` gets the saved store.
  */
-export function TrustStoreForm({ saved, onSaved, onCancel, actions }: { saved?: TrustStoreDef; onSaved: (store: TrustStoreDef) => void; onCancel?: () => void; actions?: React.ReactNode }) {
+export function TrustStoreForm({ saved, onSaved, onCancel, onDirty, actions }: { saved?: TrustStoreDef; onSaved: (store: TrustStoreDef) => void; onCancel?: () => void; /** Hears whether the form holds a draft (a dialog around it asks before dropping one). */ onDirty?: (dirty: boolean) => void; actions?: React.ReactNode }) {
   const save = useSaveEntity("trust-stores");
   const guard = usePageDraftGuard();
   const start = React.useMemo(() => valuesOf(saved), [saved]);
@@ -98,6 +98,7 @@ export function TrustStoreForm({ saved, onSaved, onCancel, actions }: { saved?: 
       onSaved((outcome.entity as TrustStoreDef | null | undefined) ?? body);
     },
   });
+  React.useEffect(() => onDirty?.(guard.dirty), [onDirty, guard.dirty]);
   const v = form.values;
   const names = useNameAndId(form.set);
   return (

@@ -148,3 +148,17 @@ it("stores new secrets from both credential fields and chooses them", async () =
     username_secret: "${secret:new-user}", password_secret: "${secret:new-password}",
   }));
 });
+
+it("keeps a typed username that reads as a reference a typed one on an unrelated save (CodeRabbit)", async () => {
+  const user = userEvent.setup();
+  const authentication = { username: "${secret:feed-user}", password_secret: "${secret:feed-password}" };
+  const store = entityStore("proxies", [{ ...relay, authentication }]);
+  mockApi([...store.routes, { method: "GET", path: "/secrets", body: { items: [] } }]);
+  renderApp("/proxies");
+  await user.click(await screen.findByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("textbox", { name: /^Username/ })).toHaveValue(authentication.username);
+  await user.type(dialog.getByLabelText(/^Name/), " 2");
+  await user.click(dialog.getByRole("button", { name: "Save proxy" }));
+  await waitFor(() => expect(store.list()[0]).toMatchObject({ name: "Egress 2", authentication }));
+});

@@ -109,7 +109,7 @@ interface PresetMemberView {
  * `effective.preset_members`: each with its slot, id and the upstream it is. Whether one is left
  * out follows the form's `exclude` at once (core's `left_out` says the same once it is read).
  */
-export function usePresetMembers(group: { id: string; preset: PresetRef | null; exclude: string[] }): { members: PresetMember[]; reading: boolean; problem: string | null } {
+export function usePresetMembers(group: { id: string; preset: PresetRef | null; exclude: string[] }): { members: PresetMember[]; reading: boolean; problem: string | null; error: unknown; retry: () => void } {
   const id = group.id || "draft";
   const view = useDraftView("group", group.preset ? { id, name: id, preset: group.preset, exclude: group.exclude } : null);
   const current = group.preset && view.data && sameJson(presetRefOf(view.data.stored), group.preset) ? view.data : undefined;
@@ -121,5 +121,8 @@ export function usePresetMembers(group: { id: string; preset: PresetRef | null; 
     }),
     reading: !!group.preset && view.isPending,
     problem: view.data?.preset_problem ?? null,
+    // A failed read, told apart from a preset core cannot build.
+    error: current ? null : view.error,
+    retry: () => void view.refetch(),
   };
 }

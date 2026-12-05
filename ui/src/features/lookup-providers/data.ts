@@ -2,14 +2,14 @@
 // modules and their presets, the provider's status on core, which profiles ask it and when.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { updateEntity } from "@/api/entities";
-import { ApiError } from "@/api/errors";
+import { ApiError, StaleEntity } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { entityWrite, qk } from "@/api/queries";
 import type { ChartLine, LookupModuleInfo, LookupProviderDef, ProfileDef, ResolvedView, SelfTestView, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import type { DerivedLine } from "@/components/charts/series";
 import type { Tone } from "@/components/patterns/status";
 import { collectWarnings, deref, type SchemaObject, type SchemaRoot } from "@/lib/schema";
-import { LOOKUP_LAYERS, isPlain, storedIntent } from "@/features/lists/inherit";
+import { LOOKUP_LAYERS, isPlain, sameJson, storedIntent } from "@/features/lists/inherit";
 import { groupTransport, lookupGroupOf } from "@/features/network/references";
 
 export type LookupModule = LookupModuleInfo;
@@ -107,6 +107,9 @@ export function resetConnection(id: string) {
     const config = isPlain(body.config) ? body.config : {};
     if (isPlain(config.servers)) body.config = { servers: config.servers };
     else Reflect.deleteProperty(body, "config");
+    // As a save does: another session's change since the read is never written over.
+    const now = await getResolved(id);
+    if (!sameJson(storedIntent(now.stored, LOOKUP_LAYERS), storedIntent(view.stored, LOOKUP_LAYERS))) throw new StaleEntity(now.effective);
     return updateEntity("lookup-providers", id, body as LookupProviderDef);
   });
 }

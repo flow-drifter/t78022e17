@@ -105,7 +105,7 @@ function GroupPreset({ p, groups }: { p: PresetInfo; groups: { data?: { id?: str
   const [profile, ask] = useProfile(p.params_schema);
   const needs = ask !== null && profile === "";
   const ref = needs ? null : previewRef(p.id, profile);
-  const { members, reading, problem } = usePresetMembers({ id: "example", preset: ref, exclude: [] });
+  const { members, reading, problem, error, retry } = usePresetMembers({ id: "example", preset: ref, exclude: [] });
   // The same draft as the members' (one request).
   const view = useDraftView("group", ref ? { id: "example", name: "example", preset: ref, exclude: [] } : null);
   const inherited = view.data?.inherited;
@@ -120,7 +120,7 @@ function GroupPreset({ p, groups }: { p: PresetInfo; groups: { data?: { id?: str
             "What it sets",
             <div key="sets" className="space-y-1.5">
               {ask}
-              <GroupSets needs={needs} problem={problem} inherited={inherited} members={members} reading={reading} />
+              <GroupSets needs={needs} problem={problem} error={error} onRetry={retry} inherited={inherited} members={members} reading={reading} />
             </div>,
           ],
           [
@@ -152,8 +152,9 @@ function groupSettingsWords(inherited: unknown): string {
 }
 
 /** What a group preset sets: a profile ID to type first, why it does not build, or its settings and members. */
-function GroupSets({ needs, problem, inherited, members, reading }: { needs: boolean; problem: string | null; inherited: unknown; members: React.ComponentProps<typeof MemberList>["members"]; reading: boolean }) {
+function GroupSets({ needs, problem, error, onRetry, inherited, members, reading }: { needs: boolean; problem: string | null; error: unknown; onRetry: () => void; inherited: unknown; members: React.ComponentProps<typeof MemberList>["members"]; reading: boolean }) {
   if (needs) return <p className="text-small text-muted-foreground">Type a profile ID to see the members it gives.</p>;
+  if (error) return <ErrorState error={error} onRetry={onRetry} />;
   if (problem) {
     return (
       <p role="alert" className="text-small text-critical-foreground">
@@ -365,8 +366,9 @@ function FeedPresets() {
             const files = Array.isArray(provider?.files) ? (provider.files as { feed?: { name?: string } }[]) : [];
             const feed = isPlain(p.feed) ? p.feed : null;
             const feedId = typeof feed?.id === "string" ? feed.id : null;
-            const installedProvider = providerId ? providers.data?.find((x) => x.id === providerId) : undefined;
-            const installedFeed = feedId ? feeds.data?.find((x) => x.id === feedId) : undefined;
+            // Core says whether it is installed: an id alone may name something else by now.
+            const installedProvider = p.installed && providerId ? providers.data?.find((x) => x.id === providerId) : undefined;
+            const installedFeed = p.installed && feedId ? feeds.data?.find((x) => x.id === feedId) : undefined;
             return (
               <Entry key={p.id} kind="feed" id={p.id} title={p.title}>
                 <Facts

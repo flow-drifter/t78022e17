@@ -113,7 +113,8 @@ export function SecretPickerDialog({ label, value, optional, onChoose, onClose }
             {secrets.isPending && <output className="text-small text-muted-foreground">Reading the secrets…</output>}
             {secrets.error ? <ErrorState error={secrets.error} onRetry={() => void secrets.refetch()} /> : null}
             {secrets.data && matches.length === 0 && !showNone && <p className="text-small text-muted-foreground">{all.length === 0 ? "No secret is stored yet." : "No secret matches."}</p>}
-            <Button type="button" variant="outline" onClick={() => setCreating(true)}>
+            {/* Without the list, a new name could replace a stored secret of that name. */}
+            <Button type="button" variant="outline" disabled={!secrets.isSuccess} onClick={() => setCreating(true)}>
               <PlusIcon /> New secret
             </Button>
           </>
@@ -239,6 +240,12 @@ export function SecretField({ control, label, value, onChange, optional, disable
   const schemed = scheme ? schemedSecretOf(value) : null;
   const name = schemed?.name ?? secretNameOf(value);
   const [word, setWord] = React.useState(schemed?.scheme ?? "");
+  // A value changed from outside (Reset, a reload) brings its scheme with it.
+  const [seen, setSeen] = React.useState(value);
+  if (value !== seen) {
+    setSeen(value);
+    if (schemed && schemed.scheme !== word.trim()) setWord(schemed.scheme);
+  }
   const store = (w: string, n: string | null) => {
     if (n === null) {
       onChange(null);
@@ -301,15 +308,17 @@ export interface TextOrSecretFieldProps extends SecretFieldProps {
   placeholder?: string;
   maxLength?: number;
   className?: string;
+  /** The value is typed text even where it reads as a reference (a stored literal left as it was). */
+  literal?: boolean;
 }
 
 /**
  * A field that takes typed text or a stored secret: a text box with "Use a secret", or, once a
  * secret is chosen, the secret with Change and "Type a value instead".
  */
-export function TextOrSecretField({ control, label, value, onChange, optional, disabled, note, placeholder, maxLength, className }: TextOrSecretFieldProps) {
+export function TextOrSecretField({ control, label, value, onChange, optional, disabled, note, placeholder, maxLength, className, literal }: TextOrSecretFieldProps) {
   const [open, setOpen] = React.useState(false);
-  const name = secretNameOf(value);
+  const name = literal ? null : secretNameOf(value);
   return (
     <div className="space-y-1" data-slot="text-or-secret-field">
       {name ? (

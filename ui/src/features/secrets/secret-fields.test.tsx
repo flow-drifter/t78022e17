@@ -269,3 +269,28 @@ describe("where a setting takes a secret", () => {
     expect(within(form).getByRole("button", { name: "Use a secret for Headers: User-Agent" })).toBeInTheDocument();
   });
 });
+
+describe("a secret field's safeguards (CodeRabbit)", () => {
+  it("offers no new secret while the stored names are not read: it could replace one", async () => {
+    const user = userEvent.setup();
+    core([{ method: "GET", path: "/secrets", refuses: true, body: () => reply(503, { error: { code: "busy", message: "core is busy" } }) }]);
+    renderField({ kind: "secret" });
+    await user.click(screen.getByRole("button", { name: "Choose a secret for API key" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose a secret" }));
+    await dialog.findByRole("button", { name: /retry|try again/i }, T);
+    expect(dialog.getByRole("button", { name: "New secret" })).toBeDisabled();
+  });
+
+  it("shows the scheme of a value changed from outside", () => {
+    mockApi([]);
+    const qc = makeQueryClient();
+    const field = (value: string) => (
+      <QueryClientProvider client={qc}>
+        <SecretField control={{ id: "h" }} label="Header" value={value} onChange={() => undefined} scheme />
+      </QueryClientProvider>
+    );
+    const view = render(field("Bearer ${secret:a}"));
+    view.rerender(field("Basic ${secret:b}"));
+    expect(screen.getByRole("textbox", { name: "Header scheme" })).toHaveValue("Basic");
+  });
+});

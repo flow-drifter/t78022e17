@@ -13,6 +13,7 @@ import { SettingField } from "@/components/patterns/setting-field";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { useNow } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
+import { escapeControl } from "@/lib/text";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -238,6 +239,17 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
       {!cc.enabled && error && (
         <p role="note" className="text-body text-attention-foreground" data-slot="hidden-problem">
           The values this is about are shown while the cross-check is on: turn it on to see and correct them, then turn it off again if you want it off.
+        </p>
+      )}
+      {/* Core checks the group while it is off too: it can be taken out without resetting the rest. */}
+      {!cc.enabled && cc.group && (
+        <p className="flex flex-wrap items-center gap-2 text-small">
+          <span>
+            The upstream group <span className="font-mono">{escapeControl(cc.group)}</span> is still chosen.
+          </span>
+          <Button type="button" variant="outline" size="sm" onClick={() => set({ group: null })}>
+            Clear the group
+          </Button>
         </p>
       )}
       <When applies={cc.enabled}>

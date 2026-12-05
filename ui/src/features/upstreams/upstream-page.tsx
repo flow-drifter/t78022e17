@@ -14,7 +14,7 @@ import { AddressListInput } from "@/components/patterns/inputs";
 import { Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { ProvenanceAside, ProvenanceTag, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
-import { QueryView } from "@/components/patterns/states";
+import { ErrorState, QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -53,6 +53,8 @@ interface UpstreamValues {
   name: string;
   preset: PresetRef | null;
   own: Partial<Record<Live, string | string[]>>;
+  /** The port set here is one a protocol choice put there, not one the user typed. */
+  autoPort?: boolean;
 }
 
 const LABELS: Record<string, string> = {
@@ -155,6 +157,15 @@ function blockPageError(ips: string[]): string | null {
 }
 
 function validate(v: UpstreamValues, view: ResolvedView | undefined, isNew: boolean, presets: PresetInfo[] | undefined): Record<string, string> {
+  // Until what the preset gives is read, the fields it gives cannot be judged.
+  if (v.preset && !view) {
+    const early: Record<string, string> = {};
+    if (v.name.trim() === "") early.name = "Give the upstream a name: groups list it by this.";
+    const id = isNew ? idError(v.id) : null;
+    if (id) early.id = id;
+    early.preset = "What this preset gives is not read yet.";
+    return early;
+  }
   const s = shownOf(v, view);
   // In the order the form shows them (the error summary lists them so).
   const found: Record<string, string | null> = {
@@ -193,9 +204,9 @@ const SENT: Record<Live, (s: Shown, encrypted: boolean) => unknown> = {
 };
 
 /** The fields core refuses on this protocol: sent as none when a preset gives one. */
-function notApplying(s: Shown, encrypted: boolean): Live[] {
-  const out: Live[] = encrypted ? [] : ["tls_host", "trust_store"];
-  if (s.protocol !== "doh") out.push("path");
+function notApplying(protocol: Protocol): Live[] {
+  const out: Live[] = isPlainUpstream({ protocol }) ? ["tls_host", "trust_store"] : [];
+  if (protocol !== "doh") out.push("path");
   return out;
 }
 
@@ -205,7 +216,7 @@ function bodyOf(v: UpstreamValues, view: ResolvedView | undefined): Record<strin
   const inherited = isPlain(view?.inherited) ? view.inherited : {};
   const body: Record<string, unknown> = { id: v.id, name: v.name.trim(), preset: v.preset };
   for (const k of LIVE) if (Object.hasOwn(v.own, k)) body[k] = SENT[k](s, encrypted);
-  for (const k of notApplying(s, encrypted)) if (inherited[k] != null && !Object.hasOwn(body, k)) body[k] = null;
+  for (const k of notApplying(s.protocol)) if (inherited[k] != null && !Object.hasOwn(body, k)) body[k] = null;
   return body;
 }
 
@@ -318,6 +329,23 @@ function PresetActions({ presets, v, view, source, set, isSet }: { presets: Pres
 type SaveUpstream = (args: { id?: string; body: Record<string, unknown>; check?: () => Promise<void> }) => Promise<unknown>;
 
 /**
+ * A merged intent may keep a field the other side set that its protocol refuses (DoT here, a path
+ * there): those go as when the form sends them. Core says which protocol the intent comes to.
+ */
+async function forProtocol(intent: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const { id, name, preset, protocol } = intent;
+  const view = await resolveUpstreamDraft({ id, name, preset, ...(protocol === undefined ? {} : { protocol }) });
+  const inherited = isPlain(view.inherited) ? view.inherited : {};
+  const effective = isPlain(view.effective) ? view.effective : {};
+  const out = { ...intent };
+  for (const k of notApplying((effective.protocol ?? "dot") as Protocol)) {
+    if (inherited[k] != null) out[k] = null;
+    else if (out[k] != null) Reflect.deleteProperty(out, k);
+  }
+  return out;
+}
+
+/**
  * Saves a saved upstream's stored form (#12): core's stored intent is what the save checks, and
  * "Save mine over it" (`overwrite`) merges the draft's fields into what core holds now.
  */
@@ -327,6 +355,7 @@ async function updateUpstream(send: SaveUpstream, id: string, body: Record<strin
   if (overwrite) {
     const current = await getUpstreamResolved(id);
     sent = mergeIntents(storedIntent(against?.stored, UPSTREAM_LAYERS), body, storedIntent(current.stored, UPSTREAM_LAYERS), UPSTREAM_LAYERS);
+    sent = await forProtocol(sent);
     against = current;
   }
   const check = async () => {
@@ -336,13 +365,20 @@ async function updateUpstream(send: SaveUpstream, id: string, body: Record<strin
   return send({ id, body: sent, check });
 }
 
-/** The fields set here once a protocol is chosen: the port follows while it is still the one the previous protocol suggested. */
-function ownForProtocol(own: UpstreamValues["own"], shown: Shown, p: Protocol, inheritedPort: unknown): UpstreamValues["own"] {
-  const next: UpstreamValues["own"] = { ...own, protocol: p };
-  if (shown.port !== DEFAULT_PORT[shown.protocol]) return next;
-  if (textOf("port", inheritedPort) === DEFAULT_PORT[p]) Reflect.deleteProperty(next, "port");
-  else next.port = DEFAULT_PORT[p];
-  return next;
+/**
+ * The values once a protocol is chosen: the port follows while it is still the one the previous
+ * protocol suggested, or none is shown yet (what is inherited is still being read).
+ */
+function withProtocol(v: UpstreamValues, shown: Shown, p: Protocol, inheritedPort: unknown): UpstreamValues {
+  const next: UpstreamValues["own"] = { ...v.own, protocol: p };
+  const unread = shown.port === "" && !Object.hasOwn(v.own, "port");
+  if (!unread && shown.port !== DEFAULT_PORT[shown.protocol]) return { ...v, own: next };
+  if (textOf("port", inheritedPort) === DEFAULT_PORT[p]) {
+    Reflect.deleteProperty(next, "port");
+    return { ...v, own: next, autoPort: false };
+  }
+  next.port = DEFAULT_PORT[p];
+  return { ...v, own: next, autoPort: true };
 }
 
 /** The Endpoint section's fields that apply to the protocol, for its tally. */
@@ -454,12 +490,21 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
     guard.allowNext();
     onDeleted?.();
   });
+  // A port the protocol choice put there goes back with the protocol; a typed one stays.
+  const resetProtocol = () => {
+    const next = { ...v.own };
+    Reflect.deleteProperty(next, "protocol");
+    if (v.autoPort) Reflect.deleteProperty(next, "port");
+    form.set("own", next);
+    form.set("autoPort", false);
+  };
   const presetName = presetOfView(source);
   return (
     <>
       {saved && view && <UpstreamInherits v={v} view={view} source={source} presets={presets.data} isSet={(k) => live.isSet(k as Live)} setPreset={(p) => form.set("preset", p)} />}
       <FormShell form={form} label={saved ? "Edit upstream" : "New upstream"} labels={LABELS} saveLabel={saved ? "Save upstream" : "Create upstream"} guard={guard} actions={saved && del.button}>
         {!saved && presets.data && <StartFrom presets={presets.data} value={v.preset} onChange={(p) => form.set("preset", p)} error={form.field("preset")} />}
+        {changed && !draftView && draft.error ? <ErrorState error={draft.error} onRetry={() => void draft.refetch()} /> : null}
         <FormSection title="Basics">
           <Field label="Name" required help="How the upstream is listed in its groups. It is the upstream's own: a preset never sets it." {...form.field("name")}>
             {(control) => <Input {...control} value={v.name} onChange={(e) => (saved ? form.set("name", e.target.value) : names.setName(e.target.value))} autoComplete="off" className="max-w-md" />}
@@ -484,11 +529,15 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
             help="How edges reach this resolver. A group holds either encrypted or plain upstreams, never both."
             options={options(UPSTREAM_PROTOCOL).map((o) => ({ value: o.value as Protocol, label: o.label, help: o.help }))}
             value={shown.protocol}
-            onChange={(p) => form.set("own", ownForProtocol(v.own, shown, p, live.inherited("port")))}
+            onChange={(p) => {
+              const next = withProtocol(v, shown, p, live.inherited("port"));
+              form.set("own", next.own);
+              form.set("autoPort", next.autoPort);
+            }}
             field={form.field("protocol")}
             live={liveState(true, prov("protocol"))}
             className={liveClass(liveState(true, prov("protocol")))}
-            aside={<ProvenanceAside label="Protocol" provenance={prov("protocol")} onReset={() => live.reset("protocol")} live />}
+            aside={<ProvenanceAside label="Protocol" provenance={prov("protocol")} onReset={resetProtocol} live />}
           />
           <div className="grid max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
             <SettingField
@@ -504,7 +553,10 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
               {(control) => <Input {...control} value={shown.ip} onChange={(e) => setText("ip", e.target.value)} autoComplete="off" spellCheck={false} placeholder={encrypted ? "1.1.1.1" : "192.168.1.2"} className="font-mono" />}
             </SettingField>
             <SettingField {...fieldProps("port")} label="Port" required>
-              {(control) => <Input {...control} value={shown.port} onChange={(e) => setText("port", e.target.value)} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
+              {(control) => <Input {...control} value={shown.port} onChange={(e) => {
+                setText("port", e.target.value);
+                form.set("autoPort", false);
+              }} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
             </SettingField>
           </div>
           <When applies={encrypted}>

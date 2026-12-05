@@ -59,6 +59,33 @@ function demoNet(): NetStore {
   );
 }
 
+/** Two self-signed home CAs, made once with openssl (their keys thrown away): the demo's trust store. */
+const HOME_CA_PEM = `-----BEGIN CERTIFICATE-----
+MIIBszCCAVmgAwIBAgIUEOFsqTXVet8TrIAxRUzIE69EPEgwCgYIKoZIzj0EAwIw
+LjEaMBgGA1UECgwRRXhhbXBsZSBob3VzZWhvbGQxEDAOBgNVBAMMB0hvbWUgQ0Ew
+IBcNMjYxMjA1MDY1NDMxWhgPMjEyNjExMTEwNjU0MzFaMC4xGjAYBgNVBAoMEUV4
+YW1wbGUgaG91c2Vob2xkMRAwDgYDVQQDDAdIb21lIENBMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEgmraVy1Jo6ALSBG95lxHbMolVwETGtJObhWCzgAPIwyp1tU5
+uhTMSFNkJtjyRNa3gixeu+BsoQFpbWjSQnVqhKNTMFEwHQYDVR0OBBYEFE8ipdNm
+yg7o92y+tLs/88l/rJewMB8GA1UdIwQYMBaAFE8ipdNmyg7o92y+tLs/88l/rJew
+MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAJptwSqSIVxdP7Bu
+zrynpVhQIItQXsYPkJWsJcs57CmoAiAUTVbRXded3sBGD0INN9lIxqDPKON7QVzk
+WWoCB0mZXA==
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBvjCCAWOgAwIBAgIUQQs5lYFCFJMsOj38oqa7yo93pyUwCgYIKoZIzj0EAwIw
+MzEaMBgGA1UECgwRRXhhbXBsZSBob3VzZWhvbGQxFTATBgNVBAMMDEhvbWUgQ0Eg
+MjAyNzAgFw0yNjEyMDUwNjU0MzFaGA8yMTI2MTExMTA2NTQzMVowMzEaMBgGA1UE
+CgwRRXhhbXBsZSBob3VzZWhvbGQxFTATBgNVBAMMDEhvbWUgQ0EgMjAyNzBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABAYxueGhHIZFatdFV/ovWuMQ4OrhEgt2o8IM
+xovrMys2SQNCSOIeSl23IIZnfEO1rwOb2xPG984lbfojAos/mrejUzBRMB0GA1Ud
+DgQWBBR6qC9Y/n4ij/dq3yEs7wzN/xeWMzAfBgNVHSMEGDAWgBR6qC9Y/n4ij/dq
+3yEs7wzN/xeWMzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQC/
+C2XWIJ4nuTZOw5dPe1/pNlJBboDO7gz/Ntty+/733QIhAMeWEPi+bpe78IVsFED8
+S78VhpPZmatLtkzIs3Tb1D18
+-----END CERTIFICATE-----
+`;
+
 const states = new WeakMap<DemoState, Network>();
 
 /** A root for the zones: a stand-in certificate (the demo signs nothing), its fingerprint computed as core computes one. */
@@ -105,16 +132,8 @@ function network(s: DemoState): Network {
     requests: {},
     net: demoNet(),
     trustStores: [
-      // A stand-in for a home CA (the demo signs nothing): its summary is what core would read.
-      {
-        id: "home-ca",
-        name: "Home CA",
-        pem: makeRoot(["home.arpa"], now, 9).pem,
-        certificates: [
-          { subject: "CN=Home CA, O=Example household", issuer: "CN=Home CA, O=Example household", not_before: iso(now - 300 * 24 * HOUR), not_after: iso(now + 18 * 24 * HOUR), ca: true },
-          { subject: "CN=Home CA 2027, O=Example household", issuer: "CN=Home CA 2027, O=Example household", not_before: iso(now - 2 * 24 * HOUR), not_after: iso(now + 700 * 24 * HOUR), ca: true },
-        ],
-      },
+      // Its summary is read from the PEM, as a save reads it.
+      { id: "home-ca", name: "Home CA", pem: HOME_CA_PEM, ...certificatesOf(HOME_CA_PEM) },
     ],
   };
   states.set(s, n);
@@ -169,6 +188,13 @@ function readCertificates(pem: string): { certificates: Rec[] } | { refusal: str
   } catch {
     return { refusal: "a block that isn't an X.509 certificate" };
   }
+}
+
+/** The summaries of the demo's own PEM, which always reads. */
+function certificatesOf(pem: string): { certificates: Rec[] } {
+  const read = readCertificates(pem);
+  if ("refusal" in read) throw new Error(read.refusal);
+  return read;
 }
 
 const underZones = (name: string, zones: string[]) => zones.some((z) => name === z || name.endsWith(`.${z}`));

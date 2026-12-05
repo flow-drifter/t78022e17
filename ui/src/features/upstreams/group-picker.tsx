@@ -21,6 +21,7 @@ import { joinBind } from "@/features/network/addresses";
 import { presetRefOf } from "@/features/lists/inherit";
 import type { PresetInfo } from "@/features/lists/live";
 import { groupTransport } from "@/features/network/references";
+import { useIfMounted } from "@/lib/if-mounted";
 import { useGroupPresets } from "./data";
 import { GroupForm } from "./group-page";
 import { PresetLink } from "@/features/presets/preset-link";
@@ -134,7 +135,11 @@ function GroupDialog({
   const made = (id: string, g: UpstreamGroupDef) => {
     // The new group's members are upstreams core has just made: judged with the upstreams read again.
     const fresh = qc.getQueryData<UpstreamDef[]>(qk.config("upstreams")) ?? upstreams.data;
-    const no = fresh ? problem(g.upstreams ?? [], fresh) : "its upstreams are not read yet";
+    // The read after the save can fail, leaving the list from before: a member it lacks cannot be
+    // judged here, so the group is chosen (the picker says what is wrong with it once it is read,
+    // and core refuses what it does not take).
+    const unread = !fresh || (g.upstreams ?? []).some((u) => !fresh.some((x) => x.id === u));
+    const no = unread ? null : problem(g.upstreams ?? [], fresh);
     if (no === null) {
       onChoose(id);
       return;
@@ -218,6 +223,8 @@ function ReadNotes({ groups, upstreams, empty }: { groups: Read; upstreams: Read
  * saved, it is the one chosen if this use takes it. `suggest` is the preset it starts on.
  */
 function NewGroupDialog({ suggest, onClose, onSaved }: { suggest?: string | null; onClose: () => void; onSaved: (id: string, group: UpstreamGroupDef) => void }) {
+  // A save that completes after the dialog was dismissed chooses nothing.
+  const ifOpen = useIfMounted();
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
@@ -225,7 +232,7 @@ function NewGroupDialog({ suggest, onClose, onSaved }: { suggest?: string | null
           <DialogTitle>New upstream group</DialogTitle>
           <DialogDescription>Start from a preset: the group inherits its upstreams and settings and follows the preset&apos;s later changes. Or start empty and choose your own upstreams. Saving it chooses it here.</DialogDescription>
         </DialogHeader>
-        <GroupForm compact suggest={suggest} onSaved={onSaved} onCancel={onClose} />
+        <GroupForm compact suggest={suggest} onSaved={ifOpen(onSaved)} onCancel={onClose} />
       </DialogContent>
     </Dialog>
   );

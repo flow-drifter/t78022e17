@@ -9,7 +9,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/api/errors";
 import { restoreSent, resync, resyncForRestore, useUiEvent } from "@/api/events";
 import { download } from "@/api/http";
-import { answerLost, useEdges, usePendingEdges, useSecrets, useSettings } from "@/api/queries";
+import { answerLost, useEdges, useEntities, usePendingEdges, useSecrets, useSettings } from "@/api/queries";
 import type { RestoreResult } from "@/api/types";
 import { ImpactNote } from "@/components/patterns/impact";
 import { Panel } from "@/components/patterns/page";
@@ -21,6 +21,7 @@ import { formatBytes, formatTime, parseDuration } from "@/lib/format";
 import { withoutBom } from "@/lib/import-file";
 import { deepEqual } from "@/lib/merge";
 import { escapeControl } from "@/lib/text";
+import { entryKind } from "@/features/networks/model";
 import { HEAD_SCAN_BUDGET, MAX_EXPORT_BYTES, PREVIEW_MAX_BYTES, exportRefusal, normalZones, readRestorePreview, scanExportRoot, type ExportScan, type RestorePreview } from "./export-file";
 import { SETTING, defaultOf } from "./model";
 import { RestoreFailure, sendRestore } from "./restore-upload";
@@ -170,6 +171,13 @@ const ACCESS_KEYS = ["web.port", "web.tls", "web.cert_file", "web.key_file", "we
 /** The sign-in limits: a shorter one in the file can end this browser's sign-in. */
 const SESSION_KEYS = ["web.session_lifetime", "web.session_idle"];
 
+/** The addresses the named networks hold, as a set (MAC addresses do not apply to the web port). */
+function addressesOf(refs: unknown, networks: readonly { id?: string | null; entries: string[] }[]): string[] {
+  if (!Array.isArray(refs)) return [];
+  const entries = refs.flatMap((r: { network?: unknown }) => networks.find((n) => n.id === r.network)?.entries ?? []);
+  return [...new Set(entries.filter((e) => entryKind(e) !== "mac").map((e) => e.trim().toLowerCase()))].sort((a, b) => a.localeCompare(b));
+}
+
 const list = (names: string[], max = 6) => `${names.slice(0, max).map(escapeControl).join(", ")}${names.length > max ? ` and ${names.length - max} more` : ""}`;
 
 function settingAt(settings: unknown, key: string): unknown {
@@ -189,6 +197,7 @@ function useRestoreImpact(preview: RestorePreview | null | undefined) {
   const edges = useEdges();
   const pending = usePendingEdges();
   const settings = useSettings();
+  const networks = useEntities("networks");
   const lines: React.ReactNode[] = [];
   const unknown: string[] = [];
   let zones: { file: string[]; now: string[] } | null = null;
@@ -214,7 +223,11 @@ function useRestoreImpact(preview: RestorePreview | null | undefined) {
     if (pending.data && pending.data.length > 0) lines.push(`${pending.data.length === 1 ? "1 edge key waiting for approval is" : `${pending.data.length} edge keys waiting for approval are`} dropped. An edge that still tries to connect shows up again.`);
     if (settings.data) {
       const inFile = (k: string) => (Object.hasOwn(preview.settings, k) ? preview.settings[k] : undefined) ?? defaultOf(k);
-      const differ = ACCESS_KEYS.filter((k) => !deepEqual(inFile(k), settingAt(settings.data.settings, k)));
+      // The same names may hold other addresses in the file: the built-in ones never differ.
+      const fileNetworks = [...preview.networks, ...(networks.data ?? []).filter((n) => n.system)];
+      const sameAddresses = (k: string) => k !== "web.allow_networks" || !networks.data || deepEqual(addressesOf(inFile(k), fileNetworks), addressesOf(settingAt(settings.data.settings, k), networks.data));
+      if (!networks.data && !networks.isPending) unknown.push("whether the networks that may open this page hold the same addresses in the file");
+      const differ = ACCESS_KEYS.filter((k) => !deepEqual(inFile(k), settingAt(settings.data.settings, k)) || !sameAddresses(k));
       const shorter = SESSION_KEYS.filter((k) => {
         const fileVal = inFile(k);
         const nowVal = settingAt(settings.data.settings, k);
@@ -235,7 +248,7 @@ function useRestoreImpact(preview: RestorePreview | null | undefined) {
       if (fileZones && !deepEqual(normalZones(fileZones), normalZones(settings.data.lanca.zones))) zones = { file: fileZones, now: settings.data.lanca.zones };
     } else unknown.push("whether the file's access settings and LAN CA zones match this server's");
   }
-  return { lines, unknown, zones, loading: !!preview && (secrets.isPending || edges.isPending || pending.isPending || settings.isPending) };
+  return { lines, unknown, zones, loading: !!preview && (secrets.isPending || edges.isPending || pending.isPending || settings.isPending || networks.isPending) };
 }
 
 type RestoreOutcome =

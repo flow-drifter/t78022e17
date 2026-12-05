@@ -15,8 +15,6 @@ import type { ResolvedView } from "@/api/types";
 /** The key under which a form's values carry the paths set here (sorted), beside the entity's fields. */
 export const OVERRIDES = "$overrides";
 
-const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
-
 export function isPlain(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
@@ -49,17 +47,25 @@ function copy<T>(v: T): T {
   return v === undefined ? v : structuredClone(v);
 }
 
+/** An own property's value; never an inherited one (`constructor`, `__proto__`). */
+const own = (o: Record<string, unknown>, k: string) => (Object.hasOwn(o, k) ? o[k] : undefined);
+
+/** Sets an own property under any key, `__proto__` included, without touching the prototype. */
+function define(o: Record<string, unknown>, k: string, value: unknown) {
+  Object.defineProperty(o, k, { value, enumerable: true, writable: true, configurable: true });
+}
+
 /** A copy of `v` with the value at a dotted path replaced (`undefined` removes the key). A step that is not an object becomes one. */
 export function put<T>(v: T, path: string, x: unknown): T {
   const [head, ...rest] = keysOf(path);
-  if (head === undefined || FORBIDDEN.has(head)) return v;
+  if (head === undefined) return v;
   const obj: Record<string, unknown> = isPlain(v) ? { ...v } : {};
   if (rest.length === 0) {
     if (x === undefined) Reflect.deleteProperty(obj, head);
-    else obj[head] = x;
+    else define(obj, head, x);
     return obj as T;
   }
-  obj[head] = put(obj[head], rest.map(segment).join("."), x);
+  define(obj, head, put(own(obj, head), rest.map(segment).join("."), x));
   return obj as T;
 }
 
@@ -68,7 +74,7 @@ export function overlay(base: unknown, over: unknown): unknown {
   if (over === undefined) return copy(base);
   if (!isPlain(base) || !isPlain(over)) return copy(over);
   const out: Record<string, unknown> = copy(base);
-  for (const [k, x] of Object.entries(over)) if (!FORBIDDEN.has(k)) out[k] = overlay(out[k], x);
+  for (const [k, x] of Object.entries(over)) define(out, k, overlay(own(out, k), x));
   return out;
 }
 
@@ -131,6 +137,8 @@ export interface Layers {
   managed: readonly string[];
   /** The managed fields a save sends (the preset reference among them). */
   sent: readonly string[];
+  /** Fields that only make sense together: "Save mine over it" merges them as one. */
+  together?: readonly string[];
   /** Whether the preset gives the inherited value at a path (see `originOf`). */
   presetGives: (path: string, inherited: unknown) => boolean;
 }
@@ -170,6 +178,8 @@ export const UPSTREAM_LAYERS: Layers = {
 export const GROUP_LAYERS: Layers = {
   managed: ["id", "name", "preset", "members", "proxy"],
   sent: ["id", "name", "preset"],
+  // `exclude` names the preset's slots: another preset's slots of the same name are other members.
+  together: ["preset", "exclude"],
   presetGives: (path) => path === "strategy" || path === "optimistic",
 };
 
@@ -247,7 +257,13 @@ export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, laye
   const m = flat(mine, layers);
   const t = flat(theirs, layers);
   let out: Record<string, unknown> = {};
-  for (const paths of slotsOf([...new Set([...Object.keys(b), ...Object.keys(m), ...Object.keys(t)])]).values()) {
+  const slots = slotsOf([...new Set([...Object.keys(b), ...Object.keys(m), ...Object.keys(t)])]);
+  const joined = (layers.together ?? []).flatMap((k) => {
+    const paths = slots.get(k) ?? [];
+    slots.delete(k);
+    return paths;
+  });
+  for (const paths of [...slots.values(), joined]) {
     const [sb, sm, st] = [inSlot(b, paths), inSlot(m, paths), inSlot(t, paths)];
     const take = sameJson(sm, sb) ? st : sm;
     for (const [p, v] of Object.entries(take)) if (v) out = put(out, p, copy(v[0]));

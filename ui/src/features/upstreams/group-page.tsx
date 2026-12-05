@@ -18,7 +18,7 @@ import { PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { IdSelect } from "@/components/patterns/select";
 import { ProvenanceAside, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
-import { QueryView } from "@/components/patterns/states";
+import { ErrorState, QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -285,7 +285,7 @@ function membersTally(total: number, left: number): string | undefined {
 }
 
 /** The members a preset gives the group, in the preset's order, each with Leave out / Include (`exclude`). */
-function PresetMembers({ members, reading, problem, presetTitle, presetId, linked, onToggle, field }: { members: PresetMember[]; reading: boolean; problem: string | null; presetTitle: string; presetId: string; linked: boolean; onToggle: (slot: string) => void; field: { id: string; error: string | null } }) {
+function PresetMembers({ members, reading, problem, error, onRetry, presetTitle, presetId, linked, onToggle, field }: { members: PresetMember[]; reading: boolean; problem: string | null; error: unknown; onRetry: () => void; presetTitle: string; presetId: string; linked: boolean; onToggle: (slot: string) => void; field: { id: string; error: string | null } }) {
   const left = members.filter((m) => m.excluded).length;
   return (
     <FormSection
@@ -303,7 +303,8 @@ function PresetMembers({ members, reading, problem, presetTitle, presetId, linke
           Core cannot build the preset: {problem}
         </p>
       ) : null}
-      {!problem && members.length === 0 && <p className="text-small text-muted-foreground">{reading ? "Asking core which members the preset gives…" : "The preset gives no members."}</p>}
+      {error ? <ErrorState error={error} onRetry={onRetry} /> : null}
+      {!problem && !error && members.length === 0 && <p className="text-small text-muted-foreground">{reading ? "Asking core which members the preset gives…" : "The preset gives no members."}</p>}
       {!problem && members.length > 0 && (
         <ol aria-label="Members from the preset" className="divide-y rounded-md border" id={field.id} tabIndex={-1}>
           {members.map((m) => (
@@ -569,6 +570,7 @@ function useGroupDelete(saved: UpstreamGroupDef | undefined, hasPreset: boolean,
   const zones = useEntities("forward-zones");
   const edges = useEdgeStatuses();
   const remove = useDeleteEntity("upstream-groups");
+  const qc = useQueryClient();
   const id = saved?.id ?? "";
   const name = saved?.name || id;
   return useDelete({
@@ -580,10 +582,17 @@ function useGroupDelete(saved: UpstreamGroupDef | undefined, hasPreset: boolean,
     fixed: id === SYSTEM_GROUP ? "built in" : undefined,
     run: () => {
       followConfigChange(UPSTREAMS_FOLLOW, `Upstream group ${name} deleted`, edges);
-      return remove.mutateAsync(id).catch((e: unknown) => {
-        endFollow(UPSTREAMS_FOLLOW);
-        throw e;
-      });
+      return remove.mutateAsync(id).then(
+        async (outcome) => {
+          // Its preset's members went with it.
+          await qc.invalidateQueries({ queryKey: qk.config("upstreams") });
+          return outcome;
+        },
+        (e: unknown) => {
+          endFollow(UPSTREAMS_FOLLOW);
+          throw e;
+        },
+      );
     },
     onDeleted,
   });
@@ -680,7 +689,7 @@ export function GroupForm({
   });
   const v = form.values;
   if (!sameJson(v.preset, preset)) setPreset(v.preset);
-  const { members, reading, problem } = usePresetMembers({ id: saved?.id ?? "draft", preset: v.preset, exclude: v.exclude });
+  const { members, reading, problem, error: membersError, retry } = usePresetMembers({ id: saved?.id ?? "draft", preset: v.preset, exclude: v.exclude });
   React.useLayoutEffect(() => {
     membersRef.current = members;
   });
@@ -689,7 +698,7 @@ export function GroupForm({
   const strategy = (live.value("strategy") as Strategy | undefined) ?? "fastest";
   const optimistic = (live.value("optimistic") as boolean | undefined) ?? true;
   const system = saved?.id === SYSTEM_GROUP;
-  const del = useGroupDelete(saved, !!v.preset, { namers, queries }, () => {
+  const del = useGroupDelete(saved, !!presetRefOf(view?.stored), { namers, queries }, () => {
     guard.allowNext();
     onDeleted?.();
   });
@@ -733,6 +742,8 @@ export function GroupForm({
             members={members}
             reading={reading}
             problem={problem}
+            error={membersError}
+            onRetry={retry}
             presetTitle={presetName.title}
             presetId={presetName.id}
             linked={!!saved && sameJson(v.preset, presetRefOf(view?.stored))}

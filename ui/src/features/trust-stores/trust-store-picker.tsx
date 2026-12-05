@@ -7,6 +7,7 @@ import { Link } from "@tanstack/react-router";
 import { CheckIcon, ChevronsUpDownIcon, PlusIcon } from "lucide-react";
 import { useEntities } from "@/api/queries";
 import type { TrustStoreDef } from "@/api/types";
+import { useDiscardGuard } from "@/components/patterns/drafts";
 import type { ControlProps } from "@/components/patterns/field";
 import { ErrorState } from "@/components/patterns/states";
 import { StatusText } from "@/components/patterns/status";
@@ -15,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { formatTime } from "@/lib/format";
+import { useIfMounted } from "@/lib/if-mounted";
 import { PUBLIC_ROOTS, certificateCount, earliest, expiryOf } from "./certificates";
 import { TrustStoreForm } from "./trust-store-form";
 
@@ -34,8 +36,11 @@ function chosenWords(value: string | null | undefined, chosen: TrustStoreDef | u
 
 /** A new trust store made where it is needed; saving it chooses it. */
 function NewStoreDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (store: TrustStoreDef) => void }) {
+  // Dismissing asks before it drops a draft; a save that completes after it chooses nothing.
+  const discard = useDiscardGuard(onClose);
+  const ifOpen = useIfMounted();
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
+    <Dialog open onOpenChange={(open) => !open && discard.requestClose()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>New trust store</DialogTitle>
@@ -43,8 +48,9 @@ function NewStoreDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
         </DialogHeader>
         {/* Its own form: a submit here never reaches the page's form behind the dialog. */}
         <div onSubmit={(e) => e.stopPropagation()}>
-          <TrustStoreForm onSaved={onSaved} onCancel={onClose} />
+          <TrustStoreForm onSaved={ifOpen(onSaved)} onCancel={discard.requestClose} onDirty={discard.onDirty} />
         </div>
+        {discard.dialog}
       </DialogContent>
     </Dialog>
   );

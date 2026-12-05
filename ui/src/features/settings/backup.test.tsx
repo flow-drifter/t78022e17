@@ -79,7 +79,7 @@ describe("an export file", () => {
 
   it("gives the parts the page compares with the current configuration, or nothing when it cannot be parsed", async () => {
     const preview = await readRestorePreview(new Blob([JSON.stringify({ format_version: 1, configuration: { secrets: [{ name: "token" }], edges: [{ id: "e-1", name: "Garage" }], settings: { "web.port": 9000 } } })]));
-    expect(preview).toEqual({ secrets: [{ name: "token", hasValue: false }], edges: [{ id: "e-1", name: "Garage" }], settings: { "web.port": 9000 } });
+    expect(preview).toEqual({ secrets: [{ name: "token", hasValue: false }], edges: [{ id: "e-1", name: "Garage" }], networks: [], settings: { "web.port": 9000 } });
     expect(await readRestorePreview(new Blob(["{not json"]))).toBeNull();
     // A value written into the file is noted, never kept.
     const withValue = await readRestorePreview(new Blob([JSON.stringify({ format_version: 1, configuration: { secrets: [{ name: "token", value: "s3cret" }] } })]));
@@ -92,11 +92,13 @@ describe("an export file", () => {
     expect(await readRestorePreview(new Blob([JSON.stringify({ format_version: 1 })]))).toEqual({
       secrets: [],
       edges: [],
+      networks: [],
       settings: {},
     });
     expect(await readRestorePreview(new Blob([JSON.stringify({ format_version: 1, configuration: {} })]))).toEqual({
       secrets: [],
       edges: [],
+      networks: [],
       settings: {},
     });
     // Exported secrets carry `value: null`; omitted edge `name` falls back to `id`.
@@ -121,6 +123,7 @@ describe("an export file", () => {
         { id: "e-1", name: "e-1" },
         { id: "e-2", name: "Edge 2" },
       ],
+      networks: [],
       settings: {},
     });
     // Malformed top-level values, collections, or entries return null so the preview never predicts false deletions.
@@ -724,5 +727,21 @@ describe("the tab that restored waits for the restore's own event before placing
     release();
     await outcome();
     expect(beforeRestoreEvent(queryClient)).toBe(true);
+  });
+});
+
+describe("a restore that moves a network's addresses", () => {
+  it("warns of lost access when the web port names the same network with other addresses (CodeRabbit)", async () => {
+    const user = userEvent.setup();
+    const settings = fixtures["/settings"] as { settings: Record<string, unknown> };
+    const allow = [{ network: "office" }];
+    mockApi([
+      { method: "GET", path: "/settings", body: { ...settings, settings: { ...settings.settings, web: { ...(settings.settings.web as object), allow_networks: allow } } } },
+      { method: "GET", path: "/networks", body: { items: [{ id: "office", name: "Office", entries: ["192.168.1.0/24"], system: false }], next_cursor: null } },
+    ]);
+    renderApp("/settings?tab=export");
+    await choose(user, file(JSON.stringify({ format_version: 1, configuration: { settings: { "web.allow_networks": allow }, networks: [{ id: "office", name: "Office", entries: ["10.0.0.0/8"] }] } })));
+    const warning = (await screen.findByText("This browser may lose access.", undefined, T)).closest("li") as HTMLElement;
+    expect(warning).toHaveTextContent("Who may open this page");
   });
 });

@@ -1509,7 +1509,7 @@
  {
   "kind": "trust_store_certificate_expiring",
   "title": "Trust store certificate expires soon",
-  "description": "A certificate in a trust store that an upstream, a provider or an HTTPS proxy uses expires within 30 days. Once it has expired, the servers it vouches for are refused. The alert names the store, the certificate and what uses the store.",
+  "description": "A certificate in a trust store that an upstream, a provider or an HTTPS proxy uses expires within 30 days. A trust anchor's own dates aren't checked, so servers it vouches for stay accepted while their certificates are valid; replace it before it expires. The alert names the store, the certificate and what uses the store.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1534,7 +1534,7 @@
  {
   "kind": "trust_store_certificate_expired",
   "title": "Trust store certificate expired",
-  "description": "A certificate in a trust store that an upstream, a provider or an HTTPS proxy uses has expired: the servers it vouches for are refused. The alert names the store, the certificate and what uses the store.",
+  "description": "A certificate in a trust store that an upstream, a provider or an HTTPS proxy uses has expired. A trust anchor's own dates aren't checked, so servers it vouches for are still accepted while their certificates are valid: replace it, as an expired authority is no longer maintained. The alert names the store, the certificate and what uses the store.",
   "area": "health",
   "type": "operational",
   "delay": {

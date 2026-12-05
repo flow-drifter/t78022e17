@@ -160,8 +160,9 @@ describe("an upstream", () => {
 
   it("shows only what applies to its protocol, and sends none of what does not", async () => {
     const user = userEvent.setup();
-    const { calls } = core();
-    renderApp("/upstreams/q9-ecs");
+    // In no group: a member of an encrypted group could not turn plain.
+    const { calls, store } = core([], { upstreams: [{ ...ECS, id: "solo", name: "Solo" }] });
+    renderApp("/upstreams/solo");
     const form = await screen.findByRole("form", { name: "Edit upstream" }, T);
     expect(within(form).getByLabelText(/^TLS name/)).toHaveValue("dns11.quad9.net");
     expect(within(form).queryByLabelText(/^DNS-over-HTTPS path/)).toBeNull();
@@ -179,9 +180,37 @@ describe("an upstream", () => {
     await user.click(within(form).getByRole("button", { name: "Save upstream" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     // The TLS name the upstream had set goes as none: plain DNS takes none.
-    expect(mutations(calls)[0]!.body).toEqual({ id: "q9-ecs", name: "Quad9 ECS", preset: { id: "quad9", params: {} }, protocol: "udp", ip: "192.168.1.9", port: 53, tls_host: null });
+    expect(mutations(calls)[0]!.body).toEqual({ id: "solo", name: "Solo", preset: { id: "quad9", params: {} }, protocol: "udp", ip: "192.168.1.9", port: 53, tls_host: null });
+    expect(store.upstreamView("solo")?.effective).toMatchObject({ protocol: "udp" });
     // The change is followed to the edges on the object's own page.
     expect(await screen.findByRole("region", { name: "This upstream's way to the edges" }, T)).toBeInTheDocument();
+  });
+
+  it("takes the automatic port back when the protocol is reset (CodeRabbit)", async () => {
+    const user = userEvent.setup();
+    core();
+    renderApp("/new/upstream");
+    const form = await screen.findByRole("form", { name: "New upstream" }, T);
+    await waitFor(() => expect(within(form).getByLabelText(/^Port/)).toHaveValue("853"), T);
+    await user.click(within(form).getByRole("radio", { name: "Plain DNS (UDP)" }));
+    expect(within(form).getByLabelText(/^Port/)).toHaveValue("53");
+    await user.click(within(form).getByRole("button", { name: /^Reset Protocol/ }));
+    expect(within(form).getByLabelText(/^Port/)).toHaveValue("853");
+  });
+
+  it("saving mine over it drops what the merged protocol refuses (CodeRabbit)", async () => {
+    const user = userEvent.setup();
+    const c = core([], { upstreams: [{ id: "solo", name: "Solo", protocol: "doh", ip: "9.9.9.9", port: 443, tls_host: "dns.quad9.net", operator: "quad9" }] });
+    renderApp("/upstreams/solo");
+    const form = await screen.findByRole("form", { name: "Edit upstream" }, T);
+    await user.click(within(form).getByRole("radio", { name: "DNS over TLS" }));
+    c.elsewhere("upstreams", "solo", { path: "/dns-query" });
+    await user.click(within(form).getByRole("button", { name: "Save upstream" }));
+    await user.click(await within(form).findByRole("button", { name: "Save mine over it" }, T));
+    await waitFor(() => expect(mutations(c.calls)).toHaveLength(1), T);
+    expect((mutations(c.calls)[0]!.body as Rec).path ?? null).toBeNull();
+    expect(mutations(c.calls)[0]!.body).toMatchObject({ protocol: "dot" });
+    expect(mutations(c.calls)[0]!.body).not.toHaveProperty("port");
   });
 
   it("names its problems by field before sending anything, and sends only what it sets", async () => {
@@ -448,12 +477,21 @@ describe("an upstream group", () => {
 
   it("never says nothing uses a group while the settings or the lookup providers are unread (#11)", async () => {
     const busy = () => reply(503, { error: { code: "busy", message: "core is busy" } });
-    core([{ method: "GET", path: "/settings", refuses: true, body: busy }], { groups: [{ id: "spare", name: "Spare", strategy: "failover", upstreams: ["router"] }] });
-    const view = renderApp("/upstreams");
-    const table = await screen.findByRole("table", { name: "Upstream groups" }, T);
-    const row = (await within(table).findByRole("link", { name: "Spare" }, T)).closest("tr") as HTMLElement;
-    await waitFor(() => expect(row).toHaveTextContent("Not known yet"), T);
-    expect(row).not.toHaveTextContent("Not used");
+    const spare = { groups: [{ id: "spare", name: "Spare", strategy: "failover", upstreams: ["router"] }] };
+    const rowOnceFailed = async () => {
+      const shown = renderApp("/upstreams");
+      const table = await screen.findByRole("table", { name: "Upstream groups" }, T);
+      const row = (await within(table).findByRole("link", { name: "Spare" }, T)).closest("tr") as HTMLElement;
+      // Only once the read has failed does the row say what a failure leaves it saying.
+      await waitFor(() => expect(shown.queryClient.getQueryCache().getAll().some((q) => q.state.status === "error")).toBe(true), T);
+      expect(row).toHaveTextContent("Not known yet");
+      expect(row).not.toHaveTextContent("Not used");
+      return shown;
+    };
+    core([{ method: "GET", path: "/lookup-providers", refuses: true, body: busy }], spare);
+    (await rowOnceFailed()).unmount();
+    core([{ method: "GET", path: "/settings", refuses: true, body: busy }], spare);
+    const view = await rowOnceFailed();
     view.unmount();
     renderApp("/upstream-groups/spare");
     expect(await screen.findByText(/What uses it is not known: part of the configuration could not be read/, undefined, T)).toBeInTheDocument();

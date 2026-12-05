@@ -228,7 +228,7 @@ const SAY: Record<string, (def: never) => string> = {
 const BUILT_IN_NAMES: Record<string, string> = { everyone: "Everyone", private: "Private networks", "this-machine": "This machine" };
 
 /** A reference in words: a built-in network by its name, another network by its id, a client entry as such. */
-export const refWords = (r: SourceRef) => (isClientRef(r) ? `client ${escapeControl(r.client)}` : (BUILT_IN_NAMES[r.network] ?? escapeControl(r.network)));
+export const refWords = (r: SourceRef) => (isClientRef(r) ? `client ${escapeControl(r.client)}` : ((Object.hasOwn(BUILT_IN_NAMES, r.network) ? BUILT_IN_NAMES[r.network] : undefined) ?? escapeControl(r.network)));
 
 /** A duration as core writes it (`1d`, `90m`), in words. */
 export function durationWords(d: string | null | undefined): string {

@@ -465,6 +465,8 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
                     onChange={(v) => {
                       api.set("module", v ?? "");
                       api.set("preset", null);
+                      // A dns provider's servers carry their own trust: core refuses a store on it.
+                      if (v === "dns") api.set("trust_store", null);
                       // Another module's settings set here mean nothing to this one.
                       api.reset("config");
                     }}
@@ -474,7 +476,10 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
                     {...control}
                     className="h-9 w-full rounded-md border bg-background px-3 font-mono text-body sm:w-80"
                     value={api.v.module ?? ""}
-                    onChange={(e) => api.set("module", e.target.value)}
+                    onChange={(e) => {
+                      api.set("module", e.target.value);
+                      if (e.target.value === "dns") api.set("trust_store", null);
+                    }}
                     placeholder="http_json"
                     autoComplete="off"
                   />

@@ -54,7 +54,7 @@ function presetProfile(id: string, params: Rec): Built<string | null> {
 
 /** An upstream preset built (`presets::build_upstream`): its layer and the name an owned member takes. */
 export function buildUpstream(id: string, params: unknown): Built<{ title: string; name: string; layer: Rec }> {
-  const service = SERVICES[id];
+  const service = Object.hasOwn(SERVICES, id) ? SERVICES[id] : undefined;
   if (!service) return { error: `there is no upstream preset "${id}"` };
   const p = paramsOf(params, id === "nextdns" ? ["profile", "transport", "address"] : ["transport", "address"]);
   if ("error" in p) return p;

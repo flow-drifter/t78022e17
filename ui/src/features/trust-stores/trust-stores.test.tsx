@@ -182,6 +182,22 @@ describe("the trust store picker", () => {
     expect(screen.getByRole("button", { name: /^Trust store/ })).toHaveTextContent("Public certificate authorities (Mozilla's list)");
   });
 
+  it("asks before dismissing a new store that holds a draft (CodeRabbit)", async () => {
+    const user = userEvent.setup();
+    mockApi([...stores([LAB]).routes, ...entityStore("upstreams", [{ ...LAN_DOT, trust_store: null }]).routes]);
+    renderApp("/upstreams/lan-dot");
+    await user.click(await screen.findByRole("button", { name: /^Advanced/ }, T));
+    await user.click(screen.getByRole("button", { name: /^Trust store/ }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "New trust store" }));
+    await user.type(within(screen.getByRole("dialog", { name: "New trust store" })).getByLabelText(/^Name/), "Draft CA");
+    await user.keyboard("{Escape}");
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Keep editing" }));
+    expect(within(screen.getByRole("dialog", { name: "New trust store" })).getByLabelText(/^Name/)).toHaveValue("Draft CA");
+    await user.click(within(screen.getByRole("dialog", { name: "New trust store" })).getByRole("button", { name: "Cancel" }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("dialog", { name: "New trust store" })).toBeNull();
+  });
+
   it("on an HTTP lookup provider's connection, not a dns provider's, and saved as its own (never inherited)", async () => {
     const user = userEvent.setup();
     mockApi(stores([LAB]).routes);
