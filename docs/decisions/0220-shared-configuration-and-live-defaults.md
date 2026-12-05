@@ -333,10 +333,11 @@ provenance entry. An override therefore never keeps a field of another variant (
     `max_entries` the feed sets;
   - a provider whose preset now reads from another host while it sends credentials set here
     (`${secret:…}` in its own `config`): those were approved for the old host, so it keeps its
-    last source. Its view says why (`preset_problem`). Only a save that changes its source
-    settings (its `config` or its preset) takes it to the new host. A save that changes nothing of
-    its source (a rename, Add as feed, a feed deleted) keeps the old one, and so does a restore of
-    a document whose definition ran on it.
+    last source. Its view says why (`preset_problem`). Only a save that sets an address of its own
+    that leaves the old host, or changes its preset, takes it elsewhere. Any other save (a rename,
+    Add as feed, a feed deleted, another `config` setting such as a header) keeps the old source,
+    with what it sets applied on top, and so does a restore of a document whose definition ran on
+    it.
 
   The `/resolved` views decide alike and show the definition core runs.
 

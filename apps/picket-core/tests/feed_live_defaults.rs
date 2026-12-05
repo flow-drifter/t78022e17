@@ -419,8 +419,15 @@ async fn credentials_never_follow_a_preset_to_another_host_unasked() {
     ok(&c, Method::PUT, "/feed-providers/firehol", renamed.clone()).await;
     let (_, p) = get(&c, "/feed-providers/firehol").await;
     assert_eq!(p["config"]["url"], OLD, "kept by a selection-only save: {p}");
+    // So does a save of another of its settings: that one applies, on the old source.
+    let mut edited = renamed.clone();
+    edited["config"]["headers"]["User-Agent"] = json!("picket");
+    ok(&c, Method::PUT, "/feed-providers/firehol", edited.clone()).await;
+    let (_, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(p["config"]["url"], OLD, "kept by a save of another setting: {p}");
+    assert_eq!(p["config"]["headers"]["User-Agent"], "picket", "{p}");
     // Setting the address here approves the new host.
-    let mut approved = renamed;
+    let mut approved = edited;
     approved["config"]["url"] = json!(NEW);
     ok(&c, Method::PUT, "/feed-providers/firehol", approved).await;
     let (_, p) = get(&c, "/feed-providers/firehol").await;

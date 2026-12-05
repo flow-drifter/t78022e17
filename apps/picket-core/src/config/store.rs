@@ -1833,8 +1833,8 @@ fn insert(
                 .0;
             let id = resolve_id!(p, id);
             p.system = system::is_system(kind, &id) || m.feed_providers.get(&id).is_some_and(|o| o.system);
-            // A save that changes nothing of its source never approves a move of its credentials
-            // to another host (#70, `feed_live::kept_source`).
+            // Only a save that sets the address here or changes the preset approves a move of
+            // its credentials to another host (#70, `feed_live::kept_source`).
             if let Some(old) = m.feed_providers.get(&id) {
                 p = super::feed_live::kept_source(&m.modules, old, p);
             }

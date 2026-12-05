@@ -201,7 +201,23 @@ fn size_rules(m: &Model, o: &mut Out) {
                 .map(|g| (format!("g:{}", g.id), super::net_live::stored_of_group(g))),
         )
         .collect();
-    let parts: [&dyn erased::Json; 18] = [
+    // And each feed provider's and feed's intent (#70), as the export writes them.
+    let feed_provider_intents: BTreeMap<&String, serde_json::Value> = m
+        .feed_providers
+        .iter()
+        .map(|(id, p)| {
+            (
+                id,
+                super::feed_live::masked_provider(&super::feed_live::stored_of_provider(p)),
+            )
+        })
+        .collect();
+    let feed_intents: BTreeMap<&String, serde_json::Value> = m
+        .feeds
+        .iter()
+        .map(|(id, f)| (id, super::feed_live::stored_of_feed(f)))
+        .collect();
+    let parts: [&dyn erased::Json; 20] = [
         &m.settings,
         &m.edges,
         &m.listeners,
@@ -214,7 +230,9 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.upstream_groups,
         &m.forward_zones,
         &m.feed_providers,
+        &feed_provider_intents,
         &m.feeds,
+        &feed_intents,
         &m.bundles,
         &m.lookup_providers,
         &intents,
@@ -3340,6 +3358,32 @@ pub use crate::psl::registrable_domain;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The export writes a feed provider's config twice, in its definition and in its intent
+    /// (#70): a configuration whose export would pass the cap that way is refused.
+    #[test]
+    fn the_size_cap_counts_feed_intents() {
+        let big = "x".repeat(usize::try_from(MAX_CONFIG_BYTES).unwrap() / 20 * 11);
+        let mut m = Model::default();
+        let config = serde_json::json!({"note": big});
+        m.feed_providers.insert(
+            "p".into(),
+            FeedProviderDef {
+                id: "p".into(),
+                config: config.clone(),
+                stored: Some(serde_json::json!({"config": config})),
+                ..Default::default()
+            },
+        );
+        let refused = |m: &Model| {
+            let mut o = Out(Vec::new());
+            size_rules(m, &mut o);
+            o.0.iter().any(|i| i.code == "too_large")
+        };
+        assert!(refused(&m), "counted once it fits; twice it does not");
+        m.feed_providers.get_mut("p").unwrap().stored = Some(serde_json::json!({}));
+        assert!(!refused(&m));
+    }
 
     #[test]
     fn registrable_domains_follow_the_full_list() {
