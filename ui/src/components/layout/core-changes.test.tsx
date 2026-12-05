@@ -155,11 +155,19 @@ describe("a dataset another than the one the page read (an instance recovery)", 
     expect(await screen.findByText("core's identity can't be read now", undefined, T)).toBeInTheDocument();
     await waitFor(() => expect(gets(calls, "/secrets").length).toBeGreaterThan(0), T);
     const before = gets(calls, "/secrets").length;
+    // Not one render takes input between the identity's answer and the read again.
+    const main = document.getElementById("main")!;
+    let tookInput = false;
+    // An `inert` put back (its old value null) was removed in between, however the records batch.
+    const watch = new MutationObserver((records) => (tookInput ||= !main.hasAttribute("inert") || records.some((r) => r.oldValue === null)));
+    watch.observe(main, { attributes: true, attributeFilter: ["inert"], attributeOldValue: true });
     fail = false;
     await user.click(screen.getByRole("button", { name: "Retry" }));
     // The secrets read before are read again, and the page waits for them.
     await waitFor(() => expect(gets(calls, "/secrets").length).toBeGreaterThan(before), T);
-    expect(document.getElementById("main")).toHaveAttribute("inert");
+    expect(main).toHaveAttribute("inert");
+    watch.disconnect();
+    expect(tookInput).toBe(false);
     act(() => release?.());
     await waitFor(() => expect(document.getElementById("main")).not.toHaveAttribute("inert"), T);
   });

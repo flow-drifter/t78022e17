@@ -101,6 +101,19 @@ describe("error mapping", () => {
     expect(e.status).toBe(0);
   });
 
+  it("maps an answer whose body never arrives whole to status 0, and reads a body that isn't JSON as null", async () => {
+    const { fetchMock } = mockApi();
+    const json = { status: 200, headers: { "content-type": "application/json" } };
+    const cut = new ReadableStream({ start: (c) => c.error(new TypeError("terminated")) });
+    fetchMock.mockResolvedValueOnce(new Response(cut, json));
+    const e: unknown = await request("POST", "/instance/recovery").catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    if (!(e instanceof ApiError)) return;
+    expect(e.status).toBe(0);
+    fetchMock.mockResolvedValueOnce(new Response("{not json", json));
+    expect(await request("GET", "/identity")).toBeNull();
+  });
+
   it("tells endpoints core doesn't serve yet from real 404s", async () => {
     registerNotBuilt({ endpoints: ["/future-endpoint"], series: ["future_series"] });
     mockApi([

@@ -164,6 +164,7 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             links.push(form);
         }
     }
+    linkable(&sized, &archive::Limits::default())?;
     let (mut blobs, mut segments, mut key_files) = (0u64, 0u64, 0u64);
     for (rel, src, size) in links {
         let dst = data.join(&rel);
@@ -244,6 +245,19 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
     Ok(snap)
 }
 
+/// Refuses, before anything is linked, files a recovery would refuse (`archive::within_limits`),
+/// with the listed files that are always there counted too.
+fn linkable(sized: &[archive::Sized], limits: &archive::Limits) -> Result<()> {
+    let n = (sized.len() + archive::REQUIRED.len()) as u64;
+    if n >= limits.entries {
+        return Err(anyhow!(
+            "the instance holds at least {n} files; a backup holds at most {}",
+            limits.entries.saturating_sub(1)
+        ));
+    }
+    archive::within_limits(sized, limits)
+}
+
 /// The LAN CA files are the root the snapshot's database holds (none before core's first start).
 /// Online, the rotation lock keeps them together; offline, a core stopped during a rotation left
 /// them apart until its next start finishes it.
@@ -293,8 +307,9 @@ fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<BlobRow>, Vec<Link>)
     .context("drop the blobs nothing names from the snapshot")?;
     // One file, no journal beside it.
     c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
-    // An instance with more files than a backup holds is refused before any is listed or linked
-    // (the list grows with the files, a few hundred bytes each, within that bound).
+    // An instance with more files than a backup holds is refused before any is listed: each row
+    // names at least one file (a blob up to two, its plain and gzip forms), so the lists are
+    // within twice the bound, and `linkable` counts the forms before any is linked.
     let files: i64 = c.query_row(
         "SELECT (SELECT count(*) FROM blobs)
               + (SELECT count(*) FROM feed_segments s JOIN feed_store f ON f.dir = s.dir WHERE f.damaged IS NULL)
@@ -390,4 +405,36 @@ pub fn hash_file(p: &Path) -> Result<(u64, String)> {
     let f = fs::File::open(p).with_context(|| format!("open {}", p.display()))?;
     let n = std::io::copy(&mut std::io::BufReader::with_capacity(256 * 1024, f), &mut h)?;
     Ok((n, h.finalize().to_hex().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each form of a blob counts, with the listed files always there: an instance at the
+    /// bound is refused before anything is linked.
+    #[test]
+    fn every_blob_form_counts_before_anything_is_linked() {
+        let sized: Vec<archive::Sized> = (0..3)
+            .flat_map(|i| {
+                let rel = format!("blobs/aa/{i:064x}");
+                [
+                    archive::Sized::plain(&rel, 10),
+                    archive::Sized {
+                        rel: format!("{rel}.gz"),
+                        size: 5,
+                        text: Some(10),
+                    },
+                ]
+            })
+            .collect();
+        let at = (sized.len() + archive::REQUIRED.len()) as u64;
+        let limits = |entries| archive::Limits {
+            entries,
+            ..archive::Limits::default()
+        };
+        let e = linkable(&sized, &limits(at)).unwrap_err();
+        assert!(e.to_string().contains(&format!("at least {at} files")), "{e:#}");
+        linkable(&sized, &limits(at + 1)).unwrap();
+    }
 }

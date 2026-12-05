@@ -506,24 +506,29 @@ async fn finish_validation(
             }
         };
         // A refused candidate goes before the refusal is recorded, and the upload after the
-        // outcome is: a stop in between validates the upload again. A failed removal still
-        // records the outcome; what it leaves goes at the next start (`expire`).
+        // outcome is durably: a stop in between validates the upload again. A failed removal
+        // still records the outcome; what it leaves goes at a later start (`expire`).
         if !accepted && let Err(e) = super::remove_any(&super::candidate_dir(&dir, &id2)) {
             tracing::warn!(error = %format!("{e:#}"), "cannot remove a refused candidate; the next start does");
         }
         st.settle();
-        // Written again once when it fails; a write that failed after `state.json` was renamed
-        // in still recorded the outcome, and an accepted backup is then installed as recorded.
-        if let Err(e) = super::write_state(&dir, &st).or_else(|_| super::write_state(&dir, &st)) {
-            let recorded = super::read_state(&dir)?;
-            let latest = recorded.latest().filter(|o| o.id == id2).map(|o| o.phase);
-            if !matches!(latest, Some(Phase::Accepted | Phase::Rejected)) {
-                return Err(e.context("record the validation's outcome"));
+        // Written again once when it fails. A write that failed after `state.json` was renamed
+        // in (its directory's sync) recorded the outcome, but maybe not durably: core goes on as
+        // recorded and keeps the upload, which a crash that loses the outcome validates again.
+        let durable = match super::write_state(&dir, &st).or_else(|_| super::write_state(&dir, &st)) {
+            Ok(()) => true,
+            Err(e) => {
+                let recorded = super::read_state(&dir)?;
+                let latest = recorded.latest().filter(|o| o.id == id2).map(|o| o.phase);
+                if !matches!(latest, Some(Phase::Accepted | Phase::Rejected)) {
+                    return Err(e.context("record the validation's outcome"));
+                }
+                tracing::warn!(error = %format!("{e:#}"), "recording the validation's outcome reported an error after it was recorded; its upload is kept until a later start");
+                false
             }
-            tracing::warn!(error = %format!("{e:#}"), "recording the validation's outcome reported an error after it was recorded");
-        }
+        };
         let upload = super::upload_path(&dir, &id2);
-        if let Err(e) = super::remove_any(&upload) {
+        if durable && let Err(e) = super::remove_any(&upload) {
             tracing::warn!(path = %upload.display(), error = %format!("{e:#}"), "cannot remove a validated upload");
         }
         Ok(accepted)

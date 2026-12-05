@@ -18,6 +18,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use rusqlite::OptionalExtension;
 
 use super::{
     Operation, Phase, Step, archive, candidate_dir, ensure_private_dir, exists, failed_dir, previous_dir,
@@ -187,44 +188,88 @@ pub fn roll_back(
     Ok(())
 }
 
+/// A table's rows, each value in column order.
+type Rows = Vec<Vec<rusqlite::types::Value>>;
+
+/// What stays local, as read from the current database (`cur`): its admin account, its edges'
+/// ids and keys, and each of [`EDGE_TABLES`] (each row led by its `edge_id`).
+struct Local {
+    account: Rows,
+    edges: Rows,
+    tables: Vec<(&'static str, Rows)>,
+}
+
+fn rows(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Rows> {
+    let mut st = c.prepare(sql)?;
+    let n = st.column_count();
+    st.query_map([], |r| (0..n).map(|i| r.get(i)).collect())?
+        .collect()
+}
+
+/// Reads only `cur`, into memory: the edges' own state is a few rows per edge.
+fn read_local(c: &rusqlite::Connection) -> rusqlite::Result<Local> {
+    Ok(Local {
+        account: rows(c, "SELECT * FROM cur.ui_account")?,
+        edges: rows(c, "SELECT id, key_sha256 FROM cur.edges")?,
+        tables: EDGE_TABLES
+            .iter()
+            .map(|t| Ok((*t, rows(c, &format!("SELECT edge_id, * FROM cur.\"{t}\""))?)))
+            .collect::<rusqlite::Result<_>>()?,
+    })
+}
+
+fn insert(c: &rusqlite::Connection, table: &str, row: &[rusqlite::types::Value]) -> rusqlite::Result<()> {
+    let marks = vec!["?"; row.len()].join(", ");
+    c.execute(
+        &format!("INSERT INTO main.\"{table}\" VALUES ({marks})"),
+        rusqlite::params_from_iter(row),
+    )?;
+    Ok(())
+}
+
 /// Copies what stays local from the attached current database (`cur`): its admin account, when it
 /// has one, and the edges' own state for edges whose id and key match (module docs).
 fn carry_local(c: &rusqlite::Connection) -> Result<()> {
-    // 1. Read what stays local from `cur` into temporary tables: an error here is the current
-    //    core.db that can't be read, and nothing is carried.
-    let read = || -> Result<()> {
-        c.execute_batch(
-            "DROP TABLE IF EXISTS temp.carried_account;
-             CREATE TEMP TABLE carried_account AS SELECT * FROM cur.ui_account;
-             DROP TABLE IF EXISTS temp.carried_edges;
-             CREATE TEMP TABLE carried_edges AS
-                 SELECT m.id AS id FROM main.edges m JOIN cur.edges c ON c.id = m.id AND c.key_sha256 = m.key_sha256;",
-        )?;
-        for t in EDGE_TABLES {
-            c.execute_batch(&format!(
-                "DROP TABLE IF EXISTS temp.\"carried_{t}\";
-                 CREATE TEMP TABLE \"carried_{t}\" AS
-                     SELECT * FROM cur.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);"
-            ))?;
+    // 1. Only `cur` is read here: an error is the current core.db that can't be read, and
+    //    nothing is carried.
+    let local = match read_local(c) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(error = %e, "the current core.db can't be read; nothing is carried into the recovered instance");
+            return Ok(());
         }
-        Ok(())
     };
-    if let Err(e) = read() {
-        tracing::warn!(error = %format!("{e:#}"), "the current core.db can't be read; nothing is carried into the recovered instance");
-        return Ok(());
+    // 2. Only the candidate (`main`) from here: any error fails the install (nothing moved yet).
+    if !local.account.is_empty() {
+        c.execute("DELETE FROM main.ui_account", [])
+            .context("carry the admin account into the candidate")?;
+        for row in &local.account {
+            insert(c, "ui_account", row).context("carry the admin account into the candidate")?;
+        }
     }
-    // 2. Write them into the candidate: an error here fails the install (nothing moved yet).
-    c.execute_batch(
-        "DELETE FROM main.ui_account WHERE EXISTS (SELECT 1 FROM temp.carried_account);
-         INSERT INTO main.ui_account SELECT * FROM temp.carried_account;",
-    )
-    .context("carry the admin account into the candidate")?;
-    for t in EDGE_TABLES {
-        c.execute_batch(&format!(
-            "DELETE FROM main.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);
-             INSERT INTO main.\"{t}\" SELECT * FROM temp.\"carried_{t}\";"
-        ))
-        .with_context(|| format!("carry {t} into the candidate"))?;
+    // Edges are few: compared as SQLite values.
+    let mut same = Vec::new();
+    for e in &local.edges {
+        let found = c
+            .query_row(
+                "SELECT 1 FROM main.edges WHERE id = ?1 AND key_sha256 = ?2",
+                rusqlite::params_from_iter(e),
+                |_| Ok(()),
+            )
+            .optional()
+            .context("read the candidate's edges")?;
+        if found.is_some() {
+            same.push(e[0].clone());
+        }
+    }
+    for (t, rows) in &local.tables {
+        for id in &same {
+            c.execute(&format!("DELETE FROM main.\"{t}\" WHERE edge_id = ?1"), [id])
+                .with_context(|| format!("carry {t} into the candidate"))?;
+        }
+        for row in rows.iter().filter(|r| same.contains(&r[0])) {
+            insert(c, t, &row[1..]).with_context(|| format!("carry {t} into the candidate"))?;
+        }
     }
     Ok(())
 }

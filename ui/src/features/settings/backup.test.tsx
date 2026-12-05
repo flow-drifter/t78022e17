@@ -177,6 +177,24 @@ describe("a recovery", () => {
     expect(screen.getByLabelText("Backup file")).toBeDisabled();
   });
 
+  it("follows core's operations when the answer that arrives holds no operation (as from a proxy)", async () => {
+    const user = userEvent.setup();
+    let state = view(null);
+    const { fetchMock } = mockApi([{ method: "GET", path: "/instance/recovery", body: () => state }]);
+    // Core never answers so (the contract says an operation): a proxy between them may.
+    const core = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const req = new Request(input, init);
+      if (req.method !== "POST" || !req.url.endsWith("/instance/recovery")) return core(input, init);
+      state = view(op({ phase: "validating" }));
+      return new Response(null, { status: 204 });
+    });
+    renderApp("/settings?tab=export");
+    await chooseAndConfirm(user, backupFile());
+    expect(await screen.findByText(phaseText(op({ phase: "validating" }), false), undefined, T)).toBeInTheDocument();
+    expect(screen.getByLabelText("Backup file")).toBeDisabled();
+  });
+
   it("says when core's operations can't be read, offers nothing meanwhile, and reads them again on Retry", async () => {
     const user = userEvent.setup();
     let fail = true;

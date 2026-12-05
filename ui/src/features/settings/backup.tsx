@@ -269,9 +269,10 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
       setLostAt(Date.now());
       void qc.invalidateQueries({ queryKey: qk.recovery });
     },
-    onSuccess: (op: RecoveryOperation | null) => {
-      // No operation in the answer: as good as lost, so follow core's operations.
-      if (op === null || typeof op.id !== "string") {
+    onSuccess: (op: RecoveryOperation | null | undefined) => {
+      // No operation in the answer (none, or a body without one): as good as lost, so follow
+      // core's operations.
+      if (!op || typeof op.id !== "string") {
         setLostAt(Date.now());
         void qc.invalidateQueries({ queryKey: qk.recovery });
         return;

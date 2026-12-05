@@ -970,6 +970,75 @@ mod tests {
         }
     }
 
+    fn exec(db: &Path, sql: &str) {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    fn boots(db: &Path) -> Vec<String> {
+        let c = rusqlite::Connection::open(db).unwrap();
+        let mut st = c
+            .prepare("SELECT edge_id || '/' || boot FROM edge_boots ORDER BY 1")
+            .unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    const EDGES: &str = "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at) VALUES
+        ('e1', 'one', 'k1', 'x', '{}', 'now'), ('e2', 'two', 'k2', 'x', '{}', 'now');";
+
+    /// An edge's own state is carried when the candidate has it with the same id and key; the
+    /// candidate's own rows for it are replaced, and those of an edge with another key kept.
+    #[test]
+    fn edge_state_is_carried_for_the_same_edge_only() {
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let cand = candidate_dir(d.path(), &id).join(archive::DATA).join("core.db");
+        exec(
+            &d.path().join("core.db"),
+            &format!(
+                "{EDGES} INSERT INTO edge_boots(edge_id, boot, first_seen) VALUES ('e1', 'now', 'x'), ('e2', 'now', 'x');"
+            ),
+        );
+        exec(
+            &cand,
+            &format!(
+                "{} INSERT INTO edge_boots(edge_id, boot, first_seen) VALUES ('e1', 'then', 'x'), ('e2', 'then', 'x');",
+                EDGES.replace("'k2'", "'k2-other'")
+            ),
+        );
+        at_start(d.path()).unwrap();
+        assert_eq!(boots(&d.path().join("core.db")), ["e1/now", "e2/then"]);
+    }
+
+    /// A candidate the carried state can't be written into (here: it refuses the admin account,
+    /// or has no edges to compare with) fails the install before anything moves.
+    #[test]
+    fn a_failed_write_into_the_candidate_changes_nothing() {
+        for refuse in [
+            "CREATE TRIGGER refuse BEFORE INSERT ON ui_account BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            "DROP TABLE edges;",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let id = accepted(d.path());
+            exec(&d.path().join("core.db"), EDGES);
+            exec(
+                &candidate_dir(d.path(), &id).join(archive::DATA).join("core.db"),
+                refuse,
+            );
+            let at = at_start(d.path()).unwrap();
+            assert!(at.unconfirmed.is_none(), "{refuse}");
+            assert_eq!(file(d.path(), "feeds/x"), "old", "{refuse}");
+            assert_eq!(tag_of(d.path()), "old", "{refuse}");
+            let st = read_state(d.path()).unwrap();
+            assert_eq!(st.recent[0].phase, Phase::Failed, "{refuse}");
+        }
+    }
+
     /// Refused uploads after a recovery never shorten its parked instance's window.
     #[test]
     fn later_refusals_keep_the_parked_instance() {

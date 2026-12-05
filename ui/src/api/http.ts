@@ -126,8 +126,10 @@ async function readBody(r: Response): Promise<unknown> {
   const type = r.headers.get("content-type") ?? "";
   if (r.status === 204) return undefined;
   if (type.includes("json")) {
+    // A body that never arrived whole throws (a lost answer); one that isn't JSON reads as null.
+    const text = await r.text();
     try {
-      return await r.json();
+      return JSON.parse(text) as unknown;
     } catch {
       return null;
     }
