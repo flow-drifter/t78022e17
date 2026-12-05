@@ -6,10 +6,13 @@
 use std::collections::HashMap;
 
 use libfuzzer_sys::fuzz_target;
+use picket_bundle::alloc::{RangeLive, ip_stage_bytes};
 use picket_bundle::checksum::SetChecksum;
 use picket_bundle::delta::RangeOp;
 use picket_bundle::hash::{KeyHash, testkit};
-use picket_bundle::overlay::{Entry, HashOverlay, RangeOverlay, RangeStage};
+use picket_bundle::overlay::{
+    Entry, HashOverlay, OverlayError, RangeOverlay, RangeStage, range_staged_bytes,
+};
 use picket_bundle::value::Value;
 
 const SPACE: usize = 300;
@@ -28,6 +31,8 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut prev: RangeOverlay<u32> = RangeOverlay::new();
     let mut cs = SetChecksum::ZERO;
+    // The hint's count of the whole chain's runs.
+    let mut chain_live = RangeLive::default();
     for (seq, delta) in data.split(|&b| b == 0xff).take(8).enumerate() {
         let mut ops = Vec::new();
         for op in delta.chunks_exact(3) {
@@ -69,10 +74,23 @@ fuzz_target!(|data: &[u8]| {
         }
         let mut st = RangeStage::new(&prev, true, cs);
         let seq = seq as u64 + 1;
-        st.apply(&ops, seq, cs, want, &base, |_| Ok::<(), picket_bundle::overlay::OverlayError>(()))
-            .expect("the model's checksum");
+        // Charged at each new height, up to the most intervals the delta staged, which the
+        // chain's hint bounds.
+        let mut delta_live = RangeLive::default();
+        delta_live.add_ops(&ops);
+        chain_live.add_ops(&ops);
+        let mut charged = 0usize;
+        st.apply(&ops, seq, cs, want, &base, |bytes| {
+            assert!(bytes > charged, "charged at new heights only");
+            charged = bytes;
+            Ok::<(), OverlayError>(())
+        })
+        .expect("the model's checksum");
+        assert_eq!(charged, range_staged_bytes(true, delta_live.peak_runs() as usize));
+        assert!(charged as u64 <= ip_stage_bytes(true, chain_live.peak_runs()));
         let (o, got) = st.finish().expect("within limits");
         assert_eq!(got, want);
+        assert_eq!(o.len() as u64, chain_live.runs());
         for (a, m) in model.iter().enumerate() {
             let e = o.get(a as u32);
             match m {

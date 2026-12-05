@@ -257,9 +257,9 @@ pub fn ip_base_cost(bytes: &[u8]) -> Result<Cost, crate::ips::IpsError> {
 /// The cost of an IP shard: its `base` with the chain `live` has read, whose overlay ends at its
 /// live runs. As for [`key_chain_cost`], each run holds the staged intervals and the table the
 /// run before built; while it stages, its files and one delta's ops; then the new table. Unlike
-/// keys, runs can merge, so a run's table and its staged intervals are bounded by the most runs
-/// after any delta of the chain, not the last; what passes the last table `ram` counts is
-/// scratch.
+/// keys, runs can merge, so a run's table is bounded by the most runs after any delta of the
+/// chain, not the last, and its staged intervals by the most after any op, mid-delta included
+/// ([`RangeLive::peak_runs`]); what passes the last table `ram` counts is scratch.
 pub fn ip_chain_cost(base: Cost, v4: bool, live: &RangeLive) -> Cost {
     let table = ip_overlay_bytes(v4, live.runs());
     let most = ip_overlay_bytes(v4, live.most_runs());
@@ -373,8 +373,8 @@ impl RangeLive {
                 self.staged.insert(l.saturating_add(1), e);
             }
         }
-        let inside: Vec<u128> = self.staged.range(f..=l).map(|(k, _)| *k).collect();
-        for k in inside {
+        // One at a time, as the edge does: a part kept past `l` starts outside `f..=l`.
+        while let Some(k) = self.staged.range(f..=l).next().map(|(k, _)| *k) {
             if let Some(e) = self.staged.remove(&k)
                 && e > l
             {
