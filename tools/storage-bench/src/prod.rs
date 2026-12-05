@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use picket_core::compiler::build::BuildJob;
 use picket_core::config::Actor;
 use picket_core::config::model::EntityKind;
 use picket_core::config::store::Op;
+use picket_core::db::Db;
 use picket_core::feeds::JobGuard;
 use picket_core::feeds::ingest::{DownloadInput, IngestJob, Work};
 use picket_core::instance::{self, DataDirLock, InitOptions};
@@ -542,10 +543,10 @@ struct Baseline {
 
 /// What `build-full` checks, by its baseline's mode.
 fn parity_check(baseline_mode: &str) -> &'static str {
-    if baseline_mode == "incremental" {
-        "incremental_vs_full"
-    } else {
-        "full_vs_full"
+    match baseline_mode {
+        "incremental" => "incremental_vs_full",
+        "fresh" | "full" => "full_vs_full",
+        _ => "unknown_vs_full",
     }
 }
 
@@ -578,52 +579,47 @@ fn check_full_parity(
     (matches, payload)
 }
 
-thread_local! {
-    /// Set by a [`DbProbe`] write on Core's writer thread, for [`txn_timer`] to leave it out.
-    static PROBE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+/// How often the DB probe writes.
+const PROBE_EVERY: Duration = Duration::from_millis(20);
 
 /// Times each Core write ([`picket_core::db::Db::time_writes`]) into `txns`: how long it held the
-/// writer, as the other layouts time their transactions. The probe's own writes are left out:
-/// they are measured as the probe.
+/// writer, as the other layouts time their transactions. The probe writes untimed: it is
+/// measured as the probe.
 fn txn_timer(txns: TxnLog) -> picket_core::db::WriteTimer {
-    Arc::new(move |d| {
-        if !PROBE_WRITE.with(|p| p.replace(false)) {
-            txns.record_elapsed(d);
-        }
-    })
+    Arc::new(move |d| txns.record_elapsed(d))
 }
 
 /// Contention probe routed through Core's own serialized `Db` writer channel so it measures real
 /// write-queue latency without opening an unsupported second SQLite writer connection against
 /// Core's `BEGIN DEFERRED` transactions.
 struct DbProbe {
-    stop: Arc<AtomicBool>,
+    stop: CancellationToken,
     samples: Arc<Mutex<Vec<u64>>>,
     failed: Arc<AtomicU64>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DbProbe {
-    fn start(rt: &tokio::runtime::Runtime, state: SharedState, every: Duration) -> DbProbe {
-        let stop = Arc::new(AtomicBool::new(false));
+    /// Starts probing. A phase starts it with its measured work, after the samplers' first
+    /// reads, and stops it ([`Self::stop`]) the moment that work returns (#64).
+    fn start(rt: &tokio::runtime::Runtime, db: Db, every: Duration) -> DbProbe {
+        let stop = CancellationToken::new();
         let samples = Arc::new(Mutex::new(Vec::new()));
         let failed = Arc::new(AtomicU64::new(0));
         let (s, v, f) = (stop.clone(), samples.clone(), failed.clone());
         let handle = rt.spawn(async move {
             let mut n = 0i64;
-            while !s.load(Ordering::Relaxed) {
-                tokio::time::sleep(every).await;
-                if s.load(Ordering::Relaxed) {
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = s.cancelled() => break,
+                    () = tokio::time::sleep(every) => {}
                 }
                 n += 1;
                 let t = Instant::now();
                 let val = n;
-                match state
-                    .db
-                    .write(move |c| {
-                        PROBE_WRITE.with(|p| p.set(true));
+                match db
+                    .write_untimed(move |c| {
                         c.execute("INSERT INTO probe(n) VALUES (?1)", [val])
                             .map_err(anyhow::Error::from)
                     })
@@ -644,15 +640,14 @@ impl DbProbe {
         }
     }
 
-    /// Stops the probe's writes without waiting for it: called the moment the measured work
-    /// returns, so none lands in the phase's teardown (the samplers' last reads, the counters).
-    /// [`Self::finish`] collects them after.
-    fn stopper(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
+    /// Stops the probe's writes without waiting for it: a sleeping probe ends at once, one
+    /// mid-write after that write. [`Self::finish`] collects them after.
+    fn stop(&self) {
+        self.stop.cancel();
     }
 
     fn finish(mut self, rt: &tokio::runtime::Runtime) -> (measure::Dist, u64) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.cancel();
         if let Some(h) = self.handle.take() {
             let _ = rt.block_on(h);
         }
@@ -661,16 +656,9 @@ impl DbProbe {
     }
 }
 
-/// Stops a probe's writes ([`DbProbe::stopper`]).
-fn stop_probe(stop: Option<&AtomicBool>) {
-    if let Some(s) = stop {
-        s.store(true, Ordering::Relaxed);
-    }
-}
-
 impl Drop for DbProbe {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.cancel();
         if let Some(h) = self.handle.take() {
             h.abort();
         }
@@ -798,10 +786,8 @@ impl<'a> ProdRunner<'a> {
             .filter_map(|f| rev_path(&self.opts.wdir, f, rev).map(|p| (f.spec.id.clone(), p)))
             .collect();
         let ctrl = self.make_ctrl();
-        let db_probe = self
-            .opts
-            .probe_enabled
-            .then(|| DbProbe::start(self.rt, self.state.clone(), Duration::from_millis(20)));
+        let probe_enabled = self.opts.probe_enabled;
+        let mut db_probe: Option<Option<DbProbe>> = None;
         let run_seq = &mut self.run_seq;
         let state = self.state;
         let rt = self.rt;
@@ -810,9 +796,11 @@ impl<'a> ProdRunner<'a> {
         // Accumulate committed feed ingests outside the fallible closure so a mid-phase timeout
         // still retains already-committed runs in the report.
         let mut items = Vec::new();
-        let probe_stop = db_probe.as_ref().map(DbProbe::stopper);
         let mut res =
             measure::phase_controlled(&self.opts.data_dir, None, &self.txns, ph_name, ctrl, || {
+                // Started with the measured work, after the samplers' first reads (#64).
+                let probe =
+                    db_probe.insert(probe_enabled.then(|| DbProbe::start(rt, state.db.clone(), PROBE_EVERY)));
                 let r = rt.block_on(async {
                     for (fid, path) in &feeds {
                         *run_seq += 1;
@@ -824,7 +812,10 @@ impl<'a> ProdRunner<'a> {
                     }
                     Ok(((), json!({ "feeds": feeds.len() })))
                 });
-                stop_probe(probe_stop.as_deref());
+                // Stopped the moment the work returns: no probe write lands in the teardown.
+                if let Some(p) = probe {
+                    p.stop();
+                }
                 r
             })?;
         if let Some(obj) = res.phase.detail.as_object_mut() {
@@ -832,7 +823,7 @@ impl<'a> ProdRunner<'a> {
                 .or_insert_with(|| json!(feeds.len()));
             obj.insert("ingests".to_string(), json!(items));
         }
-        self.finish_probe(db_probe, &mut res.phase);
+        self.finish_probe(db_probe.flatten(), &mut res.phase);
         self.check_post_teardown_deadline(&mut res);
         measure::print_phase(&res.phase);
         Ok(res)
@@ -992,19 +983,19 @@ impl<'a> ProdRunner<'a> {
             None
         };
         let ctrl = self.make_ctrl();
-        let db_probe = self
-            .opts
-            .probe_enabled
-            .then(|| DbProbe::start(self.rt, self.state.clone(), Duration::from_millis(20)));
+        let probe_enabled = self.opts.probe_enabled;
+        let mut db_probe: Option<Option<DbProbe>> = None;
         let state = self.state;
         let rt = self.rt;
         // Accumulate committed bundle heads and measurements outside the fallible closure so a
         // mid-phase timeout preserves every bundle that already committed.
         let mut per_bundle = Vec::new();
         let mut outcomes = Vec::new();
-        let probe_stop = db_probe.as_ref().map(DbProbe::stopper);
         let mut res =
             measure::phase_controlled(&self.opts.data_dir, None, &self.txns, ph_name, ctrl, || {
+                // Started with the measured work, after the samplers' first reads (#64).
+                let probe =
+                    db_probe.insert(probe_enabled.then(|| DbProbe::start(rt, state.db.clone(), PROBE_EVERY)));
                 let r = rt.block_on(async {
                     for b in &target_bundles {
                         crate::progress::set_stage(format!("bundle={}", b.id), "steps");
@@ -1015,7 +1006,10 @@ impl<'a> ProdRunner<'a> {
                     }
                     Ok(((), json!({ "bundles": target_bundles.len() })))
                 });
-                stop_probe(probe_stop.as_deref());
+                // Stopped the moment the work returns: no probe write lands in the teardown.
+                if let Some(p) = probe {
+                    p.stop();
+                }
                 r
             })?;
         if let Some(obj) = res.phase.detail.as_object_mut() {
@@ -1023,7 +1017,7 @@ impl<'a> ProdRunner<'a> {
                 .or_insert_with(|| json!(target_bundles.len()));
             obj.insert("per_bundle".to_string(), json!(per_bundle));
         }
-        self.finish_probe(db_probe, &mut res.phase);
+        self.finish_probe(db_probe.flatten(), &mut res.phase);
         self.check_post_teardown_deadline(&mut res);
         if !outcomes.is_empty() {
             let parity_res = self.record_build_outcomes(is_full, pre_full_digest.as_ref(), outcomes);
@@ -1246,6 +1240,65 @@ mod tests {
         assert!(instance::require_marker(&core).is_ok());
         drop(dirs);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #64: the probe writes only while it runs, wakes at once when stopped, and its writes are
+    /// not among the timed Core writes (`txn`).
+    #[test]
+    fn the_probe_stops_at_once_and_is_not_timed_as_a_core_write() {
+        let tmp = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-probe"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut opts = picket_core::db::DbOptions::core(&tmp);
+        opts.path = tmp.join("probe.db");
+        let db = Db::open(opts).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(db.write(|c| {
+            c.execute_batch("CREATE TABLE probe (n INTEGER) STRICT;")?;
+            Ok::<_, anyhow::Error>(())
+        }))
+        .unwrap();
+        let txns = TxnLog::default();
+        db.time_writes(Some(txn_timer(txns.clone())));
+        let rows = || {
+            rt.block_on(db.read(|c| {
+                Ok::<i64, anyhow::Error>(c.query_row("SELECT count(*) FROM probe", [], |r| r.get(0))?)
+            }))
+            .unwrap()
+        };
+
+        // A long interval: a stop must not wait it out.
+        let idle = DbProbe::start(&rt, db.clone(), Duration::from_secs(60));
+        let t = Instant::now();
+        idle.stop();
+        let (dist, failed) = idle.finish(&rt);
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!((dist.n, failed), (0, 0));
+
+        let probe = DbProbe::start(&rt, db.clone(), Duration::from_millis(1));
+        while rows() < 5 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt.block_on(db.write(|c| {
+            c.execute("INSERT INTO probe(n) VALUES (-1)", [])?;
+            Ok::<_, anyhow::Error>(())
+        }))
+        .unwrap();
+        probe.stop();
+        let (dist, failed) = probe.finish(&rt);
+        assert_eq!(failed, 0);
+        let after = rows();
+        assert_eq!(
+            after,
+            i64::try_from(dist.n).unwrap() + 1,
+            "every probe write was sampled"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(rows(), after, "no probe write after it stopped");
+        assert_eq!(txns.take().len(), 1, "only the Core write was timed");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

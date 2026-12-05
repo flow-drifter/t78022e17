@@ -115,6 +115,11 @@ impl Merge {
         }
     }
 
+    /// Bytes of the decoded blocks the cursors hold.
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.cursors.iter().map(Cursor::block_bytes).sum()
+    }
+
     /// True when some cursor holds a decoded block (tests).
     #[cfg(test)]
     pub(crate) fn holds_blocks(&self) -> bool {

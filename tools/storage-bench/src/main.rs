@@ -207,6 +207,37 @@ mod tests {
     use crate::model::BuildMode;
     use crate::workload::rev_path;
 
+    /// #64: every layout locks its directory before it reads or removes anything there, refuses
+    /// a directory that is not the benchmark's or that another process holds, and keeps the
+    /// lock while its store is open.
+    #[test]
+    fn every_layout_locks_and_owns_its_directory() {
+        use picket_core::instance;
+        let base = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-layout-locks"));
+        for layout in LAYOUTS {
+            let dir = base.join(layout);
+            // Held by another opening (a live Core, another benchmark): refused, nothing removed.
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(scratch::MARKER), b"").unwrap();
+            std::fs::write(dir.join("core.db"), b"live").unwrap();
+            let held = instance::lock_data_dir(&dir).unwrap();
+            assert!(open_store(layout, &dir, StoreMode::Fresh).is_err(), "{layout}");
+            assert_eq!(std::fs::read(dir.join("core.db")).unwrap(), b"live", "{layout}");
+            drop(held);
+            // Not the benchmark's: refused, nothing removed.
+            std::fs::remove_file(dir.join(scratch::MARKER)).unwrap();
+            assert!(open_store(layout, &dir, StoreMode::Fresh).is_err(), "{layout}");
+            assert_eq!(std::fs::read(dir.join("core.db")).unwrap(), b"live", "{layout}");
+            std::fs::remove_dir_all(&dir).unwrap();
+            // A fresh store holds the lock until it is dropped; then it opens as it is.
+            let store = open_store(layout, &dir, StoreMode::Fresh).unwrap();
+            assert!(instance::lock_data_dir(&dir).is_err(), "{layout}");
+            drop(store);
+            drop(open_store(layout, &dir, StoreMode::Existing).unwrap());
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     /// #64: the SQL layouts' builds check the deadlines between their chunks and before they
     /// publish, so a build past its deadline stops with a timeout and leaves the published head
     /// as it was, fresh or incremental.

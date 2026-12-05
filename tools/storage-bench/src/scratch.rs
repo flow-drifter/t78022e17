@@ -68,9 +68,16 @@ pub fn prepare(root: &Path, open: Open) -> Result<DataDirLock> {
         (Open::Fresh, false) if entries.is_empty() => {
             std::fs::File::create_new(root.join(MARKER))
                 .with_context(|| format!("write {MARKER} in {}", root.display()))?;
+            // Durable before anything is written beside it, so no crash leaves the directory
+            // with the benchmark's files and without the proof they are the benchmark's.
+            picket_core::util::fsync_dir(root)?;
         }
-        (_, false) => bail!(
+        (Open::Fresh, false) => bail!(
             "refusing to use non-empty directory {} without the benchmark's {MARKER} marker",
+            root.display()
+        ),
+        (Open::Existing, false) => bail!(
+            "{} is not a benchmark store: it has no {MARKER} marker",
             root.display()
         ),
         (Open::Fresh, true) => {

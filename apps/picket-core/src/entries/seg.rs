@@ -1174,6 +1174,11 @@ impl Keyed {
         }
     }
 
+    /// Bytes of the decoded blocks the walk holds.
+    fn block_bytes(&self) -> usize {
+        self.merges.iter().map(Merge::block_bytes).sum()
+    }
+
     fn peek_key(&mut self) -> store::Result<Option<String>> {
         let mut key: Option<String> = None;
         for m in &mut self.merges {
@@ -1832,6 +1837,57 @@ fn open_feed_walk(
     Ok((fw, first))
 }
 
+/// Decoded block bytes the waiting walks of one subtree read keep ([`keys_between_heap`], a
+/// reader's [`RangeHeap`]). Within it a walk waits in the heap as it stands, so reads over a
+/// bundle of ordinary size decode nothing twice; past it, a waiting walk is parked
+/// ([`Keyed::park`]) and reads its block again (through the shared block cache) when advanced.
+/// Without the bound, one read over hundreds of feeds pins a block per segment cursor of each,
+/// outside that cache (#64).
+const RESIDENT_BLOCK_BYTES: usize = 4 << 20;
+
+/// Which walks of a subtree read keep their blocks: those admitted within the budget, and the
+/// one other walk advanced last.
+struct Resident {
+    budget: usize,
+    held: usize,
+    kept: Vec<usize>,
+    active: Option<usize>,
+}
+
+impl Resident {
+    fn new(budget: usize) -> Resident {
+        Resident {
+            budget,
+            held: 0,
+            kept: Vec::new(),
+            active: None,
+        }
+    }
+
+    /// Admits walk `idx`, holding `bytes`, when it fits the budget; false: park it.
+    fn admit(&mut self, idx: usize, bytes: usize) -> bool {
+        let fits = self.held.saturating_add(bytes) <= self.budget;
+        if fits {
+            self.held += bytes;
+            self.kept.push(idx);
+        }
+        fits
+    }
+
+    /// Walk `idx` is advanced: the parked walk that was active before it, if another, to park.
+    fn activate(&mut self, idx: usize) -> Option<usize> {
+        if self.kept.contains(&idx) {
+            return None;
+        }
+        self.active.replace(idx).filter(|&prev| prev != idx)
+    }
+
+    /// The read is over: the parked walk that was active, to park.
+    fn idle(&mut self) -> Option<usize> {
+        self.active.take()
+    }
+}
+
 /// Globally limited min-heap merge for `keys_between` over `resolved` `(view, run)` pairs.
 fn keys_between_heap(
     reg: &Registry,
@@ -1845,9 +1901,15 @@ fn keys_between_heap(
     let mut walks: Vec<FeedWalk> = Vec::with_capacity(resolved.len());
     let mut heap: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::new();
 
+    // The walks keep their decoded blocks up to RESIDENT_BLOCK_BYTES; the walks past it are
+    // parked while they wait in the heap (#64).
+    let mut resident = Resident::new(RESIDENT_BLOCK_BYTES);
     for (v, run) in resolved {
-        let (fw, first_key) = open_feed_walk(reg, report_damage, cache, v, *run, (after, hi))?;
+        let (mut fw, first_key) = open_feed_walk(reg, report_damage, cache, v, *run, (after, hi))?;
         let idx = walks.len();
+        if !resident.admit(idx, fw.walk.block_bytes()) {
+            fw.walk.park();
+        }
         walks.push(fw);
         if let Some(k) = first_key {
             heap.push(Reverse((k, idx)));
@@ -1866,7 +1928,13 @@ fn keys_between_heap(
             let Some(Reverse((_, idx))) = heap.pop() else {
                 break;
             };
-            if need_more && let Some(next_key) = walks[idx].next_live_dns(reg, report_damage, None, hi)? {
+            if !need_more {
+                continue;
+            }
+            if let Some(prev) = resident.activate(idx) {
+                walks[prev].walk.park();
+            }
+            if let Some(next_key) = walks[idx].next_live_dns(reg, report_damage, None, hi)? {
                 heap.push(Reverse((next_key, idx)));
             }
         }
@@ -1991,10 +2059,12 @@ struct RangeHeap {
     /// Every stream holds a lower bound strictly past `high_water` (or `Deferred` at `high_water`).
     high_water: String,
     initialized: bool,
+    /// The streams that keep their decoded blocks while they wait ([`RESIDENT_BLOCK_BYTES`]).
+    resident: Resident,
 }
 
 impl RangeHeap {
-    fn new(slots: &[FeedSlot], views: &[ResolvedFeed], mask: Vec<bool>) -> RangeHeap {
+    fn new(slots: &[FeedSlot], views: &[ResolvedFeed], mask: Vec<bool>, resident_bytes: usize) -> RangeHeap {
         let mut streams = Vec::new();
         let mut seen: HashMap<(usize, i64), ()> = HashMap::new();
         for (i, slot) in slots.iter().enumerate() {
@@ -2016,17 +2086,22 @@ impl RangeHeap {
             heap: BinaryHeap::new(),
             high_water: String::new(),
             initialized: false,
+            resident: Resident::new(resident_bytes),
         }
     }
 
-    /// Seeks every stream to `after` for its first key. A stream that waits in the heap is
-    /// parked ([`Keyed::park`]): one subtree query over a bundle of hundreds of feeds would
-    /// otherwise pin a decoded block per segment cursor of every feed, outside the shared block
-    /// cache (#64). The stream reads its block again when the heap pops it.
+    /// Seeks every stream to `after` for its first key. The streams past the reader's
+    /// [`RESIDENT_BLOCK_BYTES`] are parked while they wait in the heap: the heap lives as long
+    /// as the reader, and one over a bundle of hundreds of feeds would otherwise pin a decoded
+    /// block per segment cursor of every feed, outside the shared block cache (#64). Such a
+    /// stream reads its block again when advanced, keeps it while it is the one advanced, and
+    /// is parked again once another is or the query returns.
     fn initialize(&mut self, reg: &Registry, report_damage: bool, after: &str) -> Result<()> {
         for (idx, s) in self.streams.iter_mut().enumerate() {
             let first = s.init_at(after);
-            s.keyed.park();
+            if !self.resident.admit(idx, s.keyed.block_bytes()) {
+                s.keyed.park();
+            }
             if let Some((k, tag)) = first.map_err(|e| fail_view(reg, report_damage, &s.view, e))? {
                 self.heap.push(Reverse((k, tag, idx)));
             }
@@ -2044,10 +2119,14 @@ impl RangeHeap {
         after: Option<&str>,
         hi: &str,
     ) -> Result<()> {
+        if let Some(prev) = self.resident.activate(idx) {
+            self.streams[prev].keyed.park();
+        }
         let s = &mut self.streams[idx];
-        let next = s.advance_bounded(after, hi);
-        s.keyed.park();
-        if let Some((k, tag)) = next.map_err(|e| fail_view(reg, report_damage, &s.view, e))? {
+        if let Some((k, tag)) = s
+            .advance_bounded(after, hi)
+            .map_err(|e| fail_view(reg, report_damage, &s.view, e))?
+        {
             self.heap.push(Reverse((k, tag, idx)));
         }
         Ok(())
@@ -2123,6 +2202,9 @@ impl RangeHeap {
             out.push(key.clone());
             self.advance_emitted_key(reg, report_damage, &key, hi, out.len() >= limit)?;
         }
+        if let Some(prev) = self.resident.idle() {
+            self.streams[prev].keyed.park();
+        }
         Ok(out)
     }
 }
@@ -2149,6 +2231,8 @@ pub struct OrderedEntries {
     numeric_addr: HashMap<(usize, i64), NumericAddrEntry>,
     numeric_addr_count: usize,
     numeric_addr_cap: usize,
+    /// The range heap's [`RESIDENT_BLOCK_BYTES`] (tests lower it).
+    resident_block_bytes: usize,
     ts: TsCache,
     scratch_recs: Vec<Rec>,
 }
@@ -2215,6 +2299,7 @@ impl OrderedEntries {
             numeric_addr: HashMap::new(),
             numeric_addr_count: 0,
             numeric_addr_cap: DEFAULT_NUMERIC_ADDR_CAP,
+            resident_block_bytes: RESIDENT_BLOCK_BYTES,
             ts: TsCache::default(),
             scratch_recs: Vec::new(),
         })
@@ -2603,7 +2688,7 @@ impl OrderedEntries {
                     Some(m) => m.to_vec(),
                     None => vec![true; self.slots.len()],
                 };
-                RangeHeap::new(&self.slots, &self.views, dns_bits)
+                RangeHeap::new(&self.slots, &self.views, dns_bits, self.resident_block_bytes)
             }
         };
         let keys = rh.query(&self.reg, self.report_damage, after, hi, limit)?;
@@ -2614,6 +2699,12 @@ impl OrderedEntries {
     #[cfg(test)]
     pub(crate) fn set_numeric_addr_cap(&mut self, cap: usize) {
         self.numeric_addr_cap = cap;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_resident_block_bytes(&mut self, bytes: usize) {
+        self.resident_block_bytes = bytes;
+        self.range = None;
     }
 
     #[cfg(test)]
@@ -4729,9 +4820,10 @@ mod tests {
         );
     }
 
-    /// #64: the range heap seeks every feed's stream for its first key, but a stream waiting in
-    /// the heap pins no decoded block: one subtree query over many feeds holds none of theirs
-    /// once it returns, and the next query reads them again with the same answers.
+    /// #64: the range heap seeks every feed's stream for its first key, but past the reader's
+    /// resident budget a stream waiting in the heap pins no decoded block: one subtree query
+    /// over many feeds holds none of theirs once it returns, and the next query reads them
+    /// again with the same answers. Within the budget they keep them.
     #[test]
     fn range_heap_streams_waiting_in_the_heap_pin_no_blocks() {
         use crate::store::record::tests::name;
@@ -4762,6 +4854,8 @@ mod tests {
         }
         let feeds: Vec<FeedRun<'_>> = pairs.iter().map(|f| (f.as_str(), HEAD)).collect();
         let mut reader = OrderedEntries::open(reg, &feeds, true).unwrap();
+        // As for a bundle whose blocks are past RESIDENT_BLOCK_BYTES.
+        reader.set_resident_block_bytes(0);
         let pinned = |reader: &OrderedEntries| {
             reader
                 .range
@@ -4795,5 +4889,10 @@ mod tests {
             .unwrap();
         assert_eq!(all.len(), 40 * 3 * 300);
         assert_eq!(paged, all);
+
+        // Within the budget (the default, for 120 small segments) nothing is parked.
+        let mut kept = OrderedEntries::open(reader.reg.clone(), &feeds, true).unwrap();
+        kept.keys_between("example.sub.", "example.sub/", 1).unwrap();
+        assert_eq!(pinned(&kept), 40);
     }
 }
