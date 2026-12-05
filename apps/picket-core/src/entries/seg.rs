@@ -4025,9 +4025,27 @@ mod tests {
             lit.kind = Kind::IpLiteral;
             lit.addr = picket_rules::ip::IpRange::parse(&ip).map(|r| (r.first_bytes(), r.last_bytes()));
             if i % 2 == 0 {
-                recs1.push(lit);
+                recs1.push(lit.clone());
+                if i == 198 {
+                    // Duplicate code (different rule identity) arriving at the end of `f1` so
+                    // exact-cap tests exercise duplicate handling after reaching capacity.
+                    for dup in 0..4u64 {
+                        let mut d = lit.clone();
+                        d.id = 1000 + dup;
+                        d.flags = u16::try_from(dup + 2).unwrap();
+                        recs1.push(d);
+                    }
+                }
             } else {
-                recs2.push(lit);
+                recs2.push(lit.clone());
+                if i == 199 {
+                    for dup in 0..4u64 {
+                        let mut d = lit.clone();
+                        d.id = 2000 + dup;
+                        d.flags = u16::try_from(dup + 2).unwrap();
+                        recs2.push(d);
+                    }
+                }
             }
         }
         write(&fs, "/d/staging/num1.seg", recs1);
@@ -4172,7 +4190,11 @@ mod tests {
         // tiny budget=7 must match the cached answers across multiple resumable steps.
         let mut exact = OrderedEntries::open(reg.clone(), &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
         exact.set_numeric_addr_cap(200);
-        while !exact.prepare_numeric_step(&all_mask, 7).unwrap() {}
+        let mut exact_steps = 0usize;
+        while !exact.prepare_numeric_step(&all_mask, 7).unwrap() {
+            exact_steps += 1;
+            assert!(exact_steps < 500, "exact-cap preparation must converge");
+        }
         assert_eq!(exact.numeric_addr_count, 200);
         assert!(
             exact

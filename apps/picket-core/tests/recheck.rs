@@ -1031,4 +1031,30 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
             .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
         "plain IpRange must remain resolved after IP rebuild: {open:?}"
     );
+
+    // 5. Keyed recheck from an empty warnings table must discover `f_ip` (`IpLiteral`) fresh
+    // without opening a warning for `f_plain_ip` (`IpRange`).
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM warnings", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    assert!(open_findings(&c).await.is_empty());
+    picket_core::compiler::warn::recheck(&c.state, Some("ref-mix"))
+        .await
+        .unwrap();
+    let open = open_findings(&c).await;
+    assert!(
+        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
+        "targeted recheck from empty state must discover IpLiteral warning: {open:?}"
+    );
+    assert!(
+        !open
+            .iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
+        "targeted recheck must not open warning for plain IpRange under DNS rule: {open:?}"
+    );
 }

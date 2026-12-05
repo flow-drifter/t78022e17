@@ -2487,7 +2487,7 @@ fn listed_modes(
     types: &[picket_rules::RuleType],
 ) -> Result<ListedModes> {
     let mut modes = ListedModes::default();
-    let scan = |modes: &mut ListedModes, k: &str, allow_ip: bool| -> Result<()> {
+    let scan = |modes: &mut ListedModes, k: &str, allow_ip: bool, allow_name: bool| -> Result<()> {
         src.at_key(&[(feed, run)], k, false, &mut |_, e| {
             if e.kind == Kind::Badfilter
                 || e.flags & entries::ALLOW_FLAGS != 0
@@ -2501,10 +2501,10 @@ fn listed_modes(
                     modes.ip = true;
                     modes.keyed = true;
                 }
-                Kind::Name | Kind::HostMapping => modes.keyed = true,
+                Kind::Name | Kind::HostMapping if allow_name => modes.keyed = true,
                 _ => {}
             }
-            if modes.keyed && (modes.ip || !allow_ip) {
+            if (!allow_ip || modes.ip) && (!allow_name || modes.keyed) {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
@@ -2513,18 +2513,20 @@ fn listed_modes(
     };
     match IpRange::from_text(value) {
         Some(r) => {
-            scan(&mut modes, value, true)?;
+            let rev = (r.v4 && r.first == r.last).then(|| reverse_dotted(value));
+            let same_key = rev.as_deref() == Some(value);
+            scan(&mut modes, value, true, same_key)?;
             // A name rule on an address (`||1.2.3.4^`) is stored under the reversed address.
-            if r.v4 && r.first == r.last && !modes.keyed {
-                let rev = reverse_dotted(value);
-                if rev != value {
-                    scan(&mut modes, &rev, false)?;
-                }
+            if let Some(rev) = rev
+                && !same_key
+                && !modes.keyed
+            {
+                scan(&mut modes, &rev, false, true)?;
             }
         }
         None => {
             if let Ok(n) = picket_rules::RuleName::parse(value) {
-                scan(&mut modes, &n.reversed(), false)?;
+                scan(&mut modes, &n.reversed(), false, true)?;
             }
         }
     }
