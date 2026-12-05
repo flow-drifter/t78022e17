@@ -66,8 +66,12 @@ pub struct ExitNote {
     /// When the stop was noted (for whoever reads the file).
     #[serde(with = "picket_api::time::micros_opt")]
     pub at: Option<Timestamp>,
-    /// The release that wrote it ([`at_start`] sets aside one another release outlived).
+    /// The release that wrote it (for whoever reads the file: during an update it is the new
+    /// one, whichever stopped).
     pub version: String,
+    /// `state.json`'s `ready_version` when the run stopped: the release that ran, if it bound
+    /// its listeners. [`at_start`] sets aside a note another release outlived.
+    pub ready: Option<String>,
 }
 
 impl ExitNote {
@@ -80,6 +84,7 @@ impl ExitNote {
             status: var("EXIT_STATUS"),
             at: Some(Timestamp::now()),
             version: picket_api::release_version().to_owned(),
+            ready: None,
         }
     }
 
@@ -104,15 +109,22 @@ pub fn write_exit_note(layout: &DataLayout, note: &ExitNote) -> io::Result<()> {
     fsutil::atomic_write(&layout.exit_note(), &bytes, WriteOpts::mode(0o640))
 }
 
-/// `picket-edge note-exit`: writes `exit.json` unless one is there already. A start reads and
-/// removes it, so one still there is the last run that reached that point; a run that failed
-/// before it (`ExecStopPost` runs after a failed start too) mustn't replace that run's note, an
-/// `oom-kill` say, with its own. True when written.
+/// `picket-edge note-exit`: writes `exit.json`, with `state.json`'s `ready_version` as `ready`.
+/// A start reads and removes the note, so one still there is from a run whose next start failed
+/// early (`ExecStopPost` runs after a failed start too): it stays, unless it says the run stopped
+/// by itself and this one doesn't (a kill matters more, and a run that stopped by itself left no
+/// attempt marked for it to explain). True when written.
 pub fn note_exit(layout: &DataLayout, note: &ExitNote) -> io::Result<bool> {
-    if layout.exit_note().try_exists()? {
+    if let Some(old) = read_exit_note(layout)
+        && !(old.by_itself() && !note.by_itself())
+    {
         return Ok(false);
     }
-    write_exit_note(layout, note).map(|()| true)
+    let mut note = note.clone();
+    note.ready = crate::state::StateStore::load(&layout.state_json())
+        .ok()
+        .and_then(|s| s.get().ready_version.clone());
+    write_exit_note(layout, &note).map(|()| true)
 }
 
 /// Reads `exit.json`; `None` when there is none or it doesn't parse.
@@ -123,6 +135,7 @@ fn read_exit_note(layout: &DataLayout) -> Option<ExitNote> {
     n.code = clip(&n.code);
     n.status = clip(&n.status);
     n.version = clip(&n.version);
+    n.ready = n.ready.as_deref().map(clip);
     Some(n)
 }
 
@@ -147,11 +160,14 @@ pub struct AttemptMark {
     /// The release that wrote it ([`at_start`] sets aside one another release outlived).
     #[serde(default)]
     pub version: String,
+    /// The edge served these targets already when the attempt began.
+    #[serde(default)]
+    pub served: bool,
 }
 
 impl AttemptMark {
-    /// A mark for an attempt starting now.
-    pub fn now(target: &str, object: &str, config: &str) -> Self {
+    /// A mark for an attempt starting now; `served`: the edge serves its targets already.
+    pub fn now(target: &str, object: &str, config: &str, served: bool) -> Self {
         let k = Kernel::read();
         Self {
             target: target.to_owned(),
@@ -162,6 +178,7 @@ impl AttemptMark {
             oom_kills: k.oom_kills,
             cgroup_oom_kills: k.cgroup_oom_kills,
             version: picket_api::release_version().to_owned(),
+            served,
         }
     }
 }
@@ -179,6 +196,10 @@ pub struct KilledAttempts {
     /// When the start after it found it.
     #[serde(with = "picket_api::time::micros")]
     pub at: Timestamp,
+    /// The last one began with the targets served already: the edge died though nothing was to
+    /// change, so serving them says nothing about what kills it.
+    #[serde(default)]
+    pub served: bool,
 }
 
 /// The last kill for memory the edge found (`state.json` `oom_kill`).
@@ -294,9 +315,14 @@ pub fn classify(note: Option<&ExitNote>, mark: Option<&AttemptMark>, now: &Kerne
 /// it). A note or mark another release wrote is set aside: a rollback to a release without them
 /// left them behind, and the release that ran since lived on.
 pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> anyhow::Result<Ended> {
-    let fresh = |v: &str| ran.is_none_or(|r| v.is_empty() || v == r);
-    let note = read_exit_note(layout).filter(|n| fresh(&n.version));
-    let mark = state.get().attempt.clone().filter(|m| fresh(&m.version));
+    // A note says which release had bound its listeners when the run stopped; a mark, which
+    // release made the attempt. Another release ran since if `ran` names another.
+    let note = read_exit_note(layout).filter(|n| n.ready.as_deref() == ran);
+    let mark = state
+        .get()
+        .attempt
+        .clone()
+        .filter(|m| ran.is_none_or(|r| m.version.is_empty() || m.version == r));
     let ended = classify(note.as_ref(), mark.as_ref(), &Kernel::read());
     let at = Timestamp::now();
     let e = ended.clone();
@@ -315,6 +341,7 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
                 kills: before.saturating_add(1),
                 cause: (*why).to_owned(),
                 at,
+                served: m.served,
             });
         }
         if let Some(source) = e.oom {
@@ -408,7 +435,8 @@ pub async fn end(edge: &Edge, target: &str, done: bool) {
     }
 }
 
-/// A report core accepted carried `conditions` (a welcomed hello, a heartbeat sent): one holding
+/// A hello core welcomed carried `conditions` (core applies a hello's conditions before it
+/// welcomes it; a heartbeat sent is no proof, it can be dropped or rate-limited): one holding
 /// `oom_killed` delivers the kill, so later starts don't hold it again.
 pub async fn note_delivered(edge: &Edge, conditions: &[picket_api::session::Condition]) {
     use picket_api::session::condition_kind::OOM_KILLED;
@@ -430,10 +458,11 @@ pub async fn note_delivered(edge: &Edge, conditions: &[picket_api::session::Cond
     }
 }
 
-/// Whether `oom_killed` holds now: an hour of uptime from the start that found the kill
-/// (`found`), and until core has had it.
-pub fn oom_held(o: Option<&OomKill>, found: bool, up: Duration) -> bool {
-    o.is_some_and(|o| !o.delivered || (found && up < OOM_HOLD))
+/// Whether `oom_killed` holds now: until core has had it, for an hour of uptime from the start
+/// that found the kill (`found`), and for an hour from its delivery in this run (`delivered`:
+/// how long ago, when this run delivered it), so an alert core raises late stays as long.
+pub fn oom_held(o: Option<&OomKill>, found: bool, up: Duration, delivered: Option<Duration>) -> bool {
+    o.is_some_and(|o| !o.delivered || (found && up < OOM_HOLD) || delivered.is_some_and(|d| d < OOM_HOLD))
 }
 
 /// A clean stop: an attempt it cuts short wasn't killed, and none is marked after this.
@@ -458,6 +487,7 @@ mod tests {
             oom_kills: Some(vm),
             cgroup_oom_kills: cg,
             version: "1.0.0".into(),
+            served: false,
         }
     }
 
@@ -542,7 +572,7 @@ mod tests {
         assert_eq!(at_start(&layout, &state, None).unwrap(), Ended::default());
         assert_eq!(state.get().killed, None);
 
-        let mut m = AttemptMark::now("t1", "o1", "c1");
+        let mut m = AttemptMark::now("t1", "o1", "c1", false);
         for n in 1..=2u32 {
             let m2 = m.clone();
             state.update(move |s| s.attempt = Some(m2)).unwrap();
@@ -588,6 +618,7 @@ mod tests {
             status: "KILL".into(),
             at: None,
             version: "1.0.0".into(),
+            ready: None,
         };
         write_exit_note(&layout, &long).unwrap();
         let n = read_exit_note(&layout).unwrap();
@@ -611,12 +642,15 @@ mod tests {
             state.update(move |s| s.attempt = Some(m)).unwrap();
             let n = ExitNote {
                 result: "oom-kill".into(),
-                version: "1.0.0".into(),
+                version: "1.0.1".into(),
+                ready: Some("1.0.0".into()),
                 ..Default::default()
             };
             write_exit_note(&layout, &n).unwrap();
         };
-        // 1.0.0 wrote them; 0.9.0 (rolled back to) ran with its listeners bound since.
+        // 1.0.0 ran (the note's `version` is whichever release's helper wrote it, during an
+        // update the new one: it doesn't count); 0.9.0, rolled back to, ran with its listeners
+        // bound since.
         seed(&state);
         assert_eq!(
             at_start(&layout, &state, Some("0.9.0")).unwrap(),
@@ -628,13 +662,18 @@ mod tests {
             (None, None, None)
         );
         assert!(!layout.exit_note().exists(), "set aside for good");
-        // The release that wrote them ran last, or none did: they count.
-        for ran in [Some("1.0.0"), None] {
-            seed(&state);
-            let e = at_start(&layout, &state, ran).unwrap();
-            assert_eq!(e.oom, Some("systemd"), "{ran:?}");
-            assert!(e.attempt.is_some(), "{ran:?}");
-        }
+        // The release that ran is the last that bound its listeners: they count.
+        seed(&state);
+        let e = at_start(&layout, &state, Some("1.0.0")).unwrap();
+        assert_eq!(e.oom, Some("systemd"));
+        assert!(e.attempt.is_some());
+        // A run that never bound its listeners, and no other since: they count too.
+        let m = mark("b", 5, None);
+        state.update(move |s| s.attempt = Some(m)).unwrap();
+        write_exit_note(&layout, &note("oom-kill")).unwrap();
+        let e = at_start(&layout, &state, None).unwrap();
+        assert_eq!(e.oom, Some("systemd"));
+        assert!(e.attempt.is_some());
     }
 
     #[test]
@@ -693,16 +732,22 @@ mod tests {
     fn a_failed_start_keeps_the_note_of_the_run_before() {
         let d = tempfile::tempdir().unwrap();
         let layout = DataLayout::new(d.path());
+        let state = StateStore::load(&layout.state_json()).unwrap();
+        state.mark_ready("1.0.0").unwrap();
         assert!(note_exit(&layout, &note("oom-kill")).unwrap());
+        assert_eq!(read_exit_note(&layout).unwrap().ready.as_deref(), Some("1.0.0"));
         // A start that failed before reading it ends with its own result: the first stays.
         assert!(!note_exit(&layout, &note("exit-code")).unwrap());
         assert_eq!(read_exit_note(&layout).unwrap().result, "oom-kill");
-        let state = StateStore::load(&layout.state_json()).unwrap();
-        assert_eq!(at_start(&layout, &state, None).unwrap().oom, Some("systemd"));
-        assert!(
-            note_exit(&layout, &note("success")).unwrap(),
-            "read: the next is written"
+        assert_eq!(
+            at_start(&layout, &state, Some("1.0.0")).unwrap().oom,
+            Some("systemd")
         );
+        // Read: the next is written. A stop by itself gives way to a kill, never the reverse.
+        assert!(note_exit(&layout, &note("success")).unwrap());
+        assert!(note_exit(&layout, &note("oom-kill")).unwrap());
+        assert!(!note_exit(&layout, &note("success")).unwrap());
+        assert_eq!(read_exit_note(&layout).unwrap().result, "oom-kill");
     }
 
     #[test]
@@ -715,18 +760,24 @@ mod tests {
         };
         let hour = OOM_HOLD;
         let min = Duration::from_secs(60);
-        assert!(!oom_held(None, true, min));
-        assert!(oom_held(Some(&o(false)), true, min));
-        assert!(oom_held(Some(&o(false)), true, hour), "not delivered: held on");
+        assert!(!oom_held(None, true, min, None));
+        assert!(oom_held(Some(&o(false)), true, min, None));
         assert!(
-            oom_held(Some(&o(false)), false, min),
+            oom_held(Some(&o(false)), true, hour, None),
+            "not delivered: held on"
+        );
+        assert!(
+            oom_held(Some(&o(false)), false, min, None),
             "a later start holds it again"
         );
-        assert!(oom_held(Some(&o(true)), true, min));
-        assert!(!oom_held(Some(&o(true)), true, hour));
+        assert!(oom_held(Some(&o(true)), true, min, None));
+        assert!(!oom_held(Some(&o(true)), true, hour, None));
         assert!(
-            !oom_held(Some(&o(true)), false, min),
+            !oom_held(Some(&o(true)), false, min, None),
             "delivered before this start"
         );
+        // Delivered late (a later start, or after an hour without core): an hour from then.
+        assert!(oom_held(Some(&o(true)), false, hour * 2, Some(min)));
+        assert!(!oom_held(Some(&o(true)), false, hour * 2, Some(hour)));
     }
 }

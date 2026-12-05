@@ -213,7 +213,8 @@ async fn session(
     {
         tracing::warn!("resetting starts: {}", crate::diag::cap_chain(&e));
     }
-    // Core raises condition alerts from a hello it took (#56: a kill for memory is delivered).
+    // Core applied the hello's conditions before it welcomed it (#56: a kill for memory the
+    // hello carried is delivered; the start sets `oom_killed` before any hello goes out).
     crate::oom::note_delivered(edge, &hello_conditions).await;
     // After every (re)connect: fetch the config object, and drain the spool now.
     edge.fetch_now.notify_one();
@@ -246,15 +247,11 @@ async fn session(
             }
             _ = hb.tick() => {
                 let h = heartbeat(edge, helper_cpu, &mut interfaces_sent).await;
-                let conditions = h.conditions.clone();
                 send(&mut sink, &SessionMessage::Heartbeat(Box::new(h)), t.write).await?;
-                crate::oom::note_delivered(edge, &conditions).await;
             }
             _ = edge.heartbeat_now.notified() => {
                 let h = heartbeat(edge, helper_cpu, &mut interfaces_sent).await;
-                let conditions = h.conditions.clone();
                 send(&mut sink, &SessionMessage::Heartbeat(Box::new(h)), t.write).await?;
-                crate::oom::note_delivered(edge, &conditions).await;
             }
             _ = ping.tick() => {
                 if last_rx.elapsed() > t.ping * 3 {

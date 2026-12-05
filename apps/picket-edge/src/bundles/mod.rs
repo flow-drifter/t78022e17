@@ -1081,14 +1081,27 @@ impl BundleManager {
         self.lock_counts().clone()
     }
 
-    /// A revert that stopped is pending (#153 §3.7): the edge serves a leftover of the failed
-    /// attempt, not the object it last converged on.
-    /// What serves isn't a complete revision: a revert is pending, or a start from disk serves
-    /// heads other than its stored config's (#153 §3.7 Leftovers).
+    /// What serves isn't the whole of a complete revision: a revert is pending, a start from
+    /// disk serves heads other than its stored config's (#153 §3.7 Leftovers), verdict sets a
+    /// revert detached aren't back, or parts the running config names wait to be loaded (not
+    /// those no usable SSD keeps out: nothing loads them until there is one).
     pub(crate) fn serving_leftover(&self) -> bool {
-        self.has_pending_revert() || self.disk_leftover.load(Relaxed)
+        self.has_pending_revert()
+            || self.disk_leftover.load(Relaxed)
+            || !self
+                .detached_sets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+            || self
+                .not_loaded
+                .load()
+                .iter()
+                .any(|p| p.reason != "storage_unavailable")
     }
 
+    /// A revert that stopped is pending (#153 §3.7): the edge serves a leftover of the failed
+    /// attempt, not the object it last converged on.
     pub(crate) fn has_pending_revert(&self) -> bool {
         self.revert_pending
             .lock()

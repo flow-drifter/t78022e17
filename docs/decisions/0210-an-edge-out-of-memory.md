@@ -33,19 +33,23 @@ The edge learns how its previous run ended from two sources.
   start reads and removes it. `oom-kill` is a kill for memory, during an attempt or not. systemd
   reports it from the cgroup's `memory.events` (systemd 243+, cgroup v2), which UniFi OS and
   current Debian have. `ExecStopPost` also runs after a start that failed early, so `note-exit`
-  never replaces a note still there: that note is the end of the last run that got far enough
-  to read it.
-- **The attempt mark.** Before each attempt, `state.json` records it (`attempt`), with the kernel's
-  out-of-memory kill counts: the unit cgroup's `memory.events` `oom_kill` and `/proc/vmstat`
-  `oom_kill`. The mark is cleared when the attempt ends, and by a clean stop before anything
-  else. A mark found at start means the run ended mid-attempt. The kernel's counts are read only
-  where systemd couldn't say how the run ended: there is no note, or the note gives a plain
-  `SIGKILL`, which is how cgroup v1 reports an out-of-memory kill. Then a count that grew in the
-  same boot says the kill was for memory. A watchdog stop or a crash stays what the note says,
-  whatever else the kernel killed meanwhile.
-- **A rollback.** Each note and mark records the release that wrote it. A start sets one aside
-  when another release has bound its listeners since (`ready_version`). This covers a rollback to
-  a release that has neither the note nor the mark: it leaves them behind and lives on.
+  doesn't replace a note still there: that note is the end of the last run that got far enough
+  to read it. The one exception: a note saying a run stopped by itself gives way to a kill. A
+  run that stopped by itself left no attempt marked, so nothing is lost.
+- **The attempt mark.** Before each attempt, `state.json` records it (`attempt`). That happens
+  before the target's config is fetched and parsed, since a parse can run out of memory too. The
+  mark carries the kernel's out-of-memory kill counts: the unit cgroup's `memory.events`
+  `oom_kill` and `/proc/vmstat` `oom_kill`. The mark is cleared when the attempt ends, and by a
+  clean stop before anything else. A mark found at start means the run ended mid-attempt. The
+  kernel's counts are read only where systemd couldn't say how the run ended: there is no note,
+  or the note gives a plain `SIGKILL`, which is how cgroup v1 reports an out-of-memory kill. Then
+  a count that grew in the same boot says the kill was for memory. A watchdog stop or a crash
+  stays what the note says, whatever else the kernel killed meanwhile.
+- **A rollback.** A start sets aside a note or mark that another release outlived. A rollback to
+  a release without them leaves them behind and lives on. A note records the release that had
+  bound its listeners when the run stopped (`ready_version`). It doesn't record the release of
+  its own helper, which during an update is already the new one. A mark records the release
+  that made the attempt. Either is set aside when another release has bound its listeners since.
 
 PSI is not a kill signal. `status` shows memory pressure, with the cgroup's `memory.events`, for
 diagnosis.
@@ -57,8 +61,12 @@ diagnosis.
   the attempt it cut short). Core raises `edge_oom_killed` at once (warning). It resolves when the
   condition ends.
 - Core raises condition alerts only from a hello or a heartbeat, not from the condition's log
-  record. Until a welcomed hello or a sent heartbeat carries the condition, every start holds
-  it again. A restart, or an hour without core, therefore doesn't lose the kill.
+  record. The start sets the condition before any hello goes out. Core applies a hello's
+  conditions before it sends its welcome, so the welcome is the receipt. A heartbeat sent is no
+  proof, because core can drop or rate-limit it. Until a welcome arrives for a hello that carried
+  the condition, every start holds it again. A restart, or an hour without core, therefore
+  doesn't lose the kill. Once delivered, the condition holds for another hour of that run, so an
+  alert core raises late doesn't resolve at the next heartbeat.
 - A kill mid-attempt also fails the next attempt on those targets with stage `killed`.
   - The failure names the config when the config changes. Otherwise it names the first bundle or
     verdict set whose head changes. So `edge_activation_failed` stays open until that head runs,
@@ -84,15 +92,17 @@ used: it changes with every flush request and release offer.
   `recovery_unavailable`.
 - **When the count ends.** It ends when the targets run, or when an attempt on other targets
   begins. A failure the edge lives through doesn't end it: the next attempt may kill it again.
-- **When nothing is held.** The edge doesn't hold back targets it already serves. A kill can come
-  after their config swap, or an older release can run them meanwhile; their count then just
-  ends. It doesn't wait while a revert is pending either, because only an attempt retries the
-  revert.
+- **When nothing is held.** The edge doesn't hold back targets it already serves, judged as their
+  config takes them, and only when nothing of them is left to load. A pending revert, detached
+  verdict sets, or parts waiting to load all mean the targets aren't fully served yet. Parts that
+  no usable SSD keeps out don't count: nothing loads those until there is an SSD. A kill can come after their config swap, or an older release can run them
+  meanwhile; their count then just ends. A kill in an attempt that *began* with them served is
+  the exception: nothing was to change there, so it is counted and held like any other kill. The
+  edge doesn't wait while a revert is pending either, because only an attempt retries the revert.
+- **A refusal holds every round.** Not just for the object it was made on: an object core can't
+  serve in between doesn't clear it.
 - **Where the hold sits.** The target is known from the manifest, so the hold comes before the
   config is fetched or parsed.
-- **What is marked.** An attempt on targets the edge already serves isn't marked: only requests
-  changed. Such an attempt can't be what kills the edge, and skipping it saves the `state.json`
-  writes.
 - **A mark that can't be written** doesn't stop the attempt. Otherwise a `data_dir` that takes no
   writes would keep the edge from ever converging, which is worse than going without this
   protection while it lasts.
@@ -113,6 +123,9 @@ What this leaves out:
 - **A kill whose target core replaced while the edge was down** is reported only as
   `oom_killed`, and only when the kill was for memory. Other causes are counted against targets
   that are no longer sent.
+- **A target that only removes a bundle or verdict set** names the config in its hold. Its alert
+  then resolves at the next heartbeat, though the status stays `blocked`. A removal is the least
+  likely change to run out of memory.
 
 ### Freeing RAM: nothing more is dropped under pressure
 

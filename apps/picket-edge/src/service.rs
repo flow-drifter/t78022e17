@@ -341,6 +341,21 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
+    // `oom_killed` before any task runs, so the first hello carries it: its welcome is how the
+    // edge knows core has it (#56). The memory task keeps it from then on.
+    if crate::oom::oom_held(
+        state.get().oom_kill.as_ref(),
+        ended.oom.is_some(),
+        Duration::ZERO,
+        None,
+    ) {
+        conditions.set(
+            condition_kind::OOM_KILLED,
+            None,
+            state.get().oom_kill.as_ref().map(crate::oom::OomKill::detail),
+        );
+    }
+
     // The data path's seams: the firewall ensure point and the recent-blocks ring.
     edge.dns
         .hooks
@@ -642,9 +657,22 @@ impl Running {
 /// memory, and until a report carrying it reached core (#56, [`crate::oom::oom_held`]).
 async fn memory_monitor(edge: Arc<Edge>, found: bool) -> Result<()> {
     let mut low = false;
+    // When this run saw the kill delivered (it saw it undelivered first).
+    let mut undelivered = false;
+    let mut delivered_at: Option<Instant> = None;
     loop {
         let oom = edge.state.get().oom_kill.clone();
-        let hold = crate::oom::oom_held(oom.as_ref(), found, edge.started.elapsed());
+        match &oom {
+            Some(o) if !o.delivered => undelivered = true,
+            Some(_) if undelivered && delivered_at.is_none() => delivered_at = Some(Instant::now()),
+            _ => {}
+        }
+        let hold = crate::oom::oom_held(
+            oom.as_ref(),
+            found,
+            edge.started.elapsed(),
+            delivered_at.map(|t| t.elapsed()),
+        );
         edge.conditions
             .set_if(hold, condition_kind::OOM_KILLED, None, oom.map(|o| o.detail()));
         if let (_, Some(avail)) = sysinfo::meminfo() {

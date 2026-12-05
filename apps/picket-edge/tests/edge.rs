@@ -1611,6 +1611,7 @@ async fn a_kill_for_memory_is_held_until_core_has_had_it() {
         status: "KILL".into(),
         at: None,
         version: picket_api::release_version().to_owned(),
+        ready: None,
     };
     assert!(note_exit(&layout, &note).unwrap());
     // No core: the kill is found, held, and not delivered.

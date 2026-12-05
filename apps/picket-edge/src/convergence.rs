@@ -867,16 +867,57 @@ impl Convergence {
             if self.hold_if_killed(&f).await {
                 return;
             }
-            if f.config.is_none()
-                && let Err(e) = self.fetch_config().await
-            {
-                let reason = crate::diag::cap_chain(&e);
-                self.fail(&f, None, Component::config(), "fetch", &reason, false);
-                return;
+            // An attempt is marked under way from before its config is fetched and parsed (a
+            // parse can be what runs out of memory) until its status is out (#56).
+            let mark = self.attempts(&f).then(|| self.targets_key(&f)).flatten();
+            if let Some(key) = &mark {
+                let served = self.serves(&f);
+                crate::oom::begin(
+                    &self.edge,
+                    crate::oom::AttemptMark::now(key, &f.id, &f.hash, served),
+                )
+                .await;
             }
-            let Some(f) = self.latest.clone() else { return };
-            self.converge(&f).await;
+            let done = self.fetch_and_converge(&f).await;
+            if let Some(key) = &mark {
+                crate::oom::end(&self.edge, key, done).await;
+            }
         }
+    }
+
+    /// The config at hand (fetched when it isn't), then [`Self::converge`]. True when the
+    /// latest object runs.
+    async fn fetch_and_converge(&mut self, f: &Fetched) -> bool {
+        if f.config.is_none()
+            && let Err(e) = self.fetch_config().await
+        {
+            let reason = crate::diag::cap_chain(&e);
+            self.fail(f, None, Component::config(), "fetch", &reason, false);
+            return false;
+        }
+        let Some(f) = self.latest.clone() else {
+            return false;
+        };
+        self.converge(&f).await
+    }
+
+    /// Whether [`Self::converge`] makes an attempt on `f`: not when it runs already or was
+    /// refused for good (as `converge` decides).
+    fn attempts(&self, f: &Fetched) -> bool {
+        let converged =
+            self.converged.as_deref() == Some(f.id.as_str()) && !self.edge.bundles.has_pending_revert();
+        let refused = self.failed.as_deref() == Some(f.id.as_str())
+            && (self.rejected
+                || (self.status.target.as_deref() == Some(f.id.as_str())
+                    && self.status.state == ActivationState::Blocked));
+        !converged && !refused
+    }
+
+    /// `f`'s targets as the manifest names them ([`crate::oom::target_key`]): what killed
+    /// attempts are counted and held by.
+    fn targets_key(&self, f: &Fetched) -> Option<String> {
+        let t = f.targets.as_ref().ok()?;
+        Some(crate::oom::target_key(&f.hash, &t.bundles, &t.verdict_sets))
     }
 
     /// Gets the config the latest manifest names: from `config/<id>.json` when the edge holds it
@@ -1243,7 +1284,7 @@ impl Convergence {
         Ok(())
     }
 
-    async fn converge(&mut self, f: &Fetched) {
+    async fn converge(&mut self, f: &Fetched) -> bool {
         // An object refused for good that core went back to after another: the status moved on
         // with the other object, so this one is tried once more and reports its own failure.
         if !self.rejected
@@ -1270,17 +1311,17 @@ impl Convergence {
                 self.publish_status();
             }
             self.ensure_persisted().await;
-            return;
+            return converged;
         }
         let edge = Arc::clone(&self.edge);
         let config = match &f.config {
             Some(Ok(c)) => Arc::clone(c),
             Some(Err(reason)) => {
                 self.fail(f, None, Component::config(), "parse", reason, true);
-                return;
+                return false;
             }
             // Not at hand yet: the round fetches it first.
-            None => return,
+            None => return false,
         };
         // Read and let go: a snapshot held across the activation would keep every part it
         // replaces alive (bundles.md §6: the next swap waits until the replaced part is freed).
@@ -1296,11 +1337,13 @@ impl Convergence {
         }
         // An attempt on targets the edge didn't live through, once the round's hold let it go,
         // runs step by step (#56).
-        let key = crate::oom::target_key(&f.hash, &config.bundles, &config.verdict_sets);
-        let cautious = edge.state.get().killed.as_ref().is_some_and(|k| k.target == key);
-        // Targets it serves already (only requests changed, or a revert brings them back) can't
-        // be what kills it: no mark, and none of its writes.
-        let mark = !self.serves(&key);
+        let key = self.targets_key(f);
+        let cautious = edge
+            .state
+            .get()
+            .killed
+            .as_ref()
+            .is_some_and(|k| Some(&k.target) == key.as_ref());
         let attempt_id = picket_api::ids::new_id64();
         let target = ActivationTarget {
             object_id: f.id.clone(),
@@ -1312,9 +1355,6 @@ impl Convergence {
             attempt_id: Some(attempt_id.clone()),
             cautious,
         };
-        if mark {
-            crate::oom::begin(&edge, crate::oom::AttemptMark::now(&key, &f.id, &f.hash)).await;
-        }
         let outcome = edge.hooks.activator().activate(&edge, &target).await;
         let done = matches!(outcome, Activation::Active);
         match outcome {
@@ -1357,29 +1397,27 @@ impl Convergence {
                 self.fail(f, Some(&attempt_id), *at, &stage, &reason, true)
             }
         }
-        // After the status: its write (an fsync) mustn't delay what the attempt's own events
-        // already told.
-        if mark || (done && cautious) {
-            crate::oom::end(&edge, &key, done).await;
-        }
+        done
     }
 
     /// Holds back `f` when the edge didn't live through attempts on its targets (#56). True when
     /// this round attempts nothing. Targets the edge already serves (a kill after their config
     /// swap, or an older release that ran them meanwhile) aren't held, and their count ends.
     async fn hold_if_killed(&mut self, f: &Fetched) -> bool {
-        let Ok(t) = &f.targets else { return false };
-        // It runs, or it was refused already: `converge` says so.
-        if self.failed.as_deref() == Some(f.id.as_str())
-            || (self.converged.as_deref() == Some(f.id.as_str()) && !self.edge.bundles.has_pending_revert())
-        {
+        // It runs: `converge` says so. (A refusal for good is held here every round, whatever
+        // `failed` says: an object between can clear that.)
+        if self.converged.as_deref() == Some(f.id.as_str()) && !self.edge.bundles.has_pending_revert() {
             return false;
         }
-        let key = crate::oom::target_key(&f.hash, &t.bundles, &t.verdict_sets);
+        let Some(key) = self.targets_key(f) else {
+            return false;
+        };
         let Some(k) = self.edge.state.get().killed.clone().filter(|k| k.target == key) else {
             return false;
         };
-        if self.serves(&key) {
+        // Killed after an attempt brought them in: what kills the edge isn't they. (A kill in an
+        // attempt that began with them served is counted as any other: that attempt killed it.)
+        if !k.served && self.serves(f) {
             crate::oom::end(&self.edge, &key, true).await;
             return false;
         }
@@ -1391,29 +1429,42 @@ impl Convergence {
         self.hold_killed(f, &k)
     }
 
-    /// The edge serves the targets `key` names: a complete revision with that config and those
-    /// heads.
-    fn serves(&self, key: &str) -> bool {
-        let active = self.edge.active();
+    /// The edge serves `f`'s targets: a complete revision with its config and, as that config
+    /// takes them (verdict sets no profile attaches synchronously aren't run), its heads. Known
+    /// without parsing `f`'s config: it is the running one.
+    fn serves(&self, f: &Fetched) -> bool {
         !self.edge.bundles.serving_leftover()
-            && active
-                .config_hash
-                .as_deref()
-                .zip(active.config.as_deref())
-                .is_some_and(|(h, c)| crate::oom::target_key(h, &c.bundles, &c.verdict_sets) == key)
+            && self.same_config_targets(f).is_some_and(|(want, running)| {
+                want.bundles == running.bundles && want.verdict_sets == running.verdict_sets
+            })
+    }
+
+    /// When `f` names the running config: its targets as that config takes them, and the
+    /// running revision's.
+    fn same_config_targets(&self, f: &Fetched) -> Option<(Arc<Desired>, Arc<Desired>)> {
+        let active = self.edge.active();
+        let (Ok(t), Some(running)) = (&f.targets, active.config.clone()) else {
+            return None;
+        };
+        if active.config_hash.as_deref() != Some(f.hash.as_str()) {
+            return None;
+        }
+        let want = effective(Desired {
+            policy: Arc::clone(&running.policy),
+            bundles: t.bundles.clone(),
+            verdict_sets: t.verdict_sets.clone(),
+            release: None,
+        });
+        Some((want, running))
     }
 
     /// What a hold names (#56): the config when it changes, else the first bundle or verdict set
     /// whose head does, so the alert lasts until that head runs, not until a heartbeat names the
     /// same config.
     fn killed_part(&self, f: &Fetched) -> Component {
-        let active = self.edge.active();
-        let (Ok(t), Some(running)) = (&f.targets, active.config.as_deref()) else {
+        let Some((t, running)) = self.same_config_targets(f) else {
             return Component::config();
         };
-        if active.config_hash.as_deref() != Some(f.hash.as_str()) {
-            return Component::config();
-        }
         let changed =
             |kind: &'static str, want: &BTreeMap<String, String>, has: &BTreeMap<String, String>| {
                 want.iter()
