@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import os
+import secrets
 import statistics
 import sys
 from pathlib import Path
@@ -340,16 +341,19 @@ def main():
     if not write:
         sys.stdout.write(text.getvalue())
         return
-    # A temporary file of this invocation's own (no two live processes share an id), beside the
-    # report and renamed over it. Created exclusively, with the usual permissions.
-    tmp = RESULTS / f"summary.md.{os.getpid()}.part"
+    # A temporary file of this invocation's own: a random name beside the report, created
+    # exclusively with the usual permissions, renamed over it, and removed on failure only if this
+    # invocation created it.
+    tmp = RESULTS / f"summary.md.{secrets.token_hex(8)}.part"
+    created = False
     try:
         with open(tmp, "x") as f:
+            created = True
             f.write(text.getvalue())
         os.replace(tmp, RESULTS / "summary.md")
     except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        if created:
+            tmp.unlink(missing_ok=True)
         raise
 
 
