@@ -37,7 +37,7 @@ fetch "https://raw.githubusercontent.com/ipverse/rir-ip/7b5924b7a57637fa7745e691
     "ip/rir_us_v6_new.txt" "6fe8f2184a2d61a2aafbb5ae2fcd7085ad0b421afd431d1c696104fe0342e10f"
 
 if [[ ${FETCH_HISTORY:-1} == 1 ]]; then
-    python3 -I "$here/hagezi_nov_history.json" "$work/hagezi_nov" <<'PY'
+    python3 -I - "$here/hagezi_nov_history.json" "$work/hagezi_nov" <<'PY'
 import concurrent.futures, hashlib, json, os, sys, urllib.request
 manifest = json.load(open(sys.argv[1]))
 outdir = sys.argv[2]

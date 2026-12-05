@@ -1896,9 +1896,16 @@ async fn overrides_batches_and_revert() {
                 });
 
                 // Snapshot MockCore object_gets before triggering target activation.
+                // Exclude blobs content-addressed identically with unchanged companion bundles
+                // (e.g. empty 47 B rich.json shared by all zero-rich-rule companions).
+                let comp_blob_ids: BTreeSet<&String> = comps
+                    .iter()
+                    .flat_map(|(_, cb)| cb.blobs.keys())
+                    .collect();
                 let old_blob_keys: Vec<String> = b1
                     .blobs
                     .keys()
+                    .filter(|k| !comp_blob_ids.contains(*k))
                     .map(|k| format!("blobs/{k}"))
                     .chain(std::iter::once(format!("bundles/b/heads/{id1}.json")))
                     .collect();
@@ -1926,15 +1933,18 @@ async fn overrides_batches_and_revert() {
                     .unwrap_or(0);
 
                 // Verify ZERO fallback fetches of old v1 blobs during revert!
-                let (old_fetches, new_fetches) = core.with(|s| {
-                    let old_f: u32 = old_blob_keys
-                        .iter()
-                        .map(|k| {
-                            let now = s.object_gets.get(k).copied().unwrap_or(0);
-                            let prev = gets_before.get(k).copied().unwrap_or(0);
-                            now.saturating_sub(prev)
-                        })
-                        .sum();
+                let (old_fetches, old_fetched_detail, new_fetches) = core.with(|s| {
+                    let mut detail: Vec<(String, u32)> = Vec::new();
+                    let mut old_f = 0u32;
+                    for k in &old_blob_keys {
+                        let now = s.object_gets.get(k).copied().unwrap_or(0);
+                        let prev = gets_before.get(k).copied().unwrap_or(0);
+                        let d = now.saturating_sub(prev);
+                        if d > 0 {
+                            old_f += d;
+                            detail.push((k.clone(), d));
+                        }
+                    }
                     let new_f: u32 = target_blobs
                         .keys()
                         .filter(|k| !b1.blobs.contains_key(*k))
@@ -1945,11 +1955,11 @@ async fn overrides_batches_and_revert() {
                             now.saturating_sub(prev)
                         })
                         .sum();
-                    (old_f, new_f)
+                    (old_f, detail, new_f)
                 });
                 assert_eq!(
                     old_fetches, 0,
-                    "{bundle_label} {mode_label}: revert fetched {old_fetches} old blobs from core instead of on-disk store!"
+                    "{bundle_label} {mode_label}: revert fetched {old_fetches} old blobs from core instead of on-disk store! detail={old_fetched_detail:?}"
                 );
                 assert!(
                     new_fetches >= 2,
