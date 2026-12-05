@@ -113,11 +113,12 @@ pub(super) fn run(old: &str, new: &str, extra: Option<&str>) {
 // IP range delta comparison: historical JSON lines control vs production codec 2 (PKTD\x02\x03).
 fn ip_ranges(samples: &mut Vec<String>) {
     use picket_bundle::{
-        delta::{RangeDelta, candidate, read_range_delta, write_range_delta},
+        delta::{DeltaInput, RangeDelta, candidate, read_range_delta, read_range_input, write_range_delta},
+        head::DeltaRef,
         ips::IpShardId,
     };
     for (name, shard, width) in [
-        ("IPv4 ranges", IpShardId::V4(10), 4usize),
+        ("IPv4 ranges", IpShardId::V4(198), 4usize),
         ("IPv6 ranges", IpShardId::V6, 16),
     ] {
         let mut h = header();
@@ -127,7 +128,7 @@ fn ip_ranges(samples: &mut Vec<String>) {
         let mut ops = Vec::new();
         let mut state = 17u64;
         let mut first = if width == 4 {
-            0x0a00_0000
+            u128::from(u32::from_be_bytes([198, 18, 0, 0]))
         } else {
             0x20010db8u128 << 96
         };
@@ -148,7 +149,22 @@ fn ip_ranges(samples: &mut Vec<String>) {
             ops.push(op);
         }
         let json = candidate::write_range_delta(&h, &ops);
-        let (binary, _) = write_range_delta(&h, &ops).unwrap();
+        let json_raw = u64::from(u32::from_le_bytes(*json.last_chunk::<4>().unwrap()));
+        let json_ref = DeltaRef {
+            seq: h.seq,
+            blake3: String::new(),
+            size: json.len() as u64,
+            ops: count,
+            raw: json_raw,
+        };
+        let (binary, binary_raw) = write_range_delta(&h, &ops).unwrap();
+        let binary_ref = DeltaRef {
+            seq: h.seq,
+            blake3: String::new(),
+            size: binary.len() as u64,
+            ops: count,
+            raw: binary_raw,
+        };
         let expected = read_range_delta(&binary).unwrap();
         let verify = |d: &RangeDelta| {
             assert_eq!(d, &expected);
@@ -159,12 +175,12 @@ fn ip_ranges(samples: &mut Vec<String>) {
                 Format {
                     label: "JSON lines",
                     wire: &json,
-                    decode: &|| candidate::read_range_delta(&json).unwrap(),
+                    decode: &|| candidate::read_range_input(DeltaInput::listed(&json, &json_ref)).unwrap(),
                 },
                 Format {
                     label: "codec 2 binary",
                     wire: &binary,
-                    decode: &|| read_range_delta(&binary).unwrap(),
+                    decode: &|| read_range_input(DeltaInput::listed(&binary, &binary_ref)).unwrap(),
                 },
             ],
             verify,

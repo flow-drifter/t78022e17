@@ -553,8 +553,8 @@ mod tests {
             ),
             Err(crate::delta::DeltaError::Op(1, "value"))
         ));
-        let shard = IpShardId::V4(10);
-        let a = u128::from(u32::from_be_bytes([10, 0, 0, 1]));
+        let shard = IpShardId::V4(198);
+        let a = u128::from(u32::from_be_bytes([198, 51, 100, 1]));
         let bad_run = Run {
             first: a,
             last: a,

@@ -115,9 +115,18 @@ pub fn write_range_delta(header: &DeltaHeader, ops: &[RangeOp]) -> Vec<u8> {
 
 /// Historical JSON-lines IP range delta reader, kept as a benchmark control.
 pub fn read_range_delta(data: &[u8]) -> Result<RangeDelta, DeltaError> {
-    let input: DeltaInput<'_> = data.into();
+    read_range_input(data.into())
+}
+
+/// Historical JSON-lines IP range delta reader with optional head listing (reserving once when
+/// listed, matching the pre-format-6 edge decoder for fair benchmark comparisons).
+pub fn read_range_input(input: DeltaInput<'_>) -> Result<RangeDelta, DeltaError> {
     let mut header: Option<DeltaHeader> = None;
     let mut ops = Vec::new();
+    if let Some(listed) = input.reference.map(|r| r.ops) {
+        input.admit(crate::alloc::range_ops_bytes(u64::from(listed)))?;
+        ops.reserve_exact(usize::try_from(listed).map_err(|_| DeltaError::TooManyOps)?);
+    }
     read_lines(input, |n, line| {
         let Some(h) = &header else {
             let h: DeltaHeader = json(n, line)?;
@@ -127,7 +136,11 @@ pub fn read_range_delta(data: &[u8]) -> Result<RangeDelta, DeltaError> {
             header = Some(h);
             return Ok(());
         };
-        if ops.len() >= MAX_OPS {
+        if ops.len() >= MAX_OPS
+            || input
+                .reference
+                .is_some_and(|r| ops.len() as u64 >= u64::from(r.ops))
+        {
             return Err(DeltaError::TooManyOps);
         }
         let shard = h.ip_shard.unwrap_or(IpShardId::V6);
@@ -159,5 +172,8 @@ pub fn read_range_delta(data: &[u8]) -> Result<RangeDelta, DeltaError> {
         Ok(())
     })?;
     let header = header.ok_or(DeltaError::NoHeader)?;
+    if !input.matches(header.seq, ops.len()) {
+        return Err(DeltaError::Header("sequence or op count"));
+    }
     Ok(RangeDelta { header, ops })
 }

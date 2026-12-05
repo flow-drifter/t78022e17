@@ -138,20 +138,18 @@ fn hundred_thousand_decoded_range_ops_have_bounded_allocations() {
     };
     let mut h = header();
     h.shard = None;
-    h.ip_shard = Some(IpShardId::V4(10));
-    let base = u128::from(u32::from_be_bytes([10, 0, 0, 0]));
+    h.ip_shard = Some(IpShardId::V4(198));
+    // RFC 2544 benchmarking block (198.18.0.0/15, 131,072 addresses).
+    let base = u128::from(u32::from_be_bytes([198, 18, 0, 0]));
     let ops: Vec<_> = (0..100_000u128)
         .map(|i| {
-            let first = base + i * 4;
+            let first = base + i;
             if i % 3 == 0 {
-                RangeOp::Delete {
-                    first,
-                    last: first + 1,
-                }
+                RangeOp::Delete { first, last: first }
             } else {
                 RangeOp::Upsert {
                     first,
-                    last: first + 1,
+                    last: first,
                     value: Value(1),
                 }
             }

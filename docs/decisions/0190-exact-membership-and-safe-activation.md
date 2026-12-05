@@ -56,6 +56,15 @@ delta group (allowing upserts and deletes to overlap across groups for run value
 and merges), and bound decompression and allocation from the frame and reference before applying
 operations.
 
+An IP range delta (`PKTD\x02\x03`) is a single gzip member containing little-endian fields in
+order: magic `"PKTD"` (4 B), version `2` (1 B), kind `3` (1 B), `up` (`u32`), `del` (`u32`),
+`ip_shard` (`u32`: `0..=255` for IPv4 first octet, `256` for IPv6), `seq` (`u64`), `base`
+(32 B BLAKE3), `prev_checksum` (`u128`), `new_checksum` (`u128`), `bundle` (`u8` len + UTF-8),
+and `created_at` (`u8` len + UTF-8), followed by `up` upserts (`first` `W` B, `last` `W` B,
+canonical LEB128 varint `value`) and `del` deletes (`first` `W` B, `last` `W` B), where `W = 4`
+for IPv4 and `W = 16` for IPv6. Writers reject reserved top 16 value bits; readers mask them
+via `Value::from_stored`.
+
 **Compiler and layers.** A block or lookup-scope head names a canonical allow-only
 `overrides.bin` containing keys, rich exceptions and their entities, admitted allow patterns
 and IP allow runs. Allow heads use a retained version instead. The reader checks the blob and

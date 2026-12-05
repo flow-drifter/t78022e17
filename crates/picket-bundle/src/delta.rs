@@ -778,6 +778,11 @@ mod tests {
             Err(DeltaError::Header("ip_shard"))
         ));
 
+        // Concatenating a second copy of the valid gzip member keeps the trailing ISIZE equal to
+        // the first member's raw length, exercising finish()'s single-member check directly.
+        let mut two_members = bytes.clone();
+        two_members.extend_from_slice(&bytes);
+        assert!(matches!(read_range_delta(&two_members), Err(DeltaError::Io(_))));
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(read_range_delta(&trailing).is_err());
@@ -790,7 +795,7 @@ mod tests {
     fn a_range_body_shorter_than_minimum_is_refused_first() {
         let up = 100u32;
         let del = 50u32;
-        for (shard, pair) in [(IpShardId::V4(10), 8usize), (IpShardId::V6, 32usize)] {
+        for (shard, pair) in [(IpShardId::V4(198), 8usize), (IpShardId::V6, 32usize)] {
             let h = range_header(shard);
             let min = (up as usize + del as usize) * pair + up as usize;
             let short = raw_range_frame(&h, up, del, shard.code(), &vec![0u8; min - 1]);
@@ -875,14 +880,14 @@ mod tests {
             write_key_delta(&header(), &ops),
             Err(DeltaError::TooManyOps)
         ));
-        let h = range_header(IpShardId::V4(10));
-        let first = u128::from(u32::from_be_bytes([10, 0, 0, 1]));
+        let h = range_header(IpShardId::V4(198));
+        let first = u128::from(u32::from_be_bytes([198, 51, 100, 1]));
         let range_ops = vec![RangeOp::Delete { first, last: first }; MAX_OPS + 1];
         assert!(matches!(
             write_range_delta(&h, &range_ops),
             Err(DeltaError::TooManyOps)
         ));
-        let over = raw_range_frame(&h, (MAX_OPS as u32) + 1, 0, IpShardId::V4(10).code(), &[]);
+        let over = raw_range_frame(&h, (MAX_OPS as u32) + 1, 0, IpShardId::V4(198).code(), &[]);
         assert!(matches!(read_range_delta(&over), Err(DeltaError::TooManyOps)));
     }
 

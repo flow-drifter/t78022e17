@@ -10172,19 +10172,55 @@ async fn unrecoverable_revert(then: Then) {
     })
     .await;
     let o_id = case.r.edge.bundles.record().heads["b"].active.clone();
-    let changed: Vec<&picket_bundle::head::ShardRef> = t
-        .head
-        .shards
+    let t_plan = {
+        let active_o = case.r.edge.active().bundles.get("b").unwrap().clone();
+        picket_edge::bundles::plan::plan(
+            &picket_edge::bundles::plan::Current {
+                bundle: Some(&active_o),
+                ..Default::default()
+            },
+            &t.head,
+            &t.head_blob.id,
+            false,
+            0,
+            u64::MAX,
+        )
+    };
+    let t_hot: Vec<&picket_edge::bundles::plan::StepKind> = t_plan
+        .steps
         .iter()
-        .filter(|s| o.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+        .map(|s| &s.kind)
+        .filter(|k| {
+            matches!(
+                k,
+                picket_edge::bundles::plan::StepKind::Hot(_)
+                    | picket_edge::bundles::plan::StepKind::HotGroup { .. }
+            )
+        })
         .collect();
-    assert!(changed.len() > 1, "T swaps several hot shards");
-    let last = changed.last().unwrap();
-    let held = format!("blobs/{}", last.base);
-    // O's files for those shards: gone from the store, and core can't serve them.
-    let o_files: Vec<String> = changed
+    assert!(t_hot.len() > 1, "T swaps several hot shards: {t_hot:?}");
+    let (&last_step, earlier_steps) = t_hot.split_last().unwrap();
+    let last_shard = match last_step {
+        picket_edge::bundles::plan::StepKind::Hot(n) => *n,
+        picket_edge::bundles::plan::StepKind::HotGroup { add, .. } => add[0],
+        _ => unreachable!(),
+    };
+    let held = format!("blobs/{}", t.head.shard(last_shard).unwrap().base);
+    // O's files for the shards T actually replaces before failing on `held`: gone from the store,
+    // and core can't serve them. Any O shard left unreplaced stays part of T's leftover.
+    let mut replaced_o_shards: Vec<u32> = Vec::new();
+    for step in earlier_steps {
+        match step {
+            picket_edge::bundles::plan::StepKind::Hot(n) => replaced_o_shards.push(*n),
+            picket_edge::bundles::plan::StepKind::HotGroup { replaces, .. } => {
+                replaced_o_shards.extend_from_slice(replaces);
+            }
+            _ => {}
+        }
+    }
+    let o_files: Vec<String> = replaced_o_shards
         .iter()
-        .filter_map(|s| o.head.shard(s.shard))
+        .filter_map(|&n| o.head.shard(n))
         .map(|s| {
             let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&s.base]).unwrap();
             m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
@@ -10281,13 +10317,31 @@ async fn unrecoverable_revert(then: Then) {
     }
     if then == Then::NewerFailing {
         let t2 = excepted("b", 3, 4_000, 3, 1_000);
-        let t2_last = t2
-            .head
-            .shards
+        let t2_plan = {
+            let leftover_b = case.r.edge.active().bundles.get("b").unwrap().clone();
+            picket_edge::bundles::plan::plan(
+                &picket_edge::bundles::plan::Current {
+                    bundle: Some(&leftover_b),
+                    ..Default::default()
+                },
+                &t2.head,
+                &t2.head_blob.id,
+                false,
+                0,
+                u64::MAX,
+            )
+        };
+        let t2_last_shard = t2_plan
+            .steps
             .iter()
-            .rfind(|s| t.head.shard(s.shard).is_none_or(|x| x.base != s.base))
+            .rev()
+            .find_map(|s| match &s.kind {
+                picket_edge::bundles::plan::StepKind::Hot(n) => Some(*n),
+                picket_edge::bundles::plan::StepKind::HotGroup { add, .. } => add.first().copied(),
+                _ => None,
+            })
             .unwrap();
-        let t2_held = format!("blobs/{}", t2_last.base);
+        let t2_held = format!("blobs/{}", t2.head.shard(t2_last_shard).unwrap().base);
         case.core.with(|st| st.unavailable.insert(t2_held.clone()));
         let t2_id = publish(&case.core, &t2.head, &t2.blobs);
         let c2 = case.core.set_config(&cfg(&case.up, &[("b", t2_id.clone())]));

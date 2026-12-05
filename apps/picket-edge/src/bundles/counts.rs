@@ -52,7 +52,7 @@ impl Counts {
             Outcome::Wait { .. } => return,
             Outcome::Refused(_) => "refused",
             Outcome::Degraded(_) => "degraded",
-            Outcome::Normal if plan.all_at_once => "one_batch",
+            Outcome::Normal if plan.all_at_once || plan.batches.len() == 1 => "one_batch",
             Outcome::Normal if plan.has_staged_work() => "staged",
             Outcome::Normal => "several",
         };
@@ -163,6 +163,7 @@ mod tests {
 
     #[test]
     fn planned_distinguishes_several_from_staged() {
+        use super::super::plan::batch::Batch;
         use super::super::plan::object::{
             At, Degraded, DegradedReason, Mode, ObjectStep, Phase, Refusal, Undo,
         };
@@ -183,11 +184,19 @@ mod tests {
             attaches: Vec::new(),
             drops: Vec::new(),
         };
+        let batch = |steps: std::ops::Range<usize>| Batch {
+            steps,
+            start: 0,
+            peak: 0,
+            revert_peak: None,
+            end: 0,
+            revert_headroom: None,
+        };
         let base_plan = |outcome: Outcome, all_at_once: bool| ObjectPlan {
             modes: BTreeMap::new(),
             tainted: Tainted::default(),
             steps: vec![commit_step(0, 4096)],
-            batches: Vec::new(),
+            batches: vec![batch(0..1), batch(1..2)],
             outcome,
             start: 0,
             budget: 0,
@@ -220,10 +229,17 @@ mod tests {
 
         // One-batch activation -> one_batch, even when a staged bundle is present.
         let mut one_batch = base_plan(Outcome::Normal, true);
+        one_batch.batches = vec![batch(0..1)];
         one_batch
             .modes
             .insert("s".into(), Mode::Staged(vec![StageReason::NotLoaded]));
         c.planned(&one_batch);
+
+        // Cautious single-batch plan (step_by_step with 1 commit step, all_at_once = false) -> one_batch.
+        let mut cautious_single = base_plan(Outcome::Normal, false);
+        cautious_single.step_by_step = true;
+        cautious_single.batches = vec![batch(0..1)];
+        c.planned(&cautious_single);
 
         // Multi-batch with a Mode::Staged bundle (even with 0 built bytes) -> staged.
         let mut staged_bundle = base_plan(Outcome::Normal, false);
@@ -269,7 +285,7 @@ mod tests {
             false,
         ));
 
-        assert_eq!(c.by_mode.get("one_batch"), Some(&1));
+        assert_eq!(c.by_mode.get("one_batch"), Some(&2));
         assert_eq!(c.by_mode.get("several"), Some(&1));
         assert_eq!(c.by_mode.get("staged"), Some(&3));
         assert_eq!(c.by_mode.get("degraded"), Some(&1));

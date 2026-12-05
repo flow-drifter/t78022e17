@@ -1474,4 +1474,39 @@ fn plan_object_classifies_several_and_staged_for_counts() {
     c_replace.planned(&plan_replace);
     assert_eq!(c_replace.by_mode.get("staged"), Some(&1));
     assert_eq!(c_replace.by_mode.get("several"), None);
+
+    // (d) Cautious single-batch config-only retry (step_by_step = true, unchanged bundles and
+    // verdict directories): all_at_once is false, batches.len() == 1 -> one_batch (not several).
+    let ads_cur = w.running["ads"].clone();
+    w.set_heads.insert(
+        "p".into(),
+        SetHead {
+            size: MIB,
+            index_id: "pidx".into(),
+        },
+    );
+    w.set_heads.insert(
+        "q".into(),
+        SetHead {
+            size: MIB,
+            index_id: "qidx".into(),
+        },
+    );
+    let mut t_cfg_only = target(&home, &[("ads", &ads_cur)]);
+    {
+        let cfg = Arc::make_mut(&mut t_cfg_only.config);
+        cfg.verdict_sets.insert("p".into(), "p1".into());
+        cfg.verdict_sets.insert("q".into(), "q1".into());
+    }
+    let plan_single = w.plan(&t_cfg_only);
+    assert_eq!(plan_single.outcome, Outcome::Normal);
+    assert!(!plan_single.all_at_once);
+    assert_eq!(plan_single.batches.len(), 1);
+    assert!(!plan_single.staged_sets);
+    assert!(!plan_single.has_staged_work());
+    let mut c_single = Counts::default();
+    c_single.planned(&plan_single);
+    assert_eq!(c_single.by_mode.get("one_batch"), Some(&1));
+    assert_eq!(c_single.by_mode.get("several"), None);
+    assert_eq!(c_single.by_mode.get("staged"), None);
 }
