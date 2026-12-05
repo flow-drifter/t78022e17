@@ -139,8 +139,10 @@ instances survive it, and orphaned ones go.
 
 **Disk.** Peak use is the live instance, the upload, the unpacked candidate (up to the manifest's
 declared bytes; refused up front without room), and, after the install, the parked instance. The
-parked instance is kept for 7 days after a completed recovery, or until the next recovery replaces
-it; later refused uploads don't shorten that (the history keeps its operation while it lasts).
+parked instance is kept for 7 days after a completed recovery, or until the next recovery is
+confirmed (an earlier one's parked instance stays through that recovery's install and first
+start, so a failed recovery never loses it); later refused uploads don't shorten that (the
+history keeps its operation while it lasts).
 Compression doesn't reduce any of this.
 
 **Compatibility.** A release restores only backups of its own `core.db` schema version, as `run`

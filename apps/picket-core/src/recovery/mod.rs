@@ -56,7 +56,8 @@ use crate::error::ExitError;
 pub const DIR: &str = "recovery";
 const STATE_FILE: &str = "state.json";
 /// How long the state a recovery replaced is kept after the recovery completed (policy choice: a
-/// week, long enough to notice a wrong backup; it is removed sooner by the next recovery).
+/// week, long enough to notice a wrong backup; it is removed sooner once the next recovery is
+/// confirmed).
 pub const WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Finished operations kept in `state.json` for the UI.
 pub const RECENT: usize = 5;
@@ -511,8 +512,21 @@ pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
     op.set(Phase::Completed);
     op.previous_kept_until = Some(crate::util::ts(&plus_window(crate::util::now())));
     tracing::info!(operation = %id, "the recovered instance started");
+    // One parked state at a time (decision record 0240, Disk): an earlier recovery's goes once
+    // this one is confirmed, first from the history, then from the disk (or by `expire`).
+    for o in &mut st.recent {
+        o.previous_kept_until = None;
+    }
     st.settle();
-    write_state(data_dir, &st)
+    write_state(data_dir, &st)?;
+    if let Ok(rd) = fs::read_dir(dir(data_dir).join("previous")) {
+        for e in rd.flatten().filter(|e| e.file_name() != id) {
+            if let Err(err) = remove_any(&e.path()) {
+                tracing::warn!(path = %e.path().display(), error = %format!("{err:#}"), "cannot remove an earlier parked instance; the next start does");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// After a start failed: records why on the install it ran with, so the next start rolls back
@@ -1065,6 +1079,56 @@ mod tests {
         fs::remove_file(&previous).unwrap();
         assert!(at_start(d.path()).unwrap().unconfirmed.is_none());
         assert_eq!(file(d.path(), "feeds/x"), "old");
+    }
+
+    /// A second accepted candidate ("newer") beside the instance a first recovery installed.
+    fn accept_another(dir: &Path) -> String {
+        let id = new_id();
+        let cand = candidate_dir(dir, &id).join(archive::DATA);
+        instance(&cand, "newer");
+        remove_any(&cand.join("logs")).unwrap();
+        let mut st = read_state(dir).unwrap();
+        let mut op = Operation::new(id.clone(), "cli", 1);
+        op.phase = Phase::Accepted;
+        st.current = Some(op);
+        write_state(dir, &st).unwrap();
+        id
+    }
+
+    /// An earlier recovery's parked instance stays through the next one's install and failed
+    /// start (still in the history), and goes once a next one is confirmed.
+    #[test]
+    fn an_earlier_parked_instance_stays_until_the_next_recovery_is_confirmed() {
+        let d = tempfile::tempdir().unwrap();
+        let first = accepted(d.path());
+        let at = at_start(d.path()).unwrap();
+        confirm_start(d.path(), &at).unwrap();
+        let kept = |d: &Path| {
+            let st = read_state(d).unwrap();
+            st.recent
+                .iter()
+                .find(|o| o.id == first)
+                .and_then(|o| o.previous_kept_until.clone())
+        };
+        assert!(kept(d.path()).is_some());
+        // A second recovery whose first start fails: rolled back, the first's parked state stays.
+        accept_another(d.path());
+        let at = at_start(d.path()).unwrap();
+        assert!(previous_dir(d.path(), &first).join("core.db").exists());
+        let e = start_failed(d.path(), &at, ExitError::config("broken"));
+        assert_eq!(e.code, 1);
+        at_start(d.path()).unwrap();
+        assert_eq!(file(d.path(), "feeds/x"), "new");
+        assert_eq!(file(&previous_dir(d.path(), &first), "feeds/x"), "old");
+        assert!(kept(d.path()).is_some());
+        // A third that is confirmed: the first's parked state goes, from the history too.
+        let third = accept_another(d.path());
+        let at = at_start(d.path()).unwrap();
+        confirm_start(d.path(), &at).unwrap();
+        assert!(!previous_dir(d.path(), &first).exists());
+        assert!(kept(d.path()).is_none());
+        assert_eq!(file(&previous_dir(d.path(), &third), "feeds/x"), "new");
+        assert_eq!(file(d.path(), "feeds/x"), "newer");
     }
 
     /// Refused uploads after a recovery never shorten its parked instance's window.

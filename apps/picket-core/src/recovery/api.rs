@@ -457,21 +457,30 @@ pub fn spawn_validation(s: SharedState, id: String) {
         })
         .await;
         let outcome = match r {
-            Ok(r) => r,
-            Err(e) => Err(archive::Refusal::Other(anyhow::anyhow!(
-                "the validation stopped: {e}"
-            ))),
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(e) => Err(format!("the validation stopped: {e}")),
         };
-        if let Err(e) = finish_validation(&s, &id, outcome).await {
-            tracing::error!(operation = %id, error = %format!("{e:#}"), "cannot record the backup's validation");
+        // An outcome that can't be recorded is tried again (the operation stays `validating`
+        // meanwhile, and the next start validates its upload again if core stops first).
+        let mut wait = OUTCOME_RETRY;
+        while let Err(e) = finish_validation(&s, &id, outcome.clone()).await {
+            tracing::error!(operation = %id, error = %format!("{e:#}"), retry_in = ?wait, "cannot record the backup's validation");
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(OUTCOME_RETRY_MAX);
         }
     });
 }
 
+/// The first and longest wait before recording a validation's outcome again.
+const OUTCOME_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const OUTCOME_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Records a validation's outcome (an accepted manifest, or why it was refused); nothing when the
+/// operation is no longer the one validating.
 async fn finish_validation(
     s: &SharedState,
     id: &str,
-    outcome: Result<archive::Manifest, archive::Refusal>,
+    outcome: Result<archive::Manifest, String>,
 ) -> anyhow::Result<()> {
     let _g = s.recovery.state_lock.lock().await;
     let dir = s.data_dir.clone();
@@ -500,7 +509,7 @@ async fn finish_validation(
                 true
             }
             Err(e) => {
-                op.error = Some(e.to_string());
+                op.error = Some(e);
                 op.set(Phase::Rejected);
                 false
             }

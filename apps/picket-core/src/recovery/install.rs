@@ -117,15 +117,8 @@ pub fn install(
     if op.phase == Phase::Accepted {
         let dataset = carry(data_dir, &cand.join("core.db"))?;
         op.dataset = Some(dataset);
-        // One parked state at a time: an earlier recovery's goes now (decision record 0240,
-        // Disk).
-        if let Ok(rd) = fs::read_dir(super::dir(data_dir).join("previous")) {
-            for e in rd.flatten() {
-                if e.file_name() != op.id.as_str() {
-                    remove_any(&e.path())?;
-                }
-            }
-        }
+        // An earlier recovery's parked state stays until this one is confirmed
+        // (`confirm_start`): a failed install never loses it.
         op.set(Phase::Installing);
         op.step = Some(Step::Park);
         persist(op)?;
