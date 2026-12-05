@@ -1,0 +1,498 @@
+{
+  "machine": {
+    "cpu_model": null,
+    "freq_thermals": {
+      "governor": null,
+      "scaling_cur_freq_khz": [],
+      "thermal_zones_millic": []
+    },
+    "loadavg": "5.36 4.48 2.31 1/248 14163",
+    "mem_total_kib": 16324084,
+    "uname": "Linux 7.0.0-1020-azure aarch64 GNU/Linux"
+  },
+  "measurement": "rich_rules_and_overrides",
+  "overrides": [
+    {
+      "bundle": "adguard_dns_filter",
+      "compiled_keys": 198863,
+      "compiled_patterns": 842,
+      "input_lines": 201394,
+      "overrides": {
+        "blob_bytes": 663974,
+        "entities": 0,
+        "has_answers": false,
+        "head_ram_hint": 747256,
+        "head_scratch_hint": 1410918,
+        "loaded_memory_usage": 747256,
+        "override_ip_runs": [
+          0,
+          0
+        ],
+        "override_keys": 11,
+        "override_rich_rules": 0,
+        "pattern_cost": 2653866
+      },
+      "parsed_rules": 199722
+    },
+    {
+      "bundle": "custom_10k_shared_with_psl_entities",
+      "compiled_keys": 10000,
+      "compiled_patterns": 0,
+      "input_lines": 10000,
+      "overrides": {
+        "blob_bytes": 72125,
+        "entities": 0,
+        "has_answers": true,
+        "head_ram_hint": 77968,
+        "head_scratch_hint": 72125,
+        "loaded_memory_usage": 77968,
+        "override_ip_runs": [
+          0,
+          0
+        ],
+        "override_keys": 2000,
+        "override_rich_rules": 4,
+        "pattern_cost": 0
+      },
+      "parsed_rules": 10000
+    },
+    {
+      "bundle": "custom_10k_shared_no_entities",
+      "compiled_keys": 10000,
+      "compiled_patterns": 0,
+      "input_lines": 10000,
+      "overrides": {
+        "blob_bytes": 72125,
+        "entities": 0,
+        "has_answers": true,
+        "head_ram_hint": 77968,
+        "head_scratch_hint": 72125,
+        "loaded_memory_usage": 77968,
+        "override_ip_runs": [
+          0,
+          0
+        ],
+        "override_keys": 2000,
+        "override_rich_rules": 4,
+        "pattern_cost": 0
+      },
+      "parsed_rules": 10000
+    },
+    {
+      "bundle": "custom_10k_unique_da_with_psl_entities",
+      "compiled_keys": 10000,
+      "compiled_patterns": 0,
+      "input_lines": 10000,
+      "overrides": {
+        "blob_bytes": 72125,
+        "entities": 0,
+        "has_answers": true,
+        "head_ram_hint": 77968,
+        "head_scratch_hint": 72125,
+        "loaded_memory_usage": 77968,
+        "override_ip_runs": [
+          0,
+          0
+        ],
+        "override_keys": 2000,
+        "override_rich_rules": 4,
+        "pattern_cost": 0
+      },
+      "parsed_rules": 10000
+    },
+    {
+      "bundle": "custom_10k_unique_da_no_entities",
+      "compiled_keys": 10000,
+      "compiled_patterns": 0,
+      "input_lines": 10000,
+      "overrides": {
+        "blob_bytes": 72125,
+        "entities": 0,
+        "has_answers": true,
+        "head_ram_hint": 77968,
+        "head_scratch_hint": 72125,
+        "loaded_memory_usage": 77968,
+        "override_ip_runs": [
+          0,
+          0
+        ],
+        "override_keys": 2000,
+        "override_rich_rules": 4,
+        "pattern_cost": 0
+      },
+      "parsed_rules": 10000
+    },
+    {
+      "bundle": "hagezi_ultimate_plus_adguard_exc",
+      "compiled_keys": 282361,
+      "compiled_patterns": 204,
+      "input_lines": 282580,
+      "overrides": {
+        "blob_bytes": 663974,
+        "entities": 0,
+        "has_answers": false,
+        "head_ram_hint": 747256,
+        "head_scratch_hint": 1410918,
+        "loaded_memory_usage": 747256,
+        "override_ip_runs": [
+          0,
+          0
+        ],
+        "override_keys": 11,
+        "override_rich_rules": 0,
+        "pattern_cost": 2653866
+      },
+      "parsed_rules": 282566
+    },
+    {
+      "bundle": "hagezi_ultimate_plus_custom_10k",
+      "compiled_keys": 292351,
+      "compiled_patterns": 0,
+      "input_lines": 292365,
+      "overrides": {
+        "blob_bytes": 72125,
+        "entities": 0,
+        "has_answers": true,
+        "head_ram_hint": 77968,
+        "head_scratch_hint": 72125,
+        "loaded_memory_usage": 77968,
+        "override_ip_runs": [
+          0,
+          0
+        ],
+        "override_keys": 2000,
+        "override_rich_rules": 4,
+        "pattern_cost": 0
+      },
+      "parsed_rules": 292351
+    }
+  ],
+  "rich_rules": [
+    {
+      "actual_parse_count": 15,
+      "charged_bytes": 0,
+      "charged_to_json_ratio": 0.0,
+      "compiled_rich_rules": 0,
+      "compiled_rich_sets": 0,
+      "exceeds_2x_rule": false,
+      "fixture": "adguard_dns_filter",
+      "input_lines": 201394,
+      "linked_entities": 0,
+      "parse_cpu_ms": {
+        "max": 0.0,
+        "mean": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 15,
+        "samples": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "parse_wall_ms": {
+        "max": 0.0009599999999999999,
+        "mean": 0.00035093333333333326,
+        "median": 0.000296,
+        "min": 0.000272,
+        "n": 15,
+        "samples": [
+          0.0009599999999999999,
+          0.000464,
+          0.000368,
+          0.000296,
+          0.000272,
+          0.000296,
+          0.000288,
+          0.000296,
+          0.000296,
+          0.000304,
+          0.000296,
+          0.00028000000000000003,
+          0.000272,
+          0.00028000000000000003,
+          0.000296
+        ]
+      },
+      "parsed_rules": 199722,
+      "peak_live_alloc_bytes": 0,
+      "rich_json_bytes": 47,
+      "rich_json_gzip_bytes": 57,
+      "total_allocations": 0,
+      "unlinked_entities": 0
+    },
+    {
+      "actual_parse_count": 15,
+      "charged_bytes": 13165376,
+      "charged_to_json_ratio": 6.006992825122338,
+      "compiled_rich_rules": 1285,
+      "compiled_rich_sets": 1285,
+      "exceeds_2x_rule": true,
+      "fixture": "custom_10k_shared_with_psl_entities",
+      "input_lines": 10000,
+      "linked_entities": 8,
+      "parse_cpu_ms": {
+        "max": 30.0,
+        "mean": 20.0,
+        "median": 20.0,
+        "min": 10.0,
+        "n": 15,
+        "samples": [
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          10.0,
+          30.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0
+        ]
+      },
+      "parse_wall_ms": {
+        "max": 19.534724999999998,
+        "mean": 19.4256384,
+        "median": 19.439011,
+        "min": 19.296236,
+        "n": 15,
+        "samples": [
+          19.493296,
+          19.534724999999998,
+          19.439011,
+          19.461466,
+          19.445595,
+          19.469962,
+          19.330762,
+          19.406518000000002,
+          19.381608,
+          19.476353,
+          19.421253,
+          19.45341,
+          19.398542000000003,
+          19.375839,
+          19.296236
+        ]
+      },
+      "parsed_rules": 10000,
+      "peak_live_alloc_bytes": 10947895,
+      "rich_json_bytes": 2191675,
+      "rich_json_gzip_bytes": 263728,
+      "total_allocations": 188367,
+      "unlinked_entities": 0
+    },
+    {
+      "actual_parse_count": 15,
+      "charged_bytes": 668992,
+      "charged_to_json_ratio": 4.66235504014273,
+      "compiled_rich_rules": 1285,
+      "compiled_rich_sets": 1285,
+      "exceeds_2x_rule": true,
+      "fixture": "custom_10k_shared_no_entities",
+      "input_lines": 10000,
+      "linked_entities": 0,
+      "parse_cpu_ms": {
+        "max": 10.0,
+        "mean": 0.6666666666666666,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 15,
+        "samples": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          10.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "parse_wall_ms": {
+        "max": 0.877706,
+        "mean": 0.8661596666666667,
+        "median": 0.867962,
+        "min": 0.849315,
+        "n": 15,
+        "samples": [
+          0.877706,
+          0.8655619999999999,
+          0.873706,
+          0.87545,
+          0.8744179999999999,
+          0.86573,
+          0.849315,
+          0.8546429999999999,
+          0.867962,
+          0.856619,
+          0.873538,
+          0.855299,
+          0.859571,
+          0.868706,
+          0.87417
+        ]
+      },
+      "parsed_rules": 10000,
+      "peak_live_alloc_bytes": 1325477,
+      "rich_json_bytes": 143488,
+      "rich_json_gzip_bytes": 12159,
+      "total_allocations": 4476,
+      "unlinked_entities": 0
+    },
+    {
+      "actual_parse_count": 15,
+      "charged_bytes": 14679104,
+      "charged_to_json_ratio": 6.0494619029603784,
+      "compiled_rich_rules": 3037,
+      "compiled_rich_sets": 3037,
+      "exceeds_2x_rule": true,
+      "fixture": "custom_10k_unique_da_with_psl_entities",
+      "input_lines": 10000,
+      "linked_entities": 8,
+      "parse_cpu_ms": {
+        "max": 20.0,
+        "mean": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 15,
+        "samples": [
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0,
+          20.0
+        ]
+      },
+      "parse_wall_ms": {
+        "max": 21.737005,
+        "mean": 21.56805406666667,
+        "median": 21.568159,
+        "min": 21.363236,
+        "n": 15,
+        "samples": [
+          21.424073,
+          21.363236,
+          21.383875,
+          21.470406,
+          21.541425,
+          21.568159,
+          21.724439,
+          21.737005,
+          21.606820999999997,
+          21.559217,
+          21.571327,
+          21.565528,
+          21.646499,
+          21.645531,
+          21.71327
+        ]
+      },
+      "parsed_rules": 10000,
+      "peak_live_alloc_bytes": 12945030,
+      "rich_json_bytes": 2426514,
+      "rich_json_gzip_bytes": 277895,
+      "total_allocations": 208517,
+      "unlinked_entities": 0
+    },
+    {
+      "actual_parse_count": 15,
+      "charged_bytes": 1930432,
+      "charged_to_json_ratio": 5.925805867383744,
+      "compiled_rich_rules": 3037,
+      "compiled_rich_sets": 3037,
+      "exceeds_2x_rule": true,
+      "fixture": "custom_10k_unique_da_no_entities",
+      "input_lines": 10000,
+      "linked_entities": 0,
+      "parse_cpu_ms": {
+        "max": 10.0,
+        "mean": 2.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 15,
+        "samples": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          10.0,
+          0.0,
+          0.0,
+          10.0,
+          0.0,
+          0.0,
+          10.0,
+          0.0,
+          0.0
+        ]
+      },
+      "parse_wall_ms": {
+        "max": 2.578792,
+        "mean": 2.5379340000000004,
+        "median": 2.54021,
+        "min": 2.51226,
+        "n": 15,
+        "samples": [
+          2.578792,
+          2.549034,
+          2.554802,
+          2.521204,
+          2.544962,
+          2.51226,
+          2.537747,
+          2.516172,
+          2.541003,
+          2.516029,
+          2.5344830000000003,
+          2.54021,
+          2.545218,
+          2.530212,
+          2.546882
+        ]
+      },
+      "parsed_rules": 10000,
+      "peak_live_alloc_bytes": 3105364,
+      "rich_json_bytes": 325767,
+      "rich_json_gzip_bytes": 26056,
+      "total_allocations": 21122,
+      "unlinked_entities": 0
+    }
+  ],
+  "rounds": 15
+}
