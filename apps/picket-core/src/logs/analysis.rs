@@ -306,9 +306,11 @@ impl Analysis {
         }
     }
 
-    /// Turns of the analysis loop since start.
+    /// Turns of the analysis loop since start. `SeqCst`, with the pause: a caller that pauses and
+    /// then counts, and a turn that counts itself and then reads the pause, can't both miss the
+    /// other, so a turn counted after the pause sees it (tests park the loop that way).
     pub fn turns(&self) -> u64 {
-        self.turns.load(Ordering::Relaxed)
+        self.turns.load(Ordering::SeqCst)
     }
 
     /// Returns once the scheduler has actually polled its next wake and found it pending.
@@ -350,7 +352,7 @@ impl Analysis {
 
     /// Stops (or resumes) the background loop's batches (tests drive [`drain`] themselves).
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.paused.store(paused, Ordering::SeqCst);
         if !paused {
             self.wake.notify_one();
         }
@@ -736,8 +738,8 @@ pub fn start(state: &SharedState) {
                 let Some(retro_due) = wake else { return };
                 retro_due
             };
-            an.turns.fetch_add(1, Ordering::Relaxed);
-            if an.paused.load(Ordering::Relaxed) {
+            an.turns.fetch_add(1, Ordering::SeqCst);
+            if an.paused.load(Ordering::SeqCst) {
                 // Paused, nothing is ready: the loop waits (keeping `again` would spin it).
                 again = false;
                 continue;

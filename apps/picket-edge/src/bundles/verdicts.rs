@@ -173,6 +173,8 @@ pub struct SetAdapter {
     clock: Arc<Clock>,
     refetch: Arc<super::pages::RefetchQueue>,
     gate: Arc<super::pages::ReadGate>,
+    /// How long a lookup waits for its read: [`SET_READ_BUDGET`].
+    budget: std::time::Duration,
 }
 
 /// Most verdict-set page reads in flight (#120), apart from the cold lookups' own slots: a
@@ -216,7 +218,7 @@ impl picket_lookup::VerdictSet for SetAdapter {
         // Bounded (#120): a slow or stalled drive makes the set miss, never a pile of threads.
         let r = match self
             .gate
-            .run(SET_READ_BUDGET, move || set.lookup(&name, &*pages))
+            .run(self.budget, move || set.lookup(&name, &*pages))
             .await
         {
             super::pages::Gated::Done(r) => r,
@@ -515,12 +517,27 @@ impl SetAdapter {
         refetch: Arc<super::pages::RefetchQueue>,
         gate: Arc<super::pages::ReadGate>,
     ) -> Arc<Self> {
+        Self::with_budget(set, pages, clock, refetch, gate, SET_READ_BUDGET)
+    }
+
+    /// [`Self::new`] with another wait for each lookup's read (tests: a machine that can't
+    /// schedule a blocking read within [`SET_READ_BUDGET`] answers a lookup that is otherwise
+    /// fine as a miss).
+    fn with_budget(
+        set: Arc<VerdictSet>,
+        pages: Arc<FilePages>,
+        clock: Arc<Clock>,
+        refetch: Arc<super::pages::RefetchQueue>,
+        gate: Arc<super::pages::ReadGate>,
+        budget: std::time::Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             set,
             pages,
             clock,
             refetch,
             gate,
+            budget,
         })
     }
 
@@ -731,12 +748,17 @@ mod tests {
             .await;
         assert!(matches!(stalled, Gated::Slow));
 
-        let synced = SetAdapter::new(
+        // A read that runs past the production budget answers as a miss, and a loaded runner
+        // can take that long to schedule the blocking read of the lookup below that is meant to
+        // succeed (seen on arm64). A stalled slot still turns a lookup away at once: the floor
+        // is zero, so the gate is stalled as soon as the read above is abandoned.
+        let synced = SetAdapter::with_budget(
             Arc::clone(&set),
             Arc::clone(&pages),
             Clock::fixed(true),
             Arc::clone(&refetch),
             Arc::clone(&gate),
+            Duration::from_secs(30),
         );
         let hit = synced.get("delta.example").await.unwrap().expect("overlay hit");
         assert!(matches!(
