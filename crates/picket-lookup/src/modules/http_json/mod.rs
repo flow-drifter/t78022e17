@@ -102,7 +102,7 @@ pub struct RawConfig {
     pub verdict: RawVerdict,
 }
 
-/// Unknown keys are refused: a misspelt comparison (`blok_if`) would be stored and never run.
+/// Unknown keys are refused: a misspelt comparison key would be stored and never run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RawVerdict {
