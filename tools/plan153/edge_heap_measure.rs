@@ -6,10 +6,16 @@
 //!      (`Bundle::layer_bytes() > 0`, `BundleParts.transition.len() == 2`),
 //!   2. The witness (`shop.<cold-parent>`) is NOT false-blocked at ANY intermediate publication,
 //!   3. `executed().ran == executed().approved` and `executed().divergences.is_empty()`,
-//!   4. Exact `ObjectPlan` batch peaks (`Batch::peak - Batch::start`) and `BATCH_RESERVE` (2% of
-//!      `bundle_budget_mib`) vs observed `Bundle::memory_usage()` and live heap delta on near-limit
-//!      multi-step batches for Item 1 and Item 6 realistic bundles (delta + base replacement).
+//!   4. Aligned whole-activation AND per-batch boundary live heap / RSS / accounted-memory checks
+//!      against `ObjectPlan` (`Batch::peak - plan.start` for activation-level peaks, `Batch::peak -
+//!      Batch::start` for each individual batch and joining batches with `steps >= 2`, and
+//!      `Bundle::memory_of` vs `Batch::end`) across tight, intermediate (128 MiB), and UniFi-default
+//!      (384 MiB) budgets,
+//!   5. Exact mid-activation revert verification (`verify_revert_publications`) proving how many
+//!      forward shard-swap batches published before 404, how many reverse `"revert ..."` batches ran,
+//!      and unconditional zero fallback fetches of ANY old object (target, companions, or old head).
 
+#![recursion_limit = "256"]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,9 +34,9 @@ mod dnsh;
 mod support;
 
 use std::alloc::System;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,7 +45,9 @@ use dnsh::*;
 use picket_api::logs::BundleVersion;
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, build, compile_rules};
 use picket_bundle::head::Head;
+use picket_bundle::matcher::Bundle;
 use picket_edge::bundles::PublicationObserver;
+use picket_edge::bundles::plan::StepKind;
 use picket_edge::bundles::plan::object::{
     Mode as PlanMode, ObjectPlan, Outcome as PlanOutcome, Phase as PlanPhase, Start, plan_object,
 };
@@ -79,45 +87,145 @@ fn proc_rss_kib() -> u64 {
         .unwrap()
 }
 
+fn machine_meta() -> Value {
+    let uname = std::process::Command::new("uname")
+        .args(["-s", "-r", "-m", "-o"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let cpu = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|s| {
+        s.lines()
+            .find(|l| l.starts_with("model name") || l.starts_with("Model"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_owned())
+    });
+    json!({
+        "uname": uname,
+        "cpu_model": cpu,
+    })
+}
+
+struct BatchTracker {
+    min_heap: isize,
+    peak_after_min_heap: isize,
+    max_rise_heap: isize,
+    min_rss_kib: u64,
+    peak_after_min_rss_kib: u64,
+    max_rise_rss_kib: u64,
+}
+
+impl BatchTracker {
+    fn new(h: isize, r: u64) -> Self {
+        Self {
+            min_heap: h,
+            peak_after_min_heap: h,
+            max_rise_heap: 0,
+            min_rss_kib: r,
+            peak_after_min_rss_kib: r,
+            max_rise_rss_kib: 0,
+        }
+    }
+
+    fn record(&mut self, h: isize, r: u64) {
+        if h < self.min_heap {
+            self.min_heap = h;
+            self.peak_after_min_heap = h;
+        } else if h > self.peak_after_min_heap {
+            self.peak_after_min_heap = h;
+        }
+        let rise_h = h - self.min_heap;
+        if rise_h > self.max_rise_heap {
+            self.max_rise_heap = rise_h;
+        }
+        if r < self.min_rss_kib {
+            self.min_rss_kib = r;
+            self.peak_after_min_rss_kib = r;
+        } else if r > self.peak_after_min_rss_kib {
+            self.peak_after_min_rss_kib = r;
+        }
+        let rise_r = r.saturating_sub(self.min_rss_kib);
+        if rise_r > self.max_rise_rss_kib {
+            self.max_rise_rss_kib = rise_r;
+        }
+    }
+}
+
+struct SharedPeaks {
+    global_peak_heap: AtomicIsize,
+    global_peak_rss_kib: AtomicU64,
+    batch: Mutex<BatchTracker>,
+}
+
+impl SharedPeaks {
+    fn new(h: isize, r: u64) -> Self {
+        Self {
+            global_peak_heap: AtomicIsize::new(h),
+            global_peak_rss_kib: AtomicU64::new(r),
+            batch: Mutex::new(BatchTracker::new(h, r)),
+        }
+    }
+
+    fn record(&self, h: isize, r: u64) {
+        self.global_peak_heap.fetch_max(h, Ordering::Relaxed);
+        self.global_peak_rss_kib.fetch_max(r, Ordering::Relaxed);
+        self.batch.lock().unwrap().record(h, r);
+    }
+
+    /// Snapshot the current batch's post-trough `(min_heap, peak_after_min_heap, max_rise_heap,
+    /// min_rss_kib, peak_after_min_rss_kib, max_rise_rss_kib)` inclusive of `(cur_h, cur_r)`,
+    /// then reset batch tracking to `(cur_h, cur_r)` for the next batch.
+    /// Tracking trough-to-subsequent-peak (`max_{t1 <= t2} (H[t2] - H[t1])`) prevents the prior
+    /// batch's pre-`wait_all_freed` tail from contaminating the next batch's measured rise.
+    fn take_batch_and_reset(&self, cur_h: isize, cur_r: u64) -> (isize, isize, isize, u64, u64, u64) {
+        self.global_peak_heap.fetch_max(cur_h, Ordering::Relaxed);
+        self.global_peak_rss_kib.fetch_max(cur_r, Ordering::Relaxed);
+        let mut g = self.batch.lock().unwrap();
+        g.record(cur_h, cur_r);
+        let out = (
+            g.min_heap,
+            g.peak_after_min_heap,
+            g.max_rise_heap,
+            g.min_rss_kib,
+            g.peak_after_min_rss_kib,
+            g.max_rise_rss_kib,
+        );
+        *g = BatchTracker::new(cur_h, cur_r);
+        out
+    }
+}
+
 struct HeapSampler {
     stop: Arc<AtomicBool>,
-    peak_heap: Arc<AtomicIsize>,
-    peak_rss_kib: Arc<std::sync::atomic::AtomicU64>,
+    peaks: Arc<SharedPeaks>,
     thread: std::thread::JoinHandle<()>,
 }
 
 impl HeapSampler {
-    fn start() -> Self {
+    fn start(peaks: Arc<SharedPeaks>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let peak_heap = Arc::new(AtomicIsize::new(live_heap()));
-        let peak_rss_kib = Arc::new(std::sync::atomic::AtomicU64::new(proc_rss_kib()));
-        let (s, ph, pr) = (
-            Arc::clone(&stop),
-            Arc::clone(&peak_heap),
-            Arc::clone(&peak_rss_kib),
-        );
+        let s = Arc::clone(&stop);
+        let p = Arc::clone(&peaks);
         let thread = std::thread::spawn(move || {
             while !s.load(Ordering::Relaxed) {
-                ph.fetch_max(live_heap(), Ordering::Relaxed);
-                pr.fetch_max(proc_rss_kib(), Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(1));
+                p.record(live_heap(), proc_rss_kib());
+                std::thread::sleep(Duration::from_micros(500));
             }
         });
         Self {
             stop,
-            peak_heap,
-            peak_rss_kib,
+            peaks,
             thread,
         }
     }
+
     fn finish(self) -> (isize, u64) {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.join().unwrap();
+        let h = live_heap();
+        let r = proc_rss_kib();
         (
-            self.peak_heap.load(Ordering::Relaxed).max(live_heap()),
-            self.peak_rss_kib
-                .load(Ordering::Relaxed)
-                .max(proc_rss_kib()),
+            self.peaks.global_peak_heap.load(Ordering::Relaxed).max(h),
+            self.peaks.global_peak_rss_kib.load(Ordering::Relaxed).max(r),
         )
     }
 }
@@ -170,7 +278,7 @@ fn companion_bundle(name: &str, seed: u64, n: usize) -> BuiltBundle {
     build_sharded(name, &refs, None, cap)
 }
 
-fn load_mem_bundle(head: &Head, blobs: &Store) -> (String, Arc<picket_bundle::matcher::Bundle>) {
+fn load_mem_bundle(head: &Head, blobs: &Store) -> (String, Arc<Bundle>) {
     let hb = head.to_bytes();
     let id = picket_api::ids::object_id(&hb);
     let pages = picket_bundle::page::MemPages {
@@ -212,16 +320,16 @@ fn desired_for(budget_mib: u32, bundles: BTreeMap<String, String>) -> Desired {
 
 fn plan_transition(
     b1_id: &str,
-    b1_bundle: &Arc<picket_bundle::matcher::Bundle>,
+    b1_bundle: &Arc<Bundle>,
     b1_head: &Head,
     h2: &Head,
-    companions: &[(String, String, Arc<picket_bundle::matcher::Bundle>, Head)],
+    companions: &[(String, String, Arc<Bundle>, Head)],
     budget_mib: u32,
     cold_ok: bool,
     step_by_step: bool,
 ) -> ObjectPlan {
     let h2_id = picket_api::ids::object_id(&h2.to_bytes());
-    let mut active: HashMap<Arc<str>, Arc<picket_bundle::matcher::Bundle>> = HashMap::new();
+    let mut active: HashMap<Arc<str>, Arc<Bundle>> = HashMap::new();
     let mut heads: HashMap<String, Head> = HashMap::new();
     let mut old_bundles = BTreeMap::new();
     let mut new_bundles = BTreeMap::new();
@@ -265,17 +373,17 @@ fn plan_transition(
     })
 }
 
-/// Choose a `(budget_mib, companions)` pair using the production `plan_object` so the transition is
-/// guaranteed `Outcome::Normal`, `!all_at_once`, `batches.len() >= 2`, and (when possible) has a
-/// multi-step joining batch right against `BATCH_RESERVE`.
+type CompanionPool = Vec<(String, Arc<BuiltBundle>, String, Arc<Bundle>)>;
+
 fn tune_tight_scenario(
     label: &str,
     b1: &BuiltBundle,
     h2: &Head,
-    big_pool: &mut Vec<(String, BuiltBundle, String, Arc<picket_bundle::matcher::Bundle>)>,
+    big_pool: &mut CompanionPool,
+    fixed_budget: Option<u32>,
     cold_ok: bool,
     want_joining: bool,
-) -> (u32, Vec<(String, BuiltBundle)>, ObjectPlan) {
+) -> (u32, Vec<(String, Arc<BuiltBundle>)>, ObjectPlan) {
     let (b1_id, b1_loaded) = load_mem_bundle(&b1.head, &b1.blobs);
     let b1_ram = b1_loaded.memory_usage() as u64;
     let probe = plan_transition(&b1_id, &b1_loaded, &b1.head, h2, &[], 512, cold_ok, true);
@@ -305,15 +413,17 @@ fn tune_tight_scenario(
     let all_delta = all_builds + all_scratch + all_margin;
     let min_headroom = (layer_ram + max_step_cost).max(layer_peak) + 192 * 1024;
 
-    let budget_mib = [24u32, 32, 48, 64, 96, 128, 192, 256, 384]
-        .into_iter()
-        .find(|&b| {
-            let bud = u64::from(b) * MIB;
-            let res = bud * 2 / 100;
-            bud >= b1_ram + min_headroom + 4 * MIB
-                && all_delta + res >= min_headroom + 384 * 1024
-        })
-        .expect("no budget_mib fits tight scenario");
+    let budget_mib = fixed_budget.unwrap_or_else(|| {
+        [24u32, 32, 48, 64, 96, 128, 192, 256, 384]
+            .into_iter()
+            .find(|&b| {
+                let bud = u64::from(b) * MIB;
+                let res = bud * 2 / 100;
+                bud >= b1_ram + min_headroom + 4 * MIB
+                    && all_delta + res >= min_headroom + 384 * 1024
+            })
+            .expect("no budget_mib fits tight scenario")
+    });
     let budget = u64::from(budget_mib) * MIB;
     let reserve = budget * 2 / 100;
     let upper = (all_delta + reserve).saturating_sub(128 * 1024);
@@ -330,7 +440,7 @@ fn tune_tight_scenario(
     while big_ram + 34 * MIB < initial_pad_need {
         if pool_idx >= big_pool.len() {
             let cname = format!("comp{pool_idx}");
-            let cb = companion_bundle(&cname, 5000 + pool_idx as u64, 950_000);
+            let cb = Arc::new(companion_bundle(&cname, 5000 + pool_idx as u64, 950_000));
             let (cid, cl) = load_mem_bundle(&cb.head, &cb.blobs);
             big_pool.push((cname, cb, cid, cl));
         }
@@ -359,11 +469,10 @@ fn tune_tight_scenario(
         let trim = companion_bundle("padtrim", 8800 + attempt as u64, trim_keys.max(4_000));
         let (tid, tl) = load_mem_bundle(&trim.head, &trim.blobs);
         let trim_ram = tl.memory_usage() as u64;
-        let mut comp_view: Vec<(String, String, Arc<picket_bundle::matcher::Bundle>, Head)> =
-            chosen_big
-                .iter()
-                .map(|(n, id, b, h, _)| (n.clone(), id.clone(), Arc::clone(b), h.clone()))
-                .collect();
+        let mut comp_view: Vec<(String, String, Arc<Bundle>, Head)> = chosen_big
+            .iter()
+            .map(|(n, id, b, h, _)| (n.clone(), id.clone(), Arc::clone(b), h.clone()))
+            .collect();
         comp_view.push(("padtrim".to_owned(), tid, tl, trim.head.clone()));
         let p = plan_transition(&b1_id, &b1_loaded, &b1.head, h2, &comp_view, budget_mib, cold_ok, false);
         let actual_headroom = budget.saturating_sub(b1_ram + big_ram + trim_ram);
@@ -384,15 +493,12 @@ fn tune_tight_scenario(
             break;
         }
         if p.all_at_once {
-            // Too much headroom -> need MORE pad (smaller headroom)
             hi_headroom = hi_headroom.min(actual_headroom);
             target_headroom = lo_headroom + (hi_headroom.saturating_sub(lo_headroom)) / 2;
         } else if !ok_normal {
-            // Too little headroom -> need LESS pad (larger headroom)
             lo_headroom = lo_headroom.max(actual_headroom);
             target_headroom = lo_headroom + (hi_headroom.saturating_sub(lo_headroom)) / 2;
         } else {
-            // Normal & split, just want larger headroom for a multi-step joining batch
             lo_headroom = lo_headroom.max(actual_headroom);
             target_headroom = lo_headroom + (hi_headroom.saturating_sub(lo_headroom)) * 3 / 4;
         }
@@ -411,35 +517,113 @@ fn tune_tight_scenario(
         plan.all_at_once,
         plan.batches.len()
     );
-    let mut out_comps: Vec<(String, BuiltBundle)> = chosen_big
+    let mut out_comps: Vec<(String, Arc<BuiltBundle>)> = chosen_big
         .into_iter()
-        .map(|(n, _, _, _, idx)| (n, big_pool[idx].1.clone()))
+        .map(|(n, _, _, _, idx)| (n, Arc::clone(&big_pool[idx].1)))
         .collect();
-    out_comps.push(("padtrim".to_owned(), final_trim.unwrap()));
+    out_comps.push(("padtrim".to_owned(), Arc::new(final_trim.unwrap())));
     (budget_mib, out_comps, plan)
 }
 
-#[derive(Debug)]
+fn pick_revert_fail_blob(
+    label: &str,
+    plan: &ObjectPlan,
+    old_blobs: &Store,
+    target_head: &Head,
+) -> (usize, u32, String) {
+    let is_data_step = |idx: usize| -> bool {
+        matches!(
+            plan.steps[idx].kind,
+            Some(
+                StepKind::Hot(_)
+                    | StepKind::Cold(_)
+                    | StepKind::HotGroup { .. }
+                    | StepKind::ColdGroup { .. }
+            )
+        )
+    };
+    let mut first_data_batch: Option<usize> = None;
+    for (bi, b) in plan.batches.iter().enumerate() {
+        if b.steps.clone().any(is_data_step) {
+            first_data_batch = Some(bi);
+            break;
+        }
+    }
+    let first_bi = first_data_batch.expect("plan must have at least one shard swap batch");
+    for (bi, b) in plan.batches.iter().enumerate().rev() {
+        if bi <= first_bi {
+            break;
+        }
+        for si in b.steps.clone().rev() {
+            let Some(StepKind::Hot(shard_num)) = plan.steps[si].kind else {
+                continue;
+            };
+            let Some(sref) = target_head.shard(shard_num) else {
+                continue;
+            };
+            if let Some(d) = sref.deltas.last().filter(|d| !old_blobs.contains_key(&d.blake3)) {
+                return (bi, shard_num, d.blake3.clone());
+            }
+            if !old_blobs.contains_key(&sref.base) {
+                return (bi, shard_num, sref.base.clone());
+            }
+        }
+    }
+    panic!(
+        "{label}: could not find a Hot shard in a later batch (> {first_bi}) to fail for revert; batches={:?}",
+        plan.batches.iter().map(|b| b.steps.clone()).collect::<Vec<_>>()
+    );
+}
+
+#[derive(Debug, Clone)]
 struct PubSnapshot {
-    bundle_memory_usage: usize,
+    pub_index: usize,
+    step_names: Vec<String>,
+    total_accounted_bytes: usize,
+    target_bundle_memory_usage: usize,
     layer_bytes: usize,
     transition_heads: usize,
     witness_blocked: Option<bool>,
+    pub_heap_bytes: isize,
+    pub_rss_kib: u64,
+    batch_min_heap_bytes: isize,
+    batch_peak_heap_bytes: isize,
+    batch_max_rise_heap_bytes: isize,
+    batch_min_rss_kib: u64,
+    batch_peak_rss_kib: u64,
+    batch_max_rise_rss_kib: u64,
 }
 
-#[derive(Debug)]
 struct WitnessObserver {
     bundle: String,
     witness_labels: Vec<Vec<u8>>,
     active: Arc<AtomicBool>,
+    peaks: Arc<SharedPeaks>,
     snaps: Arc<Mutex<Vec<PubSnapshot>>>,
 }
 
+impl std::fmt::Debug for WitnessObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WitnessObserver")
+            .field("bundle", &self.bundle)
+            .finish()
+    }
+}
+
 impl PublicationObserver for WitnessObserver {
-    fn published(&self, _edge: &Edge, state: &ActiveState) {
+    fn published(&self, edge: &Edge, state: &ActiveState) {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
+        let cur_h = live_heap();
+        let cur_r = proc_rss_kib();
+        let (min_h, peak_h, rise_h, min_r, peak_r, rise_r) =
+            self.peaks.take_batch_and_reset(cur_h, cur_r);
+        let ran = edge.bundles.executed().ran;
+        let pub_index = ran.len().saturating_sub(1);
+        let step_names = ran.last().cloned().unwrap_or_default();
+        let total_accounted = Bundle::memory_of(state.bundles.bundles.values().map(|b| &**b));
+
         let mut snaps = self.snaps.lock().unwrap();
         if let Some(b) = state.bundles.bundles.get(self.bundle.as_str()) {
             let trans = match b.versions() {
@@ -451,18 +635,27 @@ impl PublicationObserver for WitnessObserver {
                 qtype: 1,
                 ..Default::default()
             };
-            // Check hot + layer AND cold (via state.bundles.pages) so a missing layer would
-            // actually trigger a false block from the old cold parent!
             let out = match state.bundles.pages.as_deref() {
                 Some(reader) => b.lookup_labels_full(&labels, &ctx, reader),
                 None => b.lookup_labels(&labels, &ctx),
             };
             let blocked = matches!(out.outcome, picket_rules::matcher::Outcome::Block);
             snaps.push(PubSnapshot {
-                bundle_memory_usage: b.memory_usage(),
+                pub_index,
+                step_names,
+                total_accounted_bytes: total_accounted,
+                target_bundle_memory_usage: b.memory_usage(),
                 layer_bytes: b.layer_bytes(),
                 transition_heads: trans,
                 witness_blocked: Some(blocked),
+                pub_heap_bytes: cur_h,
+                pub_rss_kib: cur_r,
+                batch_min_heap_bytes: min_h,
+                batch_peak_heap_bytes: peak_h,
+                batch_max_rise_heap_bytes: rise_h,
+                batch_min_rss_kib: min_r,
+                batch_peak_rss_kib: peak_r,
+                batch_max_rise_rss_kib: rise_r,
             });
         }
     }
@@ -559,19 +752,22 @@ async fn verify_layers_batches_and_reserve() {
     let mut b2_adg_base = build_with_psl("b", &adguard_v2, Some(&psl), None, 16_384);
     picket_bundle::alloc::rehint(&mut b2_adg_base.head, &|id| b2_adg_base.blobs.get(id).cloned()).unwrap();
 
-    let mut big_pool = Vec::new();
+    let mut big_pool: CompanionPool = Vec::new();
     let mut report_rows = Vec::new();
-    for (case_name, b1, h2, blobs2, check_witness_layer, want_joining) in [
-        ("hagezi_delta_layered_tight", &b1_hg, &h2_hg_delta, &blobs2_hg_delta, true, true),
-        ("hagezi_base_layered_tight", &b1_hg, &b2_hg_base.head, &b2_hg_base.blobs, true, true),
-        ("adguard_delta_tight", &b1_adg, &h2_adg_delta, &blobs2_adg_delta, false, false),
-        ("adguard_base_tight", &b1_adg, &b2_adg_base.head, &b2_adg_base.blobs, false, true),
+    for (case_name, b1, h2, blobs2, fixed_budget, check_witness_layer, want_joining) in [
+        ("hagezi_delta_layered_tight", &b1_hg, &h2_hg_delta, &blobs2_hg_delta, None, true, true),
+        ("hagezi_delta_layered_128mib", &b1_hg, &h2_hg_delta, &blobs2_hg_delta, Some(128), true, true),
+        ("hagezi_delta_layered_384mib", &b1_hg, &h2_hg_delta, &blobs2_hg_delta, Some(384), true, true),
+        ("hagezi_base_layered_tight", &b1_hg, &b2_hg_base.head, &b2_hg_base.blobs, None, true, true),
+        ("adguard_delta_tight", &b1_adg, &h2_adg_delta, &blobs2_adg_delta, None, false, false),
+        ("adguard_base_tight", &b1_adg, &b2_adg_base.head, &b2_adg_base.blobs, None, false, true),
     ] {
         let (tight_mib, comps, _preplan) = tune_tight_scenario(
             case_name,
             b1,
             h2,
             &mut big_pool,
+            fixed_budget,
             true,
             want_joining,
         );
@@ -617,10 +813,12 @@ async fn verify_layers_batches_and_reserve() {
 
         let obs_active = Arc::new(AtomicBool::new(false));
         let snaps = Arc::new(Mutex::new(Vec::new()));
+        let peaks = Arc::new(SharedPeaks::new(live_heap(), proc_rss_kib()));
         let observer = Arc::new(WitnessObserver {
             bundle: "b".into(),
             witness_labels: witness_labels.clone(),
             active: Arc::clone(&obs_active),
+            peaks: Arc::clone(&peaks),
             snaps: Arc::clone(&snaps),
         });
 
@@ -632,7 +830,7 @@ async fn verify_layers_batches_and_reserve() {
             firmware_file: data.join("no-such-version-file"),
             ..Default::default()
         };
-        t.bundles.step_by_step = false; // run REAL planned batches!
+        t.bundles.step_by_step = false;
         t.bundles.observe = Some(observer);
         t.firewall.socket = run.join("no-helper.sock");
 
@@ -663,6 +861,8 @@ async fn verify_layers_batches_and_reserve() {
         );
 
         let active_before = running.edge.active();
+        let start_total_accounted =
+            Bundle::memory_of(active_before.bundles.bundles.values().map(|b| &**b));
         let start_accounted = active_before
             .bundles
             .bundles
@@ -670,8 +870,6 @@ async fn verify_layers_batches_and_reserve() {
             .unwrap()
             .memory_usage();
 
-        // Compute exact ObjectPlan before triggering activation so we have exact Batch::peak -
-        // Batch::start, revert_peak, and reserve from the production planner!
         let mut heads_map: HashMap<String, Head> = HashMap::new();
         heads_map.insert(id1.clone(), b1.head.clone());
         heads_map.insert(id2.clone(), h2.clone());
@@ -704,21 +902,6 @@ async fn verify_layers_batches_and_reserve() {
             step_by_step: false,
             split_staged: false,
         });
-        let planned_batches_json: Vec<Value> = planned
-            .batches
-            .iter()
-            .map(|b| {
-                json!({
-                    "steps": b.steps.len(),
-                    "start": b.start,
-                    "peak": b.peak,
-                    "peak_minus_start": b.peak.saturating_sub(b.start),
-                    "revert_peak": b.revert_peak,
-                    "end": b.end,
-                    "revert_headroom": b.revert_headroom.is_some(),
-                })
-            })
-            .collect();
         let max_planned_batch_delta = planned
             .batches
             .iter()
@@ -731,6 +914,8 @@ async fn verify_layers_batches_and_reserve() {
             .map(|b| b.peak)
             .max()
             .unwrap_or(0);
+        let plan_peak_above_activation_start =
+            max_planned_batch_peak.saturating_sub(planned.start);
         let max_planned_revert_peak = planned
             .batches
             .iter()
@@ -741,10 +926,12 @@ async fn verify_layers_batches_and_reserve() {
 
         let start_heap = live_heap();
         let start_rss = proc_rss_kib();
+        let _ = peaks.take_batch_and_reset(start_heap, start_rss);
+        peaks.global_peak_heap.store(start_heap, Ordering::SeqCst);
+        peaks.global_peak_rss_kib.store(start_rss, Ordering::SeqCst);
 
-        // Start observing publications + sampling live heap during v1 -> v2!
         obs_active.store(true, Ordering::SeqCst);
-        let sampler = HeapSampler::start();
+        let sampler = HeapSampler::start(Arc::clone(&peaks));
 
         let o2 = core.set_config(&make_cfg(&id2));
         core.changed(&o2);
@@ -776,12 +963,20 @@ async fn verify_layers_batches_and_reserve() {
             executed.divergences
         );
 
-        let captured = snaps.lock().unwrap();
+        let captured = snaps.lock().unwrap().clone();
+        assert_eq!(
+            captured.len(),
+            planned.batches.len(),
+            "{case_name}: observer publications ({}) != planned batches ({})",
+            captured.len(),
+            planned.batches.len()
+        );
+
         let max_layer_bytes = captured.iter().map(|s| s.layer_bytes).max().unwrap_or(0);
         let max_transition_heads = captured.iter().map(|s| s.transition_heads).max().unwrap_or(0);
         let max_obs_bundle_mem = captured
             .iter()
-            .map(|s| s.bundle_memory_usage)
+            .map(|s| s.target_bundle_memory_usage)
             .max()
             .unwrap_or(0);
         let any_witness_blocked = captured.iter().any(|s| s.witness_blocked == Some(true));
@@ -806,21 +1001,99 @@ async fn verify_layers_batches_and_reserve() {
             );
         }
 
+        // Build aligned per-batch boundary table matching `planned.batches[i]` with `captured[i]`.
+        let mut prev_boundary_heap = start_heap;
+        let mut prev_boundary_rss = start_rss;
+        let mut per_batch_json = Vec::new();
+        let mut max_joining_heap_excess_from_min: Option<i64> = None;
+        let mut max_joining_rss_excess_from_min: Option<i64> = None;
+        let mut max_all_batch_heap_excess_from_min = i64::MIN;
+        let mut max_all_batch_rss_excess_from_min = i64::MIN;
+
+        for (i, (b, obs)) in planned.batches.iter().zip(captured.iter()).enumerate() {
+            let plan_batch_delta = b.peak.saturating_sub(b.start);
+            let plan_peak_above_act_start = b.peak.saturating_sub(planned.start);
+            let is_joining = b.steps.len() >= 2;
+            let heap_delta_from_boundary = (obs.batch_peak_heap_bytes - prev_boundary_heap).max(0) as u64;
+            let heap_delta_from_min = obs.batch_max_rise_heap_bytes.max(0) as u64;
+            let rss_delta_from_boundary = obs.batch_peak_rss_kib.saturating_sub(prev_boundary_rss) * 1024;
+            let rss_delta_from_min = obs.batch_max_rise_rss_kib * 1024;
+            let heap_excess_from_min = heap_delta_from_min as i64 - plan_batch_delta as i64;
+            let heap_excess_from_boundary = heap_delta_from_boundary as i64 - plan_batch_delta as i64;
+            let rss_excess_from_min = rss_delta_from_min as i64 - plan_batch_delta as i64;
+            let rss_excess_from_boundary = rss_delta_from_boundary as i64 - plan_batch_delta as i64;
+
+            max_all_batch_heap_excess_from_min = max_all_batch_heap_excess_from_min.max(heap_excess_from_min);
+            max_all_batch_rss_excess_from_min = max_all_batch_rss_excess_from_min.max(rss_excess_from_min);
+            if is_joining {
+                max_joining_heap_excess_from_min = Some(
+                    max_joining_heap_excess_from_min
+                        .map_or(heap_excess_from_min, |v| v.max(heap_excess_from_min)),
+                );
+                max_joining_rss_excess_from_min = Some(
+                    max_joining_rss_excess_from_min
+                        .map_or(rss_excess_from_min, |v| v.max(rss_excess_from_min)),
+                );
+            }
+
+            per_batch_json.push(json!({
+                "batch_index": i,
+                "steps": b.steps.len(),
+                "is_joining_batch": is_joining,
+                "step_names": obs.step_names,
+                "planned_start": b.start,
+                "planned_peak": b.peak,
+                "planned_end": b.end,
+                "planned_batch_delta": plan_batch_delta,
+                "planned_peak_above_activation_start": plan_peak_above_act_start,
+                "planned_revert_peak": b.revert_peak,
+                "obs_total_accounted_bytes": obs.total_accounted_bytes,
+                "obs_total_accounted_minus_planned_end": obs.total_accounted_bytes as i64 - b.end as i64,
+                "obs_target_bundle_bytes": obs.target_bundle_memory_usage,
+                "obs_layer_bytes": obs.layer_bytes,
+                "obs_transition_heads": obs.transition_heads,
+                "witness_blocked": obs.witness_blocked,
+                "boundary_start_heap_bytes": prev_boundary_heap,
+                "batch_min_heap_bytes": obs.batch_min_heap_bytes,
+                "batch_peak_heap_bytes": obs.batch_peak_heap_bytes,
+                "pub_end_heap_bytes": obs.pub_heap_bytes,
+                "batch_heap_delta_from_boundary_bytes": heap_delta_from_boundary,
+                "batch_heap_delta_from_min_bytes": heap_delta_from_min,
+                "batch_heap_excess_vs_planned_delta_from_boundary_bytes": heap_excess_from_boundary,
+                "batch_heap_excess_vs_planned_delta_from_min_bytes": heap_excess_from_min,
+                "boundary_start_rss_kib": prev_boundary_rss,
+                "batch_min_rss_kib": obs.batch_min_rss_kib,
+                "batch_peak_rss_kib": obs.batch_peak_rss_kib,
+                "pub_end_rss_kib": obs.pub_rss_kib,
+                "batch_rss_delta_from_boundary_bytes": rss_delta_from_boundary,
+                "batch_rss_delta_from_min_bytes": rss_delta_from_min,
+                "batch_rss_excess_vs_planned_delta_from_boundary_bytes": rss_excess_from_boundary,
+                "batch_rss_excess_vs_planned_delta_from_min_bytes": rss_excess_from_min,
+                "reserve_covers_batch_heap_excess_from_min": heap_excess_from_min <= planned.reserve as i64,
+                "reserve_covers_batch_rss_excess_from_min": rss_excess_from_min <= planned.reserve as i64,
+            }));
+
+            prev_boundary_heap = obs.pub_heap_bytes;
+            prev_boundary_rss = obs.pub_rss_kib;
+        }
+
         let batch_step_counts: Vec<usize> = executed.ran.iter().map(Vec::len).collect();
         let has_joining_batch = batch_step_counts.iter().any(|&c| c > 1);
         let reserve_bytes = (u64::from(tight_mib) * MIB) * 2 / 100;
-        let end_accounted = running
-            .edge
-            .active()
-            .bundles
-            .bundles
-            .get("b")
-            .unwrap()
-            .memory_usage();
+        let end_state = running.edge.active();
+        let end_total_accounted =
+            Bundle::memory_of(end_state.bundles.bundles.values().map(|b| &**b));
+        let end_accounted = end_state.bundles.bundles.get("b").unwrap().memory_usage();
+        drop(end_state);
+
         let delta_live_heap = (peak_heap - start_heap).max(0) as u64;
         let delta_rss_bytes = peak_rss.saturating_sub(start_rss) * 1024;
-        let excess_live_heap_vs_plan = delta_live_heap as i64 - max_planned_batch_delta as i64;
-        let excess_rss_vs_plan = delta_rss_bytes as i64 - max_planned_batch_delta as i64;
+        // Aligned whole-activation comparison: both RSS/heap growth and planner peak start from
+        // activation start (`planned.start`).
+        let excess_live_heap_vs_activation_plan =
+            delta_live_heap as i64 - plan_peak_above_activation_start as i64;
+        let excess_rss_vs_activation_plan =
+            delta_rss_bytes as i64 - plan_peak_above_activation_start as i64;
 
         report_rows.push(json!({
             "case": case_name,
@@ -830,9 +1103,9 @@ async fn verify_layers_batches_and_reserve() {
             "plan_steady_bytes": planned.steady,
             "plan_reserve_bytes": planned.reserve,
             "batch_reserve_bytes": reserve_bytes,
-            "planned_batches": planned_batches_json,
             "max_planned_batch_delta_bytes": max_planned_batch_delta,
             "max_planned_batch_peak_bytes": max_planned_batch_peak,
+            "plan_peak_above_activation_start_bytes": plan_peak_above_activation_start,
             "max_planned_revert_peak_bytes": max_planned_revert_peak,
             "executed_outcome": executed.outcome,
             "executed_modes": executed.modes,
@@ -844,29 +1117,424 @@ async fn verify_layers_batches_and_reserve() {
             "max_layer_bytes_observed": max_layer_bytes,
             "max_transition_heads_observed": max_transition_heads,
             "witness_false_blocked_any_pub": any_witness_blocked,
-            "start_accounted_bytes": start_accounted,
-            "max_published_accounted_bytes": max_obs_bundle_mem,
-            "end_accounted_bytes": end_accounted,
+            "start_total_accounted_bytes": start_total_accounted,
+            "end_total_accounted_bytes": end_total_accounted,
+            "start_target_accounted_bytes": start_accounted,
+            "max_published_target_accounted_bytes": max_obs_bundle_mem,
+            "end_target_accounted_bytes": end_accounted,
             "start_live_heap_bytes": start_heap,
             "peak_live_heap_bytes": peak_heap,
             "delta_live_heap_bytes": delta_live_heap,
-            "excess_live_heap_vs_plan_bytes": excess_live_heap_vs_plan,
-            "reserve_covers_live_heap_excess": excess_live_heap_vs_plan <= planned.reserve as i64,
+            "excess_live_heap_vs_activation_plan_peak_bytes": excess_live_heap_vs_activation_plan,
+            "reserve_covers_activation_live_heap_excess": excess_live_heap_vs_activation_plan <= planned.reserve as i64,
             "start_rss_kib": start_rss,
             "peak_rss_kib": peak_rss,
             "delta_rss_bytes": delta_rss_bytes,
-            "excess_rss_vs_plan_bytes": excess_rss_vs_plan,
-            "reserve_covers_rss_excess": excess_rss_vs_plan <= planned.reserve as i64,
+            "excess_rss_vs_activation_plan_peak_bytes": excess_rss_vs_activation_plan,
+            "reserve_covers_activation_rss_excess": excess_rss_vs_activation_plan <= planned.reserve as i64,
+            "max_all_batch_heap_excess_from_min_bytes": max_all_batch_heap_excess_from_min,
+            "max_all_batch_rss_excess_from_min_bytes": max_all_batch_rss_excess_from_min,
+            "max_joining_batch_heap_excess_from_min_bytes": max_joining_heap_excess_from_min,
+            "max_joining_batch_rss_excess_from_min_bytes": max_joining_rss_excess_from_min,
+            "reserve_covers_joining_batch_heap_excess": max_joining_heap_excess_from_min.map(|v| v <= planned.reserve as i64),
+            "reserve_covers_joining_batch_rss_excess": max_joining_rss_excess_from_min.map(|v| v <= planned.reserve as i64),
+            "per_batch_observations": per_batch_json,
         }));
 
         running.shutdown().await;
+        core.with(|s| {
+            s.objects.clear();
+            s.by_id.clear();
+        });
     }
 
     println!(
         "HEAP_VERIFY_SUMMARY {}",
         json!({
             "measurement": "layer_batch_reserve_verification",
+            "machine": machine_meta(),
             "cases": report_rows,
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_revert_publications() {
+    let dir = feeds_dir();
+    let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());
+
+    let adguard: Vec<String> = std::fs::read_to_string(dir.join("adguard_filter.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let hagezi_old: Vec<String> = std::fs::read_to_string(dir.join("old.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let hagezi_new: Vec<String> = std::fs::read_to_string(dir.join("new.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let adguard_exc: Vec<String> = adguard
+        .iter()
+        .filter(|l| l.starts_with("@@"))
+        .cloned()
+        .collect();
+
+    let mut hg_adg_v1 = hagezi_old.clone();
+    hg_adg_v1.extend(adguard_exc.iter().cloned());
+    hg_adg_v1.push("||revert-witness-old.plan153.example^".to_owned());
+
+    let mut hg_adg_v2 = hagezi_new.clone();
+    hg_adg_v2.extend(adguard_exc.iter().cloned());
+    hg_adg_v2.push("@@||extra-allow-v2.plan153.example^".to_owned());
+    hg_adg_v2.push("||revert-witness-new.plan153.example^".to_owned());
+
+    let mut adg_v1 = adguard.clone();
+    adg_v1.push("||revert-witness-old.plan153.example^".to_owned());
+    let mut adg_v2 = adguard.clone();
+    adg_v2.push("@@||extra-allow-v2.plan153.example^".to_owned());
+    adg_v2.push("||revert-witness-new.plan153.example^".to_owned());
+    for k in 0..400u32 {
+        adg_v2.push(format!("||adg-delta-churn-{k:04}.plan153.example^"));
+    }
+
+    let tiering = |k: &str, _: Flags| {
+        if picket_bundle::hash::KeyHash::of(153, k.as_bytes()).low64() % 2 == 1 {
+            picket_rules::compile::Part::Cold
+        } else {
+            picket_rules::compile::Part::Hot
+        }
+    };
+    let part = Some(&tiering as PartOf<'_>);
+
+    let mut big_pool: CompanionPool = Vec::new();
+    let mut rows = Vec::new();
+    for (bundle_label, v1_lines, v2_lines, use_cold) in [
+        ("adguard_dns_filter", &adg_v1, &adg_v2, false),
+        ("hagezi_plus_adguard_exc", &hg_adg_v1, &hg_adg_v2, true),
+    ] {
+        let p_opt = if use_cold { part } else { None };
+        let b1 = build_with_psl("b", v1_lines, Some(&psl), p_opt, 16_384);
+        let mut b2_base = build_with_psl("b", v2_lines, Some(&psl), p_opt, 16_384);
+        picket_bundle::alloc::rehint(&mut b2_base.head, &|id| b2_base.blobs.get(id).cloned()).unwrap();
+        let refs_v2: Vec<&str> = v2_lines.iter().map(String::as_str).collect();
+        let (h2_delta, blobs2_delta, _, _) = incremental(
+            &b1.head,
+            &b1.blobs,
+            &b1.hot_keys,
+            &b1.cold_keys,
+            &refs_v2,
+            p_opt,
+            1,
+        );
+
+        for (mode_label, target_head, target_blobs, want_join) in [
+            ("delta_update", &h2_delta, &blobs2_delta, false),
+            ("base_replacement", &b2_base.head, &b2_base.blobs, true),
+        ] {
+            for fixed_budget in [None, Some(384u32)] {
+                let b_tag = fixed_budget.map_or_else(|| "tight".into(), |m| format!("{m}mib"));
+                let label = format!("{bundle_label}_{mode_label}_{b_tag}");
+                let (budget_mib, comps, plan) = tune_tight_scenario(
+                    &label,
+                    &b1,
+                    target_head,
+                    &mut big_pool,
+                    fixed_budget,
+                    use_cold,
+                    want_join,
+                );
+                let (fail_batch_idx, fail_shard_num, fail_blob) =
+                    pick_revert_fail_blob(&label, &plan, &b1.blobs, target_head);
+
+                let up = FakeUpstream::plain(|m, _| {
+                    Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+                })
+                .await;
+                let core = support::MockCore::start().await;
+                let tmp = tempfile::tempdir().unwrap();
+                let config = tmp.path().join("edge.json");
+                let data = tmp.path().join("data");
+                let run = tmp.path().join("run");
+                support::write_edge_json(&config, Some(&core), json!({}));
+
+                let id1 = publish(&core, &b1.head, &b1.blobs);
+                let id2 = publish(&core, target_head, target_blobs);
+                let mut comp_ids: Vec<(String, String)> = Vec::new();
+                for (cname, cb) in &comps {
+                    let cid = publish(&core, &cb.head, &cb.blobs);
+                    comp_ids.push((cname.clone(), cid));
+                }
+                let make_cfg = |head_id: &str| {
+                    let mut bundles = serde_json::Map::new();
+                    bundles.insert("b".into(), json!(head_id));
+                    let mut block_list = vec![json!("b")];
+                    for (cname, cid) in &comp_ids {
+                        bundles.insert(cname.clone(), json!(cid));
+                        block_list.push(json!(cname));
+                    }
+                    json!({
+                        "edge": {"id": "e-01", "name": "verify-rev", "platform": "debian"},
+                        "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+                        "default_profile": "default",
+                        "profiles": {"default": {"upstream_group": "g", "block": block_list, "block_response": {"type": "nxdomain", "ttl": 10}}},
+                        "upstreams": {"up1": plain_upstream(&up, "udp")},
+                        "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                        "bundles": Value::Object(bundles),
+                        "logging": {"spool_after_s": 1},
+                        "memory": {"bundle_budget_mib": budget_mib, "overlay_budget_mib": 16}
+                    })
+                };
+
+                let obs_active = Arc::new(AtomicBool::new(false));
+                let snaps = Arc::new(Mutex::new(Vec::new()));
+                let peaks = Arc::new(SharedPeaks::new(live_heap(), proc_rss_kib()));
+                let observer = Arc::new(WitnessObserver {
+                    bundle: "b".into(),
+                    witness_labels: vec![
+                        b"revert-witness-old".to_vec(),
+                        b"plan153".to_vec(),
+                        b"example".to_vec(),
+                    ],
+                    active: Arc::clone(&obs_active),
+                    peaks: Arc::clone(&peaks),
+                    snaps: Arc::clone(&snaps),
+                });
+
+                let mut t = Tuning {
+                    platform: Some(picket_edge::paths::HostPlatform::Debian),
+                    clock: Some(picket_edge::clock::Clock::fixed(true)),
+                    update_result: Some(data.join("no-update-result.json")),
+                    service: Some(false),
+                    firmware_file: data.join("no-such-version-file"),
+                    ..Default::default()
+                };
+                t.bundles.step_by_step = false;
+                t.bundles.observe = Some(observer);
+                t.firewall.socket = run.join("no-helper.sock");
+
+                let o1 = core.set_config(&make_cfg(&id1));
+                let running = service::start(
+                    Options {
+                        config: Some(config),
+                        data_dir: Some(data),
+                        runtime_dir: run,
+                    },
+                    t,
+                    |_| {},
+                )
+                .await
+                .unwrap();
+
+                assert!(
+                    support::wait_until(T, || {
+                        let a = running.edge.active();
+                        a.object_id.as_deref() == Some(o1.as_str())
+                            && a.versions
+                                .as_deref()
+                                .is_some_and(|v| v.not_loaded.is_empty())
+                    })
+                    .await,
+                    "{label}: v1 did not load"
+                );
+
+                // Remove planned later-batch shard blob to force mid-activation revert!
+                let fail_key = format!("blobs/{fail_blob}");
+                core.with(|s| {
+                    assert!(s.objects.remove(&fail_key).is_some(), "{label}: missing {fail_key}");
+                });
+
+                // Unconditional check: EVERY old blob (target + ALL companions) + old head!
+                let mut all_old_keys: BTreeSet<String> = b1
+                    .blobs
+                    .keys()
+                    .map(|k| format!("blobs/{k}"))
+                    .collect();
+                for (_, cb) in &comps {
+                    for k in cb.blobs.keys() {
+                        all_old_keys.insert(format!("blobs/{k}"));
+                    }
+                }
+                all_old_keys.insert(format!("bundles/b/heads/{id1}.json"));
+
+                let gets_before: BTreeMap<String, u32> = core.with(|s| {
+                    s.object_gets
+                        .iter()
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect()
+                });
+
+                obs_active.store(true, Ordering::SeqCst);
+                let o2 = core.set_config(&make_cfg(&id2));
+                core.changed(&o2);
+                assert!(
+                    support::wait_until(T, || {
+                        let c = running.edge.bundles.counts();
+                        c.reverts.completed >= 1
+                            && matches!(
+                                running.edge.convergence.load().activation.as_ref().map(|a| a.state),
+                                Some(
+                                    picket_api::session::ActivationState::Blocked
+                                        | picket_api::session::ActivationState::Retrying
+                                )
+                            )
+                    })
+                    .await,
+                    "{label}: revert did not complete; conv={:?} counts={:?}",
+                    running.edge.convergence.load(),
+                    running.edge.bundles.counts()
+                );
+                obs_active.store(false, Ordering::SeqCst);
+
+                let executed = running.edge.bundles.executed();
+                let forward_batches: Vec<&Vec<String>> = executed
+                    .ran
+                    .iter()
+                    .filter(|steps| !steps.iter().any(|s| s.starts_with("revert ")))
+                    .collect();
+                let revert_batches: Vec<&Vec<String>> = executed
+                    .ran
+                    .iter()
+                    .filter(|steps| steps.iter().any(|s| s.starts_with("revert ")))
+                    .collect();
+                assert!(
+                    forward_batches.len() >= 2,
+                    "{label}: expected >= 2 forward batches published before 404, got {:?}",
+                    executed.ran
+                );
+                assert!(
+                    !revert_batches.is_empty(),
+                    "{label}: expected >= 1 revert publication, got {:?}",
+                    executed.ran
+                );
+
+                // Verify unconditional ZERO fetches of ANY old blob or head!
+                let (old_fetches, old_detail, fail_404_gets, new_200_distinct, new_200_total) =
+                    core.with(|s| {
+                        let mut old_f = 0u32;
+                        let mut detail = Vec::new();
+                        for k in &all_old_keys {
+                            let d = s
+                                .object_gets
+                                .get(k)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(gets_before.get(k).copied().unwrap_or(0));
+                            if d > 0 {
+                                old_f += d;
+                                detail.push((k.clone(), d));
+                            }
+                        }
+                        let f404 = s
+                            .object_gets
+                            .get(&fail_key)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_sub(gets_before.get(&fail_key).copied().unwrap_or(0));
+                        let mut n200_d = 0u32;
+                        let mut n200_t = 0u32;
+                        for k in target_blobs.keys() {
+                            if b1.blobs.contains_key(k) || k == &fail_blob {
+                                continue;
+                            }
+                            let key = format!("blobs/{k}");
+                            let d = s
+                                .object_gets
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(gets_before.get(&key).copied().unwrap_or(0));
+                            if d > 0 {
+                                n200_d += 1;
+                                n200_t += d;
+                            }
+                        }
+                        (old_f, detail, f404, n200_d, n200_t)
+                    });
+                assert_eq!(
+                    old_fetches, 0,
+                    "{label}: unconditional old-object fetch check FAILED! detail={old_detail:?}"
+                );
+                assert!(fail_404_gets >= 1, "{label}: expected fail_blob 404 request");
+
+                // Confirm original v1 witness policy restored in active state!
+                let active_after = running.edge.active();
+                let b_after = active_after.bundles.bundles.get("b").unwrap();
+                let ctx = picket_rules::QueryCtx {
+                    qtype: 1,
+                    ..Default::default()
+                };
+                let check_dom = |dom: &str| {
+                    let labels: Vec<&[u8]> = dom.split('.').map(str::as_bytes).collect();
+                    let out = match active_after.bundles.pages.as_deref() {
+                        Some(reader) => b_after.lookup_labels_full(&labels, &ctx, reader),
+                        None => b_after.lookup_labels(&labels, &ctx),
+                    };
+                    matches!(out.outcome, picket_rules::matcher::Outcome::Block)
+                };
+                assert!(check_dom("revert-witness-old.plan153.example"), "{label}: old witness not restored!");
+                assert!(!check_dom("revert-witness-new.plan153.example"), "{label}: new witness leaked after revert!");
+                drop(active_after);
+
+                let planned_batches_json: Vec<Value> = plan
+                    .batches
+                    .iter()
+                    .enumerate()
+                    .map(|(bi, b)| {
+                        json!({
+                            "batch_index": bi,
+                            "steps": b.steps.len(),
+                            "start": b.start,
+                            "peak": b.peak,
+                            "peak_minus_start": b.peak.saturating_sub(b.start),
+                            "peak_minus_plan_start": b.peak.saturating_sub(plan.start),
+                            "revert_peak": b.revert_peak,
+                            "end": b.end,
+                        })
+                    })
+                    .collect();
+
+                rows.push(json!({
+                    "case": label,
+                    "bundle": bundle_label,
+                    "mode": mode_label,
+                    "budget_mib": budget_mib,
+                    "plan_start_bytes": plan.start,
+                    "plan_reserve_bytes": plan.reserve,
+                    "planned_batches": planned_batches_json,
+                    "fail_batch_index": fail_batch_idx,
+                    "fail_shard_num": fail_shard_num,
+                    "executed_ran": executed.ran,
+                    "forward_batches_published": forward_batches.len(),
+                    "revert_batches_published": revert_batches.len(),
+                    "publications_observed": snaps.lock().unwrap().len(),
+                    "unconditional_old_object_fetches": old_fetches,
+                    "failed_blob_404_gets": fail_404_gets,
+                    "target_new_blobs_200_distinct": new_200_distinct,
+                    "target_new_blobs_200_total_gets": new_200_total,
+                    "reverts_completed": running.edge.bundles.counts().reverts.completed,
+                    "reverting_ms": running.edge.bundles.counts().reverts.reverting_ms,
+                }));
+
+                running.shutdown().await;
+                core.with(|s| {
+                    s.objects.clear();
+                    s.by_id.clear();
+                });
+            }
+        }
+    }
+
+    println!(
+        "REVERT_VERIFY_SUMMARY {}",
+        json!({
+            "measurement": "revert_publications_verification",
+            "machine": machine_meta(),
+            "cases": rows,
         })
     );
 }

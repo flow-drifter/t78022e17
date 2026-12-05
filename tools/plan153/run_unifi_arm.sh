@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Standalone ARM64 gateway runner for #29 / Plan 153 §7 measurements.
-# Expects cross-compiled aarch64 binaries and verified feeds already staged in <work_dir>.
+# Expects cross-compiled aarch64 binaries (with clean non-testkit production picket-edge-prod)
+# and verified feeds already staged in <work_dir>.
 set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
@@ -9,22 +10,40 @@ block_dev=${3:-nvme0n1}
 
 export PLAN153_FEEDS="$work_dir/feeds"
 export PLAN153_PSL="$work_dir/public_suffix_list.dat"
-export PLAN153_EDGE_BIN="$work_dir/bin/picket-edge"
+export PLAN153_EDGE_BIN="$work_dir/bin/picket-edge-prod"
 export PLAN153_SSD_DIR="$work_dir/edge_ssd"
-export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
+export PLAN153_REPEATS="${PLAN153_REPEATS:-3}"
 export PLAN153_SKIP_COMPANIONS=1
+
+EDGE_PROD_SHA256=$(sha256sum "$PLAN153_EDGE_BIN" | awk '{print $1}')
+export PLAN153_EDGE_SHA256="$EDGE_PROD_SHA256"
+export PLAN153_EDGE_FEATURES="default_none_verified_no_testkit"
 
 mkdir -p "$PLAN153_SSD_DIR" "$work_dir/probe_ssd" "$work_dir/compaction_ssd"
 
+# Collect sanitized machine & storage metadata (no hostnames, no volume UUIDs).
+mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
+mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
+nvme_model=$(tr -s ' ' < "/sys/block/$block_dev/device/model" 2>/dev/null | sed 's/^ //;s/ $//' || echo unknown)
+nvme_size_gib=$(awk '{printf "%.1f", $1 * 512 / 1073741824}' "/sys/block/$block_dev/size" 2>/dev/null || echo unknown)
+nvme_logical_bs=$(cat "/sys/block/$block_dev/queue/logical_block_size" 2>/dev/null || echo unknown)
+
 {
   echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "uname=$(uname -a)"
-  lscpu 2>/dev/null || true
-  free -m || true
-  df -h "$work_dir" || true
+  echo "product_sha=${PLAN153_PRODUCT_SHA:-unknown}"
+  echo "uname=$(uname -s -r -m -o)"
+  echo "edge_prod_sha256=$EDGE_PROD_SHA256"
+  echo "edge_prod_features=$PLAN153_EDGE_FEATURES"
+  echo "storage_block_dev=/dev/$block_dev"
+  echo "storage_mount_source=$mount_src"
+  echo "storage_mount_fstype=$mount_fstype"
+  echo "storage_nvme_model=$nvme_model"
+  echo "storage_nvme_size_gib=$nvme_size_gib"
+  echo "storage_logical_block_size=$nvme_logical_bs"
   echo "cpu0_governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
   echo "cpu0_freq_khz=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo unknown)"
-  lsblk -o NAME,SIZE,TYPE,MODEL,MOUNTPOINT 2>/dev/null || true
+  lscpu 2>/dev/null || true
+  free -m || true
   nvme smart-log "/dev/$block_dev" 2>/dev/null || true
 } | tee "$out_dir/machine_arm.txt"
 

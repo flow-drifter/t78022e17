@@ -161,7 +161,7 @@ fn cpu_freq_and_thermals() -> Json {
 
 fn machine_meta() -> Json {
     let uname = Command::new("uname")
-        .arg("-a")
+        .args(["-s", "-r", "-m", "-o"])
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
@@ -1234,6 +1234,7 @@ fn parse_iso_days(iso: &str) -> i64 {
 struct SimShard {
     overlay_entries: u64,
     overlay_key_bytes: u64,
+    touched_keys: std::collections::HashSet<Vec<u8>>,
     deltas: u64,
     created_at_s: i64,
 }
@@ -1286,7 +1287,18 @@ fn compaction_ssd_cmd(args: &[String]) {
         };
         get("SwapTotal:").saturating_sub(get("SwapFree:"))
     };
+    let vmstat_swap = || -> (u64, u64) {
+        let s = fs::read_to_string("/proc/vmstat").unwrap_or_default();
+        let get = |k: &str| {
+            s.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        (get("pswpin "), get("pswpout "))
+    };
     let swap_before_kib = swap_used_kib();
+    let (pswpin_before, pswpout_before) = vmstat_swap();
 
     let manifest: Json = serde_json::from_slice(&fs::read(history_json).unwrap()).unwrap();
     let commits = manifest["commits"].as_array().unwrap();
@@ -1473,17 +1485,21 @@ fn compaction_ssd_cmd(args: &[String]) {
             let d = &diffs[step - 1];
             let mut h_ops: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
             let mut c_ops: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+            let mut h_keys: BTreeMap<u32, Vec<&[u8]>> = BTreeMap::new();
+            let mut c_keys: BTreeMap<u32, Vec<&[u8]>> = BTreeMap::new();
             for k in d.hot_added.iter().chain(d.hot_removed.iter()) {
                 let s = dir_shard_of(&hot_dir, seed, k);
                 let e = h_ops.entry(s).or_default();
                 e.0 += 1;
                 e.1 += k.len() as u64;
+                h_keys.entry(s).or_default().push(k.as_slice());
             }
             for k in d.cold_added.iter().chain(d.cold_removed.iter()) {
                 let s = dir_shard_of(&cold_dir, seed, k);
                 let e = c_ops.entry(s).or_default();
                 e.0 += 1;
                 e.1 += k.len() as u64;
+                c_keys.entry(s).or_default().push(k.as_slice());
             }
 
             let mut hot_deltas = BTreeSet::new();
@@ -1589,19 +1605,33 @@ fn compaction_ssd_cmd(args: &[String]) {
                 cold_rebuilt_shard_steps.push((step, *sh));
                 cold_rebuilds_full.push((step, *sh, cold_dir.clone()));
             }
+            // Carry forward DISTINCT keys touched since the base was built (matching production
+            // `apps/picket-core/src/compiler/assemble.rs:1431-1445`, where preflight above used
+            // the step's op count as an upper bound and persisted `live.entries()` / `live.key_bytes()`).
             for sh in &hot_deltas {
                 let r = hot_rows.entry(*sh).or_default();
-                let (o, kb) = h_ops.get(sh).copied().unwrap_or((0, 0));
-                r.overlay_entries += o;
-                r.overlay_key_bytes += kb;
+                if let Some(ks) = h_keys.get(sh) {
+                    for &k in ks {
+                        if r.touched_keys.insert(k.to_vec()) {
+                            r.overlay_entries += 1;
+                            r.overlay_key_bytes += k.len() as u64;
+                        }
+                    }
+                }
                 r.deltas += 1;
                 total_hot_deltas += 1;
             }
             for sh in &cold_deltas {
                 let r = cold_rows.entry(*sh).or_default();
-                let (o, kb) = c_ops.get(sh).copied().unwrap_or((0, 0));
-                r.overlay_entries += o;
-                r.overlay_key_bytes += kb;
+                let (o, _) = c_ops.get(sh).copied().unwrap_or((0, 0));
+                if let Some(ks) = c_keys.get(sh) {
+                    for &k in ks {
+                        if r.touched_keys.insert(k.to_vec()) {
+                            r.overlay_entries += 1;
+                            r.overlay_key_bytes += k.len() as u64;
+                        }
+                    }
+                }
                 r.deltas += 1;
                 total_cold_deltas += 1;
                 cold_delta_ops_written += o;
@@ -1620,6 +1650,8 @@ fn compaction_ssd_cmd(args: &[String]) {
                 "mode": if exact { "exact_overlay" } else { "legacy_slot_only" },
                 "overlay_budget_mib": budget_mib,
                 "bundle_copies": bundle_copies,
+                "synchronized_copies_sensitivity_model": bundle_copies > 1,
+                "carry_forward_accounting": "distinct_touched_keys_since_base_matching_assemble_rs_1431",
                 "revisions": metas.len(),
                 "hot_shards_end": hot_dir.entries().len(),
                 "cold_shards_end": cold_dir.entries().len(),
@@ -1986,12 +2018,15 @@ fn compaction_ssd_cmd(args: &[String]) {
     }
 
     let swap_after_kib = swap_used_kib();
+    let (pswpin_after, pswpout_after) = vmstat_swap();
     let out = json!({
         "measurement": "compaction_and_ssd_writes",
         "machine": machine_meta(),
         "swap_used_before_kib": swap_before_kib,
         "swap_used_after_kib": swap_after_kib,
-        "swap_delta_kib": swap_after_kib.saturating_sub(swap_before_kib),
+        "swap_used_signed_delta_kib": swap_after_kib as i64 - swap_before_kib as i64,
+        "vmstat_pswpin_delta": pswpin_after.saturating_sub(pswpin_before),
+        "vmstat_pswpout_delta": pswpout_after.saturating_sub(pswpout_before),
         "history": {
             "revisions": metas.len(),
             "first_sha": metas.first().unwrap().sha,
@@ -2151,13 +2186,35 @@ fn encode_binary_range_delta(h: &DeltaHeader, ops: &[RangeOp], width: usize) -> 
     (enc.finish().unwrap(), raw_len)
 }
 
+struct CountingReader<R> {
+    inner: R,
+    read: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
 fn decode_binary_range_delta(
     gz: &[u8],
     width: usize,
     listed_ref: Option<&DeltaRef>,
     allowance: Option<&Allowance>,
 ) -> RangeDelta {
-    let mut reader = std::io::BufReader::new(GzDecoder::new(gz));
+    // Match production `crates/picket-bundle/src/delta.rs:309`: use `flate2::bufread::GzDecoder`
+    // directly over the existing input slice (zero extra 32 KiB input buffer) with identical raw
+    // byte limit, trailing-bytes, and Allowance enforcement.
+    let raw_limit = listed_ref.map_or(u64::MAX / 2, |r| r.raw);
+    let dec = flate2::bufread::GzDecoder::new(gz);
+    let counted = CountingReader {
+        inner: dec.take(raw_limit.saturating_add(1)),
+        read: 0,
+    };
+    let mut reader = std::io::BufReader::new(counted);
     let mut meta = Vec::new();
     reader.read_until(b'\n', &mut meta).unwrap();
     let header: DeltaHeader = serde_json::from_slice(&meta).unwrap();
@@ -2169,9 +2226,10 @@ fn decode_binary_range_delta(
         assert_eq!(header.seq, r.seq);
         assert_eq!(n, r.ops);
     }
-    if let Some(a) = allowance {
-        let _hold = a.hold(range_ops_bytes(u64::from(n)), "binary range ops").unwrap();
-    }
+    let _hold = allowance.map(|a| {
+        a.hold(range_ops_bytes(u64::from(n)), "binary range ops")
+            .unwrap()
+    });
     let bounds = header.ip_shard.unwrap().bounds();
     let mut ops = Vec::with_capacity(n as usize);
     for _ in 0..n {
@@ -2196,6 +2254,14 @@ fn decode_binary_range_delta(
         ops.push(op);
     }
     assert!(reader.fill_buf().unwrap().is_empty());
+    let counted = reader.into_inner();
+    if let Some(r) = listed_ref {
+        assert_eq!(counted.read, r.raw, "binary raw length mismatch");
+    }
+    assert!(
+        counted.inner.into_inner().into_inner().is_empty(),
+        "trailing compressed bytes after binary gzip stream"
+    );
     RangeDelta { header, ops }
 }
 
@@ -2367,7 +2433,34 @@ fn ip_deltas_cmd(args: &[String]) {
                 out = Some(f());
             });
             assert_eq!(out.as_ref().unwrap(), &expected, "{name} {lbl} parity mismatch");
-            allocs.push((lbl, c.bytes_max, c.count_total));
+            // Also measure max single-shard peak live heap (edge loads one IP shard step at a time).
+            let mut max_shard_peak = 0u64;
+            let mut max_shard_allocs = 0u64;
+            for (sidx, exp_shard) in expected.iter().enumerate() {
+                let mut single = None;
+                let sc = allocation_counter::measure(|| {
+                    single = Some(match lbl {
+                        "json_unlisted" => read_range_delta(&json_blobs[sidx].0).unwrap(),
+                        "json_production_listed" => {
+                            let al = Allowance::new(64 << 20);
+                            let (gz, r) = &json_blobs[sidx];
+                            let d = read_range_input(DeltaInput::listed(gz, r).within(al.remaining()))
+                                .unwrap();
+                            let _h = al.hold(range_ops_bytes(d.ops.capacity() as u64), "ops").unwrap();
+                            d
+                        }
+                        _ => {
+                            let al = Allowance::new(64 << 20);
+                            let (gz, r) = &bin_blobs[sidx];
+                            decode_binary_range_delta(gz, *width, Some(r), Some(&al))
+                        }
+                    });
+                });
+                assert_eq!(single.as_ref().unwrap(), exp_shard);
+                max_shard_peak = max_shard_peak.max(sc.bytes_max);
+                max_shard_allocs = max_shard_allocs.max(sc.count_total);
+            }
+            allocs.push((lbl, c.bytes_max, c.count_total, max_shard_peak, max_shard_allocs));
         }
 
         let mut times: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -2401,21 +2494,27 @@ fn ip_deltas_cmd(args: &[String]) {
                     "encoding": allocs[0].0,
                     "wire_bytes": json_wire,
                     "peak_live_bytes": allocs[0].1,
+                    "per_shard_max_peak_live_bytes": allocs[0].3,
                     "allocations": allocs[0].2,
+                    "per_shard_max_allocations": allocs[0].4,
                     "decode_ms": median_range(&times[0]),
                 },
                 {
                     "encoding": allocs[1].0,
                     "wire_bytes": json_wire,
                     "peak_live_bytes": allocs[1].1,
+                    "per_shard_max_peak_live_bytes": allocs[1].3,
                     "allocations": allocs[1].2,
+                    "per_shard_max_allocations": allocs[1].4,
                     "decode_ms": median_range(&times[1]),
                 },
                 {
                     "encoding": allocs[2].0,
                     "wire_bytes": bin_wire,
                     "peak_live_bytes": allocs[2].1,
+                    "per_shard_max_peak_live_bytes": allocs[2].3,
                     "allocations": allocs[2].2,
+                    "per_shard_max_allocations": allocs[2].4,
                     "decode_ms": median_range(&times[2]),
                 },
             ]
@@ -2435,25 +2534,33 @@ fn ip_deltas_cmd(args: &[String]) {
 // Subcommand 4: rich-rules (Item 5 & Item 6 overrides.bin stats)
 // ============================================================================
 
-/// Deterministic 10k-rule custom list with realistic modifiers.
-/// `with_entities`: when true, includes 8 PSL wildcard `$denyallow` entities (`google.*`, etc.);
-/// when false, uses plain domain names in `$denyallow` to isolate non-entity `RichRule` overhead.
-fn build_custom_10k_rich_rules(with_entities: bool) -> Vec<String> {
+/// Deterministic 10k-rule custom list with realistic modifiers using RFC 5737 documentation IPs
+/// and valid per-token `$client='a'|'b'` syntax (`crates/picket-rules/src/modifiers.rs:189`).
+/// - `with_entities`: includes 8 PSL wildcard `$denyallow` entities (`google.*`, etc.).
+/// - `unique_denyallow`: when false (representative shared-rule list), `$denyallow` exceptions
+///   reuse a bounded pool so `RichBuilder` deduplication works as designed; when true (high-
+///   cardinality stress list), each rule carries a distinct `$denyallow` name.
+fn build_custom_10k_rich_rules(with_entities: bool, unique_denyallow: bool) -> Vec<String> {
     let entities = ["google.*", "amazon.*", "facebook.*", "apple.*", "microsoft.*", "cloudflare.*", "akamai.*", "fastly.*"];
     let plain_da = ["google.com", "amazon.com", "facebook.com", "apple.com", "microsoft.com", "cloudflare.com", "akamai.net", "fastly.net"];
-    let clients = ["192.168.1.10", "192.168.1.20", "10.0.0.0/24", "laptop-a", "tv-living"];
+    let clients = ["192.0.2.10", "198.51.100.20", "203.0.113.0/24", "laptop-a", "tv-living"];
     let ctags = ["device_tv", "os_android", "user_child", "os_ios", "device_gameconsole"];
     let qtypes = ["A|AAAA", "HTTPS|SVCB", "A", "AAAA", "TXT", "MX"];
     let mut rules = Vec::with_capacity(10_000);
     for i in 0..10_000usize {
         let dom = format!("svc{i:05}.modtest{}.example", i % 97);
         let da_list = if with_entities { &entities } else { &plain_da };
+        let ok_id = if unique_denyallow { i } else { i % 31 };
         let line = match i % 10 {
             0 => format!("||{dom}^$dnstype={}", qtypes[i % qtypes.len()]),
-            1 => format!("||{dom}^$client='{}|{}'", clients[i % clients.len()], clients[(i + 1) % clients.len()]),
+            1 => format!(
+                "||{dom}^$client='{}'|'{}'",
+                clients[i % clients.len()],
+                clients[(i + 1) % clients.len()]
+            ),
             2 => format!("||{dom}^$ctag={}", ctags[i % ctags.len()]),
             3 => format!(
-                "||{dom}^$denyallow=ok{i}.example|{}|safe{}.example",
+                "||{dom}^$denyallow=ok{ok_id}.example|{}|safe{}.example",
                 da_list[i % da_list.len()],
                 i % 31
             ),
@@ -2472,7 +2579,7 @@ fn build_custom_10k_rich_rules(with_entities: bool) -> Vec<String> {
             7 => format!("||{dom}^$dnsrewrite=NOERROR;A;192.0.2.{}", (i % 250) + 1),
             8 => format!("192.0.2.{} map{i:05}.local.example", (i % 250) + 1),
             _ => format!(
-                "||{dom}^$denyallow={}|ok{i}.net,ctag={},dnstype=A|AAAA",
+                "||{dom}^$denyallow={}|ok{ok_id}.net,ctag={},dnstype=A|AAAA",
                 da_list[(i + 3) % da_list.len()],
                 ctags[(i + 2) % ctags.len()]
             ),
@@ -2502,8 +2609,10 @@ fn rich_rules_cmd(args: &[String]) {
     let psl = PublicSuffixList::parse(&psl_text);
     let adguard_text = fs::read_to_string(adguard_path).unwrap();
     let adguard_lines: Vec<String> = adguard_text.lines().map(str::to_owned).collect();
-    let custom_lines = build_custom_10k_rich_rules(true);
-    let custom_no_ent_lines = build_custom_10k_rich_rules(false);
+    let custom_shared_ent = build_custom_10k_rich_rules(true, false);
+    let custom_shared_noent = build_custom_10k_rich_rules(false, false);
+    let custom_unique_ent = build_custom_10k_rich_rules(true, true);
+    let custom_unique_noent = build_custom_10k_rich_rules(false, true);
     let hagezi_text = fs::read_to_string(old_hagezi_path).unwrap();
     let hagezi_lines: Vec<String> = hagezi_text.lines().map(str::to_owned).collect();
 
@@ -2517,7 +2626,7 @@ fn rich_rules_cmd(args: &[String]) {
     hagezi_plus_adguard_exc.extend(adguard_exceptions.iter().cloned());
 
     let mut hagezi_plus_custom10k = hagezi_lines.clone();
-    hagezi_plus_custom10k.extend(custom_lines.iter().cloned());
+    hagezi_plus_custom10k.extend(custom_shared_ent.iter().cloned());
 
     let hz = clk_tck();
     let mut rich_results = Vec::new();
@@ -2525,8 +2634,10 @@ fn rich_rules_cmd(args: &[String]) {
 
     for (name, lines, measure_rich_parse) in [
         ("adguard_dns_filter", &adguard_lines, true),
-        ("custom_10k_modifiers_with_psl_entities", &custom_lines, true),
-        ("custom_10k_modifiers_no_entities", &custom_no_ent_lines, true),
+        ("custom_10k_shared_with_psl_entities", &custom_shared_ent, true),
+        ("custom_10k_shared_no_entities", &custom_shared_noent, true),
+        ("custom_10k_unique_da_with_psl_entities", &custom_unique_ent, true),
+        ("custom_10k_unique_da_no_entities", &custom_unique_noent, true),
         ("hagezi_ultimate_plus_adguard_exc", &hagezi_plus_adguard_exc, false),
         ("hagezi_ultimate_plus_custom_10k", &hagezi_plus_custom10k, false),
     ] {

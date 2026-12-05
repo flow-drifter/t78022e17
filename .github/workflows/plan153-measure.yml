@@ -57,6 +57,7 @@ jobs:
             /tmp/plan153-out/compaction_ssd_x86.json
             /tmp/plan153-out/rich_activation_cpu.log
             /tmp/plan153-out/heap_verify.log
+            /tmp/plan153-out/revert_verify.log
             /tmp/plan153-out/live_window.log
             /tmp/plan153-out/overrides_revert.log
             /tmp/plan153-out/activations_counts.log
