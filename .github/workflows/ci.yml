@@ -387,13 +387,17 @@ jobs:
       - &cancel-run
         name: Cancel the rest of the run (PR fail-fast)
         if: failure() && github.event_name == 'pull_request'
+        # Not the job's default directory, which a failed checkout may not have created.
+        working-directory: ${{ runner.temp }}
         env:
           GH_TOKEN: ${{ github.token }}
           CANCEL_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel
         run: |
-          echo '::error title=PR fail-fast::This job failed and cancelled the rest of the run, so it shows as cancelled.'
-          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$CANCEL_URL" ||
-            echo '::warning title=PR fail-fast::Could not cancel the run (a fork PR has a read-only token).'
+          if curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$CANCEL_URL"; then
+            echo '::error title=PR fail-fast::This job failed and cancelled the rest of the run, so it shows as cancelled.'
+          else
+            echo '::warning title=PR fail-fast::Could not cancel the run, so its other jobs keep running (a fork PR has a read-only token).'
+          fi
 
   rust:
     name: ${{ needs.changes.outputs.full == 'true' && 'Rust (x86_64)' || 'Rust formatting' }}
