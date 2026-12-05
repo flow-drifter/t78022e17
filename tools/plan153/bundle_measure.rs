@@ -2168,13 +2168,13 @@ fn ip_deltas_cmd(args: &[String]) {
     let mut cases: Vec<(String, Vec<(DeltaHeader, Vec<RangeOp>)>)> = Vec::new();
 
     // 1. Historical gate.rs control (4,100 deterministic IPv4 and IPv6 ranges)
-    for (name, shard, width) in [
-        ("control_gate_v4_4100", IpShardId::V4(10), 4usize),
-        ("control_gate_v6_4100", IpShardId::V6, 16usize),
+    for (name, shard) in [
+        ("control_gate_v4_4100", IpShardId::V4(10)),
+        ("control_gate_v6_4100", IpShardId::V6),
     ] {
         let mut ops = Vec::with_capacity(4100);
         let mut state = 17u64;
-        let mut first = if width == 4 {
+        let mut first = if matches!(shard, IpShardId::V4(_)) {
             0x0a00_0000u128
         } else {
             0x2001_0db8u128 << 96
@@ -2265,10 +2265,11 @@ fn ip_deltas_cmd(args: &[String]) {
         let json_wire: usize = json_blobs.iter().map(|(b, _)| b.len()).sum();
         let bin_wire: usize = bin_blobs.iter().map(|(b, _)| b.len()).sum();
 
-        // Measure 3 decoders:
-        // 1) json_unlisted (`read_range_delta`, historical gate.rs path)
-        // 2) json_production_listed (`read_range_input` with DeltaRef + Allowance, reader.rs:939)
-        // 3) binary_production_listed (fixed-width binary with DeltaRef + Allowance)
+        // Three decoders. The JSON lines are the codec #69 retired, kept in `delta::candidate`:
+        // 1) json_unlisted: `candidate::read_range_delta`, with no `DeltaRef` to bound it;
+        // 2) json_production_listed: `candidate::read_range_input` with a `DeltaRef` and an
+        //    `Allowance`, the way the edge reads a delta (`reader.rs`, `IpShard::stage_chain`);
+        // 3) binary_production_listed: the shipped codec 2 through that same production path.
         let decode_json_unlisted = || -> Vec<RangeDelta> {
             json_blobs
                 .iter()

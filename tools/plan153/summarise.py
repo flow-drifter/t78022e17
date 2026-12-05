@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Every figure section7.md quotes, computed from the raw campaign output under results/.
+
+    python3 tools/plan153/summarise.py tools/plan153/results/2026-12-05-{x86,arm64} \
+        > tools/plan153/results/summary.md
+
+The write-up's tables are this script's output, so a figure there that disagrees with a file
+here is a bug in one of the two, not a transcription. Times are median [min-max]; counts are as
+the run wrote them. Standard library only.
+"""
+
+import json
+import statistics
+import sys
+from pathlib import Path
+
+
+def mr(values, fmt="{:.0f}"):
+    """median [min-max] of `values`."""
+    v = [x for x in values if x is not None]
+    if not v:
+        return "-"
+    f = fmt.format
+    return f"{f(statistics.median(v))} [{f(min(v))}-{f(max(v))}]"
+
+
+def tagged(path, tag):
+    """The JSON object a log line `TAG {...}` carries (the summaries span one line)."""
+    text = path.read_text()
+    start = text.index(tag + " {") + len(tag) + 1
+    obj, _ = json.JSONDecoder().raw_decode(text[start:])
+    return obj
+
+
+def rows(path, tag):
+    """Every JSON object a log carries after `TAG `, one per line."""
+    out = []
+    for line in path.read_text().splitlines():
+        if tag + " " in line:
+            obj, _ = json.JSONDecoder().raw_decode(line.split(tag + " ", 1)[1])
+            out.append(obj)
+    return out
+
+
+def table(head, body):
+    print("| " + " | ".join(head) + " |")
+    print("|" + "|".join("---" for _ in head) + "|")
+    for r in body:
+        print("| " + " | ".join(str(c) for c in r) + " |")
+    print()
+
+
+def item1(d):
+    live = rows(d / "live_window.log", "LIVE_ROW")
+    by = {}
+    for r in live:
+        by.setdefault(r["variant"], []).append(r)
+    # The control each update variant is matched with: same budget and companions, no update.
+    control = {
+        "delta_fast_384": "no_update_384",
+        "delta_layered_tight": "no_update_tight",
+        "base_layered_tight": "no_update_tight",
+        "delta_layered_128_companions": "no_update_128_companions",
+        "delta_layered_384_companions": "no_update_384_companions",
+    }
+
+    def rate(v):
+        # CPU a millisecond while serving the offered load alone (the control's window).
+        rs = by[v]
+        return statistics.median(r["window_sched_cpu_ms"] / r["update_ms"] for r in rs)
+
+    print("#### Item 1 - the live window, by variant\n")
+    body = []
+    for v, rs in by.items():
+        net = "-"
+        if v in control:
+            ctrl = rate(control[v])
+            net = mr([r["window_sched_cpu_ms"] - ctrl * r["update_ms"] for r in rs], "{:.1f}")
+        body.append([
+            f"`{v}`",
+            len(rs),
+            mr([r["peak_rss_kib"] for r in rs]),
+            mr([r["delta_rss_kib"] for r in rs]),
+            mr([r["update_ms"] for r in rs]),
+            mr([r["window_samples"] for r in rs]),
+            mr([r["window_p99_us"] for r in rs]),
+            mr([r["all_dns_p99_us"] for r in rs]),
+            mr([r["sender_lag_p99_us"] for r in rs]),
+            mr([r["window_sched_cpu_ms"] for r in rs], "{:.1f}"),
+            net,
+            sum(1 for r in rs if r["contended_gt_025_cores"]),
+        ])
+    table(["variant", "n", "peak RSS KiB", "RSS over window start KiB", "window ms", "window samples",
+           "window p99 us", "whole-run p99 us", "sender lag p99 us", "window CPU ms (sched)",
+           "net activation CPU ms", "contended reps"], body)
+
+    print("#### Item 1 - BATCH_RESERVE against RSS, live window\n")
+    body = []
+    for v, rs in by.items():
+        rep = [r for r in rs if r["reserve_covers_activation_rss_excess"] is not None]
+        if not rep:
+            continue
+        short = [r for r in rep if r["reserve_covers_activation_rss_excess"] is False]
+        body.append([
+            f"`{v}`", f"{len(short)} of {len(rep)}", mr([r["batch_reserve_bytes"] for r in rep]),
+            mr([r["excess_rss_vs_activation_plan_peak_bytes"] for r in rep]),
+        ])
+    table(["variant", "reps short of it", "reserve B", "RSS over the plan's peak B"], body)
+
+    heap = tagged(d / "heap_verify.log", "HEAP_VERIFY_SUMMARY")
+    print("#### Item 1 - BATCH_RESERVE in process (heap_verify)\n")
+    table(["case", "reserve B", "RSS over plan peak B", "covers RSS", "live heap over plan peak B",
+           "covers live heap", "batches"], [
+        [f"`{c['case']}`", c["batch_reserve_bytes"], c["excess_rss_vs_activation_plan_peak_bytes"],
+         c["reserve_covers_activation_rss_excess"], c["excess_live_heap_vs_activation_plan_peak_bytes"],
+         c["reserve_covers_activation_live_heap_excess"], c["batches_count"]]
+        for c in heap["cases"]
+    ])
+
+
+def item2(d):
+    c = json.load(open(d / "compaction_ssd_x86.json"))
+    h = c["history"]
+    print(f"#### Item 2 - compaction over {h['revisions']} revisions, {h['span_days']:.1f} days\n")
+    table(["mode", "overlay MiB", "bundles", "compactions", "hot rebuilds", "cold rebuilds",
+           "split/merge rebuilds", "peak overlay B"], [
+        [s["mode"], s["overlay_budget_mib"], s["bundle_copies"], s["budget_compaction_events"],
+         s["budget_rebuilds_hot"], s["budget_rebuilds_cold"],
+         s["split_merge_rebuilds_hot"] + s["split_merge_rebuilds_cold"], s["peak_overlay_bytes"]]
+        for s in c["simulations"]
+    ])
+    print("#### Item 2 - writes under churn (one run each)\n")
+    table(["run", "codec", "base logical B", "delta logical B", "logical B", "write_bytes", "files",
+           "ms"], [
+        [r["tag"], r["mode"], r["base_logical_bytes"], r["delta_logical_bytes"],
+         r["write_window"]["logical_bytes"], r["write_window"]["proc_io_raw_write_bytes"],
+         r["write_window"]["files_written"], f"{r['write_window']['elapsed_ms']:.0f}"]
+        for r in c["ssd_writes"]["compacted_churn_runs"]
+    ])
+    ir = c["ssd_writes"]["identical_replacement_scale1"]
+    print("#### Item 2 - a cold base replaced by an identical one\n")
+    body = []
+    for codec in ("c1", "c2"):
+        runs = [r for r in ir["runs"] if f"_{codec}_" in r["label"]]
+        body.append([codec, len(runs), runs[0]["logical_bytes"], runs[0]["proc_io_raw_write_bytes"],
+                     runs[0]["files_written"], mr([r["elapsed_ms"] for r in runs], "{:.1f}")])
+    table(["codec", "reps", "logical B", "write_bytes", "files", "ms"], body)
+
+
+def item3(d):
+    p = d / "arm_cold_probe.json"
+    if not p.exists():
+        return
+    c = json.load(open(p))
+    print("#### Item 3 - cold probe\n")
+    body = []
+    for lay in c["layouts"]:
+        w, o = lay["inpage_decode"], lay["os_cold_probe"]
+        body.append([
+            f"`{lay['layout']}`", lay["keys"], lay["codec1_pages_bytes"], lay["codec2_pages_bytes"],
+            lay["codec1_record_pages"], lay["codec2_record_pages"],
+            mr(w["codec1_hit_ns_per_probe"]["samples"]), mr(w["codec2_hit_ns_per_probe"]["samples"]),
+            mr(w["codec1_miss_ns_per_probe"]["samples"]), mr(w["codec2_miss_ns_per_probe"]["samples"]),
+            mr(o["codec1_hit_wall_us_per_probe_by_round"]["samples"], "{:.1f}"),
+            mr(o["codec2_hit_wall_us_per_probe_by_round"]["samples"], "{:.1f}"),
+            mr(o["codec1_miss_wall_us_per_probe_by_round"]["samples"], "{:.1f}"),
+            mr(o["codec2_miss_wall_us_per_probe_by_round"]["samples"], "{:.1f}"),
+            f"{o['rounds']} x {o['hits_per_round']}/{o['misses_per_round']}",
+            f"{lay['miss_filtered_by_bf8_no_disk_read']}/{lay['miss_queries_inpage']}",
+        ])
+    table(["layout", "keys", "legacy pages B", "front-coded pages B", "legacy pages", "front-coded pages",
+           "warm hit ns, legacy", "warm hit ns, front-coded", "warm miss ns, legacy",
+           "warm miss ns, front-coded", "cold hit us, legacy", "cold hit us, front-coded",
+           "cold miss us, legacy", "cold miss us, front-coded", "rounds x hits/misses",
+           "misses the filter kept off disk"], body)
+    for lay in c["layouts"]:
+        o = lay["os_cold_probe"]
+        for k in sorted(o):
+            if k.endswith("_all_probes") and isinstance(o[k], dict):
+                a = o[k]
+                print(f"- `{lay['layout']}` {k}: p50 {a.get('p50_us')} us, p99 {a.get('p99_us')} us, n {a.get('n')}")
+    print()
+
+
+def item4(d):
+    c = json.load(open(d / "ip_deltas.json"))
+    print(f"#### Item 4 - IP range deltas ({c['rounds']} rounds)\n")
+    body = []
+    for case in c["cases"]:
+        x = {r["encoding"]: r for r in case["decoders"]}
+        j, b, u = x["json_production_listed"], x["binary_production_listed"], x["json_unlisted"]
+        body.append([
+            f"`{case['case']}`", case["total_ops"], case["shards"],
+            f"{case['json_wire_bytes']} / {case['binary_wire_bytes']} ({case['wire_ratio_bin_vs_json']:.2f}x)",
+            f"{u['peak_live_bytes']} / {j['peak_live_bytes']} / {b['peak_live_bytes']}",
+            f"{j['allocations']} / {b['allocations']}",
+            mr(j["decode_ms"]["samples"], "{:.3f}"), mr(b["decode_ms"]["samples"], "{:.3f}"),
+            f"{j['decode_ms']['median'] / b['decode_ms']['median']:.1f}x",
+        ])
+    table(["case", "ops", "shards", "wire B, JSON / binary", "peak live B, unlisted / JSON / binary",
+           "allocations, JSON / binary", "decode ms, JSON", "decode ms, binary", "speed-up"], body)
+
+
+def item5(d):
+    c = json.load(open(d / "rich_and_overrides.json"))
+    print(f"#### Item 5 - rich rules ({c['rounds']} rounds)\n")
+    table(["fixture", "rich rules", "rich.json B", "charged B", "charged / json", "parse wall ms",
+           "peak live alloc B", "allocations"], [
+        [f"`{r['fixture']}`", r["compiled_rich_rules"], r["rich_json_bytes"], r["charged_bytes"],
+         f"{r['charged_to_json_ratio']:.2f}x", mr(r["parse_wall_ms"]["samples"], "{:.2f}"),
+         r["peak_live_alloc_bytes"], r["total_allocations"]]
+        for r in c["rich_rules"]
+    ])
+    text = (d / "rich_activation_cpu.log").read_text()
+    dec = json.JSONDecoder()
+    found = []
+    i = 0
+    while True:
+        i = text.find('{"activation_cpu_ms_median"', i)
+        if i < 0:
+            break
+        obj, end = dec.raw_decode(text[i:])
+        found.append(obj)
+        i += end
+    print("#### Item 5 - parse CPU as a share of an activation's\n")
+    table(["fixture", "update", "rich rules", "charged / json", "parse % of activation sched CPU",
+           "parse % of activation wall"], [
+        [f"`{r['fixture']}`", r["update_kind"], r["rich_rules"], f"{r['charged_to_json_ratio']:.2f}x",
+         f"{r['parse_pct_of_activation_sched_cpu']:.3f}", f"{r['parse_pct_of_activation_wall']:.3f}"]
+        for r in found
+    ])
+
+
+def item6(d):
+    c = json.load(open(d / "rich_and_overrides.json"))
+    print("#### Item 6 - overrides.bin and the layer\n")
+    table(["bundle", "compiled keys", "overrides.bin B", "layer RAM B", "override keys",
+           "pattern cost B"], [
+        [f"`{o['bundle']}`", o["compiled_keys"], o["overrides"]["blob_bytes"],
+         o["overrides"]["loaded_memory_usage"], o["overrides"]["override_keys"],
+         o["overrides"]["pattern_cost"]]
+        for o in c["overrides"]
+    ])
+    s = tagged(d / "overrides_revert.log", "OVERRIDES_REVERT_SUMMARY")
+    print("#### Item 6 - batches and the revert\n")
+    table(["case", "mode", "budget MiB", "plan start B", "reserve B", "batches", "max batch peak B",
+           "max revert peak B", "reverting ms", "attempt + revert wall ms", "store cache"], [
+        [f"`{c['case']}`", c["mode"], c["budget_mib"], c["plan_start_bytes"], c["plan_reserve_bytes"],
+         c["batches_count"], c["max_planned_batch_peak_bytes"], c["max_planned_revert_peak_bytes"],
+         mr(c["status_reverting_ms"]), mr(c["attempt_plus_revert_wall_ms"]), c["store_cache_state"]]
+        for c in s["cases"]
+    ])
+    rv = tagged(d / "revert_verify.log", "REVERT_VERIFY_SUMMARY")
+    print("#### Item 6 - the revert, verified in process\n")
+    table(["case", "mode", "batches published", "revert batches published", "old blobs fetched",
+           "reverting ms"], [
+        [f"`{c['case']}`", c["mode"], c["forward_batches_published"], c["revert_batches_published"],
+         c["unconditional_old_object_fetches"], c["reverting_ms"]]
+        for c in rv["cases"]
+    ])
+
+
+def item7(d):
+    s = tagged(d / "activations_counts.log", "ACTIVATIONS_COUNTS_SUMMARY")
+    print("#### Item 7 - status.activations\n")
+    for boot in ("routine_boot", "injected_fault_boot"):
+        print(f"- `{boot}`: {json.dumps(s[boot]['activations'], sort_keys=True)}")
+    print()
+
+
+def main():
+    print("<!-- Generated by tools/plan153/summarise.py from the files beside it; "
+          "do not edit by hand. -->\n")
+    print("# The campaign's figures, from the raw output\n")
+    for run in sys.argv[1:]:
+        d = Path(run)
+        print(f"## {d.name}\n")
+        print("```\n" + (d / "machine.txt").read_text().strip() + "\n```\n")
+        for f in (item1, item2, item3, item4, item5, item6, item7):
+            f(d)
+
+
+if __name__ == "__main__":
+    main()

@@ -59,13 +59,18 @@ EDGE_BIN="$work_dir/bin/picket-edge-prod"
 cp "$work_dir/target-prod/release/picket-edge" "$EDGE_BIN"
 chmod 755 "$EDGE_BIN"
 
-# Belt-and-suspenders binary symbol check: ensure hash::testkit is absent from production edge binary.
-if nm -C "$EDGE_BIN" 2>/dev/null | grep -q "hash::testkit"; then
-  echo "ERROR: hash::testkit symbol found in $EDGE_BIN" >&2
+# A second check on the binary itself, behind the feature check above. It reads the symbol table
+# into a file first: piped into `grep -q` under `pipefail`, an early match kills `nm` with SIGPIPE
+# and the pipeline's failure reads as "not found", so a leak would pass. It also proves the table
+# was readable (a known symbol is there) before trusting the absence of a testkit one.
+command -v nm >/dev/null || { echo "ERROR: nm is needed to check the production binary" >&2; exit 1; }
+nm -C "$EDGE_BIN" > "$work_dir/edge.syms"
+grep -q "picket_edge" "$work_dir/edge.syms" || {
+  echo "ERROR: no picket_edge symbol in $EDGE_BIN's table; can't vouch for it" >&2
   exit 1
-fi
-if strings "$EDGE_BIN" | grep -q "hash::testkit"; then
-  echo "ERROR: hash::testkit string found in $EDGE_BIN" >&2
+}
+if grep -Eq 'testkit|PublicationObserver' "$work_dir/edge.syms"; then
+  echo "ERROR: a testkit symbol is in $EDGE_BIN" >&2
   exit 1
 fi
 
@@ -110,6 +115,8 @@ echo "=== Machine metadata (nodename-free) ==="
   echo "edge_prod_sha256=$EDGE_PROD_SHA256"
   echo "edge_prod_features=$(cat "$work_dir/prod_features.txt")"
   grep -m1 -E 'model name|Model' /proc/cpuinfo || true
+  # aarch64's /proc/cpuinfo names no model; lscpu reads it from the vendor and part ids.
+  lscpu 2>/dev/null | grep -E '^(Model name|Vendor ID|Architecture):' || true
   echo "nproc=$(nproc)"
   echo "cgroup_cpu_max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo none)"
   echo "cgroup_memory_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo none)"
@@ -150,6 +157,15 @@ echo "=== Step 9: Item 6 (Overrides, per-batch peaks, tight + 384 MiB revert fro
 
 echo "=== Step 10: Item 7 (status.activations counts: routine vs injected fault boots) ==="
 "$LIVE_BIN" activations_counts_campaign --exact --nocapture --test-threads=1 | tee "$out_dir/activations_counts.log"
+
+# Item 3 is an ARM measurement: on aarch64 the cold probe runs too, on the same pinned keys.
+if [[ $(uname -m) == aarch64 ]]; then
+  echo "=== Step 11: Item 3 (cold probe, legacy against front-coded pages) ==="
+  "$BUNDLE_BIN" arm-cold-probe \
+    "$work_dir/feeds/keys_scale1.txt" "$work_dir/feeds/keys_old.txt" "$work_dir/probe" \
+    --inpage-rounds 15 --cold-rounds 8 > "$out_dir/arm_cold_probe.json"
+  rm -rf "$work_dir/probe"
+fi
 
 echo "=== Campaign complete! Files in $out_dir ==="
 ls -lh "$out_dir"

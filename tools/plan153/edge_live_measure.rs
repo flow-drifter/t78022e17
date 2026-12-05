@@ -236,7 +236,7 @@ fn prepare_edge_dirs(base: &Path, label: &str) -> (PathBuf, PathBuf, PathBuf, Op
 }
 
 fn scrub_status(s: &Value) -> Value {
-    // Strip identity/local paths/secret envelopes before emitting (Astra review & privacy rule).
+    // Keep only the fields the measurement reports: no identity, local path or secret envelope.
     json!({
         "platform": s["platform"],
         "ssd": s["ssd"],
