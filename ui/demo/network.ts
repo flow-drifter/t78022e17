@@ -510,9 +510,10 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
         if (method === "PUT" && !n.trustStores.some((x) => x.id === id)) return refuse(404, "not_found", "no such trust store");
         // Mozilla's roots too unless the store turns them off (#73).
         const mozilla_roots = def.mozilla_roots !== false;
-        const read = readCertificates(String(def.pem ?? ""), mozilla_roots);
+        const pem = typeof def.pem === "string" ? def.pem : "";
+        const read = readCertificates(pem, mozilla_roots);
         if ("refusal" in read) return refuse(422, "validation", "the change was refused", [{ severity: "error", entity: "trust_store", id, field: "pem", code: "bad_trust_store", message: read.refusal }]);
-        const saved = { id, name: String(def.name ?? id), pem: String(def.pem ?? ""), mozilla_roots, certificates: read.certificates };
+        const saved = { id, name: typeof def.name === "string" ? def.name : id, pem, mozilla_roots, certificates: read.certificates };
         n.trustStores = [...n.trustStores.filter((x) => x.id !== id), saved].sort((a, b) => String(a.id).localeCompare(String(b.id)));
         return { status: method === "POST" ? 201 : 200, body: { id, entity: saved, warnings: [] } };
       }
