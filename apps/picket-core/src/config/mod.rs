@@ -114,6 +114,9 @@ struct RefsRetry {
     /// The runtime the store was made on (the writer thread has none of its own).
     rt: Option<tokio::runtime::Handle>,
     running: std::sync::atomic::AtomicBool,
+    /// The running settings: a successful read stores them with the references, so the runtime
+    /// never combines a commit's references with an older policy.
+    settings: Arc<ArcSwap<Settings>>,
 }
 
 impl RefsRetry {
@@ -141,7 +144,7 @@ impl RefsRetry {
         let me = self.clone();
         rt.spawn(async move {
             loop {
-                Self::read_until_loaded(&db, &refs, &generation).await;
+                Self::read_until_loaded(&db, &refs, &me.settings, &generation).await;
                 me.running.store(false, Ordering::SeqCst);
                 std::sync::atomic::fence(Ordering::SeqCst);
                 // A publication that failed while this retry was finishing saw it running and
@@ -154,7 +157,12 @@ impl RefsRetry {
         });
     }
 
-    async fn read_until_loaded(db: &Db, refs: &ArcSwap<shared::Refs>, generation: &watch::Sender<u64>) {
+    async fn read_until_loaded(
+        db: &Db,
+        refs: &ArcSwap<shared::Refs>,
+        settings: &ArcSwap<Settings>,
+        generation: &watch::Sender<u64>,
+    ) {
         let mut wait = std::time::Duration::from_secs(1);
         loop {
             tokio::time::sleep(wait).await;
@@ -164,10 +172,18 @@ impl RefsRetry {
             if unread.loaded {
                 return;
             }
-            match db.read(|c| shared::load_refs(c).map_err(CoreError::Other)).await {
-                Ok(r) => {
+            let read = db
+                .read(|c| {
+                    let r = shared::load_refs(c).map_err(CoreError::Other)?;
+                    let s = crate::settings::load(c).map_err(CoreError::Other)?;
+                    Ok::<_, CoreError>((r, s))
+                })
+                .await;
+            match read {
+                Ok((r, s)) => {
                     let was = refs.compare_and_swap(&unread, Arc::new(r));
                     if Arc::ptr_eq(&was, &unread) {
+                        settings.store(Arc::new(s));
                         generation.send_modify(|g| *g = g.wrapping_add(1));
                         tracing::info!(
                             "the shared references were read again; core's resolver, the cross-check and the web port's allow lists resume"
@@ -201,17 +217,19 @@ impl ConfigStore {
             db.clone(),
             secrets_key.clone(),
         )));
+        let settings = Arc::new(ArcSwap::from_pointee(settings));
         Self {
             modules,
             db,
             secrets_key,
             sources,
-            settings: Arc::new(ArcSwap::from_pointee(settings)),
+            settings: settings.clone(),
             refs: Default::default(),
             generation: Arc::new(tx),
             refs_retry: Arc::new(RefsRetry {
                 rt: tokio::runtime::Handle::try_current().ok(),
                 running: Default::default(),
+                settings,
             }),
         }
     }
@@ -477,8 +495,13 @@ impl ConfigStore {
                 // The commit stands whatever happens next: it is published (the shared
                 // references read again, or failing closed) even when the settings can't be read.
                 let settings = crate::settings::load(c);
-                p.publish(c, settings.as_ref().ok().cloned());
-                settings.map_err(CoreError::Other)?;
+                let failed = settings.as_ref().err().map(|e| format!("{e:#}"));
+                p.publish_read(c, Some(settings));
+                if let Some(e) = failed {
+                    return Err(CoreError::Other(anyhow::anyhow!(
+                        "the change was committed, but its settings couldn't be read back ({e}); core stops what depends on them until they are"
+                    )));
+                }
                 Ok::<_, CoreError>(out)
             })
             .await
@@ -504,8 +527,13 @@ impl ConfigStore {
                     return Ok::<_, CoreError>((out, false));
                 }
                 let settings = crate::settings::load(c);
-                p.publish(c, settings.as_ref().ok().cloned());
-                settings.map_err(CoreError::Other)?;
+                let failed = settings.as_ref().err().map(|e| format!("{e:#}"));
+                p.publish_read(c, Some(settings));
+                if let Some(e) = failed {
+                    return Err(CoreError::Other(anyhow::anyhow!(
+                        "the change was committed, but its settings couldn't be read back ({e}); core stops what depends on them until they are"
+                    )));
+                }
                 Ok((out, true))
             })
             .await
@@ -632,10 +660,22 @@ impl Publisher {
     /// again from `c` (an edit to an upstream or a group changes what a reference resolves to,
     /// whatever entity the commit touched), then the next generation.
     fn publish(&self, c: &rusqlite::Connection, settings: Option<Settings>) {
-        if let Some(s) = settings {
-            self.settings.store(Arc::new(s));
-        }
-        match shared::load_refs(c) {
+        self.publish_read(c, settings.map(Ok));
+    }
+
+    /// [`Publisher::publish`] with the settings as read after the commit: one that can't be read
+    /// fails closed with the references, so the runtime never pairs the commit's references with
+    /// the settings from before it; both are read again in the background ([`RefsRetry`]).
+    fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+        let loaded = match settings {
+            None => shared::load_refs(c),
+            Some(Ok(s)) => {
+                self.settings.store(Arc::new(s));
+                shared::load_refs(c)
+            }
+            Some(Err(e)) => Err(e.context("reading the settings after a commit")),
+        };
+        match loaded {
             Ok(r) => {
                 if **self.refs.load() != r {
                     self.refs.store(Arc::new(r));

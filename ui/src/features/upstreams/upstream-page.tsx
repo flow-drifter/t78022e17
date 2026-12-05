@@ -496,7 +496,8 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
     Reflect.deleteProperty(next, "protocol");
     if (v.autoPort) Reflect.deleteProperty(next, "port");
     form.set("own", next);
-    form.set("autoPort", false);
+    // Cleared, not false: the start state has no such key, so the form isn't left "changed".
+    form.set("autoPort", undefined);
   };
   const presetName = presetOfView(source);
   return (

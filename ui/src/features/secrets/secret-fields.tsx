@@ -250,10 +250,7 @@ export function SecretField({ control, label, value, onChange, optional, disable
     setSeen(value);
     if (schemed && schemed.scheme !== word.trim()) setWord(schemed.scheme);
   }
-  // The secret chosen, kept while the scheme being typed isn't a valid word yet, so fixing the
-  // scheme restores the header instead of leaving it half-written.
-  const [chosen, setChosen] = React.useState(name);
-  if (name !== null && name !== chosen) setChosen(name);
+  // A scheme being typed that isn't a valid word yet leaves the stored header as it was.
   const schemeOk = !scheme || isSchemeWord(word);
   const store = (w: string, n: string | null) => {
     if (n === null) {
@@ -277,8 +274,7 @@ export function SecretField({ control, label, value, onChange, optional, disable
           maxLength={32}
           onChange={(e) => {
             setWord(e.target.value);
-            const n = name ?? chosen;
-            if (n && isSchemeWord(e.target.value)) store(e.target.value, n);
+            if (name && isSchemeWord(e.target.value)) store(e.target.value, name);
           }}
         />
       )}

@@ -948,6 +948,23 @@ async fn apply(
                     changed.crosscheck_retried += 1;
                     continue;
                 }
+                // Nobody was asked (no member was independent then), but the group as committed
+                // now has one: the item is checked again rather than ended with no answer.
+                if by.member.is_none()
+                    && let (Some(group), Some(answered)) =
+                        (refs.crosscheck.as_ref(), ctx.answered.independent_of(&refs))
+                    && group
+                        .members
+                        .iter()
+                        .any(|m| !answered.iter().any(|f| f.shares(&m.identity)))
+                {
+                    tx.execute(
+                        "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
+                        params![it.qname, it.qtype, crate::util::ts(&now)],
+                    )?;
+                    changed.crosscheck_retried += 1;
+                    continue;
+                }
                 let unknown = Asked::NoAnswer(NOT_KNOWN.into(), None);
                 let mut asked = asked;
                 if by.member.is_some() {

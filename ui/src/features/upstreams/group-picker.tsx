@@ -136,10 +136,15 @@ function GroupDialog({
     // The new group's members are upstreams core has just made: judged with the upstreams read again.
     const fresh = qc.getQueryData<UpstreamDef[]>(qk.config("upstreams")) ?? upstreams.data;
     // The read after the save can fail, leaving the list from before: a member it lacks cannot be
-    // judged here, so the group is chosen (the picker says what is wrong with it once it is read,
-    // and core refuses what it does not take).
+    // judged here, so the group is made but not chosen until its upstreams are read.
     const unread = !fresh || (g.upstreams ?? []).some((u) => !fresh.some((x) => x.id === u));
-    const no = unread ? null : problem(g.upstreams ?? [], fresh);
+    if (unread) {
+      void qc.invalidateQueries({ queryKey: qk.config("upstreams") });
+      setCreating(false);
+      setRefused({ name: g.name || id, why: "its upstreams couldn't be read to check it; choose it from the list once they are" });
+      return;
+    }
+    const no = problem(g.upstreams ?? [], fresh);
     if (no === null) {
       onChoose(id);
       return;

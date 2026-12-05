@@ -737,15 +737,15 @@ export function GroupForm({
           </Field>
           {!saved && <IdField value={v.id} onChange={names.setId} field={form.field("id")} />}
         </FormSection>
-        {v.preset && presetName && (
+        {v.preset && (
           <PresetMembers
             members={members}
             reading={reading}
             problem={problem}
             error={membersError}
             onRetry={retry}
-            presetTitle={presetName.title}
-            presetId={presetName.id}
+            presetTitle={presetName?.title ?? presets.data?.find((p) => p.id === v.preset?.id)?.title ?? v.preset.id}
+            presetId={presetName?.id ?? v.preset.id}
             linked={!!saved && sameJson(v.preset, presetRefOf(view?.stored))}
             onToggle={(slot) => form.set("exclude", toggled(v.exclude, slot))}
             field={v.upstreams.length === 0 ? form.field("upstreams") : { id: "preset-members", error: null }}
