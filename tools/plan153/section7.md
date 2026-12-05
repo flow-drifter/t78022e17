@@ -71,8 +71,9 @@ the controls to 414–460 µs with an update in it.
 
 **What it can't show.**
 - *CPU to the millisecond.* The scheduler CPU sums the edge's threads at the window's start and
-  end, so a thread that exits inside the window takes its CPU with it and the figure reads low.
-  Nothing in the run says whether one did. The same holds for item 5's activations.
+  end, so a thread that exits inside the window takes its CPU with it and the figure reads low;
+  a thread whose `sched` file can't be read is skipped without a word, with the same effect.
+  Nothing in the run says whether either happened. The same holds for item 5's activations.
 - *Regression.* The rule compares against `d309166`. No baseline ran — not `d309166` on its own
   format, and not another delta codec on this build — so the window's cost is measured against an
   idle window, which says what an update costs, not whether the format change made it cost more.
@@ -375,7 +376,9 @@ it could have touched a recorded figure:
   kernel would also have shown. The after-round check can't see readahead onto a page a later
   probe of the same round wanted (above), so check residency before each probe, or space probes
   beyond the readahead window.
-- Scheduler CPU misses a thread that exits mid-window (item 1, *CPU to the millisecond*).
+- Scheduler CPU misses a thread that exits mid-window, and silently skips one whose `sched` file
+  it can't read (item 1, *CPU to the millisecond*): a sweep should fail when its thread set
+  changes or a read fails.
 - `heap_verify` plans with default inputs (item 1, `BATCH_RESERVE`). Its per-batch peaks can also
   land in the next batch when a sample races a batch boundary; only whole-run peaks are quoted
   here.

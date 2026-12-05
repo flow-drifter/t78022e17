@@ -23,7 +23,10 @@ fetch() {
             echo "ERROR: $rel doesn't match its pinned digest" >&2
             return 1
         fi
-        mv "$tmp" "$dst"
+        if ! mv "$tmp" "$dst"; then
+            rm -f "$tmp"
+            return 1
+        fi
     fi
     echo "$digest  $dst" | sha256sum -c - >/dev/null
 }
