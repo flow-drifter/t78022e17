@@ -1,4 +1,4 @@
-# 0220: An edge out of memory
+# 0230: An edge out of memory
 
 Issue: #56 (split out of #23). Related: the activation plan §3.7 (`docs/plans/153-activation-plan.md`),
 #29 (whether `BATCH_RESERVE` covers accounted memory against RSS).

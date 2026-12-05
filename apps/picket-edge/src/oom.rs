@@ -1,4 +1,4 @@
-//! An edge that runs out of memory (#56, decision record 0220).
+//! An edge that runs out of memory (#56, decision record 0230).
 //!
 //! The planner budgets the memory it accounts for (`bundle_budget_mib`, `BATCH_RESERVE`); this
 //! module handles an edge the kernel kills anyway (accounting drift, other processes, the unit's
