@@ -1119,9 +1119,8 @@ Tests:
     `a_wait_freed_past_its_deadline_replans_the_next_batches` with batches of several steps.
     `batches_and_their_revert_peaks` now holds a batch of several steps to both its peaks plus
     the reserve (`batch::reserve`), and checks such a batch is there.
-24. Optional, not done: holding union mode and the transitional runtime to the degraded gate's
-    assertion (below, "The gate", at its end; #54 narrowed what the variant drops, and #86 holds
-    the union half's open question).
+24. Optional, half done: union mode is held to the degraded gate's assertion (#86); the
+    transitional runtime isn't yet (below, "The gate", at its end).
 
 0180 and simplifications:
 25. **This record listed "not yet" items while it said nothing was left.** Built: a resume of a
@@ -1303,24 +1302,32 @@ objects differ and those figures are history, not a current reading. The cases:
   the rule it replaced, which asked each revision whether *its own* copy of a split bundle decided
   the query: a bundle read under O whose rule for the name arrives only in T slipped through both
   halves and was held, and a simulation over 500 seeds false-blocked on 16 of them.
-  `union_decided` counts the queries a split bundle in union mode decides, which is what holding
-  union mode would hold; holding them is #86's open question, since a run that did drew false
-  blocks whose cause — the product or the rule — isn't settled.
+- **Union mode held** (#86, item 24's union half). A query that only split bundles in union mode
+  decide is held, where each of them protects every role a serving profile reads it in. The edge
+  reads a union's retained parts only where a match can only let more through: an allow list
+  (ladder step 2) and an exclude scope (`filter::excluded_by`). A degraded split gives an
+  exclude-role bundle union mode for that role alone (`split_mode`), so if a profile also reads
+  it in a block list or an include scope, its parts swap there with no protection, which §3.9
+  allows a bundle with two role kinds. Holding every query a union-mode bundle decided, regardless
+  of role, false-blocked 149 times in 4 of 48 seeds. `explain` at five of those publications put
+  four blocks on step 3 of a split bundle's newly swapped parts and the fifth past the ladder,
+  where the response stage runs the block list on an alias; in none did a union's retained parts
+  fail to allow. With those roles excepted, all 48 seeds pass, and the variant asserts that it
+  held some query a union decides (`union_held`). Left to the draw, such queries came up in 12 of
+  48 seeds and none of the suite's first eight, so a quarter of the degraded seeds keep every
+  block bundle as O has it, and the split swaps only allow and scope bundles.
 
 **Still not in the gate**, and to add as the executor grows:
 
-- **Union mode held to the assertion** (item 24). The queries that would hold it are counted
-  (`union_decided`) and a run that held them false-blocked in this variant: #86 has the failing
-  seeds and what would tell the product's fault from the rule's.
-- **The transitional runtime held to the assertion** (item 24's other half). A missing transitional
-  runtime false-blocks a name a profile's grown allow list covers while a block bundle of its
-  running list already serves the target's rule — and that block bundle is one the taint staged,
-  so it is in the split and the rule above drops the query. Holding it needs the gate to tell, per
-  name, an allow rule from a block one, and to hold a query only where an allow bundle the
+- **The transitional runtime held to the assertion** (item 24's remaining half). A missing
+  transitional runtime false-blocks a name a profile's grown allow list covers while a block bundle
+  of its running list already serves the target's rule — and that block bundle is one the taint
+  staged, so it is in the split and the rule above drops the query. Holding it needs the gate to
+  tell, per name, an allow rule from a block one, and to hold a query only where an allow bundle the
   transitional lists add covers it while every split bundle deciding it swaps under a layer or the
-  fast path. Short of that the queries held at those publications (`transitional_held`, which
-  reads each publication's own allow lists, not the one step named `transitional`) show the
-  assertion reached them, not that the lists are what keeps them unblocked.
+  fast path. Short of that the queries held at those publications (`transitional_held`, which reads
+  each publication's own allow lists, not the one step named `transitional`) show the assertion
+  reached them, not that the lists are what keeps them unblocked.
 
 - **T2 arriving while T's revert is pending.** The gate offers T2 once the revert has ended;
   reaching the other order needs the revert to stop first, which takes O's files for the shards
