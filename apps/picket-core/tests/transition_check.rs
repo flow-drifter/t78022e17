@@ -1786,6 +1786,66 @@ async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_che
     assert_eq!(w["false_allows"], 1, "{w}");
 }
 
+/// #32: a window with false blocks keeps its blocked transition-only records when the rest go, so a
+/// late predecessor's leftover revision can still re-read them to tell a mixed state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_with_false_blocks_keeps_its_blocked_records() {
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-allow", json!({"category": "privacy"})).await;
+    save(&s.c, "f-allow", "||ok.ads.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "allow-b",
+        json!({"id": "allow-b", "name": "allow-b", "purpose": "allow", "feeds": [{"feed": "f-allow"}]}),
+    )
+    .await;
+    build(&s.c, "allow-b").await.unwrap();
+    put_entity(
+        &s.c,
+        "profiles",
+        "p-fb",
+        json!({"id": "p-fb", "name": "p-fb", "allow": ["allow-b"], "block": ["b1"], "query_log": "none"}),
+    )
+    .await;
+    let (obj_o, _) = publish_now(&s).await;
+    save(&s.c, "f-sec", "||ads.example^\n||fb2.example^\n").await;
+    build(&s.c, "b1").await.unwrap();
+    let (obj_t, _) = publish_next(&s, &obj_o).await;
+    let t0 = in_one_hour();
+    let aid = "bbbbbbbbbbbb0001";
+    let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
+    let [start, end] = window_events("boot-1", 110, 113, t0, aid, &obj_o, &obj_t);
+    s.post(vec![
+        start,
+        // Both revisions let it through (allow-b): the edge's block is a false block.
+        t_only(
+            &s,
+            "boot-1",
+            111,
+            ms(2),
+            "p-fb",
+            "ok.ads.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "ads.example", "kind": "subs", "stage": "query"}),
+            aid,
+        ),
+        t_only(&s, "boot-1", 112, ms(4), "p-fb", "fine.example", "allow", Value::Null, aid),
+        end,
+    ])
+    .await;
+    s.drain().await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["status"], "checked", "{w}");
+    assert_eq!(w["false_blocks"], 1, "{w}");
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 1, "the blocked record stays");
+    let kept: String = s.part(
+        t0,
+        &format!("SELECT qname FROM transition_only WHERE attempt_id = '{aid}'"),
+    );
+    assert_eq!(kept, "ok.ads.example");
+}
+
 /// 12. When a client's profile assignment changes between `O` and `T`, each endpoint replays the
 /// query under the profile `O` or `T` actually selects for that client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

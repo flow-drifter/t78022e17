@@ -2320,13 +2320,19 @@ async fn check_window_records(
                     .filter(|(k, _)| k.ends_with(TRANSITION_KEY_SUFFIX))
                     .collect();
                 if checked && window_is_final(&w) && !to_drop.is_empty() {
+                    // A window with false blocks keeps its blocked records: a late predecessor's
+                    // leftover revision re-reads them to tell a mixed state
+                    // ([`reclassify_window_leftovers`]), whenever it arrives.
                     tx.execute(
-                        "UPDATE activation_windows SET transition_drop_json = ?3, transition_dropped = 1
+                        "UPDATE activation_windows
+                         SET transition_drop_json = ?3, transition_dropped = 1,
+                             transition_keep_blocks = ?4
                          WHERE edge_id = ?1 AND attempt_id = ?2",
                         params![
                             w.edge_id,
                             w.attempt_id,
-                            serde_json::to_string(&to_drop).unwrap_or_else(|_| "{}".into())
+                            serde_json::to_string(&to_drop).unwrap_or_else(|_| "{}".into()),
+                            i64::from(total_fb > 0)
                         ],
                     )?;
                     drop_after = true;
@@ -2491,11 +2497,12 @@ const DROP_WINDOWS: i64 = 32;
 pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, &str)>) {
     let generation = state.restore.generation();
     let only = only.map(|(e, a)| (e.to_string(), a.to_string()));
-    let pending: Vec<(String, String, String)> = match state
+    let pending: Vec<(String, String, String, bool)> = match state
         .db
         .read(move |c| {
             let mut st = c.prepare_cached(
-                "SELECT edge_id, attempt_id, transition_drop_json FROM activation_windows
+                "SELECT edge_id, attempt_id, transition_drop_json, transition_keep_blocks
+                 FROM activation_windows
                  WHERE transition_drop_json IS NOT NULL
                    AND (?1 IS NULL OR (edge_id = ?1 AND attempt_id = ?2))
                  ORDER BY random()
@@ -2504,7 +2511,7 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
             let (e, a) = only.unzip();
             let rows = st
                 .query_map(params![e, a, DROP_WINDOWS], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, anyhow::Error>(rows)
@@ -2517,7 +2524,7 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
             return;
         }
     };
-    for (edge_id, attempt_id, json) in pending {
+    for (edge_id, attempt_id, json, keep_blocks) in pending {
         let cursor: BTreeMap<String, i64> = serde_json::from_str(&json).unwrap_or_default();
         let mut done = true;
         for (key, &max_rowid) in &cursor {
@@ -2537,8 +2544,10 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
                     }
                     if p.has_table(super::partition::TRANSITION_ONLY) {
                         p.conn.execute(
-                            "DELETE FROM transition_only WHERE edge_id = ?1 AND attempt_id = ?2 AND rowid <= ?3",
-                            params![edge, attempt, max_rowid],
+                            "DELETE FROM transition_only
+                             WHERE edge_id = ?1 AND attempt_id = ?2 AND rowid <= ?3
+                               AND (NOT ?4 OR decision IS NOT 'block')",
+                            params![edge, attempt, max_rowid, keep_blocks],
                         )?;
                     }
                     Ok(true)

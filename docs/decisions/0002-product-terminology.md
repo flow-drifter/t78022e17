@@ -131,7 +131,7 @@ decide which checks run: after-answer lookups, re-checks, retries and the alerts
 lookup provider marks bad take the queries they need under every choice (decision record 0042, #21),
 and the check of a rule update takes every query served during it (decision record 0043, #32).
 Checks are processing, not logging. The field's help says so: "Checks always receive what they need,
-including every query during a rule update (of those the log doesn't keep, up to 100,000 per update;
+including every query during a rule update (of those the log doesn't keep, about 100,000 per update;
 the check reports the rest as not kept). Anything the log doesn't keep is dropped once checked;
 while a late report about the update could still change its check, it stays until the query log
 retention. Copies an alert keeps as evidence stay until the alert is deleted."

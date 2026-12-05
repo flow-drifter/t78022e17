@@ -60,8 +60,9 @@ it only for the check.
   turn, windows picked at random so ones whose deletes keep failing can't hold back the others. It
   skips once a config restore has begun or committed since (the restore deletes the
   windows and the partitions). Only rows up to the cursor go: a late record past it re-opens the
-  window and goes in turn. A leftover reclassification after the delete (a late predecessor naming
-  a leftover revision, which only updates `mixed_state`) re-reads only the kept records. Rows of a
+  window and goes in turn. A window with false blocks keeps its blocked records
+  (`transition_keep_blocks`, until retention): a late predecessor naming a leftover revision
+  re-reads them to tell whether a false block was a mixed state, whenever it arrives. Rows of a
   window that never becomes checked and final (open, `unavailable`, its start never seen,
   `start_from_disk`, an edge's first attempt with no previous revision) go with their partition
   under `query_logs` retention.
@@ -93,11 +94,11 @@ it only for the check.
   gone from `activation_windows` (core.db schema 24), the alert details and the UI, with the "no
   allow-side coverage" wording.
 - **Help.** The field's help ends: "Checks always receive what they need, including every query
-  during a rule update (of those the log doesn't keep, up to 100,000 per update; the check reports
+  during a rule update (of those the log doesn't keep, about 100,000 per update; the check reports
   the rest as not kept). Anything the log doesn't keep is dropped once checked; while a late report
   about the update could still change its check, it stays until the query log retention. Copies an
-  alert keeps as evidence stay until the alert is deleted." The alert kinds say the replay checks up
-  to 100,000 of a window's queries the log doesn't keep, and counts the rest as not kept. The
+  alert keeps as evidence stay until the alert is deleted." The alert kinds say the replay checks
+  about 100,000 of a window's queries the log doesn't keep, and counts the rest as not kept. The
   `blocked_and_problems` and `none` choices say what crosses during an update (below).
 
 ## Consequences
@@ -108,7 +109,8 @@ What the operator is told, in the choices' help (decision record 0002):
   record carries the client address and the device, as a kept record does: the replay uses them
   to choose the profile and to evaluate `$client` and `$ctag` rules (`choose_profile`,
   `build_client_ctx`).
-- **Retention.** Held until the window is checked, at most for `query_logs` retention, where
+- **Retention.** Held until the window is checked, at most for `query_logs` retention (a window with
+  false blocks keeps its blocked records that long, for a late mixed-state reclassification), where
   nothing else reads them. The keys (edge, boot, seq) stay with their partition.
 - **Evidence.** A `transition_false_allow` or `transition_false_block` alert copies the records it
   concerns as evidence (`logs/evidence.rs`), transition-only ones included; the copies outlive the
