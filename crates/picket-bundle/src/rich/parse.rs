@@ -1460,8 +1460,7 @@ impl RuleDraft {
             .saturating_add(vec_bytes::<u8>(self.dnsrewrite_bytes.capacity()))
     }
 
-    fn write_to<E: de::Error>(&self, out: &mut Vec<u8>, b: &Budget) -> Result<(), E> {
-        let flags = self.flags.ok_or_else(|| de::Error::missing_field("flags"))?;
+    fn present_mask(&self) -> u16 {
         let mut present = self.present;
         if let Some(ip) = self.hosts_ip {
             match ip {
@@ -1481,6 +1480,10 @@ impl RuleDraft {
         if self.unless_count > 0 {
             present |= BIT_UNLESS;
         }
+        present
+    }
+
+    fn encoded_len(&self, present: u16) -> usize {
         let mut exact = 4usize; // flags (2) + present (2)
         if let Some(ip) = self.hosts_ip {
             exact = exact.saturating_add(match ip {
@@ -1537,6 +1540,13 @@ impl RuleDraft {
         if present & BIT_DNSREWRITE != 0 {
             exact = exact.saturating_add(self.dnsrewrite_bytes.len());
         }
+        exact
+    }
+
+    fn write_to<E: de::Error>(&self, out: &mut Vec<u8>, b: &Budget) -> Result<(), E> {
+        let flags = self.flags.ok_or_else(|| de::Error::missing_field("flags"))?;
+        let present = self.present_mask();
+        let exact = self.encoded_len(present);
         reserve_charged(out, exact, b)?;
         let start_len = out.len();
 
