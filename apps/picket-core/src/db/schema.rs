@@ -73,12 +73,15 @@ pub struct Schema {
 /// It also stores named trust stores (`trust_stores`), which upstreams, feed providers and lookup
 /// providers reference by id (`trust_store_id`) instead of holding PEM text (#11), and the
 /// admin's networks (`networks`), which profiles, edges and settings refer to.
-/// Version 26: instance backups and restart-based recovery replace the live config restore
+/// Version 26: a trust store records whether Mozilla's roots are trusted beside its certificates
+/// (`trust_stores.mozilla_roots`, #73), and a DNSSEC row waits for a member of the audit's group
+/// rather than an edge (`dnssec_queue.waiting_upstream`, #72).
+/// Version 27: instance backups and restart-based recovery replace the live config restore
 /// (decision record 0240), so `dataset` names the dataset the file holds, and `restore_holds`,
 /// `restore_pending` and `restore_applied` are gone.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 26,
+    version: 27,
     sql: CORE_SQL,
 };
 
@@ -264,11 +267,13 @@ CREATE TABLE proxies (
     body_json TEXT NOT NULL
 ) STRICT;
 
--- Named trust stores (#11, decision record 0220): PEM certificates only.
+-- Named trust stores (#11, decision record 0220): PEM certificates only, and whether Mozilla's
+-- roots are trusted beside them (#73).
 CREATE TABLE trust_stores (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    pem TEXT NOT NULL
+    pem TEXT NOT NULL,
+    mozilla_roots INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 
 CREATE TABLE networks (
@@ -1144,7 +1149,7 @@ CREATE TABLE dnssec_queue (
     edge_id TEXT NOT NULL DEFAULT '',
     -- stamped = 0: admitted while the wall clock wasn't synchronised (README §2 Clocks); first_seen
     -- and next_at are set when it is, before anything decides by them (core.md §8).
-    waiting_edge INTEGER NOT NULL DEFAULT 0,
+    waiting_upstream INTEGER NOT NULL DEFAULT 0,
     stamped INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE INDEX dnssec_queue_next ON dnssec_queue(next_at);

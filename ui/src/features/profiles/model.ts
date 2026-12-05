@@ -15,8 +15,6 @@ import { devicesUsingProfile } from "@/features/devices/protection";
 import { isClientRef } from "@/features/networks/model";
 
 export const PROFILE_SCHEMA = "ProfileDef";
-/** The system profile core's DNSSEC audit resolves through (core.md §8). */
-export const VALIDATOR_PROFILE = "dnssec-validator";
 
 export type LookupTiming = "before_answer" | "after_answer";
 
@@ -109,8 +107,6 @@ export function copyOf(p: ProfileDef): Partial<ProfileDef> {
   const name = p.name ? `${p.name} copy` : "";
   return { ...rest, name, id: profileIdFromName(name) };
 }
-
-export const isValidator = (p: Pick<ProfileDef, "id" | "system"> | undefined): boolean => p?.system === true && p.id === VALIDATOR_PROFILE;
 
 // ---------------------------------------------------------------------------------------------
 // Fields
@@ -243,22 +239,13 @@ export function durationWords(d: string | null | undefined): string {
   return `${formatNumber(n)} ${unit}${n === 1 ? "" : "s"}`;
 }
 
-/** What Picket holds fixed on the DNSSEC validator profile, and why (core refuses anything else). */
-const VALIDATOR_MANAGED: Record<string, string> = {
-  query_log: "The DNSSEC audit's own lookups are never logged: this profile keeps its query log at No queries.",
-  "firewall.add_entries": "The DNSSEC audit's lookups open no firewall entries: this stays off.",
-  admitted_sources: "Picket admits the addresses set as the DNSSEC audit's sources (Settings, DNSSEC). They are not edited here.",
-};
-
 /**
- * Where a field's value comes from, for `SettingField`. Managed wins: a value Picket holds fixed
- * is never shown as "Set here" with a Reset core would refuse. A field whose default is a
- * reference to another object (the upstream group), a name, or a list of objects has no
- * provenance: undefined, and the field shows no tag. Otherwise Default or Set here by the default
- * core's document states (lib/provenance.ts; API-NEEDS A-11).
+ * Where a field's value comes from, for `SettingField`. A field whose default is a reference to
+ * another object (the upstream group), a name, or a list of objects has no provenance: undefined,
+ * and the field shows no tag. Otherwise Default or Set here by the default core's document states
+ * (lib/provenance.ts; API-NEEDS A-11).
  */
-export function provenanceOf(path: string, v: ProfileValues, saved?: Pick<ProfileDef, "id" | "system">): Provenance | undefined {
-  if (isValidator(saved) && VALIDATOR_MANAGED[path]) return { source: "managed", reason: VALIDATOR_MANAGED[path] };
+export function provenanceOf(path: string, v: ProfileValues): Provenance | undefined {
   const say = SAY[path];
   if (!say) return undefined;
   return schemaProvenance(PROFILE_SCHEMA, path, valueAt(v, path), say as (def: unknown) => string) ?? undefined;
@@ -287,7 +274,6 @@ export interface CheckContext {
   /** True for a profile being created: its id is checked. */
   creating: boolean;
   existingIds: string[];
-  validator: boolean;
 }
 
 const wholeIn = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
@@ -328,17 +314,13 @@ const LIMITS: Record<string, Limit> = {
   "ttl.max": whole(0, 604_800, "A whole number of seconds from 0 to 604,800 (one week)."),
 };
 
-/** The fields the DNSSEC validator's profile shows: it blocks nothing, so the rest has nothing to act on. */
-const VALIDATOR_SHOWN = new Set(["name", "id", "upstream_group", "query_log", "ttl.min", "ttl.max", "response_checks", "private_reverse", "firewall.add_entries", "admitted_sources"]);
-
 /**
  * Why the form shows no control for a field with the profile's other choices as they are, in
  * words that say which choice shows it; null when it shows one. The one rule the form's sections
  * render by, its checks run by, and a problem's place is decided by: a problem with a field that
  * is not shown is said at the top of the form, by the field's name, with this reason.
  */
-export function hiddenWhy(path: string, v: ProfileValues, validator: boolean): string | null {
-  if (validator) return VALIDATOR_SHOWN.has(path) ? null : "not shown for the DNSSEC validator profile, which blocks nothing";
+export function hiddenWhy(path: string, v: ProfileValues): string | null {
   switch (path) {
     case "before_answer_budget_ms":
       return v.lookup_providers.some((a) => a.timing === "before_answer") ? null : `not shown while no lookup provider is asked ${LOOKUP_TIMING.before_answer.label.toLowerCase()}`;
@@ -414,21 +396,19 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
   // a save sends a sound value in its place (`bodyOf`).
   const limit = (path: string) => {
     const entry = LIMITS[path];
-    if (entry && hiddenWhy(path, v, ctx.validator) === null && !entry.ok(valueAt(v, path))) out[path] = entry.problem;
+    if (entry && hiddenWhy(path, v) === null && !entry.ok(valueAt(v, path))) out[path] = entry.problem;
   };
   limit("before_answer_budget_ms");
   if (v.upstream_group === "") out.upstream_group = "Choose the upstream group that resolves this profile's queries.";
-  if (hiddenWhy("block_response.ipv4", v, ctx.validator) === null && !v.block_response.ipv4 && !v.block_response.ipv6) out["block_response.ipv4"] = "A custom address needs an IPv4 address, an IPv6 address, or both.";
+  if (hiddenWhy("block_response.ipv4", v) === null && !v.block_response.ipv4 && !v.block_response.ipv6) out["block_response.ipv4"] = "A custom address needs an IPv4 address, an IPv6 address, or both.";
   for (const path of ["block_response.ipv4", "block_response.ipv6", "block_response.ttl", "temporary_allows.max_duration", "temporary_allows.max_active", "temporary_allows.rate_per_hour", "firewall.grace_s", "ttl.min", "ttl.max"]) limit(path);
-  // The validator's profile shows both lifetimes too, and core checks them for it as for any other.
   if (!out["ttl.max"] && typeof v.ttl.min === "number" && typeof v.ttl.max === "number" && wholeIn(v.ttl.min, 0, 604_800) && v.ttl.min > v.ttl.max) out["ttl.max"] = "The longest lifetime cannot be shorter than the shortest.";
   return out;
 }
 
 /** What core would warn about, said beside the setting before saving. */
-export function profileWarnings(v: ProfileValues, validator: boolean): Record<string, string> {
+export function profileWarnings(v: ProfileValues): Record<string, string> {
   const out: Record<string, string> = {};
-  if (validator) return out;
   if (v.admitted_sources.length === 0) out.sources = "No source is admitted: this profile answers no one.";
   if (v.block_response.type === "custom_ip" && v.firewall.add_entries)
     out.blocked = "Blocked answers open no firewall entry. Where an edge's firewall enforces, devices reach the block page's host only if it is on their own subnet or in the edge's static allow list.";

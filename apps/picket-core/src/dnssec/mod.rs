@@ -1,5 +1,5 @@
-//! Async DNSSEC validation of logged answers through an edge, and the cross-check of unsigned
-//! answers (core.md §8).
+//! Async DNSSEC validation of logged answers from core, and the cross-check of unsigned answers
+//! (core.md §8).
 //!
 //! - **Candidates** ([`candidate`]): after ingest, the log analysis hands each batch of records
 //!   to [`admit`] (light lane, never delaying ingest or the ack). Each `q` record with decision
@@ -10,19 +10,22 @@
 //!   ([`Admission`], [`admitted`]), so a batch that runs again counts and joins nothing twice.
 //! - **Queue** ([`queue`]): `dnssec_queue` in `core.db`, worked by [`start`]'s loop in the light
 //!   lane. `dnssec.max_per_minute` limits the validator's network requests ([`validator::Limiter`]),
-//!   not its local checks. While no edge DoH listener is reachable, items that need a request
-//!   wait without using an attempt. A request that fails while the edge is reachable (timeout,
-//!   SERVFAIL, REFUSED, HTTP 403, Indeterminate) is retried with backoff (30 s → 30 min, at most
-//!   10 attempts), then the outcome is Indeterminate; a SERVFAIL candidate's query isn't retried.
+//!   not its local checks. While no member of `dnssec.group` is reachable, items that need a
+//!   request wait without using an attempt. A request that fails after a member was reached
+//!   (timeout, SERVFAIL, REFUSED, HTTP 403, Indeterminate) is retried with backoff (30 s → 30 min,
+//!   at most 10 attempts), then the outcome is Indeterminate; a SERVFAIL candidate's query isn't
+//!   retried.
 //!   Items older than the retention window, or over the queue's cap, are dropped and counted.
 //!   Validation and dropping by age wait until the wall clock is synchronised (README §2 Clocks:
 //!   signatures are checked against it).
 //! - **Validation** ([`validator`]): hickory's `DnssecDnsHandle` over an adapter that answers the
-//!   logged question from the logged wire and sends every other query over DoH to an edge
-//!   listener ([`resolver`]) with DO=1 and CD=1.
+//!   logged question from the logged wire and sends every other query from core to a member of
+//!   `dnssec.group` ([`resolver`], #72) with DO=1 and CD=1, through the client the cross-check
+//!   shares ([`group`]).
 //! - **Outcomes:** `dnssec_results{outcome}`, `dnssec_fallback`; Bogus raises `dnssec_bogus`,
 //!   one per zone where validation broke, with the RFC 8914 code, hickory's proof error, the
-//!   validator's upstream group, the names, edges and clients (each with its own group) and, as
+//!   validator's upstream group and the members that answered (with their route), the names,
+//!   edges and clients (each with its own group) and, as
 //!   evidence (charged to the shared evidence budget), the validator's DNSKEY and DS answers and
 //!   the copied records. A record that takes a known Bogus result joins that alert's names,
 //!   edges, clients and groups. While candidates wait and none is validated (Secure, Insecure or
@@ -38,6 +41,7 @@
 pub mod api;
 pub mod candidate;
 pub mod crosscheck;
+pub mod group;
 pub mod queue;
 pub mod resolver;
 pub mod validator;
@@ -74,7 +78,7 @@ const REQUESTS_PER_ITEM: usize = 4;
 const TURN_BUDGET: Duration = Duration::from_secs(60);
 /// The loop's idle tick.
 const TICK: Duration = Duration::from_secs(5);
-/// How long an item waits while no edge DoH listener is reachable.
+/// How long an item waits while no member of `dnssec.group` is reachable.
 const WAIT_UNREACHABLE: Duration = Duration::from_secs(30);
 /// Retries of a failed request (core.md §8).
 pub const MAX_ATTEMPTS: i64 = 10;
@@ -85,8 +89,8 @@ const MAX_ALERT_NAMES: usize = 100;
 
 /// The items one turn takes at `dnssec.max_per_minute` (core.md §8: work beyond the rate waits):
 /// about a minute of requests, between [`CONCURRENCY`] and [`TURN_ITEMS`]. With [`TURN_BUDGET`]
-/// and results stored as each validation ends, a turn stays short at any rate, so a restart or a
-/// restore loses only the validations in flight, `dnssec_unavailable` sees each result as it is
+/// and results stored as each validation ends, a turn stays short at any rate, so a restart
+/// loses only the validations in flight, `dnssec_unavailable` sees each result as it is
 /// stored, and the turn's job time isn't hours of token waits.
 pub fn turn_items(max_per_minute: u32) -> usize {
     (usize::try_from(max_per_minute).unwrap_or(usize::MAX) / REQUESTS_PER_ITEM).clamp(CONCURRENCY, TURN_ITEMS)
@@ -109,6 +113,8 @@ pub struct Dnssec {
     pub memo: CryptoMemo,
     pub parts: PartsCache,
     pub crosscheck: crosscheck::Runtime,
+    /// The client the audit and the cross-check share for their groups (#72).
+    pub group: group::GroupClient,
     resolver: Mutex<Option<Arc<dyn ChainResolver>>>,
     anchors: Mutex<Option<Arc<TrustAnchors>>>,
     turn: tokio::sync::Mutex<()>,
@@ -129,6 +135,7 @@ impl Default for Dnssec {
             memo: CryptoMemo::default(),
             parts: PartsCache::default(),
             crosscheck: crosscheck::Runtime::default(),
+            group: group::GroupClient::default(),
             resolver: Mutex::new(None),
             anchors: Mutex::new(None),
             turn: Default::default(),
@@ -206,10 +213,10 @@ pub fn start(state: &SharedState, opts: &crate::modules::download::client::HttpO
     {
         let mut g = state.dnssec.resolver.lock().unwrap_or_else(|p| p.into_inner());
         if g.is_none() {
-            *g = Some(Arc::new(resolver::EdgeDoh::new(Arc::downgrade(state), opts)));
+            *g = Some(Arc::new(resolver::GroupResolver::new(Arc::downgrade(state))));
         }
     }
-    state.dnssec.crosscheck.init(opts);
+    state.dnssec.group.init(opts);
     // Validation. A turn may wait on `dnssec.max_per_minute` tokens for long (work beyond the
     // rate waits, core.md §8), so the cross-check and the monitor run in their own loops.
     tokio::spawn(crate::queues::run::<Validation>(state.clone()));
@@ -362,7 +369,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
         .map(|(r, (c, s))| (r, c, s))
         .collect();
     let alerts = state.alerts.clone();
-    let group = validator_group(&model);
+    let group = Some(model.settings.dnssec.group.clone());
     let clock = state.clock.clone();
     let coalesced = state.events.coalesced().clone();
     let (woke, keys, ch, new_alerts) = state
@@ -691,14 +698,17 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     if items.is_empty() {
         return Ok(0);
     }
-    // A logged answer can still validate from the memo or cached chain while offline.
-    // Fall-backs and rows already waiting on the edge need a reachable resolver.
-    let items = if items.iter().any(|it| it.waiting_edge || it.kind != Kind::Answer)
+    // A logged answer can still validate from the memo or cached chain while no member of the
+    // audit's group is reachable. Fall-backs and rows already waiting for one need a reachable
+    // member.
+    let items = if items
+        .iter()
+        .any(|it| it.waiting_upstream || it.kind != Kind::Answer)
         && !shared.resolver.available().await
     {
         let (held, ready): (Vec<_>, Vec<_>) = items
             .into_iter()
-            .partition(|it| it.waiting_edge || it.kind != Kind::Answer);
+            .partition(|it| it.waiting_upstream || it.kind != Kind::Answer);
         let held = held
             .into_iter()
             .map(|it| {
@@ -829,19 +839,10 @@ async fn check(state: &AppState, shared: &Shared, it: &Item) -> Verdict {
     }
 }
 
-/// The validator's upstream group: the `dnssec-validator` profile's (core.md §8).
-fn validator_group(model: &crate::config::Model) -> Option<String> {
-    model
-        .profiles
-        .get(crate::config::system::DNSSEC_PROFILE)
-        .map(|p| p.edge.upstream_group.clone())
-        .filter(|g| !g.is_empty())
-}
-
 /// Applies a turn's verdicts.
 async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>) -> anyhow::Result<()> {
     let model = state.analysis.model(state).await?;
-    let group = validator_group(&model);
+    let group = Some(model.settings.dnssec.group.clone());
     let now = state.clock.now();
     let settings = state.settings();
     let cc = settings.crosscheck.clone();
@@ -977,12 +978,21 @@ fn store_result(
     } else {
         v.outcome.unwrap_or(Outcome::Indeterminate)
     };
+    // The group the verdict's queries went to, from the members that answered them (an edit of
+    // `dnssec.group` while it ran never relabels it); the setting when none was asked (everything
+    // came from the logged wire or the memo).
+    let group = v
+        .answered
+        .first()
+        .map(|a| a.group.clone())
+        .or_else(|| cx.group.map(str::to_string));
     let detail = json!({
         "kind": it.kind.as_str(),
         "ede": v.ede,
         "proof": v.proof.as_deref().or(v.failed.as_deref()),
         "zone": v.zone,
-        "group": cx.group,
+        "group": group,
+        "answered_by": v.answered,
         "rcode": v.rcode,
         "attempts": attempts,
         "requests": v.requests,
@@ -1007,7 +1017,11 @@ fn store_result(
         acc.counts.extend(coverage_of(&ctx, outcome.as_str(), ""));
     }
     if outcome == Outcome::Bogus {
-        if let Some(id) = raise_bogus_in(cx.alerts, tx, it, v, &ctx, cx.group, &mut acc.ch)? {
+        let by = Validator {
+            group: group.as_deref(),
+            answered: &v.answered,
+        };
+        if let Some(id) = raise_bogus_in(cx.alerts, tx, it, v, &ctx, &by, &mut acc.ch)? {
             acc.new_alerts.push(id);
         }
         if let Some(key) = bogus_key(it, v) {
@@ -1213,6 +1227,14 @@ fn join_bogus_in(
                 .and_then(|e| u16::try_from(e).ok());
             let proof = detail.get("proof").and_then(Value::as_str).map(str::to_string);
             let group = detail.get("group").and_then(Value::as_str).or(group);
+            let answered: Vec<validator::Answered> = detail
+                .get("answered_by")
+                .and_then(|a| serde_json::from_value(a.clone()).ok())
+                .unwrap_or_default();
+            let by = Validator {
+                group,
+                answered: &answered,
+            };
             let b = Bogus {
                 zone,
                 ede,
@@ -1221,9 +1243,15 @@ fn join_bogus_in(
                 qname,
                 qtype,
             };
-            raise_bogus_with(alerts, tx, &b, &ctx, group, ch)
+            raise_bogus_with(alerts, tx, &b, &ctx, &by, ch)
         }
     }
+}
+
+/// Who answered a verdict's queries: the audit's group and the members that answered (#72).
+struct Validator<'a> {
+    group: Option<&'a str>,
+    answered: &'a [validator::Answered],
 }
 
 /// What a `dnssec_bogus` raise names about the verdict.
@@ -1244,7 +1272,7 @@ fn raise_bogus_in(
     it: &Item,
     v: &Verdict,
     ctx: &Context,
-    group: Option<&str>,
+    by: &Validator<'_>,
     ch: &mut Changes,
 ) -> anyhow::Result<Option<(i64, String)>> {
     if bogus_key(it, v).is_none() {
@@ -1258,7 +1286,7 @@ fn raise_bogus_in(
         qname: &it.qname,
         qtype: &it.qtype,
     };
-    raise_bogus_with(alerts, tx, &b, ctx, group, ch)
+    raise_bogus_with(alerts, tx, &b, ctx, by, ch)
 }
 
 /// [`raise_bogus_in`] from the verdict's parts (a validation's, or a stored result's).
@@ -1267,7 +1295,7 @@ fn raise_bogus_with(
     tx: &rusqlite::Transaction<'_>,
     b: &Bogus<'_>,
     ctx: &Context,
-    group: Option<&str>,
+    by: &Validator<'_>,
     ch: &mut Changes,
 ) -> anyhow::Result<Option<(i64, String)>> {
     let zone = b.zone.clone();
@@ -1292,7 +1320,10 @@ fn raise_bogus_with(
         "ede": b.ede,
         "ede_text": b.ede.map(ede_text),
         "proof": b.proof,
-        "validator_group": group,
+        "validator_group": by.group,
+        // The members of the group that answered the chain and fallback queries the verdict
+        // used, each with its route (#72).
+        "validator_answered_by": by.answered,
         "check": if b.kind == Kind::Answer { "logged answer, with the chain from the validator group's view" } else { "the validator group's view (core's own query)" },
         "names": names,
         "edges": edges,
@@ -1444,19 +1475,22 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
             Ok::<_, anyhow::Error>(n)
         })
         .await?;
-    // Each managed DoH listener's certificate state (#160), at most 16.
-    let listener_states: Vec<serde_json::Value> = match state.config.model().await {
-        Ok(m) => crate::lanca::rotation::listener_certs(&m, state)
-            .into_iter()
-            .filter(|v| {
-                m.listeners
-                    .get(&v.listener)
-                    .is_some_and(|l| l.proto == picket_api::edge_config::ListenerProto::Doh)
-            })
-            .take(16)
-            .map(|v| json!({"edge": v.edge_name, "listener": v.listener, "state": v.state}))
-            .collect(),
-        Err(_) => Vec::new(),
+    // The audit's group and its members as core asks them (#72).
+    let refs = state.config.refs();
+    let (group, members): (Option<String>, Vec<Value>) = match refs.dnssec.as_ref() {
+        Some(g) => (
+            Some(g.id.clone()),
+            g.members
+                .iter()
+                .map(|m| {
+                    json!({
+                        "upstream": m.upstream, "ip": m.server.ip, "port": m.server.port,
+                        "tls_host": m.server.tls_host, "route": m.route(),
+                    })
+                })
+                .collect(),
+        ),
+        None => (None, Vec::new()),
     };
     let spec = RaiseSpec::new(
         "dnssec_unavailable",
@@ -1465,8 +1499,9 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
         "DNSSEC validation is stalled: candidates wait and none is validated",
         json!({
             "waiting": waiting,
-            "hint": "Validation fetches chains through an edge DoH listener under the dnssec-validator profile. Check that an edge with a DoH listener is connected, that dnssec.source_ips is the address the edge sees core's traffic come from, and that the listener serves a certificate from the current LAN CA root (Settings → LAN CA lists each listener's certificate state): core trusts the current root alone, so after a rotation a listener is unreachable until its edge re-issues, which waits for core's clock to be synchronised.",
-            "listeners": listener_states,
+            "hint": "Validation fetches chains from core through the upstream group dnssec.group, over DNS over TLS or DNS over HTTPS. Check that the group holds DoT or DoH upstreams only, that core's host can reach them (core's queries pass the gateway's forward rules like any other host's), and that each member's certificate verifies against its trust store or the public roots.",
+            "group": group,
+            "members": members,
         }),
     );
     let threshold = state

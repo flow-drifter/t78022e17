@@ -97,6 +97,7 @@ fn spec(id: &str, cfg: Value, settings: LookupSettings) -> ProviderSpec {
         generation: GEN.into(),
         settings,
         trust_store: None,
+        mozilla_roots: false,
     }
 }
 
@@ -971,6 +972,7 @@ async fn a_new_trust_store_replaces_the_connections() {
     );
     let with_store = |pem: Option<&str>| ProviderSpec {
         trust_store: pem.map(str::to_owned),
+        mozilla_roots: false,
         ..spec("p1", cfg.clone(), LookupSettings::default())
     };
     let eff = client.update(with_store(Some("PEM-1")), &BTreeMap::new());

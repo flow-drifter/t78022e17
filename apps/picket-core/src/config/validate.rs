@@ -382,7 +382,6 @@ pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
         || before.lookup_providers != after.lookup_providers
         || before.bundles != after.bundles
         || before.settings.default_profile != after.settings.default_profile
-        || before.settings.dnssec.source_ips != after.settings.dnssec.source_ips
         || before.settings.retention.query_logs != after.settings.retention.query_logs;
     let listeners_changed = before.listeners != after.listeners;
     let affected = after.edges.iter().filter_map(|(id, edge)| {
@@ -664,26 +663,9 @@ fn settings_rules(m: &Model, o: &mut Out) {
             format!("default_profile names no profile {p:?}"),
         );
     }
-    if let Some(l) = &s.dnssec.listener {
-        match m.listeners.get(l) {
-            Some(def) if def.proto == ListenerProto::Doh => {}
-            Some(_) => o.err(
-                "settings",
-                "dnssec.listener",
-                None,
-                "not_doh",
-                format!("dnssec.listener {l:?} is not a DoH listener"),
-            ),
-            None => o.err(
-                "settings",
-                "dnssec.listener",
-                None,
-                "unknown_listener",
-                format!("dnssec.listener names no listener {l:?}"),
-            ),
-        }
-    }
-    // #11: core's resolver and the cross-check name shared upstream groups, all DoT or DoH.
+    // #11, #72: core's resolver, the cross-check and the DNSSEC audit name shared upstream groups,
+    // all DoT or DoH. The audit has no independence rule: its queries carry DO=1 and CD=1 and
+    // core validates against the root trust anchor, so who returns the data can't change a verdict.
     if let Some(g) = s.resolver.group() {
         core_group_rules(m, o, "resolver", g, "core's resolver");
     }
@@ -691,9 +673,12 @@ fn settings_rules(m: &Model, o: &mut Out) {
         core_group_rules(m, o, "crosscheck", g, "the cross-check");
         crosscheck_independence(m, o, g);
     }
+    if !s.dnssec.group.trim().is_empty() {
+        core_group_rules(m, o, "dnssec", &s.dnssec.group, "the DNSSEC audit");
+    }
 }
 
-/// A group core itself asks (its resolver, the cross-check): it exists, has 1 to
+/// A group core itself asks (its resolver, the cross-check, the DNSSEC audit): it exists, has 1 to
 /// [`MAX_CORE_GROUP_MEMBERS`](super::shared::MAX_CORE_GROUP_MEMBERS) members, and every member
 /// is DoT or DoH (core never sends these names in clear).
 fn core_group_rules(m: &Model, o: &mut Out, key: &str, group: &str, what: &str) {
@@ -1767,7 +1752,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
-        if p.admitted_sources.is_empty() && id != system::DNSSEC_PROFILE {
+        if p.admitted_sources.is_empty() {
             o.warn(
                 e,
                 id,
@@ -1780,32 +1765,6 @@ fn profile_rules(m: &Model, o: &mut Out) {
             // core.md §12: block answers open no firewall entries.
             o.warn(e, id, Some("block_response"), "custom_ip_firewall",
                 "under firewall enforce, clients reach the block-page host only if it is on their own subnet or in the edge's always_reachable".into());
-        }
-        // core.md §8: the dnssec-validator profile sees unfiltered data and costs the edge nothing.
-        if id == system::DNSSEC_PROFILE {
-            if !ep.allow.is_empty()
-                || !ep.block.is_empty()
-                || !ep.lookup_providers.is_empty()
-                || !ep.forward_zones.is_empty()
-                || !p.trial_bundles.is_empty()
-            {
-                o.err(
-                    e,
-                    id,
-                    None,
-                    "validator_filtered",
-                    "the dnssec-validator profile has no bundles, lookup providers or forward zones".into(),
-                );
-            }
-            if ep.firewall.add_entries || ep.query_log != picket_api::edge_config::QueryLog::None {
-                o.err(
-                    e,
-                    id,
-                    None,
-                    "validator_settings",
-                    "the dnssec-validator profile keeps firewall.add_entries false and query_log none".into(),
-                );
-            }
         }
     }
 }
@@ -2070,7 +2029,7 @@ fn trust_store_rules(m: &Model, o: &mut Out) {
     for (id, t) in &m.trust_stores {
         check_id(o, e, id);
         check_name(o, e, id, &t.name);
-        match super::trust::parse(&t.pem) {
+        match super::trust::check(&t.pem, t.mozilla_roots) {
             Err(why) => o.err(e, id, Some("pem"), "bad_trust_store", why),
             Ok(certs) => {
                 let soon = now.saturating_add(super::trust::EXPIRY_WARNING_DAYS * 86_400);

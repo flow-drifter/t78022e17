@@ -1,5 +1,6 @@
-// A trust store's form (#11, decision record 0220): its name, its id when new, and the PEM
-// certificates. Used on the store's own pages and, from a picker, to make one where it is needed.
+// A trust store's form (#11, decision record 0220): its name, its id when new, whether it trusts
+// Mozilla's roots too (#73), and the PEM certificates. Used on the store's own pages and, from a
+// picker, to make one where it is needed.
 import * as React from "react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field } from "@/components/patterns/field";
@@ -9,22 +10,25 @@ import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useSaveEntity } from "@/api/queries";
 import type { TrustStoreDef } from "@/api/types";
 import { formatTime } from "@/lib/format";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
-import { type Certificate, certificateCount, expiryOf, pemProblem } from "./certificates";
+import { type Certificate, addsMozilla, certificateCount, effectiveRoots, expiryOf, pemProblem, rootsWords } from "./certificates";
 
 interface Values {
   id: string;
   name: string;
+  mozilla_roots: boolean;
   pem: string;
 }
 
-const LABELS: Record<string, string> = { id: "Id", name: "Name", pem: "Certificates" };
+const LABELS: Record<string, string> = { id: "Id", name: "Name", mozilla_roots: "Trust Mozilla's roots too", pem: "Certificates" };
 
-const valuesOf = (t: TrustStoreDef | undefined): Values => ({ id: t?.id ?? "", name: t?.name ?? "", pem: t?.pem ?? "" });
+// A new store trusts Mozilla's roots too, as core's default does (#73).
+const valuesOf = (t: TrustStoreDef | undefined): Values => ({ id: t?.id ?? "", name: t?.name ?? "", mozilla_roots: t ? addsMozilla(t) : true, pem: t?.pem ?? "" });
 
 function validate(v: Values, isNew: boolean): Record<string, string> {
   const out: Record<string, string> = {};
@@ -33,10 +37,13 @@ function validate(v: Values, isNew: boolean): Record<string, string> {
     const id = idProblem(v.id);
     if (id) out.id = id;
   }
-  const pem = pemProblem(v.pem);
+  const pem = pemProblem(v.pem, v.mozilla_roots);
   if (pem) out.pem = pem;
   return out;
 }
+
+/** How many certificate blocks pasted PEM holds (what the form says it will trust before core reads them). */
+const pemBlocks = (pem: string) => (pem.match(/-----BEGIN CERTIFICATE-----/g) ?? []).length;
 
 /** One certificate: its subject, issuer and validity, with whether it has expired or soon will. */
 function CertificateLine({ c, index }: { c: Certificate; index: number }) {
@@ -65,10 +72,13 @@ function CertificateLine({ c, index }: { c: Certificate; index: number }) {
 /** The certificates core read from a saved store, in the order they were pasted. */
 export function CertificateList({ store }: { store: TrustStoreDef }) {
   const certs = store.certificates ?? [];
+  if (certs.length === 0 && (store.pem ?? "").trim() === "" && addsMozilla(store)) return <p className="text-small text-muted-foreground">None of its own: it trusts Mozilla&apos;s roots alone.</p>;
   if (certs.length === 0) return <p className="text-small text-attention-foreground">Core could not read these certificates: save them again to see why.</p>;
   return (
     <div className="space-y-2">
-      <p className="text-small text-muted-foreground">{certificateCount(certs.length)}, as core read them when they were saved.</p>
+      <p className="text-small text-muted-foreground">
+        {certificateCount(certs.length)}, as core read them when they were saved. It trusts {effectiveRoots(store)}.
+      </p>
       <ol aria-label="Certificates" className="divide-y rounded-md border text-body">
         {certs.map((c, i) => (
           <CertificateLine key={`${c.subject}:${c.not_after}:${String(i)}`} c={c} index={i} />
@@ -92,7 +102,7 @@ export function TrustStoreForm({ saved, onSaved, onCancel, onDirty, actions }: {
     source: saved,
     validate: (v) => validate(v, !saved),
     save: async (v, { overwrite, base }) => {
-      const body: TrustStoreDef = { id: saved?.id ?? v.id, name: v.name.trim(), pem: v.pem };
+      const body: TrustStoreDef = { id: saved?.id ?? v.id, name: v.name.trim(), mozilla_roots: v.mozilla_roots, pem: v.pem };
       const outcome = await save.mutateAsync(saved ? { id: saved.id, body, base: overwrite ? undefined : base } : { body });
       guard.allowNext();
       onSaved((outcome.entity as TrustStoreDef | null | undefined) ?? body);
@@ -125,9 +135,19 @@ export function TrustStoreForm({ saved, onSaved, onCancel, onDirty, actions }: {
         </Field>
         {!saved && <IdField value={v.id} onChange={names.setId} field={form.field("id")} />}
         <Field
+          label={LABELS.mozilla_roots}
+          help="On: whatever uses this store trusts the public certificate authorities (Mozilla's list) and these certificates, so a private authority can be added without copying public ones. Off: these certificates are the only authorities trusted, for a server whose certificate must come from your own authority. It applies to everything that uses the store; for the other choice, make a second store."
+          {...form.field("mozilla_roots")}
+        >
+          {(control) => <Switch {...control} checked={v.mozilla_roots} onCheckedChange={(x) => form.set("mozilla_roots", x)} />}
+        </Field>
+        <p className="text-small text-muted-foreground" data-slot="effective-roots">
+          Trusts {rootsWords(v.mozilla_roots, pemBlocks(v.pem))}.
+        </p>
+        <Field
           label="Certificates"
-          required
-          help="PEM certificates, each from -----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----: 1 to 256 of them, at most 64 KiB. They are the only authorities trusted by whatever uses this store, in place of the public ones. Never paste a private key: core refuses anything but certificates."
+          required={!v.mozilla_roots}
+          help={`PEM certificates, each from -----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----: ${v.mozilla_roots ? "up to" : "1 to"} 256 of them, at most 64 KiB. ${v.mozilla_roots ? "They are trusted beside Mozilla's roots; none is fine." : "They are the only authorities trusted by whatever uses this store, in place of the public ones."} Never paste a private key: core refuses anything but certificates.`}
           {...form.field("pem")}
         >
           {(control) => <Textarea {...control} value={v.pem} onChange={(e) => form.set("pem", e.target.value)} rows={10} spellCheck={false} placeholder="-----BEGIN CERTIFICATE-----" className="font-mono text-small" />}

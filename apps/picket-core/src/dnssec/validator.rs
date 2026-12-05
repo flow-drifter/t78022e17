@@ -3,7 +3,7 @@
 //!
 //! - **The adapter** answers the original question of a logged answer from the logged wire, and
 //!   sends every other query (DNSKEY, DS and NS lookups, and fallback queries) through a
-//!   [`ChainResolver`] (in production the DoH client to an edge listener, `super::resolver`).
+//!   [`ChainResolver`] (in production `dnssec.group`'s members, from core: `super::resolver`).
 //!   Chain answers are cached per their TTLs ([`ChainCache`], shared by all validations); each
 //!   network request takes a token from the `dnssec.max_per_minute` limiter first ([`Limiter`]),
 //!   so work beyond it waits instead of being skipped. The resolver sets DO=1 and CD=1 on every
@@ -154,6 +154,25 @@ mod b64 {
     }
 }
 
+/// The member of the audit's group that answered a chain or fallback query (#72): the alert names
+/// it with its group and route, as the cross-check's does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answered {
+    pub group: String,
+    pub upstream: String,
+    pub ip: std::net::IpAddr,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// `direct` until groups carry a route (#66).
+    pub route: String,
+}
+
+/// The most members one verdict names (README §2 Bounded): a group has at most 8.
+const MAX_ANSWERED: usize = 8;
+
 /// What one validation found.
 #[derive(Clone, Debug, Default)]
 pub struct Verdict {
@@ -166,9 +185,12 @@ pub struct Verdict {
     pub zone: Option<String>,
     /// The DNSKEY and DS answers the validation fetched.
     pub chain: Vec<ChainAnswer>,
-    /// A request failed while the edge was reachable (timeout, SERVFAIL, REFUSED, HTTP 403…).
+    /// The members that answered the chain and fallback queries the verdict used (fetched now or
+    /// cached), each once.
+    pub answered: Vec<Answered>,
+    /// A request failed after a member was reached (timeout, SERVFAIL, REFUSED, HTTP 403…).
     pub failed: Option<String>,
-    /// No edge DoH listener was reachable for a request the validation needed.
+    /// No member of the audit's group could be reached for a request the validation needed.
     pub unreachable: bool,
     /// The fallback answer carried EDE 3 or 19 (stale): Indeterminate, retried (core.md §8).
     pub stale: bool,
@@ -199,23 +221,49 @@ impl Verdict {
 /// Why a chain query got no answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ResolveError {
-    /// No edge DoH listener could be reached (connect or TLS failed, none configured, none on a
-    /// connected edge): the item waits without using an attempt.
-    #[error("no edge DoH listener reachable: {0}")]
+    /// No member of the audit's group could be reached (connect or TLS failed, every member
+    /// passed over, none to ask): the item waits without using an attempt.
+    #[error("no member of the DNSSEC audit's upstream group reachable: {0}")]
     Unreachable(String),
-    /// The edge was reached but the request failed (timeout, HTTP error, bad answer).
+    /// A member was reached but the request failed (timeout, HTTP error, bad answer, REFUSED).
     #[error("{0}")]
     Failed(String),
+}
+
+/// Takes a `dnssec.max_per_minute` token for each request a resolver sends beyond the first of
+/// one [`ChainResolver::answer`] call (the next member after one that failed, #72): the limit
+/// counts requests, not queries. Its wait, like the first's, isn't the validation's own time.
+#[async_trait]
+pub trait Charge: Send + Sync {
+    async fn another(&self);
+}
+
+/// No charge: for a query asked outside a validation.
+pub struct Free;
+
+#[async_trait]
+impl Charge for Free {
+    async fn another(&self) {}
 }
 
 /// Sends one query with DO=1 and CD=1 and returns the raw answer (core.md §8).
 #[async_trait]
 pub trait ChainResolver: Send + Sync {
-    /// Whether a request can currently be attempted. A positive answer can race a disconnect.
+    /// Whether a request can currently be attempted. A positive answer can race a failure.
     async fn available(&self) -> bool {
         true
     }
     async fn query(&self, qname: &Name, qtype: RecordType) -> Result<Vec<u8>, ResolveError>;
+    /// The answer and the member that gave it (#72); by default no one is named. The first
+    /// request's token is taken already; `charge` takes one for each request after it.
+    async fn answer(
+        &self,
+        qname: &Name,
+        qtype: RecordType,
+        _charge: &dyn Charge,
+    ) -> Result<(Vec<u8>, Option<Answered>), ResolveError> {
+        self.query(qname, qtype).await.map(|w| (w, None))
+    }
 }
 
 /// The query core sends for a chain lookup or fallback: RD=1, CD=1, EDNS with DO=1 (core.md §8).
@@ -287,7 +335,7 @@ impl Limiter {
 }
 
 type ChainKey = (String, u16);
-type ChainMap = HashMap<ChainKey, (Vec<u8>, Instant)>;
+type ChainMap = HashMap<ChainKey, (Vec<u8>, Option<Answered>, Instant)>;
 
 /// Chain answers cached per their TTLs, shared by every validation (core.md §8).
 #[derive(Default)]
@@ -302,20 +350,20 @@ struct ChainInner {
 }
 
 impl ChainCache {
-    fn get(&self, key: &(String, u16)) -> Option<Vec<u8>> {
+    fn get(&self, key: &(String, u16)) -> Option<(Vec<u8>, Option<Answered>)> {
         let g = self.inner.lock().ok()?;
-        let (wire, until) = g.map.get(key)?;
-        (Instant::now() < *until).then(|| wire.clone())
+        let (wire, by, until) = g.map.get(key)?;
+        (Instant::now() < *until).then(|| (wire.clone(), by.clone()))
     }
 
-    /// Caches an answer a validation fetched.
-    fn put(&self, key: (String, u16), wire: Vec<u8>, ttl: u32) {
+    /// Caches an answer a validation fetched, with the member that gave it.
+    fn put(&self, key: (String, u16), wire: Vec<u8>, by: Option<Answered>, ttl: u32) {
         if ttl == 0 {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
         let until = Instant::now() + Duration::from_secs(u64::from(ttl.min(CHAIN_CACHE_MAX_TTL)));
-        if g.map.insert(key.clone(), (wire, until)).is_none() {
+        if g.map.insert(key.clone(), (wire, by, until)).is_none() {
             g.order.push_back(key);
         }
         while g.map.len() > CHAIN_CACHE_ENTRIES {
@@ -563,6 +611,7 @@ fn capture_dispatch() -> tracing::Dispatch {
 #[derive(Default)]
 struct Trace {
     chain: Vec<ChainAnswer>,
+    answered: Vec<Answered>,
     failed: Option<String>,
     unreachable: bool,
     stale: bool,
@@ -605,6 +654,21 @@ struct RateInner {
 
 /// One request's wait; dropping it ends the wait.
 pub struct RateWait<'a>(&'a RateWaits);
+
+/// The adapter's [`Charge`]: a token from the validator's limiter, the wait counted as a rate
+/// wait (outside [`VALIDATION_TIMEOUT`]).
+struct AdapterCharge<'a> {
+    limiter: &'a Limiter,
+    waits: &'a RateWaits,
+}
+
+#[async_trait]
+impl Charge for AdapterCharge<'_> {
+    async fn another(&self) {
+        let _wait = self.waits.begin();
+        self.limiter.acquire().await;
+    }
+}
 
 impl RateWaits {
     /// A request starts waiting for a token.
@@ -747,6 +811,17 @@ impl Adapter {
         }
     }
 
+    /// Notes the member that answered a query the validation used (fetched now or cached).
+    fn note_answered(&self, by: Option<&Answered>) {
+        let Some(by) = by else { return };
+        if let Ok(mut t) = self.trace.lock()
+            && t.answered.len() < MAX_ANSWERED
+            && !t.answered.contains(by)
+        {
+            t.answered.push(by.clone());
+        }
+    }
+
     fn record_chain(&self, q: &Query, wire: &[u8]) {
         if !matches!(q.query_type(), RecordType::DNSKEY | RecordType::DS) {
             return;
@@ -810,7 +885,8 @@ impl Adapter {
         }
         let is_fallback = self.fallback.as_ref().is_some_and(|f| same_question(f, &q));
         let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
-        if !is_fallback && let Some(wire) = self.shared.cache.get(&key) {
+        if !is_fallback && let Some((wire, by)) = self.shared.cache.get(&key) {
+            self.note_answered(by.as_ref());
             self.record_chain(&q, &wire);
             return self.respond(&q, wire, false, false);
         }
@@ -819,7 +895,9 @@ impl Adapter {
                 return Err(NetError::from("trace poisoned"));
             };
             if t.unreachable {
-                return Err(NetError::from("no edge DoH listener reachable"));
+                return Err(NetError::from(
+                    "no member of the DNSSEC audit's upstream group reachable",
+                ));
             }
             if t.requests >= MAX_REQUESTS_PER_VALIDATION {
                 drop(t);
@@ -832,7 +910,16 @@ impl Adapter {
             let _wait = self.waits.begin();
             self.shared.limiter.acquire().await;
         }
-        let wire = match self.shared.resolver.query(q.name(), q.query_type()).await {
+        let charge = AdapterCharge {
+            limiter: &self.shared.limiter,
+            waits: &self.waits,
+        };
+        let (wire, by) = match self
+            .shared
+            .resolver
+            .answer(q.name(), q.query_type(), &charge)
+            .await
+        {
             Ok(w) => w,
             Err(ResolveError::Unreachable(why)) => {
                 if let Ok(mut t) = self.trace.lock() {
@@ -842,6 +929,7 @@ impl Adapter {
             }
             Err(ResolveError::Failed(why)) => return Err(self.fail(why)),
         };
+        self.note_answered(by.as_ref());
         let msg = Message::from_vec(&wire).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
         let rcode = msg.metadata.response_code;
         if is_fallback {
@@ -868,7 +956,7 @@ impl Adapter {
             }
         }
         if !is_fallback {
-            self.shared.cache.put(key, wire.clone(), cache_ttl(&msg));
+            self.shared.cache.put(key, wire.clone(), by, cache_ttl(&msg));
             self.record_chain(&q, &wire);
         }
         self.respond(&q, wire, is_fallback, false)
@@ -1200,6 +1288,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     let kinds = captured.lock().map(|g| g.clone()).unwrap_or_default();
     let mut v = Verdict {
         chain: std::mem::take(&mut t.chain),
+        answered: std::mem::take(&mut t.answered),
         failed: t.failed.clone(),
         unreachable: t.unreachable,
         stale: t.stale,

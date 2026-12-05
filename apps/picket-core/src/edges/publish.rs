@@ -608,7 +608,6 @@ impl Publisher {
             },
             requests: crate::edges::requests(&state.db, edge).await?,
             secrets: shared.secrets.clone(),
-            core_ips: shared.core_ips.clone(),
             lanca_root: Some(shared.lanca_root.clone()),
         })
     }
@@ -1214,7 +1213,6 @@ pub struct SharedInputs {
     /// provider's set; edge.md §17), by provider.
     pub verdict_overlays: BTreeMap<String, u64>,
     pub release: Option<crate::edges::render::ReleaseInput>,
-    pub core_ips: Vec<std::net::IpAddr>,
     /// The LAN CA's current root (`EdgeConfig.lanca_root`, core.md §11).
     pub lanca_root: String,
 }
@@ -1309,7 +1307,6 @@ impl SharedInputs {
             verdict_overlays,
             verdict_directories,
             release: state.edges.releases.offer(),
-            core_ips: state.core_ips().as_ref().clone(),
             lanca_root: state.lanca.load().fingerprint(),
         })
     }

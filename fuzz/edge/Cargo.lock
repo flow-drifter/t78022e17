@@ -1269,11 +1269,13 @@ dependencies = [
  "blake3",
  "jiff",
  "rand",
+ "rustls-pki-types",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1345,7 +1347,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "webpki-roots",
  "x509-parser",
 ]
 

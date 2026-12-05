@@ -510,9 +510,14 @@ pub struct Upstream {
     /// DoH path, default `/dns-query` ([`is_doh_path`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// PEM certificates, the only roots its certificate is checked against (core resolves the
-    /// upstream's trust store to them); `None` = the Mozilla roots.
+    /// PEM certificates its certificate is checked against (core resolves the upstream's trust
+    /// store to them): the only roots, or beside Mozilla's with `mozilla_roots`; `None` = the
+    /// Mozilla roots (`roots::mozilla`).
     pub trust_store: Option<String>,
+    /// With `trust_store`: Mozilla's roots are trusted too (the store's `mozilla_roots`, #73).
+    /// Missing (an older core) means the store's certificates alone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mozilla_roots: bool,
     /// Who runs it (`cloudflare`, `quad9`, …), as core holds it: the edge logs it with each
     /// answer the upstream gave, so core's cross-check knows who answered as the edge saw it
     /// (core.md §8). Never used to reach the upstream. 1–64 of `a-z`, `0-9`, `.`, `_`, `-`.
@@ -608,6 +613,7 @@ impl Default for Upstream {
             tls_host: None,
             path: None,
             trust_store: None,
+            mozilla_roots: false,
             operator: None,
         }
     }
@@ -830,10 +836,14 @@ pub struct LookupProviderConfig {
     /// the manifest names.
     pub config: serde_json::Value,
     pub cache_generation: String,
-    /// PEM certificates, the only roots for the provider's HTTPS requests (core resolves the
-    /// provider's trust store to them); `None` = the Mozilla roots.
+    /// PEM certificates for the provider's HTTPS requests (core resolves the provider's trust
+    /// store to them): the only roots, or beside Mozilla's with `mozilla_roots`; `None` = the
+    /// Mozilla roots.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
+    /// With `trust_store`: Mozilla's roots are trusted too (the store's `mozilla_roots`, #73).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mozilla_roots: bool,
     #[serde(flatten)]
     pub settings: LookupSettings,
 }

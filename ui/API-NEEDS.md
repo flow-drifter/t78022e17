@@ -626,7 +626,8 @@ and the scope pickers its "no warn or cold-capable bundle" rule, each with the r
 **Served** (`apps/picket-core/src/config/applies.rs`): `GET /feed-formats` says what each format
 holds (rule types, policy options, format options, line format, reference only);
 `FeedStatus.applicable` says per setting path whether it acts for this feed and why not;
-`GET /profiles/{id}/managed` lists the fields Picket manages on the DNSSEC validator's profile.
+`GET /profiles/{id}/managed` listed the fields Picket managed on the DNSSEC validator's profile
+(gone with that profile, #72: no profile has fields Picket manages).
 A bundle's purpose-dependent fields are marked in the schema (`x-picket.applies_when`).
 
 ## A-11 Effective values with provenance — P1

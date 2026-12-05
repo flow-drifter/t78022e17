@@ -597,9 +597,8 @@ async fn an_edges_disk_limit_is_its_file_systems_size() {
     assert_eq!(b[0]["value"].as_f64(), Some(10_000.0), "the size, not used plus free");
 }
 
-/// A-10: what each format holds, which of a feed's settings act given its format and modes,
-/// the fields Picket manages on the DNSSEC validator profile, and the bundle fields that apply
-/// to block bundles only.
+/// A-10: what each format holds, which of a feed's settings act given its format and modes, and
+/// the bundle fields that apply to block bundles only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn applicability_is_served() {
     let c = core().await;
@@ -622,9 +621,6 @@ async fn applicability_is_served() {
     let (_, s) = get(&c, "/feeds/ab/status").await;
     assert_eq!(s["applicable"]["rule_policy.browser_changes"]["applies"], false, "browser rules are dropped by default: {s}");
     assert_eq!(s["applicable"]["rule_policy.redirects"]["applies"], true);
-    let (st, m) = get(&c, "/profiles/dnssec-validator/managed").await;
-    assert_eq!(st, StatusCode::OK, "{m}");
-    assert!(m["managed"].as_array().unwrap().iter().any(|x| x["path"] == "query_log"), "{m}");
     let (_, doc) = get(&c, "/openapi.json").await;
     let b = &doc["components"]["schemas"]["BundleDef"]["properties"]["hot_max_mib"];
     assert_eq!(b["x-picket"]["applies_when"]["purpose"], json!(["block"]), "{b}");

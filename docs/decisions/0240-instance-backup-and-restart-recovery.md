@@ -214,7 +214,7 @@ everything.
   cross-check, log analysis, evidence, retro-match, trial checks, the transition replay, metric
   outboxes and bundle builds all used it;
 - the log writer's refusal while the logs were emptied, and the `503` to log batches meanwhile;
-- `restore_holds`, `restore_pending` and `restore_applied` (`core.db` schema version 26);
+- `restore_holds`, `restore_pending` and `restore_applied` (`core.db` schema version 27);
 - the `restore` UI event.
 
 Until #82 lands, there is no way to import a configuration. Picket is pre-release, so that gap is

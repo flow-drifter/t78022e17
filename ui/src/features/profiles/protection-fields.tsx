@@ -150,15 +150,6 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
   const providers = useEntities("lookup-providers");
   const { v, savedValues, creating } = api;
   const profileId = api.saved?.id ?? "";
-  if (api.validator)
-    return (
-      <FormSection title="No filtering, by design">
-        <Explain>
-          This is the profile Picket&apos;s DNSSEC audit resolves through. It has to see answers as the upstream gives them, so it has no block or allow bundles, no trials, no lookup providers and no forward zones, and core refuses a save
-          that adds one.
-        </Explain>
-      </FormSection>
-    );
   const all = bundles.data ?? [];
   const blockChoices: ListChoice[] = all.filter((b) => (b.purpose ?? "block") === "block").map((b) => ({ value: b.id ?? "", blocked: v.trial_bundles.includes(b.id ?? "") ? "on trial here: use Enforce" : null }));
   const allowChoices: ListChoice[] = all.filter((b) => b.purpose === "allow").map((b) => ({ value: b.id ?? "" }));

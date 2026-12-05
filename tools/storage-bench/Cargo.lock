@@ -2099,11 +2099,13 @@ dependencies = [
  "blake3",
  "jiff",
  "rand 0.10.4",
+ "rustls-pki-types",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2193,7 +2195,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "webpki-roots",
  "x509-parser",
 ]
 
@@ -2234,7 +2235,6 @@ dependencies = [
  "tower",
  "tracing",
  "url",
- "webpki-roots",
 ]
 
 [[package]]

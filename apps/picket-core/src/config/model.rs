@@ -418,9 +418,9 @@ pub struct ProxyDef {
     /// Omit for an unauthenticated proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<ProxyAuth>,
-    /// HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own
-    /// certificate; never for a destination inside its tunnel. Omit for the public roots
-    /// (Mozilla's list).
+    /// HTTPS proxies: the trust store that vouches for the proxy's own certificate (its
+    /// certificates, beside Mozilla's roots unless the store turns those off); never for a
+    /// destination inside its tunnel. Omit for the public roots (Mozilla's list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
 }
@@ -505,19 +505,31 @@ mod proxy_secret {
 }
 
 /// A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
-/// the only roots for whatever names it (an upstream, a feed provider's downloads, a lookup
-/// provider's HTTPS requests). Trust anchors only: never a key or other secret.
+/// roots for whatever names it (an upstream, a feed provider's downloads, a lookup provider's
+/// HTTPS requests, an HTTPS proxy's own certificate), beside Mozilla's roots unless
+/// `mozilla_roots` is off (#73). Trust anchors only: never a key or other secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrustStoreDef {
     pub id: String,
     pub name: String,
-    /// `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,
-    /// at most 64 KiB. The CA flag isn't required.
+    /// `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): up to 256
+    /// certificates, at most 64 KiB; at least one unless `mozilla_roots` is on. The CA flag isn't
+    /// required.
+    #[serde(default)]
     pub pem: String,
+    /// Mozilla's roots are trusted too (on by default): what names the store trusts Mozilla's
+    /// roots plus its certificates. Off: its certificates only. It applies to every consumer of
+    /// the store; one that needs the other policy names a second store.
+    #[serde(default = "mozilla_roots_default")]
+    pub mozilla_roots: bool,
     /// Each certificate as parsed: subject, issuer, validity (read-only; ignored on save).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<super::trust::CertificateSummary>,
+}
+
+fn mozilla_roots_default() -> bool {
+    true
 }
 
 /// One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an
@@ -540,8 +552,9 @@ pub struct UpstreamDef {
     pub tls_host: Option<String>,
     /// The DoH path, default `/dns-query`.
     pub path: Option<String>,
-    /// DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's
-    /// certificate is checked against; null = the public roots (Mozilla's list).
+    /// DoT and DoH: the id of the trust store this upstream's certificate is checked against (its
+    /// certificates, beside Mozilla's roots unless the store turns those off); null = the public
+    /// roots (Mozilla's list).
     pub trust_store: Option<String>,
     /// Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
     /// cross-check resolver independent (core.md §8); edges log it with the answers it gives.
@@ -873,10 +886,10 @@ pub struct FeedProviderDef {
     /// Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
-    /// The trust store whose certificates are the only roots for this provider's downloads, through
-    /// its proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own
-    /// certificate is checked against the proxy's trust store). Omit for the public roots
-    /// (Mozilla's list).
+    /// The trust store this provider's downloads are checked against (its certificates, beside
+    /// Mozilla's roots unless the store turns those off), through its proxy's tunnel when it has
+    /// one (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the
+    /// proxy's trust store). Omit for the public roots (Mozilla's list).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
     pub id: String,
@@ -1200,9 +1213,10 @@ pub struct LookupProviderDef {
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     pub proxy: DirectConnection,
-    /// HTTP modules (`http_json`): the trust store whose certificates are the only roots for the
-    /// provider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's
-    /// list). Managed: it never inherits from a preset.
+    /// HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked
+    /// against, on core and on edges (its certificates, beside Mozilla's roots unless the store
+    /// turns those off); omit for the public roots (Mozilla's list). Managed: it never inherits
+    /// from a preset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
     pub id: String,

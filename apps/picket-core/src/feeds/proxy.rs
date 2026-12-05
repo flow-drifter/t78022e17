@@ -1,6 +1,6 @@
 //! Resolve the provider's current route for each check and signed SQS operation, and the roots
-//! its downloads trust: the provider's trust store alone when it names one (decision record
-//! 0220). SQS keeps the public roots: the store is for the feed's own servers, not AWS. An HTTPS
+//! its downloads trust: the provider's trust store when it names one, alone or beside Mozilla's
+//! roots as the store says (decision record 0220, #73). SQS keeps the public roots: the store is for the feed's own servers, not AWS. An HTTPS
 //! proxy's own certificate is checked against the proxy's trust store, apart from the
 //! destination's inside its tunnel.
 use std::sync::Arc;
@@ -11,8 +11,11 @@ use rusqlite::OptionalExtension;
 use super::{Feeds, sqs::PollOwner};
 use crate::config::ConfigStore;
 use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
+use crate::config::trust::Roots;
 use crate::error::CoreError;
-use crate::modules::download::client::{Http, HttpError, HttpOptions, HttpRoute, RouteGuard, Socks5};
+use crate::modules::download::client::{
+    Http, HttpError, HttpOptions, HttpRoute, ProxyTrust, RouteGuard, Socks5,
+};
 use crate::settings::ResolverGroup;
 use crate::state::SharedState;
 
@@ -31,11 +34,11 @@ pub(super) enum Selection {
 struct RouteSnapshot {
     definition: Option<ProxyDef>,
     revision: RouteRevision,
-    /// The provider's trust store as PEM (empty when the store it names is gone: nothing is
-    /// trusted then); `None` for the public roots.
-    trust_store: Option<String>,
-    /// The selected HTTPS proxy's trust store as PEM, likewise.
-    proxy_trust_store: Option<String>,
+    /// The provider's trust store as PEM and flag (`config::trust::Roots`; nothing is trusted
+    /// when the store it names is gone); the public roots without one.
+    trust_store: Roots,
+    /// The selected HTTPS proxy's trust store, likewise; `None` for the public roots.
+    proxy_trust_store: Option<ProxyTrust>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,10 +64,10 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                     "SQS task no longer owns this provider and trigger"
                 );
             }
-            let (selected, body, creation_gen, proxy_gen, store, pem, proxy_pem) = tx
+            let (selected, body, creation_gen, proxy_gen, store, pem, proxy_pem, mozilla, proxy_mozilla) = tx
                 .query_row(
                     "SELECT f.proxy_id, p.body_json, s.creation_gen, coalesce(s.proxy_gen, 0),
-                            f.trust_store_id, t.pem, pt.pem
+                            f.trust_store_id, t.pem, pt.pem, t.mozilla_roots, pt.mozilla_roots
                      FROM feed_providers f LEFT JOIN proxies p ON p.id = f.proxy_id
                      LEFT JOIN trust_stores t ON t.id = f.trust_store_id
                      LEFT JOIN trust_stores pt ON pt.id = json_extract(p.body_json, '$.trust_store')
@@ -79,6 +82,8 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                             row.get::<_, Option<String>>(4)?,
                             row.get::<_, Option<String>>(5)?,
                             row.get::<_, Option<String>>(6)?,
+                            row.get::<_, Option<bool>>(7)?,
+                            row.get::<_, Option<bool>>(8)?,
                         ))
                     },
                 )
@@ -100,11 +105,18 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                 (Some(_), Some(body)) => Some(serde_json::from_str(&body)?),
                 (Some(_), None) => bail!("selected proxy does not exist"),
             };
-            let trust_store = store.map(|_| pem.unwrap_or_default());
-            let proxy_trust_store = definition
-                .as_ref()
-                .and_then(|d| d.trust_store.as_ref())
-                .map(|_| proxy_pem.unwrap_or_default());
+            let trust_store = match store {
+                Some(_) => Roots::of_store(pem.as_deref(), mozilla.unwrap_or(false)),
+                None => Roots::default(),
+            };
+            let proxy_trust_store =
+                definition
+                    .as_ref()
+                    .and_then(|d| d.trust_store.as_ref())
+                    .map(|_| ProxyTrust {
+                        pem: proxy_pem.unwrap_or_default(),
+                        mozilla_roots: proxy_mozilla.unwrap_or(false),
+                    });
             Ok(RouteSnapshot {
                 definition,
                 revision,
@@ -123,9 +135,9 @@ struct ProviderRoute {
     proxy: Option<HttpRoute>,
     resolver: Option<ResolverGroup>,
     owner: Option<Arc<PollOwner>>,
-    /// The roots its requests trust: the trust store for downloads, the public roots (`None`)
-    /// for SQS.
-    trust_store: Option<String>,
+    /// The roots its requests trust: the trust store for downloads, the public roots
+    /// (`Roots::default()`) for SQS.
+    trust_store: Roots,
 }
 
 /// Core's resolver as a direct route uses it now: the `resolver` setting's group resolved to
@@ -153,7 +165,7 @@ impl ProviderRoute {
             None => (None, direct_resolver(config)),
         };
         let (owner, trust_store) = match selection {
-            Selection::Sqs(owner) => (Some(owner), None),
+            Selection::Sqs(owner) => (Some(owner), Roots::default()),
             Selection::Check { .. } => (None, stored.trust_store.clone()),
         };
         Ok(Self {
@@ -213,7 +225,7 @@ impl ProviderRoute {
 async fn resolve_proxy(
     config: &ConfigStore,
     proxy: &ProxyDef,
-    proxy_trust_store: Option<String>,
+    proxy_trust_store: Option<ProxyTrust>,
 ) -> Result<HttpRoute> {
     let credentials = if let Some(auth) = &proxy.authentication {
         let values = config
@@ -289,7 +301,8 @@ impl Feeds {
         let opts = HttpOptions {
             proxy: route.proxy.clone(),
             resolver: route.resolver.clone(),
-            trust_store: route.trust_store.clone(),
+            trust_store: route.trust_store.pem.clone(),
+            mozilla_roots: route.trust_store.mozilla_roots,
             route_guard: Some(route.guard(state.config.clone(), provider.to_owned())),
             ..self.http_opts.clone()
         };

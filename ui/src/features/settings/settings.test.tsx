@@ -512,6 +512,25 @@ describe("the tabs", () => {
     expect(puts(calls)[0]!.body).toEqual({ crosscheck: { ...VIEW.settings.crosscheck, enabled: true, group: "quad9" } });
   });
 
+  it("Audits names the DNSSEC audit's upstream group: Cloudflare's by default, any encrypted group, with no listener or source addresses (#72)", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
+    renderApp("/settings?tab=dnssec");
+    expect(await screen.findByRole("list", { name: "Upstreams of Cloudflare" }, T)).toBeInTheDocument();
+    expect(screen.getByText("The audit's upstreams see every name it checks")).toBeInTheDocument();
+    expect(screen.queryByText(/Listener used for audit lookups|Addresses core's lookups come from/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Use the default" })).toBeNull();
+    // No independence rule: the group that forwards queries is offered too; plain DNS is not.
+    await user.click(screen.getByRole("button", { name: "Upstream group that answers the audit" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    expect(dialog.getByRole("button", { name: /^Home router home 1 upstream, plain DNS · not taken: it holds plain DNS upstreams/ })).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: /^Quad9/ }));
+    expect(screen.getByRole("button", { name: "Use the default" })).toBeInTheDocument();
+    await save(user);
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toEqual({ dnssec: { group: "quad9" } });
+  });
+
   it("says a cross-check group whose upstreams forward queries, or share their operator, is refused (#11)", async () => {
     const user = userEvent.setup();
     mockApi(NET);

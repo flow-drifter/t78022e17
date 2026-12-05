@@ -690,27 +690,15 @@ async fn source_overrides_and_unknown_admission_do_not_claim_a_refusal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn proposed_labels_scope_heads_and_keep_dnssec_core_admission() {
-    use std::sync::Arc;
+async fn proposed_labels_scope_heads() {
     let (c, edge) = setup().await;
-    let ip = "192.0.2.50".parse().unwrap();
-    let mut core_ips = c.state.core_ips().to_vec();
-    core_ips.push(ip);
-    c.state.core_ips.store(Arc::new(core_ips));
-    c.state
-        .edges
-        .publisher
-        .render(&c.state, Some([edge.id.clone()].into()))
-        .await
-        .unwrap();
     let mut b = body(&edge, "clean.preview.demo");
-    b["device"] = json!(ip);
-    b["profile"] = json!("dnssec-validator");
+    b["profile"] = json!("preview-profile");
     b["after"] = json!("proposed");
     b["proposed_change"] = json!({"kind":"profile","id":"preview-profile","op":"put","body":profile()});
     let r = preview(&c, b.clone()).await;
-    assert_eq!(r["before"]["selection"]["profile"], "dnssec-validator", "{r}");
-    assert_eq!(r["after"]["selection"]["profile"], "dnssec-validator", "{r}");
+    assert_eq!(r["before"]["selection"]["profile"], "preview-profile", "{r}");
+    assert_eq!(r["after"]["selection"]["profile"], "preview-profile", "{r}");
     let mut p = profile();
     p["block"] = json!([]);
     b["proposed_change"]["body"] = p;

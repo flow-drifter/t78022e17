@@ -4199,8 +4199,8 @@ impl Setup {
 }
 
 /// #186 (decision record 0042): a profile with `query_log: none` and an async attachment gets its
-/// checks derived into the edge's config (nothing to configure; neither the default nor the
-/// validator profile gets any): the query types of the provider's scope, and answers (it attaches
+/// checks derived into the edge's config (nothing to configure; the default profile gets none):
+/// the query types of the provider's scope, and answers (it attaches
 /// a security provider). Its `check` records queue core's lookups and are stored nowhere
 /// searchable (no partition, no `log_records` or `queries_by_transport`, their own `log_checks`).
 /// The Block core's lookup brings raises `category_answered` for the answer noted without a
@@ -4223,7 +4223,6 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
             c.get("kids").is_some_and(|k| {
                 k.allowed_late == ["A", "AAAA", "CNAME", "HTTPS"] && k.answers && !k.retries
             }) && !c.contains_key("default")
-                && !c.contains_key("dnssec-validator")
         })
     })
     .await;

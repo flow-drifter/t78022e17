@@ -41,10 +41,9 @@
 //! discarded.
 //!
 //! **Listener certificates** (#160): a rotation is planned, disruptive maintenance. No previous
-//! root is kept: from the commit, core's own TLS to edge DoH listeners (the DNSSEC validator,
-//! core.md §8) trusts the new root alone, so a listener serving a certificate from the old root is
-//! unreachable to core until its edge re-issues (a TLS failure is a connect failure there: what
-//! waits for the listener waits, it doesn't fail). Devices trust the new root only once someone
+//! root is kept: from the commit, a client that trusts the current root alone refuses a listener
+//! serving a certificate from the old root until its edge re-issues. Core's DNSSEC audit no longer
+//! goes through listeners (#72), so nothing of core's waits on them. Devices trust the new root only once someone
 //! installs it on them, whatever the edges serve; a browser using the extension against an edge's
 //! HTTPS API, and a `trust_store` pasted with the old root, need the new one too. An online edge
 //! re-issues within moments; an offline one when it reconnects, straight from the root current
@@ -244,9 +243,8 @@ fn listener_certs_of(model: &Model, state: &AppState, only: Option<&str>) -> Vec
 }
 
 /// What `edge` reports its listener `listener` serves, against the current root `current`. Reads
-/// the one report in place (`Hub::cert_root`): the DNSSEC validator asks for each listener of
-/// every chain query.
-pub fn cert_state(
+/// the one report in place (`Hub::cert_root`).
+fn cert_state(
     state: &AppState,
     edge: &str,
     listener: &str,

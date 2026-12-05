@@ -261,7 +261,7 @@ function Queue({ crosscheckOn }: { crosscheckOn: boolean }) {
         </>
       ),
     },
-    { id: "next", header: "Next try", priority: "status", className: "text-small sm:whitespace-nowrap", cell: (it) => (it.next_at ? <TimeAgo value={it.next_at} /> : "when a listener is reachable") },
+    { id: "next", header: "Next try", priority: "status", className: "text-small sm:whitespace-nowrap", cell: (it) => (it.next_at ? <TimeAgo value={it.next_at} /> : "when an upstream of the audit's group is reachable") },
     { id: "kind", header: "What is checked", priority: "detail", from: "md", className: "text-small", cell: (it) => <span title={kindOf(it.kind)?.help}>{kindOf(it.kind)?.label}</span> },
     { id: "records", header: "Records", priority: "detail", from: "md", align: "right", className: "tabular-nums", cell: (it) => formatNumber(it.records) },
     { id: "attempts", header: "Attempts", priority: "detail", from: "md", align: "right", className: "tabular-nums", cell: (it) => it.attempts },
@@ -272,7 +272,7 @@ function Queue({ crosscheckOn }: { crosscheckOn: boolean }) {
   return (
     <Panel
       title="Waiting to be checked"
-      description="Checks that need a network request (the chain of keys, or core's own query), earliest due first, paced by the requests-per-minute limit in Settings. While no edge's DoH listener is reachable they wait without using up attempts."
+      description="Checks that need a network request (the chain of keys, or core's own query), earliest due first, paced by the requests-per-minute limit in Settings. While no upstream of the audit's group is reachable they wait without using up attempts."
     >
       <QueryView query={queue} what="The DNSSEC queue" rows={4}>
         {(q) => (
@@ -414,8 +414,7 @@ export function DnssecPage() {
                     </Link>
                   ),
                 ],
-                ["Chains are fetched through", d?.listener ? <Mono>{escapeControl(d.listener)}</Mono> : "the first DoH listener on a connected edge"],
-                ["From", d?.source_ips?.length ? <SafeText mono>{d.source_ips.join(", ")}</SafeText> : "core's own addresses"],
+                ["Keys are fetched from", d?.group ? <>the upstream group <Mono>{escapeControl(d.group)}</Mono>, by core itself</> : "the Cloudflare group, by core itself"],
                 ["Pace", `at most ${formatNumber(d?.max_per_minute ?? 120)} requests a minute; a name is checked again after ${escapeControl(d?.dedupe_window ?? "1d")}`],
               ]}
             />

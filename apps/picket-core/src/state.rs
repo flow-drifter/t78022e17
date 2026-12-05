@@ -103,8 +103,7 @@ pub struct AppState {
     pub lanca: ArcSwap<LanCa>,
     /// LAN CA rotations, the web certificate's refresh and the listener alert (`lanca::rotation`).
     pub lanca_rt: crate::lanca::rotation::Runtime,
-    /// Core's own addresses (refreshed periodically): `Host` allowlist, web certificate,
-    /// default `dnssec.source_ips`.
+    /// Core's own addresses (refreshed periodically): `Host` allowlist, web certificate.
     pub core_ips: ArcSwap<Vec<IpAddr>>,
     pub auth: crate::web::auth::AuthState,
     /// The managed web certificate the web port serves (`web.tls = managed`), swapped when it is

@@ -28,7 +28,7 @@ use url::Url;
 
 pub use picket_proxy::{
     Socks5,
-    http::{HttpRoute, valid_tls_name},
+    http::{HttpRoute, ProxyTrust, valid_tls_name},
 };
 
 /// Host admission check shared by every clone of a provider's connection pool.
@@ -69,10 +69,13 @@ pub struct HttpOptions {
     pub max_redirects: usize,
     /// Extra trusted roots (DER), beside the Mozilla roots (tests).
     pub extra_roots: Vec<Vec<u8>>,
-    /// PEM certificates that replace the roots (a provider's trust store): the only roots, so
-    /// neither the Mozilla roots nor `extra_roots` are trusted. `None`: the Mozilla roots and
-    /// `extra_roots`.
+    /// PEM certificates of a provider's trust store. Without `mozilla_roots` they are the only
+    /// roots, so neither the Mozilla roots nor `extra_roots` are trusted; with it they are
+    /// trusted beside them. `None`: the Mozilla roots and `extra_roots`.
     pub trust_store: Option<String>,
+    /// With `trust_store`: Mozilla's roots (and `extra_roots`) too (the store's `mozilla_roots`,
+    /// #73).
+    pub mozilla_roots: bool,
     /// Host name → address overrides, before any resolver (tests).
     pub resolve: Vec<(String, SocketAddr)>,
     /// Port paired with IPs returned by the configured DNS server in loopback integration tests.
@@ -99,6 +102,7 @@ impl Default for HttpOptions {
             max_redirects: 5,
             extra_roots: vec![],
             trust_store: None,
+            mozilla_roots: false,
             resolve: vec![],
             #[cfg(feature = "testkit")]
             test_dns_port: 0,
@@ -368,32 +372,57 @@ impl std::fmt::Debug for Http {
     }
 }
 
-/// The roots `opts` trusts for destinations: its trust store's certificates alone, or the
-/// Mozilla roots and `extra_roots`.
+/// The roots `opts` trusts for destinations: its trust store's certificates, alone or beside the
+/// Mozilla roots and `extra_roots`, or the Mozilla roots and `extra_roots` without a store.
 pub fn roots(opts: &HttpOptions) -> anyhow::Result<rustls::RootCertStore> {
-    match &opts.trust_store {
-        Some(pem) => pem_roots(pem, "the trust store"),
-        None => public_roots(&opts.extra_roots),
-    }
+    store_roots(
+        opts.trust_store.as_deref(),
+        opts.mozilla_roots,
+        &opts.extra_roots,
+        "the trust store",
+    )
 }
 
-/// A trust store's certificates as roots; at least one.
-fn pem_roots(pem: &str, what: &str) -> anyhow::Result<rustls::RootCertStore> {
+/// A trust store's certificates (`pem`), with the public roots when `mozilla` is set (#73): then
+/// it may be empty. Otherwise it must hold at least one certificate, so an empty or missing store
+/// trusts nothing rather than falling back, and text without one is refused either way. `None`:
+/// the public roots.
+pub fn store_roots(
+    pem: Option<&str>,
+    mozilla: bool,
+    extra: &[Vec<u8>],
+    what: &str,
+) -> anyhow::Result<rustls::RootCertStore> {
     use rustls_pki_types::pem::PemObject;
-    let mut roots = rustls::RootCertStore::empty();
+    let Some(pem) = pem else {
+        return public_roots(extra);
+    };
+    let mut roots = if mozilla {
+        public_roots(extra)?
+    } else {
+        rustls::RootCertStore::empty()
+    };
+    let mut own = 0usize;
     for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
         roots
             .add(c.map_err(|e| anyhow::anyhow!("{what}: {e}"))?)
             .map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
+        own += 1;
     }
-    anyhow::ensure!(!roots.is_empty(), "{what} holds no certificate");
+    // None is fine only for a store that adds Mozilla's roots and holds nothing at all: text that
+    // reads as no certificate is refused, never quietly left out.
+    anyhow::ensure!(
+        own > 0 || (mozilla && pem.trim().is_empty()),
+        "{what} holds no certificate"
+    );
     Ok(roots)
 }
 
-/// The Mozilla roots and the test hook's extra roots.
+/// The Mozilla roots as Picket trusts them (`picket_api::roots`, less those with a TLS
+/// distrust-after date) and the test hook's extra roots.
 fn public_roots(extra: &[Vec<u8>]) -> anyhow::Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.extend(picket_api::roots::mozilla());
     for der in extra {
         roots
             .add(rustls_pki_types::CertificateDer::from(der.clone()))
@@ -506,10 +535,12 @@ impl Http {
             // reqwest checks the proxy hop and the destinations with this one configuration: the
             // proxy's own name goes to the proxy's roots, every other name to the destinations'.
             Some((name, store)) => {
-                let proxy_roots = match store {
-                    Some(pem) => pem_roots(pem, "the proxy's trust store")?,
-                    None => public_roots(&opts.extra_roots)?,
-                };
+                let proxy_roots = store_roots(
+                    store.map(|t| t.pem.as_str()),
+                    store.is_some_and(|t| t.mozilla_roots),
+                    &opts.extra_roots,
+                    "the proxy's trust store",
+                )?;
                 let verifier = SplitVerifier {
                     proxy_name: name,
                     proxy: WebPkiServerVerifier::builder_with_provider(
@@ -750,6 +781,9 @@ pub mod resolver {
         /// PEM text; null = the Mozilla roots.
         #[serde(default)]
         pub trust_store: Option<String>,
+        /// With `trust_store`: Mozilla's roots too (the store's `mozilla_roots`, #73).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub mozilla_roots: bool,
     }
 
     fn default_dot_port() -> u16 {
@@ -804,18 +838,12 @@ pub mod resolver {
         conn.port = up.port;
         let ns = NameServerConfig::new(up.ip, true, vec![conn]);
         let cfg = ResolverConfig::from_name_servers(vec![ns]);
-        let mut roots = rustls::RootCertStore::empty();
-        match &up.trust_store {
-            Some(pem) => {
-                use rustls_pki_types::pem::PemObject;
-                for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                    roots
-                        .add(c.map_err(|e| anyhow::anyhow!("resolver trust_store: {e}"))?)
-                        .map_err(|e| anyhow::anyhow!("resolver trust_store: {e}"))?;
-                }
-            }
-            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-        }
+        let roots = super::store_roots(
+            up.trust_store.as_deref(),
+            up.mozilla_roots,
+            &[],
+            "resolver trust_store",
+        )?;
         let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -1059,6 +1087,7 @@ pub mod resolver {
                     tls_host: "silent.example".into(),
                     path: None,
                     trust_store: None,
+                    mozilla_roots: false,
                 }
             };
             let g = ResolverGroup {
@@ -1117,6 +1146,35 @@ pub mod resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #73: a trust store's certificates alone, or beside the public roots (and the test hook's
+    /// extra roots, which stand in for them); an empty store only beside them; text without a
+    /// certificate never.
+    #[test]
+    fn a_store_adds_to_the_public_roots_or_replaces_them() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&key).unwrap();
+        let pem = ca.pem();
+        let extra = vec![ca.der().to_vec()];
+        let public = picket_api::roots::mozilla().count();
+        let n = |pem: Option<&str>, mozilla| store_roots(pem, mozilla, &extra, "the store").map(|r| r.len());
+        assert_eq!(
+            n(None, false).unwrap(),
+            public + 1,
+            "the public roots and the extra ones"
+        );
+        assert_eq!(n(Some(&pem), false).unwrap(), 1, "the store alone");
+        assert_eq!(n(Some(&pem), true).unwrap(), public + 2, "the store beside them");
+        assert_eq!(
+            n(Some(" \n"), true).unwrap(),
+            public + 1,
+            "an empty store adds nothing"
+        );
+        assert!(n(Some(""), false).is_err(), "an empty store alone trusts nothing");
+        assert!(n(Some("not a certificate"), true).is_err());
+    }
 
     /// README §2 Secrets: a request's `Debug` prints no resolved secret (user info, query,
     /// header values, body), only the method, origin, path and header names.
@@ -1251,6 +1309,7 @@ mod tests {
             tls_host: "dns.quad9.net".into(),
             path: None,
             trust_store: None,
+            mozilla_roots: false,
         };
         let opts = HttpOptions {
             resolver: Some(crate::client::resolver::ResolverGroup {
@@ -1294,6 +1353,7 @@ mod tests {
                     tls_host: "silent.example".into(),
                     path: None,
                     trust_store: None,
+                    mozilla_roots: false,
                 }],
             }),
             ..HttpOptions::default()
@@ -1355,6 +1415,7 @@ mod tests {
             tls_host: tls_host.into(),
             path: None,
             trust_store,
+            mozilla_roots: false,
         };
         let opts = HttpOptions {
             connect_timeout: Duration::from_millis(200),

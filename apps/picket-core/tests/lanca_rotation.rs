@@ -1,7 +1,7 @@
 //! LAN CA rotation (core.md §11 `lanca.zones`, security.md §2; `lanca::rotation`): a zones change
 //! in `PUT settings` makes a new root, committed with the settings; the real edge re-issues its
-//! managed listener certificate (edge.md §5) while core's DNSSEC validator keeps reaching its DoH
-//! listener (core.md §8) once it has (#160: core trusts the current root alone and keeps no
+//! managed listener certificate (edge.md §5), and a LAN client trusting the current root alone
+//! reaches its DoH listener once it has (#160: core trusts the current root alone and keeps no
 //! previous root; an offline edge never holds a rotation up and re-issues from the latest root when
 //! it reconnects; each listener shows what its edge reports); a stop at any step is recovered at
 //! start; a refused request changes nothing.
@@ -16,7 +16,7 @@ use common::edge::FakeEdge;
 use hickory_net::proto::rr::RecordType;
 use jiff::Timestamp;
 use picket_core::config::Actor;
-use picket_core::dnssec::validator::ChainResolver;
+use picket_lookup::{DnsClientError, DnsServer, DnsServerClient};
 use picket_core::lanca::rotation::{STEPS, Step};
 use picket_core::state::SharedState;
 use picket_edge::service::{self, Options, Tuning};
@@ -234,14 +234,35 @@ fn stored_root(path: &Path) -> Option<String> {
     Some(picket_api::ids::cert_fingerprint(ca.as_ref()))
 }
 
-/// core.md §8: the validator's own query over DoH to the edge's listener (by IP with the
-/// listener's TLS name, trusting the LAN CA's roots). The edge answers its managed name itself.
-async fn validator_reaches(state: &SharedState) -> Result<(), String> {
-    let r = picket_core::dnssec::resolver::EdgeDoh::new(Arc::downgrade(state), &Default::default());
-    r.query(&common::zones::name("dns.home.arpa."), RecordType::A)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+/// A LAN client's query over DoH to the real edge's `lan-doh` listener, by IP with the listener's
+/// TLS name, trusting the LAN CA's current root alone (as a device that installed it does). The
+/// listener is reached once the TLS handshake succeeds: what the edge answers after it doesn't
+/// matter here. (Core's own DNSSEC queries no longer go through a listener, #72.)
+async fn lan_client_reaches(state: &SharedState) -> Result<(), String> {
+    let model = state.config.model().await.map_err(|e| e.to_string())?;
+    let bind: std::net::SocketAddr = model
+        .listeners
+        .get("lan-doh")
+        .ok_or("no lan-doh listener")?
+        .bind
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let server = DnsServer {
+        transport: picket_api::edge_config::UpstreamProtocol::Doh,
+        ip: bind.ip(),
+        port: bind.port(),
+        tls_host: Some("dns.home.arpa".into()),
+        trust_store: Some(state.lanca.load().trust_pem()),
+        mozilla_roots: false,
+        path: Some("/dns-query".into()),
+    };
+    let query =
+        picket_core::dnssec::validator::chain_query(&common::zones::name("dns.home.arpa."), RecordType::A)?;
+    let client = picket_core::lookups::clients::CoreDns::new(&Default::default());
+    match client.query(&server, &query, Duration::from_secs(10)).await {
+        Err(DnsClientError::Connect(e)) => Err(format!("unreachable: {e}")),
+        _ => Ok(()),
+    }
 }
 
 async fn put_settings(c: &common::Core, patch: Value) -> (StatusCode, Value) {
@@ -331,11 +352,11 @@ async fn restart_with(
 
 /// The whole rotation with the real edge: the new root is committed with the settings in place of
 /// the old one (#160: no previous root is kept), the edge re-issues its listener certificate from
-/// it, core's validator reaches the edge's DoH listener once it has (trusting the new root alone),
-/// the listener shows `current`, and the web certificate comes from the new root.
+/// it, a LAN client trusting the new root alone reaches the edge's DoH listener once it has, the
+/// listener shows `current`, and the web certificate comes from the new root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rotation_reaches_the_real_edge_and_the_validator_keeps_reaching_it() {
-    let c = common::start_core(Some(json!({"dnssec": {"source_ips": ["127.0.0.1/32"]}}))).await;
+async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
+    let c = common::start_core(None).await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     let d = edge_dirs();
     let (edge, id) = edge_with_doh(&c, &d, "ucg").await;
@@ -346,14 +367,14 @@ async fn a_rotation_reaches_the_real_edge_and_the_validator_keeps_reaching_it() 
     );
     let mut reached = false;
     for _ in 0..50 {
-        if validator_reaches(&c.state).await.is_ok() {
+        if lan_client_reaches(&c.state).await.is_ok() {
             reached = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert!(reached, "{:?}", validator_reaches(&c.state).await);
-    // The edge serving the certificate (and the validator reaching it) comes before core has the
+    assert!(reached, "{:?}", lan_client_reaches(&c.state).await);
+    // The edge serving the certificate (and a client reaching it) comes before core has the
     // edge's report naming its root: core shows the listener once that report arrives.
     assert!(
         eventually(|| async {
@@ -418,9 +439,9 @@ async fn a_rotation_reaches_the_real_edge_and_the_validator_keeps_reaching_it() 
         1
     );
     assert!(
-        eventually(|| async { validator_reaches(&c.state).await.is_ok() }).await,
+        eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await,
         "{:?}",
-        validator_reaches(&c.state).await
+        lan_client_reaches(&c.state).await
     );
     assert_eq!(
         db_i64(&c.state, "SELECT count(*) FROM lanca_roots").await,
@@ -488,12 +509,12 @@ async fn a_rotation_reaches_the_real_edge_and_the_validator_keeps_reaching_it() 
 
 /// #160: an edge offline across two rotations holds neither up, and when it reconnects it goes
 /// straight to a certificate from the latest root, with no stop at the one in between and no
-/// manual step. Its listener shows `offline` meanwhile, then `current`, and core's validator
-/// reaches it again.
+/// manual step. Its listener shows `offline` meanwhile, then `current`, and a LAN client trusting
+/// the latest root reaches it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root() {
     let c = common::start_core(Some(
-        json!({"web": {"tls": "off"}, "dnssec": {"source_ips": ["127.0.0.1/32"]}}),
+        json!({"web": {"tls": "off"}}),
     ))
     .await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
@@ -501,7 +522,7 @@ async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root()
     let (edge, id) = edge_with_doh(&c, &d, "ucg").await;
     let first = c.state.lanca.load().fingerprint();
     assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(first.as_str()) }).await);
-    assert!(eventually(|| async { validator_reaches(&c.state).await.is_ok() }).await);
+    assert!(eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await);
     let state_of = || async {
         let (_, s) = get(&c, "/settings").await;
         s["lanca"]["listeners"]
@@ -588,9 +609,9 @@ async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root()
         "the reconnected edge binds its listener's new port"
     );
     assert!(
-        eventually(|| async { validator_reaches(&c.state).await.is_ok() }).await,
+        eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await,
         "{:?}",
-        validator_reaches(&c.state).await
+        lan_client_reaches(&c.state).await
     );
     edge.shutdown().await;
 }
@@ -962,24 +983,24 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
     ));
 }
 
-/// #160 (module docs of `lanca::rotation`, Listener certificates; edge.md §5; core.md §8): a
+/// #160 (module docs of `lanca::rotation`, Listener certificates; edge.md §5): a
 /// listener shows what its edge *reports* serving, not what core signed. The real edge can't store
 /// the certificates core signs after a rotation: it keeps serving the old one and reporting it, so
-/// the listener shows `other_root`, core can't reach it (an unreachable listener: the validator
-/// waits rather than failing), `lanca_listener_other_root` is raised after its delay, and another
-/// rotation still passes. Once the store works again the edge installs a certificate from the
-/// current root: `current`, the validator reaches it, and the alert resolves.
+/// the listener shows `other_root`, a client trusting the current root can't reach it,
+/// `lanca_listener_other_root` is raised after its delay, and another rotation still passes. Once
+/// the store works again the edge installs a certificate from the current root: `current`, the
+/// client reaches it, and the alert resolves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking_rotations() {
     let c = common::start_core(Some(
-        json!({"web": {"tls": "off"}, "dnssec": {"source_ips": ["127.0.0.1/32"]}}),
+        json!({"web": {"tls": "off"}}),
     ))
     .await;
     let d = edge_dirs();
     let (edge, id) = edge_with_doh(&c, &d, "ucg").await;
     let old = c.state.lanca.load().fingerprint();
     assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(old.as_str()) }).await);
-    assert!(eventually(|| async { validator_reaches(&c.state).await.is_ok() }).await);
+    assert!(eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await);
     let listener = || async {
         let (_, s) = get(&c, "/settings").await;
         s["lanca"]["listeners"][0].clone()
@@ -1010,35 +1031,10 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
     let l = listener().await;
     assert_eq!((l["state"].clone(), l["root"].clone()), (json!("other_root"), json!(old)), "{l}");
     assert_eq!(l["edge_id"], json!(id));
-    // Core trusts the current root alone: the listener is unreachable, which the validator's
-    // queue waits out (a certificate error is a connect failure, not a failed request).
-    let err = validator_reaches(&c.state).await.unwrap_err();
-    assert!(err.starts_with("no edge DoH listener reachable"), "{err}");
-    // A DNSSEC check due now waits for a reachable listener: it keeps its attempts and is due
-    // again later (core.md §8: items that need a request wait).
-    let now = picket_api::time::format_micros(&Timestamp::now());
-    c.state
-        .db
-        .write(move |db| {
-            db.execute(
-                "INSERT INTO dnssec_queue(qname, qtype, first_seen, next_at, kind) VALUES ('www.test', 'A', ?1, ?1, 'fallback')",
-                [&now],
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    picket_core::dnssec::turn(&c.state).await.unwrap();
-    assert_eq!(
-        db_i64(&c.state, "SELECT attempts FROM dnssec_queue").await,
-        0,
-        "waiting uses no attempt"
-    );
-    assert_eq!(
-        db_i64(&c.state, "SELECT count(*) FROM dnssec_queue WHERE next_at > first_seen").await,
-        1,
-        "due again later"
-    );
+    // A client trusting the current root alone can't reach the listener (a certificate error is
+    // a connect failure).
+    let err = lan_client_reaches(&c.state).await.unwrap_err();
+    assert!(err.starts_with("unreachable"), "{err}");
     // The alert, with the hint about the clock.
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     let key = format!("lanca_listener_other_root:{id}");
@@ -1067,7 +1063,7 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
     std::fs::remove_file(&saved).unwrap();
     assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(newest.as_str()) }).await);
     assert!(eventually(|| async { listener().await["state"] == json!("current") }).await);
-    assert!(eventually(|| async { validator_reaches(&c.state).await.is_ok() }).await);
+    assert!(eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await);
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     let a = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
     assert_eq!(a.state, picket_core::alerts::AlertState::Resolved);

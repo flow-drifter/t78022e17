@@ -723,59 +723,157 @@ async fn coverage_adds_up_with_unchecked_dropped_and_queued_answers() {
     assert_eq!(s.metric("dnssec_answers", &[]).await, 7.0);
 }
 
+/// A TCP port that takes connections and drops them at once (a member whose TLS handshake
+/// fails), counting them.
+async fn dead_member() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = n.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(tcp);
+        }
+    });
+    (addr, n)
+}
+
+/// #72: chain and fallback queries go from core to `dnssec.group`'s members over DoH, with DO=1
+/// and CD=1; no edge, listener or LAN CA is involved (the members' certificates verify against
+/// their trust store). With no member reachable the item waits, using no attempt, and nothing
+/// else is connected to; a member that failed is passed over for 30 s and the next one answers;
+/// the alert names the group, the member that answered and its route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_doh_path_reaches_an_edge_listener_under_the_validator_profile() {
-    let time = picket_core::clock::ManualTime::new();
-    let s = Setup::with_time(None, Some(&time)).await;
-    // The production resolver: DoH to the edge's listener, trusting the LAN CA.
-    s.c.state
+async fn chain_queries_go_from_core_to_the_groups_members() {
+    let s = Setup::new(None).await;
+    let state = &s.c.state;
+    // The production resolver and client.
+    state
         .dnssec
-        .set_resolver(Arc::new(picket_core::dnssec::resolver::EdgeDoh::new(
-            Arc::downgrade(&s.c.state),
-            &Default::default(),
-        )));
-    let (addr, paths) =
-        common::zones::doh_server(s.world.clone(), &s.c.state.lanca.load(), "dns.home.arpa").await;
-    put_entity(
-        &s.c,
-        "listeners",
-        "lan-doh",
-        json!({"id": "lan-doh", "name": "lan-doh", "proto": "doh", "bind": format!("127.0.0.1:{}", addr.port()),
-               "tls": {"managed": "dns.home.arpa"}, "edges": [s.edge.id]}),
-    )
-    .await;
-    // No session yet: no listener on a connected edge, so the item waits.
+        .set_resolver(Arc::new(picket_core::dnssec::resolver::GroupResolver::new(Arc::downgrade(state))));
+    state
+        .dnssec
+        .group
+        .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(&Default::default())));
+    // A resolver run by the operator: its certificate comes from a private CA in a trust store.
+    let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA").unwrap();
+    let (addr, paths) = common::zones::doh_server(s.world.clone(), &ca, "dns.home.arpa").await;
+    let (dead, dead_hits) = dead_member().await;
+    put_entity(&s.c, "trust-stores", "private", json!({"id": "private", "name": "Private CA", "pem": ca.trust_pem(), "mozilla_roots": false})).await;
+    let doh = |id: &str, port: u16| {
+        json!({"id": id, "name": id, "protocol": "doh", "ip": "127.0.0.1", "port": port,
+               "tls_host": "dns.home.arpa", "path": "/dns-query", "trust_store": "private", "operator": "home"})
+    };
+    put_entity(&s.c, "upstreams", "dead", doh("dead", dead.port())).await;
+    put_entity(&s.c, "upstreams", "live", doh("live", addr.port())).await;
+    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["dead"]})).await;
+    let r = ui(&s.c, Method::PUT, "/settings")
+        .json(&json!({"dnssec": {"group": "audit"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    // No member reachable: the item waits with no attempt used, and only the member was tried.
+    s.post(s.logged("www.test", "A", s.world.answer(&name("www.test."), RecordType::A), Timestamp::now()))
+        .await;
+    s.run().await;
+    assert_eq!(picket_core::dnssec::queue_depth(state).await.unwrap(), 1);
+    assert_eq!(s.sql::<i64>("SELECT attempts FROM dnssec_queue").await, 0, "waiting uses no attempt");
+    let tried = dead_hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(tried >= 1, "the dead member was tried");
+    assert!(paths.lock().unwrap().is_empty());
+    // A second member: the first, which failed, is passed over and the second answers.
+    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["dead", "live"]})).await;
+    due_now(&s, "dnssec_queue").await;
+    picket_core::dnssec::drain(state).await.unwrap();
+    assert_eq!(s.outcome("www.test").await, "secure");
+    assert_eq!(dead_hits.load(std::sync::atomic::Ordering::SeqCst), tried, "passed over for 30 s");
+    let p = paths.lock().unwrap().clone();
+    assert!(!p.is_empty());
+    assert!(p.iter().all(|x| x == "/dns-query cd=true do=true"), "{p:?}");
+    // A Bogus verdict's alert names the group, the member that answered and its route.
     s.post(s.logged(
-        "www.test",
+        "www.expired.test",
         "A",
-        s.world.answer(&name("www.test."), RecordType::A),
+        s.world.answer(&name("www.expired.test."), RecordType::A),
         Timestamp::now(),
     ))
     .await;
     s.run().await;
-    assert_eq!(picket_core::dnssec::queue_depth(&s.c.state).await.unwrap(), 1);
-    // The edge connects: the chain comes over DoH at /dns-query/dnssec-validator, DO=1, CD=1.
-    let (_ws, _) = s.edge.session(common::edge::hello(BOOT)).await;
-    time.advance(picket_core::dnssec::resolver::DOWN_FOR);
-    s.c.state
-        .db
-        .write(|c| {
-            Ok::<_, anyhow::Error>(c.execute(
-                "UPDATE dnssec_queue SET next_at = '2000-01-01T00:00:00.000000Z'",
-                [],
-            )?)
-        })
+    picket_core::dnssec::drain(state).await.unwrap();
+    assert_eq!(s.outcome("www.expired.test").await, "bogus");
+    let a = state.alerts.get_by_key("dnssec_bogus:expired.test").await.unwrap().expect("raised");
+    assert_eq!(a.details["validator_group"], json!("audit"), "{}", a.details);
+    let by = a.details["validator_answered_by"].as_array().unwrap();
+    assert_eq!(by.len(), 1, "{}", a.details);
+    assert_eq!(
+        (&by[0]["group"], &by[0]["upstream"], &by[0]["ip"], &by[0]["port"], &by[0]["route"]),
+        (&json!("audit"), &json!("live"), &json!("127.0.0.1"), &json!(addr.port()), &json!("direct")),
+        "{}",
+        a.details
+    );
+}
+
+/// #72: a fallback query goes to a DoT member of `dnssec.group` too, with DO=1 and CD=1; its
+/// trust store adds the operator's CA to Mozilla's roots (#73's default). A member that answers
+/// SERVFAIL is passed over and the next one answers the same query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_queries_go_to_a_dot_member() {
+    let s = Setup::new(None).await;
+    let state = &s.c.state;
+    state
+        .dnssec
+        .set_resolver(Arc::new(picket_core::dnssec::resolver::GroupResolver::new(Arc::downgrade(state))));
+    state
+        .dnssec
+        .group
+        .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(&Default::default())));
+    let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA").unwrap();
+    let (addr, seen) = common::zones::dot_server(s.world.clone(), &ca, "dot.home.arpa").await;
+    let (failing, failed_seen) = common::zones::servfail_dot_server(&ca, "dot.home.arpa").await;
+    put_entity(&s.c, "trust-stores", "private", json!({"id": "private", "name": "Private CA", "pem": ca.trust_pem()})).await;
+    put_entity(
+        &s.c,
+        "upstreams",
+        "dot",
+        json!({"id": "dot", "name": "dot", "protocol": "dot", "ip": "127.0.0.1", "port": addr.port(),
+               "tls_host": "dot.home.arpa", "trust_store": "private", "operator": "home"}),
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "upstreams",
+        "failing",
+        json!({"id": "failing", "name": "failing", "protocol": "dot", "ip": "127.0.0.1", "port": failing.port(),
+               "tls_host": "dot.home.arpa", "trust_store": "private", "operator": "home"}),
+    )
+    .await;
+    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["failing", "dot"]})).await;
+    let r = ui(&s.c, Method::PUT, "/settings")
+        .json(&json!({"dnssec": {"group": "audit"}}))
+        .send()
         .await
         .unwrap();
-    picket_core::dnssec::drain(&s.c.state).await.unwrap();
-    assert_eq!(s.outcome("www.test").await, "secure");
-    let p = paths.lock().unwrap().clone();
-    assert!(!p.is_empty());
-    assert!(
-        p.iter()
-            .all(|x| x == "/dns-query/dnssec-validator cd=true do=true"),
-        "{p:?}"
-    );
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    // A truncated answer: core's own (fallback) query.
+    s.post(vec![s.q("www.test", "A", "NOERROR", "allow", None, &["192.0.2.1"], json!({"truncated": true}))])
+        .await;
+    s.run().await;
+    picket_core::dnssec::drain(state).await.unwrap();
+    let r = s.results("www.test").await;
+    assert_eq!((r[0].0.as_str(), &r[0].1["kind"]), ("secure", &json!("fallback")), "{r:?}");
+    assert_eq!(r[0].1["group"], json!("audit"), "{r:?}");
+    assert_eq!(r[0].1["answered_by"][0]["upstream"], json!("dot"), "{r:?}");
+    assert!(s.world.asked("www.test.", "A") >= 1, "the fallback query went to the member");
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|x| x == "dot cd=true do=true"), "{seen:?}");
+    // The SERVFAIL member was asked first, then passed over for the rest of the validation
+    // (queries already in flight when it failed may have reached it too).
+    let failed = failed_seen.lock().unwrap().len();
+    assert!(failed >= 1 && failed < seen.len(), "{failed} of {}", seen.len());
+    assert_eq!(r[0].1["answered_by"].as_array().unwrap().len(), 1, "only dot answered: {r:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -866,7 +964,7 @@ async fn crosscheck_setup(on: bool) -> (Setup, Arc<FakeResolver>) {
         assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     }
     let f = Arc::new(FakeResolver::default());
-    s.c.state.dnssec.crosscheck.set_client(f.clone());
+    s.c.state.dnssec.group.set_client(f.clone());
     (s, f)
 }
 
@@ -1312,7 +1410,7 @@ async fn a_key_without_the_zone_bit_is_ede_11() {
     assert_eq!(r[0].1["zone"], json!("nozone.test"), "{r:?}");
 }
 
-/// Refuses every request, as an edge does when `dnssec.source_ips` is wrong (README §3).
+/// Refuses every request after connecting, as a member does whose access list leaves core out.
 struct Refusing;
 
 #[async_trait::async_trait]
@@ -2072,7 +2170,7 @@ async fn cross_check_results_are_stored_as_checks_end_in_turns_sized_to_the_rate
         entered: Default::default(),
         release: tokio::sync::Semaphore::new(0),
     });
-    s.c.state.dnssec.crosscheck.set_client(hold.clone());
+    s.c.state.dnssec.group.set_client(hold.clone());
     let sinkholed = |n: &str| s.q(n, "A", "NOERROR", "allow", None, &["0.0.0.0"], json!({}));
     for n in ["fast.example.com", "slow.example.com"] {
         s.post(vec![sinkholed(n)]).await;
@@ -2168,7 +2266,7 @@ async fn due_now(s: &Setup, table: &'static str) {
 /// api.md §7, core.md §8: every change to the queues `GET dnssec/queue` shows sends a coalesced
 /// `dnssec_queued` event, so the UI's queue view needn't poll while its socket is open: besides
 /// checks queued, a validation retried after a failed request, a record joining a queued
-/// validation, a validation waiting for a reachable edge, a cross-check retried after a failed
+/// validation, a validation waiting for a reachable member, a cross-check retried after a failed
 /// query, and a cross-check that ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_queue_change_sends_dnssec_queued() {
@@ -2201,7 +2299,7 @@ async fn every_queue_change_sends_dnssec_queued() {
     s.post(vec![fallback()]).await;
     s.run().await;
     queued_until(&mut events, &mut sums, |m| n(m, "joined") >= 1).await;
-    // No edge DoH listener reachable: the due item waits without using an attempt.
+    // No member of the audit's group reachable: the due item waits without using an attempt.
     s.c.state
         .dnssec
         .set_resolver(Arc::new(ZoneResolver(s.world.clone())));
@@ -2217,7 +2315,7 @@ async fn every_queue_change_sends_dnssec_queued() {
         .store(false, std::sync::atomic::Ordering::Relaxed);
     // An Insecure NXDOMAIN is cross-checked; the resolver can't be reached, so it is retried,
     // and once it answers the check ends and leaves the queue.
-    s.c.state.dnssec.crosscheck.set_client(Arc::new(FailingResolver));
+    s.c.state.dnssec.group.set_client(Arc::new(FailingResolver));
     let wire = s.world.answer(&name("blocked.unsigned.test."), RecordType::A);
     s.post(s.logged("blocked.unsigned.test", "A", wire, Timestamp::now()))
         .await;
@@ -2228,7 +2326,7 @@ async fn every_queue_change_sends_dnssec_queued() {
     })
     .await;
     assert_eq!(s.sql::<i64>("SELECT attempts FROM crosscheck_queue").await, 1);
-    s.c.state.dnssec.crosscheck.set_client(f.clone());
+    s.c.state.dnssec.group.set_client(f.clone());
     due_now(&s, "crosscheck_queue").await;
     picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
     queued_until(&mut events, &mut sums, |m| n(m, "crosscheck_ended") >= 1).await;
@@ -2329,8 +2427,8 @@ async fn stamps_and_drops_send_dnssec_queued() {
     queued_until(&mut events, &mut sums, |m| n(m, "dropped") > before).await;
 }
 
-/// K5 (api.md §7, core.md §8 "items that need a request wait"): while no edge DoH listener is
-/// reachable, each reschedule of a due item moves its `next_at` 30 s on, which `GET dnssec/queue`
+/// K5 (api.md §7, core.md §8 "items that need a request wait"): while no member of the audit's
+/// group is reachable, each reschedule of a due item moves its `next_at` 30 s on, which `GET dnssec/queue`
 /// shows (and orders by), so each sends `dnssec_queued` (`waiting`); a turn with nothing due
 /// moves nothing and sends nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

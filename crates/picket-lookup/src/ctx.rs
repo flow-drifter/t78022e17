@@ -121,8 +121,12 @@ pub struct DnsServer {
     pub port: u16,
     /// The TLS name for `dot` and `doh`.
     pub tls_host: Option<String>,
-    /// PEM text for `dot` and `doh`; `None` = the Mozilla roots (`webpki-roots`).
+    /// PEM text for `dot` and `doh`: the server's trust store; `None` = Mozilla's roots
+    /// (`picket_api::roots`).
     pub trust_store: Option<String>,
+    /// With `trust_store`: Mozilla's roots are trusted beside its certificates (the store's
+    /// `mozilla_roots`, #73). Without one, Mozilla's roots alone are.
+    pub mozilla_roots: bool,
     /// The DoH path.
     pub path: Option<String>,
 }
@@ -136,6 +140,7 @@ impl fmt::Debug for DnsServer {
             .field("port", &self.port)
             .field("tls_host", &self.tls_host)
             .field("trust_store", &self.trust_store.as_ref().map(|_| "…"))
+            .field("mozilla_roots", &self.mozilla_roots)
             .field("path", &self.path)
             .finish()
     }

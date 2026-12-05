@@ -45,9 +45,6 @@ function protectOf(s: DemoState): Protect {
   const kids = s.profiles.find((p) => p.id === "kids");
   // The Kids profile asks a lookup provider before answering.
   if (kids) kids.lookup_providers = [{ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }];
-  // The system profile core keeps for the DNSSEC audit, as core's captures have it.
-  const validator = (s.fixtures["/profiles"] as { items: ProfileDef[] }).items.find((x) => x.system);
-  if (validator && !s.profiles.some((x) => x.id === validator.id)) s.profiles.push(validator);
   const made: Protect = {
     seq: 400,
     trials: [{ profile: "default", bundle: "block-social-trial", from: t - 22 * HOUR, to: null }],
