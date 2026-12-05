@@ -15,13 +15,14 @@ stay open for the later phases.
 
 ## Upgrading
 
-`core.db` goes from schema 24 to 25: `lookup_providers.intent_json`. As before (README, Existing
+`core.db` goes from schema 24 to 25: `lookup_providers.intent_json`, and the `networks` table
+("Networks" below). As before (README, Existing
 installs), nothing is migrated: start from a fresh data directory and restore a configuration
 export.
 
 The export format version doesn't change (1, or 2 for a configuration with a proxy, decision
-record 0210). It gains one optional field, `configuration.lookup_provider_intents`,
-which a release without it ignores.
+record 0210). It gains two optional fields, `configuration.lookup_provider_intents` and
+`configuration.networks`, which a release without them ignores.
 
 A document written before this release still restores:
 
@@ -33,6 +34,12 @@ A document written before this release still restores:
 - Lookup providers without intents store every field they hold (see "Adoption" below).
 
 Ids that are already taken get a numeric suffix.
+
+Address lists are the exception. A profile's `admitted_sources`, an edge's
+`firewall.always_reachable` and `firewall.exempt_sources`, and the settings `*.allow_cidrs` held
+addresses before; they now hold references to networks, and the settings are renamed
+`*.allow_networks`. Picket is pre-release, so nothing converts them: a document that holds them as
+addresses is refused, before anything is replaced.
 
 ## Part 1: references to shared upstream groups (#11)
 
@@ -243,6 +250,7 @@ After that, later default and preset changes reach whatever it inherits.
 
 | Item | Decision |
 | --- | --- |
+| **Named address sets** (survey of values typed where they are used: profile admitted sources, edge firewall addresses, Settings allow lists) | **Adopted, this phase.** See "Networks" below: a profile's admitted sources, an edge's two firewall lists and the three web-port allow lists name networks; a profile's admitted sources may also name client entries. Left typed where they are used: a client entry's own addresses and MACs (they are the entry), listener addresses and binds (they describe the edge), and `dnssec.source_ips` (it describes core itself). |
 | **Named trust stores** (#11 core scope, and the HTTPS-proxy comment) | **Adopt, next phase.** The contract is a named object of trust anchors only: PEM certificates, never secrets, credentials or certificate-and-key identities. Whether custom anchors replace or augment the system roots is an explicit field. Replacing stays the default for DNS endpoints, as an upstream's `trust_store` does today. Consumers: upstreams (DoT/DoH), and so core's resolver, `dns` providers and the cross-check through their groups; HTTPS feed and lookup endpoints; HTTPS proxies (#38). A proxy's CA verifies the proxy's certificate against its TLS name or IP SAN, separately from the destination's certificate inside the tunnel. It never becomes a trusted issuer for destinations. The store gets references, "Used by", and deletion refused while referenced. A rotation refreshes the pools that use it. Edges receive only the anchors their config needs, inline, and restart offline. It needs a new entity kind, a table and a UI page, plus #38's proxy object, so it is its own change. |
 | **Proxy routes through groups** (#11 and #12 comments, #14, PR #38) | **Contract set here and in 0210's "Remaining integration", to be implemented in #14.** Until #14 adds an HTTP(S) CONNECT stream connector for DNS, a group takes SOCKS5 routes only (0210). Nothing in this change sends DNS through a proxy: #38's proxies route feed downloads and SQS, and a direct provider route now follows the resolved group (its route guard compares the group's members). A group carries a route (direct or a named proxy). Connection identity is (group, member, route, trust). The same endpoint in two groups with different proxies gets two connections, two pools and two health records. Core's resolver already builds one resolver per member, per resolved group, and the expanded `dns` config keeps `group` and each server's `upstream`. Core's resolver's members don't carry their upstream id yet; #14 adds the id and the route to them, so feeds' client cache, which compares the resolved group, keys on the route too. The edge pool, keyed by upstream id today, keys routed members by (group, upstream). UDP members are refused in a proxied group. DoT and DoH dial through the route and keep the destination TLS name and trust. A provider's HTTP route stays independent of its DNS group's route. The API, export and picker distinguish an inherited route, explicit direct, and a named proxy, with provenance (#12). An offline proxy fails its consumer with no direct query. |
 | **DNSSEC audit resolver** (#11 discussion) | **Defer, direction set.** Auditing still goes through an edge's DoH listener, with its listener, NAT and LAN CA dependencies. The direction is to resolve from core through a selected encrypted group, as the cross-check now does. That needs a decision on network perspective (core's view against the answering edge's) and coordination with LAN CA rotation, so it is not changed here. |
@@ -255,3 +263,43 @@ After that, later default and preset changes reach whatever it inherits.
 | Shared metadata, flat policies, templates | **Defer.** An upstream's `operator` is already shared through the upstream object. |
 | **Feed providers' live defaults** (#12 phase 2) | **Next.** `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
 | Other areas (#12 phase 3) | Candidates, each to be reviewed before adoption: feed parsing and update gates, profile behaviour, upstream settings, edge cache, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). |
+
+### Networks
+
+A network is a named set of 1 to 256 entries: address ranges (CIDR), single addresses and MAC
+addresses (`networks {id, name, entries}`, CRUD at `/networks`). Three are built in, come from
+code, are listed with `system: true` and can't be edited or deleted; their ids are reserved:
+`everyone` (`0.0.0.0/0`, `::/0`), `private` (RFC 1918, carrier-grade NAT's `100.64.0.0/10`,
+`fc00::/7` and both link-local ranges, built from the constants `crate::net`'s LAN and link-local
+checks use) and `this-machine` (`127.0.0.0/8`, `::1/128`).
+
+| Consumer | Stored | What it runs with |
+| --- | --- | --- |
+| A profile's `admitted_sources` | `{"network": "<id>"}` or `{"client": "<name>"}` items, default `[{"network": "everyone"}]` | The edge's `admitted_sources`: each network's entries and each client entry's name, in order, each once, as the edge always read them |
+| An edge's `firewall.always_reachable` and `firewall.exempt_sources` | `{"network": "<id>"}` items | The networks' address ranges. MAC addresses don't apply (a warning, `macs_ignored`). Client entries aren't offered, because the edge matches these lists by address only |
+| `web.allow_networks`, `lists.allow_networks`, `metrics.allow_networks` | `{"network": "<id>"}` items; by default everyone, everyone and none | The networks' address ranges, resolved with the shared references after every commit (`Refs::allow`) and enforced by the web guard |
+
+**References only, expanded on core.** The edge wire format is unchanged. `config::networks`
+expands references for the renderer, the web guard, validation and core's own view of which
+profile admits a device (`logs::protection`). A query preview turns a published config's strings
+back into references to compare the same way. An edit to a network is therefore an edit to every
+consumer: the edges get new configs and activate them, and the allow lists apply from the next
+request. If reading the references fails after a commit, the guard refuses every request (`503`)
+until the next commit reads them. It doesn't enforce lists it can't know.
+
+**Validation.** Entries must parse, and each may appear once. A reference must name a network or a
+client entry that exists (`unknown_network`, `unknown_client`), and may appear once. An expansion
+past what its consumer takes is refused against the consumer, naming the networks and their sizes,
+whether the profile's save or the network's brings it there:
+
+- an edge's `PROFILE_SOURCES` (4,096) for admitted sources;
+- the new `FIREWALL_NETS` (4,096) for each firewall list. It names the cut the edge already made,
+  which the edge now also reports in its journal;
+- 1,024 ranges for an allow list, as before.
+
+"Used by" lists each reference with its role (`admits`, `always_reachable`, `firewall_exempt`,
+`allow_list`). A network that something names can't be deleted (`409`, naming what names it).
+
+**Export and restore.** `configuration.networks` holds the admin's networks. The built-in ones come
+with the release. A restore validates the whole document, references included, before it replaces
+anything.
