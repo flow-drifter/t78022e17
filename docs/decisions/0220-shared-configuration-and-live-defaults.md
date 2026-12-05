@@ -11,7 +11,8 @@ one focused slice of each:
 - **#12:** lookup providers store their intent and inherit live defaults.
 
 It also records adopt, defer or reject decisions for everything else the issues list. Both issues
-stay open for the later phases.
+stay open for the later phases. Phase 2 of #12 (#70) is in "Feed providers and feeds (phase 2)"
+below.
 
 ## Upgrading
 
@@ -26,6 +27,10 @@ The export format version doesn't change (1, or 2 for a configuration with a pro
 Picket is pre-release, so documents written before this change aren't converted: an inline
 resolver, an inline `crosscheck.resolver` or a `dns` provider's own server list is refused like any
 other invalid setting.
+
+Phase 2 (#70) takes `core.db` from schema 25 to 26: `feed_providers.preset_json` and
+`intent_json`, and `feeds.intent_json`. Nothing is migrated, as above. The export gains
+`configuration.feed_provider_intents` and `feed_intents`, optional like the others.
 
 Address lists aren't converted either. A profile's `admitted_sources`, an edge's
 `firewall.always_reachable` and `firewall.exempt_sources`, and the settings `*.allow_cidrs` held
@@ -274,13 +279,97 @@ upstream-group-drafts/resolve`) for the UI's provenance. `id`, `name` and `prese
 - A named preset that doesn't build is refused on the entity's own save (`bad_preset`); a load keeps
   the last definition.
 
+### Feed providers and feeds (phase 2, #70)
+
+Feed providers and feeds take the same layering (`config::feed_live`) and the same surface: the
+stored intent, `GET …/resolved`, draft views, the export's intents, and the UI's marking. A feed
+provider's `trigger` and each of a feed's `modes.dns`, `modes.ip` and `modes.browser` are declared
+leaves (`layers::resolve_with`): an override replaces the inherited value whole and has one
+provenance entry. An override therefore never keeps a field of another variant (a cron trigger's
+`cron` under a `dynamic` one), nor a mode's expiry without its mode.
+
+**Feed providers.**
+
+- **Own fields** (never inherited): `id`, `name`, `enabled`, `system`, `module`, `preset` (the
+  reference), `proxy`, `trust_store`, `files` and `exclude`.
+- **Code defaults:** the module's defaults for its config's top-level fields, as its schema states
+  them (a `null` default is left out: a missing key means the same), and the trigger's default
+  (`dynamic`, at most every 2 minutes).
+- **Preset:** `preset: {"id"}` names a bundled feed preset of the provider's module. Feed presets
+  take no parameters. The layer is the preset provider's `config` and `trigger`.
+  - Installing a preset creates its provider with the reference and its `files`, and nothing of its
+    source. The provider inherits the preset's source and schedule as each release ships them.
+  - The preset's `files`, and each entry's `feed` settings, are installation side effects, copied
+    once. A new feed's settings from a `files` entry become that feed's overrides, and a later
+    change to the entry or the preset never reaches the feed. A provider's discovery defaults never
+    become ongoing inheritance.
+  - Another module's preset, an unknown one, or parameters are refused on save (`bad_preset`). A
+    release that drops a preset leaves the provider with the last definition it resolved, as for
+    lookup providers.
+  - Installing a preset again leaves an existing provider's reference as it is.
+- **Overrides:** the `config` keys and the `trigger` the provider sets.
+  - `config` merges key by key. An `http` provider's `headers` is an open map: an inherited header
+    can be overridden, not removed.
+  - GitHub's `branch: null` is a value: the repository's default branch, over a preset's branch.
+  - Remove preset in the UI keeps what the preset gave, set here, so the provider goes on reading
+    the same source.
+- **Effects:** an inherited source or trigger change seen at start (`store::refresh_feeds_effective`)
+  is persisted as an edit is:
+  - new source generations for the provider and its feeds, and its scheduling state starts over.
+    For another source, its listing and its feeds' model epochs start over too;
+  - a changed trigger's schedule is derived again (`trigger_gen`, `schedule_dirty`);
+  - then its selection is applied again. That stops a waiting `preset_pending` intent whose source
+    changed (`source_changed`), as for an edit.
+
+  No bundled preset or default sets an `sqs` trigger, so an inherited trigger change never starts
+  or stops an SQS task.
+
+**Feeds** (parsing and update gates; no preset layer).
+
+- **Own fields:** `id`, `name`, `category`, `safety_check_against`, `enabled`, `provider`, `file`,
+  `system`, and `format`, which says how the file is read and never inherits.
+- **Code defaults:** they follow the format and the kind, so a format change brings its own.
+  - `update_gates` and `modes`: the code's defaults.
+  - `format_options`: strict hostnames off, and `domains_as: exact` for a `plain` feed only.
+  - `rule_policy`: a manual list keeps all three kinds of rule; a downloaded feed drops redirects
+    and client rules.
+- **Overrides:** `update_gates`, `format_options` and `rule_policy` key by key, and each of
+  `modes.dns`, `modes.ip` and `modes.browser` whole.
+  - `null` is a value where it means one: `min_entries: null` is no lower limit.
+  - `format_options.*` and `rule_policy.*` take a value. `null` there is refused, since it would
+    only mean "the default": leave the key out instead.
+  - A `domains_as` set on a feed that isn't `plain` is refused (`plain_only`), as before.
+- **Effects:** an inherited gate change applies from the feed's next run, and a held or rejected
+  run is judged again, as after a gate edit. An inherited parsing change (`format_options`,
+  `rule_policy`, `modes`) re-ingests the feed's latest applied file. Both are derived from durable
+  state when the feeds runtime loads the refreshed rows (the parameters stored on the latest applied
+  run and on the waiting one), so a start-time change is handled the way an edit is.
+
+**API:**
+
+- `POST` and `PUT feed-providers` and `feeds` take the intent. A field left out inherits; a full
+  object sets every field.
+- Code that changes a provider's or a feed's own fields (Add as feed, a preset install bringing
+  files back, a review's Disable) saves its intent, so nothing it inherits becomes an override.
+- `GET feed-providers/{id}/resolved`, `POST download-modules/{module}/resolve`,
+  `GET feeds/{id}/resolved` and `POST feed-drafts/resolve` answer the view lookup providers have.
+  A feed draft's `format` and `provider` decide its defaults.
+- Unknown settings are refused at every depth.
+
+**UI:** the feed provider and feed forms read `/resolved` and mark each setting "Default", "From
+preset …" or "Set here", with Reset. A provider's page shows the chain, with Change preset… and
+Remove preset. For feeds, this replaces the comparisons with defaults (rule handling's, for
+example).
+
 ### Adoption of earlier data
 
 Matching an old default doesn't prove that a value was inherited. A row with no recorded intent
 (`intent_json` NULL) therefore stores every field it holds as an override, so none of its settings
 is silently replaced. A module config field that a lookup provider's preset sets but the provider
 left out was left out on purpose (rules removed, a self-test turned off), so it is set to what
-leaving it out meant: the module's default, or `null`. A bulk "reset everything to inherited" is
+leaving it out meant: the module's default, or `null`. A feed provider or a feed without an
+intent (an export from before #70) stores its `config` and `trigger`, or every parsing setting and
+gate, as set here, the same way. A bulk "reset everything to inherited" is
 not offered yet; fields and sections reset one by one. After that, later default and preset
 changes reach whatever it inherits.
 
@@ -301,8 +390,9 @@ changes reach whatever it inherits.
 | Upstream operator and provider metadata (#75) | **Reject.** An upstream's `operator` is a validated name (1 to 64 letters, digits, `.`, `_` and `-`) that its preset fills in, and consumers reach it through the upstream. The cross-check compares operators ignoring case and also refuses a shared IP or registrable TLS domain, so a mistyped operator doesn't make two upstreams of one service look independent. An operator object would add an entity, references and export without changing behaviour. No other repeated provider metadata has been found; one that is gets its own issue. |
 | Alert settings on profile attachments (#75) | **Reject a shared alert policy.** A profile's `traffic_alerts` defaults already follow the installation: they alert on `security` feed categories and on every lookup provider whose category is `security` (`lookup_providers: null`). Profiles repeat these settings only where an admin customised them. If an installation-wide default for every profile is needed, it belongs to #12 phase 3 ("profile behaviour" below), resolved through `config::layers`, not to a new policy object. |
 | Templates for feed processing, lookups, profiles or edge settings (#75) | **Reject.** Presets are the live layer and ship with the release. A linked template made by an admin would be a second preset layer, the inheritance chain this record avoids. A copy is already covered: Duplicate starts a profile as a copy of another, separate from then on, and a feed preset's `files` entries seed each new feed once ("Feed providers' live defaults" below). Layers replace arrays whole, so a profile, which is mostly lists, would stop inheriting a list at its first edit anyway. Machine-local values stay out of anything shared (#7). |
-| **Feed providers' live defaults** (#12 phase 2) | **Next.** `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
-| Other areas (#12 phase 3) | Candidates, each to be reviewed before adoption: feed parsing and update gates, profile behaviour, edge cache, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). Upstreams and groups are adopted in this change (Part 2, "Upstreams and groups"). |
+| **Feed providers' live defaults** (#12 phase 2) | **Adopted in #70** ("Feed providers and feeds (phase 2)"). `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
+| **Feed parsing and update gates** (moved from #71 to #70) | **Adopted in #70**, with feed providers: code defaults ← the feed's overrides, no preset layer; `format` is the feed's own; each rule type's mode and expiry move together. An inherited parsing change at start re-ingests the feed, and a gate change applies from its next run. |
+| Other areas (#12 phase 3, #71) | Candidates, each to be reviewed before adoption: profile behaviour, edge settings, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). Upstreams and groups are adopted in this change (Part 2, "Upstreams and groups"). |
 
 ### Networks
 

@@ -19,7 +19,7 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { isRestore, useUiEvent } from "@/api/events";
 import { invalidateConfig, useDeleteEntity, useDownloadModules, useEntities, useEntity, useFeedStatuses } from "@/api/queries";
-import type { FeedDef, ModuleInfo } from "@/api/types";
+import type { FeedDef, ModuleInfo, ResolvedView } from "@/api/types";
 import { formatsNote, moduleFormats } from "@/lib/feed-formats";
 import { deepEqual } from "@/lib/merge";
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
@@ -28,10 +28,11 @@ import { AddToBundleDialog } from "@/features/lists/add-to-bundle";
 import { DraftMark, useAsk } from "@/features/lists/ask";
 import { DeleteObject, useUses } from "@/features/lists/delete";
 import { EditFrame, marked } from "@/features/lists/edit-frame";
-import { useListsForm } from "@/features/lists/entity-form";
+import { useListsForm, type Inherit } from "@/features/lists/entity-form";
+import { FEED_LAYERS } from "@/features/lists/inherit";
 import type { FeedSearch } from "@/features/lists/search";
 import { FeedAdvanced } from "./advanced";
-import { FEED_STATE, bundlesOf, effectivePolicy, feedFollowKey, feedState, replacesEntries, rereadFileOut } from "./data";
+import { FEED_STATE, bundlesOf, effectivePolicy, feedFollowKey, feedState, getFeedResolved, replacesEntries, rereadFileOut, useFeedDraftResolved, useResolvedFeed } from "./data";
 import { Entries } from "./entries";
 import { ImportIntoDialog } from "./import";
 import { ManualFileEditor } from "./manual-file";
@@ -120,7 +121,20 @@ function DeleteFeed({ feed, api }: { feed: FeedDef; api: FeedForm }) {
   );
 }
 
-function FeedBody({ feed }: { feed: FeedDef }) {
+/**
+ * Live defaults (#70): the form edits the feed's intent over what it inherits. A format chosen in
+ * the draft has defaults of its own (a plain list's `domains_as`): core is asked what the draft
+ * would inherit, and the form follows that. A `domains_as` set here goes when the format is no
+ * longer plain (core refuses it there).
+ */
+function useFeedInherit(feed: FeedDef, view: ResolvedView, format: string | undefined): Inherit {
+  const changed = (format ?? "adblock") !== (feed.format ?? "adblock");
+  const asked = useFeedDraftResolved(format, feed.provider ?? null, changed);
+  const draft = changed && asked.data && (asked.data.stored as { format?: unknown } | null)?.format === format ? asked.data : undefined;
+  return React.useMemo<Inherit>(() => ({ view, draft, layers: FEED_LAYERS, read: (x) => getFeedResolved(x) }), [view, draft]);
+}
+
+function FeedBody({ feed, view }: { feed: FeedDef; view: ResolvedView }) {
   const id = feed.id ?? "";
   const manual = !feed.provider;
   const search: FeedSearch = useSearch({ strict: false });
@@ -150,9 +164,12 @@ function FeedBody({ feed }: { feed: FeedDef }) {
     restored(line);
   });
   const waits = status.data?.pending_update?.run ?? (status.data?.latest_run?.status === "rejected" ? status.data.latest_run.id : null);
+  const [format, setFormat] = React.useState(feed.format ?? "adblock");
+  const inherit = useFeedInherit(feed, view, format);
   const api: FeedForm = useListsForm({
     kind: "feeds",
-    saved: feed,
+    saved: view.effective as FeedDef,
+    inherit,
     what: "Feed",
     followKey: feedFollowKey,
     labels: FEED_LABELS,
@@ -170,6 +187,13 @@ function FeedBody({ feed }: { feed: FeedDef }) {
       if (waits != null && !deepEqual(api.v.update_gates ?? {}, feed.update_gates ?? {})) setRejudging(waits);
     },
   });
+  if ((api.v.format ?? "adblock") !== format) setFormat(api.v.format ?? "adblock");
+  const domainsSet = api.inheritance?.isSet("format_options.domains_as") ?? false;
+  React.useEffect(() => {
+    if (format !== "plain" && domainsSet) api.reset("format_options.domains_as");
+    // Once per format chosen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [format, domainsSet]);
   // The update that waited is gone from where it waited: it was judged.
   const judged = rejudging !== null && status.data !== undefined && !status.data.busy && status.data.pending_update?.run !== rejudging && status.data.latest_run?.id !== rejudging;
   const inv = useInvestigation({ sources: ["metrics"], windowsOnly: true });
@@ -301,13 +325,24 @@ function FeedBody({ feed }: { feed: FeedDef }) {
 export function FeedPage() {
   const { feedId = "" } = useParams({ strict: false });
   const feed = useEntity("feeds", feedId);
+  const resolved = useResolvedFeed(feedId);
   // Once loaded, a failed refetch keeps the page mounted: the editor's text and the settings
   // form's draft stay.
-  if (feed.data === undefined)
+  if (feed.data === undefined || resolved.data === undefined)
     return (
       <div className="space-y-4">
         <PageHeader title={<SafeText>{feedId}</SafeText>} documentTitle={feedId} crumbs={[{ label: "Feeds", to: "/feeds" }, { label: <SafeText>{feedId}</SafeText> }]} />
-        {feed.error ? <ErrorState error={feed.error} onRetry={() => void feed.refetch()} /> : <LoadingState rows={8} />}
+        {feed.error || resolved.error ? (
+          <ErrorState
+            error={feed.error ?? resolved.error}
+            onRetry={() => {
+              void feed.refetch();
+              void resolved.refetch();
+            }}
+          />
+        ) : (
+          <LoadingState rows={8} />
+        )}
         <p className="text-small text-muted-foreground">
           <Link to="/feeds" className="underline underline-offset-2">
             All feeds
@@ -317,7 +352,7 @@ export function FeedPage() {
     );
   return (
     <div>
-      <FeedBody key={feedId} feed={feed.data} />
+      <FeedBody key={feedId} feed={feed.data} view={resolved.data} />
     </div>
   );
 }

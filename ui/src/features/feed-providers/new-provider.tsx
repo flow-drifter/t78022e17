@@ -21,10 +21,11 @@ import { invalidateConfig, qk, useDownloadModules, useEntities } from "@/api/que
 import type { FeedProviderDef, Issue, ModuleInfo } from "@/api/types";
 import { schemaDefault } from "@/lib/provenance";
 import { escapeControl } from "@/lib/text";
-import { useListsForm } from "@/features/lists/entity-form";
+import { useListsForm, type Inherit } from "@/features/lists/entity-form";
+import { FEED_PROVIDER_LAYERS } from "@/features/lists/inherit";
 import { checkNameId } from "@/features/lists/id-field";
 import type { NewFeedProviderSearch } from "@/features/lists/search";
-import { moduleFacts, presetPendingText, providerFollowKey } from "./data";
+import { getProviderResolved, moduleDisplay, moduleFacts, presetPendingText, providerFollowKey, useProviderDraftResolved } from "./data";
 import { FeedTemplateForm, PROVIDER_LABELS, ProviderBasics, ProviderFiles, ProviderSource, ProviderTrigger, providerIssueAt, validateProvider, type ProviderForm } from "./settings";
 
 const providerLink = (id: string, children: React.ReactNode) => (
@@ -259,9 +260,17 @@ function NewProviderForm({ modules }: { modules: ModuleInfo[] | undefined }) {
   const all = useEntities("feed-providers");
   const taken = React.useMemo(() => (all.data ?? []).map((p) => p.id ?? ""), [all.data]);
   const start = React.useMemo(() => ({ ...(schemaDefault("FeedProviderDef") as FeedProviderDef), files: [] }), []);
+  // Live defaults (#70): the module chosen, as core is asked what a provider of it inherits
+  // (`POST download-modules/{module}/resolve`); the save sends only what is set here.
+  const [chosen, setChosen] = React.useState("");
+  const asked = useProviderDraftResolved(chosen || undefined, null);
+  const drafted = asked.data && (asked.data.stored as { module?: unknown } | null)?.module === chosen ? asked.data : undefined;
+  const display = React.useMemo(() => moduleDisplay(modules?.find((m) => m.id === chosen)), [modules, chosen]);
+  const inherit = React.useMemo<Inherit>(() => ({ view: drafted, layers: FEED_PROVIDER_LAYERS, display, read: (x) => getProviderResolved(x) }), [drafted, display]);
   const api: ProviderForm = useListsForm({
     kind: "feed-providers",
     start,
+    inherit,
     what: "Feed provider",
     followKey: providerFollowKey,
     labels: PROVIDER_LABELS,
@@ -274,6 +283,7 @@ function NewProviderForm({ modules }: { modules: ModuleInfo[] | undefined }) {
     },
   });
   const module = modules?.find((m) => m.id === api.v.module);
+  if ((api.v.module ?? "") !== chosen) setChosen(api.v.module ?? "");
   return (
     <FormShell form={api.form} unshown={api.unshown} label="New feed provider" labels={api.labels} saveLabel="Create provider" savingLabel="Creating…" guard={api.guard}>
       {api.held.scope(

@@ -276,8 +276,8 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
 /// refused while it has any, even if an older release stored them (README §2 Secrets): a save
 /// can't keep a credential in clear or swap it for another.
 #[deny(clippy::wildcard_enum_match_arm)]
-/// A saved lookup provider naming a preset this release can't build (#12): refused on its own
-/// save even when it was already so (a save would store a definition without the preset's
+/// A saved lookup provider, upstream, group or feed provider naming a preset this release can't
+/// build (#12, #70): refused on its own save even when it was already so (a save would store a definition without the preset's
 /// servers and rules, which a later start would keep). Other saves aren't held up by it.
 pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
     use super::net_live::{Kind, preset_layer};
@@ -295,6 +295,10 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
             .upstream_groups
             .get(id)
             .and_then(|g| preset_layer(Kind::Group, g.preset.as_ref()).err()),
+        EntityKind::FeedProvider => m
+            .feed_providers
+            .get(id)
+            .and_then(|p| super::feed_live::preset_layer(&p.module, p.preset.as_ref()).err()),
         EntityKind::Edge
         | EntityKind::Listener
         | EntityKind::Client
@@ -303,7 +307,6 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::TrustStore
         | EntityKind::Network
         | EntityKind::ForwardZone
-        | EntityKind::FeedProvider
         | EntityKind::Feed
         | EntityKind::Bundle
         | EntityKind::Secret
@@ -2497,6 +2500,12 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             );
         }
         literal_credential_rule(o, e, id, "config", &p.config);
+        // The feed preset it inherits from (#70): one this release ships, of its module.
+        if module.is_some()
+            && let Err(why) = super::feed_live::preset_layer(&p.module, p.preset.as_ref())
+        {
+            o.err(e, id, Some("preset"), "bad_preset", why);
+        }
         if let Some(ts) = &p.trust_store {
             trust_store_ref(m, o, e, id, ts);
         }

@@ -182,6 +182,15 @@ pub struct Configuration {
     /// its overrides.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub upstream_group_intents: BTreeMap<String, Value>,
+    /// Each feed provider's stored intent, by id (#70, `config::feed_live`): the `config` keys
+    /// and `trigger` it sets. `feed_providers` keeps the effective definitions, with the feed
+    /// preset each names. A provider left out stores every field its definition holds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub feed_provider_intents: BTreeMap<String, Value>,
+    /// Each feed's stored intent, by id: the parsing settings and update gates it sets. `feeds`
+    /// keeps the effective definitions. A feed left out stores every setting it holds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub feed_intents: BTreeMap<String, Value>,
     /// Secrets by name only. On restore a name may carry a `value`; one without keeps the stored
     /// value of that secret.
     #[serde(default)]
@@ -1096,7 +1105,23 @@ pub fn write_export_checked<W: std::io::Write>(
             .values()
             .map(|p| masked(EntityKind::FeedProvider, p))
             .collect::<Result<_>>()?,
+        feed_provider_intents: m
+            .feed_providers
+            .iter()
+            .map(|(id, p)| {
+                let mut intent = super::feed_live::stored_of_provider(p);
+                if let Some(c) = intent.get_mut("config") {
+                    *c = super::credentials::mask(c);
+                }
+                (id.clone(), intent)
+            })
+            .collect(),
         feeds: m.feeds.values().cloned().collect(),
+        feed_intents: m
+            .feeds
+            .iter()
+            .map(|(id, f)| (id.clone(), super::feed_live::stored_of_feed(f)))
+            .collect(),
         bundles: m.bundles.values().cloned().collect(),
         lookup_providers: m
             .lookup_providers
@@ -1387,6 +1412,10 @@ fn resolve_intents(
     orphan("upstream group", &cfg.upstream_group_intents, |id| {
         m.upstream_groups.contains_key(id)
     })?;
+    orphan("feed provider", &cfg.feed_provider_intents, |id| {
+        m.feed_providers.contains_key(id)
+    })?;
+    orphan("feed", &cfg.feed_intents, |id| m.feeds.contains_key(id))?;
     // Live defaults (#12): a provider's intent, where the document keeps one, is what it stores,
     // resolved with this release's defaults and presets; one without (a document from before
     // #12) is adopted with every field it holds set, so nothing it set is replaced by a default.
@@ -1448,6 +1477,24 @@ fn resolve_intents(
             .map_err(|e| Refused::Invalid(format!("the export's upstream group {id:?}: {e}")))?;
     }
     super::net_live::add_owned(m);
+    // Feed providers and feeds (#70, `feed_live`): each intent resolved with this release's
+    // defaults and feed presets; one without (an older document) stores every field it holds.
+    for (id, p) in m.feed_providers.iter_mut() {
+        let def = FeedProviderDef {
+            stored: cfg.feed_provider_intents.get(id).cloned(),
+            ..p.clone()
+        };
+        *p = super::feed_live::resolve_provider_definition(modules, &def)
+            .map_err(|e| Refused::Invalid(format!("the export's feed provider {id:?}: {e}")))?;
+    }
+    for (id, f) in m.feeds.iter_mut() {
+        let def = FeedDef {
+            stored: cfg.feed_intents.get(id).cloned(),
+            ..f.clone()
+        };
+        *f = super::feed_live::resolve_feed_definition(&def)
+            .map_err(|e| Refused::Invalid(format!("the export's feed {id:?}: {e}")))?;
+    }
     Ok(())
 }
 

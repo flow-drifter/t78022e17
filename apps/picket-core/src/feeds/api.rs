@@ -11,6 +11,8 @@
 //! | `GET feed-providers-review` | new feeds awaiting review (an open `feed_added`) |
 //! | `POST feed-providers-add-url` | add a feed by URL: picks or creates the provider, adds the file to its `files` |
 //! | `GET download-modules` | each download module with its `Config` schema and whether it lists files |
+//! | `GET feed-providers/{id}/resolved`, `POST download-modules/{module}/resolve` | a provider's intent, what it inherits and runs with, each field's source (#70, [`live`]) |
+//! | `GET feeds/{id}/resolved`, `POST feed-drafts/resolve` | the same for a feed |
 //! | `GET feed-status`, `GET feeds/{id}/status` | every feed's status; one feed's status, metrics and learned schedule |
 //! | `GET feeds/{id}/runs`, `GET feeds/{id}/runs/{run}` | run history, a run's result (counts, parse errors, policy drops) |
 //! | `GET feeds/{id}/checks` | check history |
@@ -24,6 +26,7 @@
 //! | `GET safety-findings` | reference bundles, their member feeds, the feeds whose `safety_check_against` names each |
 
 mod github_url;
+mod live;
 
 use axum::Json;
 use axum::extract::State;
@@ -1162,7 +1165,7 @@ async fn safety_findings_by_reference(
 /// The feed, feed provider, preset and warninglist routes beside the generic CRUD, with their
 /// operations (`web::openapi`).
 pub fn routes() -> Routes {
-    Routes::new()
+    live::routes()
         .route(
             Op::get(
                 "/feed-formats",
@@ -2054,7 +2057,8 @@ async fn add_file_to(
                         crate::error::CoreError::NotFound(format!("no feed provider {id:?}"))
                     })?;
                     select_file(model, &mut p, &file, feed);
-                    let body = serde_json::to_value(&p).map_err(anyhow::Error::from)?;
+                    // Its intent (#70): what it inherits stays inherited.
+                    let body = crate::config::feed_live::provider_body(&p);
                     Ok(crate::config::Op::Update(id, body))
                 },
             )
@@ -2356,9 +2360,11 @@ async fn add_by_url(
                             http::FILE.into(),
                             Some(template),
                         )],
+                        // It sets its URL; everything else follows the defaults (#70).
+                        stored: Some(serde_json::json!({"config": { "url": key }})),
                         ..Default::default()
                     };
-                    let v = serde_json::to_value(&p).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
+                    let v = crate::config::feed_live::provider_body(&p);
                     let outcome = s
                         .config
                         .apply(

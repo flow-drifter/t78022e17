@@ -2,7 +2,7 @@
 // draft of the whole entity, saved by one Save, checked against the entity it was edited from,
 // and followed to the edges under the object's key.
 //
-// An entity that stores its intent (#12: lookup providers) is edited in the inheritance mode
+// An entity that stores its intent (#12: lookup providers, feed providers, feeds) is edited in the inheritance mode
 // (`inherit`, features/lists/inherit.ts): the form shows what the entity runs with, keeps the
 // paths set here beside the values, says where every other value comes from (core's provenance),
 // and a save sends the managed fields and the paths set here only. The other kinds keep the
@@ -22,7 +22,7 @@ import { deepEqual, mergeKeepingMine } from "@/lib/merge";
 import { schemaDefault, schemaProvenance } from "@/lib/provenance";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { OVERRIDES, at, byPath, changedLeaves, intentOf, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, tallyOf, tallyWords, under as inside, type Layers, type Origin } from "./inherit";
+import { OVERRIDES, at, byPath, changedLeaves, intentOf, leafRoot, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, tallyOf, tallyWords, under as inside, type Layers, type Origin } from "./inherit";
 
 export type ListsKind = "bundles" | "feeds" | "feed-providers" | "lookup-providers";
 
@@ -238,7 +238,7 @@ function startingValues<T>(begin: T, saved: T | undefined, inherit: Inherit | un
  * The form of one entity of the Lists area. `start` is what a new one begins as. `followKey` is
  * the key its way to the edges is followed under. `flags` are sent with a replace (a lookup
  * provider's "clear cached verdicts", a feed provider's confirmed feed deletion). `inherit` puts
- * the form in the inheritance mode (lookup providers only).
+ * the form in the inheritance mode (entities with live defaults).
  */
 export function useListsForm<K extends ListsKind>({
   kind,
@@ -403,9 +403,10 @@ export function useListsForm<K extends ListsKind>({
       // Paths as core writes them (`inherit.ts` `segment`); a value left out is a key removed.
       let next = put(cur, path, value);
       if (!managed(path)) {
-        // An edit sets the leaves it changed here, and nothing else.
-        const changed = changedLeaves(at(cur, path), value, path);
-        if (changed.length > 0) next = { ...next, [OVERRIDES]: normalize([...overridesIn(cur), ...changed], next) };
+        // An edit sets the leaves it changed here, and nothing else: inside a declared leaf (a
+        // trigger, a rule type's mode), the whole of it.
+        const changed = changedLeaves(at(cur, path), value, path).map((p) => leafRoot(layers.leaves, p));
+        if (changed.length > 0) next = { ...next, [OVERRIDES]: normalize([...overridesIn(cur), ...changed], next, layers.leaves) };
       }
       write(next, path.split(".")[0]);
     },
@@ -448,7 +449,8 @@ export function useListsForm<K extends ListsKind>({
   };
 
   const overrides = overridesIn(v);
-  const isSet = (path: string) => overrides.some((p) => inside(p, path));
+  // Set here: the path, a path inside it, or the declared leaf it is inside.
+  const isSet = (path: string) => overrides.some((p) => inside(p, path) || inside(path, p));
   const origin = (path: string) => originOf(source, path, layers?.presetGives ?? (() => false));
   const inheritedAt = (path: string) => at(inheritedValues, path);
   const inheritance: Inheritance | undefined = layers
@@ -458,14 +460,15 @@ export function useListsForm<K extends ListsKind>({
         isSet,
         origin,
         inherited: inheritedAt,
-        pin: (path) => {
+        pin: (at_) => {
+          const path = leafRoot(layers.leaves, at_);
           const cur = latest.current;
           // A stored null is a value (a preset's block turned off), not a missing one.
           const own = at(cur, path);
           const now = own === undefined ? inheritedAt(path) : own;
           if (now === undefined || managed(path)) return;
           const next = put(cur, path, structuredClone(now));
-          write({ ...next, [OVERRIDES]: normalize([...overridesIn(cur), path], next) }, path.split(".")[0]);
+          write({ ...next, [OVERRIDES]: normalize([...overridesIn(cur), path], next, layers.leaves) }, path.split(".")[0]);
         },
         intent: intentOf(v, overrides, layers),
         savedIntent: saved ? intentOf(initial, overridesIn(initial), layers) : null,
@@ -493,12 +496,14 @@ export function useListsForm<K extends ListsKind>({
       }
       return o.source === "preset" ? { source: "preset", preset: o.preset, id: o.id } : { source: "default" };
     },
-    reset: (path) => {
+    reset: (at_) => {
       if (!layers) {
-        set(path, schemaDefault(component, path.split(".")));
+        set(at_, schemaDefault(component, at_.split(".")));
         return;
       }
-      // Removes what the draft sets at the path and inside it, and puts back what is inherited.
+      // Removes what the draft sets at the path and inside it (all of a declared leaf it is
+      // inside), and puts back what is inherited.
+      const path = leafRoot(layers.leaves, at_);
       const cur = latest.current;
       const back = inheritedAt(path);
       // `put` removes the key where nothing is inherited (no own property left holding `undefined`).

@@ -1,0 +1,121 @@
+// Where a feed provider's settings come from (#70, decision record 0220 "Feed providers"): the
+// chain of layers (Picket's defaults → Preset: OISD big → this provider), what is set here, why a
+// preset it names is not applied, and Change preset… and Remove preset (which keeps, set here,
+// what the preset gave, so the provider reads the same source), saved with the form. A
+// preset's changes in a later release reach the provider on their own; its `files` were copied
+// once, at its install, and stay the provider's own.
+import * as React from "react";
+import { PencilIcon, XIcon } from "lucide-react";
+import { AttentionCallout } from "@/components/patterns/attention";
+import { Button } from "@/components/ui/button";
+import type { ModuleInfo, ResolvedView } from "@/api/types";
+import { humanize } from "@/lib/format";
+import type { SchemaRoot } from "@/lib/schema";
+import { keysOf, presetRefOf, presetTitle, sameJson, under } from "@/features/lists/inherit";
+import { ChangePresetDialog, InheritsPanel, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
+import { presetLayerLink } from "@/features/presets/preset-link";
+import { resolveProviderDraft, useModulePresets } from "./data";
+import { PROVIDER_LABELS, valueWords, type ProviderForm } from "./settings";
+
+/** A setting by its label: "The module's settings: url", "When it is checked". */
+export function providerSettingLabel(path: string): string {
+  if (path === "config" || !under(path, "config")) return PROVIDER_LABELS[path] ?? humanize(path);
+  return `${PROVIDER_LABELS.config}: ${humanize(keysOf(path.slice("config.".length)).join(" ")).toLowerCase()}`;
+}
+
+/** The settings a preset gives a provider, for a preset change's preview: the module's settings and the trigger. */
+function presetFields(module: ModuleInfo | undefined): PresetField[] {
+  const schema = module?.config_schema as SchemaRoot | undefined;
+  const keys = Object.keys((schema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {});
+  return [...keys.map((k) => ({ path: `config.${k}`, label: providerSettingLabel(`config.${k}`), say: valueWords })), { path: "trigger", label: PROVIDER_LABELS.trigger ?? "Trigger", say: valueWords }];
+}
+
+/** What a draft's preset choice makes the provider inherit from, in words. */
+export function presetNote(preset: unknown): string {
+  return preset
+    ? "Saving makes the provider inherit from this preset: its source and when it is checked follow the preset wherever nothing is set here. Its files stay as they are."
+    : "Without a preset, the source and schedule it gave are no longer inherited: where nothing is set here, Picket's and the module's own defaults apply.";
+}
+
+export function ProviderInherits({ view, source, api, module }: { view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: ProviderForm; module: ModuleInfo | undefined }) {
+  const [open, setOpen] = React.useState<"change" | "remove" | null>(null);
+  const stored = (view.stored ?? {}) as { id?: unknown };
+  const id = typeof stored.id === "string" ? stored.id : "";
+  const presets = useModulePresets(api.v.module);
+  const title = presetTitle(view);
+  const named = presetRefOf(view.stored)?.id ?? null;
+  const draftPreset = presetRefOf(api.v);
+  const changed = !sameJson(draftPreset, presetRefOf(view.stored));
+  const current = presetOfView(source);
+  const fields = presetFields(module);
+  const isSet = (p: string) => api.inheritance?.isSet(p) ?? false;
+  const fromPreset = (p: string) => !isSet(p) && api.inheritance?.origin(p).source === "preset";
+  const intent = api.inheritance?.intent ?? {};
+  return (
+    <InheritsPanel view={source} own="This provider" what="provider" setLabels={(api.inheritance?.overrides ?? []).map(providerSettingLabel)} preset={presetLayerLink("feed")}>
+      {view.preset_problem && (
+        <AttentionCallout
+          className="w-full"
+          item={{
+            tone: "critical",
+            title: `The preset ${title || named || ""} is not applied`,
+            effect: `${view.preset_problem}. Core keeps running the provider with the last definition it applied until the preset is changed or removed.`,
+            next: changed && draftPreset === null ? "Removed in the draft: save to run without a preset." : "Choose another preset with Change preset…, or remove it.",
+          }}
+        />
+      )}
+      {presets.length > 0 && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("change")}>
+          <PencilIcon /> {draftPreset ? "Change preset…" : "Inherit from a preset…"}
+        </Button>
+      )}
+      {draftPreset && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("remove")}>
+          <XIcon /> Remove preset
+        </Button>
+      )}
+      {changed && (
+        <p className="w-full text-small text-muted-foreground" data-slot="preset-note">
+          {presetNote(draftPreset)}
+        </p>
+      )}
+      {open === "change" && (
+        <ChangePresetDialog
+          heading={draftPreset ? "Change preset" : "Inherit from a preset"}
+          description="The source and the schedule follow the preset you choose wherever nothing is set here. The provider's files stay as they are. Nothing is saved until you save the provider."
+          presets={presets}
+          current={draftPreset}
+          view={source}
+          resolve={(preset) => resolveProviderDraft({ ...intent, module: api.v.module, preset })}
+          queryKey={["feed-provider-resolve", "change", id]}
+          fields={fields}
+          isSet={isSet}
+          onApply={(p) => {
+            api.set("preset", { id: p.id });
+            setOpen(null);
+          }}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open === "remove" && (
+        <RemovePresetDialog
+          title={current ? `Preset ${current.title} (${current.id})` : "The preset"}
+          view={source}
+          resolve={() => resolveProviderDraft({ ...intent, module: api.v.module, preset: null })}
+          queryKey={["feed-provider-resolve", "remove", id]}
+          fields={fields}
+          isSet={(p) => isSet(p) || fromPreset(p)}
+          extra={<p className="text-small text-muted-foreground">What the preset gives is kept, set here, so the provider goes on reading the same files on the same schedule. A later release&apos;s change to the preset no longer reaches it.</p>}
+          onApply={() => {
+            // Detached, it keeps the source and schedule it ran with: each value the preset gave
+            // is set here first.
+            for (const f of fields) if (fromPreset(f.path)) api.inheritance?.pin(f.path);
+            api.set("preset", null);
+            setOpen(null);
+          }}
+          onClose={() => setOpen(null)}
+        />
+      )}
+    </InheritsPanel>
+  );
+}

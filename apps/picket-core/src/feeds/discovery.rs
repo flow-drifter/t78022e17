@@ -395,8 +395,8 @@ async fn review_one(
             mark(s, feed, "keep").await?;
         }
         ReviewAction::Plain(PlainAction::Disable) => {
-            let mut body =
-                crate::config::store::entity_for_ui(&m, EntityKind::Feed, feed).unwrap_or(Value::Null);
+            // Its intent (#70) with `enabled` off: what it inherits stays inherited.
+            let mut body = crate::config::feed_live::feed_body(f);
             body["enabled"] = Value::Bool(false);
             s.config
                 .apply(EntityKind::Feed, Op::Update(feed.to_string(), body), actor, None)

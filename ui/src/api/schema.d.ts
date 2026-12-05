@@ -642,6 +642,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/download-modules/{module}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft provider of the module (its own fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing */
+        post: operations["resolveFeedProviderDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/edges": {
         parameters: {
             query?: never;
@@ -860,6 +877,23 @@ export interface paths {
         get: operations["uiEvents"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/feed-drafts/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft feed (its own fields and the settings it sets only): what it stores, inherits and runs with; changes nothing */
+        post: operations["resolveFeedDraft"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1141,6 +1175,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/feed-providers/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The provider's stored intent (its own fields and overrides), what it inherits from the code defaults and its feed preset, the definition it runs with, each field's source, and the layers (#70) */
+        get: operations["getFeedProviderResolved"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/feed-providers/{id}/skipped": {
         parameters: {
             query?: never;
@@ -1375,6 +1426,23 @@ export interface paths {
         };
         /** Rules the feed's rule_policy dropped */
         get: operations["listFeedPolicyDrops"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/feeds/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The feed's stored intent (its own fields and the parsing settings and update gates it sets), what it inherits from the code defaults, the definition it runs with, and each setting's source (#70) */
+        get: operations["getFeedResolved"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3602,6 +3670,21 @@ export interface components {
             clients?: components["schemas"]["ClientDef"][];
             /** @default [] */
             edges?: components["schemas"]["EdgeDef"][];
+            /**
+             * @description Each feed's stored intent, by id: the parsing settings and update gates it sets. `feeds`
+             *     keeps the effective definitions. A feed left out stores every setting it holds.
+             */
+            feed_intents?: {
+                [key: string]: unknown;
+            };
+            /**
+             * @description Each feed provider's stored intent, by id (#70, `config::feed_live`): the `config` keys
+             *     and `trigger` it sets. `feed_providers` keeps the effective definitions, with the feed
+             *     preset each names. A provider left out stores every field its definition holds.
+             */
+            feed_provider_intents?: {
+                [key: string]: unknown;
+            };
             /** @default [] */
             feed_providers?: components["schemas"]["FeedProviderDef"][];
             /** @default [] */
@@ -4990,6 +5073,14 @@ export interface components {
         /**
          * @description A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the
          *     feeds module's.
+         *
+         *     Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,
+         *     `config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,
+         *     `enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and
+         *     update gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by
+         *     key; each rule type's `modes` entry is replaced whole). What it leaves out inherits the
+         *     release's code defaults; what it sends is set here, even when it equals the default. `GET
+         *     feeds/{id}/resolved` shows what it stores, inherits and runs with.
          */
         FeedDef: {
             /** @default mixed */
@@ -5068,6 +5159,10 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
+        /** @description A feed as a save would send it: its own fields (id, name, format, provider: null for a manual feed, …) and the parsing settings and update gates it sets only. */
+        FeedDraft: {
+            [key: string]: unknown;
+        };
         /** @description A feed's JSON export (feeds.md §4): its settings, then each open entry as stored, entries last. */
         FeedExport: {
             entries?: {
@@ -5124,6 +5219,14 @@ export interface components {
          * @description A feed provider (providers.md §2): a configured instance of a download module, which says
          *     where files come from and when to check them. Each file its `files` selects (minus
          *     `exclude`) is one feed.
+         *
+         *     Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#12,
+         *     #70, `config::feed_live`): its own fields (`id`, `name`, `enabled`, `module`, `preset`,
+         *     `proxy`, `trust_store`, `files`, `exclude`) and only the `config` keys and `trigger` set on
+         *     it. What it leaves out inherits from the code defaults and the feed preset it names; what it
+         *     sends is set here, even when it equals the inherited value, and `null` is a value, not a
+         *     reset. `trigger` is replaced whole. `GET feed-providers/{id}/resolved` shows what it stores,
+         *     inherits and runs with.
          */
         FeedProviderDef: {
             /**
@@ -5152,6 +5255,13 @@ export interface components {
             module?: string;
             /** @default  */
             name?: string;
+            /**
+             * @description The feed preset it inherits from, `{"id"}` (#70; feed presets take no parameters): the
+             *     preset's `config` and `trigger` apply wherever the provider doesn't set its own, as this
+             *     release ships them. Its `files` are copied once, when the preset is installed. Null for
+             *     none.
+             */
+            preset?: unknown;
             /** @description Shared proxy route for downloads and SQS operations. Omit for direct HTTPS. */
             proxy?: string | null;
             /**
@@ -5179,6 +5289,10 @@ export interface components {
             items: components["schemas"]["FeedProviderDef"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
+        };
+        /** @description A feed provider as a save would send it: its own fields (id, name, preset, files, …; the path names the module) and its overrides only (config keys, trigger). */
+        FeedProviderDraft: {
+            [key: string]: unknown;
         };
         /**
          * @description A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event
@@ -12074,6 +12188,44 @@ export interface operations {
             };
         };
     };
+    resolveFeedProviderDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                module: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FeedProviderDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listEdges: {
         parameters: {
             query?: {
@@ -12691,6 +12843,42 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    resolveFeedDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FeedDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
             /** @description Error */
             default: {
                 headers: {
@@ -13391,6 +13579,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListingPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getFeedProviderResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
                 };
             };
             401: components["responses"]["Unauthenticated"];
@@ -14131,6 +14351,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PolicyDropPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getFeedResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
                 };
             };
             401: components["responses"]["Unauthenticated"];

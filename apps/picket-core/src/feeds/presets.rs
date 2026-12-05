@@ -416,6 +416,19 @@ fn provider_def(p: &Preset, pv: &Value) -> CoreResult<FeedProviderDef> {
     serde_json::from_value(pv.clone()).map_err(|e| CoreError::Other(anyhow::anyhow!("preset {}: {e}", p.id)))
 }
 
+/// What installing the preset saves as a new provider (#70, `config::feed_live`): its own fields
+/// (`files` copied once) and a reference to the preset, whose `config` and `trigger` it then
+/// inherits, as this release and later ones ship them.
+fn install_body(p: &Preset, pv: &Value) -> Value {
+    let mut body = pv.clone();
+    if let Some(o) = body.as_object_mut() {
+        o.remove("config");
+        o.remove("trigger");
+        o.insert("preset".into(), serde_json::json!({"id": p.id}));
+    }
+    body
+}
+
 /// True when the preset's provider (of its module and source, [`same_source`]: another provider
 /// with its id is no install of it) or manual feed exists.
 pub fn installed(p: &Preset, m: &crate::config::Model) -> bool {
@@ -501,7 +514,8 @@ fn provider_step(
     if next == *cur {
         return Ok((ProviderStep::Present, false));
     }
-    let body = serde_json::to_value(&next).map_err(|e| CoreError::Other(e.into()))?;
+    // Its intent with the files back (#70): what it inherits stays inherited.
+    let body = crate::config::feed_live::provider_body(&next);
     crate::config::store::apply_selected(
         tx,
         EntityKind::FeedProvider,
@@ -521,7 +535,7 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
     if let Some(pv) = &p.provider {
         let def = provider_def(p, pv)?;
         let pid = def.id.clone();
-        let (pv, a) = (pv.clone(), actor.clone());
+        let (pv, a) = (install_body(p, pv), actor.clone());
         let def2 = def.clone();
         let modules = state.config.modules.clone();
         let bundle = p.bundle.clone();
@@ -613,7 +627,7 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
             if let Some(name) = preset_name.filter(|n| default && *n != f.name) {
                 let mut next = f.clone();
                 next.name = name.to_string();
-                let body = serde_json::to_value(&next).map_err(|e| CoreError::Other(e.into()))?;
+                let body = crate::config::feed_live::feed_body(&next);
                 state
                     .config
                     .apply(

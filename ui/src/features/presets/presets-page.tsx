@@ -368,6 +368,8 @@ function FeedPresets() {
             const feedId = typeof feed?.id === "string" ? feed.id : null;
             // Core says whether it is installed: an id alone may name something else by now.
             const installedProvider = p.installed && providerId ? providers.data?.find((x) => x.id === providerId) : undefined;
+            // Every provider that inherits from it (#70: `preset` names it), the installed one included.
+            const inheriting = (providers.data ?? []).filter((x) => x.id !== installedProvider?.id && isPlain(x.preset) && x.preset.id === p.id);
             const installedFeed = p.installed && feedId ? feeds.data?.find((x) => x.id === feedId) : undefined;
             return (
               <Entry key={p.id} kind="feed" id={p.id} title={p.title}>
@@ -390,7 +392,11 @@ function FeedPresets() {
                             In the bundle <Mono>{p.bundle}</Mono>
                           </li>
                         )}
-                        <li className="text-muted-foreground">Installed once: its settings are copied, not inherited.</li>
+                        <li className="text-muted-foreground">
+                          {provider
+                            ? "A provider installed from it inherits its source and when it is checked, as each release ships them; its files and its feeds' settings are copied once, at the install."
+                            : "Installed once: its settings are copied, not inherited."}
+                        </li>
                       </ul>,
                     ],
                     [
@@ -411,6 +417,14 @@ function FeedPresets() {
                                 },
                               ]
                             : []),
+                          ...inheriting.map((x) => ({
+                            key: `p:${x.id}`,
+                            node: (
+                              <Link to="/feed-providers/$providerId" params={{ providerId: x.id ?? "" }} className="underline-offset-2 hover:underline">
+                                feed provider <SafeText>{x.name || x.id}</SafeText>
+                              </Link>
+                            ),
+                          })),
                           ...(installedFeed
                             ? [
                                 {

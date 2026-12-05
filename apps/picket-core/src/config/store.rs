@@ -105,7 +105,23 @@ pub fn load_selected(
         .into_iter()
         .map(|(id, p)| (id, super::live::refreshed(modules, p)))
         .collect();
+    // Feed providers and feeds (#70, `feed_live`), the same way.
+    refresh_feeds(&mut m, modules);
     Ok(m)
+}
+
+/// Each feed provider and feed of `m` resolved again from its intent (`feed_live`).
+fn refresh_feeds(m: &mut Model, modules: &crate::modules::Catalogues) {
+    let providers = std::mem::take(&mut m.feed_providers);
+    m.feed_providers = providers
+        .into_iter()
+        .map(|(id, p)| (id, super::feed_live::refreshed_provider(modules, p)))
+        .collect();
+    let feeds = std::mem::take(&mut m.feeds);
+    m.feeds = feeds
+        .into_iter()
+        .map(|(id, f)| (id, super::feed_live::refreshed_feed(f)))
+        .collect();
 }
 
 /// Writes each lookup provider's effective definition into its typed columns where it no longer
@@ -139,6 +155,50 @@ pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalog
         write_group(tx, g)?;
     }
     Ok(changed)
+}
+
+/// What [`refresh_feeds_effective`] changed at a start.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeedsRefreshed {
+    pub providers: Vec<String>,
+    pub feeds: Vec<String>,
+}
+
+/// Brings each feed provider's and feed's rows in line with its intent as this release resolves
+/// it (#70, `feed_live`), with the effects of an edit: a feed provider whose source changed
+/// gets new source generations and its scheduling state starts over, one whose trigger changed
+/// has its schedule derived again, and its selection is applied again (so a waiting preset
+/// install stops when its source changed, as for an edit); a feed whose parsing changed
+/// re-ingests and one whose gates changed judges its waiting run again, from the rows, when the
+/// feeds runtime loads them. Run at start, before the runtime reads them. Rows whose intent
+/// can't be read or doesn't resolve keep their definition.
+pub fn refresh_feeds_effective(
+    tx: &Transaction<'_>,
+    modules: &crate::modules::Catalogues,
+) -> Result<FeedsRefreshed> {
+    // Feeds come with their providers.
+    let mut before = load_parts(tx, Some(EntityKind::Feed))?;
+    before.modules = modules.clone();
+    let mut after = before.clone();
+    refresh_feeds(&mut after, modules);
+    let mut out = FeedsRefreshed::default();
+    for (id, f) in &after.feeds {
+        if before.feeds.get(id) != Some(f) {
+            write_feed(tx, f)?;
+            out.feeds.push(id.clone());
+        }
+    }
+    for (id, p) in &after.feed_providers {
+        if before.feed_providers.get(id) != Some(p) {
+            // Its row, a new source generation, the scheduling state, as an edit's.
+            persist_provider(tx, &before, &after, id)?;
+            out.providers.push(id.clone());
+        }
+    }
+    for id in &out.providers {
+        crate::feeds::select::apply_in(tx, &mut after, id, None)?;
+    }
+    Ok(out)
 }
 
 fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
@@ -367,7 +427,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             .collect::<rusqlite::Result<_>>()?;
         let mut st = conn.prepare(
             "SELECT id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id,
-                    trust_store_id
+                    trust_store_id, preset_json, intent_json
              FROM feed_providers",
         )?;
         let rows = st.query_map([], |r| {
@@ -384,6 +444,10 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 exclude: json("feed provider exclude", r.get(8)?),
                 proxy: r.get(9)?,
                 trust_store: r.get(10)?,
+                preset: opt_json(r.get(11)?),
+                // SQL NULL: a row written without an intent (adopted); text that doesn't read is
+                // kept as it is, so the provider keeps its definition (`intent_json`).
+                stored: intent_json(r.get(12)?),
             })
         })?;
         for p in rows {
@@ -395,7 +459,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     if want(EntityKind::Feed) {
         let mut st = conn.prepare(
             "SELECT id, name, category, enabled, provider_id, file, format, format_options_json,
-                    modes_json, rule_policy_json, update_gates_json, safety_check_against_json FROM feeds",
+                    modes_json, rule_policy_json, update_gates_json, safety_check_against_json, intent_json FROM feeds",
         )?;
         let rows = st.query_map([], |r| {
             let id: String = r.get(0)?;
@@ -415,6 +479,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 safety_check_against: r
                     .get::<_, Option<String>>(11)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
+                stored: intent_json(r.get(12)?),
             })
         })?;
         for f in rows {
@@ -722,12 +787,13 @@ pub fn write_zone(tx: &Transaction<'_>, z: &ForwardZoneDef) -> Result<()> {
 pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
     tx.execute(
         "INSERT INTO feeds(id, name, category, enabled, provider_id, file, format, format_options_json,
-                           modes_json, rule_policy_json, update_gates_json, safety_check_against_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                           modes_json, rule_policy_json, update_gates_json, safety_check_against_json, intent_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, category = excluded.category, enabled = excluded.enabled,
             format = excluded.format, format_options_json = excluded.format_options_json,
             modes_json = excluded.modes_json, rule_policy_json = excluded.rule_policy_json,
-            update_gates_json = excluded.update_gates_json, safety_check_against_json = excluded.safety_check_against_json",
+            update_gates_json = excluded.update_gates_json, safety_check_against_json = excluded.safety_check_against_json,
+            intent_json = excluded.intent_json",
         params![
             f.id,
             f.name,
@@ -740,7 +806,8 @@ pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
             to_json(&f.modes)?,
             to_json(&f.rule_policy.resolved(f.is_manual()))?,
             to_json(&f.update_gates)?,
-            f.safety_check_against.as_ref().map(to_json).transpose()?
+            f.safety_check_against.as_ref().map(to_json).transpose()?,
+            to_json(&super::feed_live::stored_of_feed(f))?
         ],
     )?;
     Ok(())
@@ -749,11 +816,12 @@ pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
 pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<()> {
     tx.execute(
         "INSERT INTO feed_providers(id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id,
-            trust_store_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            trust_store_id, preset_json, intent_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled, module = excluded.module,
             config_json = excluded.config_json, trigger_json = excluded.trigger_json, files_json = excluded.files_json,
-            exclude_json = excluded.exclude_json, proxy_id = excluded.proxy_id, trust_store_id = excluded.trust_store_id",
+            exclude_json = excluded.exclude_json, proxy_id = excluded.proxy_id, trust_store_id = excluded.trust_store_id,
+            preset_json = excluded.preset_json, intent_json = excluded.intent_json",
         params![
             p.id,
             p.name,
@@ -765,7 +833,9 @@ pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<
             to_json(&p.files)?,
             to_json(&p.exclude)?,
             p.proxy,
-            p.trust_store
+            p.trust_store,
+            p.preset.as_ref().map(to_json).transpose()?,
+            to_json(&super::feed_live::stored_of_provider(p))?
         ],
     )?;
     tx.execute(
@@ -1344,7 +1414,10 @@ pub fn apply_selected(
         }
         if matches!(
             kind,
-            EntityKind::LookupProvider | EntityKind::Upstream | EntityKind::UpstreamGroup
+            EntityKind::LookupProvider
+                | EntityKind::Upstream
+                | EntityKind::UpstreamGroup
+                | EntityKind::FeedProvider
         ) {
             for i in validate::preset_issues(&after, kind, &id) {
                 if !errors.iter().any(|e| e.code == i.code && e.id == i.id) {
@@ -1719,22 +1792,50 @@ fn insert(
             id
         }
         EntityKind::FeedProvider => {
-            let mut p: FeedProviderDef = parse(kind, body)?;
+            // Live defaults (#70): the body is the provider's intent (`feed_live`). Its `config`
+            // keys and `trigger` are stored as overrides; the definition is resolved from the
+            // code defaults, the feed preset it names and those overrides.
+            if !body.is_object() {
+                return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
+            }
+            let (managed, stored) = super::feed_live::split_provider(&body);
+            let mut p = super::feed_live::resolve_provider(&m.modules, &managed, &stored)
+                .map_err(|e| invalid(crate::util::sanitize_for_message(&e, 400)))?
+                .0;
             let id = resolve_id!(p, id);
             p.system = system::is_system(kind, &id) || m.feed_providers.get(&id).is_some_and(|o| o.system);
             // The module's stored form of the config; a config it refuses is reported by
-            // validation.
+            // validation. A key it changes is set here.
             if let Ok(n) = m.modules.downloads.normalize(&p.module, &p.config)
                 && n.config != p.config
             {
-                p.config = n.config;
+                super::feed_live::with_normalized_config(&mut p, n.config);
                 notes.extend(n.notice);
             }
             m.feed_providers.insert(id.clone(), p);
             id
         }
         EntityKind::Feed => {
-            let mut f: FeedDef = parse(kind, body)?;
+            // Live defaults (#70): the body is the feed's intent (`feed_live`): its own fields
+            // and the parsing settings and update gates it sets.
+            if !body.is_object() {
+                return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
+            }
+            let (mut managed, stored) = super::feed_live::split_feed(&body);
+            if let Some(p) = path_id {
+                // A manual feed's defaults depend on the stored provider (none), not the body's.
+                if let Some(old) = m.feeds.get(p) {
+                    for (k, v) in [("provider", &old.provider), ("file", &old.file)] {
+                        let sent = managed.get(k).filter(|x| !x.is_null()).cloned();
+                        if sent.is_none() || sent.as_ref().and_then(Value::as_str) == v.as_deref() {
+                            managed.insert(k.into(), serde_json::to_value(v).unwrap_or(Value::Null));
+                        }
+                    }
+                }
+            }
+            let mut f = super::feed_live::resolve_feed(&managed, &stored)
+                .map_err(|e| invalid(crate::util::sanitize_for_message(&e, 400)))?
+                .0;
             let id = resolve_id!(f, id);
             match m.feeds.get(&id) {
                 None => {

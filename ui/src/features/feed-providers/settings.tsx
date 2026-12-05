@@ -4,12 +4,17 @@
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { PlusIcon, Trash2Icon } from "lucide-react";
-import { SchemaForm, type FieldOverride } from "@/components/schema-form/schema-form";
+import { SchemaForm, blockOverride, type FieldOverride, type FieldRenderProps } from "@/components/schema-form/schema-form";
 import { Field } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
 import { Explain } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { RichText } from "@/components/patterns/text";
+import { ProvenanceAside, liveClass, liveState } from "@/components/patterns/setting-field";
+import { humanize } from "@/lib/format";
+import { classify, type SchemaObject } from "@/lib/schema";
+import { cn } from "@/lib/utils";
+import { isPlain, keysOf, under } from "@/features/lists/inherit";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { Issue, FeedProviderDef, ModuleInfo } from "@/api/types";
@@ -117,14 +122,91 @@ const archiveControl: FieldOverride = ({ id, value, onChange, disabled }) => (
   <IdSelect id={id} value={typeof value === "string" ? value : "auto"} options={ARCHIVE_FORMATS} disabled={disabled} onChange={(mode) => onChange(mode ?? "auto")} />
 );
 
-/** A module's own settings (its Config JSON Schema). */
-export function ModuleConfigForm({ module, value, onChange, disabled }: { module: ModuleInfo | undefined; value: unknown; onChange: (v: unknown) => void; disabled?: boolean }) {
-  if (!module) return <SchemaForm schema={{ description: "The module's settings as JSON." }} value={value} onChange={onChange} disabled={disabled} idPrefix="cfg-json" />;
-  const schema = module.config_schema as SchemaRoot;
+/** Whether a module setting is shown as a group of controls (labelled by a span, not for one control), as the schema form decides. */
+function isBlock(prop: unknown, root: SchemaRoot): boolean {
+  const c = classify(prop as SchemaObject, root);
+  if (c.kind === "array") return !["string", "number", "integer"].includes(classify(c.schema.items, root).kind);
+  return ["object", "map", "union", "any"].includes(c.kind);
+}
+
+/**
+ * A module's own settings (its Config JSON Schema). `origin`, in the inheritance mode (#70), says
+ * under each top-level setting where its value comes from: the preset, the module's default, or
+ * set here with Reset.
+ */
+export function ModuleConfigForm({
+  module,
+  value,
+  onChange,
+  disabled,
+  origin,
+}: {
+  module: ModuleInfo | undefined;
+  value: unknown;
+  onChange: (v: unknown) => void;
+  disabled?: boolean;
+  origin?: (key: string, name: string, control: React.ReactNode) => React.ReactNode;
+}) {
+  const schema = module?.config_schema as SchemaRoot | undefined;
+  const overrides = React.useMemo<Record<string, FieldOverride> | undefined>(() => {
+    const out: Record<string, FieldOverride> = module?.id === "http" ? { archive: archiveControl } : {};
+    if (!schema || !origin) return Object.keys(out).length ? out : undefined;
+    for (const [key, prop] of Object.entries((schema as SchemaObject).properties ?? {})) {
+      const inner = out[key];
+      const render = (p: FieldRenderProps) => origin(key, p.label || humanize(key), inner ? inner(p) : p.renderDefault());
+      out[key] = isBlock(prop, schema) ? blockOverride(render) : render;
+    }
+    return out;
+  }, [schema, module, origin]);
+  if (!module || !schema) return <SchemaForm schema={{ description: "The module's settings as JSON." }} value={value} onChange={onChange} disabled={disabled} idPrefix="cfg-json" />;
   return (
     <WithSecretFields>
-      <SchemaForm overrides={module.id === "http" ? { archive: archiveControl } : undefined} schema={schema} root={schema} value={value} onChange={onChange} disabled={disabled} idPrefix={`cfg-${module.id}`} />
+      <SchemaForm overrides={overrides} schema={schema} root={schema} value={value} onChange={onChange} disabled={disabled} idPrefix={`cfg-${module.id}`} />
     </WithSecretFields>
+  );
+}
+
+/** A module setting's or a trigger's value in words, for what Reset brings back. */
+export function valueWords(v: unknown): string {
+  if (typeof v === "string") return v || "empty";
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (v === null || v === undefined) return "not set";
+  if (Array.isArray(v)) return v.length === 0 ? "none" : `${v.length} entries`;
+  if (isPlain(v) && typeof v.kind === "string") return triggerWords(v);
+  return Object.entries(v as Record<string, unknown>)
+    .filter(([, x]) => typeof x === "string" || typeof x === "number" || typeof x === "boolean")
+    .map(([k, x]) => `${humanize(k).toLowerCase()} ${String(x)}`)
+    .join(", ") || "none";
+}
+
+/** A trigger in words: its kind, and its schedule. */
+function triggerWords(t: Record<string, unknown>): string {
+  const min = typeof t.min_interval === "string" ? `, at most every ${t.min_interval}` : "";
+  if (t.kind === "cron") return `cron ${typeof t.cron === "string" ? t.cron : ""}${min}`;
+  if (t.kind === "sqs") return `sqs${min}`;
+  return `dynamic${min}`;
+}
+
+/**
+ * A setting with where its value comes from (#70): From preset …, Default, or Set here with a
+ * Reset that says what it brings back. Set here, it is marked with an accent bar; an inherited one
+ * reads muted, and any edit makes it an override.
+ */
+export function OriginNote({ api, path, name, children }: { api: ProviderForm; path: string; name: string; children: React.ReactNode }) {
+  const prov = api.prov(path, valueWords);
+  if (!prov || !api.inheritance) return <>{children}</>;
+  const inside = api.inheritance.overrides.filter((p) => under(p, path) && p !== path).map((p) => humanize(keysOf(p.slice(path.length + 1)).join(" ")).toLowerCase());
+  const state = liveState(true, prov);
+  return (
+    <div className={cn("space-y-1", liveClass(state))} data-live={state} data-path={path}>
+      {children}
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground" data-slot="origin" data-path={path}>
+        <ProvenanceAside label={name} provenance={prov} onReset={() => api.reset(path)} live />
+        {prov.source === "override" && inside.length > 0 && <span>({inside.join(", ")})</span>}
+        {prov.source === "override" && prov.inherited === undefined && <span>Without it, the module&apos;s own default applies.</span>}
+        {prov.source === "override" && prov.inherited !== undefined && prov.inherited.length > 40 && <span>{`${prov.inheritedFrom ?? "The default"} would be ${prov.inherited}.`}</span>}
+      </p>
+    </div>
   );
 }
 
@@ -173,9 +255,22 @@ export function ProviderSource({ api, modules }: { api: ProviderForm; modules: M
   const pick = (m: string | null) => {
     const mi = modules?.find((x) => x.id === m);
     api.set("module", m ?? "");
-    api.set("config", mi ? (defaultValue(mi.config_schema as SchemaRoot, mi.config_schema as SchemaRoot) ?? {}) : {});
+    if (api.inheritance) {
+      // Live defaults (#70): the other module's settings are inherited (its defaults, as core
+      // resolves them); nothing of the old one stays set here, nor a preset of another module.
+      api.reset("config");
+      if (api.v.preset) api.set("preset", null);
+    } else api.set("config", mi ? (defaultValue(mi.config_schema as SchemaRoot, mi.config_schema as SchemaRoot) ?? {}) : {});
     if (api.creating) api.set("files", mi?.fixed_file ? [fileEntry(mi.fixed_file, defaultFeed(mi))] : []);
   };
+  const origin = React.useCallback(
+    (key: string, name: string, control: React.ReactNode) => (
+      <OriginNote api={api} path={`config.${key}`} name={name}>
+        {control}
+      </OriginNote>
+    ),
+    [api],
+  );
   return (
     <FormSection
       title="Where its files come from"
@@ -204,7 +299,11 @@ export function ProviderSource({ api, modules }: { api: ProviderForm; modules: M
           <RichText text={(module.config_schema as { description?: string }).description} />
         </p>
       ) : null}
-      {api.v.module ? <ModuleConfigForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} /> : <p className="text-body text-muted-foreground">Choose a module first: its settings follow.</p>}
+      {api.v.module ? (
+        <ModuleConfigForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} origin={api.inheritance ? origin : undefined} />
+      ) : (
+        <p className="text-body text-muted-foreground">Choose a module first: its settings follow.</p>
+      )}
       {api.field("config").error && (
         <p role="alert" className="text-small text-critical-foreground">
           {api.field("config").error}
@@ -239,9 +338,11 @@ export function ProviderTrigger({ api }: { api: ProviderForm }) {
       description="One check covers every feed of the provider that is on. Whatever is chosen, two checks are never closer together than the shortest time between checks."
       errors={api.errorsIn(["trigger"])}
     >
-      <WithSecretFields>
-        <SchemaForm schema={TRIGGER_SCHEMA} root={openapiRoot} value={api.v.trigger ?? { kind: "dynamic" }} onChange={(t) => api.set("trigger", t)} overrides={overrides} idPrefix="trigger" />
-      </WithSecretFields>
+      <OriginNote api={api} path="trigger" name="When it is checked">
+        <WithSecretFields>
+          <SchemaForm schema={TRIGGER_SCHEMA} root={openapiRoot} value={api.v.trigger ?? { kind: "dynamic" }} onChange={(t) => api.set("trigger", t)} overrides={overrides} idPrefix="trigger" />
+        </WithSecretFields>
+      </OriginNote>
       <Explain>
         dynamic: Picket learns when each feed usually changes and checks shortly after. cron: at fixed times, in UTC. sqs: when a message arrives on an AWS queue, and at least as often as the backstop.
       </Explain>

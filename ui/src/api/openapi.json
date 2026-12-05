@@ -2784,6 +2784,16 @@
             },
             "type": "array"
           },
+          "feed_intents": {
+            "additionalProperties": true,
+            "description": "Each feed's stored intent, by id: the parsing settings and update gates it sets. `feeds`\nkeeps the effective definitions. A feed left out stores every setting it holds.",
+            "type": "object"
+          },
+          "feed_provider_intents": {
+            "additionalProperties": true,
+            "description": "Each feed provider's stored intent, by id (#70, `config::feed_live`): the `config` keys\nand `trigger` it sets. `feed_providers` keeps the effective definitions, with the feed\npreset each names. A provider left out stores every field its definition holds.",
+            "type": "object"
+          },
           "feed_providers": {
             "default": [],
             "items": {
@@ -5749,7 +5759,7 @@
         "type": "string"
       },
       "FeedDef": {
-        "description": "A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the\nfeeds module's.",
+        "description": "A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the\nfeeds module's.\n\nRead, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,\n`config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,\n`enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and\nupdate gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by\nkey; each rule type's `modes` entry is replaced whole). What it leaves out inherits the\nrelease's code defaults; what it sends is set here, even when it equals the default. `GET\nfeeds/{id}/resolved` shows what it stores, inherits and runs with.",
         "properties": {
           "category": {
             "$ref": "#/components/schemas/Category",
@@ -5866,6 +5876,11 @@
           "items",
           "next_cursor"
         ],
+        "type": "object"
+      },
+      "FeedDraft": {
+        "additionalProperties": true,
+        "description": "A feed as a save would send it: its own fields (id, name, format, provider: null for a manual feed, …) and the parsing settings and update gates it sets only.",
         "type": "object"
       },
       "FeedExport": {
@@ -5986,7 +6001,7 @@
         "type": "object"
       },
       "FeedProviderDef": {
-        "description": "A feed provider (providers.md §2): a configured instance of a download module, which says\nwhere files come from and when to check them. Each file its `files` selects (minus\n`exclude`) is one feed.",
+        "description": "A feed provider (providers.md §2): a configured instance of a download module, which says\nwhere files come from and when to check them. Each file its `files` selects (minus\n`exclude`) is one feed.\n\nRead, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#12,\n#70, `config::feed_live`): its own fields (`id`, `name`, `enabled`, `module`, `preset`,\n`proxy`, `trust_store`, `files`, `exclude`) and only the `config` keys and `trigger` set on\nit. What it leaves out inherits from the code defaults and the feed preset it names; what it\nsends is set here, even when it equals the inherited value, and `null` is a value, not a\nreset. `trigger` is replaced whole. `GET feed-providers/{id}/resolved` shows what it stores,\ninherits and runs with.",
         "properties": {
           "config": {
             "default": {},
@@ -6024,6 +6039,9 @@
           "name": {
             "default": "",
             "type": "string"
+          },
+          "preset": {
+            "description": "The feed preset it inherits from, `{\"id\"}` (#70; feed presets take no parameters): the\npreset's `config` and `trigger` apply wherever the provider doesn't set its own, as this\nrelease ships them. Its `files` are copied once, when the preset is installed. Null for\nnone."
           },
           "proxy": {
             "description": "Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.",
@@ -6075,6 +6093,11 @@
           "items",
           "next_cursor"
         ],
+        "type": "object"
+      },
+      "FeedProviderDraft": {
+        "additionalProperties": true,
+        "description": "A feed provider as a save would send it: its own fields (id, name, preset, files, …; the path names the module) and its overrides only (config keys, trigger).",
         "type": "object"
       },
       "FeedRunEvent": {
@@ -22900,6 +22923,73 @@
         ]
       }
     },
+    "/api/ui/v1/download-modules/{module}/resolve": {
+      "post": {
+        "operationId": "resolveFeedProviderDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedProviderDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft provider of the module (its own fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
     "/api/ui/v1/edges": {
       "get": {
         "operationId": "listEdges",
@@ -23882,6 +23972,65 @@
         "summary": "The UI WebSocket (api.md §7): a GET with the WebSocket upgrade headers and the page's own Origin; each text frame is one UiEventFrame",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/ui/v1/feed-drafts/resolve": {
+      "post": {
+        "operationId": "resolveFeedDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft feed (its own fields and the settings it sets only): what it stores, inherits and runs with; changes nothing",
+        "tags": [
+          "feeds"
         ]
       }
     },
@@ -24990,6 +25139,50 @@
           }
         },
         "summary": "The provider's stored listing (or declared paths), S3 ListObjectsV2-style: the files whose path starts with prefix and, with delimiter=/, the common prefixes (folders, with their file and feed counts) of the rest; both in key order, together at most limit; or with q the files under prefix whose path holds it. Each file with whether files selects it and its feed",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feed-providers/{id}/resolved": {
+      "get": {
+        "operationId": "getFeedProviderResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The provider's stored intent (its own fields and overrides), what it inherits from the code defaults and its feed preset, the definition it runs with, each field's source, and the layers (#70)",
         "tags": [
           "feeds"
         ]
@@ -26321,6 +26514,50 @@
           }
         },
         "summary": "Rules the feed's rule_policy dropped",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feeds/{id}/resolved": {
+      "get": {
+        "operationId": "getFeedResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The feed's stored intent (its own fields and the parsing settings and update gates it sets), what it inherits from the code defaults, the definition it runs with, and each setting's source (#70)",
         "tags": [
           "feeds"
         ]

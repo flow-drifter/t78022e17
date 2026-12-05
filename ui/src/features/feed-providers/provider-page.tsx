@@ -14,18 +14,20 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { ApiError } from "@/api/errors";
 import { useDeleteEntity, useDownloadModules, useEntities, useEntity, useProviderStatuses } from "@/api/queries";
-import type { FeedProviderDef, ModuleInfo } from "@/api/types";
+import type { FeedProviderDef, ModuleInfo, ResolvedView } from "@/api/types";
 import { formatNumber } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ConfigRollout } from "@/features/rollout/rollout";
 import { useAsk } from "@/features/lists/ask";
 import { DeleteObject } from "@/features/lists/delete";
 import { EditFrame, draftLock, marked } from "@/features/lists/edit-frame";
-import { NotSaved, useListsForm } from "@/features/lists/entity-form";
+import { NotSaved, useListsForm, type Inherit } from "@/features/lists/entity-form";
+import { FEED_PROVIDER_LAYERS, presetRefOf, sameJson, type PresetRef } from "@/features/lists/inherit";
 import type { FeedProviderSearch } from "@/features/lists/search";
 import { ProviderActivity } from "./activity";
 import { ProviderAdvanced } from "./advanced";
-import { PROVIDER_STATE, moduleFacts, pendingReview, providerFollowKey, providerState, triggerLabel } from "./data";
+import { PROVIDER_STATE, getProviderResolved, moduleDisplay, moduleFacts, pendingReview, providerFollowKey, providerState, triggerLabel, useProviderDraftResolved, useResolvedFeedProvider } from "./data";
+import { ProviderInherits, presetNote } from "./inherits";
 import { FileBrowser, SelectionRules } from "./files";
 import { CheckNowButton, CheckProgress, ProviderOverview, type CheckAsked } from "./overview";
 import { ProviderFeeds } from "./review";
@@ -80,7 +82,7 @@ function FilesTab({
   );
 }
 
-function ProviderImpact({ api, feeds }: { api: ProviderForm; feeds: number | null }) {
+function ProviderImpact({ api, feeds, inherits }: { api: ProviderForm; feeds: number | null; /** The draft names another preset (or none): what that means, in words. */ inherits?: string | null }) {
   const saved = api.saved;
   const sourceChanged = saved !== undefined && (api.v.module !== saved.module || JSON.stringify(api.v.config ?? {}) !== JSON.stringify(saved.config ?? {}));
   const selectionChanged = saved !== undefined && (JSON.stringify(api.v.files ?? []) !== JSON.stringify(saved.files ?? []) || JSON.stringify(api.v.exclude ?? []) !== JSON.stringify(saved.exclude ?? []));
@@ -94,6 +96,7 @@ function ProviderImpact({ api, feeds }: { api: ProviderForm; feeds: number | nul
         saved !== undefined && api.v.proxy !== saved.proxy && "Changing the outbound route refreshes the provider’s connections and downloads its files again.",
         selectionChanged && "Which files are taken changed: a file newly taken gets a feed that waits for a review, and a file no longer taken loses its feed. If feeds would be deleted, the form names them and asks first.",
         api.v.enabled === false && saved?.enabled !== false && "The provider is turned off: none of its feeds are checked or downloaded.",
+        inherits,
       ]}
     />
   );
@@ -134,15 +137,27 @@ function DeleteProvider({ provider, api, feeds }: { provider: FeedProviderDef; a
   );
 }
 
-function ProviderBody({ provider, modules, search, asked, hasListing }: { hasListing: boolean; provider: FeedProviderDef; modules: ModuleInfo[] | undefined; search: FeedProviderSearch; asked: CheckAsked }) {
+function ProviderBody({ provider, view, modules, search, asked, hasListing }: { hasListing: boolean; provider: FeedProviderDef; view: ResolvedView; modules: ModuleInfo[] | undefined; search: FeedProviderSearch; asked: CheckAsked }) {
   const id = provider.id ?? "";
   const { ask, dialog } = useAsk();
   const allFeeds = useEntities("feeds");
   const bundles = useEntities("bundles");
   const feeds = allFeeds.data ? allFeeds.data.filter((f) => f.provider === id).map((f) => f.id ?? "") : null;
+  // Live defaults (#70): the module and the preset the draft names (they follow the form,
+  // Discard included). When either is another than the saved one, core is asked what the draft
+  // would inherit, and the form follows that.
+  const savedRef = { module: provider.module ?? "", preset: presetRefOf(view.stored) };
+  const [ref, setRef] = React.useState<{ module: string; preset: PresetRef | null }>(savedRef);
+  const changed = !sameJson(ref, savedRef);
+  const asked2 = useProviderDraftResolved(changed ? ref.module || undefined : undefined, ref.preset);
+  const draft = changed && asked2.data && sameJson(presetRefOf(asked2.data.stored), ref.preset) && (asked2.data.stored as { module?: unknown } | null)?.module === ref.module ? asked2.data : undefined;
+  const module = modules?.find((m) => m.id === ref.module);
+  const display = React.useMemo(() => moduleDisplay(module), [module]);
+  const inherit = React.useMemo<Inherit>(() => ({ view, draft, layers: FEED_PROVIDER_LAYERS, display, read: (x) => getProviderResolved(x) }), [view, draft, display]);
   const api: ProviderForm = useListsForm({
     kind: "feed-providers",
-    saved: provider,
+    saved: view.effective as FeedProviderDef,
+    inherit,
     what: "Feed provider",
     followKey: providerFollowKey,
     labels: PROVIDER_LABELS,
@@ -171,6 +186,9 @@ function ProviderBody({ provider, modules, search, asked, hasListing }: { hasLis
       }
     },
   });
+  const formRef = { module: api.v.module ?? "", preset: presetRefOf(api.v) };
+  if (!sameJson(formRef, ref)) setRef(formRef);
+  const presetChanged = !sameJson(ref.preset, savedRef.preset);
   const facts = moduleFacts(provider, modules, hasListing);
   const dynamic = (provider.trigger?.kind ?? "dynamic") === "dynamic";
   const pending = pendingReview(id, allFeeds.data ?? [], bundles.data ?? []).length;
@@ -206,9 +224,10 @@ function ProviderBody({ provider, modules, search, asked, hasListing }: { hasLis
         tab={tab}
         label="Edit feed provider"
         saveLabel="Save feed provider"
-        impact={<ProviderImpact api={api} feeds={feeds?.length ?? null} />}
+        impact={<ProviderImpact api={api} feeds={feeds?.length ?? null} inherits={presetChanged ? presetNote(ref.preset) : null} />}
         fields={
           <>
+            <ProviderInherits view={view} source={draft ?? view} api={api} module={module} />
             <ProviderBasics api={api} />
             <ProviderSource api={api} modules={modules} />
             <ProviderTrigger api={api} />
@@ -237,6 +256,7 @@ export function FeedProviderPage() {
   const search: FeedProviderSearch = useSearch({ strict: false });
   const navigate = useNavigate();
   const provider = useEntity("feed-providers", providerId);
+  const resolved = useResolvedFeedProvider(providerId);
   const modules = useDownloadModules();
   const statuses = useProviderStatuses();
   // What Check now was asked and came to: shown above the tabs, whichever tab is open.
@@ -274,7 +294,11 @@ export function FeedProviderPage() {
         actions={p ? <CheckNowButton id={providerId} onAsked={setAsked} /> : null}
       />
       <QueryView query={provider} what="The feed provider" rows={8}>
-        {(saved) => <ProviderBody hasListing={hasListing} key={saved.id} provider={saved} modules={modules.data} search={search} asked={asked} />}
+        {(saved) => (
+          <QueryView query={resolved} what="Where the feed provider's settings come from" rows={8}>
+            {(view) => <ProviderBody hasListing={hasListing} key={saved.id} provider={saved} view={view} modules={modules.data} search={search} asked={asked} />}
+          </QueryView>
+        )}
       </QueryView>
     </div>
   );

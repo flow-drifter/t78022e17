@@ -28,30 +28,38 @@ const POLICY_HELP: Record<PolicyOptionName, string> = {
 
 const MODE_OPTIONS = ["replace", "aggregate", "drop"].map((value) => ({ value, label: label(FEED_MODE, value) }));
 
-/** One of the three keep-or-drop choices: unset follows the default, which differs for a manual list. */
+/** One of the three keep-or-drop choices. Its default differs for a manual list. */
 function PolicySetting({ api, option, manual }: { api: FeedForm; option: PolicyOptionName; manual: boolean }) {
   const path = `rule_policy.${option}`;
   const value = (api.get(path) as string | null | undefined) ?? null;
   const def = policyDefault(option, manual);
   const f = api.field(path);
+  // Live defaults (#70): core says whether the feed sets the option or inherits the default, and
+  // Reset takes the option out, so the feed follows the release's default again.
+  const live = !!api.inheritance;
   return (
     <SettingField
       label={POLICY_OPTION_NAME[option] ?? option}
       help={POLICY_HELP[option]}
       id={f.id}
       error={f.error}
-      // Core keeps the policy resolved: a saved feed states every option, the default's value
-      // too. "Set here" is a value that differs from the default, and Reset puts the default
-      // back in the form the feed is saved in, so it is not a change when nothing differs.
-      provenance={value === null || value === def ? { source: "default" } : { source: "override", inherited: label(POLICY_OPTION, def) }}
-      onReset={() => api.set(path, (api.saved?.rule_policy as Record<string, unknown> | null | undefined)?.[option] === def ? def : null)}
+      provenance={
+        live
+          ? api.prov(path, (v) => label(POLICY_OPTION, typeof v === "string" ? v : def))
+          : // Without core's provenance: "Set here" is a value that differs from the default.
+            value === null || value === def
+            ? { source: "default" }
+            : { source: "override", inherited: label(POLICY_OPTION, def) }
+      }
+      onReset={() => (live ? api.reset(path) : api.set(path, (api.saved?.rule_policy as Record<string, unknown> | null | undefined)?.[option] === def ? def : null))}
+      live={live}
     >
       {(control) => (
         <IdSelect
           {...control}
           value={value}
-          onChange={(v) => api.set(path, v)}
-          nullable
+          onChange={(v) => (v === null && live ? api.reset(path) : api.set(path, v))}
+          nullable={!live}
           noneLabel={`${label(POLICY_OPTION, def)} (the default for ${manual ? "a manual list" : "a provider's feed"})`}
           options={["keep", "drop"].map((v) => ({ value: v, label: label(POLICY_OPTION, v) }))}
           className="w-full sm:w-80"

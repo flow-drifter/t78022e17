@@ -1,11 +1,11 @@
 // What the feed pages read beyond a feed's definition, and the rules they share: a feed's
 // status and updates, what a held or rejected update waits for (feeds/gates.rs, feeds/check.rs),
 // what an import sends, and which entry an Allow can name.
-import { useInfiniteQuery, useQuery, type QueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useQuery, type QueryClient } from "@tanstack/react-query";
 import { ApiError, NO_SUCH_ENDPOINT } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { qk } from "@/api/queries";
-import type { BundleDef, FeedDef, FeedFile, FeedStatus, RunRow } from "@/api/types";
+import type { BundleDef, FeedDef, FeedFile, FeedStatus, ResolvedView, RunRow } from "@/api/types";
 import type { Tone } from "@/components/patterns/status";
 import { effectiveOptions, readsAlike } from "@/lib/feed-formats";
 import type { DeclaredSettings, ImportKind } from "@/lib/import-file";
@@ -305,4 +305,34 @@ export function importMismatch(declared: Pick<DeclaredSettings, "format" | "form
   const [a, b] = [declaredDomainsAs(declared), effectiveOptions(feed).domains_as];
   if (a !== b) return `The export's names match ${a ?? ""} and this feed's ${b ?? ""} (format_options.domains_as): replacing and merging need the same.`;
   return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live defaults (#70; core's `config::feed_live`)
+
+/** The key of a feed's resolved view: under its entity's, so whatever reads the entity again reads it too. */
+export const feedResolvedKey = (id: string) => [...qk.entity("feeds", id), "resolved"] as const;
+
+/** `GET feeds/{id}/resolved`: its intent, what it inherits, what it runs with, and where each setting comes from. */
+export function getFeedResolved(id: string, signal?: AbortSignal): Promise<ResolvedView> {
+  return unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } }, signal }));
+}
+
+export function useResolvedFeed(id: string) {
+  return useQuery({ queryKey: feedResolvedKey(id), queryFn: ({ signal }) => getFeedResolved(id, signal) });
+}
+
+/**
+ * What a feed of this format, manual or a provider's, inherits (`POST feed-drafts/resolve`): a new
+ * manual list's defaults, or a saved feed's after its format is changed (a plain list's
+ * `domains_as`). Changes nothing.
+ */
+export function useFeedDraftResolved(format: string | undefined, provider: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ["feed-resolve", format ?? "", provider ?? null],
+    queryFn: () => unwrap(client.POST("/api/ui/v1/feed-drafts/resolve", { body: { format, provider: provider ?? null } as unknown as Record<string, never> })),
+    enabled: enabled && !!format,
+    placeholderData: keepPreviousData,
+    retry: false,
+  });
 }
