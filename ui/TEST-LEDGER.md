@@ -6,6 +6,26 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Feed providers' and feeds' live defaults — #70 (decision record 0220)
+
+Feed providers and feeds store their intent: their forms read `/resolved` and send only what is
+set here. Mock cores resolve them as core's `config::feed_live` does (`test/feed-core.ts`, with
+declared leaves in `test/layers.ts`): a feed's defaults for its format and kind, a provider's module
+defaults, its trigger's default and the feed preset it names. `mockApi` answers the views of the
+feeds and providers a test serves, taking as their intent what differs from what they inherit (what
+a form of this UI saved), and the draft endpoints.
+
+| Where the test is | What changed |
+| --- | --- |
+| `pages/feed-rename.test.tsx` › saves a manual feed's new name alone… / › renames a provider feed… | The body is the feed's intent with the new name (its own fields and what it sets), not the whole feed |
+| `features/feeds/pages.test.tsx` › offers each kind of rule beyond a plain block with its default… | The inherited option shows its value ("Drop"), marked Default, instead of "(the default for …)" |
+| `features/feeds/pages.test.tsx` › calls a rule option that states its default the default… | Reset is named with what it brings back (`/^Reset Rules for single devices/`) |
+
+Added: `features/lists/inherit.test.ts` › declared leaves (paths, what is set here, a save, Save mine
+over it); `features/feed-providers/pages.test.tsx` › a provider's live defaults (the chain, origins,
+Remove preset keeping the preset's source, the trigger as one value);
+`features/feeds/pages.test.tsx` › a feed's live defaults (gate origins, Reset, a sparse save).
+
 ## DNSSEC audits from core, and trust stores that add to Mozilla's roots — #72, #73
 
 The `dnssec-validator` system profile, `dnssec.listener` and `dnssec.source_ips` are gone: the

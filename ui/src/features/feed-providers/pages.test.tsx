@@ -15,7 +15,11 @@ import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-ap
 import { areaOfKind } from "@/test/alerts";
 import { renderApp } from "@/test/render";
 import type { Alert, BundleDef, FeedDef, FeedProviderDef, ProviderStatus } from "@/api/types";
+import type { ResolvedView } from "@/api/types";
 import { EXCLUDE_CAP, checksPerHour, excludeFiles, globEscape, pendingByProvider, pendingReview, providerState, skippedFiles } from "./data";
+import { keptOnRemove } from "./inherits";
+import { providerIntentView } from "@/test/feed-core";
+import { withoutUnset } from "./settings";
 
 afterEach(() => clearFollows());
 
@@ -336,6 +340,10 @@ describe("reviewing what a provider discovered (journey 9)", () => {
     await user.click(screen.getByRole("button", { name: "Turn off HaGeZi TIF" }));
     await waitFor(() => expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["PUT /feeds/hagezi-tif"]), T);
     expect(feeds.get("hagezi-tif")?.enabled).toBe(false);
+    // From its stored intent (#70): the gates it inherits are not sent as set here.
+    const sent = mutations(calls)[0]!.body as Rec;
+    expect((sent.update_gates as Rec | undefined)?.reject_drop_ratio).toBeUndefined();
+    expect(sent).not.toHaveProperty("modes");
     await waitFor(() => expect(note()).toHaveTextContent("Turned off 1 feed. It is no longer checked, and it no longer waits for a review."), T);
     await waitFor(() => expect(screen.queryByRole("button", { name: "Turn off HaGeZi TIF" })).toBeNull(), T);
   });
@@ -362,6 +370,98 @@ describe("reviewing what a provider discovered (journey 9)", () => {
     const limit = screen.getByRole("region", { name: "Skipped at the installation's feed limit" });
     expect(limit).toHaveTextContent("45 files because the installation has as many feeds as it may (2,000 of 2,000)");
     expect(limit).toHaveTextContent("The first 1 of 45");
+  });
+});
+
+describe("a provider's live defaults (#70)", () => {
+  it("shows where its settings come from, sends only what is set here, and keeps the preset's source when the preset is removed", async () => {
+    const user = userEvent.setup();
+    const { calls, providers } = core();
+    providers.elsewhere("hagezi", (p) => ({ ...p, preset: { id: "hagezi" } }));
+    renderApp("/feed-providers/hagezi?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
+    const panel = within(form).getByRole("region", { name: "Inherits from" });
+    expect(panel).toHaveTextContent("Picket's defaults");
+    expect(panel).toHaveTextContent(/Preset: HaGeZi .* \(hagezi\)/);
+    // The preset names the repository; the branch is the provider's own; the trigger is the default.
+    expect(panel).toHaveTextContent("Set here: The module's settings: branch.");
+    const origin = (path: string) => form.querySelector(`[data-slot=origin][data-path="${path}"]`) as HTMLElement;
+    expect(origin("config.repo")).toHaveTextContent(/From preset HaGeZi/);
+    expect(origin("config.branch")).toHaveTextContent("Set here");
+    expect(origin("trigger")).toHaveTextContent("Default");
+    // Removed, the preset's values stay as they were, set here: the provider reads the same files.
+    await user.click(within(panel).getByRole("button", { name: "Remove preset" }));
+    const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
+    await remove.findByText(/What it gives is kept, set here/, undefined, T);
+    await user.click(remove.getByRole("button", { name: "Remove preset" }));
+    await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    const body = mutations(calls)[0]!.body as Rec;
+    expect(body.preset).toBeNull();
+    expect(body.config).toEqual({ owner: "hagezi", repo: "dns-blocklists", branch: "main" });
+    expect(body).not.toHaveProperty("trigger");
+  });
+
+  it("does not remove a preset chosen in the draft before core says what it gives, nor when core cannot say", async () => {
+    for (const fails of [false, true]) {
+      const user = userEvent.setup();
+      // Core answers the dialog's previews, then holds (or refuses) the page's read of the draft.
+      let hold = false;
+      let refused = false;
+      const draft: Route = {
+        method: "POST",
+        path: "/download-modules/github/resolve",
+        refuses: true,
+        body: (c: Call) => {
+          if (!hold) return providerIntentView({ ...(c.body as Rec), module: "github" });
+          if (!fails) return new Promise(() => {});
+          refused = true;
+          return reply(503, { error: { code: "busy", message: "try again" } });
+        },
+      };
+      const { providers } = core({ extra: [draft] });
+      providers.elsewhere("hagezi", (p) => ({ ...p, preset: { id: "hagezi" } }));
+      const app = renderApp("/feed-providers/hagezi?tab=settings");
+      const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
+      const panel = within(form).getByRole("region", { name: "Inherits from" });
+      await user.click(await within(panel).findByRole("button", { name: "Change preset…" }, T));
+      const change = within(await screen.findByRole("dialog", { name: "Change preset" }, T));
+      await user.click(change.getByRole("radio", { name: /OISD big/ }));
+      await waitFor(() => expect(change.getByRole("button", { name: "Use this preset" })).toBeEnabled(), T);
+      hold = true;
+      await user.click(change.getByRole("button", { name: "Use this preset" }));
+      // What the chosen preset gives isn't known: nothing can be kept from it yet. Refused, it
+      // stays unknown once the refusal has come back (the read is not tried again).
+      if (fails) {
+        await waitFor(() => expect(refused).toBe(true), T);
+        await waitFor(() => expect(app.queryClient.getQueryCache().findAll({ queryKey: ["feed-provider-resolve", "github"] }).some((q) => q.state.status === "error")).toBe(true), T);
+      }
+      expect(within(panel).getByRole("button", { name: "Remove preset" })).toBeDisabled();
+      app.unmount();
+    }
+  });
+
+  it("sets the trigger here as one value, and Reset gives it back to the default", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/feed-providers/hagezi?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
+    const trigger = form.querySelector(`[data-slot=origin][data-path="trigger"]`)!.parentElement!;
+    await user.clear(within(trigger).getByLabelText(/^Min interval/));
+    await user.type(within(trigger).getByLabelText(/^Min interval/), "10m");
+    await waitFor(() => expect(form.querySelector(`[data-slot=origin][data-path="trigger"]`)).toHaveTextContent("Set here"), T);
+    await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    // The whole trigger is sent: its kind with the interval, never one field of it.
+    expect((mutations(calls)[0]!.body as Rec).trigger).toEqual({ kind: "dynamic", min_interval: "10m" });
+    // Reset gives the whole trigger back: the next save sends none.
+    const origin = () => form.querySelector(`[data-slot=origin][data-path="trigger"]`) as HTMLElement;
+    await waitFor(() => expect(origin()).toHaveTextContent("Set here"), T);
+    await user.click(within(origin()).getByRole("button", { name: /^Reset When it is checked/ }));
+    await waitFor(() => expect(origin()).toHaveTextContent("Default"), T);
+    await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]!.body as Rec).not.toHaveProperty("trigger");
   });
 });
 
@@ -528,6 +628,24 @@ describe("a provider's activity", () => {
 });
 
 describe("what the pages work out", () => {
+  it("keeps, on Remove preset, every leaf the preset gives, nested ones too, or a broken preset's last definition (#70, unit)", () => {
+    const view = {
+      stored: {},
+      inherited: {},
+      effective: { config: { url: "https://x.example/l", headers: { A: "1", B: "2" }, archive: "auto" }, trigger: { kind: "dynamic" } },
+      provenance: { "config.url": { source: "preset", preset: "p" }, "config.headers.A": { source: "preset", preset: "p" }, "config.headers.B": { source: "override" }, "config.archive": { source: "default" }, trigger: { source: "default" } },
+      chain: [],
+    } as unknown as ResolvedView;
+    const set = (p: string) => p === "config.headers.B";
+    expect(keptOnRemove(view, null, set)).toEqual(["config.url", "config.headers.A"]);
+    // A preset core cannot build: the definition core keeps running, whatever it says of sources.
+    expect(keptOnRemove(view, { ...view, preset_problem: "gone" }, set)).toEqual(["config.url", "config.headers.A", "config.archive", "trigger"]);
+  });
+
+  it("leaves a files entry's unset rule options and format options out instead of sending null (#70, unit)", () => {
+    expect(withoutUnset({ format: "plain", rule_policy: { redirects: null, client_rules: "keep" }, format_options: { domains_as: null } })).toEqual({ format: "plain", rule_policy: { client_rules: "keep" } });
+  });
+
   const feed = (id: string, over: Partial<FeedDef> = {}): FeedDef => ({ id, provider: "p", enabled: true, ...over });
   const bundle = (feeds: string[]): BundleDef => ({ id: "b", feeds: feeds.map((f) => ({ feed: f })) });
 

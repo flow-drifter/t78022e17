@@ -155,6 +155,8 @@ fn new_provider(
         id,
         name: body.name.unwrap_or(repo),
         module: "github".into(),
+        // It sets its repository; everything else follows the defaults (#70).
+        stored: Some(json!({ "config": config })),
         config,
         proxy: shared_proxy(candidates.iter())?.map(str::to_owned),
         ..Default::default()
@@ -216,7 +218,8 @@ pub(super) async fn add(
                     None => new_provider(&before, &url, body, default.as_deref(), &repo)?,
                 };
                 select_file(&before, &mut provider, &url.path, Some(template));
-                let data = serde_json::to_value(&provider).map_err(anyhow::Error::from)?;
+                // Its intent (#70): what it inherits stays inherited.
+                let data = crate::config::feed_live::provider_body(&provider);
                 let op = match found {
                     Some(_) => Op::Update(provider.id.clone(), data),
                     None => Op::Create(data),

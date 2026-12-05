@@ -2582,7 +2582,7 @@ async fn a_trigger_edit_retry_derives_asks_for_feeds_enabled_in_sqlite_before_re
         .await
         .unwrap();
     edit_provider(&c, |p| {
-        p["trigger"] = json!({"kind": "dynamic", "min_interval": "5m", "max_interval": "1h"});
+        p["trigger"] = json!({"kind": "dynamic", "min_interval": "5m"});
     })
     .await;
     reloaded(&c).await;

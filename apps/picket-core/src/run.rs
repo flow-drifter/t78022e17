@@ -348,6 +348,26 @@ pub async fn start_with(
     if !refreshed.is_empty() {
         tracing::info!(providers = ?refreshed, "lookup providers follow this release's defaults and presets");
     }
+    // Feed providers and feeds (#70) the same way, with an edit's effects, before the feeds
+    // runtime reads them.
+    let modules = state.config.modules.clone();
+    let refreshed = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let changed = crate::config::store::refresh_feeds_effective(&tx, &modules)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(changed)
+        })
+        .await
+        .map_err(|e| {
+            failed(format!(
+                "cannot refresh the feed providers' and feeds' definitions: {e:#}"
+            ))
+        })?;
+    if !refreshed.providers.is_empty() || !refreshed.feeds.is_empty() {
+        tracing::info!(providers = ?refreshed.providers, feeds = ?refreshed.feeds, "feed providers and feeds follow this release's defaults and presets");
+    }
     // The shared references (core's resolver, the cross-check's group) before anything that
     // connects out starts.
     state

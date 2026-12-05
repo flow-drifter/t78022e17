@@ -7,7 +7,9 @@
 // The merge rules are core's (`config::layers`): objects merge key by key, at any depth; arrays,
 // scalars and `null` are leaves, replaced whole, as is a value of another JSON type. A missing
 // key inherits; a present key is an override even when it equals the inherited value, and
-// `null` is a value. Lookup providers, upstreams and upstream groups adopt this so far.
+// `null` is a value. An object an entity declares a leaf (`Layers.leaves`: a feed provider's
+// `trigger`, a feed's `modes.dns`) is replaced whole and set here or inherited as one. Lookup
+// providers, upstreams, upstream groups, feed providers and feeds adopt this so far.
 import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
 import type { ResolvedView } from "@/api/types";
@@ -78,10 +80,15 @@ export function overlay(base: unknown, over: unknown): unknown {
   return out;
 }
 
-/** The leaf paths of a value: objects are walked key by key; anything else (a list, a scalar, `null`, an empty object) is one leaf. */
-export function leafPaths(v: unknown, prefix = ""): string[] {
-  if (!isBranch(v)) return prefix ? [prefix] : [];
-  return Object.entries(v as Record<string, unknown>).flatMap(([k, x]) => leafPaths(x, prefix ? `${prefix}.${segment(k)}` : segment(k)));
+/** The leaf paths of a value: objects are walked key by key; anything else (a list, a scalar, `null`, an empty object), and an object at a path of `leaves`, is one leaf. */
+export function leafPaths(v: unknown, prefix = "", leaves: readonly string[] = []): string[] {
+  if (!isBranch(v) || (prefix && leaves.includes(prefix))) return prefix ? [prefix] : [];
+  return Object.entries(v as Record<string, unknown>).flatMap(([k, x]) => leafPaths(x, prefix ? `${prefix}.${segment(k)}` : segment(k), leaves));
+}
+
+/** The declared leaf (`Layers.leaves`) a path is, or is inside; otherwise the path itself. */
+export function leafRoot(leaves: readonly string[] | undefined, path: string): string {
+  return leaves?.find((l) => under(path, l)) ?? path;
 }
 
 /**
@@ -123,11 +130,11 @@ export function changedLeaves(before: unknown, after: unknown, prefix: string): 
   return [...new Set([prefix, ...leafPaths(after, prefix)])];
 }
 
-/** The paths set here that are still leaves of the values (a path whose value became an object gives way to the object's leaves, one whose key was removed inherits), sorted. */
-export function normalize(overrides: Iterable<string>, values: unknown): string[] {
+/** The paths set here that are still leaves of the values (a path whose value became an object gives way to the object's leaves, one whose key was removed inherits; a declared leaf stays one), sorted. */
+export function normalize(overrides: Iterable<string>, values: unknown, leaves: readonly string[] = []): string[] {
   return [...new Set(overrides)].filter((p) => {
     const x = at(values, p);
-    return x !== undefined && !isBranch(x);
+    return x !== undefined && (!isBranch(x) || leaves.includes(p));
   }).sort(byPath);
 }
 
@@ -141,6 +148,12 @@ export interface Layers {
   together?: readonly string[];
   /** Whether the preset gives the inherited value at a path (see `originOf`). */
   presetGives: (path: string, inherited: unknown) => boolean;
+  /**
+   * Objects replaced whole, as core declares them (`config::layers::resolve_with`): a tagged
+   * union (a feed provider's `trigger`) or fields that only make sense together (a feed's
+   * `modes.dns`). An edit inside one sets it all here; Reset brings it all back.
+   */
+  leaves?: readonly string[];
 }
 
 /**
@@ -183,11 +196,41 @@ export const GROUP_LAYERS: Layers = {
   presetGives: (path) => path === "strategy" || path === "optimistic",
 };
 
+/**
+ * A feed provider's (decision record 0220, "Feed providers"; core's `config::feed_live`). The
+ * preset reference names a bundled feed preset of the provider's module: its `config` and
+ * `trigger` are inherited. `files` and `exclude` are the provider's own (a preset's are copied
+ * once, at its install), as are its references to a proxy and a trust store. `trigger` is a
+ * tagged union: one leaf.
+ */
+export const FEED_PROVIDER_LAYERS: Layers = {
+  managed: ["id", "name", "enabled", "system", "module", "preset", "proxy", "trust_store", "files", "exclude"],
+  sent: ["id", "name", "enabled", "module", "preset", "proxy", "trust_store", "files", "exclude"],
+  // Core's provenance tells for every leaf it reports. Unlike a lookup provider's, a feed provider's
+  // module settings and trigger have code defaults too, so an unreported path is not taken for the
+  // preset's.
+  presetGives: () => false,
+  leaves: ["trigger"],
+};
+
+/**
+ * A feed's (core's `config::feed_live`). Its parsing settings and update gates inherit the
+ * release's defaults (no preset); everything else is its own, `format` included. A rule type's
+ * mode and its expiry move together: `modes.dns` is one leaf.
+ */
+export const FEED_LAYERS: Layers = {
+  managed: ["id", "name", "category", "safety_check_against", "enabled", "provider", "file", "format", "system"],
+  sent: ["id", "name", "category", "safety_check_against", "enabled", "format"],
+  presetGives: () => false,
+  leaves: ["modes.dns", "modes.ip", "modes.browser"],
+};
+
 const isManaged = (layers: Layers, path: string) => layers.managed.some((m) => under(path, m));
 
-/** The paths an entity's stored intent sets, by core's view: its leaves outside the managed fields. An empty object over an inherited object sets nothing. */
+/** The paths an entity's stored intent sets, by core's view: its leaves outside the managed fields. An empty object over an inherited object sets nothing (a declared leaf is one value). */
 export function overridesOf(view: Pick<ResolvedView, "stored" | "inherited">, layers: Layers): string[] {
-  return leafPaths(view.stored).filter((p) => !isManaged(layers, p) && !(isPlain(at(view.stored, p)) && isPlain(at(view.inherited, p))));
+  const leaves = layers.leaves ?? [];
+  return leafPaths(view.stored, "", leaves).filter((p) => !isManaged(layers, p) && (leaves.includes(p) || !(isPlain(at(view.stored, p)) && isPlain(at(view.inherited, p)))));
 }
 
 /** What a save sends: the managed fields it sends, and the value of each path set here, nested. */
@@ -211,8 +254,11 @@ export function storedIntent(stored: unknown, layers: Layers): Record<string, un
   const out: Record<string, unknown> = {};
   for (const [k, x] of Object.entries(isPlain(stored) ? stored : {})) {
     if (layers.managed.includes(k) && !layers.sent.includes(k)) continue;
+    // As `intentOf` sends them: a managed field left empty is no key, and no preset is `null`.
+    if (layers.managed.includes(k) && k !== "preset" && (x === null || x === undefined)) continue;
     out[k] = copy(x);
   }
+  if (layers.sent.includes("preset") && out.preset === undefined) out.preset = null;
   return out;
 }
 
@@ -222,7 +268,7 @@ function flat(intent: unknown, layers: Layers): Record<string, [unknown]> {
   const obj = isPlain(intent) ? intent : {};
   for (const k of layers.sent) if (Object.hasOwn(obj, k)) out[k] = [obj[k]];
   const rest = Object.fromEntries(Object.entries(obj).filter(([k]) => !layers.managed.includes(k)));
-  for (const p of leafPaths(rest)) out[p] = [at(rest, p)];
+  for (const p of leafPaths(rest, "", layers.leaves)) out[p] = [at(rest, p)];
   return out;
 }
 

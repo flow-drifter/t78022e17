@@ -416,6 +416,19 @@ fn provider_def(p: &Preset, pv: &Value) -> CoreResult<FeedProviderDef> {
     serde_json::from_value(pv.clone()).map_err(|e| CoreError::Other(anyhow::anyhow!("preset {}: {e}", p.id)))
 }
 
+/// What installing the preset saves as a new provider (#70, `config::feed_live`): its own fields
+/// (`files` copied once) and a reference to the preset, whose `config` and `trigger` it then
+/// inherits, as this release and later ones ship them.
+fn install_body(p: &Preset, pv: &Value) -> Value {
+    let mut body = pv.clone();
+    if let Some(o) = body.as_object_mut() {
+        o.remove("config");
+        o.remove("trigger");
+        o.insert("preset".into(), serde_json::json!({"id": p.id}));
+    }
+    body
+}
+
 /// True when the preset's provider (of its module and source, [`same_source`]: another provider
 /// with its id is no install of it) or manual feed exists.
 pub fn installed(p: &Preset, m: &crate::config::Model) -> bool {
@@ -501,7 +514,8 @@ fn provider_step(
     if next == *cur {
         return Ok((ProviderStep::Present, false));
     }
-    let body = serde_json::to_value(&next).map_err(|e| CoreError::Other(e.into()))?;
+    // Its intent with the files back (#70): what it inherits stays inherited.
+    let body = crate::config::feed_live::provider_body(&next);
     crate::config::store::apply_selected(
         tx,
         EntityKind::FeedProvider,
@@ -521,7 +535,7 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
     if let Some(pv) = &p.provider {
         let def = provider_def(p, pv)?;
         let pid = def.id.clone();
-        let (pv, a) = (pv.clone(), actor.clone());
+        let (pv, a) = (install_body(p, pv), actor.clone());
         let def2 = def.clone();
         let modules = state.config.modules.clone();
         let bundle = p.bundle.clone();
@@ -611,17 +625,19 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
                 .and_then(Value::as_str);
             let default = f.file.as_deref() == Some(f.name.as_str()) || f.name == pname;
             if let Some(name) = preset_name.filter(|n| default && *n != f.name) {
-                let mut next = f.clone();
-                next.name = name.to_string();
-                let body = serde_json::to_value(&next).map_err(|e| CoreError::Other(e.into()))?;
+                // Its intent with the preset's name, read in the save's own transaction (#70).
+                let (id, name) = (f.id.clone(), name.to_string());
                 state
                     .config
-                    .apply(
-                        EntityKind::Feed,
-                        Op::Update(f.id.clone(), body),
-                        actor.clone(),
-                        None,
-                    )
+                    .apply_from(EntityKind::Feed, actor.clone(), Default::default(), move |m| {
+                        let cur = m
+                            .feeds
+                            .get(&id)
+                            .ok_or_else(|| CoreError::NotFound(format!("no feed {id:?}")))?;
+                        let mut next = cur.clone();
+                        next.name = name;
+                        Ok(Op::Update(id, crate::config::feed_live::feed_body(&next)))
+                    })
                     .await?;
             }
         }
@@ -813,6 +829,10 @@ mod tests {
             assert_eq!(x.bundle.as_deref(), Some("block-common"));
             match (&x.provider, &x.feed) {
                 (Some(pv), None) => {
+                    // A provider inherits its preset's trigger (#70): never an SQS one, so an
+                    // inherited trigger change never starts or stops an SQS task (decision
+                    // record 0220).
+                    assert!(pv.get("trigger").is_none_or(|t| t["kind"] != "sqs"), "{}", x.id);
                     let d: FeedProviderDef = serde_json::from_value(pv.clone()).unwrap();
                     let n = reg.normalize(&d.module, &d.config);
                     assert!(n.is_ok(), "{}: {n:?}", x.id);

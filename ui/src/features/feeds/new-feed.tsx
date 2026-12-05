@@ -26,10 +26,11 @@ import { schemaDefault } from "@/lib/provenance";
 import { CATEGORY, DOMAINS_AS, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DraftMark } from "@/features/lists/ask";
-import { useListsForm } from "@/features/lists/entity-form";
+import { useListsForm, type Inherit } from "@/features/lists/entity-form";
+import { FEED_LAYERS } from "@/features/lists/inherit";
 import { IdField, checkNameId, useDerivedId } from "@/features/lists/id-field";
 import type { NewFeedSearch } from "@/features/lists/search";
-import { feedFollowKey, importNewQuery, isPlainList } from "./data";
+import { feedFollowKey, getFeedResolved, importNewQuery, isPlainList, useFeedDraftResolved } from "./data";
 import { DeclaredView, ImportIssues, ImportSource } from "./import";
 import { PolicyPicker, type FeedForm } from "./rule-handling";
 import { FEED_LABELS, FeedBasics, SafetyCheckSetting } from "./settings";
@@ -39,15 +40,29 @@ function NewManualList() {
   const all = useEntities("feeds");
   const taken = React.useMemo(() => (all.data ?? []).map((f) => f.id ?? ""), [all.data]);
   const start = React.useMemo(() => ({ ...(schemaDefault("FeedDef") as FeedDef), provider: null, file: null }), []);
+  // Live defaults (#70): what a manual list of the chosen format inherits, as core resolves it
+  // (`POST feed-drafts/resolve`); the save sends only what is set here.
+  const [format, setFormat] = React.useState(start.format ?? "adblock");
+  const asked = useFeedDraftResolved(format, null);
+  const drafted = asked.data && (asked.data.stored as { format?: unknown } | null)?.format === format ? asked.data : undefined;
+  const inherit = React.useMemo<Inherit>(() => ({ view: drafted, layers: FEED_LAYERS, read: (x) => getFeedResolved(x) }), [drafted]);
   const api: FeedForm = useListsForm({
     kind: "feeds",
     start,
+    inherit,
     what: "Feed",
     followKey: feedFollowKey,
     labels: FEED_LABELS,
     validate: (v) => checkNameId(v, taken, "feed"),
     onSaved: (id) => void navigate({ to: "/feeds/$feedId", params: { feedId: id } }),
   });
+  if ((api.v.format ?? "adblock") !== format) setFormat(api.v.format ?? "adblock");
+  const domainsSet = api.inheritance?.isSet("format_options.domains_as") ?? false;
+  React.useEffect(() => {
+    if (format !== "plain" && domainsSet) api.reset("format_options.domains_as");
+    // Once per format chosen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [format, domainsSet]);
   return (
     <FormShell form={api.form} unshown={api.unshown} label="New manual list" labels={api.labels} saveLabel="Create manual list" savingLabel="Creating…" guard={api.guard}>
       {api.held.scope(

@@ -75,9 +75,12 @@ pub struct Schema {
 /// Version 26: a trust store records whether Mozilla's roots are trusted beside its certificates
 /// (`trust_stores.mozilla_roots`, #73), and a DNSSEC row waits for a member of the audit's group
 /// rather than an edge (`dnssec_queue.waiting_upstream`, #72).
+/// Version 27 stores a feed provider's and a feed's intent (`feed_providers.preset_json` and
+/// `intent_json`, `feeds.intent_json`): their typed columns hold the effective definition,
+/// refreshed at each start (#70, decision record 0220).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 26,
+    version: 27,
     sql: CORE_SQL,
 };
 
@@ -296,7 +299,9 @@ CREATE TABLE forward_zones (
     fallback TEXT NOT NULL
 ) STRICT;
 
--- Feed providers (providers.md §2): configured instances of download modules.
+-- Feed providers (providers.md §2): configured instances of download modules. config_json and
+-- trigger_json hold the effective definition; intent_json what the provider sets (#70,
+-- config::feed_live), preset_json the feed preset it inherits from.
 CREATE TABLE feed_providers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -308,7 +313,9 @@ CREATE TABLE feed_providers (
     files_json TEXT NOT NULL DEFAULT '[]',
     proxy_id TEXT,
     trust_store_id TEXT,
-    exclude_json TEXT NOT NULL DEFAULT '[]'
+    exclude_json TEXT NOT NULL DEFAULT '[]',
+    preset_json TEXT,
+    intent_json TEXT
 ) STRICT;
 
 -- provider_id and file are null for a manual feed (feeds.md §1); a provider's feeds name
@@ -325,7 +332,10 @@ CREATE TABLE feeds (
     modes_json TEXT NOT NULL,
     rule_policy_json TEXT NOT NULL,
     update_gates_json TEXT NOT NULL,
-    safety_check_against_json TEXT
+    safety_check_against_json TEXT,
+    -- What the feed sets of its parsing settings and update gates (#70, config::feed_live);
+    -- the typed columns hold the effective definition.
+    intent_json TEXT
 ) STRICT;
 CREATE UNIQUE INDEX feeds_provider_file ON feeds(provider_id, file) WHERE provider_id IS NOT NULL;
 

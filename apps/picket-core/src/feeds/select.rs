@@ -344,28 +344,23 @@ pub fn new_feed(
     name: &str,
     template: Option<&Value>,
 ) -> Result<FeedDef, String> {
-    let mut v = serde_json::to_value(FeedDef::default()).map_err(|e| e.to_string())?;
-    if let (Some(obj), Some(t)) = (v.as_object_mut(), template.and_then(Value::as_object)) {
-        for (k, x) in t {
-            obj.insert(k.clone(), x.clone());
-        }
-    }
-    let mut f: FeedDef =
-        serde_json::from_value(v).map_err(|e| format!("the files entry's feed settings are invalid: {e}"))?;
-    f.id = id.to_string();
     let named = template
         .and_then(|t| t.get("name"))
         .and_then(Value::as_str)
         .is_some_and(|n| !n.trim().is_empty());
+    let mut own = serde_json::Map::new();
+    own.insert("id".into(), json!(id));
     if !named {
-        f.name = name.to_string();
+        own.insert("name".into(), json!(name));
     }
-    f.provider = Some(provider.to_string());
-    f.file = Some(file.to_string());
-    f.enabled = true;
-    f.system = false;
-    f.rule_policy = f.rule_policy.resolved(false);
-    Ok(f)
+    own.insert("provider".into(), json!(provider));
+    own.insert("file".into(), json!(file));
+    own.insert("enabled".into(), json!(true));
+    own.insert("system".into(), json!(false));
+    // The template's parsing settings and gates are the new feed's overrides, copied once
+    // (#70, `feed_live`): later changes to the files entry or a preset don't reach the feed.
+    crate::config::feed_live::new_provider_feed(own, template)
+        .map_err(|e| format!("the files entry's feed settings are invalid: {e}"))
 }
 
 /// Checks a `files` entry's `feed` template at save time (feeds.md §1: any feed setting;

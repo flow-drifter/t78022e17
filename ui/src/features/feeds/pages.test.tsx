@@ -430,7 +430,8 @@ describe("a feed's settings", () => {
     expect(within(form).getByRole("combobox", { name: /^Browser rules/ })).toHaveTextContent("Not stored");
     expect(within(form).queryByRole("combobox", { name: /^Browser changes/ })).toBeNull();
     const redirects = within(form).getByRole("combobox", { name: /^Redirects/ });
-    expect(redirects).toHaveTextContent("Drop (the default for a provider's feed)");
+    // Inherited: the default's value, marked Default (#70).
+    expect(redirects).toHaveTextContent("Drop");
     await user.click(redirects);
     await user.click(await screen.findByRole("option", { name: "Keep" }));
     expect(form).toHaveTextContent("Core reads the feed's current file again with the new rule handling");
@@ -560,6 +561,46 @@ describe("a feed's settings", () => {
   });
 });
 
+describe("a feed's live defaults (#70)", () => {
+  it("marks each gate Default or Set here by core's view, and a Reset sends the feed without it", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/feeds/pro?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit feed" }, T);
+    // The change limit and the fewest entries are set on this feed; the large-drop gate follows
+    // the release's default.
+    expect(await within(form).findByRole("button", { name: /^Reset Change limit/ }, T)).toBeInTheDocument();
+    expect(within(form).getByRole("button", { name: /^Reset Fewest entries/ })).toBeInTheDocument();
+    expect(within(form).queryByRole("button", { name: /^Reset Large drop/ })).toBeNull();
+    await user.click(within(form).getByRole("button", { name: /^Reset Change limit/ }));
+    await waitFor(() => expect(within(form).getByLabelText(/^Change limit/)).toHaveValue("50"), T);
+    await user.click(within(form).getByRole("button", { name: "Save feed" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    const body = mutations(calls)[0]!.body as Rec;
+    // Only what is set here: no gate, mode or option the feed inherits.
+    expect(body.update_gates).toEqual({ min_entries: null });
+    expect(body).not.toHaveProperty("modes");
+    expect(body).not.toHaveProperty("provider");
+  });
+});
+
+describe("a rule type's mode and expiry, one setting (#70)", () => {
+  it("drops the expiry with a mode that does not keep adding, and sends the mode whole", async () => {
+    const user = userEvent.setup();
+    const { calls, feeds } = core();
+    feeds.elsewhere("pro", (f) => ({ ...f, modes: { ...(f.modes as Rec), dns: { mode: "aggregate", expire_after: "7d" } } }));
+    renderApp("/feeds/pro?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit feed" }, T);
+    expect(await within(form).findByText("DNS entries are removed after", undefined, T)).toBeInTheDocument();
+    await user.click(within(form).getByRole("combobox", { name: /^DNS rules/ }));
+    await user.click(await screen.findByRole("option", { name: "Replace" }));
+    expect(within(form).queryByText("DNS entries are removed after")).toBeNull();
+    await user.click(within(form).getByRole("button", { name: "Save feed" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect((mutations(calls)[0]!.body as Rec).modes).toEqual({ dns: { mode: "replace" } });
+  });
+});
+
 describe("rule handling defaults (feeds.md §8)", () => {
   it("knows each option's default: a downloaded feed drops redirects and client rules, a manual list keeps them (unit)", () => {
     expect(policyDefault("redirects", false)).toBe("drop");
@@ -584,9 +625,9 @@ describe("rule handling defaults (feeds.md §8)", () => {
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // Rules for single devices are kept here though a provider's feed drops them: set here. The
     // other two state their defaults.
-    expect(await within(form).findByRole("button", { name: "Reset Rules for single devices" }, T)).toBeInTheDocument();
-    expect(within(form).queryByRole("button", { name: "Reset Redirects" })).toBeNull();
-    expect(within(form).queryByRole("button", { name: "Reset Browser changes" })).toBeNull();
+    expect(await within(form).findByRole("button", { name: /^Reset Rules for single devices/ }, T)).toBeInTheDocument();
+    expect(within(form).queryByRole("button", { name: /^Reset Redirects/ })).toBeNull();
+    expect(within(form).queryByRole("button", { name: /^Reset Browser changes/ })).toBeNull();
   });
 });
 
