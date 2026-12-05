@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
+import { DEMO_SECRETS } from "./system";
 import { seed } from "./seed";
 
 function demo() {
@@ -16,7 +17,9 @@ function summary(name: string, hasValue: boolean) {
 describe("the demo Secrets endpoint", () => {
   it("lists metadata for seeded, created and replaced secrets and removes deleted ones", () => {
     const request = demo();
-    const seeded = [summary("github_token", true), summary("old_api_key", true), summary("quad9_key", false)];
+    // Enough secrets for the picker's many-secrets case, one without a value.
+    const seeded = DEMO_SECRETS.map((name) => summary(name, name !== "quad9_key"));
+    expect(seeded.length).toBeGreaterThanOrEqual(50);
     expect(request("GET", "/secrets").body).toMatchObject({ items: seeded });
     request("PUT", "/secrets/example_key", { value: "first" });
     request("PUT", "/secrets/example_key", { value: "replacement" });

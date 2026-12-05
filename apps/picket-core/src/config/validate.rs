@@ -2548,19 +2548,28 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                 } else {
                     queues.entry(queue_url.as_str()).or_default().push(id.as_str());
                 }
-                for (field, v) in [
-                    ("trigger.access_key_id", access_key_id),
-                    ("trigger.secret_access_key", secret_access_key),
-                ] {
-                    if !crate::modules::download::is_secret_ref(v) {
-                        o.err(
-                            e,
-                            id,
-                            Some(field),
-                            "secret_required",
-                            format!("{field} takes a ${{secret:name}} reference"),
-                        );
-                    }
+                // The access key id identifies the key and may be typed; a value holding a
+                // reference is that one reference.
+                let literal_id = !access_key_id.contains("${")
+                    && (16..=128).contains(&access_key_id.len())
+                    && access_key_id.bytes().all(|b| b.is_ascii_alphanumeric());
+                if !literal_id && !crate::modules::download::is_secret_ref(access_key_id) {
+                    o.err(
+                        e,
+                        id,
+                        Some("trigger.access_key_id"),
+                        "bad_access_key_id",
+                        "trigger.access_key_id is an access key id (16 to 128 letters and digits) or a ${secret:name} reference".into(),
+                    );
+                }
+                if !crate::modules::download::is_secret_ref(secret_access_key) {
+                    o.err(
+                        e,
+                        id,
+                        Some("trigger.secret_access_key"),
+                        "secret_required",
+                        "trigger.secret_access_key takes a ${secret:name} reference".into(),
+                    );
                 }
                 if backstop.as_secs() < 60 || backstop.as_secs() > 7 * 86_400 {
                     o.err(

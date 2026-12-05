@@ -15,6 +15,7 @@ import { RichText } from "@/components/common/text";
 import { TagInput } from "@/components/common/tag-input";
 import { useDraft } from "@/components/common/drafts";
 import { humanize } from "@/lib/format";
+import { CREDENTIAL_HEADERS, fieldSecretKind, headerSecretKind, withoutSecretSyntax, type SecretKind } from "@/lib/secret-refs";
 import { displayValue } from "@/lib/text";
 import { deepEqual } from "@/lib/merge";
 import { cn } from "@/lib/utils";
@@ -62,40 +63,42 @@ export type FieldOverride = ((p: FieldRenderProps) => React.ReactNode) & { block
 /** An override that renders a group of controls (labelled by the field's name, not `for` one control). */
 export const blockOverride = (render: (p: FieldRenderProps) => React.ReactNode): FieldOverride => Object.assign(render, { block: true });
 
-/** What a field that takes a `${secret:name}` reference shows beside its input (`features/secrets`). */
-export interface SecretPickerProps {
-  /** The field's input. */
+/**
+ * A field that takes a stored secret, as the page shows it (`features/secrets`): always a secret
+ * (`secret`), or typed text with a secret as the other choice (`text-or-secret`). The value is
+ * what the setting stores; the page maps a chosen secret to it.
+ */
+export interface SecretControlProps {
+  /** The control's id: the field's label points at it. */
   id: string;
-  /** The field's label, for the picker's own. */
+  /** The field's name, for the picker's own words. */
   label: string;
   value: string;
-  /** Puts a reference into the field ([`insertReference`]). */
-  onPick: (reference: string) => void;
+  /** The value to store; null clears it. */
+  onChange: (v: string | null) => void;
+  kind: SecretKind;
+  /** The field may be empty. */
+  optional: boolean;
   disabled: boolean;
+  invalid: boolean;
+  describedBy?: string;
+  placeholder?: string;
+  maxLength?: number;
+  /** Why the field takes only a secret, under it. */
+  note?: string;
 }
 
 /**
- * The picker a form's secret fields show, given by the page (a form without one shows none).
- * A field takes a secret when its description says so (`${secret:…}`), as does each value of a
- * map whose description says so (request headers).
+ * The secret fields a form shows, given by the page (a form without them shows text boxes). A
+ * field takes a secret when its description names a secret reference, as does each value of a
+ * map whose description does (request headers); `lib/secret-refs` says which kind.
  */
-export const SecretPickerContext = React.createContext<((p: SecretPickerProps) => React.ReactNode) | null>(null);
+export const SecretControlContext = React.createContext<((p: SecretControlProps) => React.ReactNode) | null>(null);
 
-/** A value of a map whose values take secret references: the map's label and the value's key. */
-const SecretScope = React.createContext<{ field: string; key: string } | null>(null);
+/** A value of a map whose values take secrets: the map's label and description, and the value's key. */
+const SecretScope = React.createContext<{ field: string; description?: string; key: string } | null>(null);
 
 const takesSecret = (s: SchemaObject | undefined) => /\$\{secret/.test(s?.description ?? "");
-
-/**
- * `current` with `reference` in it: in place of the reference it has, after it when it ends in a
- * space (`Bearer `), in place of it otherwise.
- */
-export function insertReference(current: string, reference: string): string {
-  const refs = [...current.matchAll(/\$\{secret:[^}]*\}/g)];
-  const first = refs[0];
-  if (refs.length === 1 && first) return current.replace(first[0], () => reference);
-  return /\s$/.test(current) ? current + reference : reference;
-}
 
 function scalarText(v: unknown): string {
   if (typeof v === "string") return v;
@@ -392,7 +395,7 @@ export function FieldShell({
         </span>
       )}
       {name && name !== label && <code className="font-mono text-caption text-muted-foreground">{name}</code>}
-      <InfoTip text={description} label={`About ${label}`} />
+      <InfoTip text={withoutSecretSyntax(description)} label={`About ${label}`} />
     </div>
   );
   return (
@@ -550,18 +553,18 @@ function EnumControl({ c, id, value, onChange, disabled, error }: ControlProps) 
       </Select>
       {selected?.description && (
         <p className="text-xs text-muted-foreground">
-          <RichText text={selected.description} />
+          <RichText text={withoutSecretSyntax(selected.description)} />
         </p>
       )}
     </div>
   );
 }
 
-function StringControl({ c, id, name, label, path, value, onChange, disabled, error }: ControlProps) {
+function StringControl({ c, id, name, label, path, value, onChange, required, disabled, error }: ControlProps) {
   const s = c.schema;
   const { placeholders } = useCtx();
   const given = Object.hasOwn(placeholders, path) ? placeholders[path] : undefined;
-  const picker = React.useContext(SecretPickerContext);
+  const secretControl = React.useContext(SecretControlContext);
   const mapValue = React.useContext(SecretScope);
   const str = scalarText(value);
   const set = (v: string) => onChange(v === "" && (c.nullable || value === undefined || value === null) ? (c.nullable ? null : undefined) : v);
@@ -574,6 +577,25 @@ function StringControl({ c, id, name, label, path, value, onChange, disabled, er
         : s.__ref === "#/components/schemas/Duration"
           ? "e.g. 30s, 5m, 24h, 7d"
           : undefined);
+  const kind = mapValue ? headerSecretKind(mapValue.key, mapValue.description) : takesSecret(s) ? fieldSecretKind(s.description) : null;
+  if (secretControl && kind) {
+    const named = label || (mapValue ? `${mapValue.field}: ${displayValue(mapValue.key)}` : humanize(name));
+    const credential = mapValue && kind === "secret" ? (CREDENTIAL_HEADERS as readonly string[]).includes(mapValue.key.trim().toLowerCase()) : false;
+    return secretControl({
+      id,
+      label: named,
+      value: str,
+      onChange: (v) => set(v ?? ""),
+      kind,
+      optional: c.nullable || (!required && s.default === undefined),
+      disabled,
+      invalid: !!error,
+      describedBy: error ? `${id}-error` : undefined,
+      placeholder,
+      maxLength: s.maxLength,
+      note: mapValue && kind === "secret" ? (credential ? `${displayValue(mapValue.key)} carries a credential, so its value is always a stored secret.` : `This module sends ${displayValue(mapValue.key)} only with a stored secret as its value.`) : undefined,
+    });
+  }
   if (isMultiline(name, s)) {
     return (
       <Textarea
@@ -600,17 +622,11 @@ function StringControl({ c, id, name, label, path, value, onChange, disabled, er
       aria-describedby={error ? `${id}-error` : undefined}
       spellCheck={false}
       autoComplete="off"
-      type={/password|secret/i.test(name) && !takesSecret(s) ? "password" : "text"}
+      type={/password|secret/i.test(name) && !kind ? "password" : "text"}
       onChange={(e) => set(e.target.value)}
     />
   );
-  if (!picker || !(takesSecret(s) || mapValue)) return input;
-  return (
-    <div className="flex items-start gap-2">
-      <div className="min-w-0 flex-1">{input}</div>
-      {picker({ id, label: label || (mapValue ? `${mapValue.field}: ${displayValue(mapValue.key)}` : humanize(name)), value: str, onPick: (ref) => set(insertReference(str, ref)), disabled })}
-    </div>
-  );
+  return input;
 }
 
 function NumberControl({ c, id, value, onChange, disabled, error }: ControlProps) {
@@ -814,10 +830,18 @@ function MapControl(p: ControlProps) {
   const [newKey, setNewKey] = React.useState("");
   // A key typed but not added is a draft (components/common/drafts.tsx).
   useDraft(newKey.trim() !== "");
+  // Request headers: each a name and a value that takes a stored secret (`lib/secret-refs`).
   const secretValues = takesSecret(c.schema);
   return (
     <div className="space-y-2 rounded-md border p-3" role="group" aria-labelledby={`${id}-label`}>
       {entries.length === 0 && <p className="text-xs text-muted-foreground">None.</p>}
+      {secretValues && entries.length > 0 && (
+        <div aria-hidden className="grid grid-cols-[minmax(6rem,12rem)_1fr_auto] gap-2 text-caption text-muted-foreground" data-slot="map-heads">
+          <span>Name</span>
+          <span>Value</span>
+          <span className="w-8" />
+        </div>
+      )}
       {entries.map(([k, v]) => {
         const path = joinPath(p.path, k);
         const vid = fieldId(ctx.idPrefix, path);
@@ -830,7 +854,7 @@ function MapControl(p: ControlProps) {
                 {displayValue(k)}
               </code>
             </label>
-            <SecretScope.Provider value={secretValues ? { field: p.label, key: k } : null}>
+            <SecretScope.Provider value={secretValues ? { field: p.label, description: c.schema.description, key: k } : null}>
               <Field schema={vs} name="" path={path} value={v} required depth={p.depth + 1} onChange={(nv) => onChange({ ...obj, [k]: nv })} />
             </SecretScope.Provider>
             {!disabled && (
@@ -854,8 +878,8 @@ function MapControl(p: ControlProps) {
         <div className="flex gap-2">
           <Input
             value={newKey}
-            placeholder="New key"
-            aria-label="New key"
+            placeholder={secretValues ? "New header" : "New key"}
+            aria-label={secretValues ? "New header" : "New key"}
             className="max-w-xs"
             onChange={(e) => setNewKey(e.target.value)}
             onKeyDown={(e) => {
@@ -920,7 +944,7 @@ function UnionControl(p: ControlProps) {
       </Select>
       {v?.description && (
         <p className="text-xs text-muted-foreground">
-          <RichText text={v.description} />
+          <RichText text={withoutSecretSyntax(v.description)} />
         </p>
       )}
       {v && !isScalarVariant && (

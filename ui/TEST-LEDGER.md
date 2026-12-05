@@ -6,6 +6,30 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Secret fields everywhere, no reference syntax — #122
+
+Every setting that takes a stored secret uses `SecretField` (always a secret) or
+`TextOrSecretField` (text or a secret) with the "Choose a secret" dialog
+(`features/secrets/secret-fields.tsx`); the menu beside a text box (`secret-picker.tsx`), the
+proxy's secret dropdowns, the Secrets page's "Copy the reference" and every mention of the
+reference syntax are gone. Schema forms hand secret fields to the page through
+`SecretControlContext` instead of `SecretPickerContext`, and `insertReference` (a reference put
+after typed text) went with it: a secret field holds exactly one reference.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/secrets/secret-picker.test.tsx` (3 tests) | Moved to `secret-fields.test.tsx`: the dialog (search over 55 secrets, "No value", uses, "No secret" only when optional, a new secret stored and chosen, a refused one), each field kind, and the places: an http_json provider's headers, the GitHub token, the SQS trigger, an http feed's headers |
+| `components/schema-form/schema-form.test.tsx` › shows the page's picker beside a field… / › shows no picker… / › puts a reference in place… | Replaced by › hands the page each field whose description names a secret…, › asks for text or a secret where the description offers both…, › shows text boxes where the page gives no secret fields; `insertReference` deleted |
+| `features/proxies/proxies.test.tsx` › switches an existing proxy between a literal username and a global secret | Renamed "…typed username and a stored secret, and keeps the password a secret": Change, "Type a value instead" and "Use a secret" in place of the dropdowns and "Enter as text" |
+| `features/proxies/proxies.test.tsx` › disables inline creation when the list of global secrets cannot be read | Replaced by › says the secrets cannot be read in the picker, with Retry, and keeps the chosen ones |
+| `features/proxies/proxies.test.tsx` › creates global secrets from both required credential fields | Renamed "stores new secrets from both credential fields and chooses them", through the dialog's "+ New secret" |
+| `features/secrets/secrets.test.tsx` › says where each value comes from, copies a reference… | Renamed "…never the reference syntax…": no Copy button, no syntax on the page |
+| `demo/system.test.ts` › lists metadata for seeded… secrets | The demo seeds 52 secrets (`DEMO_SECRETS`) |
+
+Added: `lib/secret-refs.test.ts` (references, which headers and fields always take a secret, core's
+descriptions without the syntax). Core: an SQS trigger's access key id may be typed
+(`tests/validation.rs`). `scripts/layout.test.mjs` covers the dialog at phone width.
+
 ## Named trust stores — #11 (decision record 0220)
 
 An upstream's trust store is a reference to a named store chosen with a picker, no longer PEM

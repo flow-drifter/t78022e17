@@ -22,7 +22,7 @@ import { Setting } from "@/features/lists/settings";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { ProxyPicker } from "@/features/proxies/proxy-picker";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
-import { WithSecretPicker } from "@/features/secrets/secret-picker";
+import { WithSecretFields } from "@/features/secrets/secret-fields";
 import { EXCLUDE_CAP, moduleFacts } from "./data";
 
 export type ProviderForm = ListsFormApi<"feed-providers">;
@@ -122,9 +122,9 @@ export function ModuleConfigForm({ module, value, onChange, disabled }: { module
   if (!module) return <SchemaForm schema={{ description: "The module's settings as JSON." }} value={value} onChange={onChange} disabled={disabled} idPrefix="cfg-json" />;
   const schema = module.config_schema as SchemaRoot;
   return (
-    <WithSecretPicker>
+    <WithSecretFields>
       <SchemaForm overrides={module.id === "http" ? { archive: archiveControl } : undefined} schema={schema} root={schema} value={value} onChange={onChange} disabled={disabled} idPrefix={`cfg-${module.id}`} />
-    </WithSecretPicker>
+    </WithSecretFields>
   );
 }
 
@@ -222,7 +222,7 @@ export function ProviderTrigger({ api }: { api: ProviderForm }) {
         <div className="space-y-1">
           {renderDefault()}
           <p className="text-small text-muted-foreground">
-            The two AWS keys below take only a reference to a stored secret, written <span className="font-mono">{"${secret:name}"}</span>: pick one, or store a new one, with Secret beside each. Stored secrets are listed under{" "}
+            The secret access key below is always a stored secret; the access key id is typed or a stored secret. Stored secrets are listed under{" "}
             <Link to="/secrets" className="underline underline-offset-2">
               Secrets
             </Link>
@@ -239,9 +239,9 @@ export function ProviderTrigger({ api }: { api: ProviderForm }) {
       description="One check covers every feed of the provider that is on. Whatever is chosen, two checks are never closer together than the shortest time between checks."
       errors={api.errorsIn(["trigger"])}
     >
-      <WithSecretPicker>
+      <WithSecretFields>
         <SchemaForm schema={TRIGGER_SCHEMA} root={openapiRoot} value={api.v.trigger ?? { kind: "dynamic" }} onChange={(t) => api.set("trigger", t)} overrides={overrides} idPrefix="trigger" />
-      </WithSecretPicker>
+      </WithSecretFields>
       <Explain>
         dynamic: Picket learns when each feed usually changes and checks shortly after. cron: at fixed times, in UTC. sqs: when a message arrives on an AWS queue, and at least as often as the backstop.
       </Explain>

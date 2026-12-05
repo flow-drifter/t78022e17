@@ -18564,10 +18564,10 @@
             "type": "object"
           },
           {
-            "description": "When a message arrives on an AWS SQS queue, and at least every `backstop`\n(feed-scheduling.md §7). The AWS keys take only `${secret:name}` references.",
+            "description": "When a message arrives on an AWS SQS queue, and at least every `backstop`\n(feed-scheduling.md §7). The secret access key takes only a `${secret:name}` reference;\nthe access key id, an identifier rather than a credential, is typed or a reference.",
             "properties": {
               "access_key_id": {
-                "description": "`${secret:name}`: an access key id allowed `sqs:ReceiveMessage` and\n`sqs:DeleteMessage` on that queue only.",
+                "description": "An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue\nonly: 16 to 128 letters and digits, or `${secret:name}`.",
                 "type": "string"
               },
               "backstop": {

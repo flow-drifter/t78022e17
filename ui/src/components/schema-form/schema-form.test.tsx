@@ -6,7 +6,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import dns from "@/test/fixtures/dns-module-schema.json";
 import { openapiRoot } from "@/lib/openapi";
 import type { SchemaRoot } from "@/lib/schema";
-import { SchemaForm, SecretPickerContext, insertReference, type SchemaFormProps, type SecretPickerProps } from "./schema-form";
+import { SchemaForm, SecretControlContext, type SchemaFormProps, type SecretControlProps } from "./schema-form";
 
 const dnsRoot = dns as unknown as SchemaRoot;
 
@@ -166,45 +166,69 @@ describe("SchemaForm: fields that take a secret reference (#122)", () => {
       labels: { type: "object", additionalProperties: { type: "string" } },
     },
   };
-  /** A picker that offers one reference, as the page's would. */
-  const picker = (p: SecretPickerProps) => (
-    <button type="button" onClick={() => p.onPick("${secret:api_key}")}>
-      Use a secret for {p.label}
-    </button>
+  /** The page's secret field, standing in: says which kind the form asks for and stores one reference. */
+  const secretControl = (p: SecretControlProps) => (
+    <div>
+      <span>
+        {p.label}: {p.kind}
+        {p.optional ? ", optional" : ""}
+      </span>
+      <button type="button" id={p.id} aria-label={`Choose for ${p.label}`} onClick={() => p.onChange("${secret:api_key}")}>
+        Choose
+      </button>
+      {p.note && <p>{p.note}</p>}
+    </div>
   );
+  const kinds = {
+    type: "object",
+    required: ["access_key_id", "secret_access_key"],
+    properties: {
+      token: { type: ["string", "null"], description: "A read-only token, as `${secret:name}`." },
+      access_key_id: { type: "string", description: "An access key id: 16 to 128 letters and digits, or `${secret:name}`." },
+      secret_access_key: { type: "string", description: "`${secret:name}`." },
+      headers: { type: "object", description: "Extra request headers. Any header but `Accept` and `User-Agent` takes only `${secret:name}` references.", additionalProperties: { type: "string" } },
+    },
+  };
 
-  it("shows the page's picker beside a field whose description says it takes one, and beside each value of such a map, never by a field's name", async () => {
+  it("hands the page each field whose description names a secret, and each value of such a map, never by a field's name", async () => {
     const user = userEvent.setup();
     const values: unknown[] = [];
     render(
-      <SecretPickerContext.Provider value={picker}>
-        <Harness schema={schema} root={schema as SchemaRoot} initial={{ token: "", url: "", headers: { Authorization: "Bearer " }, labels: { secret: "x" } }} onValue={(v) => values.push(v)} />
-      </SecretPickerContext.Provider>,
+      <SecretControlContext.Provider value={secretControl}>
+        <Harness schema={schema} root={schema as SchemaRoot} initial={{ token: "", url: "", headers: { Authorization: "", Accept: "" }, labels: { secret: "x" } }} onValue={(v) => values.push(v)} />
+      </SecretControlContext.Provider>,
     );
-    expect(screen.getAllByRole("button", { name: /^Use a secret for/ }).map((b) => b.textContent)).toEqual(["Use a secret for Token", "Use a secret for Headers: Authorization"]);
-    await user.click(screen.getByRole("button", { name: "Use a secret for Token" }));
+    expect(screen.getAllByRole("button", { name: /^Choose for/ }).map((b) => b.getAttribute("aria-label"))).toEqual(["Choose for Token", "Choose for Headers: Authorization", "Choose for Headers: Accept"]);
+    // A token is always a secret; a header that carries a credential is too, and says why; another header is text or a secret.
+    expect(screen.getByText("Token: secret, optional")).toBeInTheDocument();
+    expect(screen.getByText("Headers: Authorization: secret")).toBeInTheDocument();
+    expect(screen.getByText("Authorization carries a credential, so its value is always a stored secret.")).toBeInTheDocument();
+    expect(screen.getByText("Headers: Accept: text-or-secret")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Choose for Token" }));
     expect(values.at(-1)).toMatchObject({ token: "${secret:api_key}" });
-    // After the text typed before it.
-    await user.click(screen.getByRole("button", { name: "Use a secret for Headers: Authorization" }));
-    expect(values.at(-1)).toMatchObject({ headers: { Authorization: "Bearer ${secret:api_key}" } });
-    // A reference shows as typed, not hidden like a password.
-    expect(screen.getByLabelText("Token")).toHaveAttribute("type", "text");
+    await user.click(screen.getByRole("button", { name: "Choose for Headers: Authorization" }));
+    expect(values.at(-1)).toMatchObject({ headers: { Authorization: "${secret:api_key}" } });
+    // The map's headings name what a header is.
+    expect(screen.getByRole("textbox", { name: "New header" })).toBeInTheDocument();
   });
 
-  it("shows no picker where the page gives none", () => {
+  it("asks for text or a secret where the description offers both, and for a secret where a module takes only references", () => {
+    render(
+      <SecretControlContext.Provider value={secretControl}>
+        <Harness schema={kinds} root={kinds as SchemaRoot} initial={{ access_key_id: "", secret_access_key: "", headers: { "X-Token": "", "User-Agent": "" } }} />
+      </SecretControlContext.Provider>,
+    );
+    expect(screen.getByText("Access key id: text-or-secret")).toBeInTheDocument();
+    expect(screen.getByText("Secret access key: secret")).toBeInTheDocument();
+    expect(screen.getByText("Headers: X-Token: secret")).toBeInTheDocument();
+    expect(screen.getByText("This module sends X-Token only with a stored secret as its value.")).toBeInTheDocument();
+    expect(screen.getByText("Headers: User-Agent: text-or-secret")).toBeInTheDocument();
+  });
+
+  it("shows text boxes where the page gives no secret fields", () => {
     render(<Harness schema={schema} root={schema as SchemaRoot} initial={{ token: "", headers: { a: "" } }} />);
-    expect(screen.queryByRole("button", { name: /^Use a secret for/ })).toBeNull();
-  });
-
-  it("puts a reference in place of the one there, after text that ends in a space, or in place of the value", () => {
-    expect(insertReference("", "${secret:b}")).toBe("${secret:b}");
-    expect(insertReference("${secret:a}", "${secret:b}")).toBe("${secret:b}");
-    expect(insertReference("Bearer ${secret:a}", "${secret:b}")).toBe("Bearer ${secret:b}");
-    expect(insertReference("Bearer ", "${secret:b}")).toBe("Bearer ${secret:b}");
-    expect(insertReference("pasted-token", "${secret:b}")).toBe("${secret:b}");
-    expect(insertReference("${secret:a}:${secret:c}", "${secret:b}")).toBe("${secret:b}");
-    // `$` patterns in a name are taken as written.
-    expect(insertReference("${secret:a}", "${secret:$&}")).toBe("${secret:$&}");
+    expect(screen.queryByRole("button", { name: /^Choose for/ })).toBeNull();
+    expect(screen.getByLabelText("Token")).toHaveAttribute("type", "text");
   });
 
   it("lets a map add keys that exist on Object.prototype", async () => {

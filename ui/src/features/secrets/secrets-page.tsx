@@ -1,15 +1,14 @@
-// Secrets (#122): named credentials that providers refer to as ${secret:name}. A value can be
+// Secrets (#122): named credentials that providers and proxies use. A value can be
 // set and replaced, never read back. The page shows which secrets have a value, where each comes
 // from, what uses each, where each stands on each edge that needs it (#169: a new value is in
 // use only once the edge reports using it), and which names are used but not stored.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { CheckIcon, CopyIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { qk, useEntities, useSecrets } from "@/api/queries";
-import type { ProxyDef, SecretOnEdge } from "@/api/types";
+import type { SecretOnEdge } from "@/api/types";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Field } from "@/components/patterns/field";
 import { ConfirmImpact } from "@/components/patterns/impact";
@@ -22,48 +21,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SECRET_DELIVERY, term } from "@/lib/terms";
-import { copyText } from "@/features/network/copy";
-import { SECRET_NAME, secretReference } from "./secret-picker";
+import { SECRET_NAME, secretUsers, type SecretUser } from "@/lib/secret-refs";
 
-export { SECRET_NAME };
-
-/** What uses a secret: a provider whose settings name it. */
-export interface SecretUser {
-  kind: "Feed provider" | "Lookup provider" | "Proxy";
-  id: string;
-  label: string;
-}
-
-/** The secret names a value refers to as `${secret:name}`, anywhere inside it (config/model.rs `collect_secret_refs`). */
-export function secretRefs(value: unknown, out = new Set<string>()): Set<string> {
-  if (typeof value === "string") {
-    for (const m of value.matchAll(/\$\{secret:([^}]*)\}/g)) if (m[1] !== undefined) out.add(m[1]);
-  } else if (Array.isArray(value)) {
-    for (const v of value) secretRefs(v, out);
-  } else if (value !== null && typeof value === "object") {
-    for (const v of Object.values(value)) secretRefs(v, out);
-  }
-  return out;
-}
-
-/**
- * Who uses each secret, read the way core reads it before it refuses a delete: a feed provider's
- * settings and its change notifications, and a lookup provider's settings.
- */
-export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown; trigger?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[], proxies: ProxyDef[] = []): Map<string, SecretUser[]> {
-  const out = new Map<string, SecretUser[]>();
-  const add = (name: string, u: SecretUser) => out.set(name, [...(out.get(name) ?? []), u]);
-  for (const p of feedProviders) for (const n of secretRefs([p.config, p.trigger])) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
-  for (const p of lookupProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Lookup provider", id: p.id ?? "", label: p.name || p.id || "" });
-  for (const p of proxies) {
-    const auth = p.authentication;
-    if (!auth) continue;
-    const refs = [auth.password_secret];
-    if ("username_secret" in auth) refs.push(auth.username_secret);
-    for (const n of secretRefs(refs)) add(n, { kind: "Proxy", id: p.id, label: p.name });
-  }
-  return out;
-}
+export { SECRET_NAME, secretRefs, secretUsers, type SecretUser } from "@/lib/secret-refs";
 
 interface Row {
   name: string;
@@ -76,26 +36,6 @@ interface Row {
   /** Each edge whose config needs it. */
   edges: SecretOnEdge[];
   users: SecretUser[] | null;
-}
-
-/** Copies how provider settings refer to the secret, and says in words whether it worked. */
-function CopyReference({ name }: { name: string }) {
-  const [state, setState] = React.useState<"idle" | "copied" | "refused">("idle");
-  React.useEffect(() => {
-    if (state === "idle") return;
-    const t = window.setTimeout(() => setState("idle"), 4_000);
-    return () => window.clearTimeout(t);
-  }, [state]);
-  return (
-    <>
-      <Button type="button" variant="ghost" size="icon-sm" aria-label={`Copy the reference to ${name}`} title={secretReference(name)} onClick={() => { void copyText(secretReference(name)).then((ok) => setState(ok ? "copied" : "refused")); }}>
-        {state === "copied" ? <CheckIcon /> : <CopyIcon />}
-      </Button>
-      <span role="status" className="text-caption text-muted-foreground">
-        {state === "copied" ? "Copied" : state === "refused" ? "The browser did not allow copying." : ""}
-      </span>
-    </>
-  );
 }
 
 /** Where a value comes from, in words. */
@@ -229,12 +169,7 @@ export function SecretsPage() {
       id: "name",
       header: "Name",
       priority: "primary",
-      cell: (r) => (
-        <span className="inline-flex items-center gap-1">
-          <Mono>{r.name}</Mono>
-          <CopyReference name={r.name} />
-        </span>
-      ),
+      cell: (r) => <Mono>{r.name}</Mono>,
       sort: (a, b) => a.name.localeCompare(b.name),
     },
     {
@@ -291,7 +226,7 @@ export function SecretsPage() {
     <div>
       <PageHeader
         title="Secrets"
-        description="A secret is a named credential, such as an API token, that a provider or proxy needs to sign in to its service. The provider's settings name it as ${secret:name}. A value can be set and replaced but never read back: it is not shown, exported or written to the history. An edge gets only the secrets its own lookup providers need, encrypted to that edge's key."
+        description="A secret is a named credential, such as an API token, that a provider or proxy needs to sign in to its service. A provider's or proxy's settings choose it by name. A value can be set and replaced but never read back: it is not shown, exported or written to the history. An edge gets only the secrets its own lookup providers need, encrypted to that edge's key."
       />
       <div className="space-y-4">
         {secrets.data === undefined ? (
@@ -326,7 +261,7 @@ export function SecretsPage() {
           description="Storing a value under a name that exists replaces its value. Core uses the new value at its next request; each edge that needs it gets it encrypted to its own key and uses it once it has it."
         >
           <form className="max-w-md space-y-4" noValidate onSubmit={store} aria-label="Store a secret">
-            <Field label="Name" help="Lower-case letters, digits, hyphens and underscores, up to 64. Providers refer to it as ${secret:name}." error={tried ? problems.name : null} required>
+            <Field label="Name" help="Lower-case letters, digits, hyphens and underscores, up to 64. Providers and proxies choose it by this name." error={tried ? problems.name : null} required>
               {(c) => <Input {...c} className="font-mono" autoComplete="off" spellCheck={false} value={name} onChange={(e) => setName(e.target.value.trim())} />}
             </Field>
             <Field label="Value" help="It cannot be read back once it is stored." error={tried ? problems.value : null} required>

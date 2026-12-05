@@ -98,17 +98,35 @@ function system(s: DemoState): SystemState {
     st = {
       fresh,
       settings: structuredClone(fresh),
-      secrets: [
-        { name: "github_token", has_value: true },
-        { name: "old_api_key", has_value: true },
-        { name: "quad9_key", has_value: false },
-      ],
+      secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
       restores: 0,
     };
     states.set(s, st);
   }
   return st;
 }
+
+/**
+ * The demo's stored secrets: enough (52) that the secret picker shows the many-secrets case, one
+ * without a value (`quad9_key`, as after a restore). The GitHub provider uses `github_token`.
+ */
+export const DEMO_SECRETS = [
+  "github_token",
+  "old_api_key",
+  "quad9_key",
+  "proxy-user",
+  "proxy-password",
+  "threat_api_token",
+  "feed_api_key",
+  "aws_access_key_id",
+  "aws_secret_key",
+  ...["abuseipdb", "alienvault", "censys", "crowdsec", "greynoise", "hybrid_analysis", "ipinfo", "maxmind", "misp", "opencti", "phishtank", "pulsedive", "safebrowsing", "securitytrails", "shodan", "spamhaus", "threatfox", "urlhaus", "urlscan", "virustotal", "whoisxml"].map((v) => `${v}_key`),
+  ...["cabin", "home", "office"].flatMap((site) => [`${site}-proxy-user`, `${site}-proxy-password`]),
+  ...["partner_a", "partner_b", "partner_c", "partner_d", "partner_e", "partner_f", "partner_g"].map((p) => `${p}_feed_token`),
+  ...["s3_lists", "sqs_lists", "sqs_staging"].flatMap((q) => [`${q}_access_key`, `${q}_secret_key`]),
+  "webhook_signing_key",
+  "nextdns_api_key",
+];
 
 /** The settings core stores as one value each although they are objects (settings.rs `KEYS`). */
 const WHOLE = new Set(["crosscheck", "resolver", "default_profile"]);

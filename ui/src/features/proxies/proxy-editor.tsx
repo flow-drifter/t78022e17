@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useSaveEntity, useSecrets } from "@/api/queries";
+import { useSaveEntity } from "@/api/queries";
 import { errorMessage } from "@/api/errors";
 import type { ProxyDef } from "@/api/types";
 import { Field } from "@/components/patterns/field";
@@ -9,17 +9,14 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { IdField, useDerivedId } from "@/features/lists/id-field";
-import { NewSecretDialog, secretReference } from "@/features/secrets/secret-picker";
-import { ErrorState } from "@/components/patterns/states";
+import { SecretField, TextOrSecretField } from "@/features/secrets/secret-fields";
+import { secretNameOf } from "@/lib/secret-refs";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 
-const NEW_SECRET = "new-secret";
-
-function initialUsername(auth: ProxyDef["authentication"]) {
-  if (auth && "username_secret" in auth) {
-    return { source: "secret", secret: auth.username_secret, text: "" };
-  }
-  return { source: "plain", secret: "", text: auth?.username ?? "" };
+/** The username as its field holds it: typed text, or the reference to a stored secret. */
+function initialUsername(auth: ProxyDef["authentication"]): string {
+  if (auth && "username_secret" in auth) return auth.username_secret;
+  return auth?.username ?? "";
 }
 
 function validatePlainUsername(username: string, protocol: NonNullable<ProxyDef["protocol"]>) {
@@ -32,32 +29,19 @@ function validatePlainUsername(username: string, protocol: NonNullable<ProxyDef[
 
 export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: ProxyDef; onSaved: (proxy: ProxyDef) => void; onClose: () => void }>) {
   const save = useSaveEntity("proxies");
-  const secrets = useSecrets();
   const [name, setName] = React.useState(saved?.name ?? "");
   const id = useDerivedId("proxy", name, saved?.id);
-  const [newSecret, setNewSecret] = React.useState<"username" | "password" | null>(null);
   const [protocol, setProtocol] = React.useState<NonNullable<ProxyDef["protocol"]>>(saved?.protocol ?? "socks5");
   const [tlsName, setTlsName] = React.useState(saved?.tls_server_name ?? "");
   const [trustStore, setTrustStore] = React.useState<string | null>(saved?.trust_store ?? null);
   const [address, setAddress] = React.useState(saved?.address ?? "");
   const [authenticated, setAuthenticated] = React.useState(Boolean(saved?.authentication));
-  const initial = initialUsername(saved?.authentication);
-  const [usernameSource, setUsernameSource] = React.useState(initial.source);
-  const [usernameSecret, setUsernameSecret] = React.useState(initial.secret);
-  const [plainUsername, setPlainUsername] = React.useState(initial.text);
-  const isPlain = usernameSource === "plain";
-  const usernameError = isPlain ? validatePlainUsername(plainUsername, protocol) : undefined;
-  const validUsername = isPlain ? Boolean(plainUsername) && !usernameError : Boolean(usernameSecret);
+  // Typed text or a stored secret's reference; the password is always a stored secret's.
+  const [username, setUsername] = React.useState(initialUsername(saved?.authentication));
+  const isPlain = secretNameOf(username) === null;
+  const usernameError = isPlain ? validatePlainUsername(username, protocol) : undefined;
+  const validUsername = Boolean(username) && !usernameError;
   const [password, setPassword] = React.useState(saved?.authentication?.password_secret ?? "");
-  const options = (secrets.data ?? []).map((secret) => ({ value: secret.reference, label: secret.has_value ? secret.name : secret.name + " (no value)" }));
-  options.push({ value: NEW_SECRET, label: "New secret…" });
-  function chooseSecret(field: "username" | "password", value: string | null) {
-    if (value === NEW_SECRET) {
-      if (secrets.isSuccess) setNewSecret(field);
-    } else {
-      (field === "username" ? setUsernameSecret : setPassword)(value ?? "");
-    }
-  }
   const submit = async (event: React.SubmitEvent) => {
     event.preventDefault();
     event.stopPropagation();
@@ -69,8 +53,8 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
     if (authenticated) {
       if (!validUsername || !password) return;
       body.authentication = isPlain
-        ? { username: plainUsername, password_secret: password }
-        : { username_secret: usernameSecret, password_secret: password };
+        ? { username, password_secret: password }
+        : { username_secret: username, password_secret: password };
     }
     await save.mutateAsync({ id: saved?.id, base: saved, body });
     onSaved(body);
@@ -112,24 +96,13 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
             Proxy authentication
           </label>
           {authenticated && <>
-            <Field label="Username" required
-              help={isPlain ? "Visible in configuration and exports." : undefined}
-              error={usernameError}
-              aside={<Button variant="link" size="sm" className="h-auto px-0 py-0.5 font-sans text-small font-medium"
-                onClick={() => setUsernameSource(isPlain ? "secret" : "plain")}>
-                {isPlain ? "Use a stored secret" : "Enter as text"}
-              </Button>}>
-              {(control) => isPlain
-                ? <Input {...control} required autoComplete="off" spellCheck={false} value={plainUsername} onChange={(e) => setPlainUsername(e.target.value)} />
-                : <IdSelect {...control} placeholder="Choose a global secret…" optionsReady={secrets.isSuccess} disabled={!secrets.isSuccess}
-                    value={usernameSecret || null} options={options} onChange={(v) => chooseSecret("username", v)} />}
+            <Field label="Username" required help={isPlain ? "Typed here, visible in configuration and exports; or a stored secret." : undefined} error={usernameError}>
+              {(control) => <TextOrSecretField control={control} label="Username" value={username} onChange={(v) => setUsername(v ?? "")} />}
             </Field>
-            <Field label="Password secret" required>
-              {(control) => <IdSelect {...control} placeholder="Choose a global secret…" optionsReady={secrets.isSuccess} disabled={!secrets.isSuccess}
-                  value={password || null} options={options} onChange={(v) => chooseSecret("password", v)} />}
+            <Field label="Password" required help="Always a stored secret.">
+              {(control) => <SecretField control={control} label="Password" value={password} onChange={(v) => setPassword(v ?? "")} />}
             </Field>
             {protocol !== "https" && <p className="text-small text-muted-foreground">This protocol sends credentials unencrypted to the proxy. Use a trusted network.</p>}
-            {secrets.error && <ErrorState error={secrets.error} onRetry={() => void secrets.refetch()} />}
           </>}
           {save.error && <p role="alert" className="text-small text-critical-foreground">{errorMessage(save.error)}</p>}
           <DialogFooter>
@@ -137,11 +110,6 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
             <Button type="submit" disabled={!name.trim() || !address.trim() || !id.valid || save.isPending || (authenticated && (!validUsername || !password))}>{saved ? "Save proxy" : "Create proxy"}</Button>
           </DialogFooter>
         </form>
-        {newSecret && secrets.isSuccess && <NewSecretDialog label={newSecret} taken={new Set(secrets.data.map((s) => s.name))}
-          onClose={() => setNewSecret(null)} onStored={(created) => {
-            (newSecret === "username" ? setUsernameSecret : setPassword)(secretReference(created));
-            setNewSecret(null);
-          }} />}
       </DialogContent>
     </Dialog>
   );

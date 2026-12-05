@@ -1,0 +1,108 @@
+// How Picket's settings refer to a stored secret (#122), kept in this one place: a field that
+// takes a secret stores a reference to it, and the UI shows the secret's name, never the syntax.
+import type { ProxyDef } from "@/api/types";
+
+/** Core's rule for a secret's name. */
+export const SECRET_NAME = /^[a-z0-9_-]{1,64}$/;
+
+/** What a field stores to use the secret `name` (module settings and proxies alike). */
+export const secretReference = (name: string) => `\${secret:${name}}`;
+
+/** The secret a stored value refers to when the value is exactly one reference; null for anything else. */
+export function secretNameOf(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const m = /^\$\{secret:([a-z0-9_-]{1,64})\}$/.exec(value.trim());
+  return m?.[1] ?? null;
+}
+
+/** The secret names a value refers to, anywhere inside it (config/model.rs `collect_secret_refs`). */
+export function secretRefs(value: unknown, out = new Set<string>()): Set<string> {
+  if (typeof value === "string") {
+    for (const m of value.matchAll(/\$\{secret:([^}]*)\}/g)) if (m[1] !== undefined) out.add(m[1]);
+  } else if (Array.isArray(value)) {
+    for (const v of value) secretRefs(v, out);
+  } else if (value !== null && typeof value === "object") {
+    for (const v of Object.values(value)) secretRefs(v, out);
+  }
+  return out;
+}
+
+/** What uses a secret: a provider whose settings name it, or a proxy. */
+export interface SecretUser {
+  kind: "Feed provider" | "Lookup provider" | "Proxy";
+  id: string;
+  label: string;
+}
+
+/**
+ * Who uses each secret, read the way core reads it before it refuses a delete: a feed provider's
+ * settings and its change notifications, a lookup provider's settings, and a proxy's sign-in.
+ */
+export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown; trigger?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[], proxies: ProxyDef[] = []): Map<string, SecretUser[]> {
+  const out = new Map<string, SecretUser[]>();
+  const add = (name: string, u: SecretUser) => out.set(name, [...(out.get(name) ?? []), u]);
+  for (const p of feedProviders) for (const n of secretRefs([p.config, p.trigger])) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
+  for (const p of lookupProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Lookup provider", id: p.id ?? "", label: p.name || p.id || "" });
+  for (const p of proxies) {
+    const auth = p.authentication;
+    if (!auth) continue;
+    const refs = [auth.password_secret];
+    if ("username_secret" in auth) refs.push(auth.username_secret);
+    for (const n of secretRefs(refs)) add(n, { kind: "Proxy", id: p.id, label: p.name });
+  }
+  return out;
+}
+
+/** How a field takes a secret: always a stored secret, or typed text with a stored secret as the other choice. */
+export type SecretKind = "secret" | "text-or-secret";
+
+/** Header names that always carry a credential: their value is always a stored secret. */
+export const CREDENTIAL_HEADERS = ["authorization", "proxy-authorization", "cookie", "x-api-key"] as const;
+
+/**
+ * Header names a feed download may send in clear (picket_download::LITERAL_HEADERS); a feed
+ * provider's other headers take only a stored secret.
+ */
+export const LITERAL_HEADERS = ["accept", "accept-language", "cache-control", "content-type", "pragma", "user-agent"] as const;
+
+/**
+ * How one header's value takes a secret. A credential header always does; so does every header
+ * but the literal ones where the module takes only references for the rest (its map's
+ * description says "takes only"); any other header is text or a secret.
+ */
+export function headerSecretKind(name: string, mapDescription: string | undefined): SecretKind {
+  const n = name.trim().toLowerCase();
+  if ((CREDENTIAL_HEADERS as readonly string[]).includes(n)) return "secret";
+  if (/takes only/i.test(mapDescription ?? "") && !(LITERAL_HEADERS as readonly string[]).includes(n)) return "secret";
+  return "text-or-secret";
+}
+
+/**
+ * How a module field whose description mentions a secret reference takes one: text or a secret
+ * when the description offers both ("… or `${secret:name}`", "may reference secrets"), always a
+ * secret otherwise (a token, a key).
+ */
+export function fieldSecretKind(description: string | undefined): SecretKind {
+  return /\bor `?\$\{secret|\bmay (?:reference|use|hold)\b/i.test(description ?? "") ? "text-or-secret" : "secret";
+}
+
+/**
+ * A description from core's schema in the UI's words: the reference syntax is the API's, so a
+ * description says "a stored secret" instead.
+ */
+export function withoutSecretSyntax(text: string): string;
+export function withoutSecretSyntax(text: string | undefined): string | undefined;
+export function withoutSecretSyntax(text: string | undefined): string | undefined {
+  if (text === undefined || !text.includes("${secret")) return text;
+  return text
+    .replace(/(?:values )?may reference secrets as `\$\{secret:[^`]*\}`/gi, "may use stored secrets")
+    .replace(/,?\s*as\s+`\$\{secret:[^`]*\}`/g, " from a stored secret")
+    .replace(/`\$\{secret:[^`]*\}`\s+references?/g, "stored secrets")
+    .replace(/a\s+`\$\{secret:[^`]*\}`\s+reference/g, "a stored secret")
+    .replace(/^`\$\{secret:[^`]*\}`[:.]?\s*/g, "A stored secret. ")
+    .replace(/`\$\{secret:[^`]*\}`/g, "a stored secret")
+    .replace(/\$\{secret:[^}\s]*\}/g, "a stored secret")
+    .replace(/A stored secret\. $/, "A stored secret.")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}

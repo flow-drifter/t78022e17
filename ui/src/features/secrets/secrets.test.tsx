@@ -200,14 +200,15 @@ describe("Secrets", () => {
     expect(await screen.findByRole("alertdialog", undefined, T)).toHaveTextContent("the providers or proxies could not be read");
   });
 
-  it("says where each value comes from, copies a reference, and leaves a read-only source's secrets to it", async () => {
+  it("says where each value comes from, never the reference syntax, and leaves a read-only source's secrets to it", async () => {
     const user = userEvent.setup();
     const { calls } = core([], [secret("vault_tok", true, { source: "vault", writable: false })]);
     renderApp("/secrets");
     const own = await row("gh_token");
     expect(own).toHaveTextContent("Picket");
-    await user.click(within(own).getByRole("button", { name: "Copy the reference to gh_token" }));
-    expect(await navigator.clipboard.readText()).toBe("${secret:gh_token}");
+    // Settings choose a secret by name with a picker: there is no reference to copy or type.
+    expect(within(own).queryByRole("button", { name: /Copy/ })).toBeNull();
+    expect(document.body.textContent).not.toContain("${secret");
     const ro = await row("vault_tok");
     expect(ro).toHaveTextContent("vault (read-only)");
     expect(ro).toHaveTextContent("Managed in vault");

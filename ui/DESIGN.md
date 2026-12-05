@@ -939,8 +939,8 @@ gone). Its screens are taken by `rework/ui-shots-lists.cjs` into `rework/ui-scre
 
 The System area's module is `demo/system.ts`: settings kept per stored key as core keeps them
 (a save is applied, `null` resets, a port out of range is refused with the issue at its key),
-secrets that can be stored and deleted (a delete is refused while the GitHub provider names the
-secret), the export download and a restore that replaces the settings and the secrets' names and
+secrets that can be stored and deleted (52 of them, so the secret picker shows the many-secrets
+case, one without a value; a delete is refused while the GitHub provider names the secret), the export download and a restore that replaces the settings and the secrets' names and
 says in its warning that the demo restores no more than that, the password change (the current
 password "wrong" is refused), the job queues, and plausible series for core's own resources so
 the evidence limit has a value beside it. Its screens are taken by `rework/ui-shots-system.cjs`
@@ -1029,7 +1029,22 @@ keeps `useWindowState` for the old pages that still import it).
   provider's Connection section (not a `dns` provider's: its servers carry their own trust; a
   managed field, never shown as inherited) and in an HTTPS proxy's dialog (for the proxy's own
   certificate only). Under the chosen store: a warning when one of its certificates has expired
-  or expires within 30 days, and a link to open it. Password and Backup and restore sit after a divider in the
+  or expires within 30 days, and a link to open it. A stored secret (#122,
+  `features/secrets/secret-fields.tsx`) is chosen with one pair of fields everywhere a setting
+  takes one, and the reference syntax is never shown or typed (descriptions from core's schema
+  are put in the UI's words, `lib/secret-refs.ts`). A field that always takes a secret (a proxy
+  password, the GitHub token, the SQS secret access key, a credential header such as
+  Authorization, Cookie, X-Api-Key or Proxy-Authorization, and an http feed's headers other than
+  the six it sends in clear) shows the chosen secret read-only, `🔒 github_token`, with Change, or
+  "Choose a secret…" while empty; one that may be empty also has Remove. Never a chip with ×, never
+  a dropdown. A field that takes text or a secret (a proxy username, another header's value, the
+  SQS access key id) is a text box with "Use a secret"; a chosen secret replaces the box, with
+  Change and "Type a value instead". Both open the "Choose a secret" dialog, as the group and
+  proxy pickers: a search box (focused), the secrets filtered as typed, each with "No value"
+  when it has none and how many places use it (counted as the Secrets page counts), "No secret"
+  only for a field that may be empty, and "+ New secret", a name and a value written once that is
+  stored and chosen in place. At phone width the dialog is a sheet the screen's full height, its
+  list taking the room left. Password and Backup and restore sit after a divider in the
   tab row and outside the save bar. At phone width the tabs are one row that scrolls.
 - **Delay before alerting** (Settings → Alerts) offers a typed duration for the kinds that honour
   one, with the default and Reset; see API-NEEDS A-9 for how the kinds are known today.

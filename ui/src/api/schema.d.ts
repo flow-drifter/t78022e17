@@ -9586,8 +9586,8 @@ export interface components {
             min_interval?: components["schemas"]["Duration"];
         } | {
             /**
-             * @description `${secret:name}`: an access key id allowed `sqs:ReceiveMessage` and
-             *     `sqs:DeleteMessage` on that queue only.
+             * @description An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue
+             *     only: 16 to 128 letters and digits, or `${secret:name}`.
              */
             access_key_id: string;
             /** @default 1h */

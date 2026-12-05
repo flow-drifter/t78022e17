@@ -70,7 +70,7 @@ const globalAuth = {
 };
 const relay = { id: "relay", name: "Egress", address: "192.0.2.12:1080", authentication: globalAuth };
 
-it("switches an existing proxy between a literal username and a global secret", async () => {
+it("switches an existing proxy between a typed username and a stored secret, and keeps the password a secret", async () => {
   const user = userEvent.setup();
   const store = entityStore("proxies", [relay]);
   const items = ["feed-user", "feed-password"].map((name) => ({ name, has_value: true, reference: `\${secret:${name}}` }));
@@ -78,34 +78,48 @@ it("switches an existing proxy between a literal username and a global secret", 
   renderApp("/proxies");
 
   await user.click(await screen.findByRole("button", { name: "Edit" }));
-  expect(screen.getByRole("combobox", { name: "Username" })).toHaveTextContent("feed-user");
-  await user.click(screen.getByRole("button", { name: "Enter as text" }));
-  await user.type(screen.getByRole("textbox", { name: /^Username/ }), "feed-reader");
-  await user.click(screen.getByRole("button", { name: "Save proxy" }));
+  let dialog = within(screen.getByRole("dialog"));
+  // The chosen secrets read as their names, each with Change; never as the reference or a dropdown.
+  expect(dialog.getByRole("button", { name: "Change the secret for Username" })).toHaveAccessibleDescription(/feed-user/);
+  expect(dialog.getByRole("button", { name: "Change the secret for Password" })).toHaveAccessibleDescription(/feed-password/);
+  expect(dialog.queryByRole("combobox", { name: /Username|Password/ })).toBeNull();
+  expect(screen.getByRole("dialog").textContent).not.toContain("${secret");
+  // A required password has no Remove.
+  expect(dialog.queryByRole("button", { name: "Remove the secret from Password" })).toBeNull();
+  await user.click(dialog.getByRole("button", { name: "Type a value instead" }));
+  await user.type(dialog.getByRole("textbox", { name: /^Username/ }), "feed-reader");
+  await user.click(dialog.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(store.list()[0]?.authentication).toEqual({ username: "feed-reader", password_secret: globalAuth.password_secret }));
 
   await user.click(screen.getByRole("button", { name: "Edit" }));
-  expect(screen.getByRole("textbox", { name: /^Username/ })).toHaveValue("feed-reader");
-  await user.click(screen.getByRole("button", { name: "Use a stored secret" }));
-  await user.click(screen.getByRole("combobox", { name: "Username" }));
-  await user.click(await screen.findByRole("option", { name: "feed-user" }));
-  await user.click(screen.getByRole("button", { name: "Save proxy" }));
+  dialog = within(screen.getByRole("dialog", { name: "Edit proxy" }));
+  expect(dialog.getByRole("textbox", { name: /^Username/ })).toHaveValue("feed-reader");
+  await user.click(dialog.getByRole("button", { name: "Use a secret for Username" }));
+  const picker = within(await screen.findByRole("dialog", { name: "Choose a secret" }));
+  // A required username offers no "No secret".
+  expect(picker.queryByRole("button", { name: /^No secret/ })).toBeNull();
+  await user.click(picker.getByRole("button", { name: /feed-user/ }));
+  expect(dialog.getByRole("button", { name: "Change the secret for Username" })).toBeVisible();
+  await user.click(dialog.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(store.list()[0]?.authentication).toEqual(globalAuth));
 });
 
-it("disables inline creation when the list of global secrets cannot be read", async () => {
+it("says the secrets cannot be read in the picker, with Retry, and keeps the chosen ones", async () => {
   const user = userEvent.setup();
   const store = entityStore("proxies", [relay]);
   mockApi([...store.routes, { method: "GET", path: "/secrets", refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "Secrets unavailable" } }) }]);
   renderApp("/proxies");
   await user.click(await screen.findByRole("button", { name: "Edit" }));
-  expect(await screen.findByText("Secrets unavailable")).toBeVisible();
-  expect(screen.getByRole("combobox", { name: "Username" })).toBeDisabled();
-  expect(screen.getByRole("combobox", { name: "Password secret" })).toBeDisabled();
-  expect(screen.queryByText(/not found/i)).toBeNull();
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("button", { name: "Change the secret for Password" })).toHaveAccessibleDescription(/feed-password/);
+  expect(screen.queryByText(/not stored|not found/i)).toBeNull();
+  await user.click(dialog.getByRole("button", { name: "Change the secret for Password" }));
+  const picker = within(await screen.findByRole("dialog", { name: "Choose a secret" }));
+  expect(await picker.findByText("Secrets unavailable")).toBeVisible();
+  expect(picker.getByRole("button", { name: /Retry/ })).toBeVisible();
 });
 
-it("creates global secrets from both required credential fields", async () => {
+it("stores new secrets from both credential fields and chooses them", async () => {
   const user = userEvent.setup();
   const proxies = entityStore("proxies", [relay]);
   const names = ["feed-user", "feed-password"];
@@ -119,15 +133,15 @@ it("creates global secrets from both required credential fields", async () => {
   ]);
   renderApp("/proxies");
   await user.click(await screen.findByRole("button", { name: "Edit" }));
-  for (const [label, name] of [["Username", "new-user"], ["Password secret", "new-password"]] as const) {
-    await user.click(screen.getByRole("combobox", { name: label }));
-    expect(screen.queryByRole("option", { name: /Choose a global secret/ })).toBeNull();
-    await user.click(await screen.findByRole("option", { name: "New secret…" }));
+  for (const [label, name] of [["Username", "new-user"], ["Password", "new-password"]] as const) {
+    await user.click(screen.getByRole("button", { name: `Change the secret for ${label}` }));
+    const picker = within(await screen.findByRole("dialog", { name: "Choose a secret" }));
+    await user.click(picker.getByRole("button", { name: "New secret" }));
     const form = within(await screen.findByRole("form", { name: "New secret" }));
     await user.type(form.getByRole("textbox", { name: /^Name/ }), name);
     await user.type(form.getByLabelText(/^Value/), "fixture-value");
-    await user.click(form.getByRole("button", { name: "Store and use" }));
-    await waitFor(() => expect(screen.getByRole("combobox", { name: label })).toHaveTextContent(name));
+    await user.click(form.getByRole("button", { name: "Store and choose" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: `Change the secret for ${label}` })).toHaveAccessibleDescription(new RegExp(name)));
   }
   await user.click(screen.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(proxies.list()[0]?.authentication).toEqual({

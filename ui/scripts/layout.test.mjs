@@ -249,6 +249,34 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   await page.close();
 });
 
+test("the secret picker is a dialog on a desktop and a full-height sheet at phone width, its long list scrolling (#122)", async () => {
+  let page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
+  await page.goto("/feed-providers/hagezi?tab=settings");
+  await page.getByRole("button", { name: "Change the secret for Token" }).click();
+  let dialog = page.getByRole("dialog", { name: "Choose a secret" });
+  await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
+  let box = await dialog.boundingBox();
+  assert.ok(box.width <= 520 && box.x > 300 && box.y > 0, "a centred dialog on a desktop");
+  assert.ok(await dialog.getByRole("textbox", { name: "Search secrets" }).evaluate(el => el === document.activeElement), "the search box has the focus");
+  await page.close();
+  page = await browser.newPage({ baseURL, viewport: { width: 400, height: 800 } });
+  await page.goto("/feed-providers/hagezi?tab=settings");
+  await page.getByRole("button", { name: "Change the secret for Token" }).click();
+  dialog = page.getByRole("dialog", { name: "Choose a secret" });
+  await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
+  // Once it has opened (its zoom-in is over).
+  await page.waitForTimeout(400);
+  box = await dialog.boundingBox();
+  assert.deepEqual([box.x, box.y, box.width, box.height].map(Math.round), [0, 0, 400, 800], "a sheet the screen's full height");
+  const list = dialog.getByRole("list", { name: "Secrets" });
+  const scrolls = await list.evaluate(el => el.scrollHeight > el.clientHeight && el.getBoundingClientRect().bottom <= window.innerHeight);
+  assert.ok(scrolls, "the 50 secrets scroll inside the sheet");
+  const add = await dialog.getByRole("button", { name: "New secret" }).boundingBox();
+  assert.ok(add.y + add.height <= 800, "New secret stays in view");
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), "nothing in the sheet is wider than the screen");
+  await page.close();
+});
+
 test("a long edge name fits the page header and the expanded Query Log filter grid", async () => {
   const page = await browser.newPage({ baseURL, viewport: { width: 640, height: 900 } });
   const name = "Building network segment ".repeat(10).trim();
