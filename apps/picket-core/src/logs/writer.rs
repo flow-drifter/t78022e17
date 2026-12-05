@@ -6,7 +6,10 @@
 //! - **Durability:** partitions run `synchronous=FULL`, so a store returns only once the batch is
 //!   durable; the ack follows (core.md §6).
 //! - **Dedupe:** `events` is keyed on (edge, boot, seq) (`INSERT OR IGNORE`); `answers` on `id`,
-//!   stored in the partition of each record that references it ([`StoreJob`]).
+//!   stored in the partition of each record that references it ([`StoreJob`]). A record only the
+//!   transition replay takes goes to [`super::partition::TRANSITION_ONLY`] instead, keyed the same
+//!   way (in `transition_only_seen`, which outlives the rows the replay drops), with its answer's
+//!   wire in its own row and nothing in `answers` (decision record 0043).
 //! - **Failures:** a batch that fails to store is retried record by record; a record that still
 //!   fails is dropped and counted. A failure that isn't the record's (disk full, I/O, a locked or
 //!   unreadable file) is returned as [`StoreError::System`], and the edge retries the batch.
@@ -79,6 +82,9 @@ pub struct EventRow {
     pub publication_id: Option<i64>,
     /// True when a response-stage temporary allow decided an item of this query (#153 §4).
     pub temp_allowed: bool,
+    /// Only the transition replay takes it (decision record 0043): it goes to
+    /// [`super::partition::TRANSITION_ONLY`], not `events`.
+    pub transition_only: bool,
 }
 
 /// One partition's share of a batch.
@@ -87,6 +93,10 @@ pub struct StoreJob {
     pub rows: Vec<EventRow>,
     /// The batch's answers by id (decoded wire), shared by every partition of the batch.
     pub answers: Arc<HashMap<String, Vec<u8>>>,
+    /// For transition-only rows (decision record 0043): how many more each attempt's window
+    /// keeps. A new row past it is [`StoreOutcome::not_kept`]: its key is kept, its content not.
+    /// A duplicate takes no room. Empty: none left for any attempt.
+    pub room: HashMap<String, i64>,
 }
 
 /// What storing one partition's share did.
@@ -104,6 +114,15 @@ pub struct StoreOutcome {
     pub failed: usize,
     /// Stored rows whose answer neither the batch nor the partition holds.
     pub answer_missing: usize,
+    /// Transition-only rows not kept for the replay: past their window's room, or the partition
+    /// has no table for them (made by an older release). By index into the job's rows.
+    pub not_kept: Vec<usize>,
+    /// Per attempt of the job's transition-only rows: how many of its records this partition
+    /// holds, kept and not kept (`transition_only_totals`, kept with each new key), whatever this
+    /// job added. The window's
+    /// counts are these per hour, so a batch sent again after core.db failed to count it still
+    /// counts once (decision record 0043). A partition without the table: this job's rows.
+    pub totals: std::collections::BTreeMap<String, (i64, i64)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -392,8 +411,16 @@ fn sys(e: rusqlite::Error) -> StoreError {
 }
 
 enum RowOutcome {
-    Inserted { missing: bool, traced: bool },
-    Duplicate { traced: bool },
+    Inserted {
+        missing: bool,
+        traced: bool,
+    },
+    Duplicate {
+        traced: bool,
+    },
+    /// A transition-only row not kept: past its window's room (its key is kept, so it counts
+    /// once), or the partition lacks the table (an older release made it).
+    NotKept,
 }
 
 impl StoreOutcome {
@@ -409,6 +436,10 @@ impl StoreOutcome {
                 self.duplicate_indices.push(index);
                 traced
             }
+            RowOutcome::NotKept => {
+                self.not_kept.push(index);
+                false
+            }
         };
         if traced {
             self.retained_traces.push(index);
@@ -416,11 +447,164 @@ impl StoreOutcome {
     }
 }
 
+/// The partition's id of `row`'s version set, inserting it when new.
+fn version_set_id(o: &mut Open, row: &EventRow) -> rusqlite::Result<i64> {
+    if let Some(id) = o.version_sets.get(&row.versions_blake3) {
+        return Ok(*id);
+    }
+    let p = &o.part;
+    p.insert(
+        "version_sets",
+        &[
+            ("blake3", &row.versions_blake3),
+            ("versions_json", &row.versions_json),
+        ],
+        true,
+    )?;
+    let id: i64 = p.conn.query_row(
+        "SELECT id FROM version_sets WHERE blake3 = ?1",
+        [&row.versions_blake3],
+        |r| r.get(0),
+    )?;
+    if o.version_sets.len() >= VERSION_SET_CACHE {
+        o.version_sets.clear();
+    }
+    o.version_sets.insert(row.versions_blake3.clone(), id);
+    Ok(id)
+}
+
+/// Stores a record only the transition replay takes (decision record 0043) in
+/// [`super::partition::TRANSITION_ONLY`]: the `events` columns the replay reads, its answer's
+/// wire in the row (so the row's deletion takes it), no waterfall and nothing in `answers`. The
+/// key goes in first, so a duplicate takes none of `room`; past it the row is not kept. A
+/// partition without the table (made by an older release) keeps none.
+fn insert_transition_row(
+    o: &mut Open,
+    row: &EventRow,
+    answers: &HashMap<String, Vec<u8>>,
+    room: &mut HashMap<String, i64>,
+) -> rusqlite::Result<RowOutcome> {
+    use super::partition::TRANSITION_ONLY;
+    if !o.part.has_table(TRANSITION_ONLY)
+        || !o.part.has_table("transition_only_seen")
+        || !o.part.has_table("transition_only_totals")
+    {
+        return Ok(RowOutcome::NotKept);
+    }
+    let Some(attempt_id) = row.attempt_id.as_deref() else {
+        return Ok(RowOutcome::NotKept);
+    };
+    let has_room = room.get(attempt_id).is_some_and(|n| *n > 0);
+    // Keyed in `transition_only_seen`, which keeps the key when the row goes once its window is
+    // checked, so a batch sent again after that is still a duplicate, and says whether the
+    // window kept it.
+    if o.part
+        .conn
+        .prepare_cached(
+            "INSERT OR IGNORE INTO transition_only_seen (edge_id, boot, seq, attempt_id, kept)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(rusqlite::params![
+            row.edge_id,
+            row.boot,
+            row.seq,
+            attempt_id,
+            has_room
+        ])?
+        == 0
+    {
+        return Ok(RowOutcome::Duplicate { traced: false });
+    }
+    o.part
+        .conn
+        .prepare_cached(
+            "INSERT INTO transition_only_totals (edge_id, attempt_id, kept, not_kept)
+             VALUES (?1, ?2, ?3, 1 - ?3)
+             ON CONFLICT (edge_id, attempt_id) DO UPDATE SET
+                 kept = kept + excluded.kept,
+                 not_kept = not_kept + excluded.not_kept",
+        )?
+        .execute(rusqlite::params![row.edge_id, attempt_id, i64::from(has_room)])?;
+    match room.get_mut(attempt_id) {
+        Some(n) if *n > 0 => *n -= 1,
+        _ => return Ok(RowOutcome::NotKept),
+    }
+    let vs_id = version_set_id(o, row)?;
+    let p = &o.part;
+    let answer_wire = row.answer_id.as_ref().and_then(|aid| answers.get(aid));
+    let answer_missing = match (&row.answer_id, answer_wire) {
+        (Some(aid), None) => !p
+            .conn
+            .prepare_cached("SELECT 1 FROM answers WHERE id = ?1")?
+            .exists([aid])?,
+        _ => false,
+    };
+    let truncated = row.truncated as i64;
+    let tc = row.tc as i64;
+    let do_ = row.client_do as i64;
+    let missing = answer_missing as i64;
+    let temp_allowed = row.temp_allowed as i64;
+    let values: Vec<(&str, &dyn ToSql)> = vec![
+        ("edge_id", &row.edge_id),
+        ("boot", &row.boot),
+        ("seq", &row.seq),
+        ("ts", &row.ts),
+        ("version_set", &vs_id),
+        ("listener", &row.listener),
+        ("proto", &row.proto),
+        ("client_ip", &row.client_ip),
+        ("device", &row.device),
+        ("profile", &row.profile),
+        ("qname", &row.qname),
+        ("qtype", &row.qtype),
+        ("rcode", &row.rcode),
+        ("decision", &row.decision),
+        ("step", &row.step),
+        ("bundle", &row.bundle),
+        ("rule_key", &row.rule_key),
+        ("match_kind", &row.match_kind),
+        ("stage", &row.stage),
+        ("block_id", &row.block_id),
+        ("reason_json", &row.reason_json),
+        ("answers_json", &row.answers_json),
+        ("targets_json", &row.targets_json),
+        ("truncated", &truncated),
+        ("response", &row.response),
+        ("tc", &tc),
+        ("answer_id", &row.answer_id),
+        ("answer_wire", &answer_wire),
+        ("received_at", &row.received_at),
+        ("age_s", &row.age_s),
+        ("answer_missing", &missing),
+        ("client_do", &do_),
+        ("cname_json", &row.cname_json),
+        ("lookups_json", &row.lookups_json),
+        ("cold_unchecked_json", &row.cold_unchecked_json),
+        ("upstream_json", &row.upstream_json),
+        ("fw_json", &row.fw_json),
+        ("timings_json", &row.timings_json),
+        ("edns_json", &row.edns_json),
+        ("selected", &row.selected),
+        ("attempt_id", &row.attempt_id),
+        ("publication_id", &row.publication_id),
+        ("temp_allowed", &temp_allowed),
+    ];
+    p.insert(TRANSITION_ONLY, &values, false)?;
+    Ok(RowOutcome::Inserted {
+        missing: answer_missing,
+        traced: false,
+    })
+}
+
 fn insert_row(
     o: &mut Open,
     row: &EventRow,
     answers: &HashMap<String, Vec<u8>>,
+    room: &mut HashMap<String, i64>,
 ) -> rusqlite::Result<RowOutcome> {
+    if row.transition_only {
+        return insert_transition_row(o, row, answers, room);
+    }
     let p = &o.part;
     let traced = row.trace_json.is_some() && p.has_column("events", "trace_json");
     let duplicate = if traced {
@@ -436,29 +620,7 @@ fn insert_row(
     {
         return Ok(RowOutcome::Duplicate { traced });
     }
-    let vs_id = match o.version_sets.get(&row.versions_blake3) {
-        Some(id) => *id,
-        None => {
-            p.insert(
-                "version_sets",
-                &[
-                    ("blake3", &row.versions_blake3),
-                    ("versions_json", &row.versions_json),
-                ],
-                true,
-            )?;
-            let id: i64 = p.conn.query_row(
-                "SELECT id FROM version_sets WHERE blake3 = ?1",
-                [&row.versions_blake3],
-                |r| r.get(0),
-            )?;
-            if o.version_sets.len() >= VERSION_SET_CACHE {
-                o.version_sets.clear();
-            }
-            o.version_sets.insert(row.versions_blake3.clone(), id);
-            id
-        }
-    };
+    let vs_id = version_set_id(o, row)?;
     let p = &o.part;
     // The answer goes into this record's partition, whatever its own time (core.md §6).
     let mut answer_missing = false;
@@ -559,13 +721,64 @@ fn in_tx<T>(o: &mut Open, f: impl FnOnce(&mut Open) -> rusqlite::Result<T>) -> r
     }
 }
 
+/// [`StoreOutcome::totals`] for the transition-only rows of `rows`, read after they are stored.
+fn transition_totals(
+    part: &Partition,
+    rows: &[EventRow],
+    out: &StoreOutcome,
+) -> rusqlite::Result<std::collections::BTreeMap<String, (i64, i64)>> {
+    let mut totals = std::collections::BTreeMap::new();
+    let attempts: std::collections::BTreeSet<(&str, &str)> = rows
+        .iter()
+        .filter(|r| r.transition_only)
+        .filter_map(|r| Some((r.edge_id.as_str(), r.attempt_id.as_deref()?)))
+        .collect();
+    if attempts.is_empty() {
+        return Ok(totals);
+    }
+    if !part.has_table("transition_only_totals") {
+        // Nothing records them here: what this job brought, not kept.
+        for &i in &out.not_kept {
+            if let Some(aid) = rows.get(i).and_then(|r| r.attempt_id.clone()) {
+                totals.entry(aid).or_insert((0, 0)).1 += 1;
+            }
+        }
+        return Ok(totals);
+    }
+    let mut st = part.conn.prepare_cached(
+        "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+    )?;
+    for (edge, aid) in attempts {
+        let n = st
+            .query_row(rusqlite::params![edge, aid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or((0, 0));
+        totals.insert(aid.to_string(), n);
+    }
+    Ok(totals)
+}
+
 fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Result<StoreOutcome, StoreError> {
+    let hour = job.hour;
+    let mut out = store_rows(store, open, &job)?;
+    if let Some(o) = open.iter().find(|o| o.hour == hour) {
+        out.totals = transition_totals(&o.part, &job.rows, &out).map_err(sys)?;
+    }
+    Ok(out)
+}
+
+fn store_rows(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    job: &StoreJob,
+) -> Result<StoreOutcome, StoreError> {
     let o = open_partition(store, open, job.hour)?;
     // First the whole share in one transaction.
     let whole = in_tx(o, |o| {
         let mut out = StoreOutcome::default();
+        let mut room = job.room.clone();
         for (i, row) in job.rows.iter().enumerate() {
-            out.record(i, insert_row(o, row, &job.answers)?);
+            out.record(i, insert_row(o, row, &job.answers, &mut room)?);
         }
         Ok(out)
     });
@@ -580,9 +793,15 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
             // core.md §6: retried record by record; one that still fails is dropped and counted.
             o.version_sets.clear();
             let mut out = StoreOutcome::default();
+            let mut room = job.room.clone();
             for (i, row) in job.rows.iter().enumerate() {
-                match in_tx(o, |o| insert_row(o, row, &job.answers)) {
-                    Ok(result) => out.record(i, result),
+                // A row that fails takes none of the room: it is spent on a copy.
+                let mut left = room.clone();
+                match in_tx(o, |o| insert_row(o, row, &job.answers, &mut left)) {
+                    Ok(result) => {
+                        room = left;
+                        out.record(i, result);
+                    }
                     Err(e) if is_system_error(&e) => {
                         open.retain(|x| x.hour != job.hour);
                         return Err(sys(e));

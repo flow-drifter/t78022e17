@@ -1034,7 +1034,8 @@ serves from other revisions.
 **Reporting.** Each window reports checked, determined and indeterminate counts; the alert says how
 many were checked. The alert docs state the limits: only logged queries are seen (a
 profile with logging off or sampled is checked as far as its records go), and a `LogLevel::Blocked`
-profile reports allow-side coverage as zero.
+profile reports allow-side coverage as zero. (Superseded by decision record 0043: the replay gets
+every query of a window whatever the query log keeps.)
 
 **Evidence.** A one-shot snapshot of the window's records goes into `alert_evidence`, not a standing
 `EvidenceRule` (which would backfill 72 h of the domain across all edges). The catalogue lets

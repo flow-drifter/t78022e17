@@ -626,7 +626,7 @@ export function changeLines(saved: ProfileValues, draft: ProfileValues): string[
     else if (!deepEqual(before, a)) out.push(`${escapeControl(id)} is asked about a different set of names.`);
   }
   for (const id of was.keys()) if (!now.has(id)) out.push(`Stops asking ${escapeControl(id)}.`);
-  if (saved.query_log !== draft.query_log) out.push(`Query log goes from ${label(QUERY_LOG, saved.query_log)} to ${label(QUERY_LOG, draft.query_log)}: this decides which of this profile's queries the query log, device views, traffic alerts and trials can see from now on. Lookups check its queries either way.`);
+  if (saved.query_log !== draft.query_log) out.push(`Query log goes from ${label(QUERY_LOG, saved.query_log)} to ${label(QUERY_LOG, draft.query_log)}: this decides which of this profile's queries the query log, device views, traffic alerts and trials can see from now on. Lookups and the check of rule updates take its queries either way.`);
   if (saved.upstream_group !== draft.upstream_group) out.push(`Queries are resolved by the upstream group ${escapeControl(draft.upstream_group)} instead of ${escapeControl(saved.upstream_group)}.`);
   const covered = new Set(["name", "id", "block", "allow", "trial_bundles", "lookup_providers", "query_log", "upstream_group"]);
   const rest = changedFields(saved, draft).filter((f) => !covered.has(f));

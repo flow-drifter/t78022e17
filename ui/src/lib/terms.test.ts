@@ -121,6 +121,9 @@ describe("wording rules", () => {
       expect(T.QUERY_LOG[v]!.help).toMatch(/never the device/);
       expect(T.QUERY_LOG[v]!.help).toMatch(/only what the checks need/);
       expect(T.QUERY_LOG[v]!.help).not.toMatch(/stores nowhere/);
+      // Decision record 0043: a rule update's check takes every query, the device's address included.
+      expect(T.QUERY_LOG[v]!.help).toMatch(/During a rule update the edge sends core every query, with the device's address/);
+      expect(T.QUERY_LOG[v]!.help).toMatch(/only until the update is checked/);
     }
   });
 
