@@ -1337,3 +1337,141 @@ fn a_wait_freed_past_its_deadline_replans_the_object() {
     let e = batch::replan(&p, from, end + 45 * MIB, 45 * MIB).unwrap_err();
     assert!(e.step.is_some() && e.peak > p.budget, "{e:?}");
 }
+
+/// `plan_object()` drives `staged_sets` and `has_staged_work()` for `Counts::planned()`:
+/// budget-split multi-batch plans with no staged bundle or verdict-directory change count as
+/// `several` (including dropped-only and shared-`index_id` delta-only verdict sets), while
+/// installing or replacing a verdict directory (even an empty 0-byte directory) counts as
+/// `staged`.
+#[test]
+fn plan_object_classifies_several_and_staged_for_counts() {
+    use super::super::super::counts::Counts;
+
+    // Non-step_by_step budget-split multi-batch plan with no staged bundles or verdict sets -> several.
+    let p = three(&mut World::default(), None);
+    assert_eq!(p.outcome, Outcome::Normal);
+    assert!(!p.all_at_once);
+    assert!(p.batches.len() >= 2);
+    assert!(!p.staged_sets);
+    assert!(!p.has_staged_work());
+    let mut counts = Counts::default();
+    counts.planned(&p);
+    assert_eq!(counts.by_mode.get("several"), Some(&1));
+    assert_eq!(counts.by_mode.get("staged"), None);
+
+    // Verdict-set transitions through plan_object() under step_by_step:
+    let mut w = World::default();
+    w.run(&block("ads", &["||a.test^"]));
+    let ads_next = block("ads", &["||a.test^", "||b.test^"]);
+    let ads_next_id = ads_next.head.to_blob().1;
+    w.know(&ads_next, &ads_next_id);
+    let mut home = policy(&[("home", profile(&[], &["ads"]))], 64);
+    for p_name in ["p", "q"] {
+        home.lookup_providers
+            .insert(p_name.into(), LookupProviderConfig::default());
+    }
+    w.config(&home);
+    w.sets.insert(
+        "p".into(),
+        RunningSet {
+            head: "p1".into(),
+            index_bytes: MIB,
+            index_id: "pidx".into(),
+            overlay_bytes: 0,
+        },
+    );
+    w.sets.insert(
+        "q".into(),
+        RunningSet {
+            head: "q1".into(),
+            index_bytes: MIB,
+            index_id: "qidx".into(),
+            overlay_bytes: 0,
+        },
+    );
+    for (p_name, h) in [("p", "p1"), ("q", "q1")] {
+        w.old
+            .as_mut()
+            .unwrap()
+            .verdict_sets
+            .insert(p_name.into(), h.into());
+    }
+    w.step_by_step = true;
+
+    // (a) Dropped verdict set `q` + shared-index_id delta-only update on `p` -> staged_sets false -> several.
+    w.set_heads.insert(
+        "p".into(),
+        SetHead {
+            size: MIB,
+            index_id: "pidx".into(),
+        },
+    );
+    let mut drop_q = home.clone();
+    drop_q.lookup_providers.remove("q");
+    let mut t_drop = target(&drop_q, &[("ads", &ads_next_id)]);
+    Arc::make_mut(&mut t_drop.config)
+        .verdict_sets
+        .insert("p".into(), "p2".into());
+    let plan_drop = w.plan(&t_drop);
+    assert_eq!(plan_drop.outcome, Outcome::Normal);
+    assert!(!plan_drop.all_at_once);
+    assert!(!plan_drop.staged_sets);
+    assert!(!plan_drop.has_staged_work());
+    let mut c_drop = Counts::default();
+    c_drop.planned(&plan_drop);
+    assert_eq!(c_drop.by_mode.get("several"), Some(&1));
+    assert_eq!(c_drop.by_mode.get("staged"), None);
+
+    // (b) Installing a new empty (0-byte) verdict directory for `r` -> staged_sets true -> staged.
+    w.set_heads.insert(
+        "r".into(),
+        SetHead {
+            size: 0,
+            index_id: "ridx-empty".into(),
+        },
+    );
+    let mut add_r = home.clone();
+    add_r
+        .lookup_providers
+        .insert("r".into(), LookupProviderConfig::default());
+    let mut t_empty = target(&add_r, &[("ads", &ads_next_id)]);
+    {
+        let cfg = Arc::make_mut(&mut t_empty.config);
+        cfg.verdict_sets.insert("p".into(), "p1".into());
+        cfg.verdict_sets.insert("q".into(), "q1".into());
+        cfg.verdict_sets.insert("r".into(), "r1".into());
+    }
+    let plan_empty = w.plan(&t_empty);
+    assert_eq!(plan_empty.outcome, Outcome::Normal);
+    assert!(!plan_empty.all_at_once);
+    assert!(plan_empty.staged_sets);
+    assert!(plan_empty.has_staged_work());
+    let mut c_empty = Counts::default();
+    c_empty.planned(&plan_empty);
+    assert_eq!(c_empty.by_mode.get("staged"), Some(&1));
+    assert_eq!(c_empty.by_mode.get("several"), None);
+
+    // (c) Replacing `p` with a new non-empty directory -> staged_sets true -> staged.
+    w.set_heads.insert(
+        "p".into(),
+        SetHead {
+            size: 2 * MIB,
+            index_id: "pidx-v2".into(),
+        },
+    );
+    let mut t_replace = target(&home, &[("ads", &ads_next_id)]);
+    {
+        let cfg = Arc::make_mut(&mut t_replace.config);
+        cfg.verdict_sets.insert("p".into(), "p2".into());
+        cfg.verdict_sets.insert("q".into(), "q1".into());
+    }
+    let plan_replace = w.plan(&t_replace);
+    assert_eq!(plan_replace.outcome, Outcome::Normal);
+    assert!(!plan_replace.all_at_once);
+    assert!(plan_replace.staged_sets);
+    assert!(plan_replace.has_staged_work());
+    let mut c_replace = Counts::default();
+    c_replace.planned(&plan_replace);
+    assert_eq!(c_replace.by_mode.get("staged"), Some(&1));
+    assert_eq!(c_replace.by_mode.get("several"), None);
+}

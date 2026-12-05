@@ -6,6 +6,7 @@ pub(crate) mod codec;
 
 #[cfg(feature = "delta-bench")]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(feature = "delta-bench")]
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ pub enum DeltaError {
     Json { line: usize, source: serde_json::Error },
     #[error("delta has no header")]
     NoHeader,
-    #[error("delta line {0}: bad op: {1}")]
+    #[error("delta op {0}: {1}")]
     Op(usize, &'static str),
     #[error("delta has more than {MAX_OPS} ops")]
     TooManyOps,
@@ -358,6 +359,7 @@ pub fn read_key_input(input: DeltaInput<'_>) -> Result<KeyDelta, DeltaError> {
 }
 
 /// An address (IPv4 in the low 32 bits) as an `IpAddr`.
+#[cfg(feature = "delta-bench")]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "an IPv4 address is the low 32 bits"
@@ -442,6 +444,17 @@ mod tests {
             .read_exact(&mut magic)
             .unwrap();
         assert_eq!(&magic, b"PKTD\x02\x00");
+        // Reserved top 16 value bits are refused by the key delta writer.
+        assert!(
+            write_key_delta(
+                &header(),
+                &[KeyOp::Upsert {
+                    key: b"com.a".to_vec(),
+                    value: Value(1 | (1 << 48)),
+                }],
+            )
+            .is_err()
+        );
     }
 
     fn range_header(shard: IpShardId) -> DeltaHeader {
@@ -632,6 +645,28 @@ mod tests {
             Err(DeltaError::Op(2, "range"))
         ));
 
+        // Overlapping deletes report the encoded-stream 1-based op index (after upserts).
+        assert!(matches!(
+            write_range_delta(
+                &h,
+                &[
+                    RangeOp::Upsert {
+                        first: a("45.0.0.1"),
+                        last: a("45.0.0.1"),
+                        value: Value(1),
+                    },
+                    RangeOp::Delete {
+                        first: a("45.0.0.2"),
+                        last: a("45.0.0.5"),
+                    },
+                    RangeOp::Delete {
+                        first: a("45.0.0.5"),
+                        last: a("45.0.0.9"),
+                    },
+                ],
+            ),
+            Err(DeltaError::Op(3, "range"))
+        ));
         assert!(matches!(
             write_range_delta(
                 &h,
@@ -643,13 +678,57 @@ mod tests {
             ),
             Err(DeltaError::Op(1, "value"))
         ));
+        // Invalid header combinations are refused by the writer.
+        for bad_header in [
+            DeltaHeader {
+                ip_shard: None,
+                ..h.clone()
+            },
+            DeltaHeader {
+                shard: Some(1),
+                ..h.clone()
+            },
+            DeltaHeader {
+                cold_shard: Some(1),
+                ..h.clone()
+            },
+            DeltaHeader {
+                mid_checksum: Some(SetChecksum(9)),
+                ..h.clone()
+            },
+        ] {
+            assert!(matches!(
+                write_range_delta(&bad_header, &[]),
+                Err(DeltaError::Header("ip_shard"))
+            ));
+        }
 
-        // Reader refuses out-of-shard, reversed, overlapping/unsorted ranges, and invalid shard codes.
+        // Reader refuses out-of-shard, reversed, unsorted, overlapping ranges, invalid shard
+        // codes, non-canonical varints, and trailing bytes inside or after the gzip member.
         let mut out_of_shard = Vec::new();
         out_of_shard.extend_from_slice(&(a("46.0.0.0") as u32).to_le_bytes());
         out_of_shard.extend_from_slice(&(a("46.0.0.1") as u32).to_le_bytes());
         let bad = raw_range_frame(&h, 0, 1, IpShardId::V4(45).code(), &out_of_shard);
         assert!(matches!(read_range_delta(&bad), Err(DeltaError::Op(1, "range"))));
+
+        let mut reversed = Vec::new();
+        reversed.extend_from_slice(&(a("45.0.0.5") as u32).to_le_bytes());
+        reversed.extend_from_slice(&(a("45.0.0.4") as u32).to_le_bytes());
+        let bad_rev = raw_range_frame(&h, 0, 1, IpShardId::V4(45).code(), &reversed);
+        assert!(matches!(
+            read_range_delta(&bad_rev),
+            Err(DeltaError::Op(1, "range"))
+        ));
+
+        let mut unsorted = Vec::new();
+        for addr in [a("45.0.0.8"), a("45.0.0.9"), a("45.0.0.1"), a("45.0.0.2")] {
+            unsorted.extend_from_slice(&(addr as u32).to_le_bytes());
+        }
+        let bad_order = raw_range_frame(&h, 0, 2, IpShardId::V4(45).code(), &unsorted);
+        assert!(matches!(
+            read_range_delta(&bad_order),
+            Err(DeltaError::Op(2, "range"))
+        ));
 
         let mut overlapping = Vec::new();
         for addr in [a("45.0.0.1"), a("45.0.0.5"), a("45.0.0.5"), a("45.0.0.9")] {
@@ -660,6 +739,38 @@ mod tests {
             read_range_delta(&bad_overlap),
             Err(DeltaError::Op(2, "range"))
         ));
+
+        // Non-canonical varint ([0x81, 0x00]) is rejected.
+        let mut non_canon = Vec::new();
+        non_canon.extend_from_slice(&(a("45.0.0.1") as u32).to_le_bytes());
+        non_canon.extend_from_slice(&(a("45.0.0.2") as u32).to_le_bytes());
+        non_canon.extend_from_slice(&[0x81, 0x00]);
+        let bad_varint = raw_range_frame(&h, 1, 0, IpShardId::V4(45).code(), &non_canon);
+        assert!(matches!(read_range_delta(&bad_varint), Err(DeltaError::Io(_))));
+
+        // Trailing byte inside the uncompressed payload is rejected by finish().
+        let mut inner_trailing = Vec::new();
+        inner_trailing.extend_from_slice(&(a("45.0.0.1") as u32).to_le_bytes());
+        inner_trailing.extend_from_slice(&(a("45.0.0.2") as u32).to_le_bytes());
+        inner_trailing.push(0);
+        let bad_inner = raw_range_frame(&h, 0, 1, IpShardId::V4(45).code(), &inner_trailing);
+        assert!(matches!(read_range_delta(&bad_inner), Err(DeltaError::Io(_))));
+
+        // Reserved top 16 value bits from a future format are masked via Value::from_stored on read.
+        let mut future_val = Vec::new();
+        future_val.extend_from_slice(&(a("45.0.0.1") as u32).to_le_bytes());
+        future_val.extend_from_slice(&(a("45.0.0.2") as u32).to_le_bytes());
+        codec::put_varint(&mut future_val, 3 | (0xabcd << 48)).unwrap();
+        let masked_frame = raw_range_frame(&h, 1, 0, IpShardId::V4(45).code(), &future_val);
+        let masked = read_range_delta(&masked_frame).unwrap();
+        assert_eq!(
+            masked.ops,
+            vec![RangeOp::Upsert {
+                first: a("45.0.0.1"),
+                last: a("45.0.0.2"),
+                value: Value(3),
+            }]
+        );
 
         let bad_shard = raw_range_frame(&h, 0, 0, 257, &[]);
         assert!(matches!(

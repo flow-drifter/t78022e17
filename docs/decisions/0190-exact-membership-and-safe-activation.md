@@ -101,5 +101,5 @@ mid-revert, response-stage CNAME chains, and client/ctag contexts. Its degraded 
 queries whose profile lists a split bundle, including union-mode and transitional-runtime coverage.
 
 The delta-only live trial does not settle every item in [§7](../plans/153-activation-plan.md).
-The remaining follow-ups are tracked in #29 and #67 (rich-rule in-memory RAM and parse CPU on
-modifier-heavy bundles).
+The remaining follow-ups are tracked in #29, #67 (rich-rule in-memory RAM and parse CPU on
+modifier-heavy bundles) and #68 (intermediate IP range-merge scratch peak accounting).

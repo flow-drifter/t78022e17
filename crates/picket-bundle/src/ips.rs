@@ -544,6 +544,9 @@ pub(crate) fn range_get<A: Copy + Ord>(v: &[(A, A, u64)], a: A) -> Option<u64> {
 /// it with the set checksum.
 pub fn write(shard: IpShardId, runs: &[Run]) -> Result<(Vec<u8>, SetChecksum), IpsError> {
     check_ranges(runs, |r| (r.first, r.last), shard)?;
+    if runs.iter().any(|r| r.value.0 & !Value::DEFINED != 0) {
+        return Err(IpsError::Runs);
+    }
     let v4 = shard.is_v4();
     let checksum = runs.iter().fold(SetChecksum::ZERO, |c, r| {
         c.plus(SetChecksum::ip_entry(v4, r.first, r.last, r.value.0))

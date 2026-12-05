@@ -90,7 +90,12 @@ pub fn write(
             .checked_add(u32::try_from(op.key().len()).map_err(|_| invalid())?)
             .ok_or_else(invalid)?;
         match op {
-            KeyOp::Upsert { .. } => up.push(op),
+            KeyOp::Upsert { value, .. } => {
+                if value.0 & !Value::DEFINED != 0 {
+                    return Err(invalid().into());
+                }
+                up.push(op);
+            }
             KeyOp::Delete { .. } => del.push(op),
         }
     }
@@ -286,8 +291,12 @@ pub fn write_ranges(header: &DeltaHeader, ops: &[RangeOp]) -> Result<(Vec<u8>, u
     };
     let v4 = shard.is_v4();
     let (lo, hi) = shard.bounds();
-    let mut up: Vec<(u128, u128, Value)> = Vec::new();
-    let mut del: Vec<(u128, u128)> = Vec::new();
+    let up_count = ops
+        .iter()
+        .filter(|op| matches!(op, RangeOp::Upsert { .. }))
+        .count();
+    let mut up: Vec<(u128, u128, Value)> = Vec::with_capacity(up_count);
+    let mut del: Vec<(u128, u128)> = Vec::with_capacity(ops.len().saturating_sub(up_count));
     for (i, op) in ops.iter().enumerate() {
         let (first, last) = match *op {
             RangeOp::Upsert { first, last, .. } | RangeOp::Delete { first, last } => (first, last),
@@ -317,7 +326,10 @@ pub fn write_ranges(header: &DeltaHeader, ops: &[RangeOp]) -> Result<(Vec<u8>, u
     let mut prev_last: Option<u128> = None;
     for (i, &(first, last)) in del.iter().enumerate() {
         if prev_last.is_some_and(|p| p >= first) {
-            return Err(super::DeltaError::Op(i.saturating_add(1), "range"));
+            return Err(super::DeltaError::Op(
+                up.len().saturating_add(i).saturating_add(1),
+                "range",
+            ));
         }
         prev_last = Some(last);
     }

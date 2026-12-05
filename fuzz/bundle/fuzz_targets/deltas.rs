@@ -54,6 +54,8 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
             }
+            let (reencoded, _) = picket_bundle::delta::write_range_delta(&d.header, &d.ops).unwrap();
+            assert_eq!(read_range_delta(&reencoded).unwrap(), d);
         }
         let _ = read_delta(input);
     }
