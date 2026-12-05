@@ -7853,13 +7853,6 @@
             "description": "`defaults` (the release's code defaults), `preset` or `provider` (its own overrides).",
             "type": "string"
           },
-          "revision": {
-            "description": "Which revision gave the values: the release for the defaults, the release and a digest\nof what the preset builds for a preset (a release that changes a preset changes it).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "title": {
             "description": "The preset's title.",
             "type": [
@@ -9347,7 +9340,8 @@
         "type": "object"
       },
       "LookupProviderDraft": {
-        "description": "A lookup provider as a save would send it: its managed fields (id, name, module, preset) and its overrides only.",
+        "additionalProperties": true,
+        "description": "A lookup provider as a save would send it: its managed fields (id, name, preset; the path names the module) and its overrides only.",
         "type": "object"
       },
       "LookupProviderStatus": {

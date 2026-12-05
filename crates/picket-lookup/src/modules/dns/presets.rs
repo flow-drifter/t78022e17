@@ -3,7 +3,7 @@
 
 use anyhow::{Context as _, bail};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::module::{Category, Preset};
@@ -18,7 +18,7 @@ pub const QUAD9_TLS_HOST: &str = "dns.quad9.net";
 pub const NEXTDNS_SERVERS: [&str; 4] = ["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"];
 
 /// The presets offer DoT and DoH only (plain DNS isn't offered).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Encrypted {
     #[default]

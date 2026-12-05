@@ -5753,11 +5753,6 @@ export interface components {
             id?: string | null;
             /** @description `defaults` (the release's code defaults), `preset` or `provider` (its own overrides). */
             layer: string;
-            /**
-             * @description Which revision gave the values: the release for the defaults, the release and a digest
-             *     of what the preset builds for a preset (a release that changes a preset changes it).
-             */
-            revision?: string | null;
             /** @description The preset's title. */
             title?: string | null;
         };
@@ -6410,8 +6405,10 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
-        /** @description A lookup provider as a save would send it: its managed fields (id, name, module, preset) and its overrides only. */
-        LookupProviderDraft: Record<string, never>;
+        /** @description A lookup provider as a save would send it: its managed fields (id, name, preset; the path names the module) and its overrides only. */
+        LookupProviderDraft: {
+            [key: string]: unknown;
+        };
         /** @description A provider's status on core (core.md §12 Lookup providers: status, queue). */
         LookupProviderStatus: {
             /** Format: int64 */

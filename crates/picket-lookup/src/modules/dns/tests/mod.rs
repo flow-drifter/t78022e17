@@ -1192,3 +1192,13 @@ fn servers_keep_their_own_protocol_within_one_kind() {
         check(json!({"transport": "udp", "servers": [{"transport": "tcp", "ip": "192.168.1.1"}]})).unwrap();
     assert_eq!(c.servers[0].dns.transport, UpstreamProtocol::Tcp);
 }
+
+/// A preset's parameter form shows each parameter's default (DoT for the transport), so the
+/// preset builds the same whether or not the admin picks it.
+#[test]
+fn preset_parameters_state_their_defaults() {
+    for p in Module.presets() {
+        let schema = serde_json::to_value(&p.params_schema).unwrap();
+        assert_eq!(schema["properties"]["transport"]["default"], "dot", "{}: {schema}", p.id);
+    }
+}

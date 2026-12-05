@@ -979,8 +979,21 @@ fn raise_disagreement(
             "tls_host": m.server.tls_host, "operator": m.operator,
         })
     });
+    // A group that joined the item while its query was out is judged against the member that
+    // answered too: none that shares its operator, IP or domain is reported as disagreeing.
+    let refs = st.config.refs();
     let mut new = Vec::new();
     for g in groups {
+        if let Some(m) = &by.member
+            && refs
+                .groups
+                .get(&g)
+                .into_iter()
+                .flatten()
+                .any(|f| f.shares(&m.identity))
+        {
+            continue;
+        }
         let key = format!("upstream_disagrees:{domain}:{g}");
         let clients: Vec<String> = ctx
             .records

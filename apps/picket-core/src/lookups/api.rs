@@ -815,7 +815,7 @@ async fn resolve_draft(
 /// `LookupProviderDraft`: what [`resolve_draft`] reads.
 fn provider_draft(c: &mut Components) -> Value {
     c.define("LookupProviderDraft", |_| {
-        serde_json::json!({"type": "object", "description": "A lookup provider as a save would send it: its managed fields (id, name, module, preset) and its overrides only."})
+        serde_json::json!({"type": "object", "additionalProperties": true, "description": "A lookup provider as a save would send it: its managed fields (id, name, preset; the path names the module) and its overrides only."})
     })
 }
 

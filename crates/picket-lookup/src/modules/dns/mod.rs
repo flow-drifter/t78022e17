@@ -282,6 +282,7 @@ impl LookupModule for Module {
                             tls_host: Some("group.invalid".into()),
                             trust_store: None,
                             path: None,
+                            upstream: None,
                         }]),
                         transport: picket_api::edge_config::UpstreamProtocol::Dot,
                         ..r

@@ -202,8 +202,9 @@ or `override` with the inherited value beside it).
   - `inherited`
   - `effective`
   - `provenance`, by dotted path
-  - `chain`, with each layer's revision: the release for the defaults, and the release plus a
-    digest of the preset's build for the preset
+  - `chain`: the layers, defaults first, with the preset's id and title. It names no release:
+    the defaults and the preset are always the running release's (shown on every page), and the
+    export's `core_version` records which release resolved a document's definitions.
   - `preset_problem`
 
   This is UI need A-11's shape. Credentials typed into a module config are masked throughout, as

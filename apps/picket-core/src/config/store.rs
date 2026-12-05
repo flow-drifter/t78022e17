@@ -419,9 +419,15 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 last_self_test: r
                     .get::<_, Option<String>>(17)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
-                stored: r
-                    .get::<_, Option<String>>(18)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
+                // SQL NULL: a row written without an intent (adopted). Text that doesn't read is
+                // kept as it is (a string, which never resolves), so the provider keeps its
+                // definition and nothing overwrites the intent with adopted overrides.
+                stored: r.get::<_, Option<String>>(18)?.map(|s| {
+                    serde_json::from_str(&s).unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "a lookup provider's stored intent doesn't read; keeping its last definition");
+                        Value::String(s)
+                    })
+                }),
             })
         })?;
         for p in rows {
@@ -1172,6 +1178,13 @@ pub fn apply_selected(
         for i in validate::credential_issues(&after, kind, &id) {
             if !errors.contains(&i) {
                 errors.push(i);
+            }
+        }
+        if kind == EntityKind::LookupProvider {
+            for i in validate::preset_issues(&after, &id) {
+                if !errors.iter().any(|e| e.code == i.code && e.id == i.id) {
+                    errors.push(i);
+                }
             }
         }
     }

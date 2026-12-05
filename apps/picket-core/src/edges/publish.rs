@@ -687,10 +687,13 @@ impl Publisher {
                 }
                 (None, _) => render(&model, edge, &es),
             };
+            // A request is retired only with a candidate that is served: one held back keeps the
+            // manifest that still carries it.
             let built = match rendered {
                 Ok(r) => {
-                    retire.extend(r.retire.iter().map(|x| (edge.clone(), x.clone())));
+                    let retiring: Vec<_> = r.retire.iter().map(|x| (edge.clone(), x.clone())).collect();
                     candidate(edge, r, &shared, current.as_deref(), decision.clone())
+                        .inspect(|_| retire.extend(retiring))
                 }
                 Err(e) => Err(e),
             };

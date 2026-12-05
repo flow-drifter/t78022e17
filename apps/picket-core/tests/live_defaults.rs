@@ -72,7 +72,6 @@ async fn providers_inherit_from_defaults_and_presets() {
     let layers: Vec<&str> = v["chain"].as_array().unwrap().iter().map(|l| l["layer"].as_str().unwrap()).collect();
     assert_eq!(layers, ["defaults", "preset", "provider"]);
     assert_eq!(v["chain"][1]["title"], "Quad9");
-    assert!(v["chain"][1]["revision"].as_str().unwrap().contains('+'), "release and preset digest: {v}");
 
     // A change of preset parameters changes the inherited config; the override stays.
     let mut doh = quad9("doh");

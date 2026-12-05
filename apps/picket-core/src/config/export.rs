@@ -1300,14 +1300,12 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
             name: name.to_string(),
             protocol,
             ip,
+            // The inline forms defaulted an omitted port to 853 whatever the protocol.
             port: ep
                 .get("port")
                 .and_then(Value::as_u64)
                 .and_then(|p| u16::try_from(p).ok())
-                .unwrap_or(match protocol {
-                    UpstreamProtocol::Doh => 443,
-                    _ => 853,
-                }),
+                .unwrap_or(853),
             tls_host: Some(tls_host),
             path: ep.get("path").and_then(Value::as_str).map(str::to_string),
             trust_store: ep.get("trust_store").and_then(Value::as_str).map(str::to_string),
@@ -1477,8 +1475,23 @@ fn check_head_with(
     // #12) is adopted with every field it holds set, so nothing it set is replaced by a default.
     // An intent a save would refuse is refused here too, before anything is replaced.
     for (id, p) in m.lookup_providers.iter_mut() {
+        let stored = cfg.lookup_provider_intents.get(id).cloned();
+        // Before #12 a provider's preset was only a note of what filled its config, and nothing
+        // checked that it still built. An adopted provider (no intent) whose preset doesn't
+        // build keeps the definition it holds and drops the note; an intent's preset must build.
+        let preset = match (
+            &stored,
+            super::live::preset_layer(modules, &p.module, p.preset.as_ref()),
+        ) {
+            (None, Err(why)) => {
+                tracing::info!(provider = %id, why = %why, "config restore: an older provider's preset doesn't build; it keeps its definition without it");
+                None
+            }
+            _ => p.preset.clone(),
+        };
         let def = LookupProviderDef {
-            stored: cfg.lookup_provider_intents.get(id).cloned(),
+            stored,
+            preset,
             ..p.clone()
         };
         *p = super::live::resolve_definition(modules, &def)
@@ -3137,6 +3150,14 @@ mod tests {
         assert_eq!((cc.port, cc.operator.as_deref()), (853, Some("quad9")));
         // The new forms are left as they are.
         assert!(upgrade_inline_endpoints(&mut cfg).is_empty());
+        // A DoH resolver that left its port out had 853, as the inline form defaulted it.
+        let mut cfg = Configuration::default();
+        cfg.settings.insert(
+            "resolver".into(),
+            json!({"protocol": "doh", "ip": "192.0.2.1", "tls_host": "dns.example"}),
+        );
+        upgrade_inline_endpoints(&mut cfg);
+        assert_eq!(cfg.upstreams[0].port, 853);
     }
 
     #[test]

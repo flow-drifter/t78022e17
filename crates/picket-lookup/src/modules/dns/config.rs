@@ -36,6 +36,7 @@ pub const DEFAULT_DOH_PATH: &str = "/dns-query";
 
 /// The config as stored and edited. The example is the `quad9` preset for DoT.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(example = example())]
 pub struct RawConfig {
     /// One transport per provider, so an encrypted provider never falls back to plain DNS:
@@ -58,6 +59,10 @@ pub struct RawConfig {
     pub rules: Vec<RawRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_test: Option<SelfTest>,
+    /// The shared upstream group `servers` came from (read-only; core sets it when it puts the
+    /// group's members in `servers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 fn example() -> serde_json::Value {
@@ -97,6 +102,7 @@ impl RawServers {
 
 /// A server, by IP (never resolved), as for upstreams (edge.md §6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RawServer {
     /// This server's own protocol, of the same kind as `transport` (plain `udp`/`tcp`, or
     /// encrypted `dot`/`doh`); default `transport`. Core sets it for a group's members.
@@ -115,6 +121,9 @@ pub struct RawServer {
     /// The DoH path, default `/dns-query`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The upstream this server is (read-only; core sets it for a shared group's members).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -230,10 +230,6 @@ pub struct Layer {
     /// The preset's title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Which revision gave the values: the release for the defaults, the release and a digest
-    /// of what the preset builds for a preset (a release that changes a preset changes it).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
 }
 
 /// `GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (#12, UI need A-11):
@@ -300,28 +296,22 @@ pub fn view(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, 
         }
         v
     };
-    let release = picket_api::release_version().to_string();
     let mut chain = vec![Layer {
         layer: "defaults".into(),
         id: None,
         title: None,
-        revision: Some(release.clone()),
     }];
-    if let (Some(p), Some(masked)) = (&preset, &preset_masked) {
-        // What the preset builds for this provider's parameters, as shown (credentials masked).
-        let digest = blake3::hash(masked.to_string().as_bytes()).to_hex();
+    if let Some(p) = &preset {
         chain.push(Layer {
             layer: "preset".into(),
             id: Some(p.id.clone()),
             title: Some(p.title.clone()),
-            revision: Some(format!("{release}+{}", &digest[..12])),
         });
     }
     chain.push(Layer {
         layer: "provider".into(),
         id: managed.get("id").and_then(Value::as_str).map(str::to_string),
         title: None,
-        revision: None,
     });
     View {
         stored: with_managed(&stored_masked),

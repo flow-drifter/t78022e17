@@ -176,7 +176,13 @@ fn size_rules(m: &Model, o: &mut Out) {
         }
     }
     let mut n = Count(0);
-    let parts: [&dyn erased::Json; 14] = [
+    // The export also carries each lookup provider's intent beside its definition (#12).
+    let intents: BTreeMap<&String, serde_json::Value> = m
+        .lookup_providers
+        .iter()
+        .map(|(id, p)| (id, super::live::stored_of(p)))
+        .collect();
+    let parts: [&dyn erased::Json; 15] = [
         &m.settings,
         &m.edges,
         &m.listeners,
@@ -190,6 +196,7 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.feeds,
         &m.bundles,
         &m.lookup_providers,
+        &intents,
         &m.secrets,
     ];
     for p in parts {
@@ -247,6 +254,25 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
 /// refused while it has any, even if an older release stored them (README §2 Secrets): a save
 /// can't keep a credential in clear or swap it for another.
 #[deny(clippy::wildcard_enum_match_arm)]
+/// A saved lookup provider naming a preset this release can't build (#12): refused on its own
+/// save even when it was already so (a save would store a definition without the preset's
+/// servers and rules, which a later start would keep). Other saves aren't held up by it.
+pub fn preset_issues(m: &Model, id: &str) -> Vec<Issue> {
+    let mut o = Out(Vec::new());
+    if let Some(p) = m.lookup_providers.get(id)
+        && let Err(why) = super::live::preset_layer(&m.modules, &p.module, p.preset.as_ref())
+    {
+        o.err(
+            "lookup_provider",
+            id,
+            Some("preset"),
+            "bad_preset",
+            format!("{why}; change its parameters, pick another preset or detach it"),
+        );
+    }
+    o.0
+}
+
 pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
     let mut o = Out(Vec::new());
     match kind {
@@ -2863,6 +2889,23 @@ fn provider_rules(m: &Model, o: &mut Out) {
         // The preset it inherits from (#12): one this release builds from its parameters.
         if known && let Err(why) = super::live::preset_layer(&m.modules, &p.module, p.preset.as_ref()) {
             o.err(e, id, Some("preset"), "bad_preset", why);
+        }
+        // A `dns` provider's config as stored, before a group is resolved: every key known at any
+        // depth (a misspelt server setting, or anything beside `group` in a group reference, is
+        // refused rather than ignored).
+        if p.module == picket_lookup::modules::dns::ID
+            && p.config.is_object()
+            && let Err(err) = serde_json::from_value::<picket_lookup::modules::dns::RawConfig>(
+                picket_lookup::secrets::with_placeholders(&p.config).unwrap_or_else(|_| p.config.clone()),
+            )
+        {
+            o.err(
+                e,
+                id,
+                Some("config"),
+                "bad_config",
+                crate::util::sanitize_for_message(&err.to_string(), 400),
+            );
         }
         // A `dns` provider's shared upstream group (#11): it exists, and its members can serve
         // as the provider's servers; the config is then checked as it runs, with them.
