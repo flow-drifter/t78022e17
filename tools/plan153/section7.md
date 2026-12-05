@@ -72,9 +72,7 @@ the controls to 414–460 µs with an update in it.
 **What it can't show.**
 - *CPU to the millisecond.* The scheduler CPU sums the edge's threads at the window's start and
   end, so a thread that exits inside the window takes its CPU with it and the figure reads low.
-  The runtime's blocking threads idle out after 10 s, longer than any window here, so this is
-  unlikely to have mattered, but nothing in the run rules it out. The same holds for item 5's
-  activations.
+  Nothing in the run says whether one did. The same holds for item 5's activations.
 - *Regression.* The rule compares against `d309166`. No baseline ran — not `d309166` on its own
   format, and not another delta codec on this build — so the window's cost is measured against an
   idle window, which says what an update costs, not whether the format change made it cost more.
@@ -106,7 +104,8 @@ In the in-process check (`heap_verify`, no query traffic) it is the other way ro
 The live heap stays inside the reserve in every case, so the memory the plan accounts for is
 right. One caveat: `heap_verify` plans each case with the standalone planner and default inputs
 (nothing outside the bundles, no verdict sets), not the inputs the runtime used, and checks only
-that the batch counts agree, so its plan peak could differ from the runtime's. What overshoots is RSS — allocator retention — on a delta in one case and a base in
+that the batch counts agree, so its plan peak could differ from the runtime's; and its sampler
+can miss the last publication's observation, so its own peak could read low. What overshoots is RSS — allocator retention — on a delta in one case and a base in
 another, and in the live window that RSS also carries the cache growth above. arm64 agrees in
 kind (4 of 25 live rows short: three base replacements and one tight delta). The reserve was never
 meant to model allocator retention; whether it should is #88's question, and the figure it would
@@ -255,19 +254,26 @@ loop of its own, and the denominator is an activation of that bundle alone:
 is the per-rule structure, not anything the wire could fix; the parse also peaks at 1.6–2.0× what
 it ends up charging on the no-entity fixtures.
 
-**The CPU half fails for lists with PSL entities.** Parsing and dropping the segment takes
-26–30 ms of scheduler CPU, 58–62% of the activation (55–62% on arm64). The parse alone takes
-22–25 ms of wall time against 1.0–2.9 ms for the same rules without entities, so building entity
-tries is most of it. For the lists without entities, the 11–30% (10–34% on arm64) is measured
-against a standalone 10k-rule bundle whose whole activation is 7–12 ms. Set against the 44–149 ms
-of net activation CPU in item 1, the same 1.0 ms (shared rules) and 3.1 ms (unique rules) are
-0.7–2.3% and 2.1–7.1%: around the 5% line rather than far past it, and past it only beside the
-cheapest delta. The numerator includes dropping the segment, which this campaign can't separate
-from the parse: the parse-only figures come from another harness, on fixtures two rules smaller.
+**The CPU half fails for lists with PSL entities.** The rule is on the parse. The parse alone
+takes 22–25 ms of wall time (the parse-only harness above, on fixtures two rules smaller than the
+activation's): far past 5% of any activation measured here, 44–51 ms of scheduler CPU for the
+bundle alone or 44–149 ms of net CPU in item 1. The table's 58–62% (55–62% on arm64) is parse
+plus drop, 26–30 ms of scheduler CPU, against the bundle-alone activation; this campaign can't
+separate the drop from the parse.
 
-Both point at the in-memory representation — `RichRule`'s layout and the entity tries — rather
-than the JSON on the wire, which is #67. A binary `rich` format waits until #67 shows whether the
-in-memory fix alone brings these under the rule.
+**For the lists without entities it is near the line.** The table's 11–30% (10–34% on arm64) sets
+parse plus drop against a standalone 10k-rule bundle whose whole activation is 7–12 ms. Against
+item 1's 44–149 ms, the parse alone (1.0 ms with shared rules, 2.9 ms with unique ones) is
+0.7–2.3% and 1.9–6.6%: around the 5% line rather than far past it, and past it only beside the
+cheapest delta. Those set wall time from one harness against CPU from another, so they place
+these lists near the line, not on one side of it.
+
+**Where the cost lies is a hypothesis.** The RAM half is the in-memory structure by construction:
+one rule charges 5.39× its JSON. The CPU figures time JSON deserialization together with building
+rules and entity tries, and the PSL-entity fixtures carry 7–15 times the JSON of the others, so
+they don't separate the wire's cost from the structure's. The working hypothesis is that
+`RichRule`'s layout and the entity tries dominate, which is #67; a binary `rich` format waits until
+#67 shows whether the in-memory fix alone brings these under the rule.
 
 ## Item 6 — `overrides.bin`, batches and the revert
 
@@ -369,8 +375,11 @@ it could have touched a recorded figure:
 - `heap_verify` plans with default inputs (item 1, `BATCH_RESERVE`). Its per-batch peaks can also
   land in the next batch when a sample races a batch boundary; only whole-run peaks are quoted
   here.
-- `heap_verify` can stop capturing before the publisher's last callback runs. That fails the run
-  rather than skewing it, and it didn't fail.
+- `heap_verify` can stop capturing before the publisher's last callback runs, and its sampler can
+  return its peak before that callback's observation lands. A callback that never lands fails the
+  run's count check, but one that lands late can pass the check and still be missing from the
+  peak, so a passing run doesn't rule out a low in-process peak (item 1, `BATCH_RESERVE`).
+  Synchronize the sampler with the callback.
 - The revert check counts fetches of old blobs and of the old target head, not of old companion
   heads, so "no old blob fetched" covers blobs only.
 - The rich-rule share falls back to wall time when a scheduler figure is missing. Not here: none
