@@ -6,7 +6,6 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::LookupModule;
 use picket_lookup::modules::dns::config::Config;
 use picket_lookup::modules::dns::{self, detail, rules};
 use picket_lookup_fuzz::sent_of;
@@ -15,12 +14,15 @@ use picket_wire::facts::lookup_answer_facts;
 use serde_json::json;
 
 static CONFIGS: LazyLock<Vec<Config>> = LazyLock::new(|| {
-    let presets = dns::Module.presets();
+    // The presets' configs as they run: their rules with the servers core expands from a group.
     let mut out: Vec<Config> = vec![
-        (presets[0].build)(&json!({})).unwrap().0,
-        (presets[1].build)(&json!({"profile": "abc123", "transport": "doh"}))
-            .unwrap()
-            .0,
+        dns::presets::quad9_config(dns::presets::Encrypted::Dot),
+        dns::presets::nextdns_config(&dns::presets::NextDnsParams {
+            profile: "abc123".into(),
+            transport: dns::presets::Encrypted::Doh,
+            self_test: None,
+        })
+        .unwrap(),
         json!({"transport": "udp", "servers": [{"ip": "192.0.2.1", "port": 5353}],
         "rules": [
           {"id": "a", "when": {"rcode": ["SERVFAIL"], "ede": "none"}, "verdict": "unknown"},
