@@ -11,7 +11,8 @@
 //!    row records, and no file it doesn't name.
 //! 4. The marker and the manifest name the same instance; core's identity key is its
 //!    certificate's and is the one the manifest names; the LAN CA's key is its root's, and that
-//!    root is the one `lanca_roots` holds; every stored secret opens with `secrets.key`.
+//!    root is the one `lanca_roots` holds (none in an instance that never started: core records
+//!    it at its first start); every stored secret opens with `secrets.key`.
 //! 5. The configuration as this release reads it: every module a provider names is in this
 //!    build, and no reference dangles.
 
@@ -171,7 +172,7 @@ fn validate_in(
         let mut st = c.prepare("SELECT fingerprint FROM lanca_roots")?;
         st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
-    if roots != [lanca.fingerprint()] {
+    if !roots.is_empty() && roots != [lanca.fingerprint()] {
         return Err(invalid(
             "the backup's LAN CA files aren't the root its database holds",
         ));

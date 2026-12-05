@@ -393,6 +393,16 @@ async fn the_offline_backup_writes_a_complete_archive() {
     assert_eq!(m.fingerprint, init.fingerprint);
     assert_eq!(m.core_schema, picket_core::db::schema::CORE.version);
     assert!(!m.excluded.is_empty());
+    // An instance that never started (no LAN CA root recorded yet) recovers from its backup.
+    let (other, _, _, _) = common::init_dir();
+    let out = common::run_bin(&[
+        "recover",
+        "--data-dir",
+        other.path().to_str().unwrap(),
+        "--archive",
+        file.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     // An existing file is never overwritten.
     let out = common::run_bin(&[
         "backup",
