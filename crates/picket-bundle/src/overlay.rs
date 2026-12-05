@@ -885,7 +885,9 @@ impl<'a, A: Addr> RangeStage<'a, A> {
     /// ([`RangeStage::staged_bytes`]) each time an op leaves the intervals at a new height for
     /// this delta: the deletes can add or split many intervals that the upserts then merge into
     /// one, and an op can split one interval before a later op merges others, so the peak can be
-    /// anywhere mid-delta. An error from it stops the delta there.
+    /// anywhere mid-delta. An error from it stops the delta there. After any error (a refused
+    /// charge, a checksum mismatch, too many entries) the stage holds part of the delta and its
+    /// checksum is the previous one's: drop it and start again from the overlay.
     pub fn apply<E: From<OverlayError>>(
         &mut self,
         ops: &[RangeOp],
