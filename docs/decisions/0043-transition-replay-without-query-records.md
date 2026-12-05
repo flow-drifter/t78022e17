@@ -78,7 +78,12 @@ it only for the check.
   increments, they count each record once even when core.db fails after the partition commit and
   the edge sends the batch again; and the check reads them too, for every partition hour it
   visits, so an hour whose counts core.db lost (the batch acked, nothing written there since) is
-  reconciled by the window's next check. A partition from before log schema 7 (one made in the hour core
+  reconciled by the window's next check. That loss takes core.db refusing the batch's window
+  effects with an error of its own (a system error fails the batch, and the edge sends it again):
+  the batch is acked rather than retried, since a retry would fail the same way and hold back
+  the edge's logs. Until the next check, which the next batch's window effects trigger, room is
+  read from the lower counts, so the window can keep up to that batch's records more than the
+  bound; they are checked like any other. A partition from before log schema 7 (one made in the hour core
   was upgraded) has no tables to record them: its records count as not kept, but per hour only as
   many as the largest batch written there, so that hour can under-report. The alert
   details report `not_kept` apart from `checked`, `determined` and `indeterminate`, which count
