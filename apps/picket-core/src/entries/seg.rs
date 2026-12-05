@@ -84,6 +84,55 @@ pub struct SegEntries<'c> {
     report_damage: bool,
 }
 
+/// One page of [`SegEntries::feed_keys_scan`] as it fills.
+struct KeyScan<'v> {
+    v: &'v FeedView,
+    run: i64,
+    range: Option<(&'v str, &'v str)>,
+    filter: KeyFilter,
+    limit: usize,
+    /// The records the page may examine, and those it has.
+    scan: usize,
+    scanned: usize,
+    entries: Vec<Entry>,
+}
+
+impl KeyScan<'_> {
+    /// Counts a group of `n` records examined, when it is past the cursor.
+    fn count(&mut self, past: bool, n: usize) {
+        if past {
+            self.scanned = self.scanned.saturating_add(n);
+        }
+    }
+
+    /// True when the page ends here: a group past the cursor spent the budget.
+    fn spent(&self, past: bool) -> bool {
+        past && self.scanned >= self.scan
+    }
+
+    /// Takes a group's live records in id order, but those at or `before` the cursor, those the
+    /// filter does not take and those `keep` does not; the id of the one that fills the page.
+    fn take(
+        &mut self,
+        group: &mut Vec<Rec>,
+        before: impl Fn(i64) -> bool,
+        keep: impl Fn(&Rec) -> bool,
+    ) -> Option<i64> {
+        group.sort_by_key(|r| r.id);
+        for r in group.drain(..) {
+            let id = signed(r.id);
+            if before(id) || !self.filter.takes(r.kind, r.flags) || !keep(&r) {
+                continue;
+            }
+            self.entries.push(entry(self.v, r, false));
+            if self.entries.len() >= self.limit {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
 impl<'c> SegEntries<'c> {
     pub fn new(c: &'c Connection, reg: Arc<Registry>) -> SegEntries<'c> {
         SegEntries {
@@ -131,120 +180,128 @@ impl<'c> SegEntries<'c> {
         let Some(v) = self.view(feed, run)? else {
             return Ok(empty());
         };
-        let mut entries = Vec::new();
-        let mut group: Vec<Rec> = Vec::new();
-        let mut scanned = 0usize;
-        // The entries without an address, by (key, id): the sections hold a key's entries
-        // together, in the order of their identities, so each key's are put in id order here.
-        if cursor.is_none_or(|c| c.ip.is_none()) {
-            let mut walk = Keyed::new(&v.segs, rule_type);
-            let start = cursor
-                .map(|c| c.key.as_str())
-                .or(range.map(|(lo, _)| lo))
-                .unwrap_or("");
-            self.st(&v, walk.seek(start.as_bytes()))?;
-            while let Some(key) = self.st(&v, walk.next_key(&mut group, None))? {
-                if range.is_some_and(|(_, hi)| key.as_str() >= hi) {
-                    break;
-                }
-                // The group at the cursor's key was examined by the page before: it neither
-                // counts nor ends this one, so every bounded page moves its cursor forward.
-                let past = cursor.is_none_or(|c| key.as_str() > c.key.as_str());
-                if past {
-                    scanned = scanned.saturating_add(group.len());
-                }
-                group.retain(|r| r.rule_type == rule_type && r.addr.is_none() && v.live(r, run));
-                group.sort_by_key(|r| r.id);
-                for r in group.drain(..) {
-                    let id = signed(r.id);
-                    if cursor.is_some_and(|c| (key.as_str(), id) <= (c.key.as_str(), c.id))
-                        || !filter.takes(r.kind, r.flags)
-                    {
-                        continue;
-                    }
-                    entries.push(entry(&v, r, false));
-                    if entries.len() >= limit {
-                        return Ok(Page {
-                            entries,
-                            next: Some(KeyCursor { ip: None, key, id }),
-                        });
-                    }
-                }
-                if past && scanned >= scan {
-                    return Ok(Page {
-                        entries,
-                        next: Some(KeyCursor {
-                            ip: None,
-                            key,
-                            id: i64::MAX,
-                        }),
-                    });
-                }
+        let mut page = KeyScan {
+            v: &v,
+            run,
+            range,
+            filter,
+            limit,
+            scan,
+            scanned: 0,
+            entries: Vec::new(),
+        };
+        // The entries without an address, by (key, id), come first; an `ip` feed's address
+        // rules follow them.
+        let next = if cursor.is_none_or(|c| c.ip.is_none()) {
+            match self.scan_keyed(&mut page, rule_type, cursor)? {
+                Some(next) => Some(next),
+                None if rule_type != RuleType::Ip => None,
+                None => self.scan_addresses(&mut page, cursor)?,
             }
-            if rule_type != RuleType::Ip {
-                return Ok(Page { entries, next: None });
+        } else {
+            self.scan_addresses(&mut page, cursor)?
+        };
+        Ok(Page {
+            entries: page.entries,
+            next,
+        })
+    }
+
+    /// The keyed part of [`Self::feed_keys_scan`]: the sections hold a key's entries together,
+    /// in the order of their identities, so each key's are put in id order here. The cursor
+    /// that ends the page, if one does.
+    fn scan_keyed(
+        &self,
+        page: &mut KeyScan<'_>,
+        rule_type: RuleType,
+        cursor: Option<&KeyCursor>,
+    ) -> Result<Option<KeyCursor>> {
+        let v = page.v;
+        let run = page.run;
+        let mut walk = Keyed::new(&v.segs, rule_type);
+        let start = cursor
+            .map(|c| c.key.as_str())
+            .or(page.range.map(|(lo, _)| lo))
+            .unwrap_or("");
+        self.st(v, walk.seek(start.as_bytes()))?;
+        let mut group: Vec<Rec> = Vec::new();
+        while let Some(key) = self.st(v, walk.next_key(&mut group, None))? {
+            if page.range.is_some_and(|(_, hi)| key.as_str() >= hi) {
+                break;
+            }
+            // The group at the cursor's key was examined by the page before: it neither counts
+            // nor ends this one, so every bounded page moves its cursor forward.
+            let past = cursor.is_none_or(|c| key.as_str() > c.key.as_str());
+            page.count(past, group.len());
+            group.retain(|r| r.rule_type == rule_type && r.addr.is_none() && v.live(r, run));
+            let before = |id: i64| cursor.is_some_and(|c| (key.as_str(), id) <= (c.key.as_str(), c.id));
+            if let Some(id) = page.take(&mut group, before, |_| true) {
+                return Ok(Some(KeyCursor { ip: None, key, id }));
+            }
+            if page.spent(past) {
+                return Ok(Some(KeyCursor {
+                    ip: None,
+                    key,
+                    id: i64::MAX,
+                }));
             }
         }
-        // The address rules, by (first address, last address, key, id).
+        Ok(None)
+    }
+
+    /// The address rules of [`Self::feed_keys_scan`], by (first address, last address, key,
+    /// id). The cursor that ends the page, if one does.
+    fn scan_addresses(
+        &self,
+        page: &mut KeyScan<'_>,
+        cursor: Option<&KeyCursor>,
+    ) -> Result<Option<KeyCursor>> {
+        let v = page.v;
+        let run = page.run;
+        let range = page.range;
         let after = cursor.and_then(|c| c.ip.map(|ip| (ip, c.key.as_str(), c.id)));
         let mut m = Merge::with_features(&v.segs, Sect::Addr, feature::IP);
         if let Some(((first, _), _, _)) = &after {
-            self.st(&v, m.seek(first))?;
+            self.st(v, m.seek(first))?;
         }
-        while let Some(head) = self.st(&v, m.pull())? {
+        let mut group: Vec<Rec> = Vec::new();
+        while let Some(head) = self.st(v, m.pull())? {
             let Some(addr) = head.addr else {
-                scanned = scanned.saturating_add(1);
+                page.count(true, 1);
                 continue;
             };
             let key = head.key.clone();
             group.clear();
             group.push(head);
             while self
-                .st(&v, m.peek())?
+                .st(v, m.peek())?
                 .is_some_and(|r| r.addr == Some(addr) && r.key == key)
             {
-                group.extend(self.st(&v, m.pull())?);
+                group.extend(self.st(v, m.pull())?);
             }
             // The seek lands on the first address: the groups up to the cursor's were examined
             // by the pages before, so they neither count nor end this one.
             let past = after.is_none_or(|(ip, k, _)| (addr, key.as_str()) > (ip, k));
-            if past {
-                scanned = scanned.saturating_add(group.len());
-            }
+            page.count(past, group.len());
             group.retain(|r| r.rule_type == RuleType::Ip && v.live(r, run));
-            group.sort_by_key(|r| r.id);
-            for r in group.drain(..) {
-                let id = signed(r.id);
-                if after.is_some_and(|at| (addr, key.as_str(), id) <= at)
-                    || !filter.takes(r.kind, r.flags)
-                    || range.is_some_and(|(lo, hi)| key.as_str() < lo || key.as_str() >= hi)
-                {
-                    continue;
-                }
-                entries.push(entry(&v, r, false));
-                if entries.len() >= limit {
-                    return Ok(Page {
-                        entries,
-                        next: Some(KeyCursor {
-                            ip: Some(addr),
-                            key,
-                            id,
-                        }),
-                    });
-                }
+            let before = |id: i64| after.is_some_and(|at| (addr, key.as_str(), id) <= at);
+            let in_range = |k: &str| range.is_none_or(|(lo, hi)| k >= lo && k < hi);
+            if let Some(id) = page.take(&mut group, before, |_| in_range(&key)) {
+                return Ok(Some(KeyCursor {
+                    ip: Some(addr),
+                    key,
+                    id,
+                }));
             }
-            if past && scanned >= scan {
-                return Ok(Page {
-                    entries,
-                    next: Some(KeyCursor {
-                        ip: Some(addr),
-                        key,
-                        id: i64::MAX,
-                    }),
-                });
+            if page.spent(past) {
+                return Ok(Some(KeyCursor {
+                    ip: Some(addr),
+                    key,
+                    id: i64::MAX,
+                }));
             }
         }
-        Ok(Page { entries, next: None })
+        Ok(None)
     }
 
     /// The store that answers for `feed` at `run`; `None` when none does (nothing is live).
