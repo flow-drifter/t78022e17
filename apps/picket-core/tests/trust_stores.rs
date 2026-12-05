@@ -327,13 +327,15 @@ async fn providers_trust_only_their_store() {
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "the rotated store: {a:?}");
     // #73: another CA's store that adds Mozilla's roots (the extra roots stand in for them here)
     // trusts the server again; turning the flag off alone reaches the running client too.
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": other_ca(), "mozilla_roots": true})).await;
+    // One CA for both updates, so the second changes the flag alone.
+    let other = other_ca();
+    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": other, "mozilla_roots": true})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
     let client = c.state.lookups.client("risk").unwrap();
     let a = client.lookup_async("four.example", AsyncOptions::default()).await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "beside Mozilla's roots: {a:?}");
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": other_ca(), "mozilla_roots": false})).await;
+    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": other, "mozilla_roots": false})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
     let client = c.state.lookups.client("risk").unwrap();

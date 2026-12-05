@@ -68,8 +68,10 @@ planned, disruptive maintenance: nothing waits for edges or devices, and nothing
 the next change up (#160, `docs/decisions/0041-lan-ca-rotation-without-a-previous-root.md`).
 
 - The rotation commits the new root with the settings and replaces the old one: core keeps no
-  previous root and trusts the current one alone. (Core's DNSSEC audit no longer reaches edge
-  listeners: it resolves through `dnssec.group` from core, #72, so a rotation doesn't touch it.)
+  previous root and trusts the current one alone. (Core's DNSSEC audit no longer uses the edge
+  listener path: it resolves through `dnssec.group` from core, #72. A rotation touches it only
+  when a member of that group is checked against a trust store holding the old root; install the
+  new root there, as for any pasted trust store below.)
 - Each edge replaces its managed listener certificates from the new root: an online edge within
   moments, an offline one when it reconnects, straight from the root current then, however many
   rotations it missed. Until a listener has re-issued, clients that trust only the new root reject

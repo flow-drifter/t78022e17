@@ -143,6 +143,16 @@ impl GroupClient {
         })
     }
 
+    /// True when some member of `group` was reached and failed the request within
+    /// [`SKIP_FAILED`] ([`Failure::Request`]): the group isn't unreachable.
+    pub fn any_reached(&self, group: &CoreGroup) -> bool {
+        let failed = self.current();
+        group
+            .members
+            .iter()
+            .any(|m| failed.get(&key(m)).is_some_and(|(_, f)| *f == Failure::Request))
+    }
+
     /// `member` failed as `how`: it is passed over for [`SKIP_FAILED`].
     pub fn failed(&self, member: &CoreMember, how: Failure) {
         let mut failed = self
@@ -221,12 +231,14 @@ pub(crate) mod tests {
         assert_eq!(fresh(&c), ["b", "c"]);
         assert!(!c.all_unreachable(&group));
         c.failed(&group.members[1], Failure::Unreachable);
+        assert!(!c.any_reached(&group));
         c.failed(&group.members[2], Failure::Request);
         assert!(fresh(&c).is_empty());
         assert!(
             !c.all_unreachable(&group),
             "c was reached: the group isn't unreachable"
         );
+        assert!(c.any_reached(&group));
         c.failed(&group.members[2], Failure::Unreachable);
         assert!(c.all_unreachable(&group));
         assert_eq!(

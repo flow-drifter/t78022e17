@@ -230,6 +230,22 @@ pub enum ResolveError {
     Failed(String),
 }
 
+/// Takes a `dnssec.max_per_minute` token for each request a resolver sends beyond the first of
+/// one [`ChainResolver::answer`] call (the next member after one that failed, #72): the limit
+/// counts requests, not queries. Its wait, like the first's, isn't the validation's own time.
+#[async_trait]
+pub trait Charge: Send + Sync {
+    async fn another(&self);
+}
+
+/// No charge: for a query asked outside a validation.
+pub struct Free;
+
+#[async_trait]
+impl Charge for Free {
+    async fn another(&self) {}
+}
+
 /// Sends one query with DO=1 and CD=1 and returns the raw answer (core.md §8).
 #[async_trait]
 pub trait ChainResolver: Send + Sync {
@@ -238,11 +254,13 @@ pub trait ChainResolver: Send + Sync {
         true
     }
     async fn query(&self, qname: &Name, qtype: RecordType) -> Result<Vec<u8>, ResolveError>;
-    /// The answer and the member that gave it (#72); by default no one is named.
+    /// The answer and the member that gave it (#72); by default no one is named. The first
+    /// request's token is taken already; `charge` takes one for each request after it.
     async fn answer(
         &self,
         qname: &Name,
         qtype: RecordType,
+        _charge: &dyn Charge,
     ) -> Result<(Vec<u8>, Option<Answered>), ResolveError> {
         self.query(qname, qtype).await.map(|w| (w, None))
     }
@@ -654,6 +672,21 @@ struct RateInner {
 /// One request's wait; dropping it ends the wait.
 pub struct RateWait<'a>(&'a RateWaits);
 
+/// The adapter's [`Charge`]: a token from the validator's limiter, the wait counted as a rate
+/// wait (outside [`VALIDATION_TIMEOUT`]).
+struct AdapterCharge<'a> {
+    limiter: &'a Limiter,
+    waits: &'a RateWaits,
+}
+
+#[async_trait]
+impl Charge for AdapterCharge<'_> {
+    async fn another(&self) {
+        let _wait = self.waits.begin();
+        self.limiter.acquire().await;
+    }
+}
+
 impl RateWaits {
     /// A request starts waiting for a token.
     pub fn begin(&self) -> RateWait<'_> {
@@ -896,7 +929,16 @@ impl Adapter {
             let _wait = self.waits.begin();
             self.shared.limiter.acquire().await;
         }
-        let (wire, by) = match self.shared.resolver.answer(q.name(), q.query_type()).await {
+        let charge = AdapterCharge {
+            limiter: &self.shared.limiter,
+            waits: &self.waits,
+        };
+        let (wire, by) = match self
+            .shared
+            .resolver
+            .answer(q.name(), q.query_type(), &charge)
+            .await
+        {
             Ok(w) => w,
             Err(ResolveError::Unreachable(why)) => {
                 if let Ok(mut t) = self.trace.lock() {

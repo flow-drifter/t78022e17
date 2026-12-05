@@ -470,7 +470,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
   await page.close();
 });
 
-test("linked Settings tabs stay visible and the source-address choice labels both modes", async () => {
+test("linked Settings tabs stay visible and the resolver choice labels both its parts", async () => {
   const page = await browser.newPage({ baseURL });
   for (const width of [1024, 390]) {
     await page.setViewportSize({ width, height: 850 });
@@ -491,20 +491,20 @@ test("linked Settings tabs stay visible and the source-address choice labels bot
     const tab = document.querySelector('[role="tab"][aria-selected="true"]');
     return tab && tab.getBoundingClientRect().right <= tab.parentElement.getBoundingClientRect().right + 1;
   });
-  await page.goto("/settings?tab=dnssec");
-  const mode = page.getByRole("combobox", { name: "Addresses core's lookups come from", exact: true });
+  // A choice with a field under it (core's resolver, #11): the summary's link lands on the field
+  // under the choice, which keeps its own description; a draft survives leaving the tab.
+  await page.goto("/settings?tab=feeds");
+  const mode = page.getByRole("combobox", { name: "Resolver for Picket's own lookups", exact: true });
   assert.ok(await mode.getAttribute("aria-describedby"));
   await mode.click();
-  await page.getByRole("option", { name: "These addresses", exact: true }).click();
-  const addresses = page.getByRole("textbox", { name: "Source addresses", exact: true });
+  await page.getByRole("option", { name: "A shared upstream group", exact: true }).click();
+  const picker = page.getByRole("button", { name: "Upstream group core asks", exact: true });
   await page.getByRole("button", { name: "Save settings", exact: true }).click();
-  await page.getByRole("link", { name: "Addresses core's lookups come from", exact: true }).click();
-  assert.ok(await addresses.evaluate(el => document.activeElement === el));
-  assert.equal(await addresses.getAttribute("aria-invalid"), "true");
+  await page.getByRole("link", { name: "Resolver for Picket's own lookups", exact: true }).click();
+  assert.ok(await picker.evaluate(el => document.activeElement === el));
   assert.equal(await mode.getAttribute("aria-invalid"), null);
-  assert.ok(await addresses.getAttribute("aria-describedby"));
-  await addresses.fill("192.0.2.10");
-  await addresses.press("Enter");
+  await picker.click();
+  await page.getByRole("dialog", { name: "Choose an upstream group" }).getByRole("button", { name: /^Cloudflare/ }).click();
   await page.setViewportSize({ width: 1280, height: 900 });
   for (const name of ["Password", "Backup and restore"]) {
     await page.getByRole("tab", { name, exact: true }).click();
@@ -512,10 +512,10 @@ test("linked Settings tabs stay visible and the source-address choice labels bot
     const confirm = page.getByRole("alertdialog", { name: "Discard your changes?" });
     await confirm.getByRole("button", { name: "Keep editing" }).click();
   }
-  await page.getByRole("tab", { name: /^Audits/ }).click();
+  await page.getByRole("tab", { name: /^Downloads and lookups/ }).click();
   await page.getByRole("button", { name: "Save settings", exact: true }).click();
-  await page.getByRole("button", { name: "Remove 192.0.2.10", exact: true }).waitFor();
-  assert.equal(await addresses.getAttribute("aria-invalid"), null);
+  await page.getByRole("list", { name: "Upstreams of Cloudflare", exact: true }).waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-slot=error-summary]"));
   await page.close();
 });
 

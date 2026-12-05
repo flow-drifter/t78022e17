@@ -593,6 +593,39 @@ pub async fn dot_server(
     ca: &picket_core::lanca::LanCa,
     tls_name: &str,
 ) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    dot_server_with(ca, tls_name, move |q| {
+        let query = q.queries.first().unwrap().clone();
+        world
+            .asked
+            .lock()
+            .unwrap()
+            .push((query.name().to_string(), query.query_type().to_string()));
+        world.answer_message(query.name(), query.query_type())
+    })
+    .await
+}
+
+/// A DoT server that answers SERVFAIL to every query (an upstream that fails while reached).
+pub async fn servfail_dot_server(
+    ca: &picket_core::lanca::LanCa,
+    tls_name: &str,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    dot_server_with(ca, tls_name, |q| {
+        let mut m = Message::new(0, MessageType::Response, OpCode::Query);
+        m.add_query(q.queries.first().unwrap().clone());
+        m.metadata.response_code = ResponseCode::ServFail;
+        m
+    })
+    .await
+}
+
+/// A DoT server answering each query with `respond` (its id is set to the query's).
+async fn dot_server_with(
+    ca: &picket_core::lanca::LanCa,
+    tls_name: &str,
+    respond: impl Fn(&Message) -> Message + Send + Sync + 'static,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let respond = Arc::new(respond);
     use rustls_pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (issued, key_pem) = ca
@@ -624,7 +657,7 @@ pub async fn dot_server(
     let seen2 = seen.clone();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let (acceptor, world, seen) = (acceptor.clone(), world.clone(), seen2.clone());
+            let (acceptor, respond, seen) = (acceptor.clone(), respond.clone(), seen2.clone());
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
@@ -641,13 +674,7 @@ pub async fn dot_server(
                         q.metadata.checking_disabled,
                         q.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok)
                     ));
-                    let query = q.queries.first().unwrap().clone();
-                    world
-                        .asked
-                        .lock()
-                        .unwrap()
-                        .push((query.name().to_string(), query.query_type().to_string()));
-                    let mut a = world.answer_message(query.name(), query.query_type());
+                    let mut a = respond(&q);
                     a.metadata.id = q.metadata.id;
                     let out = a.to_vec().unwrap();
                     let mut framed = u16::try_from(out.len()).unwrap().to_be_bytes().to_vec();

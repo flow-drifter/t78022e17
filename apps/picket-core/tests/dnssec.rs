@@ -816,7 +816,8 @@ async fn chain_queries_go_from_core_to_the_groups_members() {
 }
 
 /// #72: a fallback query goes to a DoT member of `dnssec.group` too, with DO=1 and CD=1; its
-/// trust store adds the operator's CA to Mozilla's roots (#73's default).
+/// trust store adds the operator's CA to Mozilla's roots (#73's default). A member that answers
+/// SERVFAIL is passed over and the next one answers the same query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fallback_queries_go_to_a_dot_member() {
     let s = Setup::new(None).await;
@@ -830,6 +831,7 @@ async fn fallback_queries_go_to_a_dot_member() {
         .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(&Default::default())));
     let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA").unwrap();
     let (addr, seen) = common::zones::dot_server(s.world.clone(), &ca, "dot.home.arpa").await;
+    let (failing, failed_seen) = common::zones::servfail_dot_server(&ca, "dot.home.arpa").await;
     put_entity(&s.c, "trust-stores", "private", json!({"id": "private", "name": "Private CA", "pem": ca.trust_pem()})).await;
     put_entity(
         &s.c,
@@ -839,7 +841,15 @@ async fn fallback_queries_go_to_a_dot_member() {
                "tls_host": "dot.home.arpa", "trust_store": "private", "operator": "home"}),
     )
     .await;
-    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["dot"]})).await;
+    put_entity(
+        &s.c,
+        "upstreams",
+        "failing",
+        json!({"id": "failing", "name": "failing", "protocol": "dot", "ip": "127.0.0.1", "port": failing.port(),
+               "tls_host": "dot.home.arpa", "trust_store": "private", "operator": "home"}),
+    )
+    .await;
+    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["failing", "dot"]})).await;
     let r = ui(&s.c, Method::PUT, "/settings")
         .json(&json!({"dnssec": {"group": "audit"}}))
         .send()
@@ -859,6 +869,11 @@ async fn fallback_queries_go_to_a_dot_member() {
     let seen = seen.lock().unwrap().clone();
     assert!(!seen.is_empty());
     assert!(seen.iter().all(|x| x == "dot cd=true do=true"), "{seen:?}");
+    // The SERVFAIL member was asked first, then passed over for the rest of the validation
+    // (queries already in flight when it failed may have reached it too).
+    let failed = failed_seen.lock().unwrap().len();
+    assert!(failed >= 1 && failed < seen.len(), "{failed} of {}", seen.len());
+    assert_eq!(r[0].1["answered_by"].as_array().unwrap().len(), 1, "only dot answered: {r:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

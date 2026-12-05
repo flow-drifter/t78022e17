@@ -19691,19 +19691,27 @@
         "type": "object"
       },
       "WaitingReason": {
-        "enum": [
-          "rate_limited",
-          "provider_busy",
-          "circuit_open",
-          "edge_offline",
-          "clock_unsynchronised",
-          "scheduled",
-          "retry_backoff",
-          "lane_full",
-          "disabled",
-          "not_configured"
-        ],
-        "type": "string"
+        "oneOf": [
+          {
+            "enum": [
+              "rate_limited",
+              "provider_busy",
+              "circuit_open",
+              "clock_unsynchronised",
+              "scheduled",
+              "retry_backoff",
+              "lane_full",
+              "disabled",
+              "not_configured"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "upstream_unreachable",
+            "description": "DNSSEC checks that need a request wait for a reachable member of `dnssec.group` (#72).",
+            "type": "string"
+          }
+        ]
       },
       "WatchedCondition": {
         "description": "A condition on its way to an alert.",

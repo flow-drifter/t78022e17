@@ -244,7 +244,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
             out.next_retry = Some(t);
         }
         if offline {
-            out.waiting = Some(WaitingReason::EdgeOffline);
+            out.waiting = Some(WaitingReason::UpstreamUnreachable);
         }
     }
     if out.waiting.is_none() && out.retries > 0 {

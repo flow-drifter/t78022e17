@@ -10189,8 +10189,7 @@ export interface components {
              */
             secrets_empty: number;
         };
-        /** @enum {string} */
-        WaitingReason: "rate_limited" | "provider_busy" | "circuit_open" | "edge_offline" | "clock_unsynchronised" | "scheduled" | "retry_backoff" | "lane_full" | "disabled" | "not_configured";
+        WaitingReason: ("rate_limited" | "provider_busy" | "circuit_open" | "clock_unsynchronised" | "scheduled" | "retry_backoff" | "lane_full" | "disabled" | "not_configured") | "upstream_unreachable";
         /** @description A condition on its way to an alert. */
         WatchedCondition: {
             /**
