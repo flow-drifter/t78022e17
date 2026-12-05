@@ -21,6 +21,8 @@ use super::{Result, corrupt};
 const FRAME: usize = 64 * 1024;
 /// What one buffered record costs beyond its bytes (its place in the sort buffer).
 const SLOT: usize = 2 * size_of::<usize>();
+/// Maximum spilled runs merged in one pass (caps open file handles and merge heap/buffer RAM).
+const MAX_MERGE_WAYS: usize = 64;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -93,9 +95,10 @@ impl SpoolWriter {
     /// Ends the file and returns it for reading.
     pub fn finish(mut self) -> Result<Spool> {
         self.cut()?;
-        if let Some(mut out) = self.out.take() {
+        if let Some(out) = self.out.as_mut() {
             out.flush()?;
         }
+        self.out = None;
         Ok(Spool {
             fs: self.fs.clone(),
             path: std::mem::take(&mut self.path),
@@ -274,36 +277,184 @@ impl Sorter {
         Ok(())
     }
 
-    /// Ends the input and returns the records in order.
-    pub fn finish(mut self) -> Result<Sorted> {
-        self.sort_buffer();
-        let mut readers = Vec::with_capacity(self.runs.len());
-        for run in &self.runs {
-            readers.push(run.reader()?);
+    /// Converts this sorter into a resumable incremental merger so multi-pass merges over more
+    /// than `MAX_MERGE_WAYS` runs can be bounded per scheduler step and cancelled cleanly.
+    pub fn into_merge(mut self) -> Result<SorterMerge> {
+        if self.runs.len() >= MAX_MERGE_WAYS && !self.slots.is_empty() {
+            self.spill()?;
         }
-        let ways = readers.len() + 1;
-        let mut s = Sorted {
+        Ok(SorterMerge {
+            fs: self.fs,
+            dir: self.dir,
+            tag: self.tag,
+            compress: self.compress,
             cmp: self.cmp,
-            arena: std::mem::take(&mut self.arena),
-            slots: std::mem::take(&mut self.slots),
-            slot_at: 0,
-            readers,
-            _runs: std::mem::take(&mut self.runs),
-            heads: vec![Vec::new(); ways],
-            live: vec![false; ways],
-            heap: Vec::with_capacity(ways),
-            cur: Vec::new(),
-            total: self.pushed,
-        };
-        for way in 0..ways {
-            if s.refill(way)? {
-                s.heap.push(way);
+            arena: self.arena,
+            slots: self.slots,
+            runs: std::collections::VecDeque::from(self.runs),
+            next_round: Vec::new(),
+            pushed: self.pushed,
+            active: None,
+            failed: false,
+            done: false,
+        })
+    }
+
+    /// Ends the input and returns the records in order.
+    pub fn finish(self) -> Result<Sorted> {
+        let mut merge = self.into_merge()?;
+        loop {
+            if let Some(sorted) = merge.step(usize::MAX)? {
+                return Ok(sorted);
             }
         }
-        for i in (0..s.heap.len() / 2).rev() {
-            s.sift_down(i);
+    }
+}
+
+struct ActiveMerge {
+    merged: Sorted,
+    writer: SpoolWriter,
+}
+
+/// Resumable multi-pass merger produced by [`Sorter::into_merge`].
+///
+/// Merges disjoint adjacent batches in rounds (`O(N log_64 R)` intermediate I/O) while keeping
+/// strict oldest-first tie-breaking across all runs and failing closed after any error.
+pub struct SorterMerge {
+    fs: FsRef,
+    dir: PathBuf,
+    tag: String,
+    compress: bool,
+    cmp: Cmp,
+    arena: Vec<u8>,
+    slots: Vec<(usize, usize)>,
+    runs: std::collections::VecDeque<Spool>,
+    next_round: Vec<Spool>,
+    pushed: u64,
+    /// Wrapped in `Mutex` solely so `SorterMerge: Sync` (for `&Ctx` across `.await`); accessed
+    /// lock-free via `into_inner` under `&mut self`.
+    active: Option<std::sync::Mutex<ActiveMerge>>,
+    failed: bool,
+    done: bool,
+}
+
+impl SorterMerge {
+    fn fail(&mut self) {
+        self.failed = true;
+        self.active = None;
+        self.runs.clear();
+        self.next_round.clear();
+        self.arena.clear();
+        self.slots.clear();
+    }
+
+    fn finish_final(&mut self) -> Result<Sorted> {
+        let mut all_runs = std::mem::take(&mut self.next_round);
+        all_runs.extend(self.runs.drain(..));
+        let (arena, cmp) = (&self.arena, self.cmp);
+        self.slots
+            .sort_by(|a, b| cmp(&arena[a.0..a.0 + a.1], &arena[b.0..b.0 + b.1]));
+        let mut readers = Vec::with_capacity(all_runs.len());
+        for run in &all_runs {
+            readers.push(run.reader()?);
         }
-        Ok(s)
+        Sorted::from_parts(
+            self.cmp,
+            std::mem::take(&mut self.arena),
+            std::mem::take(&mut self.slots),
+            readers,
+            all_runs,
+            self.pushed,
+        )
+    }
+
+    fn start_next_batch(&mut self) -> Result<()> {
+        if self.runs.len() < 2 {
+            self.next_round.extend(self.runs.drain(..));
+            self.runs = std::collections::VecDeque::from(std::mem::take(&mut self.next_round));
+        }
+        let excess = self.runs.len() + self.next_round.len() - MAX_MERGE_WAYS;
+        let batch_len = (excess + 1).min(MAX_MERGE_WAYS).min(self.runs.len());
+        let batch: Vec<Spool> = self.runs.drain(..batch_len).collect();
+        let mut readers = Vec::with_capacity(batch.len());
+        let mut total = 0u64;
+        for run in &batch {
+            total = total.saturating_add(run.records());
+            readers.push(run.reader()?);
+        }
+        let merged = Sorted::from_parts(self.cmp, Vec::new(), Vec::new(), readers, batch, total)?;
+        let path = self.dir.join(temp_name(&self.tag));
+        let writer = SpoolWriter::create(&self.fs, path, self.compress)?;
+        self.active = Some(std::sync::Mutex::new(ActiveMerge { merged, writer }));
+        Ok(())
+    }
+
+    /// Runs at most `max_records` of intermediate run merging. Returns `Ok(None)` while more
+    /// intermediate merging remains, or `Ok(Some(sorted))` once the final merge stream is ready.
+    pub fn step(&mut self, max_records: usize) -> Result<Option<Sorted>> {
+        if self.failed {
+            return super::misuse("sorter merge failed on an earlier step");
+        }
+        if self.done {
+            return super::misuse("sorter merge already finished");
+        }
+        if self.active.is_none() {
+            if self.runs.len() + self.next_round.len() <= MAX_MERGE_WAYS {
+                return match self.finish_final() {
+                    Ok(sorted) => {
+                        self.done = true;
+                        Ok(Some(sorted))
+                    }
+                    Err(e) => {
+                        self.fail();
+                        Err(e)
+                    }
+                };
+            }
+            if let Err(e) = self.start_next_batch() {
+                self.fail();
+                return Err(e);
+            }
+        }
+
+        let Some(active_mtx) = self.active.take() else {
+            self.fail();
+            return super::misuse("active merge missing");
+        };
+        let mut act = active_mtx
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let budget = max_records.max(1);
+        for _ in 0..budget {
+            let next = match act.merged.pull() {
+                Ok(n) => n,
+                Err(e) => {
+                    self.fail();
+                    return Err(e);
+                }
+            };
+            match next {
+                Some(rec) => {
+                    if let Err(e) = act.writer.push(rec) {
+                        self.fail();
+                        return Err(e);
+                    }
+                }
+                None => {
+                    let new_spool = match act.writer.finish() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.fail();
+                            return Err(e);
+                        }
+                    };
+                    self.next_round.push(new_spool);
+                    return Ok(None);
+                }
+            }
+        }
+        self.active = Some(std::sync::Mutex::new(act));
+        Ok(None)
     }
 }
 
@@ -326,6 +477,38 @@ pub struct Sorted {
 }
 
 impl Sorted {
+    fn from_parts(
+        cmp: Cmp,
+        arena: Vec<u8>,
+        slots: Vec<(usize, usize)>,
+        readers: Vec<SpoolReader>,
+        runs: Vec<Spool>,
+        total: u64,
+    ) -> Result<Sorted> {
+        let ways = readers.len() + usize::from(!slots.is_empty());
+        let mut s = Sorted {
+            cmp,
+            arena,
+            slots,
+            slot_at: 0,
+            readers,
+            _runs: runs,
+            heads: vec![Vec::new(); ways],
+            live: vec![false; ways],
+            heap: Vec::with_capacity(ways),
+            cur: Vec::new(),
+            total,
+        };
+        for way in 0..ways {
+            if s.refill(way)? {
+                s.heap.push(way);
+            }
+        }
+        for i in (0..s.heap.len() / 2).rev() {
+            s.sift_down(i);
+        }
+        Ok(s)
+    }
     /// Records in all.
     pub fn total(&self) -> u64 {
         self.total
@@ -475,6 +658,98 @@ mod tests {
     }
 
     #[test]
+    fn spool_writer_unlinks_staging_file_on_flush_failure() {
+        struct FailFlushWrite;
+        impl FileWrite for FailFlushWrite {
+            fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("injected flush failure"))
+            }
+            fn sync(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (fs, mem, dir) = fs();
+        let path = dir.join("flush-fail.tmp");
+        let mut w = SpoolWriter::create(&fs, path.clone(), false).unwrap();
+        assert!(mem.files().contains(&path));
+        // Replace the writer handle with one whose `write_all` succeeds and `flush` fails so
+        // `finish()` passes `cut()` and specifically exercises the `out.flush()?` error path.
+        w.out = Some(Box::new(FailFlushWrite));
+        w.push(b"payload").unwrap();
+        assert!(w.finish().is_err());
+        assert!(
+            mem.files().is_empty(),
+            "SpoolWriter::finish must unlink staging file when out.flush() fails"
+        );
+    }
+
+    #[test]
+    fn sorter_resumable_merge_steps_and_drop_cleanup_over_64_runs() {
+        let (fs, mem, dir) = fs();
+        let mut s = Sorter::new(&fs, &dir, "resumable", 1, by_first_four);
+        let mut i = 0u32;
+        while s.spilled_runs() <= MAX_MERGE_WAYS + 3 {
+            let mut rec = vec![(i & 0xff) as u8; 2048];
+            rec[..4].copy_from_slice(&(i % 100).to_be_bytes());
+            s.push(&rec).unwrap();
+            i += 1;
+        }
+        let mut merge = s.into_merge().unwrap();
+        // Step with a small record budget so merging yields mid-pass.
+        assert!(merge.step(5).unwrap().is_none());
+        assert!(!mem.files().is_empty());
+        // Dropping mid-merge must unlink every input and in-progress staging spool.
+        drop(merge);
+        assert!(
+            mem.files().is_empty(),
+            "dropping SorterMerge mid-pass must leave zero staging files"
+        );
+    }
+
+    #[test]
+    fn sorter_multi_pass_merge_over_64_runs_is_stable_and_cleans_staging() {
+        let (fs, mem, dir) = fs();
+        // Budget of 1 byte forces one spilled run per ~64 KiB frame; push enough larger records
+        // to exceed `MAX_MERGE_WAYS` (64) and exercise intermediate merge passes.
+        let mut s = Sorter::new(&fs, &dir, "many", 1, by_first_four);
+        let mut want: Vec<(u32, u32)> = Vec::new();
+        let mut i = 0u32;
+        while s.spilled_runs() <= MAX_MERGE_WAYS + 10 {
+            let key = i.wrapping_mul(2_654_435_761) % 300;
+            let mut rec = Vec::with_capacity(2048);
+            rec.extend_from_slice(&key.to_be_bytes());
+            rec.extend_from_slice(&i.to_be_bytes());
+            rec.resize(2048, (i & 0xff) as u8);
+            s.push(&rec).unwrap();
+            want.push((key, i));
+            i += 1;
+        }
+        assert!(
+            s.spilled_runs() > MAX_MERGE_WAYS,
+            "expected > {MAX_MERGE_WAYS} runs, got {}",
+            s.spilled_runs()
+        );
+        want.sort();
+        let mut out = s.finish().unwrap();
+        assert_eq!(out.total(), want.len() as u64);
+        for (key, idx) in want {
+            let rec = out.pull().unwrap().unwrap();
+            assert_eq!(rec[..4], key.to_be_bytes());
+            assert_eq!(rec[4..8], idx.to_be_bytes());
+        }
+        assert!(out.pull().unwrap().is_none());
+        drop(out);
+        assert!(
+            mem.files().is_empty(),
+            "all initial and intermediate merge spools must be unlinked"
+        );
+    }
+
+    #[test]
     fn a_small_input_never_touches_the_disk() {
         let (fs, mem, dir) = fs();
         let mut s = Sorter::new(&fs, &dir, "t", 1 << 20, by_first_four);
@@ -528,5 +803,21 @@ mod tests {
         mem.overwrite(&path, &bytes);
         let mut rd = spool.reader().unwrap();
         assert!(rd.pull().is_err());
+    }
+
+    #[test]
+    fn sorter_merge_rejects_steps_after_completion() {
+        let (fs, _mem, dir) = fs();
+        let mut s = Sorter::new(&fs, &dir, "done", 1 << 20, by_first_four);
+        s.push(&7u32.to_be_bytes()).unwrap();
+        let mut merge = s.into_merge().unwrap();
+        let mut sorted = merge.step(10).unwrap().expect("single-run merge finishes");
+        assert_eq!(sorted.total(), 1);
+        assert!(sorted.pull().unwrap().is_some());
+        assert!(sorted.pull().unwrap().is_none());
+        assert!(
+            merge.step(10).is_err(),
+            "subsequent step after completion must fail closed"
+        );
     }
 }

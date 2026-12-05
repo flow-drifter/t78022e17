@@ -24,7 +24,7 @@ const MAGIC: &[u8; 8] = b"PKKV0001";
 pub struct KvWriter {
     path: PathBuf,
     tmp: PathBuf,
-    out: BufWriter<File>,
+    out: Option<BufWriter<File>>,
     hasher: blake3::Hasher,
     pos: u64,
     block: Vec<u8>,
@@ -32,6 +32,7 @@ pub struct KvWriter {
     prev: Vec<u8>,
     index: Vec<(String, u64, u32)>,
     keys: u64,
+    published: bool,
 }
 
 impl KvWriter {
@@ -41,7 +42,7 @@ impl KvWriter {
         let mut w = KvWriter {
             path: path.to_path_buf(),
             tmp,
-            out: BufWriter::with_capacity(256 * 1024, f),
+            out: Some(BufWriter::with_capacity(256 * 1024, f)),
             hasher: blake3::Hasher::new(),
             pos: 0,
             block: Vec::with_capacity(BLOCK_BYTES + 256),
@@ -49,13 +50,15 @@ impl KvWriter {
             prev: Vec::new(),
             index: Vec::new(),
             keys: 0,
+            published: false,
         };
         w.emit(MAGIC)?;
         Ok(w)
     }
 
     fn emit(&mut self, b: &[u8]) -> Result<()> {
-        self.out.write_all(b)?;
+        let out = self.out.as_mut().ok_or_else(|| anyhow!("kv writer closed"))?;
+        out.write_all(b)?;
         self.hasher.update(b);
         self.pos += b.len() as u64;
         Ok(())
@@ -117,13 +120,24 @@ impl KvWriter {
         let keys = self.keys;
         self.emit(&keys.to_le_bytes())?;
         let hash = *self.hasher.finalize().as_bytes();
-        self.out.write_all(&hash)?;
+        let mut out = self.out.take().ok_or_else(|| anyhow!("kv writer closed"))?;
+        out.write_all(&hash)?;
         let bytes = self.pos + 32;
-        let f = self.out.into_inner().map_err(|e| anyhow!("flush: {e}"))?;
+        let f = out.into_inner().map_err(|e| anyhow!("flush: {e}"))?;
         f.sync_data()?;
         drop(f);
         std::fs::rename(&self.tmp, &self.path)?;
+        self.published = true;
         Ok((keys, bytes))
+    }
+}
+
+impl Drop for KvWriter {
+    fn drop(&mut self) {
+        self.out.take();
+        if !self.published {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
     }
 }
 

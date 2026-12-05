@@ -434,6 +434,20 @@ impl Entries {
         seg::SegEntries::new(c, self.reg.clone()).with_damage_reporting(self.report_damage)
     }
 
+    /// A persistent `Send + 'static` reader for ordered point and subtree queries across a fixed
+    /// snapshot of feeds, keeping resolved views, weak filter handles, a shared seek cache, and
+    /// a lazy range merge heap across steps.
+    pub fn open_ordered(&self, feeds: &[FeedRun<'_>]) -> Result<seg::OrderedEntries> {
+        seg::OrderedEntries::open(self.reg.clone(), feeds, self.report_damage)
+    }
+
+    /// A single-pass bounded-RAM external-sort stream yielding every live entry of `feed` at
+    /// `run` in exact [`EntrySource::order_page`] order (`None` when the feed has no store
+    /// covering `run`).
+    pub fn order_stream(&self, (feed, run): FeedRun<'_>) -> Result<Option<seg::OrderStream>> {
+        seg::OrderStream::open(self.reg.clone(), feed, run, self.report_damage)
+    }
+
     /// True when the changes of `feed` since run `from` can still be read: no store of the
     /// feed has dropped what that run saw (a rebuild moves a store's floor above its runs).
     pub fn replayable(&self, feed: &str, from: i64) -> bool {

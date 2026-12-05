@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use picket_rules::RuleType;
@@ -145,6 +146,9 @@ struct Inner {
     pins: HashMap<u64, BTreeMap<u64, usize>>,
     /// Stores with a file that failed a check, and what failed: they wait for a rebuild.
     damaged: BTreeMap<u64, String>,
+    /// Monotonic count of times each store has been newly marked damaged (never cleared on repair),
+    /// so pinned readers detect a damage-mark + repair cycle that occurred between two calls.
+    damage_marks: HashMap<u64, u64>,
 }
 
 /// The current view of every feed store.
@@ -153,6 +157,9 @@ pub struct Registry {
     root: PathBuf,
     gate: Arc<Gate>,
     inner: Mutex<Inner>,
+    /// Monotonic counter bumped whenever any store's damaged status changes so readers can skip
+    /// acquiring `inner` on every hot-path lookup when no damage has been reported.
+    damage_gen: AtomicU64,
     /// Called when a store is newly marked damaged ([`Registry::on_damage`]).
     damage_hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -177,6 +184,7 @@ impl Registry {
             root: root.to_path_buf(),
             gate: Gate::new(FILTER_CAP, IDLE_HANDLES),
             inner: Mutex::new(Inner::default()),
+            damage_gen: AtomicU64::new(0),
             damage_hook: std::sync::OnceLock::new(),
         })
     }
@@ -257,7 +265,9 @@ impl Registry {
             }
         }
         inner.pins.remove(&dir);
-        inner.damaged.remove(&dir);
+        if inner.damaged.remove(&dir).is_some() {
+            self.damage_gen.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// The current view of store `dir`.
@@ -274,13 +284,23 @@ impl Registry {
     /// whose runs include it, a deleted feed's among them. `None` when no store does (the feed
     /// has no run yet, or the run falls between a deleted feed and the one created after it).
     pub fn resolve(&self, feed: &str, run: i64) -> Option<Arc<FeedView>> {
+        self.resolve_with_damage(feed, run).map(|(v, _, _)| v)
+    }
+
+    /// Atomically resolves `feed` at `run` together with `(is_damaged, damage_mark_count)` under
+    /// a single registry lock so persistent readers cannot race a damage-mark + repair cycle.
+    pub fn resolve_with_damage(&self, feed: &str, run: i64) -> Option<(Arc<FeedView>, bool, u64)> {
         let inner = lock(&self.inner);
         let dirs = inner.by_origin.get(feed)?;
-        dirs.iter()
+        let view = dirs
+            .iter()
             .rev()
             .filter_map(|d| inner.views.get(d))
-            .find(|v| v.covers(run))
-            .cloned()
+            .find(|v| v.covers(run))?
+            .clone();
+        let damaged = inner.damaged.contains_key(&view.dir);
+        let marks = inner.damage_marks.get(&view.dir).copied().unwrap_or(0);
+        Some((view, damaged, marks))
     }
 
     /// The live store of feed `feed`, when it has one.
@@ -370,6 +390,9 @@ impl Registry {
                 std::collections::btree_map::Entry::Occupied(_) => false,
                 std::collections::btree_map::Entry::Vacant(v) => {
                     v.insert(why.to_string());
+                    let marks = inner.damage_marks.entry(dir).or_insert(0);
+                    *marks = marks.saturating_add(1);
+                    self.damage_gen.fetch_add(1, Ordering::Release);
                     true
                 }
             }
@@ -406,7 +429,19 @@ impl Registry {
 
     /// The store is whole again.
     pub fn clear_damaged(&self, dir: u64) {
-        lock(&self.inner).damaged.remove(&dir);
+        if lock(&self.inner).damaged.remove(&dir).is_some() {
+            self.damage_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Monotonic generation bumped whenever any store's damaged flag changes.
+    pub fn damage_gen(&self) -> u64 {
+        self.damage_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonic count of times store `dir` has been marked damaged (never reset on repair).
+    pub fn damage_mark_count(&self, dir: u64) -> u64 {
+        lock(&self.inner).damage_marks.get(&dir).copied().unwrap_or(0)
     }
 
     /// True while store `dir` waits for a rebuild.
