@@ -1559,7 +1559,7 @@
  {
   "kind": "transition_false_block",
   "title": "Blocked during activation transition",
-  "description": "An edge blocked a query during an activation window that neither the previous nor the target manifest blocks. Core checks every query of the window, whatever each profile's query log keeps, and counts indeterminate results separately. The alert keeps copies of the records it concerns, including those the query log doesn't keep, until the alert is deleted.",
+  "description": "An edge blocked a query during an activation window that neither the previous nor the target manifest blocks. Core checks the window's queries whatever each profile's query log keeps, up to 100,000 per window of those the log doesn't keep (the alert counts the rest as not kept), and counts indeterminate results separately. The alert keeps copies of the records it concerns, including those the query log doesn't keep, until the alert is deleted.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1584,7 +1584,7 @@
  {
   "kind": "transition_false_allow",
   "title": "Allowed or wrongly rewritten during activation transition",
-  "description": "An edge allowed or answered a query that both manifests block, or returned a rewrite neither manifest gives during activation. Core checks every query of the window, whatever each profile's query log keeps, and counts indeterminate results separately. The alert keeps copies of the records it concerns, including those the query log doesn't keep, until the alert is deleted.",
+  "description": "An edge allowed or answered a query that both manifests block, or returned a rewrite neither manifest gives during activation. Core checks the window's queries whatever each profile's query log keeps, up to 100,000 per window of those the log doesn't keep (the alert counts the rest as not kept), and counts indeterminate results separately. The alert keeps copies of the records it concerns, including those the query log doesn't keep, until the alert is deleted.",
   "area": "health",
   "type": "security",
   "delay": {

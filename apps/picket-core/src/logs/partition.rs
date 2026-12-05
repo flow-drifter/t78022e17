@@ -37,8 +37,8 @@ pub const TRANSITION_ONLY: &str = "transition_only";
 /// the optional waterfall, read only for a query's detail), and the table [`TRANSITION_ONLY`] (v7:
 /// records the query log doesn't keep, held for the transition replay only, with the `events`
 /// columns the replay reads and the answer's wire inline, so dropping a row drops its answer, and
-/// `transition_only_seen`, the keys of the rows stored, which outlive them for dedupe; decision
-/// record 0043). Core's progress through a
+/// `transition_only_seen`, the key of every such record, kept or not, which outlives the rows for
+/// dedupe and the window's counts; decision record 0043). Core's progress through a
 /// partition (the analysis, retro-match) is kept in core.db, never here, so it works on
 /// partitions of every version. Later versions only add tables and nullable or defaulted columns.
 pub const LOG_SCHEMA: &str = r#"
@@ -196,14 +196,18 @@ CREATE TABLE IF NOT EXISTS transition_only (
 );
 CREATE INDEX IF NOT EXISTS transition_only_attempt ON transition_only(edge_id, attempt_id);
 
--- The key of every transition_only row stored, kept when the row goes: a batch the edge sends
--- again after the window was checked (its ack lost) is still a duplicate.
+-- The key of every transition-only record that reached the partition, kept when its row goes: a
+-- batch the edge sends again after the window was checked (its ack lost) is still a duplicate,
+-- and what the window kept and didn't (`kept` 0: past its bound) is counted from here, exactly.
 CREATE TABLE IF NOT EXISTS transition_only_seen (
     edge_id TEXT NOT NULL,
     boot TEXT NOT NULL,
     seq INTEGER NOT NULL,
+    attempt_id TEXT NOT NULL,
+    kept INTEGER NOT NULL,
     PRIMARY KEY (edge_id, boot, seq)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS transition_only_seen_attempt ON transition_only_seen(edge_id, attempt_id);
 "#;
 
 /// The file name of the partition holding `t`'s hour (UTC).

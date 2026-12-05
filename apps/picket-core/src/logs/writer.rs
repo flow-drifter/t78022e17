@@ -117,6 +117,11 @@ pub struct StoreOutcome {
     /// Transition-only rows not kept for the replay: past their window's room, or the partition
     /// has no table for them (made by an older release). By index into the job's rows.
     pub not_kept: Vec<usize>,
+    /// Per attempt of the job's transition-only rows: how many of its records this partition
+    /// holds, kept and not kept (`transition_only_seen`), whatever this job added. The window's
+    /// counts are these per hour, so a batch sent again after core.db failed to count it still
+    /// counts once (decision record 0043). A partition without the table: this job's rows.
+    pub totals: std::collections::BTreeMap<String, (i64, i64)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -482,19 +487,31 @@ fn insert_transition_row(
     if !o.part.has_table(TRANSITION_ONLY) || !o.part.has_table("transition_only_seen") {
         return Ok(RowOutcome::NotKept);
     }
+    let Some(attempt_id) = row.attempt_id.as_deref() else {
+        return Ok(RowOutcome::NotKept);
+    };
+    let has_room = room.get(attempt_id).is_some_and(|n| *n > 0);
     // Keyed in `transition_only_seen`, which keeps the key when the row goes once its window is
-    // checked, so a batch sent again after that is still a duplicate.
+    // checked, so a batch sent again after that is still a duplicate, and says whether the
+    // window kept it.
     if o.part
         .conn
         .prepare_cached(
-            "INSERT OR IGNORE INTO transition_only_seen (edge_id, boot, seq) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO transition_only_seen (edge_id, boot, seq, attempt_id, kept)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
-        .execute(rusqlite::params![row.edge_id, row.boot, row.seq])?
+        .execute(rusqlite::params![
+            row.edge_id,
+            row.boot,
+            row.seq,
+            attempt_id,
+            has_room
+        ])?
         == 0
     {
         return Ok(RowOutcome::Duplicate { traced: false });
     }
-    match row.attempt_id.as_ref().and_then(|a| room.get_mut(a)) {
+    match room.get_mut(attempt_id) {
         Some(n) if *n > 0 => *n -= 1,
         _ => return Ok(RowOutcome::NotKept),
     }
@@ -690,7 +707,55 @@ fn in_tx<T>(o: &mut Open, f: impl FnOnce(&mut Open) -> rusqlite::Result<T>) -> r
     }
 }
 
+/// [`StoreOutcome::totals`] for the transition-only rows of `rows`, read after they are stored.
+fn transition_totals(
+    part: &Partition,
+    rows: &[EventRow],
+    out: &StoreOutcome,
+) -> rusqlite::Result<std::collections::BTreeMap<String, (i64, i64)>> {
+    let mut totals = std::collections::BTreeMap::new();
+    let attempts: std::collections::BTreeSet<(&str, &str)> = rows
+        .iter()
+        .filter(|r| r.transition_only)
+        .filter_map(|r| Some((r.edge_id.as_str(), r.attempt_id.as_deref()?)))
+        .collect();
+    if attempts.is_empty() {
+        return Ok(totals);
+    }
+    if !part.has_table("transition_only_seen") {
+        // Nothing records them here: what this job brought, not kept.
+        for &i in &out.not_kept {
+            if let Some(aid) = rows.get(i).and_then(|r| r.attempt_id.clone()) {
+                totals.entry(aid).or_insert((0, 0)).1 += 1;
+            }
+        }
+        return Ok(totals);
+    }
+    let mut st = part.conn.prepare_cached(
+        "SELECT coalesce(sum(kept), 0), count(*) - coalesce(sum(kept), 0)
+         FROM transition_only_seen WHERE edge_id = ?1 AND attempt_id = ?2",
+    )?;
+    for (edge, aid) in attempts {
+        let n = st.query_row(rusqlite::params![edge, aid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        totals.insert(aid.to_string(), n);
+    }
+    Ok(totals)
+}
+
 fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Result<StoreOutcome, StoreError> {
+    let hour = job.hour;
+    let mut out = store_rows(store, open, &job)?;
+    if let Some(o) = open.iter().find(|o| o.hour == hour) {
+        out.totals = transition_totals(&o.part, &job.rows, &out).map_err(sys)?;
+    }
+    Ok(out)
+}
+
+fn store_rows(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    job: &StoreJob,
+) -> Result<StoreOutcome, StoreError> {
     let o = open_partition(store, open, job.hour)?;
     // First the whole share in one transaction.
     let whole = in_tx(o, |o| {

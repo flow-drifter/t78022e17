@@ -154,7 +154,7 @@ export function BasicsFields({ api }: { api: ProfileFormApi }) {
         api={api}
         path="query_log"
         terms={QUERY_LOG}
-        help="Which of this profile's queries core keeps. It decides what the query log, device views, traffic alerts and trials can see: a profile that logs less costs less traffic and storage, and they are blind to the same degree. Checks always receive what they need, including every query during a rule update. Anything the log doesn't keep is dropped once checked."
+        help="Which of this profile's queries core keeps. It decides what the query log, device views, traffic alerts and trials can see: a profile that logs less costs less traffic and storage, and they are blind to the same degree. Checks always receive what they need, including every query during a rule update. Anything the log doesn't keep is dropped once checked, at the latest with the query log retention, except the copies an alert keeps as evidence until the alert is deleted."
       />
     </FormSection>
   );

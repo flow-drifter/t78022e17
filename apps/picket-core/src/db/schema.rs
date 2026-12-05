@@ -776,7 +776,9 @@ CREATE UNIQUE INDEX edge_events_result ON edge_events(edge_id, result_id) WHERE 
 -- dirty: 1 while new events or late-arriving records for this window await replay.
 -- transition_only_count: records the query log doesn't keep that ingest kept for the replay only
 -- (decision record 0043); transition_only_not_kept: those it didn't (past the per-window bound, or
--- in a partition from before log schema 7), reported apart from what was checked.
+-- in a partition from before log schema 7), reported apart from what was checked: the sums of
+-- transition_counts_json, per partition hour the partition's own totals (`transition_only_seen`),
+-- so a batch counted again after a failure changes nothing.
 -- transition_drop_json: the cursor (`<hour>+t` keys) of the transition-only rows a checked window
 -- still has to delete; NULL once deleted (retried after a failure or a restart).
 CREATE TABLE activation_windows (
@@ -815,6 +817,7 @@ CREATE TABLE activation_windows (
     mixed_state_revisions_json TEXT NOT NULL DEFAULT '[]',
     transition_only_count INTEGER NOT NULL DEFAULT 0,
     transition_only_not_kept INTEGER NOT NULL DEFAULT 0,
+    transition_counts_json TEXT NOT NULL DEFAULT '{}',
     transition_drop_json TEXT,
     checked_at TEXT,
     PRIMARY KEY (edge_id, attempt_id)
@@ -833,6 +836,7 @@ CREATE TABLE activation_query_bounds (
     last_query_at TEXT NOT NULL,
     transition_only_count INTEGER NOT NULL DEFAULT 0,
     transition_only_not_kept INTEGER NOT NULL DEFAULT 0,
+    transition_counts_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (edge_id, attempt_id)
 ) STRICT, WITHOUT ROWID;
 

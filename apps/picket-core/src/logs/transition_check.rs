@@ -411,11 +411,29 @@ pub struct AttemptQueries {
     /// The earliest and latest query timestamps.
     pub first: String,
     pub last: String,
-    /// Transition-only records stored now.
-    pub transition_only: i64,
-    /// Transition-only records not kept: past [`MAX_TRANSITION_ONLY_PER_WINDOW`], or in a partition
-    /// from before log schema 7.
-    pub not_kept: i64,
+    /// Per partition hour (its key) the batch wrote transition-only records to: how many of the
+    /// attempt's records that partition holds, kept and not kept (past
+    /// [`MAX_TRANSITION_ONLY_PER_WINDOW`], or in a partition from before log schema 7). Totals,
+    /// not what the batch added, so applying them again changes nothing.
+    pub hours: BTreeMap<String, (i64, i64)>,
+}
+
+/// Merges per-hour transition-only counts (`transition_counts_json`, hour key → `[kept,
+/// not_kept]`) with `add`, each hour's the larger: a partition's counts only grow, so a stale or
+/// repeated value never lowers them. Returns the merged JSON and its sums.
+fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (String, i64, i64) {
+    let mut m: BTreeMap<String, (i64, i64)> = serde_json::from_str(json).unwrap_or_default();
+    for (hour, &(kept, not_kept)) in add {
+        let e = m.entry(hour.clone()).or_insert((0, 0));
+        *e = (e.0.max(kept), e.1.max(not_kept));
+    }
+    let kept = m.values().map(|v| v.0).sum();
+    let not_kept = m.values().map(|v| v.1).sum();
+    (
+        serde_json::to_string(&m).unwrap_or_else(|_| "{}".into()),
+        kept,
+        not_kept,
+    )
 }
 
 impl AttemptQueries {
@@ -476,25 +494,16 @@ pub fn mark_attempts_dirty_in(
                  WHEN scan_hour IS NOT NULL AND (?5 IS NULL OR scan_hour >= ?5) THEN NULL
                  ELSE scan_hour
              END,
-             status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END,
-             transition_only_count = transition_only_count + ?6,
-             transition_only_not_kept = transition_only_not_kept + ?7
+             status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END
          WHERE edge_id = ?1 AND attempt_id = ?2",
     )?;
-    let mut pending_bounds = tx.prepare_cached(
-        "INSERT INTO activation_query_bounds(
-             edge_id, attempt_id, first_query_at, last_query_at,
-             transition_only_count, transition_only_not_kept
-         )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
-             first_query_at = min(activation_query_bounds.first_query_at, excluded.first_query_at),
-             last_query_at = max(activation_query_bounds.last_query_at, excluded.last_query_at),
-             transition_only_count =
-                 activation_query_bounds.transition_only_count + excluded.transition_only_count,
-             transition_only_not_kept =
-                 activation_query_bounds.transition_only_not_kept + excluded.transition_only_not_kept",
-    )?;
+    let counts_of = |table: &str, aid: &str| -> rusqlite::Result<Option<String>> {
+        tx.prepare_cached(&format!(
+            "SELECT transition_counts_json FROM {table} WHERE edge_id = ?1 AND attempt_id = ?2"
+        ))?
+        .query_row(params![edge, aid], |r| r.get(0))
+        .optional()
+    };
     let mut changed = 0usize;
     for (aid, a) in attempts {
         let min_hour_key = a
@@ -502,17 +511,40 @@ pub fn mark_attempts_dirty_in(
             .parse::<Timestamp>()
             .ok()
             .map(|t| super::partition::hour_key(&super::partition::hour_start(&t)));
-        let n = upd.execute(params![
-            edge,
-            aid,
-            a.first,
-            a.last,
-            min_hour_key,
-            a.transition_only,
-            a.not_kept
-        ])?;
-        if n == 0 {
-            pending_bounds.execute(params![edge, aid, a.first, a.last, a.transition_only, a.not_kept])?;
+        let n = upd.execute(params![edge, aid, a.first, a.last, min_hour_key])?;
+        if n > 0 {
+            if !a.hours.is_empty() {
+                let (json, kept, not_kept) = merge_transition_counts(
+                    &counts_of("activation_windows", aid)?.unwrap_or_default(),
+                    &a.hours,
+                );
+                tx.prepare_cached(
+                    "UPDATE activation_windows
+                     SET transition_counts_json = ?3, transition_only_count = ?4,
+                         transition_only_not_kept = ?5
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .execute(params![edge, aid, json, kept, not_kept])?;
+            }
+        } else {
+            let (json, kept, not_kept) = merge_transition_counts(
+                &counts_of("activation_query_bounds", aid)?.unwrap_or_default(),
+                &a.hours,
+            );
+            tx.prepare_cached(
+                "INSERT INTO activation_query_bounds(
+                     edge_id, attempt_id, first_query_at, last_query_at,
+                     transition_counts_json, transition_only_count, transition_only_not_kept
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
+                     first_query_at = min(activation_query_bounds.first_query_at, excluded.first_query_at),
+                     last_query_at = max(activation_query_bounds.last_query_at, excluded.last_query_at),
+                     transition_counts_json = excluded.transition_counts_json,
+                     transition_only_count = excluded.transition_only_count,
+                     transition_only_not_kept = excluded.transition_only_not_kept",
+            )?
+            .execute(params![edge, aid, a.first, a.last, json, kept, not_kept])?;
         }
         changed = changed.saturating_add(n);
     }
@@ -526,19 +558,28 @@ fn consume_pending_query_bounds_in(
     edge: &str,
     attempt_id: &str,
 ) -> rusqlite::Result<()> {
-    let found: Option<(String, String, i64, i64)> = tx
+    let found: Option<(String, String, String)> = tx
         .prepare_cached(
-            "SELECT first_query_at, last_query_at, transition_only_count, transition_only_not_kept
+            "SELECT first_query_at, last_query_at, transition_counts_json
              FROM activation_query_bounds
              WHERE edge_id = ?1 AND attempt_id = ?2",
         )?
         .query_row(params![edge, attempt_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?;
-    let Some((first_ts, last_ts, transition_only, not_kept)) = found else {
+    let Some((first_ts, last_ts, bounds_counts)) = found else {
         return Ok(());
     };
+    let window_counts: String = tx
+        .prepare_cached(
+            "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .query_row(params![edge, attempt_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+    let add: BTreeMap<String, (i64, i64)> = serde_json::from_str(&bounds_counts).unwrap_or_default();
+    let (counts, transition_only, not_kept) = merge_transition_counts(&window_counts, &add);
     tx.prepare_cached("DELETE FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2")?
         .execute(params![edge, attempt_id])?;
     tx.prepare_cached(
@@ -546,8 +587,9 @@ fn consume_pending_query_bounds_in(
          SET first_query_at = min(coalesce(first_query_at, ?3), ?3),
              last_query_at = max(coalesce(last_query_at, ?4), ?4),
              scan_hour = NULL,
-             transition_only_count = transition_only_count + ?5,
-             transition_only_not_kept = transition_only_not_kept + ?6
+             transition_counts_json = ?5,
+             transition_only_count = ?6,
+             transition_only_not_kept = ?7
          WHERE edge_id = ?1 AND attempt_id = ?2",
     )?
     .execute(params![
@@ -555,6 +597,7 @@ fn consume_pending_query_bounds_in(
         attempt_id,
         first_ts,
         last_ts,
+        counts,
         transition_only,
         not_kept
     ])?;
@@ -745,7 +788,8 @@ fn reset_window_scan_in(tx: &Transaction<'_>, edge: &str, attempt_id: &str) -> r
              false_block_count = 0,
              false_allow_count = 0,
              mixed_state = 0,
-             mixed_state_revisions_json = '[]'
+             mixed_state_revisions_json = '[]',
+             transition_drop_json = NULL
          WHERE edge_id = ?1 AND attempt_id = ?2",
         params![edge, attempt_id],
     )?;
@@ -2398,14 +2442,15 @@ async fn check_window_records(
 }
 
 /// True when no later event can reset `w`'s scan, so the transition-only rows it checked are
-/// never needed again: its start was seen, and its previous and target revisions are known (a
-/// `start_from_disk` window has no target). An event that fills in a missing endpoint, or that
-/// changes the kind, resets the scan and replays every record from the start
-/// ([`reset_window_scan_in`]), so a window short of these keeps its rows until retention.
+/// never needed again: its start was seen and its previous and target revisions are known. An
+/// event that fills in a missing endpoint, or that changes the kind, resets the scan and replays
+/// every record from the start ([`reset_window_scan_in`]), so a window short of these keeps its
+/// rows until retention: a `start_from_disk` window too, which has no target.
 fn window_is_final(w: &WindowRow) -> bool {
     w.start_seen
         && w.prev_object_id.is_some()
-        && (w.target_object_id.is_some() || w.kind == KIND_START_FROM_DISK)
+        && w.target_object_id.is_some()
+        && w.kind != KIND_START_FROM_DISK
 }
 
 /// Most windows whose transition-only rows one call deletes.
@@ -2413,7 +2458,8 @@ const DROP_WINDOWS: i64 = 32;
 
 /// Deletes the transition-only rows (decision record 0043) checked windows recorded to delete
 /// (`transition_drop_json`: per partition, up to the rowid the replay evaluated), for `only` or for
-/// up to [`DROP_WINDOWS`] windows, and clears the record once every partition is done. A row a late
+/// up to [`DROP_WINDOWS`] windows picked at random (so windows whose deletes keep failing can't
+/// hold back the others), and clears the record once every partition is done. A row a late
 /// record added past the cursor stays for the re-check it dirtied; a partition retention already
 /// deleted holds none. On a failure the record stays and the next turn tries again; nothing else
 /// reads the rows meanwhile. Each delete runs on the log writer, ordered with a config restore's
@@ -2429,6 +2475,7 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
                 "SELECT edge_id, attempt_id, transition_drop_json FROM activation_windows
                  WHERE transition_drop_json IS NOT NULL
                    AND (?1 IS NULL OR (edge_id = ?1 AND attempt_id = ?2))
+                 ORDER BY random()
                  LIMIT ?3",
             )?;
             let (e, a) = only.unzip();

@@ -1286,6 +1286,13 @@ async fn missing_revision_marks_window_unavailable_without_false_alert() {
     assert!(alerts_of_kind(&s, "transition_false_allow").await.is_empty());
 }
 
+/// A second into a recent partition hour: the few milliseconds of records a test posts from it
+/// stay in that hour's partition, which `part_rows` reads.
+fn in_one_hour() -> Timestamp {
+    let back = Timestamp::now() - jiff::SignedDuration::from_secs(120);
+    picket_core::logs::partition::hour_start(&back) + jiff::SignedDuration::from_secs(1)
+}
+
 /// A `transition` record: a query only the transition replay takes (decision record 0043).
 #[expect(clippy::too_many_arguments, reason = "test query record builder")]
 fn t_only(
@@ -1345,7 +1352,7 @@ fn window_events(boot: &str, start: u64, end: u64, t0: Timestamp, aid: &str, o: 
 async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
     let s = Setup::new(None).await;
     let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let t0 = in_one_hour();
     let aid = "3333333333333333";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
     let [start, end] = window_events("boot-1", 30, 33, t0, aid, &obj_o, &obj_t);
@@ -1420,7 +1427,7 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
 async fn blocked_and_problems_profile_replays_its_unlogged_allows() {
     let s = Setup::new(None).await;
     let (obj_o, obj_t) = two_revisions(&s, "p-bap", "blocked_and_problems").await;
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let t0 = in_one_hour();
     let aid = "bbbbbbbbbbbbbbbb";
     let [start, end] = window_events("boot-1", 10, 13, t0, aid, &obj_o, &obj_t);
     s.post(vec![
@@ -1454,7 +1461,7 @@ async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
     let s = Setup::new(None).await;
     s.c.state.logs.set_transition_only_cap(2);
     let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let t0 = in_one_hour();
     let aid = "4444444444444444";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
     let [start, end] = window_events("boot-1", 40, 45, t0, aid, &obj_o, &obj_t);
@@ -1502,7 +1509,7 @@ async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
 async fn a_window_whose_start_is_late_keeps_its_records_until_final() {
     let s = Setup::new(None).await;
     let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let t0 = in_one_hour();
     let aid = "5555555555555555";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
     s.post(vec![
@@ -1533,7 +1540,7 @@ async fn a_window_whose_start_is_late_keeps_its_records_until_final() {
 async fn a_pending_drop_is_retried_on_a_later_turn() {
     let s = Setup::new(None).await;
     let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let t0 = in_one_hour();
     let aid = "6666666666666666";
     let [start, end] = window_events("boot-1", 60, 62, t0, aid, &obj_o, &obj_t);
     s.post(vec![
@@ -1612,7 +1619,7 @@ async fn a_batch_stored_record_by_record_counts_its_transition_only_records_once
         })
         .await
         .unwrap();
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let t0 = in_one_hour();
     let aid = "7777777777777777";
     let [start, end] = window_events("boot-1", 70, 78, t0, aid, &obj_o, &obj_t);
     s.post(vec![
@@ -1629,6 +1636,61 @@ async fn a_batch_stored_record_by_record_counts_its_transition_only_records_once
     let w = window_row(&s, aid).await;
     assert_eq!(w["transition_only"], 2, "{w}");
     assert_eq!(w["status"], "checked", "{w}");
+    assert_eq!(w["false_allows"], 1, "{w}");
+}
+
+/// #32: a window's transition-only counts are the partitions' own totals, so counts core.db
+/// failed to record (the partition write done, the batch acked or sent again) come back with the
+/// next write for the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
+    let s = Setup::new(None).await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let t0 = in_one_hour();
+    let aid = "8888888888888888";
+    let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
+    let refuse = |on: bool| {
+        let sql = if on {
+            format!(
+                "CREATE TRIGGER refuse_bounds BEFORE INSERT ON activation_query_bounds WHEN NEW.attempt_id = '{aid}'
+                 BEGIN SELECT RAISE(ABORT, 'core.db refuses the counts'); END;"
+            )
+        } else {
+            "DROP TRIGGER refuse_bounds".to_string()
+        };
+        let db = s.c.state.db.clone();
+        async move {
+            db.write(move |c| {
+                c.execute_batch(&sql)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap()
+        }
+    };
+    refuse(true).await;
+    s.post(vec![
+        t_only(&s, "boot-1", 81, ms(1), "p-none", "ads.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 82, ms(2), "p-none", "fine.example", "allow", Value::Null, aid),
+    ])
+    .await;
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 2);
+    let bounds: i64 = s
+        .scalar_core(&format!("SELECT count(*) FROM activation_query_bounds WHERE attempt_id = '{aid}'"))
+        .await;
+    assert_eq!(bounds, 0, "core.db recorded nothing");
+    refuse(false).await;
+    let [start, end] = window_events("boot-1", 80, 84, t0, aid, &obj_o, &obj_t);
+    s.post(vec![
+        start,
+        t_only(&s, "boot-1", 83, ms(3), "p-none", "more.example", "allow", Value::Null, aid),
+        end,
+    ])
+    .await;
+    s.drain().await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["transition_only"], 3, "the partition's totals: {w}");
+    assert_eq!(w["checked_count"], 3, "{w}");
     assert_eq!(w["false_allows"], 1, "{w}");
 }
 

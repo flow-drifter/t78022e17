@@ -49,35 +49,43 @@ it only for the check.
 - **Ingest.** A transition-only record dirties its window like any record of the attempt and goes
   nowhere else: no lookups, no `log_records` or `queries_by_transport`, no analysis wake.
 - **Deletion.** Rows go once their window is checked and final: closed, its start seen and its
-  previous and target revisions known (a `start_from_disk` window has no target). Short of that, a
-  later event can fill in an endpoint and reset the scan, which replays every record from the
-  start, so the rows stay. The deletion is recorded in the transaction that marks the window
+  previous and target revisions known (so never a `start_from_disk` window, which has no target).
+  Short of that, a later event can fill in an endpoint or change the kind and reset the scan, which
+  replays every record from the start, so the rows stay; a reset also cancels a deletion still
+  pending. The deletion is recorded in the transaction that marks the window
   checked (`activation_windows.transition_drop_json`, the cursor's `+t` entries), done on the log
   writer, and cleared once every partition is done; a failure or a restart leaves it for the next
-  turn. It skips once a config restore has begun or committed since (the restore deletes the
+  turn, windows picked at random so ones whose deletes keep failing can't hold back the others. It
+  skips once a config restore has begun or committed since (the restore deletes the
   windows and the partitions). Only rows up to the cursor go: a late record past it re-opens the
   window and goes in turn. A leftover reclassification after the delete (a late predecessor naming
   a leftover revision, which only updates `mixed_state`) re-reads only the kept records. Rows of a
-  window that never becomes checked and final (open,
-  `unavailable`, its start never seen, an edge's first attempt with no previous revision) go with
-  their partition under `query_logs` retention.
+  window that never becomes checked and final (open, `unavailable`, its start never seen,
+  `start_from_disk`, an edge's first attempt with no previous revision) go with their partition
+  under `query_logs` retention.
 - **Bound.** A window keeps at most 100,000 transition-only records
   (`MAX_TRANSITION_ONLY_PER_WINDOW`; an attempt normally lasts seconds, so this is about a day of
   a busy home network). Ingest reads how many the window kept (`transition_only_count`, or
   `activation_query_bounds` before the window exists; an edge's batches are stored one at a time)
   and gives the writer the room left per attempt. The writer recognises a duplicate first, so a
-  batch sent again takes no room. Past the room it keeps only the record's key, so the record is
-  counted once, as not kept (`transition_only_not_kept`, also for a partition without the table).
-  The alert details report `not_kept` apart from `checked`, `determined` and `indeterminate`, which
-  count what was replayed, and the title says "N not kept"; core logs a warning for each batch
-  with records not kept. The count of kept records is added after the partition commit: when
-  core.db then fails and the edge sends the batch again, those records are duplicates and are
-  never counted, so a window can keep one such batch more than the bound.
+  batch sent again takes no room. Past the room it keeps only the record's key, marked not kept.
+  The counts come from those keys: after each write the writer reads the partition's totals for
+  the attempt, kept and not kept, and the window keeps them per partition hour
+  (`transition_counts_json`, merged by the larger value, summed into `transition_only_count` and
+  `transition_only_not_kept`). Being totals, not increments, they count each record once even when
+  core.db fails after the partition commit and the edge sends the batch again. A partition
+  without the table records no keys: its records count as not kept, at least once. The alert
+  details report `not_kept` apart from `checked`, `determined` and `indeterminate`, which count
+  what was replayed, and the title says "N not kept"; core logs a warning for each write with
+  records not kept.
 - **Flags.** `allow_coverage_zero`, `allow_coverage_zero_profiles` and `logging_off_profiles` are
   gone from `activation_windows` (core.db schema 24), the alert details and the UI, with the "no
   allow-side coverage" wording.
 - **Help.** The field's help ends: "Checks always receive what they need, including every query
-  during a rule update. Anything the log doesn't keep is dropped once checked." The
+  during a rule update. Anything the log doesn't keep is dropped once checked, at the latest with
+  the query log retention, except the copies an alert keeps as evidence until the alert is
+  deleted." The alert kinds say the replay checks up to 100,000 of a window's queries the log
+  doesn't keep, and counts the rest as not kept. The
   `blocked_and_problems` and `none` choices say what crosses during an update (below).
 
 ## Consequences

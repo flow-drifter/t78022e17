@@ -588,40 +588,38 @@ impl Ingest {
                     *batch.dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
                 }
                 // Each row dirties its window, a duplicate too (a retry after a failed core.db
-                // write); only the rows kept now take room.
-                let rows_of = |ix: &[usize]| ix.iter().filter_map(|&i| of_row.get(i)).collect::<Vec<_>>();
-                for (aid, ts) in rows_of(&out.stored)
-                    .into_iter()
-                    .filter_map(|(a, t)| Some((a.as_ref()?, t)))
+                // write); only the rows kept now take room. The window's counts are the
+                // partition's exact totals for the hour, so a batch sent again counts once.
+                let hour_key = super::partition::hour_key(&hour);
+                for &i in out
+                    .stored
+                    .iter()
+                    .chain(&out.not_kept)
+                    .chain(&out.duplicate_indices)
                 {
-                    if let Some(n) = room.get_mut(aid) {
+                    if let Some((Some(aid), ts)) = of_row.get(i) {
+                        stored_attempts.entry(aid.clone()).or_default().note(ts);
+                    }
+                }
+                for &i in &out.stored {
+                    if let Some((Some(aid), _)) = of_row.get(i)
+                        && let Some(n) = room.get_mut(aid)
+                    {
                         *n = n.saturating_sub(1);
                     }
-                    let a = stored_attempts.entry(aid.clone()).or_default();
-                    a.note(ts);
-                    a.transition_only += 1;
                 }
-                for (aid, ts) in rows_of(&out.not_kept)
-                    .into_iter()
-                    .filter_map(|(a, t)| Some((a.as_ref()?, t)))
-                {
-                    let a = stored_attempts.entry(aid.clone()).or_default();
-                    a.note(ts);
-                    a.not_kept += 1;
+                for (aid, counts) in out.totals {
+                    stored_attempts
+                        .entry(aid)
+                        .or_default()
+                        .hours
+                        .insert(hour_key.clone(), counts);
                 }
-                for (aid, ts) in rows_of(&out.duplicate_indices)
-                    .into_iter()
-                    .filter_map(|(a, t)| Some((a.as_ref()?, t)))
-                {
-                    stored_attempts.entry(aid.clone()).or_default().note(ts);
-                }
-            }
-            for (aid, a) in &stored_attempts {
-                if a.not_kept > 0 {
+                if !out.not_kept.is_empty() {
                     tracing::warn!(
                         edge,
-                        attempt = %aid,
-                        not_kept = a.not_kept,
+                        hour = %hour_key,
+                        not_kept = out.not_kept.len(),
                         "transition replay: records of an activation window not kept (past its bound, or an older partition); counted on the window"
                     );
                 }
@@ -1708,6 +1706,13 @@ fn allow_rows(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<i64> {
 /// Effects of a whole batch's records, after them in the same transaction: `edge_fw_repairs`
 /// (more than 10 `rules_repaired` in the last hour) and activation-window transitions (#153 §4).
 fn batch_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> rusqlite::Result<()> {
+    window_effects_in(tx, ctx, fx)?;
+    repair_effects_in(tx, ctx, fx)
+}
+
+/// The batch's activation-window effects: older boots' windows closed, and its queries' windows
+/// dirtied with their bounds and transition-only counts (decision record 0043).
+fn window_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> rusqlite::Result<()> {
     if !ctx.batch_boots.is_empty()
         && super::transition_check::close_older_boots_from_batch_in(tx, &ctx.edge, &ctx.batch_boots)? > 0
     {
@@ -1718,6 +1723,11 @@ fn batch_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> 
     {
         fx.windows_changed = true;
     }
+    Ok(())
+}
+
+/// `edge_fw_repairs`, when the records stored repairs.
+fn repair_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> rusqlite::Result<()> {
     if fx.repairs == 0 {
         return Ok(());
     }
@@ -1737,9 +1747,9 @@ fn batch_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> 
 
 /// Stores the non-query records of a batch in one transaction with their alert effects; a
 /// failure that isn't the system's is retried record by record (core.md §6), each record with
-/// its own effects, and the batch's own effects ([`batch_effects_in`]) once after them: they add
-/// the batch's transition-only counts to its windows (decision record 0043), so once only. Runs
-/// on the writer: the alert cache and the edge's live update record follow each commit.
+/// its own effects (its repairs included), and the batch's window effects ([`window_effects_in`])
+/// once after them. Runs on the writer: the alert cache and the edge's live update record follow
+/// each commit.
 fn store_others(
     c: &mut rusqlite::Connection,
     ctx: &OthersCtx,
@@ -1785,6 +1795,7 @@ fn store_others(
                         Stored::OverShare => f.failed += 1,
                         Stored::Old => {}
                     }
+                    repair_effects_in(&tx, ctx, &mut f)?;
                     tx.commit()?;
                     Ok(Some(f))
                 })();
@@ -1798,21 +1809,16 @@ fn store_others(
                     Err(_) => fx.failed += 1,
                 }
             }
-            // The batch's own effects, once, after the records (whose events open the windows
-            // its queries dirty).
+            // The batch's window effects, once, after the records (whose events open the windows
+            // its queries dirty); each record's repairs went with it.
             let last = (|| -> rusqlite::Result<Option<Effects>> {
                 let tx = c.transaction()?;
                 if !crate::edges::status::key_holds(&tx, &ctx.edge, &ctx.key)? {
                     return Ok(None);
                 }
-                let mut f = Effects {
-                    repairs: fx.repairs,
-                    ..Default::default()
-                };
-                batch_effects_in(&tx, ctx, &mut f)?;
+                let mut f = Effects::default();
+                window_effects_in(&tx, ctx, &mut f)?;
                 tx.commit()?;
-                // Counted with the records already.
-                f.repairs = 0;
                 Ok(Some(f))
             })();
             match last {
@@ -1824,7 +1830,7 @@ fn store_others(
                 Err(e) if super::writer::is_system_error(&e) => return Err(e.into()),
                 // Not the records' fault, and the records are stored: a retry would fail the same.
                 Err(e) => {
-                    tracing::warn!(edge = %ctx.edge, error = %e, "a log batch's window and repair effects failed")
+                    tracing::warn!(edge = %ctx.edge, error = %e, "a log batch's window effects failed")
                 }
             }
             fx

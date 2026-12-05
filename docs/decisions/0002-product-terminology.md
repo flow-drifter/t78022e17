@@ -132,7 +132,8 @@ a lookup provider marks bad take the queries they need under every choice (decis
 #21), and the check of a rule update takes every query served during it (decision record 0043,
 #32). Checks are processing, not logging. The field's help says so: "Checks always receive what
 they need, including every query during a rule update. Anything the log doesn't keep is dropped
-once checked."
+once checked, at the latest with the query log retention, except the copies an alert keeps as
+evidence until the alert is deleted."
 
 | Choice | Label | Stated consequences |
 |---|---|---|
