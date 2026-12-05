@@ -33,7 +33,7 @@ jobs:
   # are checked out.
   workspaces:
     name: Fuzz workspaces
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim  # a sparse checkout, one script and jq
     timeout-minutes: 5
     outputs:
       list: ${{ steps.list.outputs.list }}
