@@ -630,6 +630,37 @@ async fn invalid_backups_are_refused_and_change_nothing() {
     }
 }
 
+/// Decision record 0240 step 5: until a start confirms the install it runs, neither the UI's
+/// changes nor what an edge sends are taken (a rollback would undo them); both are told to try
+/// again, and are taken once it is confirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_taken_until_the_install_is_confirmed() {
+    let srv = server().await;
+    let (a, edge) = populated(&srv).await;
+    let line = common::edge::query("b-held", 1, &common::logs::ts(jiff::Timestamp::now()), "held.example", None);
+    a.state.recovery.set_confirmed_for_tests(false);
+    let r = ui(&a, Method::PUT, "/secrets/held")
+        .json(&json!({"value": "v"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "starting", "{e}");
+    let r = edge.post_logs_once(std::slice::from_ref(&line)).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.headers().contains_key("retry-after"));
+    a.state.recovery.set_confirmed_for_tests(true);
+    let r = ui(&a, Method::PUT, "/secrets/held")
+        .json(&json!({"value": "v"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let r = edge.post_logs(&[line]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
 /// README §2 Bounded: one upload at a time, within the archive's bound, with room on the disk,
 /// in the media types it takes; one backup download at a time.
 #[tokio::test(flavor = "multi_thread")]

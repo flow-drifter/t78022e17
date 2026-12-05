@@ -293,6 +293,13 @@ impl Lookups {
         }
     }
 
+    /// Tests: holds off every reload while the guard lives (a test writing to core.db behind
+    /// the runtime's back).
+    #[doc(hidden)]
+    pub async fn hold_reloads(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reload_lock.lock().await
+    }
+
     /// Reloads the model and reconciles the clients with it: new providers get a client, changed
     /// ones are updated in place (keeping breaker, pause and token bucket; a new config gets new
     /// connections, providers.md §4), deleted ones are dropped; core's current connection options

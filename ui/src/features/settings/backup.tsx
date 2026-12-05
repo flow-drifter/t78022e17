@@ -157,7 +157,11 @@ export function phaseText(op: RecoveryOperation, restarting: boolean): string {
     case "completed":
       return "This instance was recovered from the backup.";
     case "failed":
-      return "The recovered instance didn't start, so core went back to the state it had before. What it installed is kept on the server for 7 days (recovery/failed/), then removed.";
+      // Installed, then rolled back: what it installed went to recovery/failed/. Not installed:
+      // the instance stays (or went back to) what it was.
+      return op.installed_at
+        ? "The recovered instance didn't start, so core went back to the state it had before. What it installed stays on the server (recovery/failed/) for at least 7 days; a start after that tries to remove it."
+        : "Core couldn't install the backup, so this instance is as it was.";
     default:
       return "Core is installing the backup.";
   }
@@ -168,13 +172,14 @@ export function phaseText(op: RecoveryOperation, restarting: boolean): string {
 const LOST_FOLLOW_MS = 30_000;
 
 /**
- * Whether `v` shows an operation under way, or not yet the end of the one this page sent, or a
- * send whose answer was lost (at `lostAt`) is recent: core may have taken it.
+ * Whether `v` (read at `readAt`) shows an operation under way, or not yet the end of the one this
+ * page sent, or a send whose answer was lost (at `lostAt`) is recent or not followed by a read
+ * yet: core may have taken it.
  */
-function following(v: RecoveryView | undefined, sentId: string | null, lostAt: number | null): boolean {
+function following(v: RecoveryView | undefined, readAt: number, sentId: string | null, lostAt: number | null): boolean {
   const current = v?.current ?? null;
   if (current !== null && UNDER_WAY.has(current.phase)) return true;
-  if (lostAt !== null && Date.now() - lostAt < LOST_FOLLOW_MS) return true;
+  if (lostAt !== null && (readAt <= lostAt || Date.now() - lostAt < LOST_FOLLOW_MS)) return true;
   if (sentId === null) return false;
   const ops = [...(current ? [current] : []), ...(v?.recent ?? [])];
   return !ops.some((o) => o.id === sentId && !UNDER_WAY.has(o.phase));
@@ -193,8 +198,11 @@ function useRecovery(sentId: string | null, lostAt: number | null) {
   return useQuery({
     queryKey: qk.recovery,
     queryFn: ({ signal }) => request<RecoveryView>("GET", "/instance/recovery", { signal }),
-    refetchInterval: (q) => (following(q.state.data, sentId, lostAt) ? 1000 : false),
-    retry: (n, e) => (following(qc.getQueryData<RecoveryView>(qk.recovery), sentId, lostAt) ? transient(e) : n < 1),
+    refetchInterval: (q) => (following(q.state.data, q.state.dataUpdatedAt, sentId, lostAt) ? 1000 : false),
+    retry: (n, e) => {
+      const q = qc.getQueryState<RecoveryView>(qk.recovery);
+      return following(q?.data, q?.dataUpdatedAt ?? 0, sentId, lostAt) ? transient(e) : n < 1;
+    },
     retryDelay: 2000,
   });
 }
@@ -227,7 +235,8 @@ function OperationLine({ op, restarting }: Readonly<{ op: RecoveryOperation; res
       )}
       {op.phase === "completed" && op.previous_kept_until && (
         <p className="text-small text-muted-foreground">
-          The state it replaced is kept on the server until {formatTime(op.previous_kept_until)}, unless another recovery replaces it first.
+          The state it replaced is kept on the server until at least {formatTime(op.previous_kept_until)} (a start after that tries to remove it), unless
+          another recovery replaces it first.
         </p>
       )}
     </li>
@@ -327,7 +336,7 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
             <SafeText>{`Core's answer was lost (${refusal(recover.error)}): it may have taken the backup. Its operations below say so once core answers.`}</SafeText>
           </p>
         )}
-        {status.isError && data === undefined && <ErrorState error={status.error} onRetry={() => void status.refetch()} />}
+        {status.isError && <ErrorState error={status.error} onRetry={() => void status.refetch()} />}
         {data && (current || data.recent.length > 0) && (
           <ol className="space-y-3 border-t pt-3 text-body" aria-live="polite">
             {current && <OperationLine op={current} restarting={restarting} />}

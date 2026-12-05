@@ -75,6 +75,8 @@ async fn lookup_provider_status_follows_core_db_at_once() {
     // Written to core.db without a publish: the runtime never sees it, the status does.
     let want = flushed["cache_generation"].as_str().unwrap_or_default().to_string();
     runtime_loaded(&c, |m| m.lookup_providers.get("p1").is_some_and(|p| p.cache_generation == want)).await;
+    // No reload runs until the checks below are done: one still pending would read the write.
+    let held = c.state.lookups.hold_reloads().await;
     c.state
         .db
         .write(|db| {
@@ -100,6 +102,7 @@ async fn lookup_provider_status_follows_core_db_at_once() {
     let (_, s) = get(&c, "/lookup-providers/p1/status").await;
     assert_eq!(s["cache_generation"], "00000000000000bb");
     let (st, _) = get(&c, "/lookup-providers/nope/status").await;
+    drop(held);
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
@@ -154,6 +157,7 @@ async fn test_now_tests_the_committed_config() {
         assert_eq!(body["result"], "pass", "{body}");
     }
     runtime_loaded(&c, |m| m.lookup_providers.contains_key("t4")).await;
+    let held = c.state.lookups.hold_reloads().await;
     c.state
         .db
         .write(|db| {
@@ -175,6 +179,7 @@ async fn test_now_tests_the_committed_config() {
     let body: Value = r.json().await.unwrap();
     assert_eq!(st, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["message"], "provider is being reloaded", "{body}");
+    drop(held);
     let r = ui(&c, Method::POST, "/lookup-providers/nope/test")
         .json(&json!({}))
         .send()

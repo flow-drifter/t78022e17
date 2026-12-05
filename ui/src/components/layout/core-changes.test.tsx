@@ -134,6 +134,36 @@ describe("a dataset another than the one the page read (an instance recovery)", 
     expect(screen.queryByText("core's identity can't be read now")).toBeNull();
   });
 
+  it("reads again what it read before core's identity answered, and takes input once that is read", async () => {
+    const user = userEvent.setup();
+    let fail = true;
+    let release: (() => void) | null = null;
+    const { calls, fixtures } = mockApi([
+      {
+        method: "GET",
+        path: "/identity",
+        body: () => (fail ? reply(503, { error: { code: "unavailable", message: "core's identity can't be read now" } }) : fixtures["/identity"]),
+      },
+      {
+        method: "GET",
+        path: "/secrets",
+        // Once the identity answers, the read of the secrets is held until the test lets it go.
+        body: () => (fail ? fixtures["/secrets"] : new Promise((r) => (release = () => r(fixtures["/secrets"])))),
+      },
+    ]);
+    renderApp("/secrets");
+    expect(await screen.findByText("core's identity can't be read now", undefined, T)).toBeInTheDocument();
+    await waitFor(() => expect(gets(calls, "/secrets").length).toBeGreaterThan(0), T);
+    const before = gets(calls, "/secrets").length;
+    fail = false;
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    // The secrets read before are read again, and the page waits for them.
+    await waitFor(() => expect(gets(calls, "/secrets").length).toBeGreaterThan(before), T);
+    expect(document.getElementById("main")).toHaveAttribute("inert");
+    act(() => release?.());
+    await waitFor(() => expect(document.getElementById("main")).not.toHaveAttribute("inert"), T);
+  });
+
   it("a page's changes carry the dataset it loaded with, not a later one", () => {
     expect(notePageDataset(undefined)).toBeNull();
     expect(notePageDataset("d-aaaaaaaaaaaaaaaa")).toBe("d-aaaaaaaaaaaaaaaa");

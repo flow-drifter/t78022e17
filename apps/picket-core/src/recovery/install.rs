@@ -63,6 +63,11 @@ pub const EDGE_TABLES: &[&str] = &[
 /// step this module didn't run could have put it there.
 fn move_items(from: &Path, to: &Path) -> Result<()> {
     ensure_private_dir(to)?;
+    // Its name and its parents' too (`recovery/previous/<op>`, `recovery/failed/<op>`), also when
+    // an interrupted step had made them: the step recorded next depends on them.
+    for p in to.ancestors().skip(1).take(3) {
+        crate::util::fsync_dir(p)?;
+    }
     for item in ITEMS {
         let a = from.join(item);
         if !exists(&a)? {

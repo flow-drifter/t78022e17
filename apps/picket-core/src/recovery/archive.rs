@@ -61,6 +61,8 @@ pub struct Limits {
 
 /// `manifest.json` past this is refused.
 pub const MAX_MANIFEST: u64 = 1024 * 1024;
+/// The room the validation's index takes per file ([`read_entries`]).
+pub const INDEX_BYTES_PER_FILE: u64 = 2048;
 /// A listed file other than `core.db` (the marker, a key, a certificate, `secrets.key`).
 pub const MAX_LISTED: u64 = 1024 * 1024;
 
@@ -410,6 +412,64 @@ impl<W: Write> Write for Drain<W> {
     }
 }
 
+/// A file of a backup being written, as a recovery bounds it ([`within_limits`]).
+#[derive(Clone, Debug)]
+pub struct Sized {
+    /// Under `data/`.
+    pub rel: String,
+    pub size: u64,
+    /// A feed file's gzip form: its text's size, which a recovery counts instead.
+    pub text: Option<u64>,
+}
+
+impl Sized {
+    pub fn plain(rel: &str, size: u64) -> Self {
+        Self {
+            rel: rel.to_string(),
+            size,
+            text: None,
+        }
+    }
+}
+
+/// Refuses files a recovery would refuse by `limits` ([`read_entries`]): too many, one past an
+/// entry's bound (a gzip form's text too), a listed file other than `core.db` past
+/// [`MAX_LISTED`], or more in all than [`Limits::unpacked`], counted as a recovery counts them.
+pub fn within_limits(files: &[Sized], limits: &Limits) -> Result<()> {
+    if files.len() as u64 >= limits.entries {
+        anyhow::bail!(
+            "the instance holds {} files; a backup holds at most {}",
+            files.len(),
+            limits.entries.saturating_sub(1)
+        );
+    }
+    let mut stored = 0u64;
+    let mut logical = 0u64;
+    for f in files {
+        let unpacked = f.text.unwrap_or(f.size);
+        if f.size.max(unpacked) > limits.entry {
+            anyhow::bail!(
+                "{} is larger than the {} MiB a backup's file may be",
+                f.rel,
+                limits.entry >> 20
+            );
+        }
+        if classify(&f.rel) == Some(Kind::Listed) && f.rel != "core.db" && f.size > MAX_LISTED {
+            anyhow::bail!("{} is larger than a marker, key or certificate may be", f.rel);
+        }
+        stored = stored.saturating_add(f.size);
+        logical = logical.saturating_add(unpacked);
+    }
+    if stored.max(logical) > limits.unpacked {
+        anyhow::bail!(
+            "the instance unpacks to {} MiB; a backup recovers at most {} MiB",
+            stored.max(logical) >> 20,
+            limits.unpacked >> 20
+        );
+    }
+    Ok(())
+}
+
 /// Writes the archive of `manifest` and `sources` to `out` as one zstd frame; the compressed
 /// bytes written. Fails, having written part of an archive, when a source can't be read whole
 /// at its recorded size or `out` fails: the caller discards what was written.
@@ -647,8 +707,12 @@ fn read_entries<D: Read>(
         let Some(m) = manifest.as_ref() else {
             let m = read_manifest(ar, &name, size, limits)?;
             // Room for everything it says it holds, before any of it is written, and for the
-            // validation's index of the files (`candidate`: at most 512 bytes each).
-            room(m.bytes.saturating_add(m.entries.saturating_mul(512)))?;
+            // validation's index of the files (`candidate`: a row and its index entries, with a
+            // path of at most 128 bytes, take well under 2 KiB).
+            room(
+                m.bytes
+                    .saturating_add(m.entries.saturating_mul(INDEX_BYTES_PER_FILE)),
+            )?;
             // Past the manifest, the stream unpacks to what it says, with tar's own blocks.
             let c = &mut *ar.inner;
             c.cap = c.cap.min(
@@ -1333,6 +1397,56 @@ mod tests {
         assert!(format!("{e:#}").contains("not the 5"), "{e:#}");
     }
 
+    /// A backup is written only within what a recovery takes, at each bound's edge.
+    #[test]
+    fn a_backup_is_written_within_what_a_recovery_takes() {
+        let l = Limits {
+            entries: 4,
+            entry: 100,
+            unpacked: 250,
+            ..Limits::default()
+        };
+        let b3 = "ab".repeat(32);
+        let gz = |text| Sized {
+            rel: format!("blobs/ab/{b3}.gz"),
+            size: 10,
+            text: Some(text),
+        };
+        let ok = [
+            Sized::plain("core.db", 100),
+            Sized::plain("secrets.key", 32),
+            gz(100),
+        ];
+        within_limits(&ok, &l).unwrap();
+        // One file too many (the manifest is an entry too).
+        let mut more = ok.to_vec();
+        more.push(Sized::plain("identity/core.crt", 1));
+        assert!(within_limits(&more, &l).is_err());
+        // A file, or a gzip form's text, past an entry's bound.
+        assert!(within_limits(&[Sized::plain("core.db", 101)], &l).is_err());
+        assert!(within_limits(&[gz(101)], &l).is_err());
+        // The whole, counted with the texts: 100 + 100 + 51 > 250, though stored it is 161.
+        assert!(
+            within_limits(
+                &[
+                    Sized::plain("core.db", 100),
+                    gz(100),
+                    Sized::plain("lanca/ca.crt", 51)
+                ],
+                &l
+            )
+            .is_err()
+        );
+        // A listed file other than core.db past its bound.
+        let big = Limits {
+            entry: MAX_LISTED * 2,
+            unpacked: MAX_LISTED * 4,
+            ..l
+        };
+        assert!(within_limits(&[Sized::plain("secrets.key", MAX_LISTED + 1)], &big).is_err());
+        within_limits(&[Sized::plain("core.db", MAX_LISTED + 1)], &big).unwrap();
+    }
+
     #[test]
     fn room_is_asked_before_anything_is_written() {
         let src = tempfile::tempdir().unwrap();
@@ -1351,7 +1465,10 @@ mod tests {
             &mut |_| Ok(()),
         );
         // Its 2 bytes, and room for the validation's index of its one file.
-        assert!(matches!(r, Err(Refusal::Disk(n)) if n == 2 + 512), "{r:?}");
+        assert!(
+            matches!(r, Err(Refusal::Disk(n)) if n == 2 + INDEX_BYTES_PER_FILE),
+            "{r:?}"
+        );
         assert!(!dest.join("data/core.db").exists());
     }
 }

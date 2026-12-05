@@ -197,7 +197,10 @@ describe("a recovery", () => {
 
   it("says each phase in words", () => {
     expect(phaseText(op({ phase: "accepted" }), false)).toMatch(/restarts in a moment/);
-    expect(phaseText(op({ phase: "failed" }), false)).toMatch(/went back to the state it had before/);
+    expect(phaseText(op({ phase: "failed", installed_at: "2026-11-24T12:00:05.000000Z" }), false)).toMatch(
+      /went back to the state it had before\. What it installed stays on the server \(recovery\/failed\/\) for at least 7 days/,
+    );
+    expect(phaseText(op({ phase: "failed" }), false)).toBe("Core couldn't install the backup, so this instance is as it was.");
     expect(phaseText(op({ phase: "completed" }), false)).toBe("This instance was recovered from the backup.");
   });
 });

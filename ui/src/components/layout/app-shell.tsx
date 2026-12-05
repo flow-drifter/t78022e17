@@ -229,6 +229,27 @@ function useCoreUpdate(version: string | undefined): { from: string; to: string 
  * with (api/http.ts), so core refuses them until it is reloaded: a draft made from the replaced
  * data stays in its form but can't overwrite what the recovery brought back.
  */
+/**
+ * Reads the page made before it knew its dataset, after core's identity failed, may be of another
+ * one (an instance recovery meanwhile, decision record 0240): once the dataset is known they are
+ * all read again, and the page takes input when that is done. True while they are read.
+ */
+function useReadAgainOnceKnown(known: boolean, identityFailed: boolean): boolean {
+  const qc = useQueryClient();
+  const failedBefore = React.useRef(false);
+  const [refreshing, setRefreshing] = React.useState(false);
+  React.useEffect(() => {
+    if (identityFailed && !known) failedBefore.current = true;
+  }, [identityFailed, known]);
+  React.useEffect(() => {
+    if (!known || !failedBefore.current) return;
+    failedBefore.current = false;
+    setRefreshing(true);
+    void qc.invalidateQueries().finally(() => setRefreshing(false));
+  }, [known, qc]);
+  return refreshing;
+}
+
 function useDatasetReplaced(dataset: string | undefined): { known: boolean; replaced: boolean } {
   const qc = useQueryClient();
   const loadedWith = notePageDataset(dataset);
@@ -248,6 +269,7 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
   const identity = useIdentity();
   const update = useCoreUpdate(identity.data?.version);
   const { known, replaced } = useDatasetReplaced(identity.data?.dataset);
+  const refreshing = useReadAgainOnceKnown(known, identity.isError);
   const attention = useAttention();
   return (
     <div className="flex min-h-screen">
@@ -332,7 +354,7 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
         )}
         {/* Out of reach until the page knows which dataset it reads (decision record 0240): every
             change carries that dataset, so no draft is made before it is known. */}
-        <main id="main" inert={!known} className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
+        <main id="main" inert={!known || refreshing} className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
           {children ?? <Outlet />}
         </main>
       </div>

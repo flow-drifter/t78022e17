@@ -148,14 +148,19 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             .context("snapshot core.db")?;
     }
     let (blob_files, mut links) = named_files(&db, &from.store_root)?;
-    // What the backup unpacks to, as a recovery counts it (`archive::read_entries`): each file
-    // at its size, a blob's gzip form at its text's (the row's `size`).
-    let mut logical: u64 = links.iter().map(|l| l.2).sum();
+    // Each file as a recovery bounds it (`archive::Sized`): a blob's gzip form also at its
+    // text's size (the row's `size`).
+    let mut sized: Vec<archive::Sized> = links.iter().map(|l| archive::Sized::plain(&l.0, l.2)).collect();
     // A blob is in the store as its plain file, a feed file's gzip form, or both (`blobs`
     // module docs): each form that is there goes, and one must be.
     for (b3, text) in blob_files {
         for form in blob_forms(&from.data_dir, &b3)? {
-            logical = logical.saturating_add(if form.0.ends_with(".gz") { text } else { form.2 });
+            let text = form.0.ends_with(".gz").then_some(text);
+            sized.push(archive::Sized {
+                rel: form.0.clone(),
+                size: form.2,
+                text,
+            });
             links.push(form);
         }
     }
@@ -210,15 +215,9 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             size,
         });
     }
-    logical = logical.saturating_add(files.iter().map(|f| f.size).sum::<u64>());
-    let limit = archive::Limits::default().unpacked;
-    if logical > limit {
-        return Err(anyhow!(
-            "the instance unpacks to {} MiB; a backup recovers at most {} MiB",
-            logical >> 20,
-            limit >> 20
-        ));
-    }
+    sized.extend(files.iter().map(|f| archive::Sized::plain(&f.path, f.size)));
+    // Never a backup this release would refuse to recover by its bounds.
+    archive::within_limits(&sized, &archive::Limits::default())?;
     let marker: crate::instance::Marker =
         serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?)
             .context("the marker is unreadable")?;

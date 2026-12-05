@@ -367,6 +367,23 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                         )]
                         let _ = remove_any(&candidate_dir(data_dir, &op.id));
                     }
+                    Err(e) if matches!(op.step, Some(Step::Park | Step::Place)) => {
+                        // The live state is (partly) parked and a step keeps failing: core goes
+                        // back to the parked state now rather than retry it at every start.
+                        tracing::error!(operation = %op.id, error = %format!("{e:#}"), "the backup can't be installed; going back to the state before it");
+                        op.error = Some(format!(
+                            "the backup can't be installed, so core went back to the state it had before: {e:#}"
+                        ));
+                        if op.step == Some(Step::Place) {
+                            // What was placed goes to `failed/`, then the parked state returns.
+                            op.set(Phase::Starting);
+                            op.step = None;
+                        } else {
+                            op.set(Phase::RollingBack);
+                            op.step = Some(Step::Unpark);
+                        }
+                        install::roll_back(data_dir, &mut op, &mut persist).map_err(fail)?;
+                    }
                     Err(e) => return Err(fail(e)),
                 }
             }
@@ -633,6 +650,12 @@ impl Runtime {
     /// The install is confirmed ([`confirm_start`]).
     pub(crate) fn set_confirmed(&self) {
         self.confirmed.store(true, Ordering::SeqCst);
+    }
+
+    /// Tests: a start whose install isn't confirmed yet (`false`), or confirmed.
+    #[doc(hidden)]
+    pub fn set_confirmed_for_tests(&self, confirmed: bool) {
+        self.confirmed.store(confirmed, Ordering::SeqCst);
     }
 
     pub fn begin_backup(&self) -> Option<Slot> {
@@ -963,6 +986,40 @@ mod tests {
         assert!(previous_dir(d.path(), &id).join("core.db").exists());
         let st = read_state(d.path()).unwrap();
         assert!(st.recent.iter().any(|o| o.id == id));
+    }
+
+    /// A step of the install that keeps failing once the live state is parked (here: a file the
+    /// candidate would replace is in the way) goes back to the parked state at once.
+    #[test]
+    fn a_placement_that_keeps_failing_goes_back_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let mut st = read_state(d.path()).unwrap();
+        let mut op = st.current.take().unwrap();
+        let mut n = 0;
+        // Stops once the state is parked and the placement is recorded as next.
+        let r = install::install(d.path(), &mut op, &mut |o| {
+            write_op(d.path(), o)?;
+            n += 1;
+            if n == 2 {
+                anyhow::bail!("stopped");
+            }
+            Ok(())
+        });
+        assert!(r.is_err());
+        fs::write(d.path().join("secrets.key"), b"in the way").unwrap();
+        let at = at_start(d.path()).unwrap();
+        assert!(at.unconfirmed.is_none());
+        assert_eq!(tag_of(d.path()), "old");
+        assert_eq!(file(d.path(), "feeds/x"), "old");
+        let st = read_state(d.path()).unwrap();
+        let op = &st.recent[0];
+        assert_eq!(op.id, id);
+        assert_eq!(op.phase, Phase::Failed, "{op:?}");
+        assert!(
+            op.error.as_deref().is_some_and(|e| e.contains("went back")),
+            "{op:?}"
+        );
     }
 
     #[test]

@@ -359,26 +359,36 @@ pub async fn post_recovery(
 /// Records a received upload as the operation under way and starts its validation; refused
 /// while another one is under way. The upload goes unless it was recorded.
 async fn record_upload(s: SharedState, op: Operation, mut guard: UploadGuard) -> Result<(), ApiError> {
+    /// How recording went.
+    enum Recorded {
+        /// Another operation is under way.
+        Busy,
+        /// Recorded, durably.
+        Yes,
+        /// `state.json` names it, but syncing its directories failed: it is validated (never
+        /// left without its upload), yet not answered as taken.
+        NotDurable(anyhow::Error),
+    }
     let _g = s.recovery.state_lock.lock().await;
     let dir = s.data_dir.clone();
     let rec = op.clone();
     let id = op.id.clone();
-    let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+    let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<Recorded> {
         let mut st = super::read_state(&dir)?;
         if st.current.as_ref().is_some_and(|c| !c.phase.is_final()) {
-            return Ok(false);
+            return Ok(Recorded::Busy);
         }
         st.settle();
         st.current = Some(rec);
         // The data directory too: the `recovery/` entry a first backup or upload created is
         // durable before the 202.
-        match super::write_state(&dir, &st).and_then(|()| crate::util::fsync_dir(&dir)) {
-            Ok(()) => Ok(true),
-            // A failure after `state.json` was renamed in leaves the operation recorded: it is
-            // validated, never left without its upload.
+        let sync = || crate::util::fsync_dir(&super::dir(&dir)).and_then(|()| crate::util::fsync_dir(&dir));
+        match super::write_state(&dir, &st).and_then(|()| sync()) {
+            Ok(()) => Ok(Recorded::Yes),
             Err(e) if super::read_state(&dir).is_ok_and(|now| now.current.is_some_and(|c| c.id == id)) => {
-                tracing::warn!(error = %format!("{e:#}"), "the upload's record may not be durable yet; validating it");
-                Ok(true)
+                // Renamed in: one more try at making it durable.
+                tracing::warn!(error = %format!("{e:#}"), "syncing the upload's record failed once");
+                Ok(sync().map_or_else(Recorded::NotDurable, |()| Recorded::Yes))
             }
             Err(e) => Err(e),
         }
@@ -386,17 +396,27 @@ async fn record_upload(s: SharedState, op: Operation, mut guard: UploadGuard) ->
     .await
     .map_err(|e| other(anyhow::anyhow!("{e}")))?
     .map_err(other)?;
-    if !recorded {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "recovery_running",
-            "a recovery started meanwhile; wait for it to end",
-        ));
-    }
+    let not_durable = match recorded {
+        Recorded::Busy => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "recovery_running",
+                "a recovery started meanwhile; wait for it to end",
+            ));
+        }
+        Recorded::Yes => None,
+        Recorded::NotDurable(e) => Some(e),
+    };
     guard.0 = None;
     tracing::info!(operation = %op.id, bytes = op.archive_bytes, "received a backup to recover from; validating it");
-    spawn_validation(s.clone(), op.id);
-    Ok(())
+    spawn_validation(s.clone(), op.id.clone());
+    match not_durable {
+        None => Ok(()),
+        Some(e) => Err(other(e.context(format!(
+            "operation {} is recorded and validated, but core couldn't make its record durable: GET instance/recovery follows it",
+            op.id
+        )))),
+    }
 }
 
 /// The operation under way, if any.
