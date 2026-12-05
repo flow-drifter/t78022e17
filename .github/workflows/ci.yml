@@ -587,7 +587,8 @@ jobs:
         run: >-
           cargo-nextest nextest run --profile ci --partition "$PARTITION"
           --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst"
-          --extract-to "$GITHUB_WORKSPACE" ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
+          --extract-to "$GITHUB_WORKSPACE" --workspace-remap "$GITHUB_WORKSPACE"
+          ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
 
   edge-arm64:
     name: ${{ needs.changes.outputs.oracle == 'true' && needs.changes.outputs.edge != 'true' && 'Go oracle parity (arm64)' || 'Build Edge tests (arm64)' }}
@@ -677,7 +678,7 @@ jobs:
         run: >-
           cargo-nextest nextest run --profile ci --partition "$PARTITION"
           --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE"
-          ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
+          --workspace-remap "$GITHUB_WORKSPACE" ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
 
       - name: Check waterfall allocations on arm64 (unoptimized CI timings)
         if: ${{ !cancelled() && matrix.shard == 1 && steps.fetch.outcome == 'success' }}
