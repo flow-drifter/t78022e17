@@ -883,8 +883,9 @@ impl<'a, A: Addr> RangeStage<'a, A> {
     /// Stages one IP delta: its deletes (each run's value read from the current state), then its
     /// upserts. `prev` / `expect` are the header's checksums. `charge` is given the staged bytes
     /// ([`RangeStage::staged_bytes`]) each time an op leaves the intervals at a new height for
-    /// this delta: the deletes can split the map into many intervals that the upserts then merge
-    /// into one, so the peak is mid-delta, not after it. An error from it stops the delta there.
+    /// this delta: the deletes can add or split many intervals that the upserts then merge into
+    /// one, and an op can split one interval before a later op merges others, so the peak can be
+    /// anywhere mid-delta. An error from it stops the delta there.
     pub fn apply<E: From<OverlayError>>(
         &mut self,
         ops: &[RangeOp],

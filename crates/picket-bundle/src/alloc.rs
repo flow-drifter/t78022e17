@@ -348,8 +348,8 @@ impl KeyLive {
 /// [`crate::overlay::RangeStage`] does; a delete inside a run leaves its two ends. After each
 /// delta the map holds as many runs as the table the edge builds there, so it also keeps the
 /// most runs after any delta: what a run's table is bounded by. It also keeps the most runs
-/// after any single op: a delta's deletes can split the map into many runs that its upserts
-/// then merge into one, and the edge's staged intervals hold that peak mid-delta, so they are
+/// after any single op: a delta's deletes can add or split many runs that its upserts then
+/// merge into one, and the edge's staged intervals hold that peak mid-delta, so they are
 /// bounded by it (a run starting later in the chain stages a subset of these intervals). And,
 /// as [`KeyLive`] does, each delta's file size and listed decompressed size, and the largest
 /// decoded ops of one.
