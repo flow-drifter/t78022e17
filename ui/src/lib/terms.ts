@@ -90,7 +90,8 @@ export const LOOKUP_TIMING = {
 
 /**
  * Which of a profile's queries core keeps as records (`ProfileDef.query_log`): what the query log and everything
- * that reads it can see. Lookups check the queries they need under every choice (decision record 0042).
+ * that reads it can see. Checks get the queries they need under every choice: lookups (decision record 0042) and
+ * the check of each rule update, which takes every query served during the update (decision record 0043).
  */
 export const QUERY_LOG: Terms = {
   all: {
@@ -99,11 +100,11 @@ export const QUERY_LOG: Terms = {
   },
   blocked_and_problems: {
     label: "Blocked and problem queries",
-    help: "Blocks, rewrites, refusals, answers the firewall replaced with SERVFAIL, queries whose lookup failed or timed out and queries with an unchecked on-disk lookup are kept. Ordinary allowed queries are not, so the query log, device views, alerts for names a feed lists later, the DNSSEC audit and trials see almost nothing of them. Lookups still check them: the edge sends core the name, type and profile of each query they need, never the device, and core asks the lookup providers about the names in their scope. Core keeps no query record of these, only what the checks need: the names, their verdicts and, per name, profile and edge, a count of answers and when they were first and last seen. An unlogged answer a lookup provider marks bad still raises an alert if the profile's traffic alerts name that provider (with none named: if it is a security provider the profile attaches), but adds no evidence to it.",
+    help: "Blocks, rewrites, refusals, answers the firewall replaced with SERVFAIL, queries whose lookup failed or timed out and queries with an unchecked on-disk lookup are kept. Ordinary allowed queries are not, so the query log, device views, alerts for names a feed lists later, the DNSSEC audit and trials see almost nothing of them. Lookups still check them: the edge sends core the name, type and profile of each query they need, never the device, and core asks the lookup providers about the names in their scope. Core keeps no query record of these, only what the checks need: the names, their verdicts and, per name, profile and edge, a count of answers and when they were first and last seen. An unlogged answer a lookup provider marks bad still raises an alert if the profile's traffic alerts name that provider (with none named: if it is a security provider the profile attaches), but adds no evidence to it. During a rule update the edge sends core every query, with the device's address, so core can check the update; core keeps the ones this choice doesn't keep only until the update is checked (while a late report about the update could still change its check, until the query log retention), where nothing else can read them. An alert that check raises keeps copies of the records it concerns until the alert is deleted.",
   },
   none: {
     label: "No queries",
-    help: "No queries are kept. Lookups still check them as under Blocked and problem queries: core gets the name, type and profile of each query they need, never the device, asks the lookup providers about the names in their scope, and keeps only what the checks need. An answer a lookup provider marks bad still raises an alert as described there, with no evidence from this profile. Temporary-allow audit events (name, device, profile) still reach core. Nothing else that reads queries works for this profile.",
+    help: "No queries are kept. Lookups still check them as under Blocked and problem queries: core gets the name, type and profile of each query they need, never the device, asks the lookup providers about the names in their scope, and keeps only what the checks need. An answer a lookup provider marks bad still raises an alert as described there, with no evidence from this profile. Temporary-allow audit events (name, device, profile) still reach core. During a rule update the edge sends core every query, with the device's address, so core can check the update; core keeps them only until the update is checked (while a late report about the update could still change its check, until the query log retention), where nothing else can read them. An alert that check raises keeps copies of the records it concerns until the alert is deleted. Nothing else that reads queries works for this profile.",
   },
 };
 
@@ -210,7 +211,8 @@ export const LOOKUP_FAIL_MODE: Terms = {
 export const SELF_TEST_RESULT: Terms = {
   pass: { label: "Passed", help: "The provider gave the verdict expected for the test name." },
   wrong: { label: "Wrong verdict", help: "The provider answered, with another verdict than the test name should get." },
-  inconclusive: { label: "No verdict", help: "The test got no verdict: an error, a timeout, a rejection, a pause or an open breaker." },
+  error: { label: "Error", help: "The provider call failed or timed out." },
+  inconclusive: { label: "No verdict", help: "The test had no answer to judge, for example because of a rate limit, a pause or an open circuit breaker." },
 };
 
 /**

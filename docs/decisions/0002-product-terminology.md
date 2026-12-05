@@ -125,24 +125,33 @@ the address that asked", against **Everyone on the edge** (`global`).
 ### Query log
 
 The profile setting `query_log` (was `log`, then `query_reporting`) is labelled **Query log**. It
-decides which of the profile's queries core keeps as records, and so what reads them: the query
-log, device and profile views, traffic alerts, the DNSSEC audit, trials and alert evidence. It
-doesn't decide which checks run: after-answer lookups, re-checks, retries and the alerts for answers
-a lookup provider marks bad take the queries they need under every choice (decision record 0042,
-#21). Checks are processing, not logging.
+decides which of the profile's queries core keeps as records, and so what reads them: the query log,
+device and profile views, traffic alerts, the DNSSEC audit, trials and alert evidence. It doesn't
+decide which checks run: after-answer lookups, re-checks, retries and the alerts for answers a
+lookup provider marks bad take the queries they need under every choice (decision record 0042, #21),
+and the check of a rule update takes every query served during it (decision record 0043, #32).
+Checks are processing, not logging. The field's help says so: "Checks always receive what they need,
+including every query during a rule update (of those the log doesn't keep, about 100,000 per update;
+the check reports the rest as not kept). Anything the log doesn't keep is dropped once checked;
+while a late report about the update could still change its check, it stays until the query log
+retention. Copies an alert keeps as evidence stay until the alert is deleted."
 
 | Choice | Label | Stated consequences |
 |---|---|---|
 | `all` | All queries | Every query is kept: query log, device and profile views, traffic alerts including "found later", DNSSEC audit, trials and alert evidence all work. |
-| `blocked_and_problems` | Blocked and problem queries | Kept: blocks, rewrites, refusals, answers the firewall replaced with SERVFAIL, queries whose lookup failed or timed out, and queries with an unchecked on-disk lookup. Not kept: ordinary allowed queries — so the query log, device views, "found later" alerts from feeds, DNSSEC audit and trials see almost nothing of them. Lookups still check them; an unlogged answer a provider marks bad still alerts, adding no evidence. |
-| `none` | No queries | No queries are kept. Temporary-allow audit events (target, device, profile) still reach core. Lookups still check queries; an answer a provider marks bad still alerts, adding no evidence. Nothing else above works for this profile. |
+| `blocked_and_problems` | Blocked and problem queries | Kept: blocks, rewrites, refusals, answers the firewall replaced with SERVFAIL, queries whose lookup failed or timed out, and queries with an unchecked on-disk lookup. Not kept: ordinary allowed queries — so the query log, device views, "found later" alerts from feeds, DNSSEC audit and trials see almost nothing of them. Lookups still check them; an unlogged answer a provider marks bad still alerts, adding no evidence. During a rule update every query reaches core, with the device's address, for the update's check, and is kept only until it is checked. |
+| `none` | No queries | No queries are kept. Temporary-allow audit events (target, device, profile) still reach core. Lookups still check queries; an answer a provider marks bad still alerts, adding no evidence. During a rule update every query reaches core, with the device's address, for the update's check, and is kept only until it is checked. Nothing else above works for this profile. |
 
 For queries it doesn't keep, the help says what core still gets (name, type and profile, never the
 device), who is asked (the lookup providers, about names in their scope), which providers' alerts
 still take the answers (those the traffic alerts name; with none named, the security providers the
 profile attaches), and what core keeps for the checks (names, verdicts, and per name, profile and
-edge a count of answers and the first and last time). The words "Nothing from this profile reaches core", "Only blocked
-queries are logged" and "core stores nowhere" are not used.
+edge a count of answers and the first and last time). It also says that during a rule update the
+edge sends every query with the device's address, that core keeps the ones the choice doesn't only
+until the update is checked (at most for the query log retention) where nothing else reads them,
+and that an alert the check raises keeps copies of its records until the alert is deleted (decision
+record 0043). The words "Nothing from this profile reaches core", "Only blocked
+queries are logged", "core stores nowhere" and "no allow-side coverage" are not used.
 
 ## 4. Lifecycle vocabulary
 

@@ -75,7 +75,7 @@ export function ProfileDevicesPage() {
                 <ul className="space-y-1 text-body">
                   {s.devices.map((d) => (
                     <li key={d.key} className="flex justify-between gap-2">
-                      <Link to="/devices/$deviceKey" params={{ deviceKey: d.key }} search={{ range: search.range, edge: search.edge }} className="font-mono text-small hover:underline">
+                      <Link to="/devices/$deviceKey" params={{ deviceKey: d.key }} search={{ range: search.range, edge: search.edge }} className="font-mono text-small underline underline-offset-2">
                         <SafeText>{d.key}</SafeText>
                       </Link>
                       <span className="text-small text-muted-foreground">

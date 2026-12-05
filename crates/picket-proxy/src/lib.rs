@@ -1,0 +1,226 @@
+//! Resolved SOCKS5 CONNECT settings, shared by HTTP and DNS stream transports.
+//! The proxy has a numeric address so reaching it never requires the consumer's resolver.
+
+#[cfg(feature = "http-client")]
+pub mod http;
+
+use std::{fmt, net::SocketAddr};
+
+use anyhow::{Context, Result, ensure};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Resolved credentials live only in memory. Configuration and edge snapshots carry references.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Socks5 {
+    address: SocketAddr,
+    credentials: Option<(String, String)>,
+}
+
+impl fmt::Debug for Socks5 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Socks5")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Socks5 {
+    pub fn new(address: SocketAddr, credentials: Option<(String, String)>) -> Result<Self> {
+        if let Some((user, password)) = &credentials {
+            ensure!(
+                (1..=255).contains(&user.len()) && (1..=255).contains(&password.len()),
+                "SOCKS5 username and password must each contain 1 to 255 bytes"
+            );
+        }
+        Ok(Self { address, credentials })
+    }
+
+    /// Open a tunnel to a DNS upstream's configured IP. The caller applies its normal
+    /// exchange deadline to the handshake and verifies the original TLS name inside the tunnel.
+    pub async fn connect(&self, destination: SocketAddr) -> Result<TcpStream> {
+        let mut stream = TcpStream::connect(self.address)
+            .await
+            .context("connecting to SOCKS5 proxy")?;
+        let method = if self.credentials.is_some() { 2 } else { 0 };
+        stream.write_all(&[5, 1, method]).await?;
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).await?;
+        ensure!(
+            reply == [5, method],
+            "SOCKS5 proxy refused the configured authentication method"
+        );
+        if let Some((user, password)) = &self.credentials {
+            let mut auth = vec![1, u8::try_from(user.len())?];
+            auth.extend_from_slice(user.as_bytes());
+            auth.push(u8::try_from(password.len())?);
+            auth.extend_from_slice(password.as_bytes());
+            stream.write_all(&auth).await?;
+            stream.read_exact(&mut reply).await?;
+            ensure!(reply == [1, 0], "SOCKS5 authentication failed");
+        }
+        let mut request = vec![5, 1, 0];
+        match destination.ip() {
+            std::net::IpAddr::V4(ip) => {
+                request.push(1);
+                request.extend_from_slice(&ip.octets());
+            }
+            std::net::IpAddr::V6(ip) => {
+                request.push(4);
+                request.extend_from_slice(&ip.octets());
+            }
+        }
+        request.extend_from_slice(&destination.port().to_be_bytes());
+        stream.write_all(&request).await?;
+        let mut head = [0; 4];
+        stream.read_exact(&mut head).await?;
+        ensure!(head[0] == 5 && head[2] == 0, "invalid SOCKS5 CONNECT reply");
+        ensure!(head[1] == 0, "SOCKS5 CONNECT refused with status {}", head[1]);
+        let bound_length = match head[3] {
+            1 => 4,
+            4 => 16,
+            3 => usize::from(stream.read_u8().await?),
+            _ => anyhow::bail!("invalid SOCKS5 bound address type"),
+        };
+        let mut bound = [0; 257];
+        stream.read_exact(&mut bound[..bound_length + 2]).await?;
+        Ok(stream)
+    }
+
+    /// reqwest's SOCKS connector currently fits the greeting, authentication and CONNECT
+    /// frames into a single 262-byte buffer. Report that limit before opening a connection.
+    #[cfg(feature = "http-client")]
+    pub fn validate_http_destination(&self, url: &reqwest::Url) -> Result<()> {
+        let host = url.host_str().context("missing SOCKS5 HTTP destination")?;
+        let address_bytes = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => 4,
+            Ok(std::net::IpAddr::V6(_)) => 16,
+            Err(_) => 1 + host.len(),
+        };
+        let auth_bytes = self
+            .credentials
+            .as_ref()
+            .map_or(0, |(u, p)| 3 + u.len() + p.len());
+        ensure!(
+            3 + auth_bytes + 6 + address_bytes <= 262,
+            "SOCKS5 HTTP handshake exceeds the transport limit; shorten the credentials or destination name"
+        );
+        Ok(())
+    }
+
+    /// Configure remote DNS and keep the credential-bearing reqwest proxy private.
+    #[cfg(feature = "http-client")]
+    pub fn configure_http(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        let builder = builder.dns_resolver(std::sync::Arc::new(http::NoLocalDns));
+        let mut proxy = reqwest::Proxy::all(format!("socks5h://{}", self.address))?;
+        if let Some((username, password)) = &self.credentials {
+            // URL userinfo setters preserve literal percent escapes. Encode every byte that
+            // could be read as URL syntax before reqwest serializes the two fields.
+            proxy = proxy.basic_auth(
+                &utf8_percent_encode(username, NON_ALPHANUMERIC).to_string(),
+                &utf8_percent_encode(password, NON_ALPHANUMERIC).to_string(),
+            );
+        }
+        Ok(builder.proxy(proxy))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn credentials_are_bounded_by_wire_bytes_and_omitted_from_debug() {
+        let address = "127.0.0.1:1080".parse().unwrap();
+        for size in [0, 256] {
+            assert!(Socks5::new(address, Some(("u".repeat(size), "secret".into()))).is_err());
+        }
+        assert!(Socks5::new(address, Some(("u".into(), "é".repeat(128)))).is_err());
+        let route = Socks5::new(address, Some(("u".repeat(255), "private".into()))).unwrap();
+        assert!(!format!("{route:?}").contains("private"));
+        #[cfg(feature = "http-client")]
+        assert!(
+            route
+                .validate_http_destination(&"https://example.test".parse().unwrap())
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_authenticates_full_length_credentials_and_requires_the_selected_method() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let route = Socks5::new(
+            listener.local_addr().unwrap(),
+            Some(("u".repeat(255), "p".repeat(255))),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for method in [2, 0] {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut hello = [0; 3];
+                conn.read_exact(&mut hello).await.unwrap();
+                assert_eq!(hello, [5, 1, 2]);
+                conn.write_all(&[5, method]).await.unwrap();
+                if method == 0 {
+                    continue;
+                }
+                let mut auth = [0; 513];
+                conn.read_exact(&mut auth).await.unwrap();
+                assert_eq!(&auth[..2], &[1, 255]);
+                assert!(auth[2..257].iter().all(|b| *b == b'u'));
+                assert_eq!(auth[257], 255);
+                assert!(auth[258..].iter().all(|b| *b == b'p'));
+                conn.write_all(&[1, 0]).await.unwrap();
+                let mut request = [0; 22];
+                conn.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request[..4], &[5, 1, 0, 4]);
+                assert_eq!(&request[4..20], &std::net::Ipv6Addr::LOCALHOST.octets());
+                assert_eq!(&request[20..], &853u16.to_be_bytes());
+                conn.write_all(&[5, 0, 0, 3, 1, b'x', 0, 0]).await.unwrap();
+            }
+        });
+        let target = "[::1]:853".parse().unwrap();
+        route.connect(target).await.unwrap();
+        assert!(route.connect(target).await.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_connect_uses_upstream_ip_and_refuses_a_failed_tunnel() {
+        let direct = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        direct.set_nonblocking(true).unwrap();
+        let upstream = direct.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let route = Socks5::new(listener.local_addr().unwrap(), None).unwrap();
+        let server = tokio::spawn(async move {
+            for reply in [0, 5] {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut hello = [0; 3];
+                conn.read_exact(&mut hello).await.unwrap();
+                assert_eq!(hello, [5, 1, 0]);
+                conn.write_all(&[5, 0]).await.unwrap();
+                let mut connect = [0; 8];
+                conn.read_exact(&mut connect).await.unwrap();
+                assert_eq!(connect, [5, 1, 0, 1, 127, 0, 0, 1]);
+                assert_eq!(conn.read_u16().await.unwrap(), upstream.port());
+                conn.write_all(&[5, reply, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                if reply == 0 {
+                    assert_eq!(conn.read_u8().await.unwrap(), 42);
+                }
+            }
+        });
+        route.connect(upstream).await.unwrap().write_u8(42).await.unwrap();
+        assert!(route.connect(upstream).await.is_err());
+        server.await.unwrap();
+        assert!(route.connect(upstream).await.is_err());
+        assert_eq!(
+            direct.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}

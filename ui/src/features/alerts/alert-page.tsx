@@ -154,12 +154,11 @@ function EvidenceGaps({ details }: { details: Record<string, unknown> }) {
   );
 }
 
-/** Empties the cached verdicts of a lookup provider whose self-test failed. */
-function FlushVerdicts({ provider, onRun }: { provider: string; onRun: ReturnType<typeof useOutcome>["run"] }) {
+/** Empties the cached verdicts when the alert records a wrong verdict during this incident. */
+function FlushVerdicts({ provider, onRun }: Readonly<{ provider: string; onRun: ReturnType<typeof useOutcome>["run"] }>) {
   return (
     <Button
       variant="outline"
-      size="sm"
       onClick={() =>
         void onRun(
           {
@@ -204,7 +203,7 @@ export function AlertDetailPage() {
   const origin = originOf(a);
   const effect = alertEffect(a.kind, area);
   const domain = text(details.domain) ?? text(details.name);
-  const provider = text(details.provider);
+  const flushProvider = a.kind === "lookup_self_test_failed" && details.flush ? text(details.provider) : null;
   return (
     <div className="space-y-4">
       {q.error && <RefetchError error={q.error} onRetry={() => void q.refetch()} />}
@@ -227,6 +226,7 @@ export function AlertDetailPage() {
           <>
             {a.kind === "category_answered" && domain && (
               <NameRuleButton
+                size="default"
                 action="block"
                 name={domain}
                 label="Add to manual block feed"
@@ -236,11 +236,10 @@ export function AlertDetailPage() {
                 }}
               />
             )}
-            {a.kind === "lookup_self_test_failed" && provider && <FlushVerdicts provider={provider} onRun={run} />}
+            {flushProvider && <FlushVerdicts provider={flushProvider} onRun={run} />}
             {a.state === "open" && (
               <Button
                 variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() =>
                   void run({ doing: "Resolving the alert…", done: "Resolved. An alert about a condition that still holds is raised again.", failed: "The alert was not resolved" }, () => resolve.mutateAsync(undefined))
@@ -263,7 +262,7 @@ export function AlertDetailPage() {
                 })
               }
             >
-              <Button variant="outline" size="sm" className="text-critical-foreground" disabled={busy}>
+              <Button variant="outline" className="text-critical-foreground" disabled={busy}>
                 <Trash2Icon /> Delete
               </Button>
             </Confirm>

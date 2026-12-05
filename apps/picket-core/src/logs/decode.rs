@@ -115,6 +115,9 @@ pub struct Query {
     /// Canonical JSON of `versions` (keys sorted, no whitespace) and its BLAKE3 (storage.md §3).
     pub versions_json: String,
     pub versions_blake3: String,
+    /// It came as a `transition` record: the profile's `query_log` doesn't keep it, and only the
+    /// transition replay takes it (decision record 0043).
+    pub transition_only: bool,
 }
 
 /// One checked record.
@@ -430,6 +433,7 @@ fn check_query(mut q: Box<QueryRecord>, ctx: &Context) -> Result<Query, DropReas
         response,
         versions_json,
         versions_blake3,
+        transition_only: false,
     })
 }
 
@@ -567,6 +571,13 @@ pub fn decode_record(line: &[u8], ctx: &Context) -> Result<Record, DropReason> {
     let rec = read_record(line).map_err(|_| DropReason::Invalid)?;
     Ok(match rec {
         LogRecord::Query(q) => Record::Query(check_query(q, ctx)?),
+        // A record only the transition replay takes names the attempt it is replayed in
+        // (decision record 0043): without one nothing would ever read it.
+        LogRecord::Transition(q) if q.attempt_id.is_none() => return Err(DropReason::Invalid),
+        LogRecord::Transition(q) => Record::Query(Query {
+            transition_only: true,
+            ..check_query(q, ctx)?
+        }),
         LogRecord::Answer(a) => Record::Answer(check_answer(a, ctx)?),
         LogRecord::Delivery(mut d) => {
             check_header(&mut d.h, ctx)?;
@@ -901,5 +912,23 @@ mod tests {
         assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
         let line = Q.replace(r#""seq":1042"#, r#""seq":18446744073709551615"#);
         assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
+    }
+
+    /// Decision record 0043: a `transition` record is a query only the transition replay takes,
+    /// and names its attempt.
+    #[test]
+    fn a_transition_record_is_a_replay_only_query_with_its_attempt() {
+        let c = ctx();
+        let line = Q.replace(r#""t":"q""#, r#""t":"transition""#);
+        assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
+        let line = line.replace(r#""answers""#, r#""attempt_id":"a1b2c3d4e5f60718","answers""#);
+        let Record::Query(q) = decode_record(line.as_bytes(), &c).unwrap() else {
+            panic!()
+        };
+        assert!(q.transition_only);
+        let Record::Query(q) = decode_record(Q.as_bytes(), &c).unwrap() else {
+            panic!()
+        };
+        assert!(!q.transition_only);
     }
 }

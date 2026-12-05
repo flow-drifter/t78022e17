@@ -983,7 +983,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Blocked during activation transition",
-        "An edge blocked a query during an activation window that neither the previous nor the target manifest blocks. Core checks logged queries and counts indeterminate results separately. A query log of blocked_and_problems gives no allow-side coverage.",
+        "An edge blocked a query during an activation window that neither the previous nor the target manifest blocks. Core checks the window's queries whatever each profile's query log keeps, about 100,000 per window of those the log doesn't keep (the alert counts the rest as not kept), and counts indeterminate results separately. The alert keeps copies of the records it concerns, including those the query log doesn't keep, until the alert is deleted.",
         FINDING,
         ByHand,
         KeepsEvidence,
@@ -993,7 +993,7 @@ pub const KINDS: &[KindDef] = &[
         S,
         H,
         "Allowed or wrongly rewritten during activation transition",
-        "An edge allowed or answered a query that both manifests block, or returned a rewrite neither manifest gives during activation. Core checks logged queries and counts indeterminate results separately. A query log of blocked_and_problems gives no allow-side coverage.",
+        "An edge allowed or answered a query that both manifests block, or returned a rewrite neither manifest gives during activation. Core checks the window's queries whatever each profile's query log keeps, about 100,000 per window of those the log doesn't keep (the alert counts the rest as not kept), and counts indeterminate results separately. The alert keeps copies of the records it concerns, including those the query log doesn't keep, until the alert is deleted.",
         FINDING,
         ByHand,
         KeepsEvidence,
@@ -1067,8 +1067,10 @@ pub struct AlertKindView {
     pub boundary: Option<BoundaryView>,
     /// How its alerts resolve without an admin.
     pub resolves: ResolvesView,
-    /// Raised from the query records edges send (`q` records, and `check` records for queries a
-    /// profile's `query_log` doesn't keep): what profiles log changes what it sees. False for kinds
+    /// Raised from the query records edges send (`q` records; `check` records for queries a
+    /// profile's `query_log` doesn't keep; `transition` records, the queries of an activation it
+    /// doesn't keep): what profiles log changes what it sees, except for the transition replay's
+    /// kinds, which see every query of an activation (decision record 0043). False for kinds
     /// raised from hellos and heartbeats, events an edge reports, core's own checks, builds,
     /// feeds or sign-ins.
     pub from_query_records: bool,

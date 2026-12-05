@@ -33,6 +33,7 @@ pub struct Model {
     /// In `position` order (edge.md §5: ties go to the first listed).
     pub clients: Vec<ClientDef>,
     pub profiles: BTreeMap<String, ProfileDef>,
+    pub proxies: BTreeMap<String, ProxyDef>,
     pub upstreams: BTreeMap<String, UpstreamDef>,
     pub upstream_groups: BTreeMap<String, UpstreamGroupDef>,
     pub forward_zones: BTreeMap<String, ForwardZoneDef>,
@@ -220,9 +221,136 @@ impl Default for TrafficAlerts {
 // ---------------------------------------------------------------------------------------------
 // Upstreams and forward zones (edge.md §6)
 
+/// Reserving the proxy field prevents API writes and portable imports from silently
+/// routing directly on consumers which cannot apply an explicit route yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectConnection;
+
+impl<'de> Deserialize<'de> for DirectConnection {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if Option::<serde::de::IgnoredAny>::deserialize(deserializer)?.is_some() {
+            return Err(serde::de::Error::custom(
+                "this consumer does not yet support a proxy; only feed providers support outbound proxies",
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+/// Protocol spoken to the proxy. Existing objects use SOCKS5.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocol {
+    #[default]
+    Socks5,
+    Http,
+    Https,
+}
+
+/// A named outbound proxy. A literal address bootstraps without DNS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub protocol: ProxyProtocol,
+    /// DNS identity on the HTTPS proxy certificate. Omit to verify the address IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
+    /// Numeric IPv4 or bracketed IPv6 address and TCP port.
+    #[serde(deserialize_with = "proxy_address")]
+    pub address: std::net::SocketAddr,
+    /// Omit for an unauthenticated proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ProxyAuth>,
+}
+
+fn proxy_address<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::net::SocketAddr, D::Error> {
+    String::deserialize(d)?.parse().map_err(|_| {
+        serde::de::Error::custom(
+            "proxy address must be a numeric IPv4 or bracketed IPv6 address with a TCP port",
+        )
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[serde(expecting = "a proxy password secret reference and exactly one of username or username_secret")]
+pub enum ProxyAuth {
+    SecretUsername {
+        /// Global secret reference for the proxy username.
+        #[serde(with = "proxy_secret")]
+        #[schemars(with = "String")]
+        username_secret: String,
+        /// Global secret reference for the proxy password.
+        #[serde(with = "proxy_secret")]
+        #[schemars(with = "String")]
+        password_secret: String,
+    },
+    PlainUsername {
+        /// Literal proxy username, visible in configuration and portable exports.
+        username: String,
+        /// Global secret reference for the proxy password.
+        #[serde(with = "proxy_secret")]
+        #[schemars(with = "String")]
+        password_secret: String,
+    },
+}
+
+impl ProxyAuth {
+    pub fn password_secret(&self) -> &String {
+        match self {
+            Self::SecretUsername { password_secret, .. } | Self::PlainUsername { password_secret, .. } => {
+                password_secret
+            }
+        }
+    }
+
+    pub fn secret_fields(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        let user = match self {
+            Self::SecretUsername { username_secret, .. } => {
+                Some(("authentication.username_secret", username_secret))
+            }
+            Self::PlainUsername { .. } => None,
+        };
+        user.into_iter().chain(std::iter::once((
+            "authentication.password_secret",
+            self.password_secret(),
+        )))
+    }
+}
+
+/// Store and export the same explicit reference syntax as module credentials. Internally
+/// keep only the validated name for dependency discovery and secret-source reads.
+mod proxy_secret {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(name: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("${{secret:{name}}}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        let reference = String::deserialize(deserializer)?;
+        reference
+            .strip_prefix(picket_lookup::secrets::SECRET_PREFIX)
+            .and_then(|tail| tail.strip_suffix('}'))
+            .filter(|name| super::super::validate::is_slug(name))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                serde::de::Error::custom(
+                    "proxy credentials must be named secret references of the form ${secret:name}",
+                )
+            })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UpstreamDef {
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    pub proxy: DirectConnection,
     pub id: String,
     pub name: String,
     pub protocol: UpstreamProtocol,
@@ -243,6 +371,7 @@ pub struct UpstreamDef {
 impl Default for UpstreamDef {
     fn default() -> Self {
         Self {
+            proxy: DirectConnection,
             id: String::new(),
             name: String::new(),
             protocol: UpstreamProtocol::Dot,
@@ -259,6 +388,9 @@ impl Default for UpstreamDef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UpstreamGroupDef {
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    pub proxy: DirectConnection,
     pub id: String,
     pub name: String,
     /// Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH).
@@ -270,6 +402,7 @@ pub struct UpstreamGroupDef {
 impl Default for UpstreamGroupDef {
     fn default() -> Self {
         Self {
+            proxy: DirectConnection,
             id: String::new(),
             name: String::new(),
             upstreams: vec![],
@@ -517,6 +650,9 @@ impl FileSelect {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FeedProviderDef {
+    /// Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     pub id: String,
     pub name: String,
     pub enabled: bool,
@@ -536,6 +672,7 @@ pub struct FeedProviderDef {
 impl Default for FeedProviderDef {
     fn default() -> Self {
         Self {
+            proxy: None,
             id: String::new(),
             name: String::new(),
             enabled: true,
@@ -828,6 +965,9 @@ impl BundleDef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LookupProviderDef {
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    pub proxy: DirectConnection,
     pub id: String,
     pub name: String,
     /// The lookup module id (`http_json`, `dns`, …).
@@ -850,6 +990,7 @@ pub struct LookupProviderDef {
 impl Default for LookupProviderDef {
     fn default() -> Self {
         Self {
+            proxy: DirectConnection,
             id: String::new(),
             name: String::new(),
             module: String::new(),
@@ -923,6 +1064,7 @@ pub enum EntityKind {
     Profile,
     Upstream,
     UpstreamGroup,
+    Proxy,
     ForwardZone,
     FeedProvider,
     Feed,
@@ -941,6 +1083,7 @@ impl EntityKind {
             Self::Client => "client",
             Self::Profile => "profile",
             Self::Upstream => "upstream",
+            Self::Proxy => "proxy",
             Self::UpstreamGroup => "upstream_group",
             Self::ForwardZone => "forward_zone",
             Self::FeedProvider => "feed_provider",
@@ -960,6 +1103,7 @@ impl EntityKind {
             "client" => Some(Self::Client),
             "profile" => Some(Self::Profile),
             "upstream" => Some(Self::Upstream),
+            "proxy" => Some(Self::Proxy),
             "upstream_group" => Some(Self::UpstreamGroup),
             "forward_zone" => Some(Self::ForwardZone),
             "feed_provider" => Some(Self::FeedProvider),
@@ -984,6 +1128,7 @@ impl EntityKind {
             | Self::Client
             | Self::Profile
             | Self::Upstream
+            | Self::Proxy
             | Self::UpstreamGroup
             | Self::ForwardZone
             | Self::Bundle
@@ -1005,6 +1150,7 @@ impl EntityKind {
             | Self::Client
             | Self::Profile
             | Self::Upstream
+            | Self::Proxy
             | Self::UpstreamGroup
             | Self::ForwardZone
             | Self::Feed
@@ -1024,6 +1170,7 @@ impl Model {
             EntityKind::Client => self.clients.len(),
             EntityKind::Profile => self.profiles.len(),
             EntityKind::Upstream => self.upstreams.len(),
+            EntityKind::Proxy => self.proxies.len(),
             EntityKind::UpstreamGroup => self.upstream_groups.len(),
             EntityKind::ForwardZone => self.forward_zones.len(),
             EntityKind::FeedProvider => self.feed_providers.len(),
@@ -1043,6 +1190,7 @@ impl Model {
             EntityKind::Client => serde_json::to_value(self.clients.iter().find(|c| c.name == id)?),
             EntityKind::Profile => serde_json::to_value(self.profiles.get(id)?),
             EntityKind::Upstream => serde_json::to_value(self.upstreams.get(id)?),
+            EntityKind::Proxy => serde_json::to_value(self.proxies.get(id)?),
             EntityKind::UpstreamGroup => serde_json::to_value(self.upstream_groups.get(id)?),
             EntityKind::ForwardZone => serde_json::to_value(self.forward_zones.get(id)?),
             EntityKind::FeedProvider => serde_json::to_value(self.feed_providers.get(id)?),
@@ -1164,6 +1312,7 @@ mod tests {
             EntityKind::Client,
             EntityKind::Profile,
             EntityKind::Upstream,
+            EntityKind::Proxy,
             EntityKind::UpstreamGroup,
             EntityKind::ForwardZone,
             EntityKind::FeedProvider,

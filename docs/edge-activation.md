@@ -63,9 +63,11 @@ spent reverting for ended reverts. `resumes`, `recovery_unavailable` and `unstag
 distinguish a resumed target from a successful undo. Field definitions live in
 `apps/picket-edge/src/bundles/counts.rs`.
 
-Core checks logged queries from the activation against the previous and target manifests.
+Core checks every query from the activation against the previous and target manifests,
+whatever each profile's query log keeps: the edge sends the ones the log doesn't keep for this
+check only, and core drops them once the window is checked (decision record 0043).
 A `transition_false_block` means the edge blocked a query both leave unblocked.
 A `transition_false_allow` means both block but the edge allowed or answered, or the edge
-returned a rewrite neither gives. Replay counts indeterminate queries separately. Missing
-revision data can make a window unavailable. Unlogged queries have no coverage, and a
-`blocked_and_problems` query log gives no allow-side coverage.
+returned a rewrite neither gives. Replay counts indeterminate queries separately, and
+`not_kept` apart: queries past the 100,000 a window keeps of those the log doesn't. Missing
+revision data can make a window unavailable.

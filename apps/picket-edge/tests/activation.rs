@@ -1651,6 +1651,9 @@ async fn uncheckable_emmc_record_keeps_emmc_write_root_and_placement_pending() {
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "b", &id1).await;
+    // Finish activation and the initial eMMC placement under the bundle manager's lock
+    // before injecting the fault. An outstanding atomic save could replace the symlink.
+    r.edge.bundles.follow_locations(&r.edge).await;
     let emmc = d.data.join("bundles");
     let emmc_record = emmc.join("active.json");
     assert!(
@@ -1660,8 +1663,11 @@ async fn uncheckable_emmc_record_keeps_emmc_write_root_and_placement_pending() {
     let saved_record = std::fs::read(&emmc_record).unwrap();
 
     // Make emmc/active.json fail metadata/try_exists with ELOOP (even as root).
-    std::fs::remove_file(&emmc_record).unwrap();
-    std::os::unix::fs::symlink(&emmc_record, &emmc_record).unwrap();
+    let fault = emmc.join("loop");
+    std::os::unix::fs::symlink(&emmc_record, &fault).unwrap();
+    std::fs::rename(fault, &emmc_record).unwrap();
+    // Drain any placement round that inspected the old record while the SSD was still offline.
+    r.edge.bundles.follow_locations(&r.edge).await;
 
     // Bring SSD online: hot_write_root must NOT switch to the SSD while the eMMC record
     // cannot be checked, and migration must stay pending without writing the SSD record.
@@ -1675,15 +1681,16 @@ async fn uncheckable_emmc_record_keeps_emmc_write_root_and_placement_pending() {
         Some(emmc.clone()),
         "uncheckable eMMC active.json must keep eMMC as write root"
     );
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    r.edge.bundles.follow_locations(&r.edge).await;
     assert!(
         !s.root.join("bundles/active.json").exists(),
         "SSD record must not be written while eMMC record state is unknown"
     );
 
     // Restoring the readable eMMC record lets the pending migration complete on retry.
-    std::fs::remove_file(&emmc_record).unwrap();
-    std::fs::write(&emmc_record, &saved_record).unwrap();
+    let restored = emmc.join("restored");
+    std::fs::write(&restored, saved_record).unwrap();
+    std::fs::rename(restored, &emmc_record).unwrap();
     assert!(
         wait_until(T, || !emmc_record.exists()
             && s.root.join("bundles/active.json").exists()

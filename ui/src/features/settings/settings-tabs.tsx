@@ -14,6 +14,7 @@ import { AttentionCallout } from "@/components/patterns/attention";
 import { useNow } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { formatSeconds, parseDuration, parseTime } from "@/lib/format";
@@ -22,18 +23,15 @@ import { delayRows } from "./alert-delays";
 import { NumberInput, Setting, type SettingsFormApi } from "./settings-form";
 import { SETTING, firmwareVersion, isAddress, isDefault, type Crosscheck, type CrosscheckResolver, type FirmwareMin, type ResolverUpstream, type ResolverValue } from "./model";
 
-const SELECT = "h-9 w-full max-w-md rounded-md border border-input bg-background px-3 text-body";
-
 /** A choice between a few named values, each with what it means said under the control. */
 function Choice<T extends string>({ value, onChange, options, ...control }: { value: T; onChange: (v: T) => void; options: { value: T; label: string }[] } & ControlProps) {
   return (
-    <select {...control} className={SELECT} value={value} onChange={(e) => onChange(e.target.value as T)}>
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
-          {o.label}
-        </option>
-      ))}
-    </select>
+    <Select value={value} onValueChange={v => onChange(v as T)}>
+      <SelectTrigger {...control} className="w-full max-w-md"><SelectValue /></SelectTrigger>
+      <SelectContent>
+        {options.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
+      </SelectContent>
+    </Select>
   );
 }
 
@@ -343,11 +341,12 @@ export function AuditsTab({ api }: { api: SettingsFormApi }) {
               />
             )}
           </Setting>
-          <Setting api={api} k="dnssec.source_ips" effective={source === null ? "Core's own addresses." : undefined}>
+          <Setting api={api} k="dnssec.source_ips" controlId={`${api.field("dnssec.source_ips").id}-mode`} effective={source === null ? "Core's own addresses." : undefined}>
             {(control) => (
               <div className="space-y-2">
                 <Choice
-                  id={`${control.id}-mode`}
+                  {...control}
+                  aria-invalid={undefined}
                   value={source === null ? "own" : "listed"}
                   onChange={(m) => api.set("dnssec.source_ips", m === "own" ? null : [])}
                   options={[
@@ -355,7 +354,11 @@ export function AuditsTab({ api }: { api: SettingsFormApi }) {
                     { value: "listed", label: "These addresses" },
                   ]}
                 />
-                {source !== null && <AddressListInput {...control} value={source} onChange={(x) => api.set("dnssec.source_ips", x)} placeholder="192.168.1.10" />}
+                {source !== null && (
+                  <Field label="Source addresses" id={api.field("dnssec.source_ips").id}>
+                    {addresses => <AddressListInput {...control} {...addresses} value={source} onChange={x => api.set("dnssec.source_ips", x)} />}
+                  </Field>
+                )}
               </div>
             )}
           </Setting>

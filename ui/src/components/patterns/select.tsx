@@ -19,6 +19,8 @@ export function IdSelect({
   options,
   nullable,
   noneLabel = "None",
+  placeholder = "Choose…",
+  optionsReady = true,
   disabled,
   className,
   ...control
@@ -28,19 +30,21 @@ export function IdSelect({
   options: SelectOption[];
   nullable?: boolean;
   noneLabel?: string;
+  placeholder?: string;
+  optionsReady?: boolean;
   disabled?: boolean;
   className?: string;
 } & Partial<ControlProps>) {
   const NONE = "__none__";
   const known = options.some((o) => o.value === value);
   return (
-    <Select value={value ?? NONE} onValueChange={(v) => onChange(v === NONE ? null : v)} disabled={disabled}>
+    <Select value={value ?? (nullable ? NONE : "")} onValueChange={(v) => onChange(v === NONE ? null : v)} disabled={disabled}>
       <SelectTrigger {...control} className={className ?? "w-full"}>
-        <SelectValue placeholder="Choose…" />
+        <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>
         {nullable && <SelectItem value={NONE}>{noneLabel}</SelectItem>}
-        {value && !known && <SelectItem value={value}>{escapeControl(value)} (not found)</SelectItem>}
+        {value && !known && <SelectItem value={value}>{escapeControl(value)}{optionsReady && " (not found)"}</SelectItem>}
         {options.map((o) => (
           <SelectItem key={o.value} value={o.value} disabled={o.disabled}>
             {escapeControl(o.label ?? o.value)}

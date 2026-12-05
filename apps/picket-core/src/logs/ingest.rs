@@ -52,6 +52,15 @@
 //! do `check` records: the queries a profile's `query_log` keeps no record of that core still checks
 //! after the answer (decision record 0042). A `check` record goes nowhere else: no partition, no
 //! `log_records` or `queries_by_transport` count (it has its own, `log_checks`).
+//!
+//! A `transition` record (decision record 0043: a query record served during an activation
+//! attempt that its profile's `query_log` doesn't keep) goes to its partition's
+//! [`super::partition::TRANSITION_ONLY`] table for the transition replay only: no `events` row, so
+//! nothing that reads the query log sees it; no lookups (the edge sends a `check` record beside it
+//! when a check takes the query), no `log_records` or `queries_by_transport` count, no analysis
+//! wake. It dirties its window like any record of the attempt. Past
+//! [`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`] of a window only its key is kept,
+//! and it is counted on the window as not kept.
 //! Retro-match's `answered_names`/`answered_ips` and alert evidence copies are written by the
 //! analysis that follows ingest ([`super::analysis`], [`super::retro`], [`super::evidence`]).
 
@@ -157,6 +166,9 @@ pub struct Ingest {
     per_edge: std::sync::Mutex<HashMap<String, Arc<Semaphore>>>,
     slots: Arc<Semaphore>,
     admit_wait_ms: std::sync::atomic::AtomicU64,
+    /// Transition-only records kept per window
+    /// ([`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`]; lower in tests).
+    transition_only_cap: std::sync::atomic::AtomicI64,
     pub seams: IngestSeams,
     pauses: std::sync::Mutex<HashMap<IngestPoint, Arc<super::analysis::Pause>>>,
 }
@@ -173,6 +185,8 @@ pub struct EdgeSlot(
 pub struct IngestReport {
     pub ack: AckPoint,
     pub stored: usize,
+    /// Transition-only records stored now (decision record 0043); not in `stored`.
+    pub transition_only: usize,
     pub duplicates: usize,
     pub dropped: BTreeMap<String, u64>,
     pub answer_missing: usize,
@@ -187,6 +201,9 @@ impl Ingest {
             per_edge: Default::default(),
             slots: Arc::new(Semaphore::new(SLOTS)),
             admit_wait_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(ADMIT_WAIT)),
+            transition_only_cap: std::sync::atomic::AtomicI64::new(
+                super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW,
+            ),
             seams: IngestSeams::default(),
             pauses: Default::default(),
         }
@@ -220,6 +237,18 @@ impl Ingest {
 
     fn admit_wait(&self) -> Duration {
         Duration::from_millis(self.admit_wait_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Sets how many transition-only records a window keeps (tests).
+    #[doc(hidden)]
+    pub fn set_transition_only_cap(&self, n: i64) {
+        self.transition_only_cap
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn transition_only_cap(&self) -> i64 {
+        self.transition_only_cap
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Takes `edge`'s one batch in progress, before its body is read (README §2, Bounded: one
@@ -373,6 +402,9 @@ impl Ingest {
         let mut checks: Vec<crate::lookups::ingest::QueryInfo> = Vec::new();
         let mut q_meta: BTreeMap<Timestamp, Vec<(String, i64)>> = BTreeMap::new();
         let mut q_attempts: BTreeMap<Timestamp, Vec<Option<(String, String)>>> = BTreeMap::new();
+        // Records only the transition replay takes (decision record 0043), per hour, with their
+        // attempt and time: none feeds lookups, transports or the analysis.
+        let mut t_by_hour: BTreeMap<Timestamp, Vec<EventRow>> = BTreeMap::new();
         // Per boot seen in this batch (excluding answer records), the latest record timestamp.
         let mut batch_boots: BTreeMap<String, String> = BTreeMap::new();
         let note_boot = |m: &mut BTreeMap<String, String>, h: &picket_api::logs::RecordHeader| {
@@ -386,6 +418,11 @@ impl Ingest {
             match r {
                 Record::Answer(a) => {
                     answers.insert(a.id, a.wire);
+                }
+                Record::Query(q) if q.transition_only => {
+                    note_boot(&mut batch_boots, &q.q.h);
+                    let hour = super::partition::hour_start(&q.q.h.ts);
+                    t_by_hour.entry(hour).or_default().push(event_row(edge, q));
                 }
                 Record::Query(q) => {
                     note_boot(&mut batch_boots, &q.q.h);
@@ -434,7 +471,7 @@ impl Ingest {
         }
         let answers = Arc::new(answers);
         let mut stored_hours = Vec::new();
-        let mut stored_attempts: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut stored_attempts: BTreeMap<String, super::transition_check::AttemptQueries> = BTreeMap::new();
         // While a config restore empties the partitions of pre-restore records, or once one
         // committed after the batch started, the log writer refuses each write (`503`, the edge
         // retries): checked on the writer thread, so it is ordered with the restore's deletions
@@ -450,6 +487,7 @@ impl Ingest {
                         hour,
                         rows,
                         answers: answers.clone(),
+                        room: HashMap::new(),
                     },
                     refuse.clone(),
                 )
@@ -473,15 +511,7 @@ impl Ingest {
                 // skips rows already evaluated.
                 for i in out.stored.iter().chain(out.duplicate_indices.iter()) {
                     if let Some(Some((aid, q_ts))) = aids.get(*i) {
-                        let e = stored_attempts
-                            .entry(aid.clone())
-                            .or_insert_with(|| (q_ts.clone(), q_ts.clone()));
-                        if *q_ts < e.0 {
-                            e.0 = q_ts.clone();
-                        }
-                        if *q_ts > e.1 {
-                            e.1 = q_ts.clone();
-                        }
+                        stored_attempts.entry(aid.clone()).or_default().note(q_ts);
                     }
                 }
             }
@@ -500,6 +530,98 @@ impl Ingest {
                     if let Some((t, ms)) = meta.get(*i).filter(|_| *i < n) {
                         *transports.entry((t.clone(), *ms)).or_insert(0) += 1;
                     }
+                }
+            }
+        }
+
+        // 4b. Records only the transition replay takes (decision record 0043), up to the bound
+        // per window: the writer keeps each new one while its window has room, recognising a
+        // duplicate first (so a batch sent again takes none), and keeps only the key of one past
+        // it (so it is counted once).
+        if !t_by_hour.is_empty() {
+            let cap = self.transition_only_cap();
+            let wanted: BTreeSet<String> = t_by_hour
+                .values()
+                .flatten()
+                .filter_map(|r| r.attempt_id.clone())
+                .collect();
+            let edge_s = edge.to_string();
+            let kept = state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(super::transition_check::transition_only_counts(
+                        c,
+                        &edge_s,
+                        wanted.iter().map(String::as_str),
+                    )?)
+                })
+                .await
+                .map_err(|e| unavailable(&e))?;
+            let mut room: HashMap<String, i64> = kept
+                .into_iter()
+                .map(|(aid, n)| (aid, cap.saturating_sub(n).max(0)))
+                .collect();
+            for (hour, rows) in t_by_hour {
+                let of_row: Vec<(Option<String>, String)> = rows
+                    .iter()
+                    .map(|r| (r.attempt_id.clone(), r.ts.clone()))
+                    .collect();
+                let out = self
+                    .writer
+                    .write_unless(
+                        StoreJob {
+                            hour,
+                            rows,
+                            answers: answers.clone(),
+                            room: room.clone(),
+                        },
+                        refuse.clone(),
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        StoreError::System(e) => IngestError::Unavailable(e),
+                        e @ StoreError::Refused => IngestError::Unavailable(e.to_string()),
+                    })?;
+                report.transition_only += out.stored.len();
+                report.duplicates += out.duplicates;
+                if out.failed > 0 {
+                    *batch.dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
+                }
+                // Each row dirties its window, a duplicate too (a retry after a failed core.db
+                // write); only the rows kept now take room. The window's counts are the
+                // partition's exact totals for the hour, so a batch sent again counts once.
+                let hour_key = super::partition::hour_key(&hour);
+                for &i in out
+                    .stored
+                    .iter()
+                    .chain(&out.not_kept)
+                    .chain(&out.duplicate_indices)
+                {
+                    if let Some((Some(aid), ts)) = of_row.get(i) {
+                        stored_attempts.entry(aid.clone()).or_default().note(ts);
+                    }
+                }
+                for &i in &out.stored {
+                    if let Some((Some(aid), _)) = of_row.get(i)
+                        && let Some(n) = room.get_mut(aid)
+                    {
+                        *n = n.saturating_sub(1);
+                    }
+                }
+                for (aid, counts) in out.totals {
+                    stored_attempts
+                        .entry(aid)
+                        .or_default()
+                        .hours
+                        .insert(hour_key.clone(), counts);
+                }
+                if !out.not_kept.is_empty() {
+                    tracing::warn!(
+                        edge,
+                        hour = %hour_key,
+                        not_kept = out.not_kept.len(),
+                        "transition replay: records of an activation window not kept (past its bound, or an older partition); counted on the window"
+                    );
                 }
             }
         }
@@ -996,10 +1118,13 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         response,
         versions_json,
         versions_blake3,
+        transition_only,
         ..
     } = q;
-    // Older cores expose timings_json in list results and alert evidence.
-    let trace_json = json_opt(&q.us.trace.take());
+    // Older cores expose timings_json in list results and alert evidence. A transition-only
+    // record keeps no waterfall: nothing shows it (decision record 0043).
+    let trace = q.us.trace.take();
+    let trace_json = if transition_only { None } else { json_opt(&trace) };
     let r = q.reason.as_ref();
     EventRow {
         edge_id: edge.to_string(),
@@ -1045,6 +1170,7 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         attempt_id: q.attempt_id.clone(),
         publication_id: q.publication_id.and_then(|p| i64::try_from(p).ok()),
         temp_allowed: q.temp_allowed,
+        transition_only,
     }
 }
 
@@ -1100,9 +1226,10 @@ pub struct OthersCtx {
     /// whether it still asks this edge for its bind, the bind, and whether the edge's
     /// `allowed_binds` admits it.
     listeners: Option<HashMap<String, (bool, String, bool)>>,
-    /// Distinct `attempt_id`s of newly stored query records in this batch and their `(earliest,
-    /// latest)` query timestamps (#153 §4).
-    stored_attempts: BTreeMap<String, (String, String)>,
+    /// Distinct `attempt_id`s of newly stored query records in this batch, their earliest and
+    /// latest query timestamps and the transition-only records kept and dropped (#153 §4;
+    /// decision record 0043).
+    stored_attempts: BTreeMap<String, super::transition_check::AttemptQueries>,
     /// Per boot seen in this batch, its latest record timestamp (#153 §4).
     batch_boots: BTreeMap<String, String>,
 }
@@ -1113,7 +1240,7 @@ impl OthersCtx {
         edge: &str,
         key: &str,
         records: &[Record],
-        stored_attempts: BTreeMap<String, (String, String)>,
+        stored_attempts: BTreeMap<String, super::transition_check::AttemptQueries>,
         batch_boots: BTreeMap<String, String>,
     ) -> Self {
         let activates_config = records.iter().any(|r| {
@@ -1579,6 +1706,13 @@ fn allow_rows(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<i64> {
 /// Effects of a whole batch's records, after them in the same transaction: `edge_fw_repairs`
 /// (more than 10 `rules_repaired` in the last hour) and activation-window transitions (#153 §4).
 fn batch_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> rusqlite::Result<()> {
+    window_effects_in(tx, ctx, fx)?;
+    repair_effects_in(tx, ctx, fx)
+}
+
+/// The batch's activation-window effects: older boots' windows closed, and its queries' windows
+/// dirtied with their bounds and transition-only counts (decision record 0043).
+fn window_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> rusqlite::Result<()> {
     if !ctx.batch_boots.is_empty()
         && super::transition_check::close_older_boots_from_batch_in(tx, &ctx.edge, &ctx.batch_boots)? > 0
     {
@@ -1589,6 +1723,11 @@ fn batch_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> 
     {
         fx.windows_changed = true;
     }
+    Ok(())
+}
+
+/// `edge_fw_repairs`, when the records stored repairs.
+fn repair_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> rusqlite::Result<()> {
     if fx.repairs == 0 {
         return Ok(());
     }
@@ -1608,7 +1747,8 @@ fn batch_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> 
 
 /// Stores the non-query records of a batch in one transaction with their alert effects; a
 /// failure that isn't the system's is retried record by record (core.md §6), each record with
-/// its own effects. Runs on the writer: the alert cache and the edge's live update record follow
+/// its own effects (its repairs included), and the batch's window effects ([`window_effects_in`])
+/// once after them. Runs on the writer: the alert cache and the edge's live update record follow
 /// each commit.
 fn store_others(
     c: &mut rusqlite::Connection,
@@ -1655,7 +1795,7 @@ fn store_others(
                         Stored::OverShare => f.failed += 1,
                         Stored::Old => {}
                     }
-                    batch_effects_in(&tx, ctx, &mut f)?;
+                    repair_effects_in(&tx, ctx, &mut f)?;
                     tx.commit()?;
                     Ok(Some(f))
                 })();
@@ -1667,6 +1807,30 @@ fn store_others(
                     }
                     Err(e) if super::writer::is_system_error(&e) => return Err(e.into()),
                     Err(_) => fx.failed += 1,
+                }
+            }
+            // The batch's window effects, once, after the records (whose events open the windows
+            // its queries dirty); each record's repairs went with it.
+            let last = (|| -> rusqlite::Result<Option<Effects>> {
+                let tx = c.transaction()?;
+                if !crate::edges::status::key_holds(&tx, &ctx.edge, &ctx.key)? {
+                    return Ok(None);
+                }
+                let mut f = Effects::default();
+                window_effects_in(&tx, ctx, &mut f)?;
+                tx.commit()?;
+                Ok(Some(f))
+            })();
+            match last {
+                Ok(None) => return Ok(None),
+                Ok(Some(f)) => {
+                    committed(ctx, &f);
+                    fx.merge(f);
+                }
+                Err(e) if super::writer::is_system_error(&e) => return Err(e.into()),
+                // Not the records' fault, and the records are stored: a retry would fail the same.
+                Err(e) => {
+                    tracing::warn!(edge = %ctx.edge, error = %e, "a log batch's window effects failed")
                 }
             }
             fx

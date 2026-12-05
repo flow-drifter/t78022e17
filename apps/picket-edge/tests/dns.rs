@@ -4260,6 +4260,98 @@ async fn checks_go_for_unlogged_queries_core_still_checks() {
     env.shutdown().await;
 }
 
+/// #32 (decision record 0043): during an activation attempt every query goes to core for its
+/// transition replay, whatever the profile's `query_log` keeps. A record the log wouldn't keep goes
+/// as a `transition` record (a kind of its own, so a core from before it drops it), carrying what
+/// the replay reads (client address, decision, reason, answers, versions and the attempt) with its
+/// answer and no waterfall; a `check` record still goes beside it for core's checks. A record the
+/// log keeps goes as a `q` record, as before. Outside an attempt nothing changes: `none` sends no
+/// query record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attempt_queries_go_to_the_transition_replay_whatever_the_query_log() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["block"] = json!(["b"]);
+    cfg["profiles"]["default"]["query_log"] = "none".into();
+    cfg["checks"] = json!({"default": {"answers": true}});
+    cfg["logging"]["query_waterfall"] = true.into();
+    let env = start(cfg.clone(), |_| {}).await;
+    let blocks = || vec![("b", bundle("b", BundlePurpose::Block, &["||ads.example^"]))];
+    set_bundles(env.edge(), blocks());
+    let aid = "a1b2c3d4e5f60718";
+    set_attempt(env.edge(), Some(aid));
+    let addr = env.dns();
+    let of_kind = |t: &str| -> Vec<Value> {
+        env.core
+            .with(|s| s.logs.iter().filter(|l| l["t"] == t).cloned().collect())
+    };
+    let transition = |name: &str| -> Option<Value> {
+        of_kind("transition")
+            .into_iter()
+            .rev()
+            .find(|r| r["qname"] == name)
+    };
+    udp_q(addr, &Q::new("allowed.example", 1)).await;
+    udp_q(addr, &Q::new("ads.example", 1)).await;
+
+    assert!(wait_until(T, || transition("ads.example").is_some()).await);
+    let rec = transition("allowed.example").expect("a transition record");
+    assert_eq!(rec["attempt_id"], aid);
+    assert_eq!(rec["decision"], "allow");
+    assert_eq!(rec["source_addr"], "127.0.0.1");
+    assert_eq!(rec["profile"], "default");
+    assert_eq!(rec["answers"], json!(["93.184.216.34"]));
+    let answer_id = rec["answer_id"].as_str().expect("its answer travels with it");
+    assert!(
+        of_kind("answer").iter().any(|a| a["id"] == answer_id),
+        "{:?}",
+        of_kind("answer")
+    );
+    assert!(rec["versions"]["bundles"]["b"].is_string(), "{}", rec["versions"]);
+    assert!(rec["us"].get("trace").is_none(), "no waterfall: {rec}");
+    let rec = transition("ads.example").unwrap();
+    assert_eq!(rec["decision"], "block");
+    assert_eq!(rec["reason"]["bundle"], "b");
+    assert!(env.q_records().is_empty(), "no q record: {:?}", env.q_records());
+    assert!(
+        wait_until(T, || of_kind("check")
+            .iter()
+            .any(|r| r["qname"] == "allowed.example"))
+        .await,
+        "the check record still goes beside it: {:?}",
+        of_kind("check")
+    );
+
+    // blocked_and_problems: the block is a kept q record, the allowed answer a transition record.
+    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
+    env.set_config(&cfg).await;
+    set_bundles(env.edge(), blocks());
+    set_attempt(env.edge(), Some(aid));
+    udp_q(addr, &Q::new("x.ads.example", 1)).await;
+    udp_q(addr, &Q::new("second.example", 1)).await;
+    let rec = env.q_record("x.ads.example").await;
+    assert_eq!(rec["attempt_id"], aid);
+    assert!(
+        rec["us"].get("trace").is_some(),
+        "a kept record keeps its waterfall: {rec}"
+    );
+    assert!(transition("x.ads.example").is_none());
+    assert!(wait_until(T, || transition("second.example").is_some()).await);
+    let rec = transition("second.example").unwrap();
+    assert_eq!(rec["source_addr"], "127.0.0.1");
+    assert!(rec["us"].get("trace").is_none(), "no waterfall: {rec}");
+    assert!(!env.q_records().iter().any(|r| r["qname"] == "second.example"));
+
+    // Outside an attempt: nothing the log doesn't keep.
+    set_attempt(env.edge(), None);
+    udp_q(addr, &Q::new("third.example", 1)).await;
+    udp_q(addr, &Q::new("y.ads.example", 1)).await;
+    env.q_record("y.ads.example").await;
+    assert!(transition("third.example").is_none());
+    assert!(!env.q_records().iter().any(|r| r["qname"] == "third.example"));
+    env.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Review round 2 (re-check of the edge DNS data path): regressions for the validated findings.
 

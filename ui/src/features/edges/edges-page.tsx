@@ -27,7 +27,7 @@ const TABS = [
 
 function AddEdge() {
   return (
-    <Button asChild size="sm">
+    <Button asChild>
       <Link to="/new/edge">
         <PlusIcon /> Add edge
       </Link>
@@ -157,16 +157,17 @@ function Waiting({ pending }: { pending: PendingEdge[] }) {
   const out = useOutcome();
   const forget = useEdgeMutation((fp: string) => unwrap(client.DELETE("/api/ui/v1/edges/pending/{fp}", { params: { path: { fp } } })));
   const columns: Column<PendingEdge>[] = [
-    { id: "key", header: "Key fingerprint", priority: "primary", cell: (p) => <CopyValue value={p.key} label="Copy the key fingerprint" /> },
+    { id: "key", header: "Key fingerprint", priority: "primary", cell: (p) => <CopyValue value={p.key} label={`Copy the key fingerprint ${p.key}`} /> },
     {
       id: "act",
+      className: "max-sm:w-28",
       header: "Actions",
       headerHidden: true,
       priority: "action",
       cell: (p) => (
         <span className="flex flex-wrap justify-end gap-2">
-          <Button asChild size="sm">
-            <Link to="/new/edge" search={{ pending: p.key_path }}>
+          <Button asChild size="sm" className="max-sm:h-auto max-sm:max-w-full max-sm:px-1 max-sm:py-1 max-sm:text-center max-sm:whitespace-normal">
+            <Link to="/new/edge" search={{ pending: p.key_path }} aria-label={`Review and approve key ${p.key}`}>
               Review and approve
             </Link>
           </Button>
@@ -180,7 +181,7 @@ function Waiting({ pending }: { pending: PendingEdge[] }) {
             confirmLabel="Forget the key"
             onConfirm={() => void out.run({ doing: "Forgetting the key…", done: "The key was forgotten", failed: "The key was not forgotten" }, () => forget.mutateAsync(p.key_path))}
           >
-            <Button size="sm" variant="outline" disabled={out.busy}>
+            <Button size="sm" variant="outline" disabled={out.busy} aria-label={`Forget key ${p.key}`}>
               Forget
             </Button>
           </Confirm>

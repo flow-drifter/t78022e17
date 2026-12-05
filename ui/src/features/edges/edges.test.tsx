@@ -233,9 +233,10 @@ describe("the Edges page", () => {
     // The whole fingerprint: it is compared character by character.
     expect(within(table).getByText(WAITING.key)).toBeInTheDocument();
     expect(within(table).getByRole("columnheader", { name: "Name it claims" })).toBeInTheDocument();
-    expect(within(table).getByRole("link", { name: "Review and approve" })).toHaveAttribute("href", `/new/edge?pending=${WAITING.key_path}`);
+    expect(within(table).getByRole("button", { name: `Copy the key fingerprint ${WAITING.key}` })).toBeInTheDocument();
+    expect(within(table).getByRole("link", { name: `Review and approve key ${WAITING.key}` })).toHaveAttribute("href", `/new/edge?pending=${WAITING.key_path}`);
     expect(screen.getByRole("tab", { name: /Waiting for approval/ })).toHaveTextContent("1");
-    await user.click(within(table).getByRole("button", { name: "Forget" }));
+    await user.click(within(table).getByRole("button", { name: `Forget key ${WAITING.key}` }));
     await user.click(within(await screen.findByRole("alertdialog", { name: "Forget this key?" }, T)).getByRole("button", { name: "Forget the key" }));
     await waitFor(() => expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual([`DELETE /edges/pending/${WAITING.key_path}`]), T);
     expect(await screen.findByText("No key is waiting.", undefined, T)).toBeInTheDocument();

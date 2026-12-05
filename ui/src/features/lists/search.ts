@@ -40,6 +40,26 @@ export function parseSafetyChecksSearch(s: Record<string, unknown>): SafetyCheck
   return { bundle: str(s.bundle, 128) };
 }
 
+export const FEED_LIST_VIEWS = [
+  { value: "attention", label: "Needing attention" },
+  { value: "unused", label: "In no bundle" },
+  { value: "manual", label: "Manual lists" },
+  { value: "provider", label: "From a provider" },
+] as const;
+
+export function feedListView(value: unknown) {
+  return FEED_LIST_VIEWS.find(option => option.value === value)?.value;
+}
+
+export function parseListFilterSearch(s: Record<string, unknown>): { q?: string } {
+  const q = str(s.q);
+  return { q: q?.trim() ? q : undefined };
+}
+
+export function parseFeedListSearch(s: Record<string, unknown>): { q?: string; show?: (typeof FEED_LIST_VIEWS)[number]["value"] } {
+  return { ...parseListFilterSearch(s), show: feedListView(s.show) };
+}
+
 export const FEED_TABS = ["file", "entries", "settings", "updates", "advanced"] as const;
 export interface FeedSearch extends InvestigationSearch {
   tab?: (typeof FEED_TABS)[number] | "overview";

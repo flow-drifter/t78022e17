@@ -226,7 +226,7 @@ pub fn new_provider_source_gen(c: &Connection, provider: &str) -> rusqlite::Resu
     let g = next_generation(c, &format!("provider:{provider}"))?;
     ensure_provider_state(c, provider)?;
     c.execute(
-        "UPDATE feed_provider_state SET source_gen = ?2 WHERE provider_id = ?1",
+        "UPDATE feed_provider_state SET source_gen = ?2, creation_gen = coalesce(creation_gen, ?2) WHERE provider_id = ?1",
         params![provider, g],
     )?;
     Ok(g)
@@ -277,6 +277,7 @@ pub fn provider_source_current(
 /// A provider as stored, with its generations, read in one statement so they agree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredProvider {
+    pub proxy: Option<String>,
     pub module: String,
     pub config: serde_json::Value,
     pub files: serde_json::Value,
@@ -287,12 +288,13 @@ pub struct StoredProvider {
 
 impl StoredProvider {
     /// True when the stored provider is the one `d` describes, as far as what a check reads and
-    /// lists goes (`module`, `config`, `files`, `exclude`).
+    /// lists goes (`proxy`, `module`, `config`, `files`, `exclude`).
     pub fn is(&self, d: &crate::config::model::FeedProviderDef) -> bool {
         fn json<T: Serialize>(v: &T) -> serde_json::Value {
             serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
         }
-        self.module == d.module
+        self.proxy == d.proxy
+            && self.module == d.module
             && self.config == d.config
             && self.files == json(&d.files)
             && self.exclude == json(&d.exclude)
@@ -302,11 +304,12 @@ impl StoredProvider {
 pub fn stored_provider(c: &Connection, provider: &str) -> rusqlite::Result<Option<StoredProvider>> {
     let parse = |s: String| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null);
     c.query_row(
-        "SELECT p.module, p.config_json, p.files_json, p.exclude_json, s.source_gen, s.list_gen FROM feed_providers p
+        "SELECT p.module, p.config_json, p.files_json, p.exclude_json, s.source_gen, s.list_gen, p.proxy_id FROM feed_providers p
          LEFT JOIN feed_provider_state s ON s.provider_id = p.id WHERE p.id = ?1",
         [provider],
         |r| {
             Ok(StoredProvider {
+                proxy: r.get(6)?,
                 module: r.get(0)?,
                 config: parse(r.get(1)?),
                 files: parse(r.get(2)?),

@@ -9,7 +9,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { qk, useEntities, useSecrets } from "@/api/queries";
-import type { SecretOnEdge } from "@/api/types";
+import type { ProxyDef, SecretOnEdge } from "@/api/types";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Field } from "@/components/patterns/field";
 import { ConfirmImpact } from "@/components/patterns/impact";
@@ -29,7 +29,7 @@ export { SECRET_NAME };
 
 /** What uses a secret: a provider whose settings name it. */
 export interface SecretUser {
-  kind: "Feed provider" | "Lookup provider";
+  kind: "Feed provider" | "Lookup provider" | "Proxy";
   id: string;
   label: string;
 }
@@ -50,11 +50,18 @@ export function secretRefs(value: unknown, out = new Set<string>()): Set<string>
  * Who uses each secret, read the way core reads it before it refuses a delete: a feed provider's
  * settings and its change notifications, and a lookup provider's settings.
  */
-export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown; trigger?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[]): Map<string, SecretUser[]> {
+export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown; trigger?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[], proxies: ProxyDef[] = []): Map<string, SecretUser[]> {
   const out = new Map<string, SecretUser[]>();
   const add = (name: string, u: SecretUser) => out.set(name, [...(out.get(name) ?? []), u]);
   for (const p of feedProviders) for (const n of secretRefs([p.config, p.trigger])) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
   for (const p of lookupProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Lookup provider", id: p.id ?? "", label: p.name || p.id || "" });
+  for (const p of proxies) {
+    const auth = p.authentication;
+    if (!auth) continue;
+    const refs = [auth.password_secret];
+    if ("username_secret" in auth) refs.push(auth.username_secret);
+    for (const n of secretRefs(refs)) add(n, { kind: "Proxy", id: p.id, label: p.name });
+  }
   return out;
 }
 
@@ -120,6 +127,14 @@ function EdgeStates({ edges }: { edges: SecretOnEdge[] }) {
   );
 }
 
+function SecretUserLink({ user }: Readonly<{ user: SecretUser }>) {
+  const label = <SafeText>{user.label}</SafeText>;
+  const className = "underline underline-offset-2";
+  if (user.kind === "Proxy") return <Link to="/proxies" className={className}>{label}</Link>;
+  const to = user.kind === "Feed provider" ? "/feed-providers/$providerId" : "/lookup-providers/$providerId";
+  return <Link to={to} params={{ providerId: user.id }} className={className}>{label}</Link>;
+}
+
 function UserLinks({ users }: { users: SecretUser[] | null }) {
   if (users === null) return <span className="text-muted-foreground">Not known</span>;
   if (users.length === 0) return <span className="text-muted-foreground">Nothing</span>;
@@ -128,15 +143,7 @@ function UserLinks({ users }: { users: SecretUser[] | null }) {
       {users.map((u) => (
         <span key={`${u.kind}:${u.id}`}>
           <span className="text-small text-muted-foreground">{u.kind} </span>
-          {u.kind === "Feed provider" ? (
-            <Link to="/feed-providers/$providerId" params={{ providerId: u.id }} className="underline underline-offset-2">
-              <SafeText>{u.label}</SafeText>
-            </Link>
-          ) : (
-            <Link to="/lookup-providers/$providerId" params={{ providerId: u.id }} className="underline underline-offset-2">
-              <SafeText>{u.label}</SafeText>
-            </Link>
-          )}
+          <SecretUserLink user={u} />
         </span>
       ))}
     </span>
@@ -147,6 +154,7 @@ export function SecretsPage() {
   const qc = useQueryClient();
   const secrets = useSecrets();
   const feedProviders = useEntities("feed-providers");
+  const proxies = useEntities("proxies");
   const lookupProviders = useEntities("lookup-providers");
   const [name, setName] = React.useState("");
   const [value, setValue] = React.useState("");
@@ -154,8 +162,8 @@ export function SecretsPage() {
   const [deleting, setDeleting] = React.useState<Row | null>(null);
   const valueInput = React.useRef<HTMLInputElement>(null);
   const { outcome, run, clear, busy } = useOutcome();
-  const usersKnown = feedProviders.data !== undefined && lookupProviders.data !== undefined;
-  const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data) : null;
+  const usersKnown = feedProviders.data !== undefined && lookupProviders.data !== undefined && proxies.data !== undefined;
+  const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data, proxies.data) : null;
   const stored = secrets.data ?? [];
   const rows: Row[] = [
     ...stored.map(
@@ -283,7 +291,7 @@ export function SecretsPage() {
     <div>
       <PageHeader
         title="Secrets"
-        description="A secret is a named credential, such as an API token, that a feed provider or lookup provider needs to sign in to its service. The provider's settings name it as ${secret:name}. A value can be set and replaced but never read back: it is not shown, exported or written to the history. An edge gets only the secrets its own lookup providers need, encrypted to that edge's key."
+        description="A secret is a named credential, such as an API token, that a provider or proxy needs to sign in to its service. The provider's settings name it as ${secret:name}. A value can be set and replaced but never read back: it is not shown, exported or written to the history. An edge gets only the secrets its own lookup providers need, encrypted to that edge's key."
       />
       <div className="space-y-4">
         {secrets.data === undefined ? (
@@ -295,9 +303,9 @@ export function SecretsPage() {
         ) : (
           <>
             {secrets.error && <RefetchError error={secrets.error} onRetry={() => void secrets.refetch()} />}
-            {!usersKnown && (feedProviders.error || lookupProviders.error) && (
+            {!usersKnown && (feedProviders.error || lookupProviders.error || proxies.error) && (
               <p role="status" className="rounded-md border border-dashed px-3 py-2 text-body text-muted-foreground">
-                The providers could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.
+                The providers or proxies could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.
               </p>
             )}
             <CollectionTable
@@ -308,7 +316,7 @@ export function SecretsPage() {
               rowLabel={(r) => r.name}
               empty={<Empty title="No secrets yet">Add one below when a provider needs a token or password. Until a provider's settings name it, a secret is not used by anything.</Empty>}
             />
-            {rows.some((r) => r.users !== null && r.users.length > 0 && r.state !== "missing") && <Explain>A secret that is still used cannot be deleted: core refuses it. Remove it from the provider's settings first.</Explain>}
+            {rows.some((r) => r.users !== null && r.users.length > 0 && r.state !== "missing") && <Explain>A secret that is still used cannot be deleted: core refuses it. Remove it from the provider or proxy settings first.</Explain>}
             {rows.some((r) => r.edges.length > 0) && <Explain>A new value shows as in use on an edge only once the edge reports using it. Until then the edge keeps using the value it had.</Explain>}
           </>
         )}
@@ -335,8 +343,8 @@ export function SecretsPage() {
         onOpenChange={(o) => !o && setDeleting(null)}
         title={`Delete the secret ${deleting?.name ?? ""}?`}
         effect="Its value is deleted and cannot be recovered from Picket."
-        consumers={deleting?.users === null ? { state: "unknown", why: "the providers could not be read" } : { state: "known", items: [] }}
-        none="No feed provider or lookup provider uses it."
+        consumers={deleting?.users === null ? { state: "unknown", why: "the providers or proxies could not be read" } : { state: "known", items: [] }}
+        none="No provider or proxy uses it."
         confirmLabel="Delete secret"
         destructive
         onConfirm={() => deleting && remove(deleting)}

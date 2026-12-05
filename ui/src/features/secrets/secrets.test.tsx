@@ -80,6 +80,15 @@ describe("what uses a secret", () => {
     expect(users.get("hook")).toEqual([{ kind: "Feed provider", id: "gh", label: "GitHub" }]);
   });
 
+  it("counts only a proxy's selected global secret references", () => {
+    const proxy = { id: "relay", name: "Relay", address: "192.0.2.10:1080" };
+    const password_secret = "${secret:shared-password}";
+    const literal = { ...proxy, authentication: { username: "${secret:literal}", password_secret } };
+    const shared = { ...proxy, authentication: { username_secret: "${secret:shared-user}", password_secret } };
+    expect([...secretUsers([], [], [literal]).keys()]).toEqual(["shared-password"]);
+    expect([...secretUsers([], [], [shared]).keys()].sort()).toEqual(["shared-password", "shared-user"]);
+  });
+
   it("follows core's rule for a name", () => {
     for (const ok of ["a", "aws_key-2", "x".repeat(64)]) expect(SECRET_NAME.test(ok), ok).toBe(true);
     for (const bad of ["", "Upper", "with space", "dot.name", "x".repeat(65)]) expect(SECRET_NAME.test(bad), bad).toBe(false);
@@ -112,11 +121,11 @@ describe("Secrets", () => {
     await row("gh_token");
     await waitFor(() => expect(screen.getByRole("button", { name: "Delete gh_token" })).toBeDisabled(), T);
     expect(screen.getByRole("button", { name: "Delete vt_key" })).toBeDisabled();
-    expect(screen.getByText("A secret that is still used cannot be deleted: core refuses it. Remove it from the provider's settings first.")).toBeInTheDocument();
+    expect(screen.getByText("A secret that is still used cannot be deleted: core refuses it. Remove it from the provider or proxy settings first.")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Delete spare" }));
     const dialog = await screen.findByRole("alertdialog", { name: "Delete the secret spare?" }, T);
     expect(dialog).toHaveTextContent("Its value is deleted and cannot be recovered from Picket.");
-    expect(dialog).toHaveTextContent("No feed provider or lookup provider uses it.");
+    expect(dialog).toHaveTextContent("No provider or proxy uses it.");
     await user.click(within(dialog).getByRole("button", { name: "Delete secret" }));
     expect(await screen.findByText("spare was deleted", undefined, T)).toBeInTheDocument();
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /secrets/spare"]);
@@ -180,15 +189,15 @@ describe("Secrets", () => {
     await waitFor(async () => expect(await row("vt_key")).toHaveTextContent("Has a value"), T);
   });
 
-  it("says what uses each secret is not known when the providers cannot be read, and keeps Delete behind a confirmation that says so", async () => {
+  it.each(["/lookup-providers", "/proxies"])("shows unknown usage when %s cannot be read and explains it before Delete", async (path) => {
     const user = userEvent.setup();
-    core([{ method: "GET", path: "/lookup-providers", refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "core is busy" } }) }]);
+    core([{ method: "GET", path, refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "core is busy" } }) }]);
     renderApp("/secrets");
-    expect(await screen.findByText("The providers could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.", undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText("The providers or proxies could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.", undefined, T)).toBeInTheDocument();
     expect(await row("gh_token")).toHaveTextContent("Not known");
     expect(within(screen.getByRole("table", { name: "Secrets" })).queryByText("hook_secret")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Delete gh_token" }));
-    expect(await screen.findByRole("alertdialog", undefined, T)).toHaveTextContent("the providers could not be read");
+    expect(await screen.findByRole("alertdialog", undefined, T)).toHaveTextContent("the providers or proxies could not be read");
   });
 
   it("says where each value comes from, copies a reference, and leaves a read-only source's secrets to it", async () => {

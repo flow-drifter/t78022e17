@@ -60,9 +60,16 @@ pub struct Schema {
 /// Version 19 adds `activation_windows` for core's transition replay check (#153 step 6b).
 /// Version 20 adds `feed_provider_state.schedule_dirty` so pending trigger-edit schedule updates
 /// survive a restart if persistence fails. Version 21 retains Core-clock async lookup waterfalls.
+/// Version 22 stores reusable outbound proxies and provider route selections.
+/// Version 23 distinguishes successive SQS triggers with identical settings.
+/// Version 24: the transition replay takes every query of a window whatever the query log keeps
+/// (decision record 0043), so `activation_windows` drops its coverage flags
+/// (`allow_coverage_zero`, `allow_coverage_zero_profiles_json`, `logging_off_profiles_json`),
+/// counts the transition-only records kept and not kept, as `activation_query_bounds` does before
+/// the window exists, and records the transition-only rows a checked window still has to delete.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 21,
+    version: 24,
     sql: CORE_SQL,
 };
 
@@ -240,6 +247,11 @@ CREATE TABLE upstreams (
     operator TEXT
 ) STRICT;
 
+CREATE TABLE proxies (
+    id TEXT PRIMARY KEY,
+    body_json TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE upstream_groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -265,6 +277,7 @@ CREATE TABLE feed_providers (
     config_json TEXT NOT NULL,
     trigger_json TEXT NOT NULL,
     files_json TEXT NOT NULL DEFAULT '[]',
+    proxy_id TEXT,
     exclude_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
@@ -761,6 +774,17 @@ CREATE UNIQUE INDEX edge_events_result ON edge_events(edge_id, result_id) WHERE 
 -- kind: 'attempt', 'resume', 'after_degraded' or 'start_from_disk'.
 -- status: 'open', 'pending', 'checked' or 'unavailable'.
 -- dirty: 1 while new events or late-arriving records for this window await replay.
+-- transition_only_count: records the query log doesn't keep that ingest kept for the replay only
+-- (decision record 0043); transition_only_not_kept: those it didn't (past the per-window bound, or
+-- in a partition from before log schema 7), reported apart from what was checked: the sums of
+-- transition_counts_json, per partition hour the partition's own totals (`transition_only_seen`),
+-- so a batch counted again after a failure changes nothing.
+-- transition_drop_json: the cursor (`<hour>+t` keys) of the transition-only rows a checked window
+-- still has to delete; NULL once deleted (retried after a failure or a restart).
+-- transition_dropped: 1 once a checked window set its transition-only rows to go; its scan is
+-- never reset after that, since a replay from the start would miss them.
+-- transition_keep_blocks: 1 when such a window had false blocks: its blocked transition-only rows
+-- stay (until retention) for a late leftover reclassification, which re-reads them.
 CREATE TABLE activation_windows (
     edge_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
@@ -795,14 +819,18 @@ CREATE TABLE activation_windows (
     false_allow_count INTEGER NOT NULL DEFAULT 0,
     mixed_state INTEGER NOT NULL DEFAULT 0,
     mixed_state_revisions_json TEXT NOT NULL DEFAULT '[]',
-    allow_coverage_zero INTEGER NOT NULL DEFAULT 0,
-    allow_coverage_zero_profiles_json TEXT NOT NULL DEFAULT '[]',
-    logging_off_profiles_json TEXT NOT NULL DEFAULT '[]',
+    transition_only_count INTEGER NOT NULL DEFAULT 0,
+    transition_only_not_kept INTEGER NOT NULL DEFAULT 0,
+    transition_counts_json TEXT NOT NULL DEFAULT '{}',
+    transition_drop_json TEXT,
+    transition_dropped INTEGER NOT NULL DEFAULT 0,
+    transition_keep_blocks INTEGER NOT NULL DEFAULT 0,
     checked_at TEXT,
     PRIMARY KEY (edge_id, attempt_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX activation_windows_work ON activation_windows(status, dirty);
 CREATE INDEX activation_windows_open ON activation_windows(edge_id, boot) WHERE status = 'open';
+CREATE INDEX activation_windows_drop ON activation_windows(edge_id) WHERE transition_drop_json IS NOT NULL;
 
 -- Unmatched query timestamp bounds for attempt IDs ingested before their boundary event arrives
 -- (or when `activation_started` was dropped); consumed when the window is created and expired
@@ -812,6 +840,9 @@ CREATE TABLE activation_query_bounds (
     attempt_id TEXT NOT NULL,
     first_query_at TEXT NOT NULL,
     last_query_at TEXT NOT NULL,
+    transition_only_count INTEGER NOT NULL DEFAULT 0,
+    transition_only_not_kept INTEGER NOT NULL DEFAULT 0,
+    transition_counts_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (edge_id, attempt_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -1201,6 +1232,9 @@ CREATE TABLE feed_provider_state (
     nudged_at TEXT,
     k REAL,
     trigger_state_json TEXT,
+    creation_gen INTEGER,
+    proxy_gen INTEGER NOT NULL DEFAULT 0,
+    trigger_gen INTEGER NOT NULL DEFAULT 0,
     source_gen INTEGER,
     last_check_at TEXT,
     last_ok_at TEXT,
@@ -1827,6 +1861,7 @@ mod tests {
         "policy_drops",
         "preset_pending",
         "profiles",
+        "proxies",
         "rate_limit_pauses",
         "restore_applied",
         "restore_holds",

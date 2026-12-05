@@ -1,15 +1,27 @@
 //! Activation transition replay check (#153 §4, step 6b).
 //!
-//! Core checks every activation window by replaying the window's logged queries from the
-//! activating edge against the attempt's previous complete revision `O` and target revision `T`
-//! (and any leftover revisions for `after_degraded` and `start_from_disk` windows):
+//! Core checks every activation window by replaying the window's queries from the activating
+//! edge against the attempt's previous complete revision `O` and target revision `T` (and any
+//! leftover revisions for `after_degraded` and `start_from_disk` windows). It gets every query the
+//! edge served during the attempt whatever the profile's `query_log` keeps (decision record 0043):
 //!
 //! - **Windows** live in `activation_windows` in `core.db`, driven by edge boundary events
 //!   (`activation_started`, `activation_completed`, `activation_failed`, `activation_reverted`,
 //!   `activation_unstaged` with `reason = "start_from_disk"`) and new boots (`edge_boots`).
 //! - **Selection** matches query records by `(edge_id, attempt_id)` across retained log
 //!   partitions, so held queries logged in the next window's seq range and spooled/late logs after
-//!   a restart still land in their own attempt.
+//!   a restart still land in their own attempt. Each partition has two sources: its `events`
+//!   (records the query log keeps; cursor key the hour) and its
+//!   [`super::partition::TRANSITION_ONLY`] table (records it doesn't, `transition_only` on the
+//!   wire; cursor key the hour with [`TRANSITION_KEY_SUFFIX`]).
+//! - **Transition-only records** are read by nothing but this check: not the query log, device
+//!   views, trials, search or an evidence rule. Ingest keeps at most
+//!   [`MAX_TRANSITION_ONLY_PER_WINDOW`] per window; past it only a record's key is kept, and it is
+//!   counted (`transition_only_not_kept`) and reported apart from what was checked (`not_kept`).
+//!   Once a closed window is `checked` and final (its start seen, its endpoints known, so no later
+//!   event can reset its scan), the rows its cursor passed are deleted: recorded in the same
+//!   transaction (`transition_drop_json`) and retried until done ([`drop_pending_transition_only`]).
+//!   Otherwise they go with their partition under `query_logs` retention.
 //! - **Retention pins** ([`pinned_revisions`]) hold every open/pending window's `O`, `T` and
 //!   leftover manifests, configs, bundle heads (`bundle_versions`, and transitively `feed_runs`)
 //!   and verdict-set heads until the window is checked or its boundary and latest query age past
@@ -41,7 +53,7 @@ use ipnet::{IpNet, Ipv4Net};
 use jiff::Timestamp;
 use picket_api::edge_config::{
     BlockResponseType, Client, FailMode, LookupAttachment, LookupTiming, Manifest, PrivateReverse, Profile,
-    QueryLog, ResponseChecks,
+    ResponseChecks,
 };
 use picket_api::logs::{
     BundleVersion, Decision, EventRecord, LookupItem, LookupVerdict, MatchKind, Stage, Versions, event_kind,
@@ -89,6 +101,14 @@ const PARTITION_SCAN_SLACK: jiff::SignedDuration = jiff::SignedDuration::from_ho
 const WINDOW_ERROR_BACKOFF_BASE_SECS: i64 = 30;
 /// Maximum backoff for a persistently failing window (15 minutes).
 const WINDOW_ERROR_BACKOFF_MAX_SECS: i64 = 900;
+
+/// Most transition-only records (decision record 0043) ingest keeps for one window, so a long or
+/// stuck window can't grow without limit; past it only their keys are kept, and they are counted
+/// (`activation_windows.transition_only_not_kept`) and reported apart from what was checked.
+/// About a day of a busy home network's queries: an attempt normally lasts seconds.
+pub const MAX_TRANSITION_ONLY_PER_WINDOW: i64 = 100_000;
+/// Appended to an hour key for the cursor of that partition's transition-only rows.
+pub const TRANSITION_KEY_SUFFIX: &str = "+t";
 
 /// Window kind values stored in `activation_windows.kind`.
 pub const KIND_ATTEMPT: &str = "attempt";
@@ -147,8 +167,8 @@ struct WindowRow {
     false_allow_count: i64,
     mixed_state: bool,
     mixed_state_revisions: BTreeSet<String>,
-    allow_coverage_zero_profiles: BTreeSet<String>,
-    logging_off_profiles: BTreeSet<String>,
+    /// Transition-only records ingest didn't keep (`transition_only_not_kept`).
+    not_kept: i64,
 }
 
 /// Collects every manifest, config, bundle head, verdict-set head and boot referenced by an open
@@ -385,15 +405,82 @@ pub fn close_older_boots_from_batch_in(
     )
 }
 
+/// What one batch brought of an attempt's queries (#153 §4; decision record 0043).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttemptQueries {
+    /// The earliest and latest query timestamps.
+    pub first: String,
+    pub last: String,
+    /// Per partition hour (its key) the batch wrote transition-only records to: how many of the
+    /// attempt's records that partition holds, kept and not kept (past
+    /// [`MAX_TRANSITION_ONLY_PER_WINDOW`], or in a partition from before log schema 7). Totals,
+    /// not what the batch added, so applying them again changes nothing.
+    pub hours: BTreeMap<String, (i64, i64)>,
+}
+
+/// Merges per-hour transition-only counts (`transition_counts_json`, hour key → `[kept,
+/// not_kept]`) with `add`, each hour's the larger: a partition's counts only grow, so a stale or
+/// repeated value never lowers them. Returns the merged JSON and its sums.
+fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (String, i64, i64) {
+    let mut m: BTreeMap<String, (i64, i64)> = serde_json::from_str(json).unwrap_or_default();
+    for (hour, &(kept, not_kept)) in add {
+        let e = m.entry(hour.clone()).or_insert((0, 0));
+        *e = (e.0.max(kept), e.1.max(not_kept));
+    }
+    let kept = m.values().map(|v| v.0).sum();
+    let not_kept = m.values().map(|v| v.1).sum();
+    (
+        serde_json::to_string(&m).unwrap_or_else(|_| "{}".into()),
+        kept,
+        not_kept,
+    )
+}
+
+impl AttemptQueries {
+    /// A query at `ts` (RFC 3339, as stored).
+    pub fn note(&mut self, ts: &str) {
+        if self.first.is_empty() || ts < self.first.as_str() {
+            self.first = ts.to_string();
+        }
+        if ts > self.last.as_str() {
+            self.last = ts.to_string();
+        }
+    }
+}
+
+/// Transition-only records ingest kept so far for each of `attempts` on `edge`, from its window
+/// or, before the window exists, its `activation_query_bounds` row (decision record 0043): what
+/// [`MAX_TRANSITION_ONLY_PER_WINDOW`] is checked against. An edge's batches are stored one at a
+/// time, so the count can't move between this read and the batch's own update.
+pub fn transition_only_counts<'a>(
+    c: &Connection,
+    edge: &str,
+    attempts: impl IntoIterator<Item = &'a str>,
+) -> rusqlite::Result<BTreeMap<String, i64>> {
+    let mut st = c.prepare_cached(
+        "SELECT coalesce((SELECT transition_only_count FROM activation_windows
+                          WHERE edge_id = ?1 AND attempt_id = ?2), 0)
+              + coalesce((SELECT transition_only_count FROM activation_query_bounds
+                          WHERE edge_id = ?1 AND attempt_id = ?2), 0)",
+    )?;
+    let mut out = BTreeMap::new();
+    for aid in attempts {
+        let n: i64 = st.query_row(params![edge, aid], |r| r.get(0))?;
+        out.insert(aid.to_string(), n);
+    }
+    Ok(out)
+}
+
 /// Marks windows for any newly stored query `attempt_id`s dirty, advances their `first_query_at`
-/// and `last_query_at` bounds, and returns closed windows to `'pending'` so late, spooled, or
-/// held queries trigger a re-check. For attempt IDs whose window row does not exist yet (e.g. a
-/// query ingested before its boundary event or after a dropped `activation_started`), persists the
-/// bounds in `activation_query_bounds` so they are attached when the window is created.
+/// and `last_query_at` bounds, adds the transition-only records stored and dropped past the bound,
+/// and returns closed windows to `'pending'` so late, spooled, or held queries trigger a re-check.
+/// For attempt IDs whose window row does not exist yet (e.g. a query ingested before its boundary
+/// event or after a dropped `activation_started`), persists them in `activation_query_bounds` so
+/// they are attached when the window is created.
 pub fn mark_attempts_dirty_in(
     tx: &Transaction<'_>,
     edge: &str,
-    attempts: &BTreeMap<String, (String, String)>,
+    attempts: &BTreeMap<String, AttemptQueries>,
 ) -> rusqlite::Result<usize> {
     if attempts.is_empty() {
         return Ok(0);
@@ -410,22 +497,54 @@ pub fn mark_attempts_dirty_in(
              status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END
          WHERE edge_id = ?1 AND attempt_id = ?2",
     )?;
-    let mut pending_bounds = tx.prepare_cached(
-        "INSERT INTO activation_query_bounds(edge_id, attempt_id, first_query_at, last_query_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
-             first_query_at = min(activation_query_bounds.first_query_at, excluded.first_query_at),
-             last_query_at = max(activation_query_bounds.last_query_at, excluded.last_query_at)",
-    )?;
+    let counts_of = |table: &str, aid: &str| -> rusqlite::Result<Option<String>> {
+        tx.prepare_cached(&format!(
+            "SELECT transition_counts_json FROM {table} WHERE edge_id = ?1 AND attempt_id = ?2"
+        ))?
+        .query_row(params![edge, aid], |r| r.get(0))
+        .optional()
+    };
     let mut changed = 0usize;
-    for (aid, (min_ts, max_ts)) in attempts {
-        let min_hour_key = min_ts
+    for (aid, a) in attempts {
+        let min_hour_key = a
+            .first
             .parse::<Timestamp>()
             .ok()
             .map(|t| super::partition::hour_key(&super::partition::hour_start(&t)));
-        let n = upd.execute(params![edge, aid, min_ts, max_ts, min_hour_key])?;
-        if n == 0 {
-            pending_bounds.execute(params![edge, aid, min_ts, max_ts])?;
+        let n = upd.execute(params![edge, aid, a.first, a.last, min_hour_key])?;
+        if n > 0 {
+            if !a.hours.is_empty() {
+                let (json, kept, not_kept) = merge_transition_counts(
+                    &counts_of("activation_windows", aid)?.unwrap_or_default(),
+                    &a.hours,
+                );
+                tx.prepare_cached(
+                    "UPDATE activation_windows
+                     SET transition_counts_json = ?3, transition_only_count = ?4,
+                         transition_only_not_kept = ?5
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .execute(params![edge, aid, json, kept, not_kept])?;
+            }
+        } else {
+            let (json, kept, not_kept) = merge_transition_counts(
+                &counts_of("activation_query_bounds", aid)?.unwrap_or_default(),
+                &a.hours,
+            );
+            tx.prepare_cached(
+                "INSERT INTO activation_query_bounds(
+                     edge_id, attempt_id, first_query_at, last_query_at,
+                     transition_counts_json, transition_only_count, transition_only_not_kept
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
+                     first_query_at = min(activation_query_bounds.first_query_at, excluded.first_query_at),
+                     last_query_at = max(activation_query_bounds.last_query_at, excluded.last_query_at),
+                     transition_counts_json = excluded.transition_counts_json,
+                     transition_only_count = excluded.transition_only_count,
+                     transition_only_not_kept = excluded.transition_only_not_kept",
+            )?
+            .execute(params![edge, aid, a.first, a.last, json, kept, not_kept])?;
         }
         changed = changed.saturating_add(n);
     }
@@ -439,27 +558,49 @@ fn consume_pending_query_bounds_in(
     edge: &str,
     attempt_id: &str,
 ) -> rusqlite::Result<()> {
-    let found: Option<(String, String)> = tx
+    let found: Option<(String, String, String)> = tx
         .prepare_cached(
-            "SELECT first_query_at, last_query_at
+            "SELECT first_query_at, last_query_at, transition_counts_json
              FROM activation_query_bounds
              WHERE edge_id = ?1 AND attempt_id = ?2",
         )?
-        .query_row(params![edge, attempt_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![edge, attempt_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
-    let Some((first_ts, last_ts)) = found else {
+    let Some((first_ts, last_ts, bounds_counts)) = found else {
         return Ok(());
     };
+    let window_counts: String = tx
+        .prepare_cached(
+            "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .query_row(params![edge, attempt_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+    let add: BTreeMap<String, (i64, i64)> = serde_json::from_str(&bounds_counts).unwrap_or_default();
+    let (counts, transition_only, not_kept) = merge_transition_counts(&window_counts, &add);
     tx.prepare_cached("DELETE FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2")?
         .execute(params![edge, attempt_id])?;
     tx.prepare_cached(
         "UPDATE activation_windows
          SET first_query_at = min(coalesce(first_query_at, ?3), ?3),
              last_query_at = max(coalesce(last_query_at, ?4), ?4),
-             scan_hour = NULL
+             scan_hour = NULL,
+             transition_counts_json = ?5,
+             transition_only_count = ?6,
+             transition_only_not_kept = ?7
          WHERE edge_id = ?1 AND attempt_id = ?2",
     )?
-    .execute(params![edge, attempt_id, first_ts, last_ts])?;
+    .execute(params![
+        edge,
+        attempt_id,
+        first_ts,
+        last_ts,
+        counts,
+        transition_only,
+        not_kept
+    ])?;
     Ok(())
 }
 
@@ -630,7 +771,9 @@ fn merge_leftover_sources(
 
 /// Resets persisted replay cursor and accumulated counters when out-of-order events fill in a
 /// previously missing `prev_object_id`/`target_object_id` or change `start_from_disk` semantics
-/// on an already-scanned window.
+/// on an already-scanned window. Not once the window's transition-only rows were set to go
+/// (`transition_dropped`, decision record 0043): a replay from the start would miss them, so the
+/// verdicts the window reached while final stand.
 fn reset_window_scan_in(tx: &Transaction<'_>, edge: &str, attempt_id: &str) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE activation_windows
@@ -648,10 +791,8 @@ fn reset_window_scan_in(tx: &Transaction<'_>, edge: &str, attempt_id: &str) -> r
              false_allow_count = 0,
              mixed_state = 0,
              mixed_state_revisions_json = '[]',
-             allow_coverage_zero = 0,
-             allow_coverage_zero_profiles_json = '[]',
-             logging_off_profiles_json = '[]'
-         WHERE edge_id = ?1 AND attempt_id = ?2",
+             transition_drop_json = NULL
+         WHERE edge_id = ?1 AND attempt_id = ?2 AND transition_dropped = 0",
         params![edge, attempt_id],
     )?;
     Ok(())
@@ -1566,6 +1707,8 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
     if state.restore.logs_pending() {
         return Ok(0);
     }
+    // Deletions a failure or a restart left (decision record 0043).
+    drop_pending_transition_only(state, None).await;
     let now_s = crate::util::ts(&state.clock.now());
     let windows: Vec<WindowRow> = state
         .db
@@ -1577,8 +1720,7 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
                         close_reason, status, dirty, cursor_json, scan_hour, leftover_cursor_json,
                         leftover_unavailable, reset_alerts, checked_count, determined_count,
                         indeterminate_count, false_block_count, false_allow_count,
-                        mixed_state, mixed_state_revisions_json,
-                        allow_coverage_zero_profiles_json, logging_off_profiles_json
+                        mixed_state, mixed_state_revisions_json, transition_only_not_kept
                  FROM activation_windows
                  WHERE (status = 'pending'
                         OR (status = 'open' AND (dirty > 0 OR leftover_cursor_json IS NOT NULL)))
@@ -1601,11 +1743,6 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
                         .map(|s| serde_json::from_str(s).unwrap_or_default());
                     let mixed_revs_json: String = r.get(28)?;
                     let mixed_state_revisions = serde_json::from_str(&mixed_revs_json).unwrap_or_default();
-                    let allow_zero_json: String = r.get(29)?;
-                    let allow_coverage_zero_profiles =
-                        serde_json::from_str(&allow_zero_json).unwrap_or_default();
-                    let logging_off_json: String = r.get(30)?;
-                    let logging_off_profiles = serde_json::from_str(&logging_off_json).unwrap_or_default();
                     Ok(WindowRow {
                         edge_id: r.get(0)?,
                         attempt_id: r.get(1)?,
@@ -1639,8 +1776,7 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
                         false_allow_count: r.get(26)?,
                         mixed_state: r.get::<_, i64>(27)? != 0,
                         mixed_state_revisions,
-                        allow_coverage_zero_profiles,
-                        logging_off_profiles,
+                        not_kept: r.get(29)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1744,8 +1880,6 @@ struct CheckOutcome {
     false_allows: Vec<Rec>,
     mixed_state: bool,
     mixed_state_revisions: BTreeSet<String>,
-    allow_coverage_zero_profiles: BTreeSet<String>,
-    logging_off_profiles: BTreeSet<String>,
     next_cursor: BTreeMap<String, i64>,
     min_query_ts: Option<String>,
     max_query_ts: Option<String>,
@@ -1764,18 +1898,18 @@ fn false_block_summary(
     total_false_blocks: i64,
     mixed_state: bool,
     leftovers: &[String],
-    allow_zero: &[String],
-    logging_off: &[String],
 ) -> (String, JsonValue) {
     let title = if mixed_state {
         let revs: Vec<&str> = leftovers.iter().map(|s| picket_api::ids::short_id(s)).collect();
         format!(
-            "Edge {edge_name}: {total_false_blocks} false block(s) during mixed-state activation ({total_checked} checked; leftover revision(s): {})",
+            "Edge {edge_name}: {total_false_blocks} false block(s) during mixed-state activation ({total_checked} checked{}; leftover revision(s): {})",
+            not_kept_note(w.not_kept),
             revs.join(", ")
         )
     } else {
         format!(
-            "Edge {edge_name}: {total_false_blocks} false block(s) during activation transition ({total_checked} checked)"
+            "Edge {edge_name}: {total_false_blocks} false block(s) during activation transition ({total_checked} checked{})",
+            not_kept_note(w.not_kept)
         )
     };
     let details = json!({
@@ -1797,17 +1931,20 @@ fn false_block_summary(
         "determined": total_determined,
         "indeterminate": total_indeterminate,
         "false_blocks": total_false_blocks,
-        "allow_coverage_zero": !allow_zero.is_empty(),
-        "allow_coverage_zero_profiles": allow_zero,
-        "logging_off_profiles": logging_off,
+        "not_kept": w.not_kept,
     });
     (title, details)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "formats every summary field of a transition_false_allow alert"
-)]
+/// The title's note of a window's records core didn't keep to check (decision record 0043).
+fn not_kept_note(not_kept: i64) -> String {
+    if not_kept > 0 {
+        format!(", {not_kept} not kept")
+    } else {
+        String::new()
+    }
+}
+
 fn false_allow_summary(
     edge_name: &str,
     w: &WindowRow,
@@ -1815,11 +1952,10 @@ fn false_allow_summary(
     total_determined: i64,
     total_indeterminate: i64,
     total_false_allows: i64,
-    allow_zero: &[String],
-    logging_off: &[String],
 ) -> (String, JsonValue) {
     let title = format!(
-        "Edge {edge_name}: {total_false_allows} false allow(s) during activation transition ({total_checked} checked)"
+        "Edge {edge_name}: {total_false_allows} false allow(s) during activation transition ({total_checked} checked{})",
+        not_kept_note(w.not_kept)
     );
     let details = json!({
         "edge": w.edge_id,
@@ -1837,9 +1973,7 @@ fn false_allow_summary(
         "determined": total_determined,
         "indeterminate": total_indeterminate,
         "false_allows": total_false_allows,
-        "allow_coverage_zero": !allow_zero.is_empty(),
-        "allow_coverage_zero_profiles": allow_zero,
-        "logging_off_profiles": logging_off,
+        "not_kept": w.not_kept,
     });
     (title, details)
 }
@@ -1948,6 +2082,7 @@ async fn check_window_records(
         records,
         has_more,
         next_scan_hour,
+        totals,
     } = page;
     // 2. Replay on a read connection against O, T (and leftover revisions).
     let an = state.analysis.clone();
@@ -1983,17 +2118,38 @@ async fn check_window_records(
     let restore = state.restore.clone();
     let now_s = crate::util::now_ts();
 
-    let ch = state
+    let edge_id = w.edge_id.clone();
+    let attempt_id = w.attempt_id.clone();
+    let (ch, drop_after) = state
         .db
         .write(move |c| {
             if restore.logs_pending() || !restore.is_current(generation) {
-                return Ok::<_, anyhow::Error>(Changes::default());
+                return Ok::<_, anyhow::Error>((Changes::default(), false));
             }
             let tx = c.transaction()?;
             // Guard against concurrent deletion, cursor reset, or revision/leftover metadata
             // updates while we were replaying.
             if !window_snapshot_unchanged(&tx, &w)? {
-                return Ok(Changes::default());
+                return Ok((Changes::default(), false));
+            }
+            // The partitions' transition-only totals for the hours this page visited: counts an
+            // earlier batch's core.db write lost come back here (decision record 0043).
+            let mut w = w;
+            if !totals.is_empty() {
+                let cur: String = tx.query_row(
+                    "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+                    params![w.edge_id, w.attempt_id],
+                    |r| r.get(0),
+                )?;
+                let (json, kept, not_kept) = merge_transition_counts(&cur, &totals);
+                tx.execute(
+                    "UPDATE activation_windows
+                     SET transition_counts_json = ?3, transition_only_count = ?4,
+                         transition_only_not_kept = ?5
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    params![w.edge_id, w.attempt_id, json, kept, not_kept],
+                )?;
+                w.not_kept = not_kept;
             }
 
             let mut ch = Changes::default();
@@ -2050,10 +2206,11 @@ async fn check_window_records(
                     an.capture.forget_count();
                 }
                 alerts.committed(&ch);
-                return Ok(ch);
+                return Ok((ch, false));
             }
 
             let mut snapshot_attempted = false;
+            let mut drop_after = false;
             let commit_res: Result<()> = (|| {
                 let total_checked = w
                     .checked_count
@@ -2075,23 +2232,12 @@ async fn check_window_records(
                 let mut mixed_revs = w.mixed_state_revisions.clone();
                 mixed_revs.extend(outcome.mixed_state_revisions.iter().cloned());
                 let mixed_changed = mixed_state != w.mixed_state || mixed_revs != w.mixed_state_revisions;
-                let mut allow_zero = w.allow_coverage_zero_profiles.clone();
-                allow_zero.extend(outcome.allow_coverage_zero_profiles.iter().cloned());
-                let mut logging_off = w.logging_off_profiles.clone();
-                logging_off.extend(outcome.logging_off_profiles.iter().cloned());
 
                 let next_cursor_json =
                     serde_json::to_string(&outcome.next_cursor).unwrap_or_else(|_| "{}".into());
                 let mixed_revs_vec: Vec<String> = mixed_revs.into_iter().collect();
-                let allow_zero_vec: Vec<String> = allow_zero.into_iter().collect();
-                let logging_off_vec: Vec<String> = logging_off.into_iter().collect();
                 let mixed_revs_json =
                     serde_json::to_string(&mixed_revs_vec).unwrap_or_else(|_| "[]".into());
-                let allow_zero_json =
-                    serde_json::to_string(&allow_zero_vec).unwrap_or_else(|_| "[]".into());
-                let logging_off_json =
-                    serde_json::to_string(&logging_off_vec).unwrap_or_else(|_| "[]".into());
-                let allow_zero_flag = i64::from(!allow_zero_vec.is_empty());
 
                 // Only clear `dirty` and finalize a closed window when the page exhausted every
                 // retained partition and no concurrent event/log bumped `dirty`. If an earlier
@@ -2112,16 +2258,16 @@ async fn check_window_records(
 
                 tx.execute(
                     "UPDATE activation_windows
-                     SET status = CASE WHEN ?17 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN ?4 ELSE status END,
-                         dirty = CASE WHEN ?17 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN 0 ELSE dirty END,
+                     SET status = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN ?4 ELSE status END,
+                         dirty = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN 0 ELSE dirty END,
                          cursor_json = ?5,
-                         scan_hour = CASE WHEN dirty = ?3 THEN ?20 ELSE NULL END,
+                         scan_hour = CASE WHEN dirty = ?3 THEN ?17 ELSE NULL END,
                          first_query_at = CASE
-                             WHEN ?18 IS NOT NULL THEN min(coalesce(first_query_at, ?18), ?18)
+                             WHEN ?15 IS NOT NULL THEN min(coalesce(first_query_at, ?15), ?15)
                              ELSE first_query_at
                          END,
                          last_query_at = CASE
-                             WHEN ?19 IS NOT NULL THEN max(coalesce(last_query_at, ?19), ?19)
+                             WHEN ?16 IS NOT NULL THEN max(coalesce(last_query_at, ?16), ?16)
                              ELSE last_query_at
                          END,
                          reset_alerts = 0,
@@ -2134,10 +2280,7 @@ async fn check_window_records(
                          false_allow_count = ?10,
                          mixed_state = ?11,
                          mixed_state_revisions_json = ?12,
-                         allow_coverage_zero = ?13,
-                         allow_coverage_zero_profiles_json = ?14,
-                         logging_off_profiles_json = ?15,
-                         checked_at = ?16
+                         checked_at = ?13
                      WHERE edge_id = ?1 AND attempt_id = ?2",
                     params![
                         w.edge_id,
@@ -2152,9 +2295,6 @@ async fn check_window_records(
                         total_fa,
                         i64::from(mixed_state),
                         mixed_revs_json,
-                        allow_zero_flag,
-                        allow_zero_json,
-                        logging_off_json,
                         now_s,
                         finished_all_pages,
                         outcome.min_query_ts,
@@ -2162,6 +2302,41 @@ async fn check_window_records(
                         next_scan_hour,
                     ],
                 )?;
+                // The transition-only rows the replay is done with go once the closed window is
+                // checked and final (decision record 0043). The status is read here, in the same
+                // transaction, so a late record that re-dirtied the window keeps them; and what
+                // to delete is recorded with it, so a failure or a restart can't forget it.
+                let checked = tx
+                    .query_row(
+                        "SELECT status FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+                        params![w.edge_id, w.attempt_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .is_some_and(|st| st == STATUS_CHECKED);
+                let to_drop: BTreeMap<&String, &i64> = outcome
+                    .next_cursor
+                    .iter()
+                    .filter(|(k, _)| k.ends_with(TRANSITION_KEY_SUFFIX))
+                    .collect();
+                if checked && window_is_final(&w) && !to_drop.is_empty() {
+                    // A window with false blocks keeps its blocked records: a late predecessor's
+                    // leftover revision re-reads them to tell a mixed state
+                    // ([`reclassify_window_leftovers`]), whenever it arrives.
+                    tx.execute(
+                        "UPDATE activation_windows
+                         SET transition_drop_json = ?3, transition_dropped = 1,
+                             transition_keep_blocks = ?4
+                         WHERE edge_id = ?1 AND attempt_id = ?2",
+                        params![
+                            w.edge_id,
+                            w.attempt_id,
+                            serde_json::to_string(&to_drop).unwrap_or_else(|_| "{}".into()),
+                            i64::from(total_fb > 0)
+                        ],
+                    )?;
+                    drop_after = true;
+                }
 
                 if w.reset_alerts {
                     // Reconcile stale alerts and evidence produced before late-arriving endpoints
@@ -2188,8 +2363,6 @@ async fn check_window_records(
                         total_fb,
                         mixed_state,
                         &mixed_revs_vec,
-                        &allow_zero_vec,
-                        &logging_off_vec,
                     );
                     let spec = RaiseSpec::new(
                         "transition_false_block",
@@ -2223,8 +2396,6 @@ async fn check_window_records(
                         total_fb,
                         mixed_state,
                         &mixed_revs_vec,
-                        &allow_zero_vec,
-                        &logging_off_vec,
                     );
                     let key = format!("transition_false_block:{}:{}", w.edge_id, w.attempt_id);
                     alerts.update_summary_in(&tx, &key, &title, &details, &mut ch)?;
@@ -2238,8 +2409,6 @@ async fn check_window_records(
                         total_determined,
                         total_indeterminate,
                         total_fa,
-                        &allow_zero_vec,
-                        &logging_off_vec,
                     );
                     let spec = RaiseSpec::new(
                         "transition_false_allow",
@@ -2268,8 +2437,6 @@ async fn check_window_records(
                         total_determined,
                         total_indeterminate,
                         total_fa,
-                        &allow_zero_vec,
-                        &logging_off_vec,
                     );
                     let key = format!("transition_false_allow:{}:{}", w.edge_id, w.attempt_id);
                     alerts.update_summary_in(&tx, &key, &title, &details, &mut ch)?;
@@ -2291,12 +2458,138 @@ async fn check_window_records(
             if !touched.is_empty() {
                 alerts.evidence_changed(c, &touched);
             }
-            Ok(ch)
+            Ok((ch, drop_after))
         })
         .await?;
 
     state.alerts.announce(ch);
+    if drop_after {
+        drop_pending_transition_only(state, Some((&edge_id, &attempt_id))).await;
+    }
     Ok(())
+}
+
+/// True when the transition-only rows `w` checked can go: its start was seen and its previous and
+/// target revisions are known, so no expected event resets its scan. An event that fills in a
+/// missing endpoint, or that changes the kind, resets the scan and replays every record from the
+/// start ([`reset_window_scan_in`]), so a window short of these keeps its rows until retention: a
+/// `start_from_disk` window too, which has no target. Once its rows are set to go, the window
+/// takes no reset at all (`transition_dropped`), so an unexpected one can't replay without them.
+fn window_is_final(w: &WindowRow) -> bool {
+    w.start_seen
+        && w.prev_object_id.is_some()
+        && w.target_object_id.is_some()
+        && w.kind != KIND_START_FROM_DISK
+}
+
+/// Most windows whose transition-only rows one call deletes.
+const DROP_WINDOWS: i64 = 32;
+
+/// Deletes the transition-only rows (decision record 0043) checked windows recorded to delete
+/// (`transition_drop_json`: per partition, up to the rowid the replay evaluated), for `only` or for
+/// up to [`DROP_WINDOWS`] windows picked at random (so windows whose deletes keep failing can't
+/// hold back the others), and clears the record once every partition is done. A row a late
+/// record added past the cursor stays for the re-check it dirtied; a partition retention already
+/// deleted holds none. On a failure the record stays and the next turn tries again; nothing else
+/// reads the rows meanwhile. Each delete runs on the log writer, ordered with a config restore's
+/// deletions, and does nothing once a restore has begun or committed since: the restore deletes
+/// the windows, and a recreated partition's rowids mean nothing to the old cursor.
+pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, &str)>) {
+    let generation = state.restore.generation();
+    let only = only.map(|(e, a)| (e.to_string(), a.to_string()));
+    let pending: Vec<(String, String, String, bool)> = match state
+        .db
+        .read(move |c| {
+            let mut st = c.prepare_cached(
+                "SELECT edge_id, attempt_id, transition_drop_json, transition_keep_blocks
+                 FROM activation_windows
+                 WHERE transition_drop_json IS NOT NULL
+                   AND (?1 IS NULL OR (edge_id = ?1 AND attempt_id = ?2))
+                 ORDER BY random()
+                 LIMIT ?3",
+            )?;
+            let (e, a) = only.unzip();
+            let rows = st
+                .query_map(params![e, a, DROP_WINDOWS], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "could not read the transition-only rows to drop");
+            return;
+        }
+    };
+    for (edge_id, attempt_id, json, keep_blocks) in pending {
+        let cursor: BTreeMap<String, i64> = serde_json::from_str(&json).unwrap_or_default();
+        let mut done = true;
+        for (key, &max_rowid) in &cursor {
+            let Some(hour) = key
+                .strip_suffix(TRANSITION_KEY_SUFFIX)
+                .and_then(super::partition::parse_hour_key)
+            else {
+                continue;
+            };
+            let (edge, attempt, gate) = (edge_id.clone(), attempt_id.clone(), state.restore.clone());
+            let res = state
+                .logs
+                .writer()
+                .with_partition(hour, move |p| {
+                    if gate.logs_pending() || !gate.is_current(generation) {
+                        return Ok(false);
+                    }
+                    if p.has_table(super::partition::TRANSITION_ONLY) {
+                        p.conn.execute(
+                            "DELETE FROM transition_only
+                             WHERE edge_id = ?1 AND attempt_id = ?2 AND rowid <= ?3
+                               AND (NOT ?4 OR decision IS NOT 'block')",
+                            params![edge, attempt, max_rowid, keep_blocks],
+                        )?;
+                    }
+                    Ok(true)
+                })
+                .await;
+            match res {
+                Ok(Some(true) | None) => {}
+                Ok(Some(false)) => done = false,
+                Err(e) => {
+                    done = false;
+                    tracing::warn!(
+                        edge = %edge_id,
+                        attempt = %attempt_id,
+                        partition = %key,
+                        error = %format!("{e:#}"),
+                        "could not drop a checked window's transition-only records; retrying later"
+                    );
+                }
+            }
+        }
+        if !done {
+            continue;
+        }
+        let gate = state.restore.clone();
+        let res = state
+            .db
+            .write(move |c| {
+                if gate.logs_pending() || !gate.is_current(generation) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                c.execute(
+                    "UPDATE activation_windows SET transition_drop_json = NULL
+                     WHERE edge_id = ?1 AND attempt_id = ?2 AND transition_drop_json = ?3",
+                    params![edge_id, attempt_id, json],
+                )?;
+                Ok(())
+            })
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(error = %format!("{e:#}"), "could not record dropped transition-only records");
+        }
+    }
 }
 
 /// Summary of reclassifying one page of already-processed block records against newly discovered
@@ -2426,9 +2719,6 @@ async fn reclassify_window_records(
                     // Keep the existing alert summary consistent with the window's cleared
                     // mixed-state fields even when a remaining leftover revision is unavailable.
                     let mixed_revs_vec: Vec<String> = w.mixed_state_revisions.iter().cloned().collect();
-                    let allow_zero_vec: Vec<String> =
-                        w.allow_coverage_zero_profiles.iter().cloned().collect();
-                    let logging_off_vec: Vec<String> = w.logging_off_profiles.iter().cloned().collect();
                     let (title, details) = false_block_summary(
                         &edge_name,
                         &w,
@@ -2438,8 +2728,6 @@ async fn reclassify_window_records(
                         w.false_block_count,
                         w.mixed_state,
                         &mixed_revs_vec,
-                        &allow_zero_vec,
-                        &logging_off_vec,
                     );
                     let key = format!("transition_false_block:{}:{}", w.edge_id, w.attempt_id);
                     alerts.update_summary_in(&tx, &key, &title, &details, &mut ch)?;
@@ -2481,8 +2769,6 @@ async fn reclassify_window_records(
             )?;
 
             if w.false_block_count > 0 && (mixed_changed || !has_more) {
-                let allow_zero_vec: Vec<String> = w.allow_coverage_zero_profiles.iter().cloned().collect();
-                let logging_off_vec: Vec<String> = w.logging_off_profiles.iter().cloned().collect();
                 let (title, details) = false_block_summary(
                     &edge_name,
                     &w,
@@ -2492,8 +2778,6 @@ async fn reclassify_window_records(
                     w.false_block_count,
                     mixed_state,
                     &mixed_revs_vec,
-                    &allow_zero_vec,
-                    &logging_off_vec,
                 );
                 let key = format!("transition_false_block:{}:{}", w.edge_id, w.attempt_id);
                 alerts.update_summary_in(&tx, &key, &title, &details, &mut ch)?;
@@ -2533,13 +2817,19 @@ fn load_window_reclassify_page(
     let mut has_more = false;
     let mut visited = 0usize;
     let hours: Vec<Timestamp> = cache.hours.iter().map(|(h, _)| *h).collect();
-    for hour in hours {
+    'hours: for hour in hours {
         let hour_key = super::partition::hour_key(&hour);
-        let Some(&max_rowid) = max_cursor.get(&hour_key).filter(|&&id| id > 0) else {
-            continue;
-        };
-        let after_rowid = leftover_cursor.get(&hour_key).copied().unwrap_or(0);
-        if after_rowid >= max_rowid {
+        // Each source of the partition with block records past the leftover cursor.
+        let sources: Vec<(&str, String, i64, i64)> = SOURCES
+            .iter()
+            .filter_map(|&(table, transition)| {
+                let key = cursor_key(&hour_key, transition);
+                let max_rowid = max_cursor.get(&key).copied().filter(|&id| id > 0)?;
+                let after_rowid = leftover_cursor.get(&key).copied().unwrap_or(0);
+                (after_rowid < max_rowid).then_some((table, key, after_rowid, max_rowid))
+            })
+            .collect();
+        if sources.is_empty() {
             continue;
         }
         if visited >= max_partitions {
@@ -2548,35 +2838,33 @@ fn load_window_reclassify_page(
         }
         visited += 1;
         let Some(part) = cache.open(hour)? else {
-            completed_hours.push((hour_key, max_rowid));
+            completed_hours.extend(sources.into_iter().map(|(_, key, _, max)| (key, max)));
             continue;
         };
-        if !part.has_column("events", "attempt_id") {
-            completed_hours.push((hour_key, max_rowid));
-            continue;
-        }
-        let remaining = limit.saturating_sub(records.len());
-        let fetch = i64::try_from(remaining.saturating_add(1)).unwrap_or(i64::MAX);
-        let rows = record::load(
-            part,
-            "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.decision = 'block'
-               AND e.rowid > ?3 AND e.rowid <= ?4
-             ORDER BY e.rowid LIMIT ?5",
-            params![edge_id, attempt_id, after_rowid, max_rowid, fetch],
-        )?;
-        let mut hit_limit = false;
-        for r in rows {
-            if records.len() >= limit {
-                has_more = true;
-                hit_limit = true;
-                break;
+        for (table, key, after_rowid, max_rowid) in sources {
+            if !part.has_column(table, "attempt_id") {
+                completed_hours.push((key, max_rowid));
+                continue;
             }
-            records.push((hour_key.clone(), r));
+            let remaining = limit.saturating_sub(records.len());
+            let fetch = i64::try_from(remaining.saturating_add(1)).unwrap_or(i64::MAX);
+            let rows = record::load_from(
+                part,
+                table,
+                "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.decision = 'block'
+                   AND e.rowid > ?3 AND e.rowid <= ?4
+                 ORDER BY e.rowid LIMIT ?5",
+                params![edge_id, attempt_id, after_rowid, max_rowid, fetch],
+            )?;
+            for r in rows {
+                if records.len() >= limit {
+                    has_more = true;
+                    break 'hours;
+                }
+                records.push((key.clone(), r));
+            }
+            completed_hours.push((key, max_rowid));
         }
-        if hit_limit {
-            break;
-        }
-        completed_hours.push((hour_key, max_rowid));
     }
     Ok(ReclassifyPage {
         records,
@@ -2703,6 +2991,21 @@ fn evaluate_leftover_reclassify(
     Ok(out)
 }
 
+/// The tables of a partition the replay reads, each with whether its rows are transition-only:
+/// `events` (the query log's records) and [`super::partition::TRANSITION_ONLY`] (decision record
+/// 0043). The window's cursor keeps a rowid per hour and table ([`cursor_key`]).
+const SOURCES: &[(&str, bool)] = &[("events", false), (super::partition::TRANSITION_ONLY, true)];
+
+/// The cursor key of an hour's `events` (the hour key) or transition-only rows (the hour key and
+/// [`TRANSITION_KEY_SUFFIX`], which sorts right after its hour).
+fn cursor_key(hour_key: &str, transition: bool) -> String {
+    if transition {
+        format!("{hour_key}{TRANSITION_KEY_SUFFIX}")
+    } else {
+        hour_key.to_string()
+    }
+}
+
 /// One bounded page of unevaluated query records for a window.
 struct WindowPage {
     records: Vec<(String, Rec)>,
@@ -2711,6 +3014,10 @@ struct WindowPage {
     /// into `activation_windows.scan_hour` so sparse multi-day windows make forward progress across
     /// empty partitions without rescanning them on the next page.
     next_scan_hour: Option<String>,
+    /// Per partition hour visited, the window's transition-only totals there
+    /// (`transition_only_totals`, decision record 0043): merged into the window's counts with the
+    /// page, so an hour whose counts core.db failed to record is reconciled by the next check.
+    totals: BTreeMap<String, (i64, i64)>,
 }
 
 /// Computes the inclusive `[lo_hour, hi_hour]` partition bounds for `w` from its boundary and
@@ -2764,15 +3071,19 @@ fn load_window_page(
     let mut has_more = false;
     let mut visited = 0usize;
     let mut last_completed_hour = w.scan_hour.clone();
+    let mut totals = BTreeMap::new();
     let (lo_hour, hi_hour) = window_hour_bounds(w);
     let hours: Vec<Timestamp> = cache.hours.iter().map(|(h, _)| *h).collect();
-    for hour in hours {
+    'hours: for hour in hours {
         let hour_key = super::partition::hour_key(&hour);
         if w.scan_hour.as_deref().is_some_and(|sh| hour_key.as_str() <= sh) {
             continue;
         }
         let in_bounds = lo_hour.is_none_or(|lo| hour >= lo) && hi_hour.is_none_or(|hi| hour <= hi);
-        if !in_bounds && !w.cursor.contains_key(&hour_key) {
+        let in_cursor = SOURCES
+            .iter()
+            .any(|&(_, transition)| w.cursor.contains_key(&cursor_key(&hour_key, transition)));
+        if !in_bounds && !in_cursor {
             continue;
         }
         if visited >= max_partitions {
@@ -2784,29 +3095,40 @@ fn load_window_page(
             last_completed_hour = Some(hour_key);
             continue;
         };
-        if !part.has_column("events", "attempt_id") {
-            last_completed_hour = Some(hour_key);
-            continue;
+        if part.has_table("transition_only_totals")
+            && let Some(t) = part
+                .conn
+                .prepare_cached(
+                    "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .query_row(params![w.edge_id, w.attempt_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+        {
+            totals.insert(hour_key.clone(), t);
         }
-        let after_rowid = w.cursor.get(&hour_key).copied().unwrap_or(0);
-        let remaining = limit.saturating_sub(out.len());
-        let fetch = i64::try_from(remaining.saturating_add(1)).unwrap_or(i64::MAX);
-        let rows = record::load(
-            part,
-            "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.rowid > ?3 ORDER BY e.rowid LIMIT ?4",
-            params![w.edge_id, w.attempt_id, after_rowid, fetch],
-        )?;
-        let mut hit_limit = false;
-        for r in rows {
-            if out.len() >= limit {
-                has_more = true;
-                hit_limit = true;
-                break;
+        // The query log's records, then those only the replay takes (decision record 0043),
+        // each after its own cursor.
+        for &(table, transition) in SOURCES {
+            if !part.has_column(table, "attempt_id") {
+                continue;
             }
-            out.push((hour_key.clone(), r));
-        }
-        if hit_limit {
-            break;
+            let key = cursor_key(&hour_key, transition);
+            let after_rowid = w.cursor.get(&key).copied().unwrap_or(0);
+            let remaining = limit.saturating_sub(out.len());
+            let fetch = i64::try_from(remaining.saturating_add(1)).unwrap_or(i64::MAX);
+            let rows = record::load_from(
+                part,
+                table,
+                "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.rowid > ?3 ORDER BY e.rowid LIMIT ?4",
+                params![w.edge_id, w.attempt_id, after_rowid, fetch],
+            )?;
+            for r in rows {
+                if out.len() >= limit {
+                    has_more = true;
+                    break 'hours;
+                }
+                out.push((key.clone(), r));
+            }
         }
         last_completed_hour = Some(hour_key);
     }
@@ -2815,6 +3137,7 @@ fn load_window_page(
         records: out,
         has_more,
         next_scan_hour,
+        totals,
     })
 }
 
@@ -2956,8 +3279,6 @@ fn evaluate_window(
         false_allows: Vec::new(),
         mixed_state: false,
         mixed_state_revisions: BTreeSet::new(),
-        allow_coverage_zero_profiles: BTreeSet::new(),
-        logging_off_profiles: BTreeSet::new(),
         next_cursor: w.cursor.clone(),
         min_query_ts,
         max_query_ts,
@@ -3004,21 +3325,6 @@ fn evaluate_window(
     if w.kind != KIND_START_FROM_DISK && target_rev.is_none() {
         out.unavailable = Some("activation window lacks target manifest".into());
         return Ok(out);
-    }
-
-    // Record allow-side coverage warnings for profiles in O and T.
-    for rev in prev_rev.iter().chain(target_rev.iter()) {
-        for (pid, prof) in &rev.config.profiles {
-            match prof.query_log {
-                QueryLog::BlockedAndProblems => {
-                    out.allow_coverage_zero_profiles.insert(pid.clone());
-                }
-                QueryLog::None => {
-                    out.logging_off_profiles.insert(pid.clone());
-                }
-                QueryLog::All => {}
-            }
-        }
     }
 
     let env = Env { c, caches, model };
@@ -4666,8 +4972,7 @@ mod tests {
             false_allow_count: 0,
             mixed_state: false,
             mixed_state_revisions: BTreeSet::new(),
-            allow_coverage_zero_profiles: BTreeSet::new(),
-            logging_off_profiles: BTreeSet::new(),
+            not_kept: 0,
         };
         let (lo, hi) = window_hour_bounds(&w);
         assert_eq!(lo, Some("2026-12-01T08:00:00Z".parse().unwrap()));

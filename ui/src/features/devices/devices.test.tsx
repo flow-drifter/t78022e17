@@ -216,8 +216,9 @@ describe("a device", () => {
     const impact = document.querySelector("[data-slot=impact]") as HTMLElement;
     await user.click(within(impact).getByRole("button", { name: "Preview a query" }));
     const dialog = await screen.findByRole("dialog", { name: "Preview a query" });
-    expect(within(dialog).getByLabelText("Compare with")).toHaveValue("proposed");
-    await user.selectOptions(within(dialog).getByLabelText("Edge"), EDGE);
+    expect(within(dialog).getByLabelText("Compare with")).toHaveTextContent("Pending change");
+    await user.click(within(dialog).getByRole("combobox", { name: "Edge" }));
+    await user.click(await screen.findByRole("option", { name: /^gw / }));
     await user.type(within(dialog).getByLabelText("Name"), "example.org");
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
     await waitFor(() => expect(calls.filter((c) => c.path === "/preview")).toHaveLength(1), T);
@@ -241,7 +242,8 @@ describe("a device", () => {
     const { router } = renderApp("/devices/tablet");
     await user.click(await screen.findByRole("button", { name: "Preview a query" }, T));
     let dialog = await screen.findByRole("dialog", { name: "Preview a query" });
-    await user.selectOptions(within(dialog).getByLabelText("Edge"), EDGE);
+    await user.click(within(dialog).getByRole("combobox", { name: "Edge" }));
+    await user.click(await screen.findByRole("option", { name: /^gw / }));
     await user.type(within(dialog).getByLabelText("Name"), "first.example");
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
     await within(dialog).findByText("First device result");
@@ -253,7 +255,8 @@ describe("a device", () => {
     expect(within(dialog).getByLabelText("Device")).toHaveValue("192.0.2.11");
     expect(within(dialog).getByLabelText("Name")).toHaveValue("");
     expect(within(dialog).queryByText("First device result")).not.toBeInTheDocument();
-    await user.selectOptions(within(dialog).getByLabelText("Edge"), EDGE);
+    await user.click(within(dialog).getByRole("combobox", { name: "Edge" }));
+    await user.click(await screen.findByRole("option", { name: /^gw / }));
     await user.type(within(dialog).getByLabelText("Name"), "second.example");
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
     await waitFor(() => expect(calls.filter((c) => c.path === "/preview")).toHaveLength(2), T);

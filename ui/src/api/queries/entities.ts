@@ -6,11 +6,12 @@ import { StaleEntity } from "../errors";
 import type { Outcome } from "../types";
 import { qk } from "./keys";
 
-export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boolean } = {}) {
+export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boolean; refetchInterval?: number } = {}) {
   return useQuery({
     queryKey: qk.config(kind),
     queryFn: ({ signal }) => listEntities(kind, signal),
     enabled: opts.enabled ?? true,
+    refetchInterval: opts.refetchInterval,
   });
 }
 
@@ -121,8 +122,9 @@ export function invalidateProviders(qc: ReturnType<typeof useQueryClient>) {
 export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind) {
   void qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
   void qc.invalidateQueries({ queryKey: qk.issues });
+  void qc.invalidateQueries({ queryKey: qk.changes });
   // Statuses derive from definitions.
-  if (!kind || kind === "feeds" || kind === "feed-providers") {
+  if (!kind || kind === "feeds" || kind === "feed-providers" || kind === "proxies") {
     void qc.invalidateQueries({ queryKey: ["feeds"] });
     invalidateProviders(qc);
   }
