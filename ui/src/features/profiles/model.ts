@@ -4,7 +4,7 @@
 // list, who a profile reaches, and how far a trial's figures can be trusted.
 import type { Provenance } from "@/components/patterns/setting-field";
 import type { DataValue } from "@/components/patterns/data-state";
-import type { BundleDef, BundleStatus, ClientDef, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, SeenDevice } from "@/api/types";
+import type { BundleDef, BundleStatus, ClientDef, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, SeenDevice, SourceRef } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
@@ -12,6 +12,7 @@ import { schemaDefault, schemaProvenance } from "@/lib/provenance";
 import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKUP_TIMING, PRIVATE_REVERSE, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { devicesUsingProfile } from "@/features/devices/protection";
+import { isClientRef } from "@/features/networks/model";
 
 export const PROFILE_SCHEMA = "ProfileDef";
 /** The system profile core's DNSSEC audit resolves through (core.md §8). */
@@ -46,7 +47,8 @@ export interface ProfileValues {
   private_reverse: string;
   response_checks: string;
   ttl: { min: number | null; max: number | null };
-  admitted_sources: string[];
+  /** Networks and client entries, as references (decision record 0220, "Networks"). */
+  admitted_sources: SourceRef[];
   browser_list: { enabled: boolean };
 }
 
@@ -80,7 +82,7 @@ export function valuesOf(p: Partial<ProfileDef> | undefined): ProfileValues {
     private_reverse: p?.private_reverse ?? d.private_reverse,
     response_checks: p?.response_checks ?? d.response_checks,
     ttl: { min: ttl.min ?? 0, max: ttl.max ?? 300 },
-    admitted_sources: [...(p?.admitted_sources ?? d.admitted_sources)],
+    admitted_sources: (p?.admitted_sources ?? d.admitted_sources).map((r) => ({ ...r })),
     browser_list: { enabled: p?.browser_list?.enabled ?? false },
   };
 }
@@ -218,9 +220,15 @@ const SAY: Record<string, (def: never) => string> = {
   "ttl.max": (d: number) => seconds(d),
   response_checks: (d: string) => label(RESPONSE_CHECKS, d),
   private_reverse: (d: string) => label(PRIVATE_REVERSE, d),
-  admitted_sources: () => "everyone (0.0.0.0/0 and ::/0)",
+  admitted_sources: () => "Everyone",
   "browser_list.enabled": (d: boolean) => onOff(d),
 };
+
+/** The built-in networks' names, for a reference read without the networks at hand. */
+const BUILT_IN_NAMES: Record<string, string> = { everyone: "Everyone", private: "Private networks", "this-machine": "This machine" };
+
+/** A reference in words: a built-in network by its name, another network by its id, a client entry as such. */
+export const refWords = (r: SourceRef) => (isClientRef(r) ? `client ${escapeControl(r.client)}` : (BUILT_IN_NAMES[r.network] ?? escapeControl(r.network)));
 
 /** A duration as core writes it (`1d`, `90m`), in words. */
 export function durationWords(d: string | null | undefined): string {
@@ -262,7 +270,7 @@ export function valueWords(path: string, v: ProfileValues): string {
   const value = valueAt(v, path);
   const say = SAY[path];
   if (path === "traffic_alerts.lookup_providers") return value === null ? "every security lookup provider" : (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "none";
-  if (path === "admitted_sources") return (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "no one";
+  if (path === "admitted_sources") return (value as SourceRef[]).length ? (value as SourceRef[]).map(refWords).join(", ") : "no one";
   if (value === null || value === undefined) return "—";
   if (say) return say(value as never);
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : JSON.stringify(value);

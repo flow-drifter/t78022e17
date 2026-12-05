@@ -2,13 +2,14 @@
 // look at Retention, and one save sends every changed setting, each as the key core stores.
 import * as React from "react";
 import { StaleEntity, StaleSettings, useSaveSettings } from "@/api/queries";
-import type { SettingsView } from "@/api/types";
+import type { NetworkRef, SettingsView } from "@/api/types";
 import { useFormState, type FormApi } from "@/components/patterns/form-shell";
 import type { ControlProps } from "@/components/patterns/field";
-import { AddressListInput, DurationInput } from "@/components/patterns/inputs";
+import { DurationInput } from "@/components/patterns/inputs";
 import { SettingField, type Provenance } from "@/components/patterns/setting-field";
 import { TagInput } from "@/components/patterns/tag-input";
 import { Input } from "@/components/ui/input";
+import { NetworkPicker } from "@/features/networks/network-picker";
 import { APPLIES_TEXT, RESET, SETTING, changedKeys, changesOf, defaultOf, defaultWords, isDefault, patchOf, resetKeys, sameValue, settingsRefusal, validate, valueWords, valuesOf, type Settings, type Values } from "./model";
 
 /** A setting another tab or admin changed since the draft was started. */
@@ -191,8 +192,8 @@ export function Setting({
           <NumberInput {...control} value={value as number | null} onChange={set} unit={c.unit} min={c.min} max={c.max} />
         ) : c.kind === "duration" ? (
           <DurationInput {...control} value={value as string | null} onChange={set} units={c.units} unitLabel={`${def.label}, unit`} />
-        ) : c.kind === "ranges" ? (
-          <AddressListInput {...control} value={(value as string[] | null) ?? []} onChange={set} placeholder={c.placeholder} />
+        ) : c.kind === "networks" ? (
+          <NetworkPicker {...control} addressOnly title={def.label} label={def.label} purpose={c.purpose} empty={c.empty} value={(value as NetworkRef[] | null) ?? []} onChange={set} />
         ) : c.kind === "names" || c.kind === "addresses" ? (
           // An address that is not one is named by the form's own check, under the field.
           <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={(value as string[] | null) ?? []} onChange={set} placeholder={c.placeholder} />

@@ -1834,6 +1834,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/networks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List networks */
+        get: operations["listNetworks"];
+        put?: never;
+        /** Create one of the networks */
+        post: operations["createNetworks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/networks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one of the networks */
+        get: operations["getNetworks"];
+        /** Replace one of the networks */
+        put: operations["putNetworks"];
+        post?: never;
+        /** Delete one of the networks */
+        delete: operations["deleteNetworks"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/openapi.json": {
         parameters: {
             query?: never;
@@ -3584,6 +3621,11 @@ export interface components {
             };
             /** @default [] */
             lookup_providers?: components["schemas"]["LookupProviderDef"][];
+            /**
+             * @description The admin's networks; the built-in ones come with the release.
+             * @default []
+             */
+            networks?: components["schemas"]["NetworkDef"][];
             /** @default [] */
             profiles?: components["schemas"]["ProfileDef"][];
             /** @default [] */
@@ -4178,7 +4220,7 @@ export interface components {
              *       "interfaces": []
              *     }
              */
-            firewall?: components["schemas"]["FirewallConfig"];
+            firewall?: components["schemas"]["EdgeFirewall"];
             /**
              * @description Stable id (`[a-z0-9-]`); generated when left out.
              * @default
@@ -4235,6 +4277,33 @@ export interface components {
              * @default 16
              */
             verdict_budget_mib?: number;
+        };
+        /**
+         * @description An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references
+         *     to networks. Rendering an edge's config expands them to the networks' address ranges
+         *     (`config::networks`), so the edge receives the same strings as before.
+         */
+        EdgeFirewall: {
+            /**
+             * Format: uint32
+             * @description How long an answer waits for the firewall to let its addresses through, in ms (0–2000).
+             * @default 20
+             */
+            ack_wait_ms?: number;
+            /**
+             * @description Networks every device may reach without a DNS answer, such as a local server reached by
+             *     address. Their address ranges apply; MAC addresses don't.
+             * @default []
+             */
+            always_reachable?: components["schemas"]["NetworkRef"][];
+            /**
+             * @description Networks whose devices' connections the firewall lets through unchecked; their DNS
+             *     queries are still filtered. Their address ranges apply; MAC addresses don't.
+             * @default []
+             */
+            exempt_sources?: components["schemas"]["NetworkRef"][];
+            /** @default [] */
+            interfaces?: components["schemas"]["FwInterface"][];
         };
         /** @description Advisory check of the interface names used by an edge's firewall and UniFi redirect settings. */
         EdgeInterfaceCheck: {
@@ -4399,7 +4468,7 @@ export interface components {
              *       "interfaces": []
              *     }
              */
-            firewall?: components["schemas"]["FirewallConfig"];
+            firewall?: components["schemas"]["EdgeFirewall"];
             /**
              * @description Stable id (`[a-z0-9-]`); generated when left out.
              * @default
@@ -4524,7 +4593,7 @@ export interface components {
          * @description The kinds of entity the UI API edits generically.
          * @enum {string}
          */
-        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
         /**
          * @description One entry of the feed's accepted version (storage.md §3 `feed_entries`): as its latest applied
          *     run left it, never an unfinished run's (#185).
@@ -4819,6 +4888,7 @@ export interface components {
              *       "forward_zones": [],
              *       "listeners": [],
              *       "lookup_providers": [],
+             *       "networks": [],
              *       "profiles": [],
              *       "proxies": [],
              *       "secrets": [],
@@ -5316,19 +5386,6 @@ export interface components {
              *     else a path.
              */
             match: string;
-        };
-        FirewallConfig: {
-            /**
-             * Format: uint32
-             * @default 20
-             */
-            ack_wait_ms?: number;
-            /** @default [] */
-            always_reachable?: string[];
-            /** @default [] */
-            exempt_sources?: string[];
-            /** @default [] */
-            interfaces?: components["schemas"]["FwInterface"][];
         };
         FirmwareMin: {
             /** @description The minimum UniFi OS version. */
@@ -6148,13 +6205,15 @@ export interface components {
         };
         ListsSettings: {
             /**
-             * @description Who may fetch browser lists, the LAN CA root and the extension downloads.
+             * @description Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their
+             *     address ranges apply (MAC addresses don't). Default: everyone.
              * @default [
-             *       "0.0.0.0/0",
-             *       "::/0"
+             *       {
+             *         "network": "everyone"
+             *       }
              *     ]
              */
-            allow_cidrs?: string[];
+            allow_networks?: components["schemas"]["NetworkRef"][];
             /**
              * @description The most often a DNS change rebuilds a profile's pruned browser list.
              * @default 30m
@@ -6821,10 +6880,11 @@ export interface components {
         MetricSeries: "queries" | "by_decision.allow" | "by_decision.block" | "by_decision.rewrite" | "by_decision.refused" | "by_decision.servfail" | "rejected" | "refused" | "cache_hits" | "cache_misses" | "stale_served" | "latency_us" | "panics" | "fw_ack_late" | "fw_servfail" | "upstream.queries" | "upstream.hedges" | "upstream.rtt_ms" | "upstream.errors" | "upstream.invalid" | "upstream.scrubbed" | "lookups.calls" | "lookups.call_ms" | "lookups.timeouts" | "lookups.late" | "lookups.errors" | "lookups.rejected" | "lookups.breaker_open" | "lookups.paused" | "lookups.cache_hits" | "lookups.set_hits" | "lookups.cache_misses" | "lookups.evictions" | "lookups.entries" | "lookups.bytes" | "lookups.inflight" | "cold.blocks" | "cold.unchecked" | "cold.page_reads" | "spool.bytes" | "spool.oldest_ts" | "logs.dropped" | "rss" | "bundle_mem" | "mem_available" | "cpu_ms.edge" | "cpu_ms.helper" | "cgroup_mem.unit" | "cgroup_mem.helper_rss" | "disk.data_dir.used" | "disk.data_dir.free" | "disk.ssd_dir.used" | "disk.ssd_dir.free" | "disk.data_dir.size" | "disk.data_dir.reserved" | "disk.ssd_dir.size" | "disk.ssd_dir.reserved" | "host_mem_size" | "host_swap_size" | "host_swap_used" | "host_zram_mem_used" | "host_cpu_busy_ratio" | "host_cpu_count" | "cgroup_mem_limit" | "cgroup_cpu_throttled_ms" | "fw.entries" | "fw.max" | "fw.rejects" | "fw.mon_rejects" | "log_records" | "log_dropped" | "log_answer_missing" | "log_checks" | "queries_by_transport" | "activations_failed" | "fw_repairs" | "tls_refused_unlogged" | "fw_drift" | "convergence_lag_s" | "feed_checks" | "feed_records_added" | "feed_records_deleted" | "feed_records" | "feed_parse_errors" | "feed_held_runs" | "lookup_calls" | "lookup_timeouts" | "lookup_errors" | "lookup_rejected" | "lookup_verdicts" | "lookup_dropped" | "lookup_queue" | "lookup_breaker_open" | "lookup_paused" | "rechecks" | "recheck_blocks" | "lookup_call_ms" | "queue_depth" | "queue_dropped" | "verdict_set_deltas" | "verdict_set_bases" | "verdict_set_records" | "verdict_set_overlay_bytes" | "feed_hits" | "trial_would_block" | "retro_hits" | "wire_mismatch" | "cold_missed_blocks" | "attribution_self_checks" | "evidence_bytes" | "analysis_skipped" | "dnssec_results" | "dnssec_fallback" | "dnssec_answers" | "dnssec_coverage" | "dnssec_dropped" | "crosscheck" | "core_rss" | "core_cpu_ms" | "core_disk_used" | "core_disk_free" | "core_disk_size" | "core_host_mem_size" | "core_host_mem_available" | "core_host_swap_size" | "core_host_swap_used" | "core_host_zram_mem_used" | "core_host_cpu_busy_ratio" | "core_host_cpu_count" | "core_cgroup_mem_limit" | "db_bytes" | "store_bytes" | "core_db_maintenance" | "job_ms";
         MetricsSettings: {
             /**
-             * @description Ranges that may read `GET /metrics`; empty turns the export off.
+             * @description Networks that may read `GET /metrics`; none (the default) turns the export off. Their
+             *     address ranges apply (MAC addresses don't).
              * @default []
              */
-            allow_cidrs?: string[];
+            allow_networks?: components["schemas"]["NetworkRef"][];
         };
         Mode: "replace" | "aggregate" | "drop";
         ModeSpec: {
@@ -6904,6 +6964,39 @@ export interface components {
             /** @description Whether core has seen it active on the edge. */
             state: components["schemas"]["NamedState"];
             target: string;
+        };
+        /**
+         * @description A named set of address ranges and MAC addresses that profiles, edges and settings refer to
+         *     by id. The built-in ones (`everyone`, `private`, `this-machine`) come from code: they are
+         *     listed with `system: true` and can't be edited or deleted.
+         */
+        NetworkDef: {
+            /**
+             * @description Address ranges (CIDR), single addresses and MAC addresses (`aa:bb:cc:dd:ee:ff`): 1 to
+             *     256, each once. A MAC address matches only on an edge that sees the device on its own
+             *     network, and only where a consumer matches devices by MAC (a profile's admitted sources).
+             */
+            entries: string[];
+            /** @description Stable id (`[a-z0-9-_]`); the built-in networks' ids are reserved. */
+            id: string;
+            /** @description How pickers list the network. */
+            name: string;
+            /**
+             * @description Built in (read-only).
+             * @default false
+             */
+            system?: boolean;
+        };
+        /** @description A page of NetworkDef items (cursor pagination). */
+        NetworkDefPage: {
+            items: components["schemas"]["NetworkDef"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor: string | null;
+        };
+        /** @description One entry of a list of networks only, such as an allow list: `{"network": "<id>"}`. */
+        NetworkRef: {
+            /** @description A network's id, built in or the admin's. */
+            network: string;
         };
         /** @description What happens next by itself. */
         Next: {
@@ -7419,13 +7512,16 @@ export interface components {
         /** @description A profile: the edge's fields plus core-only ones. */
         ProfileDef: {
             /**
-             * @description Address ranges, MACs and client names admitted; default everyone.
+             * @description Networks and client entries admitted to this profile; by default everyone
+             *     (`[{"network": "everyone"}]`). A query from elsewhere is refused before any rule is looked
+             *     at. Edges receive the networks' ranges and MAC addresses and the client entries' names.
              * @default [
-             *       "0.0.0.0/0",
-             *       "::/0"
+             *       {
+             *         "network": "everyone"
+             *       }
              *     ]
              */
-            admitted_sources?: string[];
+            admitted_sources?: components["schemas"]["SourceRef"][];
             /**
              * @description Allow bundles, in order (ladder step 2).
              * @default []
@@ -8930,9 +9026,10 @@ export interface components {
             lanca?: components["schemas"]["LancaSettings"];
             /**
              * @default {
-             *       "allow_cidrs": [
-             *         "0.0.0.0/0",
-             *         "::/0"
+             *       "allow_networks": [
+             *         {
+             *           "network": "everyone"
+             *         }
              *       ],
              *       "profile_recheck_interval": "30m"
              *     }
@@ -8946,7 +9043,7 @@ export interface components {
             lookups?: components["schemas"]["LookupsSettings"];
             /**
              * @default {
-             *       "allow_cidrs": []
+             *       "allow_networks": []
              *     }
              */
             metrics?: components["schemas"]["MetricsSettings"];
@@ -8978,9 +9075,10 @@ export interface components {
             /**
              * @default {
              *       "addresses": [],
-             *       "allow_cidrs": [
-             *         "0.0.0.0/0",
-             *         "::/0"
+             *       "allow_networks": [
+             *         {
+             *           "network": "everyone"
+             *         }
              *       ],
              *       "cert_file": null,
              *       "http_port": null,
@@ -9066,8 +9164,11 @@ export interface components {
                 zones?: string[] | null;
             };
             lists?: {
-                /** @description Who may fetch browser lists, the LAN CA root and the extension downloads. */
-                allow_cidrs?: string[] | null;
+                /**
+                 * @description Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their
+                 *     address ranges apply (MAC addresses don't). Default: everyone.
+                 */
+                allow_networks?: components["schemas"]["NetworkRef"][] | null;
                 /** @description A duration such as 30s, 2m, 24h, 7d or 1w */
                 profile_recheck_interval?: components["schemas"]["Duration"] | null;
             };
@@ -9076,8 +9177,11 @@ export interface components {
                 verdict_delta_s?: number | null;
             };
             metrics?: {
-                /** @description Ranges that may read `GET /metrics`; empty turns the export off. */
-                allow_cidrs?: string[] | null;
+                /**
+                 * @description Networks that may read `GET /metrics`; none (the default) turns the export off. Their
+                 *     address ranges apply (MAC addresses don't).
+                 */
+                allow_networks?: components["schemas"]["NetworkRef"][] | null;
             };
             resolver?: components["schemas"]["Resolver"] | null;
             /** @description Retention windows per data class (storage.md §4; default 72 h, feed checks 60 days). */
@@ -9118,8 +9222,11 @@ export interface components {
                  *     for verified HTTPS. This does not change binding or client access.
                  */
                 addresses?: string[] | null;
-                /** @description Who may reach the UI, the UI API and `/healthz`. */
-                allow_cidrs?: string[] | null;
+                /**
+                 * @description Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.
+                 *     Their address ranges apply (MAC addresses don't). Default: everyone.
+                 */
+                allow_networks?: components["schemas"]["NetworkRef"][] | null;
                 /** @description PEM certificate chain for `web.tls = file`. */
                 cert_file?: (string | null) | null;
                 /** @description Optional plain-HTTP port for `/lists/*` and the LAN CA root. */
@@ -9263,6 +9370,15 @@ export interface components {
         };
         /** @description Where a field's effective value comes from. */
         Source: "default" | "preset" | "override" | "managed";
+        /**
+         * @description One entry of a list of networks and client entries, such as a profile's admitted sources:
+         *     `{"network": "<id>"}` or `{"client": "<name>"}`.
+         */
+        SourceRef: {
+            network: string;
+        } | {
+            client: string;
+        };
         /** @description A span in which the provider wasn't checking as usual. */
         StateSpan: {
             from: string;
@@ -10127,13 +10243,15 @@ export interface components {
              */
             addresses?: string[];
             /**
-             * @description Who may reach the UI, the UI API and `/healthz`.
+             * @description Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.
+             *     Their address ranges apply (MAC addresses don't). Default: everyone.
              * @default [
-             *       "0.0.0.0/0",
-             *       "::/0"
+             *       {
+             *         "network": "everyone"
+             *       }
              *     ]
              */
-            allow_cidrs?: string[];
+            allow_networks?: components["schemas"]["NetworkRef"][];
             /**
              * @description PEM certificate chain for `web.tls = file`.
              * @default null
@@ -15349,6 +15467,181 @@ export interface operations {
             };
         };
     };
+    listNetworks: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+                /** @description Items per page (default 100, 1 to 500; else 400). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkDefPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    createNetworks: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NetworkDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getNetworks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkDef"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    putNetworks: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NetworkDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteNetworks: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     getOpenApi: {
         parameters: {
             query?: never;
@@ -16049,7 +16342,7 @@ export interface operations {
                  * @description The entity kind (`bundle`, `profile`, `lookup_provider`, …; `settings` with id
                  *     `settings`).
                  */
-                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
             };
             header?: never;
             path?: never;

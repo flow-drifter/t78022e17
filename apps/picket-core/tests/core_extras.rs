@@ -67,15 +67,15 @@ async fn extension_builds_are_served_open_with_their_sums() {
         let r = reqwest::get(format!("{}{bad}", c.base("http"))).await.unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
     }
-    // lists.allow_cidrs decides who may download.
+    // lists.allow_networks decides who may download.
     let r = ui(&c, Method::PUT, "/settings")
-        .json(&json!({"lists": {"allow_cidrs": ["10.0.0.0/8"]}}))
+        .json(&json!({"lists": {"allow_networks": [{"network": "private"}]}}))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let r = reqwest::get(format!("{}{path}", c.base("http"))).await.unwrap();
-    assert_ne!(r.status(), StatusCode::OK, "outside lists.allow_cidrs");
+    assert_ne!(r.status(), StatusCode::OK, "outside lists.allow_networks");
 }
 
 #[tokio::test(flavor = "multi_thread")]

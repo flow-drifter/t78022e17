@@ -166,7 +166,7 @@ function ExportPanel() {
 const RESTORE_REFUSED = new Set([400, 401, 403, 408, 409, 413, 422, 429, 507]);
 
 /** The access settings whose restored value decides whether this browser still reaches Picket. */
-const ACCESS_KEYS = ["web.port", "web.tls", "web.cert_file", "web.key_file", "web.names", "web.addresses", "web.allow_cidrs"];
+const ACCESS_KEYS = ["web.port", "web.tls", "web.cert_file", "web.key_file", "web.names", "web.addresses", "web.allow_networks"];
 /** The sign-in limits: a shorter one in the file can end this browser's sign-in. */
 const SESSION_KEYS = ["web.session_lifetime", "web.session_idle"];
 

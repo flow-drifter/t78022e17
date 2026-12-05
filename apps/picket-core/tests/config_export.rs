@@ -2436,3 +2436,65 @@ async fn legacy_feed_provider_journal_rows_are_masked_in_history_export_and_rest
         );
     }
 }
+
+/// Decision record 0220, "Networks": the admin's networks travel as entities (the built-in ones
+/// come with the release), the references to them as written, and a document whose references
+/// name nothing, or that redefines a built-in network, is refused before anything is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn networks_roundtrip_and_bad_ones_reject_the_document() {
+    let (srv, _) = server().await;
+    let c = core_with(&srv).await;
+    put_entity(
+        &c,
+        "networks",
+        "home",
+        json!({"id": "home", "name": "Home", "entries": ["192.168.1.0/24", "aa:bb:cc:dd:ee:01"]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "kids",
+        json!({"id": "kids", "name": "Kids", "admitted_sources": [{"network": "home"}, {"network": "private"}]}),
+    )
+    .await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"lists": {"allow_networks": [{"network": "home"}, {"network": "this-machine"}]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let (_, doc) = export(&c).await;
+    let home = json!([{"id": "home", "name": "Home", "entries": ["192.168.1.0/24", "aa:bb:cc:dd:ee:01"], "system": false}]);
+    assert_eq!(doc["configuration"]["networks"], home, "the built-in networks stay out");
+
+    let other = core_with(&srv).await;
+    let r = restore(&other, &doc).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let (_, again) = export(&other).await;
+    assert_eq!(again["configuration"]["networks"], home);
+    let kids = again["configuration"]["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "kids")
+        .unwrap()
+        .clone();
+    assert_eq!(kids["admitted_sources"], json!([{"network": "home"}, {"network": "private"}]));
+    assert_eq!(
+        again["configuration"]["settings"]["lists.allow_networks"],
+        json!([{"network": "home"}, {"network": "this-machine"}])
+    );
+
+    for (path, invalid) in [
+        ("/configuration/networks", json!([])),
+        ("/configuration/networks/0/id", json!("everyone")),
+        ("/configuration/networks/0/entries", json!(["not-an-address"])),
+    ] {
+        let mut bad = doc.clone();
+        *bad.pointer_mut(path).unwrap() = invalid;
+        let r = restore(&other, &bad).await;
+        assert!(r.status().is_client_error(), "{path}: {}", r.status());
+    }
+    assert_eq!(export(&other).await.1["configuration"]["networks"], home, "nothing was replaced");
+}

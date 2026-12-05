@@ -552,7 +552,7 @@ async fn a_record_core_cannot_store_is_dropped_and_an_io_failure_gets_503() {
 #[tokio::test(flavor = "multi_thread")]
 async fn heartbeat_metrics_take_deltas_within_a_boot_and_restart_from_zero() {
     let c = common::start_core(Some(
-        json!({"web": {"tls": "off"}, "metrics": {"allow_cidrs": ["127.0.0.0/8"]}}),
+        json!({"web": {"tls": "off"}, "metrics": {"allow_networks": [{"network": "this-machine"}]}}),
     ))
     .await;
     // Several heartbeats in a row: store each (core stores one per 20 s otherwise).

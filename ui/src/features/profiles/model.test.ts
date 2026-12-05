@@ -39,7 +39,7 @@ const base = (over: Partial<ProfileDef> = {}): ProfileValues => valuesOf({ id: "
 describe("a profile's values", () => {
   it("fills in core's defaults, and sends back the saved profile's own keys", () => {
     const v = valuesOf({ id: "kids", name: "Kids" });
-    expect(v).toMatchObject({ upstream_group: "cloudflare", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null }, admitted_sources: ["0.0.0.0/0", "::/0"] });
+    expect(v).toMatchObject({ upstream_group: "cloudflare", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null }, admitted_sources: [{ network: "everyone" }] });
     expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toMatchObject({ id: "kids", name: "Kids", system: true });
     // A list set to empty stays empty: it is a choice, not a missing value.
     expect(valuesOf({ traffic_alerts: { lookup_providers: [] }, admitted_sources: [] })).toMatchObject({ traffic_alerts: { lookup_providers: [] }, admitted_sources: [] });

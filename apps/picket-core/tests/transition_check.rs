@@ -18,7 +18,7 @@
 
 use crate::common;
 
-use common::bundles::{build, get, manual_feed, put_entity, save, wait};
+use common::bundles::{build, get, manual_feed, network, put_entity, save, wait};
 use common::edge::hello;
 use common::logs::{Setup, short, ts};
 use jiff::Timestamp;
@@ -2341,7 +2341,7 @@ async fn mac_based_admission_and_mac_reassignment_return_indeterminate_not_false
             "id": "p-mac-strict",
             "name": "p-mac-strict",
             "block": ["b1"],
-            "admitted_sources": ["aa:bb:cc:dd:ee:01"]
+            "admitted_sources": network(&s.c, "mac-01", &["aa:bb:cc:dd:ee:01"]).await
         }),
     )
     .await;

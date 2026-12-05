@@ -119,7 +119,7 @@ async fn a_session_where_needed_and_nowhere_else() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    // /metrics is off (404) while metrics.allow_cidrs is empty.
+    // /metrics is off (404) while metrics.allow_networks names no network.
     let m = get(&c, "/metrics", None).await;
     assert_eq!(m.status(), StatusCode::NOT_FOUND);
     assert_eq!(m.headers().get("content-security-policy").unwrap(), CSP);
@@ -257,7 +257,7 @@ async fn the_web_port_speaks_only_tls_1_3() {
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_open_for_its_ranges() {
     let c = start_core(Some(
-        json!({"web": {"tls": "off"}, "metrics": {"allow_cidrs": ["127.0.0.0/8", "::1/128"]}}),
+        json!({"web": {"tls": "off"}, "metrics": {"allow_networks": [{"network": "this-machine"}]}}),
     ))
     .await;
     let r = get(&c, "/metrics", None).await;
@@ -611,9 +611,9 @@ async fn mandatory_protections() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    // lists.allow_cidrs governs the LAN CA root; web.allow_cidrs the rest.
+    // lists.allow_networks governs the LAN CA root; web.allow_networks the rest.
     let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
-        .json(&json!({"lists": {"allow_cidrs": ["10.0.0.0/8"]}}))
+        .json(&json!({"lists": {"allow_networks": [{"network": "private"}]}}))
         .send()
         .await
         .unwrap();
@@ -624,7 +624,7 @@ async fn mandatory_protections() {
     );
     assert_eq!(get(&c, "/healthz", None).await.status(), StatusCode::OK);
     let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
-        .json(&json!({"web": {"allow_cidrs": ["10.0.0.0/8"]}}))
+        .json(&json!({"web": {"allow_networks": [{"network": "private"}]}}))
         .send()
         .await
         .unwrap();

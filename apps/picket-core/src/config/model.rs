@@ -12,8 +12,9 @@ use std::net::IpAddr;
 
 use picket_api::DurationStr;
 use picket_api::edge_config::{
-    CacheSettings, FirewallConfig, GroupStrategy, Limits, ListenerLimits, ListenerProto, ListenerTls,
-    LoggingConfig, LookupSettings, Platform, Profile, UnifiConfig, UpstreamProtocol, ZoneFallback,
+    CacheSettings, FirewallConfig, FwInterface, GroupStrategy, Limits, ListenerLimits, ListenerProto,
+    ListenerTls, LoggingConfig, LookupSettings, Platform, Profile, UnifiConfig, UpstreamProtocol,
+    ZoneFallback,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,9 @@ pub struct Model {
     /// In `position` order (edge.md §5: ties go to the first listed).
     pub clients: Vec<ClientDef>,
     pub profiles: BTreeMap<String, ProfileDef>,
+    /// The networks the admin defined; the built-in ones come from code
+    /// (`config::networks::builtins`) and are never stored.
+    pub networks: BTreeMap<String, NetworkDef>,
     pub proxies: BTreeMap<String, ProxyDef>,
     pub trust_stores: BTreeMap<String, TrustStoreDef>,
     pub upstreams: BTreeMap<String, UpstreamDef>,
@@ -80,7 +84,7 @@ pub struct EdgeSettings {
     /// The UI warns when the edge's sync lookup providers' `max_mib` total passes this.
     pub verdict_budget_mib: u32,
     /// Firewall interfaces and modes, `always_reachable`, `exempt_sources`.
-    pub firewall: FirewallConfig,
+    pub firewall: EdgeFirewall,
     /// UniFi options (the port-53 redirect check).
     pub unifi: UnifiConfig,
     pub cache: CacheSettings,
@@ -96,7 +100,7 @@ impl Default for EdgeSettings {
             bundle_budget_mib: 384,
             overlay_budget_mib: None,
             verdict_budget_mib: 16,
-            firewall: FirewallConfig::default(),
+            firewall: EdgeFirewall::default(),
             unifi: UnifiConfig::default(),
             cache: CacheSettings::default(),
             logging: LoggingConfig::default(),
@@ -112,6 +116,93 @@ impl EdgeSettings {
             Platform::Unifi => 16,
             Platform::Debian => 4,
         })
+    }
+}
+
+/// An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references
+/// to networks. Rendering an edge's config expands them to the networks' address ranges
+/// (`config::networks`), so the edge receives the same strings as before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct EdgeFirewall {
+    pub interfaces: Vec<FwInterface>,
+    /// Networks every device may reach without a DNS answer, such as a local server reached by
+    /// address. Their address ranges apply; MAC addresses don't.
+    pub always_reachable: Vec<NetworkRef>,
+    /// Networks whose devices' connections the firewall lets through unchecked; their DNS
+    /// queries are still filtered. Their address ranges apply; MAC addresses don't.
+    pub exempt_sources: Vec<NetworkRef>,
+    /// How long an answer waits for the firewall to let its addresses through, in ms (0–2000).
+    pub ack_wait_ms: u32,
+}
+
+impl Default for EdgeFirewall {
+    fn default() -> Self {
+        Self {
+            interfaces: vec![],
+            always_reachable: vec![],
+            exempt_sources: vec![],
+            ack_wait_ms: FirewallConfig::default().ack_wait_ms,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Networks (decision record 0220, "Networks")
+
+/// A named set of address ranges and MAC addresses that profiles, edges and settings refer to
+/// by id. The built-in ones (`everyone`, `private`, `this-machine`) come from code: they are
+/// listed with `system: true` and can't be edited or deleted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDef {
+    /// Stable id (`[a-z0-9-_]`); the built-in networks' ids are reserved.
+    pub id: String,
+    /// How pickers list the network.
+    pub name: String,
+    /// Address ranges (CIDR), single addresses and MAC addresses (`aa:bb:cc:dd:ee:ff`): 1 to
+    /// 256, each once. A MAC address matches only on an edge that sees the device on its own
+    /// network, and only where a consumer matches devices by MAC (a profile's admitted sources).
+    pub entries: Vec<String>,
+    /// Built in (read-only).
+    #[serde(default)]
+    pub system: bool,
+}
+
+/// One entry of a list of networks and client entries, such as a profile's admitted sources:
+/// `{"network": "<id>"}` or `{"client": "<name>"}`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SourceRef {
+    /// A network's id, built in or the admin's.
+    Network(String),
+    /// A client entry's name: its MACs and address ranges.
+    Client(String),
+}
+
+impl SourceRef {
+    /// `{"network": "everyone"}`.
+    pub fn everyone() -> Self {
+        Self::Network(super::networks::EVERYONE.into())
+    }
+}
+
+/// One entry of a list of networks only, such as an allow list: `{"network": "<id>"}`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkRef {
+    /// A network's id, built in or the admin's.
+    pub network: String,
+}
+
+impl NetworkRef {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { network: id.into() }
+    }
+
+    /// `{"network": "everyone"}`.
+    pub fn everyone() -> Self {
+        Self::new(super::networks::EVERYONE)
     }
 }
 
@@ -182,7 +273,7 @@ pub struct BrowserList {
 }
 
 /// A profile: the edge's fields plus core-only ones.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ProfileDef {
     /// A DNS label that never changes; it appears in DoH URLs and DoT names.
@@ -190,7 +281,14 @@ pub struct ProfileDef {
     pub name: String,
     /// System profiles can be edited but not deleted (read-only).
     pub system: bool,
-    #[serde(flatten)]
+    /// Networks and client entries admitted to this profile; by default everyone
+    /// (`[{"network": "everyone"}]`). A query from elsewhere is refused before any rule is looked
+    /// at. Edges receive the networks' ranges and MAC addresses and the client entries' names.
+    pub admitted_sources: Vec<SourceRef>,
+    /// The edge's fields. Its own `admitted_sources` is not used on core and stays empty: an
+    /// edge's config gets it expanded from the references above (`config::networks`).
+    #[serde(flatten, with = "edge_profile")]
+    #[schemars(schema_with = "edge_profile::schema")]
     pub edge: Profile,
     /// Block bundles on trial: compiled, never sent to an edge for this profile, checked
     /// against logged queries on core.
@@ -198,6 +296,61 @@ pub struct ProfileDef {
     /// Traffic alert rules include blocked queries and answered requests found bad later.
     pub traffic_alerts: TrafficAlerts,
     pub browser_list: BrowserList,
+}
+
+impl Default for ProfileDef {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            system: false,
+            admitted_sources: vec![SourceRef::everyone()],
+            edge: Profile {
+                admitted_sources: vec![],
+                ..Profile::default()
+            },
+            trial_bundles: vec![],
+            traffic_alerts: TrafficAlerts::default(),
+            browser_list: BrowserList::default(),
+        }
+    }
+}
+
+/// A profile's edge fields as core stores and shows them: without the edge's
+/// `admitted_sources`, which [`ProfileDef::admitted_sources`] replaces.
+mod edge_profile {
+    use picket_api::edge_config::Profile;
+    use schemars::{JsonSchema, Schema, SchemaGenerator};
+    use serde::de::Error as _;
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::{Map, Value};
+
+    const FIELD: &str = "admitted_sources";
+
+    pub fn serialize<S: Serializer>(p: &Profile, s: S) -> Result<S::Ok, S::Error> {
+        let mut v = serde_json::to_value(p).map_err(S::Error::custom)?;
+        if let Some(m) = v.as_object_mut() {
+            m.remove(FIELD);
+        }
+        v.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Profile, D::Error> {
+        let mut m = Map::<String, Value>::deserialize(d)?;
+        m.remove(FIELD);
+        let mut p: Profile = serde_json::from_value(Value::Object(m)).map_err(D::Error::custom)?;
+        p.admitted_sources = vec![];
+        Ok(p)
+    }
+
+    pub fn schema(g: &mut SchemaGenerator) -> Schema {
+        let mut s = Profile::json_schema(g);
+        if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
+            props.remove(FIELD);
+        }
+        s
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1153,6 +1306,7 @@ pub enum EntityKind {
     UpstreamGroup,
     Proxy,
     TrustStore,
+    Network,
     ForwardZone,
     FeedProvider,
     Feed,
@@ -1173,6 +1327,7 @@ impl EntityKind {
             Self::Upstream => "upstream",
             Self::Proxy => "proxy",
             Self::TrustStore => "trust_store",
+            Self::Network => "network",
             Self::UpstreamGroup => "upstream_group",
             Self::ForwardZone => "forward_zone",
             Self::FeedProvider => "feed_provider",
@@ -1194,6 +1349,7 @@ impl EntityKind {
             "upstream" => Some(Self::Upstream),
             "proxy" => Some(Self::Proxy),
             "trust_store" => Some(Self::TrustStore),
+            "network" => Some(Self::Network),
             "upstream_group" => Some(Self::UpstreamGroup),
             "forward_zone" => Some(Self::ForwardZone),
             "feed_provider" => Some(Self::FeedProvider),
@@ -1220,6 +1376,7 @@ impl EntityKind {
             | Self::Upstream
             | Self::Proxy
             | Self::TrustStore
+            | Self::Network
             | Self::UpstreamGroup
             | Self::ForwardZone
             | Self::Bundle
@@ -1243,6 +1400,7 @@ impl EntityKind {
             | Self::Upstream
             | Self::Proxy
             | Self::TrustStore
+            | Self::Network
             | Self::UpstreamGroup
             | Self::ForwardZone
             | Self::Feed
@@ -1264,6 +1422,8 @@ impl Model {
             EntityKind::Upstream => self.upstreams.len(),
             EntityKind::Proxy => self.proxies.len(),
             EntityKind::TrustStore => self.trust_stores.len(),
+            // The admin's networks; the built-in ones aren't counted against the cap.
+            EntityKind::Network => self.networks.len(),
             EntityKind::UpstreamGroup => self.upstream_groups.len(),
             EntityKind::ForwardZone => self.forward_zones.len(),
             EntityKind::FeedProvider => self.feed_providers.len(),
@@ -1285,6 +1445,7 @@ impl Model {
             EntityKind::Upstream => serde_json::to_value(self.upstreams.get(id)?),
             EntityKind::Proxy => serde_json::to_value(self.proxies.get(id)?),
             EntityKind::TrustStore => serde_json::to_value(self.trust_stores.get(id)?),
+            EntityKind::Network => serde_json::to_value(super::networks::get(self, id)?),
             EntityKind::UpstreamGroup => serde_json::to_value(self.upstream_groups.get(id)?),
             EntityKind::ForwardZone => serde_json::to_value(self.forward_zones.get(id)?),
             EntityKind::FeedProvider => serde_json::to_value(self.feed_providers.get(id)?),
@@ -1311,10 +1472,32 @@ mod tests {
         assert_eq!(p.edge.block, vec!["block-common"]);
         assert_eq!(p.trial_bundles, vec!["adult"]);
         assert_eq!(p.traffic_alerts.feed_categories, vec!["security"]);
-        assert_eq!(p.edge.admitted_sources, vec!["0.0.0.0/0", "::/0"]);
+        assert_eq!(p.admitted_sources, vec![SourceRef::everyone()]);
+        assert!(p.edge.admitted_sources.is_empty());
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["block"][0], "block-common");
+        assert_eq!(
+            v["admitted_sources"],
+            serde_json::json!([{"network": "everyone"}])
+        );
         assert!(v.get("edge").is_none());
+        let back: ProfileDef = serde_json::from_value(v).unwrap();
+        assert_eq!(back, p);
+        let p: ProfileDef = serde_json::from_value(
+            serde_json::json!({"id": "kids", "admitted_sources": [{"network": "home"}, {"client": "tablet"}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            p.admitted_sources,
+            vec![
+                SourceRef::Network("home".into()),
+                SourceRef::Client("tablet".into())
+            ]
+        );
+        assert!(
+            serde_json::from_value::<ProfileDef>(serde_json::json!({"admitted_sources": ["10.0.0.0/8"]}))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1408,6 +1591,7 @@ mod tests {
             EntityKind::Upstream,
             EntityKind::Proxy,
             EntityKind::TrustStore,
+            EntityKind::Network,
             EntityKind::UpstreamGroup,
             EntityKind::ForwardZone,
             EntityKind::FeedProvider,

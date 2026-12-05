@@ -20,20 +20,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -26604,10 +26598,7 @@
      "id": "default",
      "name": "Default",
      "system": false,
-     "admitted_sources": [
-      "0.0.0.0/0",
-      "::/0"
-     ],
+     "admitted_sources": [{"network": "everyone"}],
      "allow": [
       "allow-common"
      ],
@@ -26701,10 +26692,7 @@
      "id": "p1",
      "name": "p1",
      "system": false,
-     "admitted_sources": [
-      "0.0.0.0/0",
-      "::/0"
-     ],
+     "admitted_sources": [{"network": "everyone"}],
      "allow": [],
      "block": [
       "b1"
@@ -28221,20 +28209,14 @@
      "key_file": null,
      "names": [],
      "http_port": null,
-     "allow_cidrs": [
-      "0.0.0.0/0",
-      "::/0"
-     ]
+     "allow_networks": [{"network": "everyone"}]
     },
     "lists": {
-     "allow_cidrs": [
-      "0.0.0.0/0",
-      "::/0"
-     ],
+     "allow_networks": [{"network": "everyone"}],
      "profile_recheck_interval": "30m"
     },
     "metrics": {
-     "allow_cidrs": []
+     "allow_networks": []
     },
     "edge_api": {
      "port": 18964
@@ -28343,20 +28325,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -28474,20 +28450,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -28588,20 +28558,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -28715,20 +28679,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -30381,20 +30339,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18966

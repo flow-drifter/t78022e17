@@ -81,7 +81,7 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     BundleDef, ClientDef, EdgeDef, FeedDef, FeedProviderDef, ForwardZoneDef, ListenerDef, LookupProviderDef,
-    Model, ProfileDef, ProxyDef, SecretMeta, TrustStoreDef, UpstreamDef, UpstreamGroupDef,
+    Model, NetworkDef, ProfileDef, ProxyDef, SecretMeta, TrustStoreDef, UpstreamDef, UpstreamGroupDef,
 };
 use super::{EntityKind, store, validate};
 
@@ -154,6 +154,9 @@ pub struct Configuration {
     /// Named trust stores (PEM certificates only); upstreams and providers name them by id.
     #[serde(default)]
     pub trust_stores: Vec<TrustStoreDef>,
+    /// The admin's networks; the built-in ones come with the release.
+    #[serde(default)]
+    pub networks: Vec<NetworkDef>,
     #[serde(default)]
     pub forward_zones: Vec<ForwardZoneDef>,
     #[serde(default)]
@@ -315,6 +318,7 @@ pub const TABLES: &[(&str, Fate)] = &[
     ("upstreams", Fate::Restored),
     ("proxies", Fate::Restored),
     ("trust_stores", Fate::Restored),
+    ("networks", Fate::Restored),
     ("upstream_groups", Fate::Restored),
     ("forward_zones", Fate::Restored),
     ("feed_providers", Fate::Restored),
@@ -1073,6 +1077,7 @@ pub fn write_export_checked<W: std::io::Write>(
             .collect(),
         proxies: m.proxies.values().cloned().collect(),
         trust_stores: m.trust_stores.values().cloned().collect(),
+        networks: m.networks.values().cloned().collect(),
         upstream_groups: m.upstream_groups.values().cloned().collect(),
         upstream_intents: m
             .upstreams
@@ -1396,6 +1401,15 @@ fn check_head_with(
     for t in m.trust_stores.values_mut() {
         t.certificates.clear();
     }
+    unique("network", &cfg.networks, |e| e.id.clone(), &mut m.networks)?;
+    for n in m.networks.values_mut() {
+        n.system = false;
+        n.entries = n
+            .entries
+            .iter()
+            .map(|e| super::networks::normalize_entry(e))
+            .collect();
+    }
     unique("upstream", &cfg.upstreams, |e| e.id.clone(), &mut m.upstreams)?;
     unique(
         "upstream group",
@@ -1516,6 +1530,7 @@ fn check_head_with(
         EntityKind::Upstream,
         EntityKind::Proxy,
         EntityKind::TrustStore,
+        EntityKind::Network,
         EntityKind::UpstreamGroup,
         EntityKind::ForwardZone,
         EntityKind::FeedProvider,
@@ -1963,6 +1978,9 @@ pub fn restore_in(
     }
     for t in m.trust_stores.values() {
         store::write_trust_store(tx, t)?;
+    }
+    for n in m.networks.values() {
+        store::write_network(tx, n)?;
     }
     for g in m.upstream_groups.values() {
         store::write_group(tx, g)?;

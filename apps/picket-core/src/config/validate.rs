@@ -99,7 +99,11 @@ pub fn max_entities(kind: EntityKind) -> usize {
     match kind {
         EntityKind::Edge => MAX_ENTITIES,
         EntityKind::Client => edge_limits::CLIENTS,
-        EntityKind::Proxy | EntityKind::Listener | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
+        EntityKind::Proxy
+        | EntityKind::Network
+        | EntityKind::Listener
+        | EntityKind::Profile
+        | EntityKind::UpstreamGroup => 256,
         EntityKind::Upstream | EntityKind::Bundle | EntityKind::Secret => 512,
         EntityKind::ForwardZone | EntityKind::Feed => 1024,
         // 256, plus one per feed (1,024): an `http` provider is one URL, so each feed of its
@@ -140,6 +144,7 @@ const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Upstream,
     EntityKind::Proxy,
     EntityKind::TrustStore,
+    EntityKind::Network,
     EntityKind::UpstreamGroup,
     EntityKind::ForwardZone,
     EntityKind::FeedProvider,
@@ -196,7 +201,7 @@ fn size_rules(m: &Model, o: &mut Out) {
                 .map(|g| (format!("g:{}", g.id), super::net_live::stored_of_group(g))),
         )
         .collect();
-    let parts: [&dyn erased::Json; 17] = [
+    let parts: [&dyn erased::Json; 18] = [
         &m.settings,
         &m.edges,
         &m.listeners,
@@ -205,6 +210,7 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.upstreams,
         &m.proxies,
         &m.trust_stores,
+        &m.networks,
         &m.upstream_groups,
         &m.forward_zones,
         &m.feed_providers,
@@ -295,6 +301,7 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Profile
         | EntityKind::Proxy
         | EntityKind::TrustStore
+        | EntityKind::Network
         | EntityKind::ForwardZone
         | EntityKind::FeedProvider
         | EntityKind::Feed
@@ -334,6 +341,7 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Upstream
         | EntityKind::Proxy
         | EntityKind::TrustStore
+        | EntityKind::Network
         | EntityKind::UpstreamGroup
         | EntityKind::ForwardZone
         | EntityKind::Feed
@@ -368,6 +376,7 @@ pub(crate) fn model_issues(m: &Model) -> Vec<Issue> {
 pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
     let shared_changed = before.clients != after.clients
         || before.profiles != after.profiles
+        || before.networks != after.networks
         || before.upstreams != after.upstreams
         || before.trust_stores != after.trust_stores
         || before.upstream_groups != after.upstream_groups
@@ -423,6 +432,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     provider_rules(m, &mut o);
     secret_rules(m, &mut o);
     trial_scope_rules(m, &mut o);
+    o.0.extend(super::networks::issues(m));
     edge_object_rules(m, edges, &mut o);
     let mut v = o.0;
     v.sort();
@@ -874,8 +884,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 );
             }
         }
-        check_cidrs(o, e, id, "firewall.always_reachable", &fw.always_reachable);
-        check_cidrs(o, e, id, "firewall.exempt_sources", &fw.exempt_sources);
         if fw.ack_wait_ms > 2000 {
             o.err(
                 e,
@@ -1446,36 +1454,14 @@ fn client_rules(m: &Model, o: &mut Out) {
 
 fn profile_rules(m: &Model, o: &mut Out) {
     let e = "profile";
-    let client_names: HashSet<&str> = m.clients.iter().map(|c| c.name.as_str()).collect();
     for (id, p) in &m.profiles {
         if !is_profile_id(id) {
             o.err(e, id, Some("id"), "bad_profile_id",
                 format!("{id:?} is not a profile id: a DNS label (lowercase letters, digits, hyphens) not ending in -all"));
         }
         check_name(o, e, id, &p.name);
+        // `admitted_sources`: `config::networks`.
         let ep = &p.edge;
-        check_edge_len(
-            o,
-            e,
-            id,
-            "admitted_sources",
-            ep.admitted_sources.len(),
-            edge_limits::PROFILE_SOURCES,
-        );
-        for s in &ep.admitted_sources {
-            let ok = crate::net::parse_net(s).is_some()
-                || crate::net::normalize_mac(s).is_some()
-                || client_names.contains(s.as_str());
-            if !ok {
-                o.err(
-                    e,
-                    id,
-                    Some("admitted_sources"),
-                    "bad_source",
-                    format!("{s:?} is neither an address range, a MAC nor a client name"),
-                );
-            }
-        }
         for (field, list, want) in [
             ("allow", &ep.allow, BundlePurpose::Allow),
             ("block", &ep.block, BundlePurpose::Block),
@@ -1783,7 +1769,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
-        if ep.admitted_sources.is_empty() && id != system::DNSSEC_PROFILE {
+        if p.admitted_sources.is_empty() && id != system::DNSSEC_PROFILE {
             o.warn(
                 e,
                 id,

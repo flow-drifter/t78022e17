@@ -6,7 +6,6 @@ import { Field } from "@/components/patterns/field";
 import { FormSection, When, type SectionNote } from "@/components/patterns/form";
 import { FormShell, useFormState, type FormApi } from "@/components/patterns/form-shell";
 import { ConfirmImpact, ImpactNote, type Consumer } from "@/components/patterns/impact";
-import { AddressListInput, isAddressOrRange } from "@/components/patterns/inputs";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { IdSelect } from "@/components/patterns/select";
 import { SettingField, type Provenance } from "@/components/patterns/setting-field";
@@ -16,7 +15,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
 import { edgeDef, saveEdge, useEdgeInterfaceCheck, useEdgeMutation, useEntities, useSettings } from "@/api/queries";
-import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
+import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, NetworkRef } from "@/api/types";
 import { schemaDefault } from "@/lib/provenance";
 import { FW_MODE, PLATFORM, label, options } from "@/lib/terms";
 import { endFollow, followEffects } from "@/features/rollout/follow";
@@ -27,6 +26,7 @@ import { SettingsInterfaceCheck } from "@/features/network/interface-inventory";
 import { InterfacePicker, type InterfaceSource } from "@/features/network/interface-picker";
 import { inventoryOf, isInterfaceName } from "@/features/network/inventory";
 import { UnitInput, rangeText, wholeNumber } from "@/features/network/unit-input";
+import { NetworkPicker } from "@/features/networks/network-picker";
 import { KEY_RE, overlayDefault, verdictTotal } from "./facts";
 import { edgeFollowKey } from "./search";
 
@@ -64,8 +64,9 @@ type EdgeValues = Record<NumberField, string> & {
   /** Empty: the platform's own default. */
   overlay_budget_mib: string;
   "firewall.interfaces": { name: string; mode: FwMode }[];
-  "firewall.always_reachable": string[];
-  "firewall.exempt_sources": string[];
+  /** References to networks (decision record 0220, "Networks"). */
+  "firewall.always_reachable": NetworkRef[];
+  "firewall.exempt_sources": NetworkRef[];
   redirect: boolean;
   "unifi.redirect.interfaces": string[];
   redirect_ipv6: boolean;
@@ -120,8 +121,8 @@ function valuesOf(e: EdgeView): EdgeValues {
     overlay_budget_mib: typeof e.overlay_budget_mib === "number" ? String(e.overlay_budget_mib) : "",
     verdict_budget_mib: num("verdict_budget_mib", e.verdict_budget_mib),
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
-    "firewall.always_reachable": e.firewall?.always_reachable ?? [],
-    "firewall.exempt_sources": e.firewall?.exempt_sources ?? [],
+    "firewall.always_reachable": (e.firewall?.always_reachable ?? []).map((r) => ({ network: r.network })),
+    "firewall.exempt_sources": (e.firewall?.exempt_sources ?? []).map((r) => ({ network: r.network })),
     "firewall.ack_wait_ms": num("firewall.ack_wait_ms", e.firewall?.ack_wait_ms),
     redirect: !!e.unifi?.redirect,
     "unifi.redirect.interfaces": e.unifi?.redirect?.interfaces ?? [],
@@ -161,10 +162,6 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
   if (names.length > MAX_INTERFACES_PER_SETTING) out["firewall.interfaces"] = TOO_MANY_INTERFACES;
   else if (bad.length > 0) out["firewall.interfaces"] = `Not an interface name: ${bad.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
   else if (new Set(names).size !== names.length) out["firewall.interfaces"] = "An interface is listed twice.";
-  for (const f of ["firewall.always_reachable", "firewall.exempt_sources"] as const) {
-    const wrong = v[f].filter((a) => !isAddressOrRange(a));
-    if (wrong.length > 0) out[f] = `Not an address or a range: ${wrong.join(", ")}.`;
-  }
   if (v.platform === "unifi" && v.redirect) {
     const on = v["unifi.redirect.interfaces"];
     const wrong = on.filter((n) => !isInterfaceName(n));
@@ -426,11 +423,31 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
               </ul>
             </fieldset>
           )}
-          <Field label={LABELS["firewall.always_reachable"]} help="Addresses and ranges every device may reach without a DNS answer, such as a local server reached by address." {...form.field("firewall.always_reachable")}>
-            {(control) => <AddressListInput {...control} value={v["firewall.always_reachable"]} onChange={(x) => form.set("firewall.always_reachable", x)} placeholder="192.168.1.10 or 10.0.0.0/8" />}
+          <Field label={LABELS["firewall.always_reachable"]} help="Networks every device may reach without a DNS answer, such as a local server reached by address." {...form.field("firewall.always_reachable")}>
+            {(control) => (
+              <NetworkPicker
+                {...control}
+                addressOnly
+                label={LABELS["firewall.always_reachable"]}
+                title="Destinations always reachable"
+                purpose="Devices may connect to the addresses of these networks without a DNS answer opening the firewall for them."
+                value={v["firewall.always_reachable"]}
+                onChange={(x) => form.set("firewall.always_reachable", x as NetworkRef[])}
+              />
+            )}
           </Field>
-          <Field label={LABELS["firewall.exempt_sources"]} help="Devices, by address or range, whose connections the destination firewall lets through unchecked. Their DNS queries are still filtered." {...form.field("firewall.exempt_sources")}>
-            {(control) => <AddressListInput {...control} value={v["firewall.exempt_sources"]} onChange={(x) => form.set("firewall.exempt_sources", x)} />}
+          <Field label={LABELS["firewall.exempt_sources"]} help="Networks whose devices' connections the destination firewall lets through unchecked. Their DNS queries are still filtered. The edge matches them by address, so client entries are not offered here." {...form.field("firewall.exempt_sources")}>
+            {(control) => (
+              <NetworkPicker
+                {...control}
+                addressOnly
+                label={LABELS["firewall.exempt_sources"]}
+                title="Devices the firewall does not check"
+                purpose="Connections from devices on these networks pass the destination firewall unchecked. Their DNS queries are still filtered."
+                value={v["firewall.exempt_sources"]}
+                onChange={(x) => form.set("firewall.exempt_sources", x as NetworkRef[])}
+              />
+            )}
           </Field>
           <NumberSetting
             form={form}

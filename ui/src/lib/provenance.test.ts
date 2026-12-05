@@ -5,7 +5,7 @@ import { defaultAt, isSchemaDefault, schemaDefault, schemaProvenance } from "./p
 describe("a field's default, from core's document", () => {
   it("reads a field's stated default, by a dotted path or a list of keys", () => {
     expect(schemaDefault("ProfileDef", "query_log")).toBe("all");
-    expect(schemaDefault("ProfileDef", "admitted_sources")).toEqual(["0.0.0.0/0", "::/0"]);
+    expect(schemaDefault("ProfileDef", "admitted_sources")).toEqual([{ network: "everyone" }]);
     expect(schemaDefault("ProfileDef", "block_response.ttl")).toBe(10);
     expect(schemaDefault("ProfileDef", ["firewall", "grace_s"])).toBe(120);
     expect(schemaDefault("EdgeDef", "cache.size_mib")).toBe(8);
@@ -31,9 +31,9 @@ describe("a field's default, from core's document", () => {
   });
 
   it("gives a copy each time, so a Reset value can be edited", () => {
-    const first = schemaDefault("ProfileDef", "admitted_sources") as string[];
-    first.push("10.0.0.0/8");
-    expect(schemaDefault("ProfileDef", "admitted_sources")).toEqual(["0.0.0.0/0", "::/0"]);
+    const first = schemaDefault("ProfileDef", "admitted_sources") as { network: string }[];
+    first.push({ network: "private" });
+    expect(schemaDefault("ProfileDef", "admitted_sources")).toEqual([{ network: "everyone" }]);
   });
 
   it("refuses a path that names no field, so a renamed field fails a test", () => {
@@ -50,7 +50,8 @@ describe("Default or Set here", () => {
     expect(isSchemaDefault("ProfileDef", "block_response", { ttl: 10, ipv6: null, type: "null_ip", ipv4: null })).toBe(true);
     expect(isSchemaDefault("ProfileDef", "block_response", { type: "null_ip", ttl: 60 })).toBe(false);
     // A list is one choice: its order counts.
-    expect(isSchemaDefault("ProfileDef", "admitted_sources", ["::/0", "0.0.0.0/0"])).toBe(false);
+    expect(isSchemaDefault("ProfileDef", "admitted_sources", [{ network: "everyone" }, { network: "private" }])).toBe(false);
+    expect(isSchemaDefault("ProfileDef", "admitted_sources", [{ network: "everyone" }])).toBe(true);
     expect(isSchemaDefault("ProfileDef", "traffic_alerts.lookup_providers", null)).toBe(true);
     expect(isSchemaDefault("ProfileDef", "traffic_alerts.lookup_providers", [])).toBe(false);
   });

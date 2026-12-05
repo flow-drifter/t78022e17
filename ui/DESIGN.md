@@ -37,7 +37,7 @@ tasks, not schema objects. On narrow screens the sidebar becomes a sheet behind 
 | **Investigate** | Queries · Alerts · Temporary allows · *Check a name* (A-16) | Why did this happen? |
 | **Protect** | Devices · Profiles | Who gets which protection? |
 | **Lists and lookups** | Feed providers · Feeds · Bundles · Safety checks · Lookup providers | What do we block, and where does it come from? |
-| **Network** | Edges · Listeners · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
+| **Network** | Edges · Listeners · Networks · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
 | **System** | Status · Secrets (#122) · *Queues* (A-22) · Proxies · Presets · *Application logs* (A-23) · Browser extension · Settings · History | Is Picket itself healthy? What does this release ship? |
 
 Items in italics appear when their page exists. Changes from today:
@@ -180,13 +180,14 @@ Rules:
 | `/edges`, `/edges/$edgeId` | Edges | Network |
 | `/listeners`, `/upstreams`, `/lan-ca` | Network objects | Network |
 | `/trust-stores`, `/trust-stores/$storeId` | Trust stores: each store's certificates, first expiry and what uses it; a store's page shows the certificates as core read them, "Used by" and the PEM form (`/new/trust-store` creates one) | Network |
+| `/networks`, `/networks/$networkId` | Networks: named sets of address ranges and MAC addresses (the built-in ones read-only) and what uses each | Network |
 | `/dnssec` | DNSSEC audit (`?outcome=`, `?result=` opens a result); in the Network group of the navigation | Investigate |
 | `/system`, `/system/queues`, `/system/logs` | Status, queues, application logs | System |
 | `/secrets` | Secrets: which have a value, what uses each, names used but not stored | System |
 | `/settings` | Settings (tabs: Identity, Access, Retention, Alerts, Audits, Downloads and lookups, Edges; apart from the form: Password, Backup and restore) | System |
 | `/history` | The change journal for every object (A-32) | System |
 | `/browser-extension` | | System |
-| `/new/<kind>` | Create: `/new/profile`, `/new/client`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider` today; `listener`, `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |
+| `/new/<kind>` | Create: `/new/profile`, `/new/client`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider`, `/new/network` today; `listener`, `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |
 
 Rows without a page yet (`/system/queues`, `/system/logs`) are reserved names, not routes.
 
@@ -1029,7 +1030,16 @@ keeps `useWindowState` for the old pages that still import it).
   provider's Connection section (not a `dns` provider's: its servers carry their own trust; a
   managed field, never shown as inherited) and in an HTTPS proxy's dialog (for the proxy's own
   certificate only). Under the chosen store: a warning when one of its certificates has expired
-  or expires within 30 days, and a link to open it. Password and Backup and restore sit after a divider in the
+  or expires within 30 days, and a link to open it. The page's three allow lists (who may open
+  the page, download lists, read the metrics export) name **networks** with the network
+  picker (decision record 0220, "Networks"; `features/networks/network-picker.tsx`): the chosen
+  networks are chips with × (the field holds several), "Everyone" by default, and an empty
+  metrics list reads "Nobody: the export is off". Add opens a searchable dialog, never a long
+  dropdown, so it works at phone width: the built-in networks, the admin's, client entries where
+  the field takes them (a profile's admitted sources; not the firewall's or Settings' lists, which
+  core matches by address), and "New network…", made in place with the network page's own form
+  and then chosen. A field that sees addresses only says which chosen networks hold MAC addresses
+  it leaves out. The same picker is a profile's Admitted sources and an edge's two firewall lists. Password and Backup and restore sit after a divider in the
   tab row and outside the save bar. At phone width the tabs are one row that scrolls.
 - **Delay before alerting** (Settings → Alerts) offers a typed duration for the kinds that honour
   one, with the default and Reset; see API-NEEDS A-9 for how the kinds are known today.

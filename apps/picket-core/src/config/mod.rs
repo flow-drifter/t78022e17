@@ -9,6 +9,7 @@ pub mod layers;
 pub mod live;
 pub mod model;
 pub mod net_live;
+pub mod networks;
 pub mod presets;
 pub mod refs;
 pub mod secrets;
@@ -96,8 +97,8 @@ pub struct ConfigStore {
     /// Where secret values come from, core's own store first (#122).
     sources: Arc<sources::Sources>,
     settings: Arc<ArcSwap<Settings>>,
-    /// The shared references as they run (core's resolver, the cross-check's group), published
-    /// with the settings after each commit (#11, [`shared`]).
+    /// The shared references as they run (core's resolver, the cross-check's group, the web
+    /// port's allow lists), published with the settings after each commit (#11, [`shared`]).
     refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
     /// Reads the shared references again after a publication failed to ([`Publisher`]).
@@ -105,8 +106,10 @@ pub struct ConfigStore {
 }
 
 /// Reading the shared references again, in the background, after a commit's publication failed
-/// to read them: until a read succeeds, core's resolver and the cross-check stay stopped (fail
-/// closed), and a transient fault mustn't outlast itself until the next commit or a restart.
+/// to read them: until a read succeeds, core's resolver and the cross-check stay stopped and the
+/// web port answers `503` to every request, its allow lists unknown (fail closed). A transient
+/// fault mustn't outlast itself until the next commit or a restart: the web port can't be used to
+/// make that commit, so a fault would otherwise lock the admin out.
 struct RefsRetry {
     /// The runtime the store was made on (the writer thread has none of its own).
     rt: Option<tokio::runtime::Handle>,
@@ -115,8 +118,9 @@ struct RefsRetry {
 
 impl RefsRetry {
     /// Starts the retry unless one runs: 1 s, doubling to a minute, until a read succeeds. A read
-    /// stores the references only while they are still unread (a later commit's publication may
-    /// have read them first), then moves the generation on, so the runtime follows.
+    /// is stored only over the unread references it found before reading (a later commit's
+    /// publication may have stored newer ones, or failed again since), then the generation moves
+    /// on, so the runtime follows.
     fn start(
         self: &Arc<Self>,
         db: Db,
@@ -132,29 +136,47 @@ impl RefsRetry {
         }
         let me = self.clone();
         rt.spawn(async move {
-            let mut wait = std::time::Duration::from_secs(1);
             loop {
-                tokio::time::sleep(wait).await;
-                if refs.load().loaded {
+                Self::read_until_loaded(&db, &refs, &generation).await;
+                me.running.store(false, Ordering::Release);
+                // A publication that failed while this retry was finishing saw it running and
+                // left the references to it: carry on unless they are read or another retry
+                // has started.
+                if refs.load().loaded || me.running.swap(true, Ordering::AcqRel) {
                     break;
                 }
-                match db.read(|c| shared::load_refs(c).map_err(CoreError::Other)).await {
-                    Ok(r) => {
-                        if !refs.load().loaded {
-                            refs.store(Arc::new(r));
-                            generation.send_modify(|g| *g = g.wrapping_add(1));
-                            tracing::info!("the shared references were read again; core's resolver and the cross-check resume");
-                        }
-                        break;
+            }
+        });
+    }
+
+    async fn read_until_loaded(db: &Db, refs: &ArcSwap<shared::Refs>, generation: &watch::Sender<u64>) {
+        let mut wait = std::time::Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(wait).await;
+            // Taken before the read: a publication stored after it is at least as new as the
+            // read, so the read never replaces it.
+            let unread = refs.load_full();
+            if unread.loaded {
+                return;
+            }
+            match db.read(|c| shared::load_refs(c).map_err(CoreError::Other)).await {
+                Ok(r) => {
+                    let was = refs.compare_and_swap(&unread, Arc::new(r));
+                    if Arc::ptr_eq(&was, &unread) {
+                        generation.send_modify(|g| *g = g.wrapping_add(1));
+                        tracing::info!(
+                            "the shared references were read again; core's resolver, the cross-check and the web port's allow lists resume"
+                        );
+                        return;
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "reading the shared references again failed; retrying");
-                        wait = (wait * 2).min(std::time::Duration::from_secs(60));
-                    }
+                    // A publication came in between: done if it read them, else read again.
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading the shared references again failed; retrying");
+                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
                 }
             }
-            me.running.store(false, Ordering::Release);
-        });
+        }
     }
 }
 
@@ -611,12 +633,13 @@ impl Publisher {
                 }
             }
             // The commit stands, but what it resolves to is unknown: fail closed. Not-loaded
-            // references build no resolver client (`core_resolver`) and give the cross-check no
-            // member, so nothing keeps using the route the commit may have replaced. They are
-            // read again in the background until a read succeeds ([`RefsRetry`]), and by the
-            // next commit's publication.
+            // references build no resolver client (`core_resolver`), give the cross-check no
+            // member and leave the web port's allow lists unknown (it answers `503`), so nothing
+            // keeps using the route or the access the commit may have replaced. They are read
+            // again in the background until a read succeeds ([`RefsRetry`]), and by the next
+            // commit's publication.
             Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed; core's resolver and the cross-check stop until they are read again");
+                tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed; core's resolver, the cross-check and the web port stop until they are read again");
                 self.refs.store(Arc::new(shared::Refs::default()));
                 self.retry
                     .start(self.db.clone(), self.refs.clone(), self.generation.clone());
@@ -661,13 +684,15 @@ mod tests {
         let gen_rx = c.subscribe();
         let resume = c.db().pause_writer();
         poll_once_then_drop(c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["10.0.0.0/8"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "private"}]}}),
             Actor::cli(),
         ));
         resume.send(()).unwrap();
         assert!(c.db().ping(std::time::Duration::from_secs(5)).await);
-        assert_eq!(stored(&c).await.web.allow_cidrs, vec!["10.0.0.0/8"]);
-        assert_eq!(c.settings().web.allow_cidrs, vec!["10.0.0.0/8"]);
+        let private = vec![model::NetworkRef::new("private")];
+        assert_eq!(stored(&c).await.web.allow_networks, private);
+        assert_eq!(c.settings().web.allow_networks, private);
+        assert!(c.refs().allow.web.contains(&"10.0.0.0/8".parse().unwrap()));
         assert!(gen_rx.has_changed().unwrap(), "subscribers are told");
     }
 
@@ -697,6 +722,10 @@ mod tests {
             !c.refs().loaded,
             "unread: core's resolver and the cross-check stop"
         );
+        assert!(
+            c.refs().allow.web.is_empty(),
+            "and the web port's allow list is unknown"
+        );
         let generation = *c.subscribe().borrow();
         rename("saved_groups", "upstream_groups").await.unwrap();
         for _ in 0..50 {
@@ -706,6 +735,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(c.refs().loaded, "read again without another commit");
+        assert!(
+            crate::net::nets_contain(&c.refs().allow.web, "192.0.2.1".parse().unwrap()),
+            "the web port admits again: the default allow list names everyone"
+        );
         assert!(*c.subscribe().borrow() > generation, "the runtime is told");
     }
 
@@ -716,21 +749,22 @@ mod tests {
         let resume = c.db().pause_writer();
         let waker = futures_util::task::noop_waker();
         let mut first = pin!(c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["0.0.0.0/0"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "everyone"}]}}),
             Actor::cli()
         ));
         assert!(first.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         resume.send(()).unwrap();
         // The second save commits after the first and restricts access.
         c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["127.0.0.1/32"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "this-machine"}]}}),
             Actor::cli(),
         )
         .await
         .unwrap();
         // The first caller resumes last.
         first.await.unwrap();
-        assert_eq!(stored(&c).await.web.allow_cidrs, vec!["127.0.0.1/32"]);
-        assert_eq!(c.settings().web.allow_cidrs, vec!["127.0.0.1/32"]);
+        let local = vec![model::NetworkRef::new("this-machine")];
+        assert_eq!(stored(&c).await.web.allow_networks, local);
+        assert_eq!(c.settings().web.allow_networks, local);
     }
 }
