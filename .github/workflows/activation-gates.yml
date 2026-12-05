@@ -28,7 +28,7 @@ jobs:
   # report job below, which runs no repository code, holds the one write.
   gates:
     name: Activation gates (48 seeds)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     permissions:
       contents: read
@@ -78,7 +78,7 @@ jobs:
     name: Report a scheduled failure
     needs: gates
     if: failure() && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       issues: write

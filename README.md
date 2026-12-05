@@ -241,10 +241,10 @@ review starts the full set of checks selected by its diff, including affected pa
 | CI | always | the one check to require: fails if change selection failed or a picked job didn't pass |
 
 A PR's new push cancels its older run; every push to `main` runs to completion (one concurrency
-group per commit), so routing by diff never skips a merge. Jobs run on GitHub's free runners for
-public repositories, sized to the work: draft change selection, the `CI` gate, dependency review and the
-SonarQube sync on `ubuntu-slim` (1 CPU, 15-minute job cap, no Rust toolchain), ready-PR change selection, builds and tests
-on `ubuntu-latest` (4 CPUs), and the edge tests on `ubuntu-24.04-arm`. The cross-build stays alongside the
+group per commit), so routing by diff never skips a merge. In Picket CI, `ubuntu-latest` uses hybrid runners and
+`ubuntu-26.04` uses cloud runners only. Draft PR change selection, the `CI` gate, dependency review
+and the SonarQube sync use `ubuntu-slim` (1 CPU, 15-minute job cap, no Rust toolchain).
+Ready-PR change selection uses `ubuntu-26.04`, and native edge tests use `ubuntu-24.04-arm`. The cross-build stays alongside the
 arm64 tests so the edge checks still work where only x86_64 runners exist.
 
 To run the Rust checks locally:

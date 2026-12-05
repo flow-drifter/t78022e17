@@ -50,7 +50,7 @@ jobs:
   changes:
     name: Changes and lint
     # Ready runs wait for this checkout and lint before any build can start.
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'ubuntu-slim' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'ubuntu-slim' || 'ubuntu-26.04' }}
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.select.outputs.rust }}
@@ -885,7 +885,7 @@ jobs:
     name: Fuzz workspaces (${{ matrix.group }})
     needs: changes
     if: needs.changes.outputs.fuzz == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # PRs and warm main runs split the build. Only the combined job seeds a compiled cache.
     strategy:
       # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
@@ -1196,7 +1196,7 @@ jobs:
     name: Browser extension
     needs: changes
     if: needs.changes.outputs.browser_extension == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     container:
       image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
@@ -1255,7 +1255,7 @@ jobs:
     name: Core container smoke test
     needs: changes
     if: needs.changes.outputs.container == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1288,7 +1288,7 @@ jobs:
     if: >-
       ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
           (github.event_name == 'schedule' || needs.changes.outputs.codeql_rust == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1317,7 +1317,7 @@ jobs:
     if: >-
       ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
           (github.event_name == 'schedule' || needs.changes.outputs.codeql_js == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1347,7 +1347,7 @@ jobs:
     if: >-
       ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
           (github.event_name == 'schedule' || needs.changes.outputs.codeql_fuzz == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
