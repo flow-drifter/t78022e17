@@ -10,10 +10,10 @@
 //!
 //! The head is in key-set files ([`crate::store::keys`], merge B): a base, the deltas after it
 //! and the address runs, named by the bundle's `bundle_store` row, read through the view the
-//! registry holds. A build's work is in a work file of its own ([`scratch`]), read and written
-//! through the work tables' statements ([`sql::SqlKeys::work`]); the reads that join the head
-//! with the work walk the head in key order beside an ordered read of the work, once for every
-//! shard they need ([`files`]).
+//! registry holds. A build's work lives in its per-build [`work::BuildWork`] ([`scratch`]), with
+//! bounded-RAM file-backed staging and a lazily opened SQLite work file for `ipfold` and `tier`;
+//! the reads that join the head with the work walk the head in key order beside an ordered read of
+//! the work, once for every shard they need ([`files`]).
 //!
 //! The reads that rank keys join the head with the hits (`bundle_key_hits`, which stays in
 //! `core.db`): they need no build, so they are [`KeySet`]'s and read through the connection of
