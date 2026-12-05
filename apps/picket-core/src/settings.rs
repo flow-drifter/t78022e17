@@ -544,6 +544,65 @@ pub fn release_keys() -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 // Storage
 
+/// Settings whose default is more open than what an admin may have set: who may reach the web
+/// port, the lists and the metrics export, and the resolver core asks (system DNS). A stored row
+/// of one that can't be read must never fall back to its default: [`unreadable_fail_closed`].
+pub const FAIL_CLOSED: &[&str] = &[
+    "web.allow_networks",
+    "lists.allow_networks",
+    "metrics.allow_networks",
+    "resolver",
+];
+
+/// The [`FAIL_CLOSED`] settings whose stored row can't be read (not JSON, or not a value of its
+/// type): the shared references refuse to load while any is, so the web guard answers 503 and
+/// core's resolver builds no client rather than using the open default (decision record 0220).
+pub fn unreadable_fail_closed(conn: &Connection) -> Result<Vec<String>> {
+    let mut st = conn.prepare("SELECT key, value_json FROM settings")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let defaults = serde_json::to_value(Settings::default())?;
+    let mut bad: Vec<String> = rows
+        .into_iter()
+        .filter(|(k, _)| FAIL_CLOSED.contains(&k.as_str()))
+        .filter(|(k, value)| {
+            let Ok(v) = serde_json::from_str::<Value>(value) else {
+                return true;
+            };
+            let mut trial = defaults.clone();
+            set_path(&mut trial, k, v);
+            serde_json::from_value::<Settings>(trial).is_err()
+        })
+        .map(|(k, _)| k)
+        .collect();
+    bad.sort();
+    Ok(bad)
+}
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+
+    /// A stored access list or resolver that can't be read is reported, never its open default.
+    #[test]
+    fn unreadable_access_lists_and_resolvers_are_reported() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
+            .unwrap();
+        assert!(unreadable_fail_closed(&c).unwrap().is_empty());
+        c.execute_batch(
+            "INSERT INTO settings VALUES ('web.allow_networks', '{oops'), ('resolver', '42'),
+             ('lists.allow_networks', '[{\"network\": \"private\"}]'), ('dnssec.audit.enabled', 'nope')",
+        )
+        .unwrap();
+        assert_eq!(
+            unreadable_fail_closed(&c).unwrap(),
+            ["resolver", "web.allow_networks"]
+        );
+    }
+}
+
 /// Reads every setting row over the defaults.
 pub fn load(conn: &Connection) -> Result<Settings> {
     let mut st = conn.prepare("SELECT key, value_json FROM settings")?;

@@ -304,6 +304,12 @@ impl Lookups {
         // Read before the model: every commit published by now is in what it loads (a commit's
         // generation moves on after it committed).
         let generation = *state.config.subscribe().borrow();
+        // Core's connection options first, before anything that can fail: a resolver change (or
+        // shared references that couldn't be read, which build no client) reaches every
+        // existing client even when the model doesn't load this time.
+        if self.http.set(lookup_http_options(state)) {
+            tracing::info!("lookup providers' connections follow core's new connection options");
+        }
         let model = state.config.model().await?;
         let names: Vec<String> = model
             .lookup_providers
@@ -321,9 +327,6 @@ impl Lookups {
             })
             .await?;
         let registry = self.registry.load_full();
-        if self.http.set(lookup_http_options(state)) {
-            tracing::info!("lookup providers' connections follow core's new connection options");
-        }
         let mut opts = ClientOptions::new(Role::Core, registry, clients::factory(self.http.clone()));
         // Calls wait for a synchronised clock (README §2 Clocks; clients::WallClock).
         self.wall.follow(&state.clock);

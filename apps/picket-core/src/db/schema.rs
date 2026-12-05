@@ -280,7 +280,8 @@ CREATE TABLE upstream_groups (
     members_json TEXT NOT NULL,
     preset_json TEXT,
     exclude_json TEXT,
-    intent_json TEXT
+    intent_json TEXT,
+    owned_json TEXT
 ) STRICT;
 
 CREATE TABLE forward_zones (

@@ -85,6 +85,7 @@ pub fn preset_layer(kind: Kind, preset: Option<&Value>) -> Result<Option<PresetL
     let Some(p) = preset.filter(|p| !p.is_null()) else {
         return Ok(None);
     };
+    super::live::preset_shape(p)?;
     let id = p
         .get("id")
         .and_then(Value::as_str)
@@ -219,11 +220,14 @@ fn build_member(group: &str, m: &presets::Member) -> Option<UpstreamDef> {
     resolve_upstream(&managed, &json!({})).ok().map(|(u, _, _)| u)
 }
 
-/// The members a group owns, built from its preset (none when it names none or the preset
-/// doesn't build).
+/// The members a group owns, built from its preset: none when it names none; the members last
+/// built (stored with the group) when this release can't build it, as the group keeps its last
+/// definition ([`refreshed_group`]), so a preset-only group keeps serving.
 pub fn owned(g: &UpstreamGroupDef) -> Vec<UpstreamDef> {
-    let Ok(Some(p)) = preset_layer(Kind::Group, g.preset.as_ref()) else {
-        return vec![];
+    let p = match preset_layer(Kind::Group, g.preset.as_ref()) {
+        Ok(Some(p)) => p,
+        Ok(None) => return vec![],
+        Err(_) => return g.owned_last.clone(),
     };
     p.members
         .iter()

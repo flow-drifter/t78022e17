@@ -294,7 +294,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
     if want(EntityKind::UpstreamGroup) {
         let mut st =
-            conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json FROM upstream_groups")?;
+            conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json FROM upstream_groups")?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamGroupDef {
                 proxy: DirectConnection,
@@ -309,6 +309,9 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                     .unwrap_or_default(),
                 members: vec![],
                 stored: opt_json(r.get(7)?),
+                owned_last: opt_json(r.get(8)?)
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default(),
             })
         })?;
         for g in rows {
@@ -664,11 +667,12 @@ pub fn write_network(tx: &Transaction<'_>, n: &NetworkDef) -> Result<()> {
 
 pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
     tx.execute(
-        "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, strategy = excluded.strategy,
             optimistic = excluded.optimistic, members_json = excluded.members_json,
-            preset_json = excluded.preset_json, exclude_json = excluded.exclude_json, intent_json = excluded.intent_json",
+            preset_json = excluded.preset_json, exclude_json = excluded.exclude_json, intent_json = excluded.intent_json,
+            owned_json = excluded.owned_json",
         params![
             g.id,
             g.name,
@@ -677,7 +681,8 @@ pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
             to_json(&g.upstreams)?,
             g.preset.as_ref().map(to_json).transpose()?,
             to_json(&g.exclude)?,
-            to_json(&super::net_live::stored_of_group(g))?
+            to_json(&super::net_live::stored_of_group(g))?,
+            to_json(&super::net_live::owned(g))?
         ],
     )?;
     Ok(())
@@ -1638,6 +1643,8 @@ fn insert(
             let id = resolve_id!(t, id);
             // Read-only: what a read shows of the certificates is worked out from the PEM.
             t.certificates.clear();
+            // Stored as plain PEM, so every reader takes exactly what validation took.
+            t.pem = super::trust::normalized(&t.pem);
             m.trust_stores.insert(id.clone(), t);
             id
         }

@@ -1299,8 +1299,13 @@ impl From<Refused> for CoreError {
 fn settings_of(rows: &BTreeMap<String, Value>) -> Result<crate::settings::Settings, Refused> {
     let mut patch = Value::Object(Map::new());
     for (k, v) in rows {
+        // Pre-release: a key this release doesn't have is refused, never skipped. A retired key
+        // skipped would restore its setting's default: `web.allow_cidrs` without
+        // `web.allow_networks` would open the web port to everyone (decision record 0220).
         if !crate::settings::KEYS.contains(&k.as_str()) {
-            continue; // another release's key
+            return Err(Refused::Invalid(format!(
+                "the export holds setting {k:?}, which this release doesn't have"
+            )));
         }
         let mut cur = &mut patch;
         let parts: Vec<&str> = k.split('.').collect();
@@ -1381,7 +1386,9 @@ fn resolve_intents(
     // Upstreams and groups (#12, `net_live`): each intent resolved with this release's presets;
     // a group preset's members are built again from their group.
     for (id, u) in m.upstreams.iter_mut() {
-        if u.owner.is_some() {
+        // `--` is kept for a group preset's members: one in the document would be replaced by a
+        // member built from its group before validation could refuse it.
+        if id.contains(super::presets::OWNED_SEP) || u.owner.is_some() {
             return Err(Refused::Invalid(format!(
                 "the export's upstream {id:?} names an owner: a group preset's members come from their group"
             )));
@@ -1463,6 +1470,7 @@ fn check_head_with(
     // Read-only: a document's certificate summaries are worked out again, never stored.
     for t in m.trust_stores.values_mut() {
         t.certificates.clear();
+        t.pem = super::trust::normalized(&t.pem);
     }
     unique("network", &cfg.networks, |e| e.id.clone(), &mut m.networks)?;
     for n in m.networks.values_mut() {
@@ -3130,6 +3138,15 @@ mod tests {
 
     /// #11: a document whose resolver and cross-check name inline servers restores them as
     /// shared upstreams and groups, with their trust store and operator.
+    /// Pre-release: a setting this release doesn't have (a retired key among them) is refused,
+    /// never skipped: `web.allow_cidrs` skipped would restore the page open to everyone.
+    #[test]
+    fn unknown_and_retired_settings_keys_are_refused() {
+        let rows = BTreeMap::from([("web.allow_cidrs".to_string(), json!(["10.0.0.0/8"]))]);
+        assert!(matches!(settings_of(&rows), Err(Refused::Invalid(m)) if m.contains("web.allow_cidrs")));
+        assert!(settings_of(&BTreeMap::new()).is_ok());
+    }
+
     #[test]
     fn every_table_has_a_fate() {
         let dir = tempfile::tempdir().unwrap();

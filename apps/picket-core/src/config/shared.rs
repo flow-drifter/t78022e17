@@ -367,6 +367,15 @@ pub fn refs(m: &Model) -> Refs {
 /// Reads what [`refs`] needs (settings, upstreams, groups, trust stores and networks only).
 pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     use super::model::EntityKind;
+    // A stored access list or resolver that can't be read never becomes its open default: the
+    // references stay unread (the web guard answers 503, core's resolver builds no client) and
+    // are read again until the row is fixed.
+    let unreadable = crate::settings::unreadable_fail_closed(c)?;
+    anyhow::ensure!(
+        unreadable.is_empty(),
+        "stored settings that can't be read: {}",
+        unreadable.join(", ")
+    );
     let mut m = super::store::load_selected(c, Some(EntityKind::Upstream), &Default::default())?;
     m.upstream_groups =
         super::store::load_selected(c, Some(EntityKind::UpstreamGroup), &Default::default())?.upstream_groups;

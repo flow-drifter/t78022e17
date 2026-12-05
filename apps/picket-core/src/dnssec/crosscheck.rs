@@ -881,7 +881,6 @@ async fn apply(
     generation: u64,
 ) -> anyhow::Result<()> {
     let settings = state.settings();
-    let block_page = state.config.refs().block_page_ips.clone();
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let now = state.clock.now();
     let alerts = state.alerts.clone();
@@ -896,6 +895,8 @@ async fn apply(
             // The references as of this commit (on the writer, after any config commit that
             // came first): an edit that committed while the result waited is judged too.
             let refs = st.config.refs();
+            // Who answered and the block pages, judged from that one snapshot.
+            let block_page = refs.block_page_ips.clone();
             let mut ch = Changes::default();
             let mut counts = Vec::new();
             let mut new: Vec<(i64, String)> = Vec::new();
@@ -931,6 +932,17 @@ async fn apply(
                 // upstream the asked member isn't independent of: the item is checked again, by
                 // a member independent of every upstream that answered it now (or ends with no
                 // answer if none is). Once who answered isn't known in full, it ends with none.
+                // Unread references (a publication that couldn't read them) can't judge who
+                // answered or what a block page is: the item waits for them, unchanged.
+                if !refs.loaded {
+                    let later = crate::util::ts(&(now + jiff::SignedDuration::from_secs(30)));
+                    tx.execute(
+                        "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
+                        params![it.qname, it.qtype, later],
+                    )?;
+                    changed.crosscheck_retried += 1;
+                    continue;
+                }
                 let unknown = Asked::NoAnswer(NOT_KNOWN.into(), None);
                 let mut asked = asked;
                 if by.member.is_some() {

@@ -229,6 +229,11 @@ async fn upstreams_and_groups_inherit_from_presets() {
     assert!(st.is_client_error() && v.to_string().contains("q9"), "{st} {v}");
     let (st, _) = send(&c, Method::DELETE, "/upstreams/q9--v4b", Value::Null).await;
     assert!(st.is_client_error(), "{st}");
+    // A preset reference is `{id, params}` only: a field beside them would be stored and
+    // exported unread.
+    let (st, v) = send(&c, Method::POST, "/upstreams", json!({"id": "extra", "name": "x",
+        "preset": {"id": "quad9", "params": {}, "token": "s3cret"}})).await;
+    assert!(st.is_client_error() && v.to_string().contains("bad_preset"), "{st} {v}");
     // No other group names them, and `--` is kept for them.
     let (st, v) = send(&c, Method::POST, "/upstream-groups", json!({"id": "other", "name": "o", "upstreams": ["q9--v4a"]})).await;
     assert!(st.is_client_error() && v.to_string().contains("owned_member"), "{st} {v}");
@@ -248,6 +253,30 @@ async fn upstreams_and_groups_inherit_from_presets() {
     assert_eq!(g["upstreams"], json!(["q9--v4a", "q9--v4b", "nx"]), "{g}");
     let (st, _) = get(&c, "/upstreams/q9--v4a").await;
     assert_eq!(st, StatusCode::OK);
+    // A release that can't build the group's preset keeps the group serving its last members.
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE upstream_groups SET preset_json = '{\"id\": \"gone\"}' WHERE id = 'q9'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restarted(c).await;
+    let (st, m) = get(&c, "/upstreams/q9--v4a").await;
+    assert_eq!(st, StatusCode::OK, "{m}");
+    assert_eq!(m["ip"], "9.9.9.9");
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert!(v["preset_problem"].is_string(), "{v}");
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE upstream_groups SET preset_json = '{\"id\": \"quad9\", \"params\": {\"transport\": \"doh\"}}' WHERE id = 'q9'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restarted(c).await;
     // The system group names the `cloudflare` preset.
     let (_, g) = get(&c, "/upstream-groups/cloudflare").await;
     assert_eq!(g["preset"]["id"], "cloudflare");
@@ -360,6 +389,12 @@ async fn export_and_restore_keep_the_intent() {
     assert_eq!(g["upstreams"], json!(["q9--v4a", "q9--v4b", "q9--v6a"]), "{g}");
     let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
     assert_eq!(v["provenance"]["strategy"]["source"], "preset", "{v}");
+    // An upstream under a group member's reserved id is refused, never replaced by the member.
+    let mut reserved = doc.clone();
+    reserved["configuration"]["upstreams"].as_array_mut().unwrap().push(json!({"id": "q9--v4a", "name": "mine",
+        "protocol": "dot", "ip": "192.0.2.9", "port": 853, "tls_host": "x.example", "operator": "me"}));
+    let r = ui(&c, Method::PUT, "/config/export").json(&reserved).send().await.unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
     // A document whose intent a save would refuse is refused before anything is replaced.
     let mut bad = doc;
     bad["configuration"]["lookup_provider_intents"]["q9"] = json!({"before_answer_timeout_ms": "soon"});

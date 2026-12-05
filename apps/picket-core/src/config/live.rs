@@ -122,6 +122,7 @@ pub fn preset_layer(
     let Some(p) = preset.filter(|p| !p.is_null()) else {
         return Ok(None);
     };
+    preset_shape(p)?;
     let id = p
         .get("id")
         .and_then(Value::as_str)
@@ -149,6 +150,16 @@ pub fn preset_layer(
         title: found.title.to_string(),
         layer: Value::Object(layer),
     }))
+}
+
+/// A preset reference is `{"id", "params"}` and nothing else: a field beside them would be stored
+/// and exported unread (a credential pasted there would leave in clear).
+pub fn preset_shape(p: &Value) -> Result<(), String> {
+    match p.as_object() {
+        Some(o) if o.keys().all(|k| k == "id" || k == "params") => Ok(()),
+        Some(_) => Err("preset: only \"id\" and \"params\"".into()),
+        None => Err("preset: {\"id\": …, \"params\": …}".into()),
+    }
 }
 
 /// A body's managed fields and its overrides (everything else). A body that isn't an object has

@@ -51,6 +51,32 @@ pub struct Parsed {
     pub not_after: i64,
 }
 
+/// The certificates written out again as plain PEM (64-character base64 lines, no indentation or
+/// stray whitespace): what core stores, so every reader (rustls-pemfile on core and on edges)
+/// takes exactly what validation took.
+pub fn canonical(certs: &[Parsed]) -> String {
+    use base64::Engine as _;
+    let mut out = String::new();
+    for c in certs {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(c.der.as_ref());
+        out.push_str("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(&String::from_utf8_lossy(chunk));
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+    }
+    out
+}
+
+/// A store's PEM as core keeps it: [`canonical`] when it parses, else as given (validation
+/// reports why).
+pub fn normalized(pem: &str) -> String {
+    parse(pem)
+        .map(|c| canonical(&c))
+        .unwrap_or_else(|_| pem.to_string())
+}
+
 /// The longest PEM label quoted in an error (labels come from pasted text).
 const MAX_LABEL: usize = 40;
 
@@ -385,6 +411,22 @@ pub(crate) mod tests {
         assert!(parsed[0].summary.ca);
         assert!(parsed[1].not_after > parsed[0].not_after - 400 * 86_400);
         assert_eq!(summaries(&pem).len(), 2);
+    }
+
+    /// An indented certificate validation accepts is stored as plain PEM, which the runtime's
+    /// PEM reader (rustls-pemfile, as core's and the edges' clients read a store) takes in full.
+    #[test]
+    fn stored_pem_is_what_the_runtime_reads() {
+        let indented: String = cert_pem("a", 365).lines().map(|l| format!("    {l}\n")).collect();
+        assert_eq!(parse(&indented).unwrap().len(), 1);
+        let stored = normalized(&indented);
+        use rustls_pki_types::pem::PemObject as _;
+        let read: Vec<_> = rustls_pki_types::CertificateDer::pem_slice_iter(stored.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].as_ref(), parse(&indented).unwrap()[0].der.as_ref());
+        assert_eq!(normalized("not pem"), "not pem", "left for validation to report");
     }
 
     #[test]

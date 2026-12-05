@@ -606,6 +606,11 @@ pub struct UpstreamGroupDef {
     #[serde(skip)]
     #[schemars(skip)]
     pub stored: Option<serde_json::Value>,
+    /// Its preset's members as last built (stored with the group): what it keeps serving if a
+    /// release can't build its preset, as it keeps its last definition (`net_live::owned`).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub owned_last: Vec<UpstreamDef>,
 }
 
 impl Default for UpstreamGroupDef {
@@ -621,6 +626,7 @@ impl Default for UpstreamGroupDef {
             exclude: vec![],
             members: vec![],
             stored: None,
+            owned_last: vec![],
         }
     }
 }
