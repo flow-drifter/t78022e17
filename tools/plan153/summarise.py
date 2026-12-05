@@ -17,6 +17,9 @@ import sys
 from pathlib import Path
 
 
+RESERVE = "reserve B"
+
+
 def mr(values, fmt="{:.0f}"):
     """median [min-max] of `values`."""
     v = [x for x in values if x is not None]
@@ -114,11 +117,11 @@ def item1(d):
             f"`{v}`", f"{len(short)} of {len(rep)}", mr([r["batch_reserve_bytes"] for r in rep]),
             mr([r["excess_rss_vs_activation_plan_peak_bytes"] for r in rep]),
         ])
-    table(["variant", "reps short of it", "reserve B", "RSS over the plan's peak B"], body)
+    table(["variant", "reps short of it", RESERVE, "RSS over the plan's peak B"], body)
 
     heap = tagged(d / "heap_verify.log", "HEAP_VERIFY_SUMMARY")
     print("#### Item 1 - BATCH_RESERVE in process (heap_verify)\n")
-    table(["case", "reserve B", "RSS over plan peak B", "covers RSS", "live heap over plan peak B",
+    table(["case", RESERVE, "RSS over plan peak B", "covers RSS", "live heap over plan peak B",
            "covers live heap", "batches"], [
         [f"`{c['case']}`", c["batch_reserve_bytes"], c["excess_rss_vs_activation_plan_peak_bytes"],
          c["reserve_covers_activation_rss_excess"], c["excess_live_heap_vs_activation_plan_peak_bytes"],
@@ -268,7 +271,7 @@ def item6(d):
     ])
     s = tagged(d / "overrides_revert.log", "OVERRIDES_REVERT_SUMMARY")
     print("#### Item 6 - batches and the revert\n")
-    table(["case", "mode", "budget MiB", "plan start B", "reserve B", "batches", "max batch peak B",
+    table(["case", "mode", "budget MiB", "plan start B", RESERVE, "batches", "max batch peak B",
            "max batch peak over plan start B", "max revert peak B", "layer RAM B", "reverting ms",
            "attempt + revert wall ms", "store cache"], [
         [f"`{c['case']}`", c["mode"], c["budget_mib"], c["plan_start_bytes"], c["plan_reserve_bytes"],

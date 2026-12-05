@@ -104,7 +104,9 @@ for line in open(sys.argv[1]):
         print(m["executable"])
         break
 ' "$work_dir/test_bins.jsonl")
-test -x "$BUNDLE_BIN" && test -x "$EDGE_BIN" && test -x "$LIVE_BIN" && test -x "$HEAP_BIN"
+for bin in "$BUNDLE_BIN" "$EDGE_BIN" "$LIVE_BIN" "$HEAP_BIN"; do
+  [[ -x "$bin" ]] || { echo "ERROR: no executable at '$bin'" >&2; exit 1; }
+done
 
 echo "=== Machine metadata (nodename-free) ==="
 {
