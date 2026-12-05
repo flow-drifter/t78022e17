@@ -246,7 +246,9 @@ CREATE TABLE upstreams (
     tls_host TEXT,
     path TEXT,
     trust_store_pem TEXT,
-    operator TEXT
+    operator TEXT,
+    preset_json TEXT,
+    intent_json TEXT
 ) STRICT;
 
 CREATE TABLE proxies (
@@ -259,7 +261,10 @@ CREATE TABLE upstream_groups (
     name TEXT NOT NULL,
     strategy TEXT NOT NULL,
     optimistic INTEGER NOT NULL,
-    members_json TEXT NOT NULL
+    members_json TEXT NOT NULL,
+    preset_json TEXT,
+    exclude_json TEXT,
+    intent_json TEXT
 ) STRICT;
 
 CREATE TABLE forward_zones (

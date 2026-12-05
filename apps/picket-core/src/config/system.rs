@@ -7,11 +7,10 @@
 //! - the profile `dnssec-validator` (core.md §8) and the upstream group `cloudflare` with its
 //!   upstreams (edge.md §6).
 
-use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::Result;
-use picket_api::edge_config::{GroupStrategy, Profile, QueryLog, UpstreamProtocol};
+use picket_api::edge_config::{Profile, QueryLog};
 use rusqlite::Transaction;
 
 use super::model::*;
@@ -151,51 +150,23 @@ pub fn default_profile() -> ProfileDef {
     }
 }
 
-/// The `cloudflare` group's upstreams: DoT to 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111 and
-/// 2606:4700:4700::1001 on 853 (`one.one.one.one`) plus DoH to 1.1.1.1:443
-/// (`cloudflare-dns.com`, `/dns-query`), all operated by `cloudflare` (edge.md §6).
-pub fn cloudflare_upstreams() -> Vec<UpstreamDef> {
-    let dot = |id: &str, ip: &str| UpstreamDef {
-        proxy: DirectConnection,
-        id: id.into(),
-        name: format!("Cloudflare DoT {ip}"),
-        protocol: UpstreamProtocol::Dot,
-        ip: ip.parse::<IpAddr>().unwrap_or(IpAddr::from([1, 1, 1, 1])),
-        port: 853,
-        tls_host: Some("one.one.one.one".into()),
-        path: None,
-        trust_store: None,
-        operator: Some("cloudflare".into()),
-    };
-    vec![
-        dot("cf-dot-1", "1.1.1.1"),
-        dot("cf-dot-2", "1.0.0.1"),
-        dot("cf-dot-3", "2606:4700:4700::1111"),
-        dot("cf-dot-4", "2606:4700:4700::1001"),
-        UpstreamDef {
-            proxy: DirectConnection,
-            id: "cf-doh".into(),
-            name: "Cloudflare DoH 1.1.1.1".into(),
-            protocol: UpstreamProtocol::Doh,
-            ip: IpAddr::from([1, 1, 1, 1]),
-            port: 443,
-            tls_host: Some("cloudflare-dns.com".into()),
-            path: Some("/dns-query".into()),
-            trust_store: None,
-            operator: Some("cloudflare".into()),
-        },
-    ]
+/// The `cloudflare` group: the `cloudflare` group preset (#12, `config::presets`), whose members
+/// it owns (`cloudflare--dot-v4a` … `cloudflare--doh-v4a`: DoT to 1.1.1.1, 1.0.0.1,
+/// 2606:4700:4700::1111 and 2606:4700:4700::1001, DoH to 1.1.1.1), all operated by `cloudflare`
+/// (edge.md §6). A release that changes Cloudflare's addresses changes them.
+pub fn cloudflare_group() -> UpstreamGroupDef {
+    let mut managed = serde_json::Map::new();
+    managed.insert("id".into(), serde_json::json!(CLOUDFLARE_GROUP));
+    managed.insert("name".into(), serde_json::json!("Cloudflare"));
+    managed.insert("preset".into(), serde_json::json!({"id": "cloudflare"}));
+    super::net_live::resolve_group(&managed, &serde_json::json!({}))
+        .map(|(g, _, _)| g)
+        .unwrap_or_default()
 }
 
-pub fn cloudflare_group() -> UpstreamGroupDef {
-    UpstreamGroupDef {
-        proxy: DirectConnection,
-        id: CLOUDFLARE_GROUP.into(),
-        name: "Cloudflare".into(),
-        upstreams: cloudflare_upstreams().into_iter().map(|u| u.id).collect(),
-        strategy: GroupStrategy::Fastest,
-        optimistic: true,
-    }
+/// The `cloudflare` group's members, as `net_live::owned` builds them.
+pub fn cloudflare_upstreams() -> Vec<UpstreamDef> {
+    super::net_live::owned(&cloudflare_group())
 }
 
 /// Creates every missing system object inside `tx`. Returns what it created as
@@ -213,11 +184,9 @@ pub fn fill_missing(m: &mut super::model::Model) {
             .or_insert_with(|| system_bundle(id, *action, feeds));
     }
     if !m.upstream_groups.contains_key(CLOUDFLARE_GROUP) {
-        for u in cloudflare_upstreams() {
-            m.upstreams.entry(u.id.clone()).or_insert(u);
-        }
         m.upstream_groups
             .insert(CLOUDFLARE_GROUP.into(), cloudflare_group());
+        super::net_live::add_owned(m);
     }
     m.profiles
         .entry(DNSSEC_PROFILE.into())
@@ -252,12 +221,6 @@ pub fn ensure(tx: &Transaction<'_>, data_dir: &Path) -> Result<Vec<(EntityKind, 
         }
     }
     if !model.upstream_groups.contains_key(CLOUDFLARE_GROUP) {
-        for u in cloudflare_upstreams() {
-            if !model.upstreams.contains_key(&u.id) {
-                store::write_upstream(tx, &u)?;
-                created.push((EntityKind::Upstream, u.id.clone()));
-            }
-        }
         store::write_group(tx, &cloudflare_group())?;
         created.push((EntityKind::UpstreamGroup, CLOUDFLARE_GROUP.into()));
     }
@@ -291,7 +254,7 @@ mod tests {
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
         let created = ensure(&tx, d.path()).unwrap();
-        assert!(created.len() > 5 + 4 + 5 + 1);
+        assert!(created.len() > 5 + 4 + 1);
         // Idempotent.
         assert!(ensure(&tx, d.path()).unwrap().is_empty());
         let m = store::load_model(&tx).unwrap();
@@ -302,7 +265,14 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(m.bundles["block-common"].feeds.len(), 2);
         assert_eq!(m.upstream_groups[CLOUDFLARE_GROUP].upstreams.len(), 5);
-        assert_eq!(m.upstreams["cf-dot-3"].ip.to_string(), "2606:4700:4700::1111");
+        // Its members come from the `cloudflare` group preset, owned by the group (#12).
+        let member = &m.upstreams["cloudflare--dot-v6a"];
+        assert_eq!(member.ip.to_string(), "2606:4700:4700::1111");
+        assert_eq!(member.owner.as_deref(), Some(CLOUDFLARE_GROUP));
+        assert_eq!(
+            m.upstreams["cloudflare--doh-v4a"].path.as_deref(),
+            Some("/dns-query")
+        );
         let lookup_exclude = store::read_manual_file(&tx, d.path(), "lookup-exclude")
             .unwrap()
             .unwrap();

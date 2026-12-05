@@ -1,5 +1,10 @@
-//! The `dns` presets (providers.md §5 `dns` "Presets"): `quad9` and `nextdns`. Each builds a full
-//! config, saved like one typed by hand. Sources: `README.md` beside this file.
+//! The `dns` presets (providers.md §5 `dns` "Presets"): `quad9` and `nextdns`. Each builds what
+//! the service's answers mean (its rules, query type and self-test); the servers are a shared
+//! upstream group the provider names (`servers: {"group": …}`), which core's own `quad9` and
+//! `nextdns` group presets build (#11, #12). Sources: `README.md` beside this file.
+//!
+//! [`quad9_config`] and [`nextdns_config`] build the whole config as it runs, the servers
+//! listed, as core expands a provider's group (the module's examples and tests).
 
 use anyhow::{Context as _, bail};
 use schemars::JsonSchema;
@@ -35,15 +40,22 @@ impl Encrypted {
     }
 }
 
-/// `quad9` parameters.
+/// `quad9` preset parameters: none (the servers come from the provider's group).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
-pub struct Quad9Params {
-    /// `dot` (default) or `doh`.
+#[serde(deny_unknown_fields)]
+pub struct Quad9PresetParams {}
+
+/// `nextdns` preset parameters (the profile is the group's: core's `nextdns` group preset).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextDnsPresetParams {
+    /// A name on the profile's denylist, checked hourly (catches the free plan's monthly limit,
+    /// past which NextDNS answers without filtering).
     #[serde(default)]
-    pub transport: Encrypted,
+    pub self_test: Option<String>,
 }
 
-/// `nextdns` parameters.
+/// A NextDNS profile's servers, as core's `nextdns` group preset builds them ([`nextdns_config`]).
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct NextDnsParams {
     /// The NextDNS configuration ID (e.g. `abc123`).
@@ -65,19 +77,9 @@ fn params<T: for<'de> Deserialize<'de> + Default>(v: &Value) -> anyhow::Result<T
     serde_json::from_value(v.clone()).context("invalid preset parameters")
 }
 
-/// The `quad9` config, exactly as providers.md §5 `dns` gives it (for DoH: the same servers
-/// with path `/dns-query`).
-pub fn quad9_config(t: Encrypted) -> Value {
-    let servers: Vec<Value> = QUAD9_SERVERS
-        .iter()
-        .map(|ip| match t {
-            Encrypted::Dot => json!({"ip": ip, "tls_host": QUAD9_TLS_HOST}),
-            Encrypted::Doh => json!({"ip": ip, "tls_host": QUAD9_TLS_HOST, "path": "/dns-query"}),
-        })
-        .collect();
+/// What the `quad9` preset builds: Quad9's rules, query type and self-test.
+pub fn quad9_preset() -> Value {
     json!({
-        "transport": t.as_str(),
-        "servers": servers,
         "qtype": "A",
         "rules": [
             {"id": "blocked",  "when": {"ede": [15]}, "verdict": "block"},
@@ -89,12 +91,48 @@ pub fn quad9_config(t: Encrypted) -> Value {
     })
 }
 
-fn build_quad9(v: &Value) -> anyhow::Result<(Value, Option<Category>)> {
-    let p: Quad9Params = params(v)?;
-    Ok((quad9_config(p.transport), Some(Category::Security)))
+/// The whole `quad9` config as it runs: [`quad9_preset`] with Quad9's servers, as core expands
+/// a `quad9` group (for DoH: the same servers with path `/dns-query`).
+pub fn quad9_config(t: Encrypted) -> Value {
+    let servers: Vec<Value> = QUAD9_SERVERS
+        .iter()
+        .map(|ip| match t {
+            Encrypted::Dot => json!({"ip": ip, "tls_host": QUAD9_TLS_HOST}),
+            Encrypted::Doh => json!({"ip": ip, "tls_host": QUAD9_TLS_HOST, "path": "/dns-query"}),
+        })
+        .collect();
+    let mut cfg = quad9_preset();
+    cfg["transport"] = json!(t.as_str());
+    cfg["servers"] = Value::Array(servers);
+    cfg
 }
 
-/// The `nextdns` config for a profile.
+fn build_quad9(v: &Value) -> anyhow::Result<(Value, Option<Category>)> {
+    let _: Quad9PresetParams = params(v)?;
+    Ok((quad9_preset(), Some(Category::Security)))
+}
+
+/// What the `nextdns` preset builds: NextDNS's rules and query type, and the self-test when a
+/// name is given.
+pub fn nextdns_preset(self_test: Option<&str>) -> anyhow::Result<Value> {
+    let mut cfg = json!({
+        "qtype": "A",
+        "rules": [
+            {"id": "blocked",  "when": {"ede": [15, 16, 17]}, "verdict": "block"},
+            {"id": "sinkhole", "when": {"answers_in": ["0.0.0.0", "::"]}, "verdict": "block"}
+        ]
+    });
+    if let Some(name) = self_test.map(str::trim).filter(|n| !n.is_empty()) {
+        let Some(name) = crate::name::check_name(name) else {
+            bail!("self_test: a name of letters, digits, hyphens and underscores");
+        };
+        cfg["self_test"] = json!({"name": name, "expect": "block", "cron": HOURLY});
+    }
+    Ok(cfg)
+}
+
+/// The whole `nextdns` config for a profile as it runs: [`nextdns_preset`] with the profile's
+/// servers, as core expands a `nextdns` group.
 pub fn nextdns_config(p: &NextDnsParams) -> anyhow::Result<Value> {
     let profile = p.profile.trim();
     if profile.is_empty() || profile.len() > 32 || !profile.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -108,27 +146,15 @@ pub fn nextdns_config(p: &NextDnsParams) -> anyhow::Result<Value> {
             Encrypted::Doh => json!({"ip": ip, "tls_host": "dns.nextdns.io", "path": format!("/{profile}")}),
         })
         .collect();
-    let mut cfg = json!({
-        "transport": p.transport.as_str(),
-        "servers": servers,
-        "qtype": "A",
-        "rules": [
-            {"id": "blocked",  "when": {"ede": [15, 16, 17]}, "verdict": "block"},
-            {"id": "sinkhole", "when": {"answers_in": ["0.0.0.0", "::"]}, "verdict": "block"}
-        ]
-    });
-    if let Some(name) = p.self_test.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-        let Some(name) = crate::name::check_name(name) else {
-            bail!("self_test: a name of letters, digits, hyphens and underscores");
-        };
-        cfg["self_test"] = json!({"name": name, "expect": "block", "cron": HOURLY});
-    }
+    let mut cfg = nextdns_preset(p.self_test.as_deref())?;
+    cfg["transport"] = json!(p.transport.as_str());
+    cfg["servers"] = Value::Array(servers);
     Ok(cfg)
 }
 
 fn build_nextdns(v: &Value) -> anyhow::Result<(Value, Option<Category>)> {
-    let p: NextDnsParams = serde_json::from_value(v.clone()).context("invalid preset parameters")?;
-    Ok((nextdns_config(&p)?, Some(Category::Mixed)))
+    let p: NextDnsPresetParams = params(v)?;
+    Ok((nextdns_preset(p.self_test.as_deref())?, Some(Category::Mixed)))
 }
 
 /// Both presets.
@@ -137,13 +163,13 @@ pub fn presets() -> Vec<Preset> {
         Preset {
             id: "quad9",
             title: "Quad9",
-            params_schema: schemars::schema_for!(Quad9Params),
+            params_schema: schemars::schema_for!(Quad9PresetParams),
             build: build_quad9,
         },
         Preset {
             id: "nextdns",
             title: "NextDNS",
-            params_schema: schemars::schema_for!(NextDnsParams),
+            params_schema: schemars::schema_for!(NextDnsPresetParams),
             build: build_nextdns,
         },
     ]

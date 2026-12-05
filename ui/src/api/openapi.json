@@ -2819,12 +2819,22 @@
             "description": "The stored settings rows, by key (a key left out has its default).",
             "type": "object"
           },
+          "upstream_group_intents": {
+            "additionalProperties": true,
+            "description": "Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and\nits overrides.",
+            "type": "object"
+          },
           "upstream_groups": {
             "default": [],
             "items": {
               "$ref": "#/components/schemas/UpstreamGroupDef"
             },
             "type": "array"
+          },
+          "upstream_intents": {
+            "additionalProperties": true,
+            "description": "Each upstream's stored intent, by id (#12, `config::net_live`); `upstreams` keeps the\neffective definitions. A group preset's members aren't exported: the group's intent\nbuilds them again.",
+            "type": "object"
           },
           "upstreams": {
             "default": [],
@@ -19062,6 +19072,7 @@
         "type": "object"
       },
       "UpstreamDef": {
+        "description": "One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an\nupstream preset (`preset: {\"id\", \"params\"}`, `config::presets`), whose fields apply wherever\nthe upstream doesn't set its own, as this release builds them. A group that names a group\npreset owns its members (`owner`): built from their presets, read-only.",
         "properties": {
           "id": {
             "default": "",
@@ -19079,7 +19090,15 @@
           },
           "operator": {
             "default": null,
-            "description": "Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Core-only:\nkeeps the cross-check resolver independent (core.md §8).",
+            "description": "Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the\ncross-check resolver independent (core.md §8); edges log it with the answers it gives.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "default": null,
+            "description": "The group that owns it (read-only): a member of a group preset, `<group>--<slot>`.",
             "type": [
               "string",
               "null"
@@ -19099,6 +19118,10 @@
             "maximum": 65535,
             "minimum": 0,
             "type": "integer"
+          },
+          "preset": {
+            "default": null,
+            "description": "The upstream preset it inherits from, `{\"id\", \"params\"}`; null for none."
           },
           "protocol": {
             "$ref": "#/components/schemas/UpstreamProtocol",
@@ -19146,11 +19169,32 @@
         ],
         "type": "object"
       },
+      "UpstreamDraft": {
+        "additionalProperties": true,
+        "description": "An upstream as a save would send it: its managed fields (id, name, preset) and its overrides only.",
+        "type": "object"
+      },
       "UpstreamGroupDef": {
         "properties": {
+          "exclude": {
+            "default": [],
+            "description": "Slots of its preset's members it leaves out (`v6a`, `dot-v6b`, …).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "default": "",
             "type": "string"
+          },
+          "members": {
+            "default": [],
+            "description": "The members its preset gives it (read-only), in order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "name": {
             "default": "",
@@ -19160,13 +19204,17 @@
             "default": true,
             "type": "boolean"
           },
+          "preset": {
+            "default": null,
+            "description": "The group preset it inherits from, `{\"id\", \"params\"}` (#12, `config::presets`): its\nmembers (owned upstreams `<group>--<slot>`) and strategy; null for none."
+          },
           "strategy": {
             "$ref": "#/components/schemas/GroupStrategy",
             "default": "fastest"
           },
           "upstreams": {
             "default": [],
-            "description": "Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH).",
+            "description": "Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH). In the group's JSON:\nevery member, its preset's members first; in what it stores: its own upstreams.",
             "items": {
               "type": "string"
             },
@@ -19195,6 +19243,31 @@
         "required": [
           "items",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "UpstreamGroupDraft": {
+        "additionalProperties": true,
+        "description": "An upstream group as a save would send it: its managed fields (id, name, preset), its own upstreams, the slots it excludes and its other overrides only.",
+        "type": "object"
+      },
+      "UpstreamPresetInfo": {
+        "description": "A preset as `GET upstream-presets` and `GET upstream-group-presets` list it.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "params_schema": {
+            "description": "The JSON schema of its parameters."
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "params_schema"
         ],
         "type": "object"
       },
@@ -30187,6 +30260,161 @@
         ]
       }
     },
+    "/api/ui/v1/upstream-drafts/resolve": {
+      "post": {
+        "operationId": "resolveUpstreamDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpstreamDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft upstream (its managed fields and overrides only); changes nothing",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstream-group-drafts/resolve": {
+      "post": {
+        "operationId": "resolveUpstreamGroupDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpstreamGroupDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft upstream group (its managed fields and overrides only); changes nothing",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstream-group-presets": {
+      "get": {
+        "operationId": "listUpstreamGroupPresets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/UpstreamPresetInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The group presets an upstream group can inherit from: each gives the group its members (#12)",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
     "/api/ui/v1/upstream-groups": {
       "get": {
         "operationId": "listUpstreamGroups",
@@ -30464,6 +30692,87 @@
         ]
       }
     },
+    "/api/ui/v1/upstream-groups/{id}/resolved": {
+      "get": {
+        "operationId": "getUpstreamGroupResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The group's stored intent, what it inherits, the definition it runs with (its preset's members first, then its own upstreams; `members` names the preset's), each field's source, and the layers (#12)",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstream-presets": {
+      "get": {
+        "operationId": "listUpstreamPresets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/UpstreamPresetInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The upstream presets an upstream can inherit from (id, title, parameter schema) (#12)",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
     "/api/ui/v1/upstreams": {
       "get": {
         "operationId": "listUpstreams",
@@ -30736,6 +31045,50 @@
           }
         ],
         "summary": "Replace one of the upstreams",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstreams/{id}/resolved": {
+      "get": {
+        "operationId": "getUpstreamResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The upstream's stored intent, what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers (#12)",
         "tags": [
           "upstreams"
         ]

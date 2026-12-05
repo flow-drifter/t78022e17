@@ -15,24 +15,16 @@ stay open for the later phases.
 
 ## Upgrading
 
-`core.db` goes from schema 24 to 25: `lookup_providers.intent_json`. As before (README, Existing
-installs), nothing is migrated: start from a fresh data directory and restore a configuration
-export.
+`core.db` goes from schema 24 to 25: `lookup_providers.intent_json`, `upstreams.preset_json` and
+`intent_json`, and `upstream_groups.preset_json`, `exclude_json` and `intent_json`. As before
+(README, Existing installs), nothing is migrated: start from a fresh data directory.
 
 The export format version doesn't change (1, or 2 for a configuration with a proxy, decision
-record 0210). It gains one optional field, `configuration.lookup_provider_intents`,
-which a release without it ignores.
-
-A document written before this release still restores:
-
-- An inline `resolver` (an encrypted server by address) becomes an upstream and a one-member
-  `failover` group named `core-resolver`. The upstream's operator is the TLS name's registrable
-  domain, and it keeps the resolver's trust store.
-- An inline `crosscheck.resolver` becomes the upstream and group `crosscheck`, with the
-  resolver's operator.
-- Lookup providers without intents store every field they hold (see "Adoption" below).
-
-Ids that are already taken get a numeric suffix.
+record 0210). It gains optional fields, `configuration.lookup_provider_intents`,
+`upstream_intents` and `upstream_group_intents`, which a release without them ignores. Picket is
+pre-release, so documents written before this change aren't converted: an inline resolver, an
+inline `crosscheck.resolver` or a `dns` provider's own server list is refused like any other
+invalid setting.
 
 ## Part 1: references to shared upstream groups (#11)
 
@@ -91,9 +83,19 @@ bound.
 
 **Verdict queries** keep the module's query construction: A or AAAA, RD set, DO and CD clear, no
 ECS, and RFC 8467 padding when encrypted. They also keep its answer checks and rules.
-`transport` doesn't apply to a group. The provider's kind follows the members, so an encrypted
-group stays encrypted. Plain and encrypted servers never mix in one provider. The module now
-checks this for inline lists too, now that a server can name its own `transport`.
+
+**A `dns` provider names a group, and only a group** (`servers: {"group": …}`,
+`servers_group_only`). It has no server list and no `transport` of its own
+(`transport_from_group`): the provider's kind follows the members, so an encrypted group stays
+encrypted, and plain and encrypted servers never mix. There is no "servers listed here" choice in
+the UI: the picker offers the groups, and "New upstream group" makes one in place, from a preset
+or of the admin's own upstreams. Plain DNS to a public resolver is therefore not offered at all: a
+group refuses udp and tcp members outside private and loopback addresses (`plain_public`, edge.md
+§6), because their answers cross the internet unencrypted and unauthenticated. A LAN resolver
+(the router, a Pi-hole) stays possible as a plain group. The module's own presets (`quad9`,
+`nextdns`) say what the service's answers mean (rules, query type, self-test) and leave the
+servers to the group; the runtime config core expands still lists the servers, so the module and
+the edges are unchanged.
 
 **Cross-check independence** is checked for each member against the upstreams that forward
 queries: the members of every profile's group and of the groups its forward zones use. A member
@@ -104,11 +106,18 @@ the checker's own upstreams never conflict with themselves. Every profile counts
 DNSSEC validator profile included. The check is conservative on purpose: what core judges is the
 answers of forwarding groups.
 
-The same rule applies again at query time. A record that was forwarded before an edit (an edge
-that was offline, an item already queued) still names the group it came through, and that group
-may now share a member, an operator, an IP or a domain with the checker. No such member checks
-that record: the query goes to an independent member, or, if there is none, the check ends with
-no answer.
+The same rule applies again at query time, against **who actually answered**. An edge logs the
+answering upstream with each answer: its id, IP, TLS name and operator, as the edge's
+configuration held them (core renders `operator` to edges for this; the cache key carries the
+group's generation, so a cached answer's upstream still has those settings). A queue item keeps
+who answered every record that joined it, apart from its 20 example records and carried from the
+DNSSEC queue into the negative check, bounded at 64. The checker must be independent of each of
+them, as the edge logged it and as core holds that upstream now. A record that doesn't say (an
+answer the edge made itself) counts its group's current members. When who answered isn't known in
+full (more than the bound, or a group that is gone) the check ends with no answer, and so does a
+check with no independent member. The test runs when a member is picked, again in the transaction
+that stores the result (a record that joined while the query was out sends the item back to be
+checked by a member independent of it too), and so the alert, which names each group, stands.
 
 The alert names the group and the member that answered, from the snapshot the query used. An edit
 made while a query is in flight therefore never relabels its answer, and a group edit stops the
@@ -227,17 +236,47 @@ or `override` with the inherited value beside it).
   (Defaults → preset → this provider). This replaces "The preset changed / Take the preset's
   settings": a preset's changes now arrive on their own.
 
+### Upstreams and groups (this phase)
+
+Upstreams and upstream groups take the same layering (`config::net_live`): code defaults ←
+preset ← what the entity sets, with `GET upstreams/{id}/resolved`, `GET
+upstream-groups/{id}/resolved` and draft forms (`POST upstream-drafts/resolve`, `POST
+upstream-group-drafts/resolve`) for the UI's provenance. `id`, `name` and `preset` are managed.
+
+- **Upstream presets** (`GET upstream-presets`: `cloudflare`, `quad9`, `nextdns`) set one of the
+  service's resolver addresses by a stable slot (`v4a`, `v4b`, `v6a`, `v6b`) over DoT or DoH:
+  `protocol`, `ip`, `port`, `tls_host`, `path` and `operator`. NextDNS takes the profile ID. A
+  release that changes the service's address in a slot, its TLS name or its path changes every
+  upstream that names it, where the upstream doesn't set the field itself.
+- **Group presets** (`GET upstream-group-presets`: `cloudflare`, `quad9 {transport}`, `nextdns
+  {profile, transport}`) set `strategy` and `optimistic`, and give the group its **members**:
+  each an upstream preset under a stable slot. The group owns them: upstreams `<group>--<slot>`
+  (`owner` names the group), built from their presets on every read and never stored, edited or
+  deleted on their own, nor named by another group (`owned_member`). `--` is kept out of every
+  other id, and a group that names a preset has an id of at most 54 characters, so the members'
+  ids fit. The group leaves members out by slot (`exclude`; a slot a later release drops is a
+  warning) and adds its own upstreams (`upstreams` in what it stores). Its effective `upstreams`
+  are the members first, then its own, so leaving the IPv6 members out still follows the
+  preset's other changes. Members take no overrides of their own: an admin who needs a different
+  trust store or port adds an upstream of their own from the same preset. Removing the preset
+  removes its members; a consumer left without members is refused as before (`empty_group`).
+- **The system `cloudflare` group** names the `cloudflare` group preset: four DoT addresses and DoH
+  to 1.1.1.1, as before, now as owned members `cloudflare--dot-v4a` … `cloudflare--doh-v4a`.
+- **Export** keeps each upstream's and group's intent (`upstream_intents`,
+  `upstream_group_intents`) beside the effective definitions, and leaves owned members out:
+  restore resolves the intents with the restoring release's presets and builds the members again.
+- A named preset that doesn't build is refused on the entity's own save (`bad_preset`); a load keeps
+  the last definition.
+
 ### Adoption of earlier data
 
-Matching an old default doesn't prove that a value was inherited. A provider with no recorded
-intent therefore stores every field it holds as an override, so none of its settings is silently
-replaced. This applies to a document from before this release, or to a row written without one
-(`intent_json` NULL). A module config field that the provider's preset sets but the provider left
-out was left out on purpose (rules removed, a self-test turned off), so it is set to what leaving
-it out meant: the module's default, or `null`. A bulk "reset everything to inherited" is not
-offered yet; fields and sections reset one by one.
-The admin resets fields one by one, or removes the provider's config overrides, to inherit again.
-After that, later default and preset changes reach whatever it inherits.
+Matching an old default doesn't prove that a value was inherited. A row with no recorded intent
+(`intent_json` NULL) therefore stores every field it holds as an override, so none of its settings
+is silently replaced. A module config field that a lookup provider's preset sets but the provider
+left out was left out on purpose (rules removed, a self-test turned off), so it is set to what
+leaving it out meant: the module's default, or `null`. A bulk "reset everything to inherited" is
+not offered yet; fields and sections reset one by one. After that, later default and preset
+changes reach whatever it inherits.
 
 ## What else the issues list
 
@@ -254,4 +293,4 @@ After that, later default and preset changes reach whatever it inherits.
 | Reusable schedules, single-consumer SQS fan-out | **Reject for now.** Adaptive scheduling and history are per source, and no repeated configuration justifies it yet. |
 | Shared metadata, flat policies, templates | **Defer.** An upstream's `operator` is already shared through the upstream object. |
 | **Feed providers' live defaults** (#12 phase 2) | **Next.** `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
-| Other areas (#12 phase 3) | Candidates, each to be reviewed before adoption: feed parsing and update gates, profile behaviour, upstream settings, edge cache, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). |
+| Other areas (#12 phase 3) | Candidates, each to be reviewed before adoption: feed parsing and update gates, profile behaviour, edge cache, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). Upstreams and groups are adopted in this change (Part 2, "Upstreams and groups"). |

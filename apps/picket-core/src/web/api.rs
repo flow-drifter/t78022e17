@@ -2112,6 +2112,7 @@ pub fn routes() -> Routes {
         .merge(crate::compiler::api::routes())
         .merge(crate::logs::api::routes())
         .merge(crate::lookups::api::routes())
+        .merge(crate::web::net_live::routes())
         .merge(crate::dnssec::api::routes())
         .merge(crate::alerts::kinds::routes())
 }

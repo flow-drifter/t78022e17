@@ -61,6 +61,10 @@ fn module_defaults(modules: &crate::modules::Catalogues, module: &str) -> Value 
         && let Some(props) = schema.get("properties").and_then(Value::as_object)
     {
         for (k, p) in props {
+            // A `dns` provider's transport follows its group's members (#11): not a default.
+            if module == picket_lookup::modules::dns::ID && k == "transport" {
+                continue;
+            }
             if let Some(d) = p.get("default") {
                 out.insert(k.clone(), d.clone());
             }
@@ -194,29 +198,6 @@ pub fn resolve(
         serde_json::from_value(full).map_err(|e| format!("lookup provider: {e}"))?;
     def.stored = Some(stored.clone());
     Ok((def, r, preset))
-}
-
-/// Fields that only make sense together move together (decision record 0220): a `dns` provider
-/// that sets its own server list (not a group) also sets its transport, pinned to the transport
-/// in effect when the list is saved, so a preset's later change of transport (DoT to DoH) can't
-/// change how the admin's own servers are asked. Applied to a save's intent.
-pub fn pin_coupled(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, stored: &mut Value) {
-    if managed.get("module").and_then(Value::as_str) != Some(picket_lookup::modules::dns::ID) {
-        return;
-    }
-    let sets_list = stored
-        .get("config")
-        .and_then(Value::as_object)
-        .is_some_and(|c| c.get("servers").is_some_and(Value::is_array) && !c.contains_key("transport"));
-    if !sets_list {
-        return;
-    }
-    if let Ok((def, _, _)) = resolve(modules, managed, stored)
-        && let Some(t) = def.config.get("transport").cloned()
-        && let Some(c) = stored.get_mut("config").and_then(Value::as_object_mut)
-    {
-        c.insert("transport".into(), t);
-    }
 }
 
 /// One layer of a provider's chain, first to last.
@@ -421,18 +402,33 @@ mod tests {
         let modules = crate::modules::Catalogues::default();
         let (def, r, preset) = resolve(
             &modules,
-            &managed(json!({"id": "quad9", "params": {"transport": "doh"}})),
-            &json!({"cache": {"clean_ttl_s": 60}, "config": {"rules": []}}),
+            &managed(json!({"id": "quad9", "params": {}})),
+            &json!({"cache": {"clean_ttl_s": 60}, "config": {"rules": [], "servers": {"group": "q9"}}}),
         )
         .unwrap();
         assert_eq!(preset.unwrap().title, "Quad9");
-        assert_eq!(def.config["transport"], "doh", "from the preset");
-        assert_eq!(def.config["servers"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            def.config["self_test"]["name"], "isitblocked.org",
+            "from the preset"
+        );
+        assert_eq!(
+            def.config["servers"],
+            json!({"group": "q9"}),
+            "the provider's group"
+        );
+        assert!(def.config.get("transport").is_none(), "the group's members say");
         assert_eq!(def.config["rules"], json!([]), "overridden whole");
         assert_eq!(def.settings.cache.clean_ttl_s, 60);
         assert_eq!(def.settings.cache.block_ttl_s, 86_400, "the code default");
         assert_eq!(def.settings.before_answer_timeout_ms, 150);
-        assert_eq!(r.provenance["config.servers"].source, layers::Source::Preset);
+        assert_eq!(
+            r.provenance["config.servers.group"].source,
+            layers::Source::Override
+        );
+        assert_eq!(
+            r.provenance["config.self_test.name"].source,
+            layers::Source::Preset
+        );
         assert_eq!(r.provenance["cache.block_ttl_s"].source, layers::Source::Default);
         assert_eq!(r.provenance["cache.clean_ttl_s"].source, layers::Source::Override);
         assert_eq!(
@@ -447,13 +443,13 @@ mod tests {
         );
         assert_eq!(
             def.stored,
-            Some(json!({"cache": {"clean_ttl_s": 60}, "config": {"rules": []}}))
+            Some(json!({"cache": {"clean_ttl_s": 60}, "config": {"rules": [], "servers": {"group": "q9"}}}))
         );
         // Without a preset: the code defaults and the overrides.
         let (def, _, preset) = resolve(
             &modules,
             &managed(Value::Null),
-            &json!({"config": {"servers": [{"ip": "192.0.2.1", "tls_host": "a.example"}]}}),
+            &json!({"config": {"servers": {"group": "lan"}}}),
         )
         .unwrap();
         assert!(preset.is_none());
@@ -477,7 +473,7 @@ mod tests {
             &json!({}),
         )
         .unwrap();
-        assert_eq!(def.config["servers"].as_array().unwrap().len(), 4);
+        assert_eq!(def.config["rules"].as_array().unwrap().len(), 4);
         assert!(
             resolve_definition(
                 &modules,
@@ -493,25 +489,6 @@ mod tests {
             ..def.clone()
         };
         assert_eq!(refreshed(&modules, renamed.clone()), renamed, "kept as it was");
-    }
-
-    /// A saved server list pins the transport in effect (decision record 0220, "move together").
-    #[test]
-    fn a_server_list_pins_its_transport() {
-        let modules = crate::modules::Catalogues::default();
-        let m = managed(json!({"id": "quad9", "params": {"transport": "doh"}}));
-        let mut stored = json!({"config": {"servers": [{"ip": "192.0.2.1", "tls_host": "a.example"}]}});
-        pin_coupled(&modules, &m, &mut stored);
-        assert_eq!(stored["config"]["transport"], "doh");
-        let mut group = json!({"config": {"servers": {"group": "g"}}});
-        pin_coupled(&modules, &m, &mut group);
-        assert!(
-            group["config"].get("transport").is_none(),
-            "a group's members keep their own"
-        );
-        let mut set = json!({"config": {"servers": [], "transport": "dot"}});
-        pin_coupled(&modules, &m, &mut set);
-        assert_eq!(set["config"]["transport"], "dot");
     }
 
     #[test]

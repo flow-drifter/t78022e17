@@ -182,7 +182,19 @@ fn size_rules(m: &Model, o: &mut Out) {
         .iter()
         .map(|(id, p)| (id, super::live::stored_of(p)))
         .collect();
-    let parts: [&dyn erased::Json; 15] = [
+    // And each upstream's and group's (owned members aren't exported).
+    let net_intents: BTreeMap<String, serde_json::Value> = m
+        .upstreams
+        .values()
+        .filter(|u| u.owner.is_none())
+        .map(|u| (format!("u:{}", u.id), super::net_live::stored_of_upstream(u)))
+        .chain(
+            m.upstream_groups
+                .values()
+                .map(|g| (format!("g:{}", g.id), super::net_live::stored_of_group(g))),
+        )
+        .collect();
+    let parts: [&dyn erased::Json; 16] = [
         &m.settings,
         &m.edges,
         &m.listeners,
@@ -197,6 +209,7 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.bundles,
         &m.lookup_providers,
         &intents,
+        &net_intents,
         &m.secrets,
     ];
     for p in parts {
@@ -257,13 +270,27 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
 /// A saved lookup provider naming a preset this release can't build (#12): refused on its own
 /// save even when it was already so (a save would store a definition without the preset's
 /// servers and rules, which a later start would keep). Other saves aren't held up by it.
-pub fn preset_issues(m: &Model, id: &str) -> Vec<Issue> {
+pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
+    use super::net_live::{Kind, preset_layer};
     let mut o = Out(Vec::new());
-    if let Some(p) = m.lookup_providers.get(id)
-        && let Err(why) = super::live::preset_layer(&m.modules, &p.module, p.preset.as_ref())
-    {
+    let why = match kind {
+        EntityKind::LookupProvider => m
+            .lookup_providers
+            .get(id)
+            .and_then(|p| super::live::preset_layer(&m.modules, &p.module, p.preset.as_ref()).err()),
+        EntityKind::Upstream => m
+            .upstreams
+            .get(id)
+            .and_then(|u| preset_layer(Kind::Upstream, u.preset.as_ref()).err()),
+        EntityKind::UpstreamGroup => m
+            .upstream_groups
+            .get(id)
+            .and_then(|g| preset_layer(Kind::Group, g.preset.as_ref()).err()),
+        _ => None,
+    };
+    if let Some(why) = why {
         o.err(
-            "lookup_provider",
+            kind.as_str(),
             id,
             Some("preset"),
             "bad_preset",
@@ -497,6 +524,19 @@ fn check_reserved(o: &mut Out, entity: &str, id: &str, field: &str) {
                 "{id:?} can't be used as the {field} of a {entity}: the API uses /{entity}s/{id} for \
                  something else"
             ),
+        );
+    }
+}
+
+/// `--` is kept for a group preset's members (`<group>--<slot>`, `config::presets`).
+fn reserved_sep(o: &mut Out, entity: &str, id: &str) {
+    if id.contains(super::presets::OWNED_SEP) {
+        o.err(
+            entity,
+            id,
+            Some("id"),
+            "bad_id",
+            format!("{id:?}: \"--\" is kept for the members of a group's preset"),
         );
     }
 }
@@ -1856,7 +1896,11 @@ fn is_link_local(ip: IpAddr) -> bool {
 fn upstream_rules(m: &Model, o: &mut Out) {
     let e = "upstream";
     for (id, u) in &m.upstreams {
-        check_id(o, e, id);
+        // A group's owned member (`<group>--<slot>`) is the group's: its id is checked there.
+        if u.owner.is_none() {
+            check_id(o, e, id);
+            reserved_sep(o, e, id);
+        }
         check_name(o, e, id, &u.name);
         if picket_api::is_unspecified(u.ip) {
             o.err(
@@ -2055,7 +2099,9 @@ fn group_rules(m: &Model, o: &mut Out) {
     let e = "upstream_group";
     for (id, g) in &m.upstream_groups {
         check_id(o, e, id);
+        reserved_sep(o, e, id);
         check_name(o, e, id, &g.name);
+        owned_rules(m, o, id, g);
         if g.upstreams.is_empty() {
             o.err(
                 e,
@@ -2105,6 +2151,56 @@ fn group_rules(m: &Model, o: &mut Out) {
                 Some("upstreams"),
                 "mixed_group",
                 "a group's upstreams must be all plain (udp, tcp) or all encrypted (DoT, DoH)".into(),
+            );
+        }
+    }
+}
+
+/// A group's preset members (#12, `net_live`): ids that fit, slots it excludes that its preset
+/// has, and upstreams of its own that aren't another group's members.
+fn owned_rules(m: &Model, o: &mut Out, id: &str, g: &UpstreamGroupDef) {
+    let e = "upstream_group";
+    let preset = super::net_live::preset_layer(super::net_live::Kind::Group, g.preset.as_ref())
+        .ok()
+        .flatten();
+    if let Some(p) = &preset {
+        if id.len() > super::presets::MAX_PRESET_GROUP_ID {
+            o.err(
+                e,
+                id,
+                Some("id"),
+                "bad_id",
+                format!(
+                    "a group that names a preset has an id of at most {} characters (its members' ids are <group>--<slot>)",
+                    super::presets::MAX_PRESET_GROUP_ID
+                ),
+            );
+        }
+        for x in &g.exclude {
+            if !p.members.iter().any(|mb| &mb.slot == x) {
+                o.warn(
+                    e,
+                    id,
+                    Some("exclude"),
+                    "unknown_slot",
+                    format!(
+                        "preset {:?} has no member {x:?} (this release may have removed it)",
+                        p.id
+                    ),
+                );
+            }
+        }
+    }
+    for u in g.upstreams.iter().filter(|u| !g.members.contains(*u)) {
+        if let Some(owner) = m.upstreams.get(u).and_then(|d| d.owner.as_deref()) {
+            o.err(
+                e,
+                id,
+                Some("upstreams"),
+                "owned_member",
+                format!(
+                    "upstream {u:?} is a member of group {owner:?}'s preset: name that group where it's used, or add an upstream of your own from the same preset"
+                ),
             );
         }
     }
@@ -2927,8 +3023,35 @@ fn provider_rules(m: &Model, o: &mut Out) {
                     None
                 }
             },
+            // A `dns` provider names a shared group (#11, #12): no servers of its own, and so
+            // no plain DNS to public resolvers (groups only take those on private addresses).
+            None if p.module == picket_lookup::modules::dns::ID => {
+                o.err(
+                    e,
+                    id,
+                    Some("config.servers"),
+                    "servers_group_only",
+                    "servers: choose an upstream group (a dns lookup provider asks a shared group's members; make one from the Quad9, NextDNS or Cloudflare preset, or of your own upstreams)".into(),
+                );
+                None
+            }
             None => Some(p.config.clone()),
         };
+        // The transport follows the group's members (`shared::runtime_lookup_config`).
+        if p.module == picket_lookup::modules::dns::ID
+            && p.stored
+                .as_ref()
+                .and_then(|s| s.get("config"))
+                .is_some_and(|c| c.get("transport").is_some())
+        {
+            o.err(
+                e,
+                id,
+                Some("config.transport"),
+                "transport_from_group",
+                "transport follows the upstream group's members: leave it out".into(),
+            );
+        }
         // The config against the module's `Config` (providers.md §1, §4): `${secret:name}`
         // references well formed, and the config parsing with placeholders in their place, so a
         // message never quotes a secret's value.

@@ -73,7 +73,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use picket_api::edge_config::UpstreamProtocol;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
@@ -168,6 +167,15 @@ pub struct Configuration {
     /// left out (a document from before #12) stores every field its definition holds.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lookup_provider_intents: BTreeMap<String, Value>,
+    /// Each upstream's stored intent, by id (#12, `config::net_live`); `upstreams` keeps the
+    /// effective definitions. A group preset's members aren't exported: the group's intent
+    /// builds them again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_intents: BTreeMap<String, Value>,
+    /// Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and
+    /// its overrides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_group_intents: BTreeMap<String, Value>,
     /// Secrets by name only. On restore a name may carry a `value`; one without keeps the stored
     /// value of that secret.
     #[serde(default)]
@@ -1053,9 +1061,25 @@ pub fn write_export_checked<W: std::io::Write>(
         listeners: m.listeners.values().cloned().collect(),
         clients: m.clients.clone(),
         profiles: m.profiles.values().cloned().collect(),
-        upstreams: m.upstreams.values().cloned().collect(),
+        upstreams: m
+            .upstreams
+            .values()
+            .filter(|u| u.owner.is_none())
+            .cloned()
+            .collect(),
         proxies: m.proxies.values().cloned().collect(),
         upstream_groups: m.upstream_groups.values().cloned().collect(),
+        upstream_intents: m
+            .upstreams
+            .values()
+            .filter(|u| u.owner.is_none())
+            .map(|u| (u.id.clone(), super::net_live::stored_of_upstream(u)))
+            .collect(),
+        upstream_group_intents: m
+            .upstream_groups
+            .values()
+            .map(|g| (g.id.clone(), super::net_live::stored_of_group(g)))
+            .collect(),
         forward_zones: m.forward_zones.values().cloned().collect(),
         feed_providers: m
             .feed_providers
@@ -1261,92 +1285,6 @@ impl From<Refused> for CoreError {
     }
 }
 
-/// Documents written before #11 name core's resolver (`resolver`) and the cross-check's resolver
-/// (`crosscheck.resolver`) as inline servers. Each becomes a shared upstream and a one-member
-/// `failover` group of its own, which the setting then names (decision record 0220), so such a
-/// document restores to the same servers, trust store and operator. The new ids avoid every id
-/// the document already uses. Returns what was converted, for the restore's notes.
-pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
-    let mut notes = Vec::new();
-    let take = |cfg: &mut Configuration,
-                base: &str,
-                name: &str,
-                ep: &Map<String, Value>,
-                operator: Option<String>|
-     -> Option<String> {
-        let protocol: UpstreamProtocol = serde_json::from_value(ep.get("protocol")?.clone()).ok()?;
-        let ip = serde_json::from_value(ep.get("ip")?.clone()).ok()?;
-        let tls_host = ep.get("tls_host")?.as_str()?.to_string();
-        let unique = |used: &dyn Fn(&str) -> bool| {
-            (0..1000)
-                .map(|n| {
-                    if n == 0 {
-                        base.to_string()
-                    } else {
-                        format!("{base}-{n}")
-                    }
-                })
-                .find(|id| !used(id))
-        };
-        let up_id = unique(&|id| cfg.upstreams.iter().any(|u| u.id == id))?;
-        let group_id = unique(&|id| cfg.upstream_groups.iter().any(|g| g.id == id))?;
-        let operator = operator
-            .filter(|o| super::validate::is_operator(o))
-            .or_else(|| super::validate::registrable_domain(&tls_host))
-            .unwrap_or_else(|| base.to_string());
-        cfg.upstreams.push(UpstreamDef {
-            proxy: Default::default(),
-            id: up_id.clone(),
-            name: name.to_string(),
-            protocol,
-            ip,
-            // The inline forms defaulted an omitted port to 853 whatever the protocol.
-            port: ep
-                .get("port")
-                .and_then(Value::as_u64)
-                .and_then(|p| u16::try_from(p).ok())
-                .unwrap_or(853),
-            tls_host: Some(tls_host),
-            path: ep.get("path").and_then(Value::as_str).map(str::to_string),
-            trust_store: ep.get("trust_store").and_then(Value::as_str).map(str::to_string),
-            operator: Some(operator),
-        });
-        cfg.upstream_groups.push(UpstreamGroupDef {
-            proxy: Default::default(),
-            id: group_id.clone(),
-            name: name.to_string(),
-            upstreams: vec![up_id],
-            strategy: picket_api::edge_config::GroupStrategy::Failover,
-            optimistic: true,
-        });
-        Some(group_id)
-    };
-    if let Some(Value::Object(ep)) = cfg.settings.get("resolver").cloned()
-        && !ep.contains_key("group")
-        && let Some(g) = take(cfg, "core-resolver", "Core resolver", &ep, None)
-    {
-        cfg.settings
-            .insert("resolver".into(), serde_json::json!({"group": g}));
-        notes.push(format!("core's inline resolver became upstream group {g:?}"));
-    }
-    // An inline resolver that can't be converted stays as it is, so the settings check refuses
-    // the document rather than dropping it.
-    if let Some(Value::Object(mut cc)) = cfg.settings.get("crosscheck").cloned()
-        && let Some(Value::Object(ep)) = cc.get("resolver").cloned()
-    {
-        let operator = ep.get("operator").and_then(Value::as_str).map(str::to_string);
-        if let Some(g) = take(cfg, "crosscheck", "Cross-check", &ep, operator) {
-            cc.remove("resolver");
-            cc.insert("group".into(), Value::String(g.clone()));
-            notes.push(format!(
-                "the cross-check's inline resolver became upstream group {g:?}"
-            ));
-            cfg.settings.insert("crosscheck".into(), Value::Object(cc));
-        }
-    }
-    notes
-}
-
 /// The settings a document's rows make.
 fn settings_of(rows: &BTreeMap<String, Value>) -> Result<crate::settings::Settings, Refused> {
     let mut patch = Value::Object(Map::new());
@@ -1497,6 +1435,31 @@ fn check_head_with(
         *p = super::live::resolve_definition(modules, &def)
             .map_err(|e| Refused::Invalid(format!("the export's lookup provider {id:?}: {e}")))?;
     }
+    // Upstreams and groups (#12, `net_live`): each intent resolved with this release's presets;
+    // a group preset's members are built again from their group.
+    for (id, u) in m.upstreams.iter_mut() {
+        if u.owner.is_some() {
+            return Err(Refused::Invalid(format!(
+                "the export's upstream {id:?} names an owner: a group preset's members come from their group"
+            )));
+        }
+        let def = UpstreamDef {
+            stored: cfg.upstream_intents.get(id).cloned(),
+            ..u.clone()
+        };
+        *u = super::net_live::resolve_upstream_definition(&def)
+            .map_err(|e| Refused::Invalid(format!("the export's upstream {id:?}: {e}")))?;
+    }
+    for (id, g) in m.upstream_groups.iter_mut() {
+        let def = UpstreamGroupDef {
+            stored: cfg.upstream_group_intents.get(id).cloned(),
+            members: vec![],
+            ..g.clone()
+        };
+        *g = super::net_live::resolve_group_definition(&def)
+            .map_err(|e| Refused::Invalid(format!("the export's upstream group {id:?}: {e}")))?;
+    }
+    super::net_live::add_owned(&mut m);
     let mut clients = BTreeMap::new();
     unique("client", &cfg.clients, |c| c.name.clone(), &mut clients)?;
     m.clients = cfg.clients.clone();
@@ -3118,48 +3081,6 @@ mod tests {
 
     /// #11: a document whose resolver and cross-check name inline servers restores them as
     /// shared upstreams and groups, with their trust store and operator.
-    #[test]
-    fn inline_endpoints_become_shared_groups() {
-        let mut cfg = Configuration::default();
-        cfg.upstreams.push(UpstreamDef {
-            id: "core-resolver".into(),
-            ..Default::default()
-        });
-        cfg.settings.insert(
-            "resolver".into(),
-            json!({"protocol": "doh", "ip": "9.9.9.9", "port": 443, "tls_host": "dns.quad9.net", "path": "/dns-query", "trust_store": "PEM"}),
-        );
-        cfg.settings.insert(
-            "crosscheck".into(),
-            json!({"enabled": true, "resolver": {"protocol": "dot", "ip": "9.9.9.10", "tls_host": "dns10.quad9.net", "operator": "quad9"}, "max_per_minute": 30}),
-        );
-        let notes = upgrade_inline_endpoints(&mut cfg);
-        assert_eq!(notes.len(), 2, "{notes:?}");
-        assert_eq!(cfg.settings["resolver"], json!({"group": "core-resolver"}));
-        let up = cfg.upstreams.iter().find(|u| u.id == "core-resolver-1").unwrap();
-        assert_eq!(
-            (up.port, up.trust_store.as_deref(), up.operator.as_deref()),
-            (443, Some("PEM"), Some("quad9.net"))
-        );
-        assert_eq!(cfg.upstream_groups[0].upstreams, ["core-resolver-1"]);
-        assert_eq!(
-            cfg.settings["crosscheck"],
-            json!({"enabled": true, "group": "crosscheck", "max_per_minute": 30})
-        );
-        let cc = cfg.upstreams.iter().find(|u| u.id == "crosscheck").unwrap();
-        assert_eq!((cc.port, cc.operator.as_deref()), (853, Some("quad9")));
-        // The new forms are left as they are.
-        assert!(upgrade_inline_endpoints(&mut cfg).is_empty());
-        // A DoH resolver that left its port out had 853, as the inline form defaulted it.
-        let mut cfg = Configuration::default();
-        cfg.settings.insert(
-            "resolver".into(),
-            json!({"protocol": "doh", "ip": "192.0.2.1", "tls_host": "dns.example"}),
-        );
-        upgrade_inline_endpoints(&mut cfg);
-        assert_eq!(cfg.upstreams[0].port, 853);
-    }
-
     #[test]
     fn every_table_has_a_fate() {
         let dir = tempfile::tempdir().unwrap();

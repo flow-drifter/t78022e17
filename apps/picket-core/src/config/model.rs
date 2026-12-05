@@ -345,6 +345,10 @@ mod proxy_secret {
     }
 }
 
+/// One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an
+/// upstream preset (`preset: {"id", "params"}`, `config::presets`), whose fields apply wherever
+/// the upstream doesn't set its own, as this release builds them. A group that names a group
+/// preset owns its members (`owner`): built from their presets, read-only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UpstreamDef {
@@ -363,9 +367,18 @@ pub struct UpstreamDef {
     pub path: Option<String>,
     /// PEM text; null = the Mozilla roots.
     pub trust_store: Option<String>,
-    /// Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Core-only:
-    /// keeps the cross-check resolver independent (core.md §8).
+    /// Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
+    /// cross-check resolver independent (core.md §8); edges log it with the answers it gives.
     pub operator: Option<String>,
+    /// The upstream preset it inherits from, `{"id", "params"}`; null for none.
+    pub preset: Option<serde_json::Value>,
+    /// The group that owns it (read-only): a member of a group preset, `<group>--<slot>`.
+    pub owner: Option<String>,
+    /// What it stores (#12): the fields the admin set, without what it inherits. Not part of
+    /// the entity's JSON (`GET upstreams/{id}/resolved` serves it).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<serde_json::Value>,
 }
 
 impl Default for UpstreamDef {
@@ -381,6 +394,9 @@ impl Default for UpstreamDef {
             path: None,
             trust_store: None,
             operator: None,
+            preset: None,
+            owner: None,
+            stored: None,
         }
     }
 }
@@ -393,10 +409,22 @@ pub struct UpstreamGroupDef {
     pub proxy: DirectConnection,
     pub id: String,
     pub name: String,
-    /// Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH).
+    /// Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH). In the group's JSON:
+    /// every member, its preset's members first; in what it stores: its own upstreams.
     pub upstreams: Vec<String>,
     pub strategy: GroupStrategy,
     pub optimistic: bool,
+    /// The group preset it inherits from, `{"id", "params"}` (#12, `config::presets`): its
+    /// members (owned upstreams `<group>--<slot>`) and strategy; null for none.
+    pub preset: Option<serde_json::Value>,
+    /// Slots of its preset's members it leaves out (`v6a`, `dot-v6b`, …).
+    pub exclude: Vec<String>,
+    /// The members its preset gives it (read-only), in order.
+    pub members: Vec<String>,
+    /// What it stores (#12). Not part of the entity's JSON (`GET upstream-groups/{id}/resolved`).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<serde_json::Value>,
 }
 
 impl Default for UpstreamGroupDef {
@@ -408,6 +436,10 @@ impl Default for UpstreamGroupDef {
             upstreams: vec![],
             strategy: GroupStrategy::Fastest,
             optimistic: true,
+            preset: None,
+            exclude: vec![],
+            members: vec![],
+            stored: None,
         }
     }
 }

@@ -45,6 +45,12 @@ fn parse_enum<T: DeserializeOwned + Default>(s: &str) -> T {
     serde_json::from_value(Value::String(s.to_string())).unwrap_or_default()
 }
 
+/// A nullable JSON column: `None` for NULL, JSON null or text that doesn't parse.
+fn opt_json(s: Option<String>) -> Option<Value> {
+    s.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| !v.is_null())
+}
+
 fn to_json<T: Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string(v)?)
 }
@@ -103,13 +109,28 @@ pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalog
             changed.push(id);
         }
     }
+    // Upstreams and groups (#12, `net_live`): `load_parts` resolves them from their intents;
+    // their rows are brought in line here.
+    let m = load_parts(tx, Some(EntityKind::Upstream))?;
+    for u in m.upstreams.values().filter(|u| u.owner.is_none()) {
+        write_upstream(tx, u)?;
+    }
+    for g in m.upstream_groups.values() {
+        write_group(tx, g)?;
+    }
     Ok(changed)
 }
 
 fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     // Feeds come with their providers (the feeds runtime and the feed pages need both).
+    // Upstreams come with their groups: a group preset's members are built from the group
+    // (`net_live::add_owned`).
     let want = |k: EntityKind| {
-        only.is_none_or(|o| o == k || (o == EntityKind::Feed && k == EntityKind::FeedProvider))
+        only.is_none_or(|o| {
+            o == k
+                || (o == EntityKind::Feed && k == EntityKind::FeedProvider)
+                || (o == EntityKind::Upstream && k == EntityKind::UpstreamGroup)
+        })
     };
     let mut m = Model {
         settings: settings::load(conn)?,
@@ -210,7 +231,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
 
     if want(EntityKind::Upstream) {
         let mut st = conn.prepare(
-            "SELECT id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator FROM upstreams",
+            "SELECT id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator, preset_json, intent_json FROM upstreams",
         )?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamDef {
@@ -227,10 +248,14 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 path: r.get(6)?,
                 trust_store: r.get(7)?,
                 operator: r.get(8)?,
+                preset: opt_json(r.get(9)?),
+                owner: None,
+                stored: opt_json(r.get(10)?),
             })
         })?;
         for u in rows {
-            let u = u?;
+            // Live defaults (#12): resolved again from its intent with this release's presets.
+            let u = super::net_live::refreshed_upstream(u?);
             m.upstreams.insert(u.id.clone(), u);
         }
     }
@@ -244,7 +269,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
     if want(EntityKind::UpstreamGroup) {
         let mut st =
-            conn.prepare("SELECT id, name, strategy, optimistic, members_json FROM upstream_groups")?;
+            conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json FROM upstream_groups")?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamGroupDef {
                 proxy: DirectConnection,
@@ -253,11 +278,20 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 strategy: parse_enum(&r.get::<_, String>(2)?),
                 optimistic: r.get::<_, i64>(3)? != 0,
                 upstreams: json("group members", r.get(4)?),
+                preset: opt_json(r.get(5)?),
+                exclude: opt_json(r.get(6)?)
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default(),
+                members: vec![],
+                stored: opt_json(r.get(7)?),
             })
         })?;
         for g in rows {
-            let g = g?;
+            let g = super::net_live::refreshed_group(g?);
             m.upstream_groups.insert(g.id.clone(), g);
+        }
+        if want(EntityKind::Upstream) {
+            super::net_live::add_owned(&mut m);
         }
     }
 
@@ -539,13 +573,19 @@ pub fn write_profile(tx: &Transaction<'_>, p: &ProfileDef) -> Result<()> {
     Ok(())
 }
 
+/// Writes an upstream's row (its effective definition, preset and intent). A group's owned
+/// member is never stored: every read builds it from the group (`net_live`).
 pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
+    if u.owner.is_some() {
+        return Ok(());
+    }
     tx.execute(
-        "INSERT INTO upstreams(id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO upstreams(id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator, preset_json, intent_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, protocol = excluded.protocol, ip = excluded.ip,
             port = excluded.port, tls_host = excluded.tls_host, path = excluded.path,
-            trust_store_pem = excluded.trust_store_pem, operator = excluded.operator",
+            trust_store_pem = excluded.trust_store_pem, operator = excluded.operator,
+            preset_json = excluded.preset_json, intent_json = excluded.intent_json",
         params![
             u.id,
             u.name,
@@ -555,7 +595,9 @@ pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
             u.tls_host,
             u.path,
             u.trust_store,
-            u.operator
+            u.operator,
+            u.preset.as_ref().map(to_json).transpose()?,
+            to_json(&super::net_live::stored_of_upstream(u))?
         ],
     )?;
     Ok(())
@@ -572,10 +614,21 @@ pub fn write_proxy(tx: &Transaction<'_>, p: &ProxyDef) -> Result<()> {
 
 pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
     tx.execute(
-        "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json) VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, strategy = excluded.strategy,
-            optimistic = excluded.optimistic, members_json = excluded.members_json",
-        params![g.id, g.name, enum_str(&g.strategy), g.optimistic as i64, to_json(&g.upstreams)?],
+            optimistic = excluded.optimistic, members_json = excluded.members_json,
+            preset_json = excluded.preset_json, exclude_json = excluded.exclude_json, intent_json = excluded.intent_json",
+        params![
+            g.id,
+            g.name,
+            enum_str(&g.strategy),
+            g.optimistic as i64,
+            to_json(&g.upstreams)?,
+            g.preset.as_ref().map(to_json).transpose()?,
+            to_json(&g.exclude)?,
+            to_json(&super::net_live::stored_of_group(g))?
+        ],
     )?;
     Ok(())
 }
@@ -1061,6 +1114,13 @@ pub fn apply_selected(
             if before.entity_value(kind, &id).is_none() {
                 return Err(CoreError::NotFound(format!("no {} {id:?}", kind.as_str())));
             }
+            if kind == EntityKind::Upstream
+                && let Some(owner) = before.upstreams.get(&id).and_then(|u| u.owner.as_deref())
+            {
+                return Err(CoreError::Conflict(format!(
+                    "upstream {id:?} is a member of group {owner:?}'s preset: leave it out of that group instead (exclude its slot)"
+                )));
+            }
             if kind == EntityKind::Proxy {
                 let users: Vec<_> = before
                     .feed_providers
@@ -1180,8 +1240,11 @@ pub fn apply_selected(
                 errors.push(i);
             }
         }
-        if kind == EntityKind::LookupProvider {
-            for i in validate::preset_issues(&after, &id) {
+        if matches!(
+            kind,
+            EntityKind::LookupProvider | EntityKind::Upstream | EntityKind::UpstreamGroup
+        ) {
+            for i in validate::preset_issues(&after, kind, &id) {
                 if !errors.iter().any(|e| e.code == i.code && e.id == i.id) {
                     errors.push(i);
                 }
@@ -1350,7 +1413,11 @@ fn remove(m: &mut Model, kind: EntityKind, id: &str) {
         EntityKind::Profile => drop(m.profiles.remove(id)),
         EntityKind::Upstream => drop(m.upstreams.remove(id)),
         EntityKind::Proxy => drop(m.proxies.remove(id)),
-        EntityKind::UpstreamGroup => drop(m.upstream_groups.remove(id)),
+        EntityKind::UpstreamGroup => {
+            m.upstream_groups.remove(id);
+            // Its owned members go with it.
+            super::net_live::add_owned(m);
+        }
         EntityKind::ForwardZone => drop(m.forward_zones.remove(id)),
         EntityKind::FeedProvider => drop(m.feed_providers.remove(id)),
         EntityKind::Feed => drop(m.feeds.remove(id)),
@@ -1444,8 +1511,20 @@ fn insert(
             id
         }
         EntityKind::Upstream => {
-            let mut u: UpstreamDef = parse(kind, body)?;
+            // Live defaults (#12): the body is the upstream's intent (`net_live`).
+            if !body.is_object() {
+                return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
+            }
+            let (managed, stored) = super::net_live::split(super::net_live::Kind::Upstream, &body);
+            let mut u = super::net_live::resolve_upstream(&managed, &stored)
+                .map_err(|e| invalid(crate::util::sanitize_for_message(&e, 400)))?
+                .0;
             let id = resolve_id!(u, id);
+            if let Some(owner) = m.upstreams.get(&id).and_then(|o| o.owner.clone()) {
+                return Err(invalid(format!(
+                    "upstream {id} is a member of group {owner}'s preset: change the group (leave the member out, or add your own upstreams)"
+                )));
+            }
             m.upstreams.insert(id.clone(), u);
             id
         }
@@ -1460,9 +1539,22 @@ fn insert(
             id
         }
         EntityKind::UpstreamGroup => {
-            let mut g: UpstreamGroupDef = parse(kind, body)?;
+            // Live defaults (#12): the body is the group's intent (`net_live`); its preset's
+            // members are built again in the model.
+            if !body.is_object() {
+                return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
+            }
+            let mut body = body;
+            if let (Some(id), Some(fields)) = (path_id, body.as_object_mut()) {
+                fields.entry("id").or_insert_with(|| Value::String(id.into()));
+            }
+            let (managed, stored) = super::net_live::split(super::net_live::Kind::Group, &body);
+            let mut g = super::net_live::resolve_group(&managed, &stored)
+                .map_err(|e| invalid(crate::util::sanitize_for_message(&e, 400)))?
+                .0;
             let id = resolve_id!(g, id);
             m.upstream_groups.insert(id.clone(), g);
+            super::net_live::add_owned(m);
             id
         }
         EntityKind::ForwardZone => {
@@ -1535,8 +1627,7 @@ fn insert(
             // as overrides (a field it leaves out inherits; a full object overrides every
             // field); the definition is resolved from the code defaults, the preset it names and
             // those overrides.
-            let (managed, mut stored) = super::live::split(&body);
-            super::live::pin_coupled(&m.modules, &managed, &mut stored);
+            let (managed, stored) = super::live::split(&body);
             if !body.is_object() {
                 return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
             }

@@ -980,22 +980,29 @@ fn quad9_preset_exactly() {
      "self_test": {"name": "isitblocked.org", "expect": "block", "cron": "0 * * * *"}});
     let presets = Module.presets();
     let q9 = presets.iter().find(|p| p.id == "quad9").unwrap();
+    // The preset says what Quad9's answers mean; the servers are the provider's group (#11).
+    let built = |s: &Value| {
+        let mut s = s.clone();
+        let o = s.as_object_mut().unwrap();
+        o.remove("transport");
+        o.remove("servers");
+        s
+    };
     let (cfg, cat) = (q9.build)(&json!({})).unwrap();
-    assert_eq!(cfg, spec);
+    assert_eq!(cfg, built(&spec));
     assert_eq!(cat, Some(Category::Security));
-    assert_eq!((q9.build)(&Value::Null).unwrap().0, spec);
-    let (doh, _) = (q9.build)(&json!({"transport": "doh"})).unwrap();
-    assert_eq!(doh["transport"], "doh");
+    assert_eq!((q9.build)(&Value::Null).unwrap().0, cfg);
+    assert!(
+        (q9.build)(&json!({"transport": "doh"})).is_err(),
+        "the transport is the group's"
+    );
+    // As core expands a `quad9` group, it runs as the spec gives it.
+    check(spec).unwrap();
+    let doh = quad9_config(Encrypted::Doh);
     for s in doh["servers"].as_array().unwrap() {
         assert_eq!(s["tls_host"], "dns.quad9.net");
         assert_eq!(s["path"], "/dns-query");
     }
-    assert_eq!(doh["rules"], spec["rules"]);
-    assert!(
-        (q9.build)(&json!({"transport": "udp"})).is_err(),
-        "presets don't offer plain DNS"
-    );
-    check(cfg).unwrap();
     check(doh).unwrap();
 }
 
@@ -1003,29 +1010,43 @@ fn quad9_preset_exactly() {
 fn nextdns_preset_exactly() {
     let presets = Module.presets();
     let nd = presets.iter().find(|p| p.id == "nextdns").unwrap();
-    let (cfg, cat) = (nd.build)(&json!({"profile": "abc123", "self_test": "denied.example"})).unwrap();
+    let (cfg, cat) = (nd.build)(&json!({"self_test": "denied.example"})).unwrap();
     assert_eq!(cat, Some(Category::Mixed));
     assert_eq!(
         cfg,
-        json!({"transport": "dot",
-               "servers": [{"ip": "45.90.28.0", "tls_host": "abc123.dns.nextdns.io"},
-                           {"ip": "45.90.30.0", "tls_host": "abc123.dns.nextdns.io"},
-                           {"ip": "2a07:a8c0::", "tls_host": "abc123.dns.nextdns.io"},
-                           {"ip": "2a07:a8c1::", "tls_host": "abc123.dns.nextdns.io"}],
-               "qtype": "A",
+        json!({"qtype": "A",
                "rules": [{"id": "blocked", "when": {"ede": [15, 16, 17]}, "verdict": "block"},
                          {"id": "sinkhole", "when": {"answers_in": ["0.0.0.0", "::"]}, "verdict": "block"}],
                "self_test": {"name": "denied.example", "expect": "block", "cron": "0 * * * *"}})
     );
-    let (doh, _) = (nd.build)(&json!({"profile": "abc123", "transport": "doh"})).unwrap();
+    assert!((nd.build)(&json!({})).unwrap().0.get("self_test").is_none());
+    assert!(
+        (nd.build)(&json!({"profile": "abc123"})).is_err(),
+        "the profile is the group's"
+    );
+    assert!((nd.build)(&json!({"self_test": "../x"})).is_err());
+    // As core expands a `nextdns` group for profile abc123.
+    let p = NextDnsParams {
+        profile: "abc123".into(),
+        transport: Encrypted::Dot,
+        self_test: Some("denied.example".into()),
+    };
+    let runs = nextdns_config(&p).unwrap();
+    assert_eq!(
+        runs["servers"][0],
+        json!({"ip": "45.90.28.0", "tls_host": "abc123.dns.nextdns.io"})
+    );
+    check(runs).unwrap();
+    let doh = nextdns_config(&NextDnsParams {
+        transport: Encrypted::Doh,
+        self_test: None,
+        ..p
+    })
+    .unwrap();
     for s in doh["servers"].as_array().unwrap() {
         assert_eq!(s["tls_host"], "dns.nextdns.io");
         assert_eq!(s["path"], "/abc123");
     }
-    assert!(doh.get("self_test").is_none());
-    assert!((nd.build)(&json!({"profile": "../x"})).is_err());
-    assert!((nd.build)(&json!({})).is_err());
-    check(cfg).unwrap();
     check(doh).unwrap();
 }
 
@@ -1193,14 +1214,14 @@ fn servers_keep_their_own_protocol_within_one_kind() {
     assert_eq!(c.servers[0].dns.transport, UpstreamProtocol::Tcp);
 }
 
-/// A preset's parameter form shows each parameter's default (DoT for the transport), so the
-/// preset builds the same whether or not the admin picks it.
+/// The presets take no transport or profile: those are the group's (#11, #12).
 #[test]
-fn preset_parameters_state_their_defaults() {
+fn presets_leave_the_servers_to_the_group() {
     for p in Module.presets() {
         let schema = serde_json::to_value(&p.params_schema).unwrap();
-        assert_eq!(
-            schema["properties"]["transport"]["default"], "dot",
+        let props = schema["properties"].as_object().cloned().unwrap_or_default();
+        assert!(
+            !props.contains_key("transport") && !props.contains_key("profile"),
             "{}: {schema}",
             p.id
         );

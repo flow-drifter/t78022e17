@@ -1195,7 +1195,7 @@ mod tests {
             c.upstream_groups.keys().collect::<Vec<_>>(),
             vec!["cloudflare", "local"]
         );
-        assert!(c.upstreams.contains_key("dnsmasq") && c.upstreams.contains_key("cf-doh"));
+        assert!(c.upstreams.contains_key("dnsmasq") && c.upstreams.contains_key("cloudflare--doh-v4a"));
         assert!(!c.upstreams.contains_key("unused-up"));
         assert_eq!(c.forward_zones.keys().collect::<Vec<_>>(), vec!["localdomain"]);
         // Sync providers only, with their cache generation; the envelope holds their secrets

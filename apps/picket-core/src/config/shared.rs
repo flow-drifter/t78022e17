@@ -385,6 +385,7 @@ mod tests {
             upstreams: members.iter().map(|s| s.to_string()).collect(),
             strategy,
             optimistic: true,
+            ..Default::default()
         };
         m.upstream_groups
             .insert("enc".into(), group("enc", &["b", "a"], GroupStrategy::Failover));

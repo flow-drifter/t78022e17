@@ -2218,6 +2218,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/upstream-drafts/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft upstream (its managed fields and overrides only); changes nothing */
+        post: operations["resolveUpstreamDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstream-group-drafts/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft upstream group (its managed fields and overrides only); changes nothing */
+        post: operations["resolveUpstreamGroupDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstream-group-presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The group presets an upstream group can inherit from: each gives the group its members (#12) */
+        get: operations["listUpstreamGroupPresets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/upstream-groups": {
         parameters: {
             query?: never;
@@ -2255,6 +2306,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/upstream-groups/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The group's stored intent, what it inherits, the definition it runs with (its preset's members first, then its own upstreams; `members` names the preset's), each field's source, and the layers (#12) */
+        get: operations["getUpstreamGroupResolved"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstream-presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The upstream presets an upstream can inherit from (id, title, parameter schema) (#12) */
+        get: operations["listUpstreamPresets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/upstreams": {
         parameters: {
             query?: never;
@@ -2287,6 +2372,23 @@ export interface paths {
         post?: never;
         /** Delete one of the upstreams */
         delete: operations["deleteUpstreams"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstreams/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The upstream's stored intent, what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers (#12) */
+        get: operations["getUpstreamResolved"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -3446,8 +3548,23 @@ export interface components {
             settings?: {
                 [key: string]: unknown;
             };
+            /**
+             * @description Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and
+             *     its overrides.
+             */
+            upstream_group_intents?: {
+                [key: string]: unknown;
+            };
             /** @default [] */
             upstream_groups?: components["schemas"]["UpstreamGroupDef"][];
+            /**
+             * @description Each upstream's stored intent, by id (#12, `config::net_live`); `upstreams` keeps the
+             *     effective definitions. A group preset's members aren't exported: the group's intent
+             *     builds them again.
+             */
+            upstream_intents?: {
+                [key: string]: unknown;
+            };
             /** @default [] */
             upstreams?: components["schemas"]["UpstreamDef"][];
         };
@@ -9639,6 +9756,12 @@ export interface components {
             /** @default  */
             version?: string;
         };
+        /**
+         * @description One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an
+         *     upstream preset (`preset: {"id", "params"}`, `config::presets`), whose fields apply wherever
+         *     the upstream doesn't set its own, as this release builds them. A group that names a group
+         *     preset owns its members (`owner`): built from their presets, read-only.
+         */
         UpstreamDef: {
             /** @default  */
             id?: string;
@@ -9651,11 +9774,16 @@ export interface components {
             /** @default  */
             name?: string;
             /**
-             * @description Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Core-only:
-             *     keeps the cross-check resolver independent (core.md §8).
+             * @description Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
+             *     cross-check resolver independent (core.md §8); edges log it with the answers it gives.
              * @default null
              */
             operator?: string | null;
+            /**
+             * @description The group that owns it (read-only): a member of a group preset, `<group>--<slot>`.
+             * @default null
+             */
+            owner?: string | null;
             /**
              * @description The DoH path, default `/dns-query`.
              * @default null
@@ -9666,6 +9794,11 @@ export interface components {
              * @default 853
              */
             port?: number;
+            /**
+             * @description The upstream preset it inherits from, `{"id", "params"}`; null for none.
+             * @default null
+             */
+            preset?: unknown;
             /** @default dot */
             protocol?: components["schemas"]["UpstreamProtocol"];
             /**
@@ -9685,17 +9818,38 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
+        /** @description An upstream as a save would send it: its managed fields (id, name, preset) and its overrides only. */
+        UpstreamDraft: {
+            [key: string]: unknown;
+        };
         UpstreamGroupDef: {
+            /**
+             * @description Slots of its preset's members it leaves out (`v6a`, `dot-v6b`, …).
+             * @default []
+             */
+            exclude?: string[];
             /** @default  */
             id?: string;
+            /**
+             * @description The members its preset gives it (read-only), in order.
+             * @default []
+             */
+            members?: string[];
             /** @default  */
             name?: string;
             /** @default true */
             optimistic?: boolean;
+            /**
+             * @description The group preset it inherits from, `{"id", "params"}` (#12, `config::presets`): its
+             *     members (owned upstreams `<group>--<slot>`) and strategy; null for none.
+             * @default null
+             */
+            preset?: unknown;
             /** @default fastest */
             strategy?: components["schemas"]["GroupStrategy"];
             /**
-             * @description Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH).
+             * @description Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH). In the group's JSON:
+             *     every member, its preset's members first; in what it stores: its own upstreams.
              * @default []
              */
             upstreams?: string[];
@@ -9705,6 +9859,17 @@ export interface components {
             items: components["schemas"]["UpstreamGroupDef"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
+        };
+        /** @description An upstream group as a save would send it: its managed fields (id, name, preset), its own upstreams, the slots it excludes and its other overrides only. */
+        UpstreamGroupDraft: {
+            [key: string]: unknown;
+        };
+        /** @description A preset as `GET upstream-presets` and `GET upstream-group-presets` list it. */
+        UpstreamPresetInfo: {
+            id: string;
+            /** @description The JSON schema of its parameters. */
+            params_schema: unknown;
+            title: string;
         };
         /** @enum {string} */
         UpstreamProtocol: "dot" | "doh" | "udp" | "tcp";
@@ -16358,6 +16523,108 @@ export interface operations {
             };
         };
     };
+    resolveUpstreamDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpstreamDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    resolveUpstreamGroupDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpstreamGroupDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listUpstreamGroupPresets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamPresetInfo"][];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listUpstreamGroups: {
         parameters: {
             query?: {
@@ -16533,6 +16800,68 @@ export interface operations {
             };
         };
     };
+    getUpstreamGroupResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listUpstreamPresets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamPresetInfo"][];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listUpstreams: {
         parameters: {
             query?: {
@@ -16694,6 +17023,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getUpstreamResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
                 };
             };
             401: components["responses"]["Unauthenticated"];

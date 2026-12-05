@@ -451,13 +451,10 @@ pub fn parse(path: &Path, sink: &mut dyn Sink) -> Result<Head, String> {
 /// [`parse`] from any reader (tests and the fuzz target).
 pub fn parse_reader(r: impl Read, sink: &mut dyn Sink) -> Result<Head, String> {
     let mut de = serde_json::Deserializer::from_reader(r);
-    let mut head = DocSeed { sink }
+    let head = DocSeed { sink }
         .deserialize(&mut de)
         .map_err(|e| format!("not a config export: {e}"))?;
     de.end().map_err(|e| format!("not a config export: {e}"))?;
-    for note in super::upgrade_inline_endpoints(&mut head.configuration) {
-        tracing::info!("config restore: {note}");
-    }
     Ok(head)
 }
 
