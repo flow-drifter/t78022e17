@@ -685,6 +685,105 @@ fn decode_dnsrewrite(c: &mut Cursor<'_>) -> Option<DnsRewrite> {
     })
 }
 
+/// Zero-allocation borrowed view of an encoded `$dnsrewrite` payload for exception cancellation
+/// before materializing owned [`DnsRewrite`] values.
+#[derive(Clone, Copy, Debug)]
+pub struct DnsRewriteRef<'a> {
+    rcode: u16,
+    rrtype: u16,
+    kind: u8,
+    value_bytes: &'a [u8],
+    cname: Option<&'a str>,
+}
+
+impl DnsRewriteRef<'_> {
+    /// True for the empty `$dnsrewrite` (`NOERROR;;` / bare `$dnsrewrite`).
+    pub fn is_empty(&self) -> bool {
+        self.rcode == 0 && self.rrtype == 0 && self.kind == RW_NONE && self.cname.is_none()
+    }
+
+    /// Zero-allocation equivalent of `picket_rules::rewrite::exception_cancels`.
+    pub fn cancels(&self, nr: &DnsRewriteRef<'_>, exc_important: bool, nr_important: bool) -> bool {
+        if !exc_important && nr_important {
+            return false;
+        }
+        if let Some(ec) = self.cname {
+            return nr.cname == Some(ec);
+        }
+        if nr.rcode == self.rcode {
+            if self.rcode != picket_rules::rrtype::rcodes::NOERROR {
+                return true;
+            }
+            if nr.rrtype == self.rrtype {
+                return nr.kind == self.kind
+                    && matches!(self.kind, RW_NONE | RW_IPV4 | RW_IPV6 | RW_TEXT | RW_PTR)
+                    && nr.value_bytes == self.value_bytes;
+            }
+        }
+        false
+    }
+}
+
+fn decode_dnsrewrite_ref<'a>(c: &mut Cursor<'a>) -> Option<DnsRewriteRef<'a>> {
+    let rcode = c.u16()?;
+    let rrtype = c.u16()?;
+    let rw_flags = c.u8()?;
+    let kind = rw_flags & RW_KIND_MASK;
+    let value_bytes = match kind {
+        RW_NONE => &[][..],
+        RW_IPV4 => c.slice(4)?,
+        RW_IPV6 => c.slice(16)?,
+        RW_TEXT | RW_PTR => c.str()?.as_bytes(),
+        RW_MX => {
+            let _ = c.u16()?;
+            let _ = c.str()?;
+            &[][..]
+        }
+        RW_SRV => {
+            let _ = c.slice(6)?;
+            let _ = c.str()?;
+            &[][..]
+        }
+        RW_SVCB => {
+            let _ = c.u16()?;
+            let _ = c.str()?;
+            let n = c.varint()?;
+            for _ in 0..n {
+                let _ = c.str()?;
+                let _ = c.str()?;
+            }
+            &[][..]
+        }
+        _ => return None,
+    };
+    let cname = if rw_flags & RW_HAS_CNAME != 0 {
+        Some(c.str()?)
+    } else {
+        None
+    };
+    Some(DnsRewriteRef {
+        rcode,
+        rrtype,
+        kind,
+        value_bytes,
+        cname,
+    })
+}
+
+pub(super) fn read_dnsrewrite_ref(bytes: &[u8], present: u16) -> Option<DnsRewriteRef<'_>> {
+    if present & BIT_DNSREWRITE == 0 {
+        return None;
+    }
+    let mut c = cursor_at_entities(bytes, present)?;
+    if present & BIT_ENTITIES != 0 {
+        c.skip_entities()?;
+    }
+    if present & BIT_UNLESS != 0 {
+        c.skip_unless()?;
+    }
+    decode_dnsrewrite_ref(&mut c)
+}
+
 pub(super) fn read_dnsrewrite(bytes: &[u8], present: u16) -> Option<DnsRewrite> {
     if present & BIT_DNSREWRITE == 0 {
         return None;

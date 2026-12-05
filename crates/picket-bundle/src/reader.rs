@@ -424,6 +424,15 @@ impl HotShard {
             .saturating_add(self.overlay_bytes())
     }
 
+    /// Adds this shard's filter, FST, overlay and rich-segment allocations to `seen` by pointer
+    /// address so shared allocations (including entity tries) count once.
+    pub fn allocations(&self, seen: &mut std::collections::HashMap<*const (), usize>) {
+        for (id, bytes) in self.resident_allocations() {
+            seen.insert(id, bytes);
+        }
+        self.rich.allocations(seen);
+    }
+
     /// Its filter, FST and overlay by address, with their bytes: a delta shares the first two
     /// with the shard it applied to, a head move all three (#153 §5.2, counted once).
     pub(crate) fn resident_allocations(&self) -> impl Iterator<Item = (*const (), usize)> + '_ {
@@ -1033,6 +1042,15 @@ impl IpShard {
 
     pub fn memory_usage(&self) -> usize {
         self.base.memory_usage().saturating_add(self.overlay_bytes())
+    }
+
+    /// Adds this shard's base, overlay and rich-segment allocations to `seen` by pointer address
+    /// so shared allocations (including entity tries) count once.
+    pub fn allocations(&self, seen: &mut std::collections::HashMap<*const (), usize>) {
+        for (id, bytes) in self.resident_allocations() {
+            seen.insert(id, bytes);
+        }
+        self.rich.allocations(seen);
     }
 
     /// Its base and overlay by address, with their bytes (a delta shares the base).

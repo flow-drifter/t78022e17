@@ -46,9 +46,7 @@ use picket_rules::flags::Level;
 use picket_rules::matcher::{BundlePurpose, Outcome};
 use picket_rules::modifiers::{NameSemantics, QueryCtx};
 use picket_rules::order::{MatchOrder, sequence};
-use picket_rules::rewrite::{
-    DnsRewrite, RewriteAnswer, RewriteCandidate, apply_rewrite_exceptions_by, merge_rewrites,
-};
+use picket_rules::rewrite::{DnsRewrite, RewriteAnswer, merge_rewrites};
 use picket_wire::QName;
 use smallvec::SmallVec;
 
@@ -314,7 +312,7 @@ impl ColdPart {
 
     /// Adds each filter, directory and overlay this part and its previous hold to `seen`, by
     /// address.
-    pub(crate) fn allocations(&self, seen: &mut HashMap<*const (), usize>) {
+    pub fn allocations(&self, seen: &mut HashMap<*const (), usize>) {
         for (id, bytes) in std::iter::successors(Some(self), |part| part.previous.as_deref())
             .flat_map(|part| &part.shards)
             .flat_map(|shard| shard.resident_allocations())
@@ -1606,30 +1604,21 @@ impl Bundle {
                 .into_iter()
                 .filter_map(|k| rws.get(k).copied())
                 .collect();
-            let decoded: Vec<(DnsRewrite, Flags)> = seq
+            // Run `@@…$dnsrewrite` cancellations on zero-allocation borrowed views first so
+            // cancelled rewrite payloads are never decoded or copied.
+            let left = filter_rewrite_exceptions(&seq);
+            let decoded_left: Vec<(usize, DnsRewrite)> = left
                 .iter()
-                .filter_map(|c| Some((c.rule.dnsrewrite()?, c.rule.flags())))
+                .filter_map(|&seq_idx| Some((seq_idx, seq.get(seq_idx)?.rule.dnsrewrite()?)))
                 .collect();
-            let cands: Vec<RewriteCandidate<'_>> = decoded
-                .iter()
-                .map(|(rewrite, flags)| RewriteCandidate {
-                    rewrite,
-                    important: important(*flags),
-                    exception: flags.intersects(Flags::ALL_ALLOW),
-                })
-                .collect();
-            let (left, _) = apply_rewrite_exceptions_by(&cands);
-            let left_rw: Vec<&DnsRewrite> = left
-                .iter()
-                .filter_map(|&i| cands.get(i).map(|c| c.rewrite))
-                .collect();
+            let left_rw: Vec<&DnsRewrite> = decoded_left.iter().map(|(_, rw)| rw).collect();
             if let Some((answer, used)) = merge_rewrites(&left_rw) {
                 let self_cname = matches!(&answer, RewriteAnswer::Cname(c) if c.as_bytes() == text);
                 if !self_cname {
                     let reason = used
                         .first()
-                        .and_then(|&u| left.get(u))
-                        .and_then(|&i| seq.get(i))
+                        .and_then(|&u| decoded_left.get(u))
+                        .and_then(|&(i, _)| seq.get(i))
                         .map(|c| c.src.reason(None));
                     return Decision {
                         outcome: self.finish(Outcome::Rewrite(answer)),
@@ -1878,6 +1867,48 @@ fn go_ipv6_text(a: &std::net::Ipv6Addr, out: &mut [u8; IPV6_TEXT_CAP]) -> usize 
         i = i.saturating_add(1);
     }
     n
+}
+
+/// Applies `@@…$dnsrewrite` cancellations on zero-allocation borrowed rewrite views, returning
+/// surviving indices into `seq` without decoding or copying cancelled rewrite payloads.
+fn filter_rewrite_exceptions(seq: &[&RichCand<'_>]) -> Vec<usize> {
+    let borrowed: SmallVec<[(usize, crate::rich::DnsRewriteRef<'_>, bool, bool); 4]> = seq
+        .iter()
+        .enumerate()
+        .filter_map(|(seq_idx, c)| {
+            let rw = c.rule.dnsrewrite_ref()?;
+            let f = c.rule.flags();
+            Some((seq_idx, rw, important(f), f.intersects(Flags::ALL_ALLOW)))
+        })
+        .collect();
+    let mut live: Vec<usize> = (0..borrowed.len()).collect();
+    let mut i = 0usize;
+    while let Some(&pos) = live.get(i) {
+        let Some(&(_, exc_rw, exc_imp, exc_is_allow)) = borrowed.get(pos) else {
+            break;
+        };
+        if !exc_is_allow {
+            i = i.saturating_add(1);
+            continue;
+        }
+        live.remove(i);
+        if exc_rw.is_empty() {
+            if exc_imp {
+                live.clear();
+            } else {
+                live.retain(|&j| borrowed.get(j).is_some_and(|c| c.2));
+            }
+        } else {
+            live.retain(|&j| {
+                borrowed
+                    .get(j)
+                    .is_none_or(|&(_, nr_rw, nr_imp, _)| !exc_rw.cancels(&nr_rw, exc_imp, nr_imp))
+            });
+        }
+    }
+    live.into_iter()
+        .filter_map(|pos| borrowed.get(pos).map(|&(seq_idx, _, _, _)| seq_idx))
+        .collect()
 }
 
 fn write_decimal(b: u8, out: &mut [u8; 3]) -> usize {

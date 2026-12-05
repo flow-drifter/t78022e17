@@ -41,9 +41,9 @@ use picket_bundle::reader::{
 };
 use picket_bundle::rich::RichSegment;
 
-use super::BundleManager;
 use super::pages::Owner;
 use super::store::{self, Caps, MAX_MANIFEST, StepError, Tree};
+use super::{BundleManager, FitCandidate, ServingPeak};
 use crate::edge::Edge;
 
 /// The deltas fetched and applied together (one overlay rebuild per run), by the decompressed
@@ -987,10 +987,12 @@ pub async fn admit_whole(
         edge,
         cfg,
         bundle,
-        to(ram),
+        FitCandidate::WholeHint {
+            ram: to(ram),
+            transient: to(scratch.saturating_add(margin)),
+        },
         0,
-        None,
-        to(scratch.saturating_add(margin)),
+        ServingPeak::Whole,
     )
     .await
     .map_err(|e| StepError {

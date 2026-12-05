@@ -64,11 +64,12 @@ use picket_rules::rule::{RichRule, Suppressor};
 use serde::Serialize;
 use smallvec::SmallVec;
 
+pub use self::codec::DnsRewriteRef;
 use self::codec::{
     BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,
     BIT_HOSTS_V6, BIT_UNEXPANDED_OWN, BIT_UNEXPANDED_UNLESS, EntitySlot, conditions_match, decode_rich_rule,
-    decoded_rich_rule_heap_bytes, for_each_entity_prefix, read_dnsrewrite, read_header, read_hosts_ip,
-    read_order, rules_eq,
+    decoded_rich_rule_heap_bytes, for_each_entity_prefix, read_dnsrewrite, read_dnsrewrite_ref, read_header,
+    read_hosts_ip, read_order, rules_eq,
 };
 pub use self::parse::EntityCache;
 use crate::charge::LIMITS;
@@ -595,6 +596,11 @@ impl<'a> RichRuleRef<'a> {
         read_dnsrewrite(self.bytes, self.present())
     }
 
+    /// Borrowed zero-allocation view of a `$dnsrewrite` payload for exception cancellation.
+    pub fn dnsrewrite_ref(self) -> Option<DnsRewriteRef<'a>> {
+        read_dnsrewrite_ref(self.bytes, self.present())
+    }
+
     /// Zero-allocation condition evaluation against one DNS query.
     pub fn conditions_match(
         self,
@@ -725,7 +731,7 @@ impl RichSegment {
 
     /// Bytes owned exclusively by this segment (its `Arc` shell, flat index, rule arena and
     /// entity slot array), excluding shared `Arc<str>` prefixes and `Arc<PublicSuffixTrie>`s.
-    fn own_memory_usage(&self) -> usize {
+    pub(crate) fn own_memory_usage(&self) -> usize {
         if self.rule_count == 0 && self.set_count == 0 && self.entities.is_empty() {
             return 0;
         }
@@ -733,6 +739,15 @@ impl RichSegment {
             .saturating_add(vec_bytes::<u32>(self.index.len()))
             .saturating_add(vec_bytes::<u8>(self.rule_data.len()))
             .saturating_add(vec_bytes::<EntitySlot>(self.entities.len()))
+    }
+
+    /// Adds only this segment's shared entity prefix and trie allocations to `seen` (used when
+    /// the segment itself is embedded inline in another allocation such as `OverridesData`).
+    pub(crate) fn entity_allocations(&self, seen: &mut HashMap<*const (), usize>) {
+        for e in &self.entities {
+            seen.insert(e.prefix.as_ptr().cast(), arc_str_bytes(&e.prefix));
+            seen.insert(Arc::as_ptr(&e.list).cast(), trie_memory_usage(&e.list));
+        }
     }
 
     pub(super) fn compute_memory(&self) -> usize {
@@ -763,10 +778,7 @@ impl RichSegment {
             return;
         }
         seen.insert(std::ptr::from_ref(self).cast(), own);
-        for e in &self.entities {
-            seen.insert(e.prefix.as_ptr().cast(), arc_str_bytes(&e.prefix));
-            seen.insert(Arc::as_ptr(&e.list).cast(), trie_memory_usage(&e.list));
-        }
+        self.entity_allocations(seen);
     }
 
     /// The rules of set `idx` (empty for an unknown set; parts check their indices against
@@ -1340,6 +1352,161 @@ mod tests {
                 "warm should reject {v}"
             );
         }
+        drop(held);
+    }
+
+    #[test]
+    fn dnsrewrite_ref_cancels_matches_owned_rewrite_exceptions() {
+        use picket_rules::rewrite::{RewriteCandidate, apply_rewrite_exceptions_by, parse_dnsrewrite};
+
+        let samples = [
+            ("", false, false),
+            ("", true, true),
+            ("", false, true),
+            ("1.2.3.4", false, false),
+            ("1.2.3.4", true, false),
+            ("1.2.3.4", false, true),
+            ("1.2.3.4", true, true),
+            ("2001:db8::1", false, false),
+            ("2001:db8::1", false, true),
+            ("NXDOMAIN;;", false, false),
+            ("NXDOMAIN;;", false, true),
+            ("REFUSED;;", false, true),
+            ("cname.example", false, false),
+            ("cname.example", false, true),
+            ("NOERROR;TXT;hello world", false, false),
+            ("NOERROR;TXT;hello world", false, true),
+            ("NOERROR;PTR;host.example.", false, false),
+            ("NOERROR;PTR;host.example.", false, true),
+            ("NOERROR;MX;10 mail.example", false, false),
+            ("NOERROR;MX;10 mail.example", false, true),
+            ("NOERROR;SRV;10 20 80 srv.example", false, false),
+            ("NOERROR;SRV;10 20 80 srv.example", false, true),
+            ("NOERROR;HTTPS;1 . alpn=h2", false, false),
+            ("NOERROR;HTTPS;1 . alpn=h2", false, true),
+        ];
+
+        let mut b = RichBuilder::new();
+        for &(spec, imp, exc) in &samples {
+            let flags = match (imp, exc) {
+                (false, false) => Flags::B_EXACT,
+                (true, false) => Flags::IMP_B_EXACT,
+                (false, true) => Flags::A_EXACT,
+                (true, true) => Flags::IMP_A_EXACT,
+            };
+            let rw = if spec.is_empty() {
+                picket_rules::rewrite::DnsRewrite::default()
+            } else {
+                parse_dnsrewrite(spec).unwrap_or_else(|| panic!("valid dnsrewrite: {spec}"))
+            };
+            let r = RichRule {
+                flags,
+                dnsrewrite: Some(rw),
+                ..RichRule::default()
+            };
+            b.set(&[r]);
+        }
+        let bytes = b.to_bytes().unwrap();
+        let seg = RichSegment::from_bytes(&bytes).unwrap();
+
+        let is_important = |f: Flags| f.intersects(Flags::IMP_B_EXACT.union(Flags::IMP_A_EXACT));
+        let owned: Vec<(picket_rules::rewrite::DnsRewrite, bool, bool)> = (0..samples.len())
+            .map(|i| {
+                let r = seg.rule(i as u32).unwrap();
+                let f = r.flags();
+                (
+                    r.dnsrewrite().unwrap(),
+                    is_important(f),
+                    f.intersects(Flags::ALL_ALLOW),
+                )
+            })
+            .collect();
+        let refs: Vec<(DnsRewriteRef<'_>, bool, bool)> = (0..samples.len())
+            .map(|i| {
+                let r = seg.rule(i as u32).unwrap();
+                let f = r.flags();
+                (
+                    r.dnsrewrite_ref().unwrap(),
+                    is_important(f),
+                    f.intersects(Flags::ALL_ALLOW),
+                )
+            })
+            .collect();
+
+        // Pairwise parity against `picket_rules::rewrite::apply_rewrite_exceptions_by`.
+        for (ei, &(exc_ref, exc_imp, exc_is_allow)) in refs.iter().enumerate() {
+            if !exc_is_allow {
+                continue;
+            }
+            assert_eq!(exc_ref.is_empty(), owned[ei].0.is_empty());
+            for (ni, &(nr_ref, nr_imp, nr_is_allow)) in refs.iter().enumerate() {
+                if nr_is_allow {
+                    continue;
+                }
+                let cands = [
+                    RewriteCandidate {
+                        rewrite: &owned[ni].0,
+                        important: owned[ni].1,
+                        exception: false,
+                    },
+                    RewriteCandidate {
+                        rewrite: &owned[ei].0,
+                        important: owned[ei].1,
+                        exception: true,
+                    },
+                ];
+                let (left, _) = apply_rewrite_exceptions_by(&cands);
+                let expected_cancelled = left.is_empty();
+                let got_cancelled = if exc_ref.is_empty() {
+                    exc_imp || !nr_imp
+                } else {
+                    exc_ref.cancels(&nr_ref, exc_imp, nr_imp)
+                };
+                assert_eq!(
+                    got_cancelled, expected_cancelled,
+                    "mismatch for exc={:?} vs nr={:?}",
+                    samples[ei], samples[ni]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cold_escaped_string_scratch_is_charged_and_warm_exact_budget_falls_back() {
+        let cache = EntityCache::new();
+        let ent = r#"[{"prefix":"alpha","rules":[{"rule":"com","icann":true}]},{"prefix":"beta","rules":[{"rule":"org","icann":true}]}]"#;
+
+        // First segment references both entities and stays alive so the raw entities section is
+        // cached warm in `EntityCache`.
+        let seg1_json = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}},{{"prefix":"beta"}}]}}],"sets":[[0]]}}"#
+        );
+        let held = RichSegment::from_bytes_within_cached(seg1_json.as_bytes(), MAX_RICH_MEMORY, Some(&cache))
+            .unwrap();
+
+        // Second segment has the same raw entities section (triggering the warm path), omits
+        // `"beta"` from its rules, and includes a large escaped string in an unknown field.
+        let escaped = r#"\""#.repeat(4096);
+        let seg2_json = format!(
+            r#"{{"format":1,"entities":{ent},"ignored":"{escaped}","rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}]}}],"sets":[[0]]}}"#
+        );
+        let plain_json = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}]}}],"sets":[[0]]}}"#
+        );
+
+        let (ram_escaped, peak_escaped) = RichSegment::measure_cost(seg2_json.as_bytes()).unwrap();
+        let (_ram_plain, peak_plain) = RichSegment::measure_cost(plain_json.as_bytes()).unwrap();
+        // Cold load must account for `serde_json`'s unescape scratch buffer.
+        assert!(
+            peak_escaped >= peak_plain + 8192,
+            "cold peak {peak_escaped} did not include escaped scratch over plain peak {peak_plain}"
+        );
+
+        // Warm cached load at the exact uncached `peak` budget must succeed (either directly or via
+        // clean fallback to uncached parsing), never failing an activation that uncached load fits.
+        let warm = RichSegment::from_bytes_within_cached(seg2_json.as_bytes(), peak_escaped, Some(&cache))
+            .expect("warm load at exact uncached peak budget must succeed");
+        assert_eq!(warm.memory_usage(), ram_escaped);
         drop(held);
     }
 }

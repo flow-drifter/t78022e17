@@ -419,12 +419,12 @@ fn skip_json_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// Parses the remaining top-level fields of `rich.json` directly from the zero-copy slice after a
-/// validated cached `"entities":[...]` prefix, avoiding both copying the tail and `from_reader`'s
-/// internal string-token scratch buffering.
 /// Returns the maximum raw byte length of any backslash-escaped JSON string inside the single
 /// JSON value at the start of `s` (0 when no string needs unescaping), without allocating.
 fn max_escaped_string_in_value(s: &[u8]) -> usize {
+    if !s.contains(&b'\\') {
+        return 0;
+    }
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut max_escaped = 0usize;
@@ -474,13 +474,23 @@ fn max_escaped_string_in_value(s: &[u8]) -> usize {
     max_escaped
 }
 
+/// Upper bound on `serde_json::Deserializer::from_slice`'s internal unescape `Vec<u8>` scratch
+/// buffer (including doubling capacity) for the JSON value at the start of `s` (0 when unescaped).
+fn escaped_scratch_bytes(s: &[u8]) -> usize {
+    let raw = max_escaped_string_in_value(s);
+    if raw == 0 {
+        return 0;
+    }
+    vec_bytes::<u8>(raw.checked_next_power_of_two().unwrap_or(usize::MAX).max(8))
+}
+
 fn deserialize_warm_key<'a>(rest: &'a [u8], budget: &Budget) -> Result<(FileField, &'a [u8]), RichError> {
     if rest.first().copied() != Some(b'"') {
         return Err(RichError::Json(serde_json::Error::custom(
             "expected field name in rich.json object",
         )));
     }
-    let scratch = vec_bytes::<u8>(max_escaped_string_in_value(rest));
+    let scratch = escaped_scratch_bytes(rest);
     if scratch > 0 {
         budget
             .charge::<serde_json::Error>(scratch)
@@ -507,7 +517,7 @@ fn deserialize_warm_value<'a>(
     sets: &mut Option<(usize, Vec<u32>, Vec<u32>)>,
     budget: &Budget,
 ) -> Result<&'a [u8], RichError> {
-    let scratch = vec_bytes::<u8>(max_escaped_string_in_value(rest));
+    let scratch = escaped_scratch_bytes(rest);
     if scratch > 0 {
         budget
             .charge::<serde_json::Error>(scratch)
@@ -722,8 +732,55 @@ fn pack_index(
     Ok(idx_vec.into_boxed_slice())
 }
 
+fn parse_cold_slice(
+    data: &[u8],
+    cache: Option<&EntityCache>,
+    keep_rules: bool,
+    budget: &Budget,
+) -> Result<ParsedFile, RichError> {
+    let scratch = escaped_scratch_bytes(data);
+    if scratch > 0 {
+        budget
+            .charge::<serde_json::Error>(scratch)
+            .map_err(|_| RichError::Limits)?;
+    }
+    let res = (|| -> Result<ParsedFile, RichError> {
+        let mut de = serde_json::Deserializer::from_slice(data);
+        let out = FileSeed {
+            budget,
+            cache,
+            keep_rules,
+        }
+        .deserialize(&mut de)?;
+        de.end()?;
+        drop(de);
+        Ok(out)
+    })();
+    if scratch > 0 {
+        budget.refund(scratch);
+    }
+    res
+}
+
 /// Parses, checks, links and measures a `rich.json` segment.
 pub(super) fn load(
+    data: &[u8],
+    limit: usize,
+    cache: Option<&EntityCache>,
+    keep_rules: bool,
+) -> Result<LoadOutcome, RichError> {
+    match load_once(data, limit, cache, keep_rules) {
+        Err(RichError::Limits) if cache.is_some() && !keep_rules => {
+            // If a cached/warm path hits a tight allowance (e.g. a cached unused entity or
+            // differing peak timing), drop it and retry cleanly with a fresh uncached budget so
+            // caching can never fail an activation that uncached loading accepts.
+            load_once(data, limit, None, false)
+        }
+        other => other,
+    }
+}
+
+fn load_once(
     data: &[u8],
     limit: usize,
     cache: Option<&EntityCache>,
@@ -747,15 +804,7 @@ pub(super) fn load(
         let tail = data.get(end..).unwrap_or(&[]);
         parse_warm_tail(tail, preloaded, &budget)?
     } else {
-        let mut de = serde_json::Deserializer::from_slice(data);
-        let out = FileSeed {
-            budget: &budget,
-            cache,
-            keep_rules,
-        }
-        .deserialize(&mut de)?;
-        de.end()?;
-        out
+        parse_cold_slice(data, cache, keep_rules, &budget)?
     };
 
     if parsed.format != FORMAT {

@@ -954,12 +954,23 @@ impl OverridesPart {
         (Arc::as_ptr(&self.data).cast(), self.data.memory)
     }
 
-    /// Adds this part's allocations (tables + embedded rich segment + each shared entity prefix
-    /// and trie) to `seen` by pointer address so shared entity tries count once across parts.
+    /// Adds this part's allocations (tables + embedded rich segment's own buffers under the
+    /// `OverridesData` pointer, plus each shared entity prefix and trie under its own `Arc`
+    /// pointer) to `seen` so keys can never collide regardless of struct field layout and shared
+    /// entity tries count once across parts.
     pub fn allocations(&self, seen: &mut std::collections::HashMap<*const (), usize>) {
-        let non_rich = self.data.memory.saturating_sub(self.data.rich.memory_usage());
-        seen.insert(Arc::as_ptr(&self.data).cast(), non_rich);
-        self.data.rich.allocations(seen);
+        Self::allocations_of(&self.data, seen);
+    }
+
+    /// Same as [`OverridesPart::allocations`] from a live [`Arc<OverridesData>`] (e.g. upgraded
+    /// from [`OverridesPart::weak`] for lingering accounting).
+    pub fn allocations_of(data: &Arc<OverridesData>, seen: &mut std::collections::HashMap<*const (), usize>) {
+        let own = data
+            .memory
+            .saturating_sub(data.rich.memory_usage())
+            .saturating_add(data.rich.own_memory_usage());
+        seen.insert(Arc::as_ptr(data).cast(), own);
+        data.rich.entity_allocations(seen);
     }
 
     /// The allocation this part holds, held weakly: alive while any bundle or query holds the
