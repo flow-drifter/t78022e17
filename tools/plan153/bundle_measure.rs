@@ -1,6 +1,6 @@
 //! Plan 153 §7 / Issue #29 bundle-level measurements (no product changes).
 //!
-//! Run in a disposable checkout via `tools/plan153/run_bundle_measure.sh` as:
+//! Run by `tools/plan153/run_campaign.sh`, which copies it into a disposable checkout and builds it as:
 //!   `cargo build --release --locked -p picket-bundle --features delta-bench --example plan153_bundle_measure`
 //!
 //! Subcommands:

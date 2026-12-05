@@ -5,8 +5,9 @@ Issue #29. Every figure below comes from `results/`, which holds the raw output 
 [min–max] over the repeats stated; counts (bytes, allocations, batches, pages) are
 deterministic and reported as they came out.
 
-**Where the figures land.** Items 1, 2, 4, 5, 6 and 7 are measured; item 3 has its first ARM
-figures, from a runner rather than a gateway. Two decision rules fail, each with an issue of its
+**Where the figures land.** Every item is measured. Item 3 has its first ARM figures, from a
+runner rather than a gateway, and the rest of the campaign ran natively on arm64 as well as on
+x86_64, so each figure below has a second architecture behind it (`results/2026-12-05-arm64/`). Two decision rules fail, each with an issue of its
 own: the rich-rule cost of modifier-heavy bundles, on both of its thresholds (#67, filed from the
 earlier run and confirmed here), and `BATCH_RESERVE`, which does not cover a cold base
 replacement's RSS excess on a tight budget (#88). Everything else passes: the binary IP range
@@ -14,6 +15,20 @@ codec #69 shipped is cheaper than the JSON lines it replaced on every axis, exac
 cost more compaction than slot-only ones but within what the budget absorbs, and the update window
 costs about a megabyte of RSS and one to two milliseconds of DNS p99 over an idle window of the
 same shape.
+
+## The runs
+
+| | x86_64 | arm64 |
+|---|---|---|
+| machine | GitHub `ubuntu-latest`, AMD EPYC 7763, 4 cores, 16 GB | GitHub `ubuntu-24.04-arm`, Neoverse, 4 cores |
+| measured | `06179bb` (`main` at `aa1b531` and the harnesses) | `a3c177a` (the same, and item 3's path fix) |
+| production `picket-edge` | verified free of `testkit`, SHA-256 in `machine.txt` | the same |
+| results | `results/2026-12-05-x86/` | `results/2026-12-05-arm64/` |
+
+Both are hosted runners shared with other tenants, so every time below is an upper bound, as the
+issue asks. The x86 harness file names are the campaign's own (`compaction_ssd_x86.json` keeps its
+name on arm64 too). Counts — bytes, allocations, batches, pages — are deterministic and agree
+between the two runs.
 
 ## How the campaign runs
 
@@ -90,7 +105,10 @@ the window on a contended four-core runner; it is an upper bound, not a gateway'
 **`BATCH_RESERVE` (the rule's second half): it does not always cover the accounted memory against
 RSS.** Of the 25 rows that report the comparison, 20 are covered and 5 are not — every repeat of
 `base_layered_tight`. There the reserve is 2% of a 24 MiB budget, 503 KiB, while RSS runs
-774 KiB–1.09 MiB over the plan's peak. Filed as #88 with the rows.
+774 KiB–1.09 MiB over the plan's peak. On arm64 it falls short in 4 of 25 rows — three base
+replacements and, once, a delta update on the same tight budget — so a tight budget can leave even
+a delta short of it, and a base replacement is where it happens reliably. Filed as #88 with the
+rows of both runs.
 
 ## Item 2 — physical SSD writes and compaction frequency
 
@@ -141,7 +159,34 @@ a **floor** for real edge hardware, not the answer the plan asks for: the decode
 a slower core scales it up, and the runner's page cache and storage are not a gateway's. They do
 settle the shape of the cost, and they are the first ARM figures the item has had.
 
-<!-- FILL: arm figures -->
+Two layouts of the same 1.09M keys (the HaGeZi and TIF lists together) and one of the 282k-key
+old revision, each as legacy pages (codec 1) and as front-coded pages with 16-row restarts
+(codec 2). The in-page decode is fifteen warm rounds over every query; the cold probe is eight
+rounds of 250 hits and 250 misses, with the OS page cache **verified empty before each round**
+through `mincore` (no page resident before, no readahead after). The drive's own DRAM and SLC
+cache cannot be flushed from userspace and are not controlled for.
+
+| layout | pages B, legacy → front-coded | warm in-page decode ns/probe, legacy → front-coded | cold probe µs/probe, legacy → front-coded |
+|---|---:|---:|---:|
+| 1.09M keys, 1 shard | 40,022,016 → 13,012,992 (0.33×) | hit 824 → 2068, miss 803 → 1973 | hit 118.8 → 116.9, miss 118.5 → 117.7 |
+| 1.09M keys, 16 shards | 39,858,176 → 15,007,744 (0.38×) | hit 817 → 1972, miss 834 → 1935 | hit 118.6 → 115.5, miss 118.3 → 112.3 |
+| 282k keys, 1 shard | 10,358,784 → 3,719,168 (0.36×) | hit 561 → 1698, miss 562 → 1616 | hit 107.9 → 108.1, miss 108.8 → 108.3 |
+
+The two codecs trade the same way in every layout:
+
+- **Warm, the front-coded page decodes 2.4–3.0× slower** — about 2 µs a probe against 0.8 µs —
+  because a probe walks up to sixteen restart rows instead of reading one fixed-width record.
+- **Cold, the difference is gone.** Both cost about 110–119 µs a probe, and that is the read: the
+  decode is under 2% of it on either codec. Front-coded is marginally *faster* cold in five of six
+  comparisons, since its pages are a third the size.
+- **Misses rarely read at all.** The front-coded layout's 8-bit filter (1.2 MB for 1.09M keys) sent
+  33,458 of 33,606 misses away without touching the disk, a false-positive rate of 0.44%.
+
+A cold probe is a page read, not a page decode, and that is the case that matters on a gateway:
+cold pages are by definition the ones not in memory. A Cortex-A53 is in-order and several times
+slower per clock than this Neoverse, so its ~2 µs decode may become 6–8 µs — still a small part
+of a read that a gateway's storage will not make faster than this runner's. That is an inference
+from these figures, not a measurement on the hardware, which is still the one to take (below).
 
 ## Item 4 — IP range deltas, JSON lines against binary
 
