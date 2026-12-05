@@ -1054,6 +1054,27 @@ async fn apply_ops_at(state: &SharedState, ops: Vec<WarnOp>, generation: Option<
     Ok(())
 }
 
+/// Collects live block rows with an IP range (`IpLiteral` or `IpRange`) for `value` per feed.
+fn ip_rows_for_value(
+    src: &mut OrderedEntries,
+    view: &View<'_>,
+    value: &str,
+) -> Result<BTreeMap<String, super::source::Row>> {
+    let mut bad = 0u64;
+    let mut out: BTreeMap<String, super::source::Row> = BTreeMap::new();
+    src.at_key(value, false, &mut |_, e| {
+        if let Some(row) = view.row_of(e, &mut bad)
+            && !row.rule.is_badfilter()
+            && !row.rule.is_exception()
+            && row.rule.ip_range().is_some()
+        {
+            out.entry(row.feed.clone()).or_insert(row);
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(out)
+}
+
 /// One block key against the matchers, using a persistent [`OrderedEntries`] reader.
 fn check_key_ordered(
     c: &Connection,
@@ -1066,7 +1087,7 @@ fn check_key_ordered(
 ) -> Result<()> {
     let mut bad = 0u64;
     let rows = view.key_rules_ordered(src, key, &mut bad)?;
-    // Feeds listing the key with a block (not an exception).
+    // Feeds listing the key with a keyed block (not an exception).
     let mut listing: BTreeMap<String, &super::source::Row> = BTreeMap::new();
     for r in &rows {
         if r.rule.is_badfilter() || r.rule.is_exception() {
@@ -1075,16 +1096,31 @@ fn check_key_ordered(
         listing.entry(r.feed.clone()).or_insert(r);
     }
     let value = reverse_dotted(key);
+    let ip_range = IpRange::from_text(&value);
+    let any_ip_hit = ip_range
+        .as_ref()
+        .is_some_and(|r| matchers.values().flatten().any(|m| m.matches_ip(r).is_some()));
+    let ip_listing = if any_ip_hit {
+        ip_rows_for_value(src, view, &value)?
+    } else {
+        BTreeMap::new()
+    };
     for (id, m) in matchers {
         let Some(m) = m else { continue };
-        let hit = m.matches_key(key);
+        let key_hit = m.matches_key(key);
+        let ip_hit = ip_range.as_ref().and_then(|r| m.matches_ip(r));
         let feeds: Vec<&String> = match m.kind {
             "warn" => warn.get(id).map(|fs| fs.iter().collect()).unwrap_or_default(),
             _ => view.spec.members.iter().map(|x| &x.feed).collect(),
         };
         for f in feeds {
-            match (listing.get(f), &hit) {
-                (Some(row), Some(by_feed)) => {
+            let matched = listing
+                .get(f)
+                .copied()
+                .zip(key_hit.as_ref())
+                .or_else(|| ip_listing.get(f).zip(ip_hit.as_ref()));
+            match matched {
+                Some((row, by_feed)) => {
                     let raw = view.raw_of(c, row)?.map(|x| x.0).unwrap_or_default();
                     ops.push(WarnOp::Hold {
                         kind: m.kind,
@@ -1096,7 +1132,7 @@ fn check_key_ordered(
                         bundle: view.spec.id.clone(),
                     });
                 }
-                _ => ops.push(WarnOp::Clear {
+                None => ops.push(WarnOp::Clear {
                     kind: m.kind,
                     by_bundle: id.clone(),
                     value: value.clone(),
@@ -1107,6 +1143,37 @@ fn check_key_ordered(
         }
     }
     Ok(())
+}
+
+/// Checks whether a single IPv4 row also has a valid keyed match against `m` (either because the
+/// row itself is `Kind::IpLiteral`, or because the same feed also lists a keyed rule at `value`).
+fn ip_row_keyed_match(
+    c: &Connection,
+    view: &View<'_>,
+    m: &Matcher,
+    r: &super::source::Row,
+    range: &IpRange,
+    value: &str,
+) -> Result<Option<String>> {
+    if !(range.v4 && range.first == range.last) {
+        return Ok(None);
+    }
+    let Some(by_feed) = m.matches_key(&reverse_dotted(value)) else {
+        return Ok(None);
+    };
+    if r.rule.kind == Kind::IpLiteral {
+        return Ok(Some(by_feed));
+    }
+    let Some(member) = view.spec.member(&r.feed) else {
+        return Ok(None);
+    };
+    let types = view.spec.compiled_types(member);
+    let run = view
+        .feeds()
+        .find_map(|(f, run)| (f == r.feed).then_some(run))
+        .unwrap_or(0);
+    let modes = listed_modes(&view.entries().open(c), &r.feed, run, value, &types)?;
+    Ok(modes.keyed.then_some(by_feed))
 }
 
 /// A page of the block bundle's IP rules against the matchers' ranges. A rule that left its feed
@@ -1134,7 +1201,11 @@ fn check_ip_rows(
                 continue;
             }
             let value = range.to_text();
-            match m.matches_ip(&range) {
+            let hit = match m.matches_ip(&range) {
+                Some(by_feed) => Some(by_feed),
+                None => ip_row_keyed_match(c, view, m, r, &range, &value)?,
+            };
+            match hit {
                 Some(by_feed) => {
                     let raw = view.raw_of(c, r)?.map(|x| x.0).unwrap_or_default();
                     ops.push(WarnOp::Hold {
@@ -1679,8 +1750,13 @@ impl RecheckJob {
                     return Ok((ops, Some((after, Some(cursor))), ordered));
                 }
                 // Every descendant of a subdomain rule, a page at a time (CP9).
-                let (page, next) =
-                    super::source::descendants_page_ordered(ord, view, &after, &cursor, KEYS_PER_STEP)?;
+                let (page, next) = super::source::descendants_page_ordered(
+                    ord,
+                    view,
+                    &after,
+                    &cursor,
+                    KEYS_PER_STEP - checked,
+                )?;
                 for d in &page {
                     check_key_one_ordered(c, ord, view, block, matcher, warn, d, &mut ops)?;
                 }
@@ -2279,7 +2355,8 @@ fn holds(
         return Ok(false);
     };
     let types = spec.compiled_types(member);
-    if !listed(&entries.open(c), &o.feed, &o.value, &types)? {
+    let modes = listed_modes(&entries.open(c), &o.feed, entries::HEAD, &o.value, &types)?;
+    if !modes.any() {
         return Ok(false);
     }
     let matcher = match m {
@@ -2292,12 +2369,18 @@ fn holds(
     };
     Ok(match IpRange::from_text(&o.value) {
         Some(r) => {
-            m.matches_ip(&r).is_some()
-                || (r.v4 && r.first == r.last && m.matches_key(&reverse_dotted(&o.value)).is_some())
+            (modes.ip && m.matches_ip(&r).is_some())
+                || (modes.keyed
+                    && r.v4
+                    && r.first == r.last
+                    && m.matches_key(&reverse_dotted(&o.value)).is_some())
         }
-        None => picket_rules::RuleName::parse(&o.value)
-            .ok()
-            .is_some_and(|n| m.matches_key(&n.reversed()).is_some()),
+        None => {
+            modes.keyed
+                && picket_rules::RuleName::parse(&o.value)
+                    .ok()
+                    .is_some_and(|n| m.matches_key(&n.reversed()).is_some())
+        }
     })
 }
 
@@ -2381,40 +2464,71 @@ fn check_key_one(
     Ok(())
 }
 
-/// True when `feed` lists `value` (a name or an IP range's text) as an open block entry of one of
-/// `types` (not an exception or a `$badfilter`).
-fn listed(src: &impl EntrySource, feed: &str, value: &str, types: &[picket_rules::RuleType]) -> Result<bool> {
-    let mut keys: Vec<String> = Vec::new();
-    match IpRange::from_text(value) {
-        Some(r) => {
-            keys.push(value.to_string());
-            // A name rule on an address (`||1.2.3.4^`) is stored under the reversed address.
-            if r.v4 && r.first == r.last {
-                keys.push(reverse_dotted(value));
-            }
-        }
-        None => match picket_rules::RuleName::parse(value) {
-            Ok(n) => keys.push(n.reversed()),
-            Err(_) => return Ok(false),
-        },
+#[derive(Clone, Copy, Default)]
+struct ListedModes {
+    keyed: bool,
+    ip: bool,
+}
+
+impl ListedModes {
+    fn any(self) -> bool {
+        self.keyed || self.ip
     }
-    let mut found = false;
-    for k in &keys {
-        src.at_key(&[(feed, entries::HEAD)], k, false, &mut |_, e| {
-            if e.kind != Kind::Badfilter
-                && e.flags & entries::ALLOW_FLAGS == 0
-                && types.contains(&e.rule_type)
+}
+
+/// Which match modes `feed` at `run` supports for `value` as an open block entry of one of `types`
+/// (not an exception or a `$badfilter`): `keyed` (`Name` / `HostMapping` / `IpLiteral`) and/or `ip`
+/// (`IpLiteral` / `IpRange`).
+fn listed_modes(
+    src: &impl EntrySource,
+    feed: &str,
+    run: i64,
+    value: &str,
+    types: &[picket_rules::RuleType],
+) -> Result<ListedModes> {
+    let mut modes = ListedModes::default();
+    let scan = |modes: &mut ListedModes, k: &str, allow_ip: bool| -> Result<()> {
+        src.at_key(&[(feed, run)], k, false, &mut |_, e| {
+            if e.kind == Kind::Badfilter
+                || e.flags & entries::ALLOW_FLAGS != 0
+                || !types.contains(&e.rule_type)
             {
-                found = true;
+                return ControlFlow::Continue(());
+            }
+            match e.kind {
+                Kind::IpRange if allow_ip => modes.ip = true,
+                Kind::IpLiteral if allow_ip => {
+                    modes.ip = true;
+                    modes.keyed = true;
+                }
+                Kind::Name | Kind::HostMapping => modes.keyed = true,
+                _ => {}
+            }
+            if modes.keyed && (modes.ip || !allow_ip) {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         })?;
-        if found {
-            break;
+        Ok(())
+    };
+    match IpRange::from_text(value) {
+        Some(r) => {
+            scan(&mut modes, value, true)?;
+            // A name rule on an address (`||1.2.3.4^`) is stored under the reversed address.
+            if r.v4 && r.first == r.last && !modes.keyed {
+                let rev = reverse_dotted(value);
+                if rev != value {
+                    scan(&mut modes, &rev, false)?;
+                }
+            }
+        }
+        None => {
+            if let Ok(n) = picket_rules::RuleName::parse(value) {
+                scan(&mut modes, &n.reversed(), false)?;
+            }
         }
     }
-    Ok(found)
+    Ok(modes)
 }
 
 /// A digest of what decides which warnings apply: each feed's `safety_check_against` and each profile's

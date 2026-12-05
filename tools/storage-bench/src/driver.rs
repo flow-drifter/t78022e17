@@ -228,8 +228,10 @@ impl Ctx {
     }
 
     fn digests(&mut self) -> Result<Value> {
+        let _scope = crate::progress::enter("digests", None, self.opts.run_deadline, None);
         let mut out = serde_json::Map::new();
         for f in &self.w.feeds {
+            crate::progress::checkpoint()?;
             out.insert(
                 f.spec.id.clone(),
                 serde_json::to_value(self.store.feed_digest(&f.spec.id)?)?,
@@ -533,7 +535,16 @@ fn write_result(
 }
 
 fn run_queries_phase(ctx: &mut Ctx, extra: &mut serde_json::Map<String, Value>) -> Result<bool> {
-    extra.insert("feeds_final".into(), ctx.digests()?);
+    let feeds_final = match ctx.digests() {
+        Ok(d) => d,
+        Err(err) if crate::progress::is_timeout(&err) => {
+            extra.insert("queries_timeout".into(), json!(format!("{err:#}")));
+            ctx.timed_out_phase = Some("queries".to_string());
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    extra.insert("feeds_final".into(), feeds_final);
     let ctrl = ctx.opts.control();
     let _scope = crate::progress::enter(
         "queries",
@@ -597,7 +608,15 @@ fn run_maintain_phase(
     if !ok {
         return Ok(false);
     }
-    extra.insert(digest_key.into(), ctx.digests()?);
+    let digests = match ctx.digests() {
+        Ok(d) => d,
+        Err(err) if crate::progress::is_timeout(&err) => {
+            mark_post_digest_timeout(ctx, phase_name, extra, timeout_key, &err);
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    extra.insert(digest_key.into(), digests);
     if let Err(err) = crate::progress::check_deadlines(None, ctx.opts.run_deadline) {
         mark_post_digest_timeout(ctx, phase_name, extra, timeout_key, &err);
         return Ok(false);

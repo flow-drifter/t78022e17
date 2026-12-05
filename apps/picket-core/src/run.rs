@@ -105,10 +105,23 @@ pub async fn open_headless(
     shutdown: CancellationToken,
     opts: StartOptions,
 ) -> Result<SharedState, ExitError> {
-    let marker = instance::require_marker(data_dir)?;
+    let _ = instance::require_marker(data_dir)?;
     // Before anything changes: another process (an older core still running, a CLI) may use
     // the directory.
     let dir_lock = instance::lock_data_dir(data_dir)?;
+    open_headless_locked(data_dir, shutdown, opts, dir_lock).await
+}
+
+/// Like [`open_headless`], taking ownership of a [`instance::DataDirLock`] the caller already
+/// holds on `data_dir` (e.g. continuously from [`instance::init_locked`]).
+pub async fn open_headless_locked(
+    data_dir: &Path,
+    shutdown: CancellationToken,
+    opts: StartOptions,
+    dir_lock: instance::DataDirLock,
+) -> Result<SharedState, ExitError> {
+    instance::verify_held_lock(&dir_lock, data_dir)?;
+    let marker = instance::require_marker(data_dir)?;
     instance::clean_at_start(data_dir)
         .map_err(|e| failed(format!("cannot clean {}: {e:#}", data_dir.display())))?;
     let dir = data_dir.to_path_buf();

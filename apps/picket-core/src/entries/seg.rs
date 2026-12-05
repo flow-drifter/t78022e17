@@ -43,9 +43,10 @@ pub const ORDER_SORT_BYTES: usize = 16 << 20;
 pub const ORDER_SCAN_PER_STEP: usize = 200_000;
 /// Maximum segment/sort records [`OrderedEntries::prepare_numeric_step`] processes per step.
 pub const NUMERIC_PREPARE_PER_STEP: usize = 50_000;
-/// Maximum cached IPv4 literal entries across all feeds in one [`OrderedEntries`] reader
-/// (`262_144 * 4 B = 1 MiB`); feeds exceeding the remaining budget spill once into a sorted,
-/// deduplicated flat 4-byte staging file under `staging/` queried via O(log N) binary search.
+/// Maximum cached IPv4 literal entries retained across all feeds in one [`OrderedEntries`] reader
+/// (`262_144 * 4 B = 1 MiB` compacted in `Box<[u32]>`; transient scan uses a bounded `BTreeSet<u32>`
+/// up to ~2 MiB, and over-cap feeds external-sort with [`NUMERIC_SPILL_BYTES`] into a flat 4-byte
+/// staging file under `staging/` queried via O(log N) binary search).
 const DEFAULT_NUMERIC_ADDR_CAP: usize = 262_144;
 /// Memory budget for external-sorting an over-cap feed's reversed-IPv4 codes before spilling to a
 /// flat staging file.
@@ -315,11 +316,10 @@ fn is_numeric_subtree_hi(hi: &str) -> bool {
 }
 
 /// Sorted, deduplicated 4-byte big-endian reversed-IPv4 codes stored in a flat staging file.
-/// Unlinked automatically when dropped.
+/// Opens the file per query (holding zero file descriptors when idle) and unlinks on drop.
 struct SpilledNumericCodes {
     fs: FsRef,
     path: PathBuf,
-    file: Arc<dyn FileRead>,
     len: usize,
 }
 
@@ -331,17 +331,17 @@ impl Drop for SpilledNumericCodes {
 }
 
 impl SpilledNumericCodes {
-    fn read_code(&self, idx: usize) -> store::Result<u32> {
+    fn read_code(file: &dyn FileRead, idx: usize) -> store::Result<u32> {
         let mut buf = [0u8; 4];
-        self.file.read_at((idx as u64) * 4, &mut buf)?;
+        file.read_at((idx as u64) * 4, &mut buf)?;
         Ok(u32::from_be_bytes(buf))
     }
 
-    fn first_gt(&self, after: &str, stack: &mut [u8; 16]) -> store::Result<usize> {
+    fn first_gt(&self, file: &dyn FileRead, after: &str, stack: &mut [u8; 16]) -> store::Result<usize> {
         let (mut lo, mut hi) = (0usize, self.len);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let code = self.read_code(mid)?;
+            let code = Self::read_code(file, mid)?;
             if format_rev_ipv4_stack(code, stack) <= after {
                 lo = mid + 1;
             } else {
@@ -360,12 +360,13 @@ impl SpilledNumericCodes {
         if self.len == 0 || limit == 0 {
             return Ok(());
         }
-        let mut pos = self.first_gt(after, stack)?;
+        let file = self.fs.open(&self.path)?;
+        let mut pos = self.first_gt(file.as_ref(), after, stack)?;
         let mut chunk = [0u8; 4096];
         while pos < self.len {
             let take = (self.len - pos).min(chunk.len() / 4);
             let bytes = take * 4;
-            self.file.read_at((pos as u64) * 4, &mut chunk[..bytes])?;
+            file.read_at((pos as u64) * 4, &mut chunk[..bytes])?;
             for &raw in chunk[..bytes].as_chunks::<4>().0 {
                 let code = u32::from_be_bytes(raw);
                 if format_rev_ipv4_stack(code, stack) >= hi {
@@ -439,12 +440,10 @@ impl SpilledNumericWriter {
             let w = mtx.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             w.flush()?;
         }
-        let file = self.fs.open(&self.path)?;
         let path = std::mem::take(&mut self.path);
         Ok(SpilledNumericCodes {
             fs: self.fs.clone(),
             path,
-            file,
             len: self.len,
         })
     }
@@ -487,6 +486,22 @@ enum NumericBuildPhase {
         buf: BTreeSet<u32>,
         sorter: Option<Sorter>,
     },
+    /// Resumable bounded transfer from the in-memory `BTreeSet` into the external `Sorter`.
+    Spilling {
+        merge: Merge,
+        buf: BTreeSet<u32>,
+        sorter: Sorter,
+    },
+    /// Resumable bounded compaction from `BTreeSet` into a compact `Box<[u32]>`.
+    FinalizingCache {
+        buf: BTreeSet<u32>,
+        out: Vec<u32>,
+    },
+    /// Resumable bounded write of a `BTreeSet` directly to a flat staging file.
+    FinalizingSpill {
+        buf: BTreeSet<u32>,
+        writer: SpilledNumericWriter,
+    },
     Merging(Box<SorterMerge>),
     Writing {
         sorted: Sorted,
@@ -503,6 +518,14 @@ struct NumericBuilder {
 }
 
 impl NumericBuilder {
+    fn empty_phase() -> NumericBuildPhase {
+        NumericBuildPhase::Scanning {
+            merge: Merge::streaming(&[], Sect::Addr),
+            buf: BTreeSet::new(),
+            sorter: None,
+        }
+    }
+
     fn start(
         reg: &Registry,
         report_damage: bool,
@@ -526,12 +549,21 @@ impl NumericBuilder {
         })
     }
 
-    fn spill_buf_to_sorter(
-        reg: &Registry,
-        view: &FeedView,
-        buf: &mut BTreeSet<u32>,
-        code: u32,
-    ) -> Result<Sorter> {
+    /// Entries reserved against the reader's `numeric_addr_cap` while this builder is active.
+    fn reserved_cap(&self) -> usize {
+        match &self.phase {
+            NumericBuildPhase::Scanning { sorter: None, .. } => self.in_mem_cap,
+            NumericBuildPhase::FinalizingCache { buf, out } => buf.len().saturating_add(out.len()),
+            NumericBuildPhase::Spilling { buf, .. } | NumericBuildPhase::FinalizingSpill { buf, .. } => {
+                buf.len()
+            }
+            NumericBuildPhase::Scanning { sorter: Some(_), .. }
+            | NumericBuildPhase::Merging(_)
+            | NumericBuildPhase::Writing { .. } => 0,
+        }
+    }
+
+    fn new_sorter(reg: &Registry, view: &FeedView, first_code: u32) -> Result<Sorter> {
         let mut sr = Sorter::new(
             reg.fs(),
             &reg.staging(),
@@ -539,47 +571,74 @@ impl NumericBuilder {
             NUMERIC_SPILL_BYTES,
             code_be_cmp,
         );
-        for c in std::mem::take(buf) {
-            sr.push(&c.to_be_bytes()).map_err(|e| staging_err(view, e))?;
-        }
-        sr.push(&code.to_be_bytes()).map_err(|e| staging_err(view, e))?;
+        sr.push(&first_code.to_be_bytes())
+            .map_err(|e| staging_err(view, e))?;
         Ok(sr)
     }
 
-    fn push_code(
+    fn record_scanned_code(
         reg: &Registry,
         view: &FeedView,
         in_mem_cap: usize,
         buf: &mut BTreeSet<u32>,
         sorter: &mut Option<Sorter>,
         code: u32,
-    ) -> Result<()> {
+    ) -> Result<Option<u32>> {
         if let Some(sr) = sorter.as_mut() {
-            return sr.push(&code.to_be_bytes()).map_err(|e| staging_err(view, e));
+            sr.push(&code.to_be_bytes()).map_err(|e| staging_err(view, e))?;
+            return Ok(None);
         }
         if buf.contains(&code) {
-            return Ok(());
+            return Ok(None);
         }
         if buf.len() >= in_mem_cap {
-            *sorter = Some(Self::spill_buf_to_sorter(reg, view, buf, code)?);
-            return Ok(());
+            if buf.is_empty() {
+                *sorter = Some(Self::new_sorter(reg, view, code)?);
+                return Ok(None);
+            }
+            return Ok(Some(code));
         }
         buf.insert(code);
-        Ok(())
+        Ok(None)
     }
 
-    fn spill_sorted_codes(
+    fn finish_scanning(
+        &mut self,
         reg: &Registry,
-        view: &FeedView,
-        codes: impl IntoIterator<Item = u32>,
-    ) -> Result<NumericAddrEntry> {
-        let mut writer =
-            SpilledNumericWriter::create(reg.fs(), &reg.staging()).map_err(|e| staging_err(view, e))?;
-        for code in codes {
-            writer.push_code(code).map_err(|e| staging_err(view, e))?;
+        work: usize,
+        budget: usize,
+    ) -> Result<(usize, Option<NumericAddrEntry>)> {
+        let NumericBuildPhase::Scanning { buf, sorter, .. } = &mut self.phase else {
+            return Ok((work, None));
+        };
+        if let Some(sr) = sorter.take() {
+            let sm = sr.into_merge().map_err(|e| staging_err(&self.view, e))?;
+            self.phase = NumericBuildPhase::Merging(Box::new(sm));
+            return Ok((work, None));
         }
-        let spilled = writer.finish().map_err(|e| staging_err(view, e))?;
-        Ok(NumericAddrEntry::Spilled(spilled))
+        let distinct = std::mem::take(buf);
+        if distinct.is_empty() {
+            return Ok((work, Some(NumericAddrEntry::Cached(Box::default()))));
+        }
+        if distinct.len() > self.in_mem_cap {
+            let writer = SpilledNumericWriter::create(reg.fs(), &reg.staging())
+                .map_err(|e| staging_err(&self.view, e))?;
+            self.phase = NumericBuildPhase::FinalizingSpill {
+                buf: distinct,
+                writer,
+            };
+            return Ok((work, None));
+        }
+        let cap = distinct.len();
+        self.phase = NumericBuildPhase::FinalizingCache {
+            buf: distinct,
+            out: Vec::with_capacity(cap),
+        };
+        if work < budget {
+            let (extra, entry) = self.step_finalizing_cache(budget - work);
+            return Ok((work + extra, entry));
+        }
+        Ok((work, None))
     }
 
     fn step_scanning(
@@ -593,6 +652,7 @@ impl NumericBuilder {
         };
         let mut work = 0usize;
         let mut done = false;
+        let mut start_spill: Option<u32> = None;
         while work < budget {
             let Some(r) = merge
                 .pull()
@@ -615,22 +675,104 @@ impl NumericBuilder {
             let Ok(ip) = r.key.parse::<std::net::Ipv4Addr>() else {
                 continue;
             };
-            Self::push_code(reg, &self.view, self.in_mem_cap, buf, sorter, encode_rev_ipv4(ip))?;
+            start_spill = Self::record_scanned_code(
+                reg,
+                &self.view,
+                self.in_mem_cap,
+                buf,
+                sorter,
+                encode_rev_ipv4(ip),
+            )?;
+            if start_spill.is_some() {
+                break;
+            }
+        }
+        if let Some(code) = start_spill {
+            let sr = Self::new_sorter(reg, &self.view, code)?;
+            let NumericBuildPhase::Scanning { merge, buf, .. } =
+                std::mem::replace(&mut self.phase, Self::empty_phase())
+            else {
+                return Ok((work, None));
+            };
+            self.phase = NumericBuildPhase::Spilling {
+                merge,
+                buf,
+                sorter: sr,
+            };
+            return Ok((work, None));
         }
         if !done {
             return Ok((work, None));
         }
-        if let Some(sr) = sorter.take() {
-            let sm = sr.into_merge().map_err(|e| staging_err(&self.view, e))?;
-            self.phase = NumericBuildPhase::Merging(Box::new(sm));
-            return Ok((work, None));
+        self.finish_scanning(reg, work, budget)
+    }
+
+    fn step_spilling(&mut self, budget: usize) -> Result<(usize, Option<NumericAddrEntry>)> {
+        let NumericBuildPhase::Spilling { buf, sorter, .. } = &mut self.phase else {
+            return Ok((0, None));
+        };
+        let mut work = 0usize;
+        while work < budget {
+            let Some(code) = buf.pop_first() else {
+                let NumericBuildPhase::Spilling { merge, sorter, .. } =
+                    std::mem::replace(&mut self.phase, Self::empty_phase())
+                else {
+                    return Ok((work, None));
+                };
+                self.phase = NumericBuildPhase::Scanning {
+                    merge,
+                    buf: BTreeSet::new(),
+                    sorter: Some(sorter),
+                };
+                return Ok((work, None));
+            };
+            work += 1;
+            sorter
+                .push(&code.to_be_bytes())
+                .map_err(|e| staging_err(&self.view, e))?;
         }
-        let distinct = std::mem::take(buf);
-        if distinct.len() > self.in_mem_cap {
-            return Ok((work, Some(Self::spill_sorted_codes(reg, &self.view, distinct)?)));
+        Ok((work, None))
+    }
+
+    fn step_finalizing_cache(&mut self, budget: usize) -> (usize, Option<NumericAddrEntry>) {
+        let NumericBuildPhase::FinalizingCache { buf, out } = &mut self.phase else {
+            return (0, None);
+        };
+        let mut work = 0usize;
+        while work < budget {
+            let Some(code) = buf.pop_first() else {
+                let NumericBuildPhase::FinalizingCache { out, .. } =
+                    std::mem::replace(&mut self.phase, Self::empty_phase())
+                else {
+                    return (work, None);
+                };
+                return (work, Some(NumericAddrEntry::Cached(out.into_boxed_slice())));
+            };
+            work += 1;
+            out.push(code);
         }
-        let codes: Box<[u32]> = distinct.into_iter().collect();
-        Ok((work, Some(NumericAddrEntry::Cached(codes))))
+        (work, None)
+    }
+
+    fn step_finalizing_spill(&mut self, budget: usize) -> Result<(usize, Option<NumericAddrEntry>)> {
+        let NumericBuildPhase::FinalizingSpill { buf, writer } = &mut self.phase else {
+            return Ok((0, None));
+        };
+        let mut work = 0usize;
+        while work < budget {
+            let Some(code) = buf.pop_first() else {
+                let NumericBuildPhase::FinalizingSpill { writer, .. } =
+                    std::mem::replace(&mut self.phase, Self::empty_phase())
+                else {
+                    return Ok((work, None));
+                };
+                let spilled = writer.finish().map_err(|e| staging_err(&self.view, e))?;
+                return Ok((work, Some(NumericAddrEntry::Spilled(spilled))));
+            };
+            work += 1;
+            writer.push_code(code).map_err(|e| staging_err(&self.view, e))?;
+        }
+        Ok((work, None))
     }
 
     fn step_writing(&mut self, budget: usize) -> Result<(usize, Option<NumericAddrEntry>)> {
@@ -640,14 +782,9 @@ impl NumericBuilder {
         let mut work = 0usize;
         while work < budget {
             let Some(rec) = sorted.pull().map_err(|e| staging_err(&self.view, e))? else {
-                let NumericBuildPhase::Writing { writer, .. } = std::mem::replace(
-                    &mut self.phase,
-                    NumericBuildPhase::Scanning {
-                        merge: Merge::streaming(&[], Sect::Addr),
-                        buf: BTreeSet::new(),
-                        sorter: None,
-                    },
-                ) else {
+                let NumericBuildPhase::Writing { writer, .. } =
+                    std::mem::replace(&mut self.phase, Self::empty_phase())
+                else {
                     return Ok((work, None));
                 };
                 let spilled = writer.finish().map_err(|e| staging_err(&self.view, e))?;
@@ -675,6 +812,9 @@ impl NumericBuilder {
         let budget = budget.max(1);
         match &mut self.phase {
             NumericBuildPhase::Scanning { .. } => self.step_scanning(reg, report_damage, budget),
+            NumericBuildPhase::Spilling { .. } => self.step_spilling(budget),
+            NumericBuildPhase::FinalizingCache { .. } => Ok(self.step_finalizing_cache(budget)),
+            NumericBuildPhase::FinalizingSpill { .. } => self.step_finalizing_spill(budget),
             NumericBuildPhase::Merging(sm) => {
                 match sm.step(budget).map_err(|e| staging_err(&self.view, e))? {
                     None => Ok((budget, None)),
@@ -2200,7 +2340,18 @@ impl OrderedEntries {
                 .insert(cache_key, NumericAddrEntry::Cached(Box::default()));
             return Ok(None);
         }
-        let remaining = self.numeric_addr_cap.saturating_sub(self.numeric_addr_count);
+        let in_flight: usize = self
+            .numeric_addr
+            .iter()
+            .filter(|&(&k, _)| k != cache_key)
+            .map(|(_, e)| match e {
+                NumericAddrEntry::Building(b) => b.reserved_cap(),
+                _ => 0,
+            })
+            .sum();
+        let remaining = self
+            .numeric_addr_cap
+            .saturating_sub(self.numeric_addr_count.saturating_add(in_flight));
         let mut builder = match self.numeric_addr.remove(&cache_key) {
             Some(NumericAddrEntry::Building(b)) => b,
             _ => Box::new(NumericBuilder::start(
@@ -3969,7 +4120,7 @@ mod tests {
         // Bounded RAM spill: with cap = 10 against 200 IPs, feeds exceed the in-memory cap,
         // build a flat staging file via resumable `prepare_numeric_step`, hold 0 entries in RAM,
         // answer subsequent queries with ZERO segment block reads, and unlink staging on drop.
-        let mut capped = OrderedEntries::open(reg, &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
+        let mut capped = OrderedEntries::open(reg.clone(), &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
         capped.set_numeric_addr_cap(10);
         let mut prep_steps = 0usize;
         while !capped.prepare_numeric_step(&all_mask, 25).unwrap() {
@@ -4015,6 +4166,48 @@ mod tests {
         assert!(
             spilled_left.is_empty(),
             "dropping OrderedEntries must unlink all spilled numeric index files, found {spilled_left:?}"
+        );
+
+        // Exact-cap with repeated duplicates must stay `Cached` (never spill) and cap=0 with
+        // tiny budget=7 must match the cached answers across multiple resumable steps.
+        let mut exact = OrderedEntries::open(reg.clone(), &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
+        exact.set_numeric_addr_cap(200);
+        while !exact.prepare_numeric_step(&all_mask, 7).unwrap() {}
+        assert_eq!(exact.numeric_addr_count, 200);
+        assert!(
+            exact
+                .numeric_addr
+                .values()
+                .all(|e| matches!(e, NumericAddrEntry::Cached(_))),
+            "feeds at exact cap must remain cached without spilling"
+        );
+
+        let mut zero_cap = OrderedEntries::open(reg, &[("f1", HEAD), ("f2", HEAD)], true).unwrap();
+        zero_cap.set_numeric_addr_cap(0);
+        let mut steps = 0usize;
+        while !zero_cap.prepare_numeric_step(&all_mask, 7).unwrap() {
+            steps += 1;
+            assert!(steps < 500, "cap=0 tiny-budget preparation must converge");
+        }
+        assert!(
+            steps >= 20,
+            "tiny budget must slice cap=0 build into many bounded steps"
+        );
+        assert_eq!(zero_cap.numeric_addr_count, 0);
+        assert_eq!(
+            zero_cap
+                .keys_between_filtered(&all_mask, Some(&all_mask), "1.", "1/", 10)
+                .unwrap(),
+            exact
+                .keys_between_filtered(&all_mask, Some(&all_mask), "1.", "1/", 10)
+                .unwrap()
+        );
+        drop(zero_cap);
+        assert!(
+            mem.files()
+                .into_iter()
+                .all(|p| !p.to_string_lossy().contains("numaddr-")),
+            "dropping zero-cap reader must unlink all spilled files"
         );
     }
 

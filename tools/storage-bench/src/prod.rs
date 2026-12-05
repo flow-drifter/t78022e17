@@ -23,8 +23,8 @@ use picket_core::config::model::EntityKind;
 use picket_core::config::store::Op;
 use picket_core::feeds::JobGuard;
 use picket_core::feeds::ingest::{DownloadInput, IngestJob, Work};
-use picket_core::instance::{self, InitOptions};
-use picket_core::run::{StartOptions, open_headless};
+use picket_core::instance::{self, DataDirLock, InitOptions};
+use picket_core::run::{StartOptions, open_headless_locked};
 use picket_core::scheduler::{HeavyJob, Step};
 use picket_core::state::SharedState;
 use picket_core::store::stats::StoreStats;
@@ -57,8 +57,10 @@ pub struct CanonicalDigest {
 ///
 /// Rejects empty paths, acquires Core's directory lock (`instance::lock_data_dir`) BEFORE
 /// inspecting or removing any files so a concurrent `prod-build` or live Core process can never
-/// have its data wiped, and refuses any non-empty directory that does not carry [`PROD_SENTINEL`].
-pub fn prepare_prod_dir(root: &Path) -> Result<()> {
+/// have its data wiped, refuses any non-empty directory that does not carry [`PROD_SENTINEL`],
+/// initializes the instance under that lock, and returns the held [`DataDirLock`] so the caller
+/// can hand it directly into [`open_headless_locked`] without a lock gap.
+pub fn prepare_prod_dir(root: &Path) -> Result<DataDirLock> {
     if root.as_os_str().is_empty() {
         bail!("--dir must not be empty");
     }
@@ -136,8 +138,7 @@ pub fn prepare_prod_dir(root: &Path) -> Result<()> {
     }
     std::fs::File::create_new(root.join(PROD_SENTINEL))
         .with_context(|| format!("write {PROD_SENTINEL} in {}", root.display()))?;
-    drop(lock);
-    Ok(())
+    Ok(lock)
 }
 
 /// Planned phase list for `prod-build`, truncated at `stop_after` when provided.
@@ -803,6 +804,7 @@ impl<'a> ProdRunner<'a> {
             obj.insert("ingests".to_string(), json!(items));
         }
         self.finish_probe(db_probe, &mut res.phase);
+        self.check_post_teardown_deadline(&mut res);
         Ok(res)
     }
 
@@ -923,6 +925,21 @@ impl<'a> ProdRunner<'a> {
         }
     }
 
+    fn check_post_teardown_deadline(&self, res: &mut measure::ControlledOut<()>) {
+        if res.timed_out {
+            return;
+        }
+        if let Err(err) = crate::progress::check_deadlines(None, self.opts.run_deadline) {
+            res.timed_out = true;
+            res.phase.status = "timed_out".to_string();
+            if let Some(obj) = res.phase.detail.as_object_mut() {
+                obj.insert("overrun".to_string(), json!(true));
+                obj.entry("timeout_reason".to_string())
+                    .or_insert_with(|| json!(format!("{err:#}")));
+            }
+        }
+    }
+
     fn run_build_phase(&mut self, ph_name: &str) -> Result<measure::ControlledOut<()>> {
         let is_full = ph_name == "build-full";
         let target_bundles = self.target_bundles_for_phase(ph_name)?;
@@ -968,6 +985,7 @@ impl<'a> ProdRunner<'a> {
             obj.insert("per_bundle".to_string(), json!(per_bundle));
         }
         self.finish_probe(db_probe, &mut res.phase);
+        self.check_post_teardown_deadline(&mut res);
         if !outcomes.is_empty() {
             let parity_res = self.record_build_outcomes(is_full, pre_full_digest.as_ref(), outcomes);
             match parity_res {
@@ -1017,12 +1035,12 @@ pub fn run(args: &Args) -> Result<()> {
     let opts = parse_prod_opts(args)?;
 
     // 2. Safely prepare the Core data directory.
-    prepare_prod_dir(&opts.root)?;
+    let dir_lock = prepare_prod_dir(&opts.root)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let shutdown = CancellationToken::new();
     let state = rt
-        .block_on(open_headless(
+        .block_on(open_headless_locked(
             &opts.root,
             shutdown.clone(),
             StartOptions {
@@ -1030,8 +1048,9 @@ pub fn run(args: &Args) -> Result<()> {
                 clock_synced: Some(true),
                 ..StartOptions::default()
             },
+            dir_lock,
         ))
-        .map_err(|e| anyhow!("open_headless: {e}"))?;
+        .map_err(|e| anyhow!("open_headless_locked: {e}"))?;
     if opts.probe_enabled {
         rt.block_on(state.db.write(|c| {
             c.execute_batch("CREATE TABLE IF NOT EXISTS probe (n INTEGER) STRICT;")?;
@@ -1143,7 +1162,7 @@ mod tests {
 
         // 3. Non-existent directory succeeds, creates sentinel, and can be safely re-prepared.
         let fresh = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-fresh"));
-        prepare_prod_dir(&fresh).unwrap();
+        let lock = prepare_prod_dir(&fresh).unwrap();
         assert!(
             std::fs::symlink_metadata(fresh.join(PROD_SENTINEL))
                 .unwrap()
@@ -1154,12 +1173,14 @@ mod tests {
                 .unwrap()
                 .is_file()
         );
-        prepare_prod_dir(&fresh).unwrap();
+        drop(lock);
+        let lock = prepare_prod_dir(&fresh).unwrap();
         assert!(
             std::fs::symlink_metadata(fresh.join(PROD_SENTINEL))
                 .unwrap()
                 .is_file()
         );
+        drop(lock);
         std::fs::remove_dir_all(&fresh).unwrap();
     }
 
@@ -1234,10 +1255,9 @@ mod tests {
 
         // 2. Active lock on a sentinel-marked directory prevents wiping any file.
         let active = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-active-lock"));
-        prepare_prod_dir(&active).unwrap();
+        let _held_lock = prepare_prod_dir(&active).unwrap();
         let sentinel_data = active.join("keep-while-running.dat");
         std::fs::write(&sentinel_data, b"live-instance-state").unwrap();
-        let _held_lock = instance::lock_data_dir(&active).unwrap();
         let err = prepare_prod_dir(&active).unwrap_err();
         assert!(err.to_string().contains("lock"), "expected lock failure: {err}");
         assert_eq!(

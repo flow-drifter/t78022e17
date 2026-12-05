@@ -144,6 +144,29 @@ fn phase_names(run: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
+fn expected_declared_phases(run: &Value) -> Vec<String> {
+    let Some(revs) = run.get("revisions").and_then(|v| {
+        v.as_array()
+            .map(Vec::len)
+            .or_else(|| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = vec![
+        "import".to_string(),
+        "build-fresh".to_string(),
+        "settle".to_string(),
+    ];
+    for rev in 1..=revs {
+        out.push(format!("update-{rev}"));
+        out.push(format!("build-{rev}"));
+    }
+    out.push("build-full".to_string());
+    out.push("retain".to_string());
+    out.push("maintain".to_string());
+    out
+}
+
 fn check_single_report(run: &Value) -> Option<(String, String)> {
     if run.get("kind").and_then(Value::as_str) == Some("prod-build")
         || run.get("layout").and_then(Value::as_str).is_none()
@@ -182,6 +205,21 @@ fn check_single_report(run: &Value) -> Option<(String, String)> {
         return Some((
             layout,
             "incomplete report (missing feeds_final, queries, build-fresh, or maintain phase)".to_string(),
+        ));
+    }
+    let declared = expected_declared_phases(run);
+    let missing_declared: Vec<&str> = declared
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !names.contains(*p))
+        .collect();
+    if !missing_declared.is_empty() {
+        return Some((
+            layout,
+            format!(
+                "incomplete report (missing declared phase(s): {})",
+                missing_declared.join(", ")
+            ),
         ));
     }
     if let Some(bad) = run["phases"].as_array().and_then(|ps| {
@@ -712,6 +750,18 @@ mod tests {
             missing_peer[0].1.contains("build-2"),
             "expected missing peer phase diagnostic, got {:?}",
             missing_peer[0]
+        );
+
+        // Even when BOTH compared reports omit a declared revision's phase, `revisions` catches it.
+        let mut declared_missing_a = modern.clone();
+        declared_missing_a["revisions"] = json!(["rev1", "rev2"]);
+        let mut declared_missing_b = declared_missing_a.clone();
+        declared_missing_b["layout"] = json!("segments-z");
+        let missing_declared = incomplete_reports(&[&declared_missing_a, &declared_missing_b]);
+        assert_eq!(missing_declared.len(), 2);
+        assert!(
+            missing_declared.iter().all(|(_, msg)| msg.contains("build-2")),
+            "expected missing declared build-2 diagnostic, got {missing_declared:?}"
         );
 
         // Rejects `prod-build` reports (even with conflicting digests/full_parity).

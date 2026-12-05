@@ -137,7 +137,7 @@ pub fn init(opts: &InitOptions) -> Result<InitOutcome, ExitError> {
     init_with_hook(opts, &mut |_| Ok(()))
 }
 
-fn verify_held_lock(lock: &DataDirLock, dir: &Path) -> Result<(), ExitError> {
+pub(crate) fn verify_held_lock(lock: &DataDirLock, dir: &Path) -> Result<(), ExitError> {
     use std::os::unix::fs::MetadataExt;
     let lock_md = lock
         ._dir
@@ -316,13 +316,15 @@ fn init_inner(
     let dir = &opts.data_dir;
     // Arguments first, so a bad one changes nothing.
     let settings = validate_init_settings(opts)?;
-    ensure_init_dir(dir)?;
     let _owned_lock = match held_lock {
         Some(lock) => {
             verify_held_lock(lock, dir)?;
             None
         }
-        None => Some(lock_data_dir(dir)?),
+        None => {
+            ensure_init_dir(dir)?;
+            Some(lock_data_dir(dir)?)
+        }
     };
     let PreparedInitDir {
         interrupted,

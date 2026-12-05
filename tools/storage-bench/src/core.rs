@@ -1716,9 +1716,14 @@ impl Store for CoreStore {
         let mut acc = DigestAcc::default();
         let mut closed = 0u64;
         if let Some(view) = self.feeds.live(feed) {
+            let mut pulled = 0u64;
             for sect in Sect::ALL {
                 let mut m = Merge::new(&view.segs, sect);
                 while let Some(r) = m.pull()? {
+                    pulled += 1;
+                    if pulled.is_multiple_of(4096) {
+                        crate::progress::checkpoint()?;
+                    }
                     if !r.is_open() {
                         closed += 1;
                         continue;

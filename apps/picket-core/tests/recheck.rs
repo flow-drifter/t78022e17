@@ -923,3 +923,112 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
         "{st}"
     );
 }
+
+/// IPv4 literal (`Kind::IpLiteral`) and plain IP range (`Kind::IpRange`) warnings stay consistent
+/// across `check_key_ordered`, `check_ip_rows`, `RecheckJob`, and `holds`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_rechecks() {
+    let c = core().await;
+    manual_feed(&c, "ref_ip", json!({"format": "plain"})).await;
+    manual_feed(&c, "ref_dns", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "ref-mix",
+        json!({
+            "id": "ref-mix",
+            "name": "ref-mix",
+            "purpose": "reference",
+            "feeds": [{"feed": "ref_ip"}, {"feed": "ref_dns"}]
+        }),
+    )
+    .await;
+
+    manual_feed(&c, "f_dns", json!({"safety_check_against": ["ref-mix"]})).await;
+    manual_feed(&c, "f_ip", json!({"safety_check_against": ["ref-mix"]})).await;
+    manual_feed(
+        &c,
+        "f_plain_ip",
+        json!({"format": "plain", "safety_check_against": ["ref-mix"]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "wb",
+        json!({
+            "id": "wb",
+            "name": "wb",
+            "feeds": [{"feed": "f_dns"}, {"feed": "f_ip"}, {"feed": "f_plain_ip"}]
+        }),
+    )
+    .await;
+
+    // 1. Reference has IP CIDR `1.2.3.0/24`; block has `||1.2.3.4^` (IpLiteral) and `1.2.3.4` (IpRange).
+    save(&c, "ref_ip", "1.2.3.0/24\n").await;
+    save(&c, "ref_dns", "").await;
+    build(&c, "ref-mix").await;
+    save(&c, "f_dns", "||unrelated.example^\n").await;
+    save(&c, "f_ip", "||1.2.3.4^\n").await;
+    save(&c, "f_plain_ip", "1.2.3.4\n").await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+
+    let open = open_findings(&c).await;
+    assert!(
+        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip")
+            && open
+                .iter()
+                .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
+        "both IPv4 literal and IPv4 range warnings must open: {open:?}"
+    );
+
+    // 2. DNS-only numeric wildcard change in `f_dns` (`||3.4^`) triggers descendant expansion on
+    // `"4.3.2.1"` with `ip_too == false`: neither live IP warning may be cleared by `check_key_ordered`.
+    save(&c, "f_dns", "||unrelated.example^\n||3.4^\n").await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    let open = open_findings(&c).await;
+    assert!(
+        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip")
+            && open
+                .iter()
+                .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
+        "DNS numeric wildcard change must preserve live IP warnings: {open:?}"
+    );
+
+    // 3. Reference switches to DNS rule `||3.4^` plus unrelated IP `9.9.9.9`:
+    // recheck must keep `f_ip` (`IpLiteral`) open and resolve `f_plain_ip` (`IpRange`).
+    save(&c, "ref_ip", "9.9.9.9\n").await;
+    save(&c, "ref_dns", "||3.4^\n").await;
+    build(&c, "ref-mix").await;
+    idle(&c).await;
+    let open = open_findings(&c).await;
+    assert!(
+        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
+        "IpLiteral warning must stay open under keyed match: {open:?}"
+    );
+    assert!(
+        !open
+            .iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
+        "plain IpRange warning must resolve when only a DNS rule remains: {open:?}"
+    );
+
+    // 4. Subsequent build with IP changes (`ip_too == true`) must NOT clear `f_ip`'s keyed warning
+    // inside `check_ip_rows` even though `ref-mix` holds an unrelated IP rule `9.9.9.9`.
+    save(&c, "f_ip", "||1.2.3.4^\n||5.6.7.8^\n").await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    let open = open_findings(&c).await;
+    assert!(
+        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
+        "check_ip_rows must preserve IpLiteral warning matched by keyed rule: {open:?}"
+    );
+    assert!(
+        !open
+            .iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
+        "plain IpRange must remain resolved after IP rebuild: {open:?}"
+    );
+}

@@ -374,6 +374,7 @@ pub fn phase_controlled<T>(
     drop(_scope);
     let (probe, probe_failed) = probe.map(Probe::finish).unwrap_or_default();
     let disk_peak = sampler.finish(root);
+    let disk_after = disk(root);
     let (w1, c1) = io_counters();
     let stats_delta = StoreStats::snapshot().since(stats_before);
     let stats_val = serde_json::to_value(stats_delta).unwrap_or(serde_json::Value::Null);
@@ -414,7 +415,6 @@ pub fn phase_controlled<T>(
         obj.entry("probe_enabled".to_string())
             .or_insert(serde_json::json!(ctrl.probe && probe_db.is_some()));
     }
-    let disk_after = disk(root);
     let mut tx = txns.take();
     let ph = Phase {
         name: name.to_string(),
