@@ -407,13 +407,16 @@ describe("a provider's live defaults (#70)", () => {
       const user = userEvent.setup();
       // Core answers the dialog's previews, then holds (or refuses) the page's read of the draft.
       let hold = false;
+      let refused = false;
       const draft: Route = {
         method: "POST",
         path: "/download-modules/github/resolve",
         refuses: true,
         body: (c: Call) => {
           if (!hold) return providerIntentView({ ...(c.body as Rec), module: "github" });
-          return fails ? reply(503, { error: { code: "busy", message: "try again" } }) : new Promise(() => {});
+          if (!fails) return new Promise(() => {});
+          refused = true;
+          return reply(503, { error: { code: "busy", message: "try again" } });
         },
       };
       const { providers } = core({ extra: [draft] });
@@ -427,8 +430,13 @@ describe("a provider's live defaults (#70)", () => {
       await waitFor(() => expect(change.getByRole("button", { name: "Use this preset" })).toBeEnabled(), T);
       hold = true;
       await user.click(change.getByRole("button", { name: "Use this preset" }));
-      // What the chosen preset gives isn't known: nothing can be kept from it yet.
-      await waitFor(() => expect(within(panel).getByRole("button", { name: "Remove preset" })).toBeDisabled(), T);
+      // What the chosen preset gives isn't known: nothing can be kept from it yet. Refused, it
+      // stays unknown once the refusal has come back (the read is not tried again).
+      if (fails) {
+        await waitFor(() => expect(refused).toBe(true), T);
+        await waitFor(() => expect(app.queryClient.getQueryCache().findAll({ queryKey: ["feed-provider-resolve", "github"] }).some((q) => q.state.status === "error")).toBe(true), T);
+      }
+      expect(within(panel).getByRole("button", { name: "Remove preset" })).toBeDisabled();
       app.unmount();
     }
   });
