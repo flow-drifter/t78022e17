@@ -432,6 +432,13 @@ async fn credentials_never_follow_a_preset_to_another_host_unasked() {
     assert_eq!(p["config"]["url"], OLD, "{p}");
     assert!(p["config"]["headers"].get("User-Agent").is_none(), "{p}");
     assert!(p["config"]["headers"].get("Authorization").is_some(), "{p}");
+    // The old address set here is no move; taking it out again sets none, so it stays.
+    let mut pinned = renamed.clone();
+    pinned["config"]["url"] = json!(OLD);
+    ok(&c, Method::PUT, "/feed-providers/firehol", pinned).await;
+    ok(&c, Method::PUT, "/feed-providers/firehol", renamed.clone()).await;
+    let (_, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(p["config"]["url"], OLD, "an address taken out approves no move: {p}");
     // Setting the address here approves the new host.
     let mut approved = edited;
     approved["config"]["url"] = json!(NEW);

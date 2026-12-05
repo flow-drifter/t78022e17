@@ -360,10 +360,11 @@ pub fn moves_credentials(
 /// the preset would take its credentials to another host ([`moves_credentials`]) and the save
 /// neither changes its preset (or module) nor sets an address of its own that leaves `before`'s
 /// host, the provider stays on `before`'s source, with what the save sets in `config` applied on
-/// top of it (a header, a credential) and what it no longer sets taken from what it inherits now.
-/// Selection-only writes (Add as feed, a feed deleted, a rename) and edits of other settings
-/// therefore never approve a move. A save that leaves it sending no credentials set here has
-/// nothing to protect, and follows the preset.
+/// top of it (a header, a credential) and what it no longer sets taken from what it inherits now,
+/// unless that would move it (an address it set here and no longer does stays). Selection-only
+/// writes (Add as feed, a feed deleted, a rename) and edits of other settings therefore never
+/// approve a move. A save that leaves it sending no credentials set here has nothing to protect,
+/// and follows the preset.
 pub fn kept_source(
     modules: &crate::modules::Catalogues,
     before: &FeedProviderDef,
@@ -375,8 +376,6 @@ pub fn kept_source(
     {
         return next;
     }
-    // What the save sets on the source the provider ran with: an address of its own that leaves
-    // that host is the approval; anything else stays on it.
     let own_of = |p: &FeedProviderDef| {
         stored_of_provider(p)
             .get("config")
@@ -384,18 +383,27 @@ pub fn kept_source(
             .unwrap_or_else(|| json!({}))
     };
     let own = own_of(&next);
-    let mut last = before.config.clone();
-    // What the save no longer sets is what it inherits now, not what it set before.
+    let host = destination(modules, before);
+    // What the save sets on the source the provider ran with: an address of its own that leaves
+    // that host is the approval; anything else stays on it.
+    let mut held = before.clone();
+    held.config = layers::overlay(&before.config, &own);
+    if destination(modules, &held) != host {
+        return next;
+    }
+    // What the save no longer sets is what it inherits now, not what it set before, wherever
+    // that keeps the host.
     for path in layers::leaf_paths(&own_of(before)) {
-        if layers::at(&own, &path).is_none() {
-            layers::put(&mut last, &path, layers::at(&next.config, &path).cloned());
+        if layers::covers(&own, &path) {
+            continue;
+        }
+        let mut reset = held.clone();
+        layers::put(&mut reset.config, &path, layers::at(&next.config, &path).cloned());
+        if destination(modules, &reset) == host {
+            held = reset;
         }
     }
-    let mut held = before.clone();
-    held.config = layers::overlay(&last, &own);
-    if destination(modules, &held) == destination(modules, before) {
-        next.config = held.config;
-    }
+    next.config = held.config;
     next
 }
 

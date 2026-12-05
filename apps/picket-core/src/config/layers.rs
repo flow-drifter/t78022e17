@@ -175,7 +175,7 @@ pub fn put(v: &mut Value, path: &str, to: Option<Value>) {
 
 /// True when `path` or one of its ancestors is set in `layer` (a leaf there covers everything
 /// below it).
-fn covers(layer: &Value, path: &str) -> bool {
+pub fn covers(layer: &Value, path: &str) -> bool {
     let mut cur = layer;
     for k in keys(path) {
         match cur {

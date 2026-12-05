@@ -336,8 +336,9 @@ provenance entry. An override therefore never keeps a field of another variant (
     last source. Its view says why (`preset_problem`). Only a save that sets an address of its own
     that leaves the old host, or changes its preset, takes it elsewhere. Any other save (a rename,
     Add as feed, a feed deleted, another `config` setting such as a header) keeps the old source,
-    with what it sets applied on top and what it no longer sets inherited, and so does a restore
-    of a document whose definition ran on it. A save that takes out the last credential set here
+    with what it sets applied on top and what it no longer sets inherited (except an address it
+    takes out: that stays, as taking one out sets none), and so does a restore of a document
+    whose definition ran on it. A save that takes out the last credential set here
     has nothing left to protect: the provider then follows its preset to the new host.
 
   The `/resolved` views decide alike and show the definition core runs.
