@@ -71,9 +71,10 @@ the controls to 414–460 µs with an update in it.
 
 **What it can't show.**
 - *CPU to the millisecond.* The scheduler CPU sums the edge's threads at the window's start and
-  end, so a thread that exits inside the window takes its CPU with it and the figure reads low;
-  a thread whose `sched` file can't be read is skipped without a word, with the same effect.
-  Nothing in the run says whether either happened. The same holds for item 5's activations.
+  end, so a thread that exits inside the window takes its CPU with it and the figure reads low.
+  A thread whose `sched` file can't be read is left out of that sweep without a word: left out of
+  the start, the figure reads high; out of the end, low. Nothing in the run says whether either
+  happened. The same holds for item 5's activations.
 - *Regression.* The rule compares against `d309166`. No baseline ran — not `d309166` on its own
   format, and not another delta codec on this build — so the window's cost is measured against an
   idle window, which says what an update costs, not whether the format change made it cost more.
