@@ -13,7 +13,11 @@ fetch() {
     if [[ ! -f $dst ]]; then
         local tmp="$dst.part"
         rm -f "$tmp"
-        curl -fsSL --retry 3 "$url" -o "$tmp"
+        if ! curl -fsSL --retry 3 "$url" -o "$tmp"; then
+            rm -f "$tmp"
+            echo "ERROR: couldn't fetch $rel" >&2
+            return 1
+        fi
         if ! echo "$digest  $tmp" | sha256sum -c - >/dev/null; then
             rm -f "$tmp"
             echo "ERROR: $rel doesn't match its pinned digest" >&2
@@ -63,9 +67,14 @@ def get(row):
     if not os.path.exists(dst):
         # Written whole and verified, then renamed into place.
         tmp = dst + ".part"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dst)
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, dst)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
     list(ex.map(get, manifest["commits"]))
 print(f"Verified {len(manifest['commits'])} HaGeZi November revisions")
@@ -90,9 +99,14 @@ for p in sys.argv[2:]:
             if len(b'.'.join(parts)) <= 253 and all(lab.match(x) for x in parts):
                 out.add(b'.'.join(reversed(parts)))
 tmp = sys.argv[1] + '.part'
-with open(tmp, 'wb') as f:
-    f.write(b''.join(k + b'\n' for k in sorted(out)))
-os.replace(tmp, sys.argv[1])
+try:
+    with open(tmp, 'wb') as f:
+        f.write(b''.join(k + b'\n' for k in sorted(out)))
+    os.replace(tmp, sys.argv[1])
+except BaseException:
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    raise
 PY
 }
 keys "$work/keys_old.txt" "$work/old.txt"

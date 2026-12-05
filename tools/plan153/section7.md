@@ -183,8 +183,10 @@ are open.
 A 1.09M-key layout (the HaGeZi and TIF lists together) in one shard and in sixteen, and the
 282k-key old revision, each as legacy pages and as front-coded pages with 16-row restarts. The
 warm rounds decode every query fifteen times; the cold rounds probe eight times, after
-`POSIX_FADV_DONTNEED`, with `mincore` showing no page resident before a round and none read ahead
-after it. The drive's own cache can't be flushed from userspace.
+`POSIX_FADV_DONTNEED`, with `mincore` showing no page resident before a round and, after it, none
+beyond the round's own probe pages. That doesn't prove every probe was cold: a page read ahead for
+one probe that a later probe of the same round wanted counts as expected, and that probe found it
+warm. The drive's own cache can't be flushed from userspace.
 
 | layout | pages B, legacy → front-coded | 4 KiB pages | warm ns/probe, legacy → front-coded (hit / miss) | cold µs/probe, legacy → front-coded (hit / miss) | probes a round |
 |---|---|---|---|---|---|
@@ -370,7 +372,9 @@ it could have touched a recorded figure:
 - The cold probe keeps a round whose `mincore` check finds a resident page, rather than rejecting
   it, and indexes `mincore` by 4 KiB file page, which is wrong on a kernel with larger pages. Not
   here: no round found a resident page before it or an extra one after it, which a 64 KiB-page
-  kernel would also have shown.
+  kernel would also have shown. The after-round check can't see readahead onto a page a later
+  probe of the same round wanted (above), so check residency before each probe, or space probes
+  beyond the readahead window.
 - Scheduler CPU misses a thread that exits mid-window (item 1, *CPU to the millisecond*).
 - `heap_verify` plans with default inputs (item 1, `BATCH_RESERVE`). Its per-batch peaks can also
   land in the next batch when a sample races a batch boundary; only whole-run peaks are quoted
