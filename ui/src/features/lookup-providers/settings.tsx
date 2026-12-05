@@ -198,11 +198,7 @@ function ServersField({ p, module, origin }: { p: FieldRenderProps; module?: Loo
         field={{ id: `${id}-from`, error: null }}
       />
       {group === null ? (
-        list ? (
-          <SchemaField schema={list} name="" path={path} value={Array.isArray(value) ? value : []} onChange={onChange} required depth={2} />
-        ) : (
-          p.renderDefault()
-        )
+        <ListedServers list={list} path={path} value={value} onChange={onChange} renderDefault={p.renderDefault} />
       ) : (
         <GroupPicker
           label="Upstream group"
@@ -293,7 +289,8 @@ export function ConnectionForm({ module, value, onChange, origin }: { module?: L
     return out;
   }, [schema, servers, module, origin]);
   if (module && schema) {
-    const hidden = servers && isGroupRef(isPlain(value) ? value[servers] : undefined) ? ["transport"] : [];
+    const serversValue = isPlain(value) && servers ? value[servers] : undefined;
+    const hidden = isGroupRef(serversValue) ? ["transport"] : [];
     return (
       <WithSecretPicker>
         <SchemaForm schema={schema} root={schema} value={value} onChange={onChange} overrides={overrides} hidden={hidden} idPrefix={`lcfg-${module.id}`} />
@@ -422,4 +419,10 @@ export function LookupBehaviour({ api }: { api: LookupForm }) {
       <SettingsSection api={api} title="Rechecks" description="Core's later checks of names that were already answered. Core only." advanced specs={RECHECK} />
     </>
   );
+}
+
+/** The servers listed in the config, with the list editor the module's schema gives (the form's own control when it gives none). */
+function ListedServers({ list, path, value, onChange, renderDefault }: { list: Parameters<typeof SchemaField>[0]["schema"] | undefined; path: string; value: unknown; onChange: (v: unknown) => void; renderDefault: () => React.ReactNode }) {
+  if (!list) return <>{renderDefault()}</>;
+  return <SchemaField schema={list} name="" path={path} value={Array.isArray(value) ? value : []} onChange={onChange} required depth={2} />;
 }

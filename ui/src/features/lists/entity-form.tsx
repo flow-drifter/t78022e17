@@ -170,11 +170,18 @@ type Values = Record<string, unknown>;
 const overridesIn = (v: unknown): string[] => ((v as Values | undefined)?.[OVERRIDES] as string[] | undefined) ?? [];
 
 /** A value in words, for "Default would be …" where the caller gives no words of its own. */
+
+/** A list's value in words: "none", its items joined, or how many entries it has. */
+function listWords(v: unknown[]): string {
+  if (v.length === 0) return "none";
+  if (v.every((x) => typeof x === "string" || typeof x === "number")) return v.join(", ");
+  return v.length === 1 ? "1 entry" : String(v.length) + " entries";
+}
 function words(v: unknown): string {
   if (typeof v === "string") return v || "empty";
   if (typeof v === "number" || typeof v === "boolean") return String(v);
   if (v === null) return "none";
-  if (Array.isArray(v)) return v.length === 0 ? "none" : v.every((x) => typeof x === "string" || typeof x === "number") ? v.join(", ") : `${v.length} ${v.length === 1 ? "entry" : "entries"}`;
+  if (Array.isArray(v)) return listWords(v);
   return JSON.stringify(v);
 }
 
@@ -476,7 +483,9 @@ export function useListsForm<K extends ListsKind>({
       const o = origin(path);
       if (isSet(path)) {
         const back = inheritedAt(path);
-        return { source: "override", inherited: back === undefined ? undefined : say ? say(back) : words(back), inheritedFrom: inheritedFrom(o) };
+        let inherited: string | undefined;
+        if (back !== undefined) inherited = say ? say(back) : words(back);
+        return { source: "override", inherited, inheritedFrom: inheritedFrom(o) };
       }
       return o.source === "preset" ? { source: "preset", preset: o.preset } : { source: "default" };
     },

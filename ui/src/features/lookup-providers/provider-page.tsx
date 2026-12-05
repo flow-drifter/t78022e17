@@ -178,7 +178,7 @@ function InheritsPanel({
           <p className="text-small text-muted-foreground">
             {inConnection.length === 0
               ? `Nothing in the connection is set here: it is the preset ${title}'s.`
-              : `Saves at once: the ${inConnection.length === 1 ? "connection setting" : `${inConnection.length} connection settings`} set here go, and the preset ${title}'s apply. Verdicts already cached stay until they expire; Flush cached verdicts on Overview has every name asked again.`}
+              : `Saves at once: the ${connectionCount(inConnection.length)} set here go, and the preset ${title}'s apply. Verdicts already cached stay until they expire; Flush cached verdicts on Overview has every name asked again.`}
           </p>
           {locked && <LockNote locked={locked} what="resetting the connection saves this provider too" />}
         </div>
@@ -266,7 +266,7 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
         label="Edit lookup provider"
         saveLabel="Save lookup provider"
         showImpact={clear}
-        impact={<LookupImpact id={id} clear={clear} reconnects={reconnects} inherits={changed ? (preset ? `the preset ${module?.presets.find((x) => x.id === preset.id)?.title ?? preset.id}` : "no preset (Picket's defaults only)") : null} />}
+        impact={<LookupImpact id={id} clear={clear} reconnects={reconnects} inherits={changed ? inheritsWords(preset, module) : null} />}
         actions={
           <label className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-body">
             <Checkbox checked={clear} onCheckedChange={(on) => setClear(on === true)} /> Clear cached verdicts on save
@@ -285,13 +285,7 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
                 value={preset}
                 onChange={(p) => api.set("preset", p)}
                 problem={changed ? draft?.preset_problem : view.preset_problem}
-                note={
-                  changed
-                    ? preset
-                      ? "Saving makes the provider inherit from this preset: every setting not set here follows it."
-                      : "Without a preset, the settings it gave are no longer inherited: where nothing is set here, Picket's and the module's own defaults apply."
-                    : null
-                }
+                note={changed ? presetNote(preset) : null}
               />
             )}
             <LookupConnection api={api} module={module} />
@@ -515,4 +509,22 @@ export function NewLookupProviderPage() {
       {modules.data === undefined && !modules.error ? <LoadingState rows={6} /> : <NewProviderForm modules={modules.data ?? []} unavailable={modules.data === undefined ? modules.error : null} />}
     </div>
   );
+}
+
+/** "connection setting", or how many connection settings. */
+function connectionCount(n: number): string {
+  return n === 1 ? "connection setting" : String(n) + " connection settings";
+}
+
+/** What a draft's preset choice makes the provider inherit from, in words. */
+function inheritsWords(preset: { id: string } | null | undefined, module: LookupModule | undefined): string {
+  if (!preset) return "no preset (Picket's defaults only)";
+  return "the preset " + (module?.presets.find((x) => x.id === preset.id)?.title ?? preset.id);
+}
+
+/** What saving a changed preset choice does. */
+function presetNote(preset: unknown): string {
+  return preset
+    ? "Saving makes the provider inherit from this preset: every setting not set here follows it."
+    : "Without a preset, the settings it gave are no longer inherited: where nothing is set here, Picket's and the module's own defaults apply.";
 }

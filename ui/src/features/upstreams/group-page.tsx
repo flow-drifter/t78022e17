@@ -187,10 +187,10 @@ function Impact({ saved, namers, namersKnown }: { saved: UpstreamGroupDef | unde
       lines={[
         users.length === 0 && "Nothing uses it, so a change reaches no device and no lookup.",
         p.length > 0 && `Devices on ${p.length === 1 ? "the profile" : `${p.length} profiles:`} ${p.map((c) => c.label).join(", ")} get their answers through it.`,
-        z.length > 0 && `${z.length === 1 ? "The forward zone" : `${z.length} forward zones:`} ${z.map((c) => c.label).join(", ")} ${z.length === 1 ? "sends its" : "send their"} names to it.`,
+        z.length > 0 && `${countLead(z.length, "The forward zone", "forward zones:")} ${z.map((c) => c.label).join(", ")} ${z.length === 1 ? "sends its" : "send their"} names to it.`,
         (p.length > 0 || z.length > 0) && "Edges use the change once they apply it; an offline edge follows when it reconnects. Answers cached from this group are fetched again when its upstreams change.",
         settings.length > 0 && `${settings.map((c) => c.label).join(" and ")} ${settings.length === 1 ? "uses" : "use"} the changed upstreams from the save on, on core.`,
-        lookups.length > 0 && `${lookups.length === 1 ? "The lookup provider" : `${lookups.length} lookup providers:`} ${lookups.map((c) => c.label).join(", ")} ${lookups.length === 1 ? "asks" : "ask"} the changed upstreams once core and the edges have the change, as after a save of the provider (its self-test runs on core; cached verdicts are kept).`,
+        lookups.length > 0 && `${countLead(lookups.length, "The lookup provider", "lookup providers:")} ${lookups.map((c) => c.label).join(", ")} ${lookups.length === 1 ? "asks" : "ask"} the changed upstreams once core and the edges have the change, as after a save of the provider (its self-test runs on core; cached verdicts are kept).`,
       ]}
     />
   );
@@ -419,4 +419,9 @@ export function UpstreamGroupPage() {
       </Explain>
     </div>
   );
+}
+
+/** "The forward zone" for one, "3 forward zones:" for more. */
+function countLead(n: number, one: string, many: string): string {
+  return n === 1 ? one : String(n) + " " + many;
 }
