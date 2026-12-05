@@ -810,11 +810,11 @@ fn read_by(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSet<String
 /// The bundles `profiles` read under `rev` in a role union mode doesn't cover (#86): a block list
 /// (ladder step 3, which the response stage also runs on an alias) or an include scope, the
 /// attachment's or the provider's own. A bundle in union mode keeps every part it replaces until
-/// phase 3, and the edge reads the retained parts only where a match can only let more through:
-/// an allow list (step 2) and an exclude scope (`filter::excluded_by`). A degraded split gives an
-/// exclude-role bundle union mode for that role alone (`split_mode`), so if a profile also reads
-/// it in one of these, its parts swap there with no protection, as §3.9 allows a bundle with two
-/// role kinds to.
+/// phase 3, and the edge reads the retained parts in two places only: an allow list (step 2) and
+/// an exclude scope (`filter::excluded_by`). A degraded split gives union mode to an
+/// exclude-role bundle and to an allow bundle in an include scope (`split_mode`), so if a profile
+/// also reads such a bundle in one of these roles, its parts swap there with no protection, as
+/// §3.9 allows a bundle with two role kinds to.
 fn read_unshielded(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for p in profiles {
@@ -843,6 +843,15 @@ fn read_unshielded(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSe
 /// edge reads the parts it replaced beside the new ones, unless a serving profile also reads it
 /// in a role union mode doesn't cover ([`read_unshielded`]). Those queries are held, and they
 /// hold union mode itself to the assertion; the second return value marks them.
+///
+/// That union mode protects an allow list relies on what this generator writes. A step-2 allow
+/// isn't monotone in general: under `response_checks: all` it takes a query past a step-3 answer
+/// to the response stage, where a block on the alias or an address can block it, and a union's
+/// retained parts or the transitional allow lists can grow step 2 in a state neither revision
+/// has. Here no bundle writes a rule for a [`CNAMED`] name or an address, and the provider fails
+/// open, so that can't happen. A generator that writes such rules needs this to drop a query
+/// whose serving profile checks every response beside a block bundle with an answer, wherever
+/// step 2 can grow.
 ///
 /// Before #54 a query was dropped as soon as a serving profile listed any split bundle, which
 /// dropped every query of a profile whose ladder held one. Until #86, every query a split bundle

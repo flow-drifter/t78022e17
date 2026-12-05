@@ -7868,8 +7868,7 @@ struct ObjectCoverage {
     client_tagged: usize,
     /// Publications with a bundle in union mode.
     union_publications: usize,
-    /// The queries held at those publications that a split bundle in union mode decides: what
-    /// holds union mode itself to the assertion (#86).
+    /// The queries held at those publications that a split bundle in union mode decides (#86).
     union_held: usize,
     /// Queries the assertion held at a publication of the transitional runtime.
     transitional_held: usize,
@@ -7909,8 +7908,10 @@ impl ObjectCoverage {
     }
 
     /// A publication the assertion held queries at. `union_held` counts the queries it held that a
-    /// split bundle in union mode decides, at a publication with a bundle in union mode: the
-    /// queries only that bundle's retained parts keep from a false block (#86).
+    /// split bundle in union mode decides, at a publication with a bundle in union mode (#86).
+    /// Like `transitional_held`, that shows the assertion reached them, not that the retained
+    /// parts are what keeps each one unblocked: some are blocked in both revisions, which the
+    /// assertion doesn't hold, and some were published before the bundle swapped a part.
     /// `transitional_held` counts what a publication serving the transitional allow lists held,
     /// which shows the assertion reached those publications, not that the lists are what keeps
     /// those queries unblocked.
@@ -8493,18 +8494,20 @@ async fn check_object_transition(
             (old, new) = (o, n);
         }
     }
-    // A quarter of the degraded seeds, by index, keep every block bundle as O has it, so what the
-    // split swaps is allow bundles in union mode and scope bundles. Elsewhere a split block bundle
-    // writes a rule for most of the names an allow bundle decides and drops them: without this,
-    // the queries that hold union mode itself (#86) came up in 12 of 48 seeds, none of the first
-    // eight, which are all the test suite runs.
-    if degraded && seed % 4 == 3 {
+    // A quarter of the degraded seeds, by index, keep every block bundle both revisions hold as O
+    // has it, so what the split swaps is allow bundles, in union mode. Elsewhere a split block
+    // bundle writes a rule for most of the names an allow bundle decides and drops them: left to
+    // the draw, the queries that hold union mode itself (#86) came up in 12 of 48 seeds and none
+    // of the first eight, which are all the test suite runs. Seeds 6 and 7 of every eight: one
+    // that fails and reverts, one that doesn't (seed 2 would do, but its target holds the suite's
+    // only `$client` rule a client sees differently). A block bundle only one revision holds stays
+    // as drawn, added or dropped whole, so no list names a bundle its revision lacks.
+    if degraded && matches!(seed % 8, 6 | 7) {
         let mut n = new.clone();
         for b in objects::BLOCK {
-            match old.bundles.get(b) {
-                Some(spec) => n.bundles.insert(b.to_owned(), spec.clone()),
-                None => n.bundles.remove(b),
-            };
+            if let (Some(spec), true) = (old.bundles.get(b), n.bundles.contains_key(b)) {
+                n.bundles.insert(b.to_owned(), spec.clone());
+            }
         }
         if n != old {
             new = n;

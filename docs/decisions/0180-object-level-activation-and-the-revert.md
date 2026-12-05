@@ -1304,18 +1304,23 @@ objects differ and those figures are history, not a current reading. The cases:
   halves and was held, and a simulation over 500 seeds false-blocked on 16 of them.
 - **Union mode held** (#86, item 24's union half). A query that only split bundles in union mode
   decide is held, where each of them protects every role a serving profile reads it in. The edge
-  reads a union's retained parts only where a match can only let more through: an allow list
-  (ladder step 2) and an exclude scope (`filter::excluded_by`). A degraded split gives an
-  exclude-role bundle union mode for that role alone (`split_mode`), so if a profile also reads
-  it in a block list or an include scope, its parts swap there with no protection, which §3.9
-  allows a bundle with two role kinds. Holding every query a union-mode bundle decided, regardless
-  of role, false-blocked 149 times in 4 of 48 seeds. `explain` at five of those publications put
-  four blocks on step 3 of a split bundle's newly swapped parts and the fifth past the ladder,
-  where the response stage runs the block list on an alias; in none did a union's retained parts
-  fail to allow. With those roles excepted, all 48 seeds pass, and the variant asserts that it
-  held some query a union decides (`union_held`). Left to the draw, such queries came up in 12 of
-  48 seeds and none of the suite's first eight, so a quarter of the degraded seeds keep every
-  block bundle as O has it, and the split swaps only allow and scope bundles.
+  reads a union's retained parts in two places only: an allow list (ladder step 2) and an exclude
+  scope (`filter::excluded_by`). A degraded split gives union mode to an exclude-role bundle and to
+  an allow bundle in an include scope (`split_mode`), so if a profile also reads such a bundle in a
+  block list or an include scope, its parts swap there with no protection, which §3.9 allows a
+  bundle with two role kinds. Holding every query a union-mode bundle decided, regardless of role,
+  false-blocked 149 times in 4 of 48 seeds. `explain` at five of those publications put four blocks
+  on step 3 of a split bundle's newly swapped parts and the fifth past the ladder, where the
+  response stage runs the block list on an alias; in none did a union's retained parts fail to
+  allow. With those roles excepted, all 48 seeds pass, and the variant asserts that it held some
+  query a union decides (`union_held`). Left to the draw, such queries came up in 12 of 48 seeds and
+  none of the suite's first eight, so two degraded seeds in eight, one failing and one not, keep
+  every block bundle both revisions hold as O has it, and the split swaps only allow bundles. Two
+  limits. The rule is sound for this generator, which writes no rule for a CNAME'd name or an
+  address: in general a step-2 allow can take a query past a step-3 answer to a response-stage block
+  under `response_checks: all`, and `objects::untouched` says what a generator that writes such
+  rules would need. And the exclude-scope reads (`excluded_by`) are held in principle but seldom
+  reached: one of 48 seeds splits a changing bundle that a profile reads in an exclude scope alone.
 
 **Still not in the gate**, and to add as the executor grows:
 
