@@ -174,6 +174,101 @@ fn live_counts_follow_the_reader() {
     assert!(tolerance(1) >= 4096);
 }
 
+/// One IP delta deleting many disjoint runs and upserting one run over them all: its deletes
+/// split the staged intervals into that many runs before its upsert merges them into one. The
+/// hint covers that mid-delta peak, not just the one run after the delta, and the edge charges
+/// it there, so an allowance below it stops the delta mid-way.
+#[test]
+fn an_ip_merge_is_hinted_and_charged_at_its_mid_delta_peak() {
+    use picket_bundle::alloc::{ip_base_cost, ip_chain_cost, ip_stage_bytes, range_ops_bytes};
+    use picket_bundle::ips::{IpShardId, Run};
+    use picket_bundle::rich::RichSegment;
+    use picket_bundle::writer::{DeltaTarget, ip_base, ip_delta};
+    const N: u32 = 20_000;
+    let shard = IpShardId::V4(10);
+    let addr = |i: u32| u128::from(u32::from_be_bytes([10, 1, 0, 0]) + i);
+    let v = picket_bundle::Value::flags_only(Flags::B_EXACT);
+    let runs: Vec<Run> = (0..N)
+        .map(|i| Run {
+            first: addr(2 * i),
+            last: addr(2 * i),
+            value: v,
+        })
+        .collect();
+    let base = ip_base(shard, &runs).unwrap();
+    let rich = std::sync::Arc::new(RichSegment::empty());
+    let s = IpShard::load("b", "h".into(), &base.blob.id, 0, &base.blob.bytes, rich.clone()).unwrap();
+    let whole = Run {
+        first: addr(0),
+        last: addr(2 * N),
+        value: v,
+    };
+    let d = ip_delta(
+        &DeltaTarget {
+            bundle: "b",
+            base: &base.blob.id,
+            seq: 1,
+            prev: s.checksum(),
+            created_at: "2026-12-05T00:00:00Z",
+        },
+        shard,
+        &runs,
+        &[whole],
+    )
+    .unwrap();
+    let listed = DeltaRef {
+        seq: 1,
+        blake3: d.blob.id.clone(),
+        size: d.blob.bytes.len() as u64,
+        ops: d.ops,
+        raw: d.raw,
+    };
+    let input = DeltaInput::listed(&d.blob.bytes, &listed);
+
+    // The hint: one run after the delta, `N` staged mid-way.
+    let mut live = RangeLive::default();
+    live.add_delta(input).unwrap();
+    assert_eq!(
+        (live.runs(), live.most_runs(), live.peak_runs()),
+        (1, 1, u64::from(N))
+    );
+    let cost = ip_chain_cost(ip_base_cost(&base.blob.bytes).unwrap(), true, &live);
+    let staged = ip_stage_bytes(true, u64::from(N));
+    assert!(
+        cost.scratch >= staged,
+        "scratch {} below the staged peak {staged}",
+        cost.scratch
+    );
+
+    // Applied: the staged peak is charged while the delta's ops are held, and within the hint.
+    let ops = range_ops_bytes(u64::from(d.ops));
+    let a = Allowance::unlimited();
+    let applied = s.apply_chain([Ok(input)], "h".into(), rich.clone(), &a).unwrap();
+    assert_eq!(applied.get(addr(1)), Some((v, false)));
+    assert_eq!(applied.memory_usage() as u64, cost.ram);
+    assert!(
+        a.peak() >= ops + staged,
+        "peak {} below the ops {ops} + the staged peak {staged}",
+        a.peak()
+    );
+    let builds = cost.ram - (s.memory_usage() - s.overlay_bytes()) as u64;
+    assert!(
+        a.peak() <= builds + cost.scratch + tolerance(cost.ram),
+        "peak {} past builds {builds} + scratch {}",
+        a.peak(),
+        cost.scratch
+    );
+
+    // An allowance just below that peak: refused at the staged runs mid-delta, never passed.
+    let tight = Allowance::new(ops + staged - 1);
+    let e = s.apply_chain([Ok(input)], "h".into(), rich, &tight).unwrap_err();
+    assert!(
+        matches!(&e, LoadError::Allowance(x) if x.what == "the staged runs"),
+        "{e}"
+    );
+    assert!(tight.peak() <= tight.limit());
+}
+
 #[test]
 fn an_allowance_stops_a_chain_mid_decode() {
     let v1 = names(0..10);

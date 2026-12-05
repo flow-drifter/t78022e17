@@ -960,9 +960,14 @@ impl IpShard {
                 })
                 .max();
             max_rich = max_rich.max(m);
-            st.apply(&d.ops, h.seq, h.prev_checksum, h.new_checksum, base)?;
+            // Charged at each new height mid-delta: its deletes can split the runs its upserts
+            // then merge.
+            st.apply(&d.ops, h.seq, h.prev_checksum, h.new_checksum, base, |bytes| {
+                staged
+                    .grow_to(to_u64(bytes), "the staged runs")
+                    .map_err(LoadError::from)
+            })?;
             seq = h.seq;
-            staged.grow_to(to_u64(st.staged_bytes()), "the staged runs")?;
         }
         let build = allowance.hold(to_u64(st.finish_bytes()), "the range table rebuild")?;
         let (o, c) = st.finish()?;

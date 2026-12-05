@@ -880,19 +880,32 @@ impl<'a, A: Addr> RangeStage<'a, A> {
     }
 
     /// Stages one IP delta: its deletes (each run's value read from the current state), then its
-    /// upserts. `prev` / `expect` are the header's checksums.
-    pub fn apply(
+    /// upserts. `prev` / `expect` are the header's checksums. `charge` is given the staged bytes
+    /// ([`RangeStage::staged_bytes`]) each time an op leaves the intervals at a new height for
+    /// this delta: the deletes can split the map into many intervals that the upserts then merge
+    /// into one, so the peak is mid-delta, not after it. An error from it stops the delta there.
+    pub fn apply<E: From<OverlayError>>(
         &mut self,
         ops: &[RangeOp],
         seq: u64,
         prev: SetChecksum,
         expect: SetChecksum,
         base: RangeBase<'_, A>,
-    ) -> Result<(), OverlayError> {
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.checksum != prev {
-            return Err(OverlayError::Chain { seq });
+            return Err(OverlayError::Chain { seq }.into());
         }
         let mut cs = self.checksum;
+        let mut high = self.staged.len();
+        let mut grew = |st: &Self| {
+            let n = st.staged.len();
+            if n > high {
+                high = n;
+                charge(st.staged_bytes())?;
+            }
+            Ok::<(), E>(())
+        };
         for op in ops {
             if let RangeOp::Delete { first, last } = *op {
                 let (f, l) = (A::from_u128(first), A::from_u128(last));
@@ -900,19 +913,21 @@ impl<'a, A: Addr> RangeStage<'a, A> {
                     cs = cs.minus(SetChecksum::ip_entry(self.v4, first, last, old.0));
                 }
                 self.paint(f, l, SLOT_TOMBSTONE);
+                grew(self)?;
             }
         }
         for op in ops {
             if let RangeOp::Upsert { first, last, value } = *op {
                 cs = cs.plus(SetChecksum::ip_entry(self.v4, first, last, value.0));
                 self.paint(A::from_u128(first), A::from_u128(last), value.0 & Value::DEFINED);
+                grew(self)?;
             }
         }
         if self.staged.len() > MAX_OVERLAY_ENTRIES {
-            return Err(OverlayError::TooLarge(MAX_OVERLAY_ENTRIES));
+            return Err(OverlayError::TooLarge(MAX_OVERLAY_ENTRIES).into());
         }
         if cs != expect {
-            return Err(OverlayError::Checksum { seq });
+            return Err(OverlayError::Checksum { seq }.into());
         }
         self.checksum = cs;
         Ok(())
@@ -950,7 +965,7 @@ pub fn apply_range_ops<A: Addr>(
     expect: SetChecksum,
 ) -> Result<(RangeOverlay<A>, SetChecksum), OverlayError> {
     let mut stage = RangeStage::new(st.overlay, st.v4, st.checksum);
-    stage.apply(ops, seq, prev, expect, st.base)?;
+    stage.apply(ops, seq, prev, expect, st.base, |_| Ok::<(), OverlayError>(()))?;
     stage.finish()
 }
 

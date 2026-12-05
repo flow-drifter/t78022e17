@@ -69,7 +69,7 @@ fuzz_target!(|data: &[u8]| {
         }
         let mut st = RangeStage::new(&prev, true, cs);
         let seq = seq as u64 + 1;
-        st.apply(&ops, seq, cs, want, &base)
+        st.apply(&ops, seq, cs, want, &base, |_| Ok::<(), picket_bundle::overlay::OverlayError>(()))
             .expect("the model's checksum");
         let (o, got) = st.finish().expect("within limits");
         assert_eq!(got, want);
