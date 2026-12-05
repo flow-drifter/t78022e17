@@ -46,8 +46,9 @@ use picket_rules::flags::Level;
 use picket_rules::matcher::{BundlePurpose, Outcome};
 use picket_rules::modifiers::{NameSemantics, QueryCtx};
 use picket_rules::order::{MatchOrder, sequence};
-use picket_rules::rewrite::{RewriteAnswer, RewriteCandidate, apply_rewrite_exceptions_by, merge_rewrites};
-use picket_rules::rule::RichRule;
+use picket_rules::rewrite::{
+    DnsRewrite, RewriteAnswer, RewriteCandidate, apply_rewrite_exceptions_by, merge_rewrites,
+};
 use picket_wire::QName;
 use smallvec::SmallVec;
 
@@ -57,7 +58,7 @@ use crate::ips::IpShardId;
 use crate::overrides::OverridesPart;
 use crate::page::PageReader;
 use crate::reader::{ColdProbe, ColdShard, HotShard, IpShard, LoadError, PatternsPart};
-use crate::rich::RichSegment;
+use crate::rich::{RichRuleRef, RichSegment};
 use crate::shard_dir::{ShardDir, ShardEntry};
 use crate::value::Value;
 
@@ -583,7 +584,7 @@ impl Source<'_> {
 
 #[derive(Clone, Copy)]
 struct RichCand<'a> {
-    rule: &'a RichRule,
+    rule: RichRuleRef<'a>,
     applying: Flags,
     src: Source<'a>,
     rank: u32,
@@ -649,21 +650,6 @@ fn important(f: Flags) -> bool {
     f.intersects(Flags(
         Flags::IMP_B_EXACT.0 | Flags::IMP_B_SUBS.0 | Flags::IMP_A_EXACT.0 | Flags::IMP_A_SUBS.0,
     ))
-}
-
-/// urlfilter's specifier count for a rich rule (attribution rank only, rules.md §4).
-fn specifiers(r: &RichRule) -> u32 {
-    let n = [
-        important(r.flags),
-        r.dnstype.is_some(),
-        r.ctag.is_some(),
-        r.client.is_some(),
-        !r.denyallow.is_empty() || !r.denyallow_entities.is_empty(),
-    ]
-    .iter()
-    .filter(|b| **b)
-    .count();
-    u32::try_from(n).unwrap_or(0)
 }
 
 fn rank(spec: u32, depth: usize) -> u32 {
@@ -1436,7 +1422,7 @@ impl Bundle {
         let text = std::str::from_utf8(text).unwrap_or("");
         for &ri in rich.set(set) {
             let Some(rule) = rich.rule(ri) else { continue };
-            let applying = rule.flags.applying(at_name);
+            let applying = rule.flags().applying(at_name);
             if applying.is_empty() || !rule.conditions_match(labels, text, ctx, sem) {
                 continue;
             }
@@ -1445,7 +1431,7 @@ impl Bundle {
                 rule,
                 applying,
                 src,
-                rank: rank(specifiers(rule), depth),
+                rank: rank(rule.specifiers(), depth),
             });
         }
     }
@@ -1597,7 +1583,7 @@ impl Bundle {
         // 1. Rewrites in urlfilter's matched-rule order, after `@@…$dnsrewrite` cancellations.
         let mut rws: SmallVec<[&RichCand<'_>; 4]> = SmallVec::new();
         for c in &g.rich {
-            if c.rule.dnsrewrite.is_some() && !rws.iter().any(|x| x.rule == c.rule) {
+            if c.rule.has_dnsrewrite() && !rws.iter().any(|x| x.rule == c.rule) {
                 rws.push(c);
             }
         }
@@ -1606,7 +1592,7 @@ impl Bundle {
             let orders: Vec<MatchOrder> = rws
                 .iter()
                 .map(|c| {
-                    c.rule.order.unwrap_or(MatchOrder {
+                    c.rule.order().unwrap_or(MatchOrder {
                         gram: None,
                         seq: u32::MAX,
                     })
@@ -1616,18 +1602,20 @@ impl Bundle {
                 .into_iter()
                 .filter_map(|k| rws.get(k).copied())
                 .collect();
-            let cands: Vec<RewriteCandidate<'_>> = seq
+            let decoded: Vec<(DnsRewrite, Flags)> = seq
                 .iter()
-                .filter_map(|c| {
-                    Some(RewriteCandidate {
-                        rewrite: c.rule.dnsrewrite.as_ref()?,
-                        important: important(c.rule.flags),
-                        exception: c.rule.flags.intersects(Flags::ALL_ALLOW),
-                    })
+                .filter_map(|c| Some((c.rule.dnsrewrite()?, c.rule.flags())))
+                .collect();
+            let cands: Vec<RewriteCandidate<'_>> = decoded
+                .iter()
+                .map(|(rewrite, flags)| RewriteCandidate {
+                    rewrite,
+                    important: important(*flags),
+                    exception: flags.intersects(Flags::ALL_ALLOW),
                 })
                 .collect();
             let (left, _) = apply_rewrite_exceptions_by(&cands);
-            let left_rw: Vec<&picket_rules::rewrite::DnsRewrite> = left
+            let left_rw: Vec<&DnsRewrite> = left
                 .iter()
                 .filter_map(|&i| cands.get(i).map(|c| c.rewrite))
                 .collect();
@@ -1650,7 +1638,7 @@ impl Bundle {
         // 2. The top level among matches other than rewrites and mappings.
         let mut top: Option<(Level, u32, Source<'_>)> = g.top_plain();
         for c in &g.rich {
-            if c.rule.dnsrewrite.is_some() || c.rule.hosts_ip.is_some() {
+            if c.rule.has_dnsrewrite() || c.rule.has_hosts_ip() {
                 continue;
             }
             let Some(l) = c.applying.top_level() else { continue };
@@ -1678,7 +1666,7 @@ impl Bundle {
         let mut ips: Vec<IpAddr> = Vec::new();
         let mut reason = None;
         for c in &g.rich {
-            if let Some(ip) = c.rule.hosts_ip {
+            if let Some(ip) = c.rule.hosts_ip() {
                 ips.push(ip);
                 if reason.is_none() {
                     reason = Some(c.src.reason(Some(Level::Block)));

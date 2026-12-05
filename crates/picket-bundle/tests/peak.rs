@@ -211,18 +211,28 @@ fn rich_nested_lists_are_bounded_and_counted() {
         seg.memory_usage()
     );
     drop(seg);
-    // (b) A `$denyallow` list of one-letter names whose parsed form passes the memory cap (a
-    // 24-byte name plus its allocation each): refused while parsing, its peak near the cap.
+    // (b) A `$denyallow` list of one-letter names: flat arena storage keeps 2M entries to ~4 MiB
+    // instead of blowing past MAX_RICH_MEMORY, and a tighter budget stops it mid-parse near the
+    // limit.
     let n = MAX_RICH_MEMORY / 48;
     let doc = one_rule(&format!("\"denyallow\":{}", list("\"a\"", n)));
-    let (r, used) = peak(|| RichSegment::from_bytes(&doc));
+    let limit = 2 * 1024 * 1024;
+    let (r, used) = peak(|| RichSegment::from_bytes_within(&doc, limit));
     assert!(matches!(r, Err(RichError::Limits)), "{r:?}");
     assert!(
-        used < (MAX_RICH_MEMORY as isize) * 3 / 2,
-        "denyallow peaked at {} MiB",
-        used / MIB
+        used < (limit as isize) * 3 / 2,
+        "denyallow peaked at {} KiB under {} KiB limit",
+        used / 1024,
+        limit / 1024
     );
-    // … and a smaller one loads, reported as what it holds.
+    // … and under the default budget it loads compactly, reported as what it holds.
+    let (seg, h) = held(|| RichSegment::from_bytes(&doc).unwrap());
+    assert!(
+        close(seg.memory_usage(), &h),
+        "denyallow (2M): reported {}, held {h:?}",
+        seg.memory_usage()
+    );
+    drop(seg);
     let doc = one_rule(&format!("\"denyallow\":{}", list("\"a\"", 100_000)));
     let (seg, h) = held(|| RichSegment::from_bytes(&doc).unwrap());
     assert!(

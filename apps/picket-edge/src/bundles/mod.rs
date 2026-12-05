@@ -107,7 +107,7 @@ use picket_bundle::head::{Head, IpShardRef, PATTERNS, RICH, ShardRef};
 use picket_bundle::matcher::{Bundle, Cold, ColdPart};
 use picket_bundle::overrides::OverridesPart;
 use picket_bundle::reader::{ColdShard, HotShard, IpShard};
-use picket_bundle::rich::RichSegment;
+use picket_bundle::rich::{EntityCache, RichSegment};
 use picket_bundle::verdict::VerdictSet;
 
 use crate::dns::filter::ActiveBundles;
@@ -287,6 +287,7 @@ pub struct BundleManager {
     record: Mutex<Record>,
     heads: Mutex<HeadCache>,
     rich: Mutex<HashMap<String, Weak<RichSegment>>>,
+    entities: Arc<EntityCache>,
     verified: Mutex<HashSet<String>>,
     progress: ArcSwap<Progress>,
     sets: ArcSwap<HashMap<String, Arc<verdicts::ActiveSet>>>,
@@ -937,6 +938,7 @@ impl BundleManager {
             record: Mutex::new(Record::default()),
             heads: Mutex::new(HeadCache::default()),
             rich: Mutex::new(HashMap::new()),
+            entities: Arc::new(EntityCache::new()),
             verified: Mutex::new(HashSet::new()),
             progress: ArcSwap::from_pointee(Progress::default()),
             sets: ArcSwap::from_pointee(HashMap::new()),
@@ -1154,6 +1156,10 @@ impl BundleManager {
         let mut g = self.rich.lock().unwrap_or_else(|p| p.into_inner());
         g.retain(|_, w| w.strong_count() > 0);
         g.insert(id.to_owned(), Arc::downgrade(r));
+    }
+
+    pub(crate) fn entity_cache(&self) -> Arc<EntityCache> {
+        Arc::clone(&self.entities)
     }
 
     pub(crate) fn page_verified(&self, id: &str) -> bool {

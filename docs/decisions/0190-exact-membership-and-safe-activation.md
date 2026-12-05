@@ -20,7 +20,7 @@ a92d0bd, results.
 | Cold pages | Front coding with restarts every 16 rows and no row cap used 11.92 B/key and averaged 13.5 row comparisons for both hits and misses. The capped prototype used 20.51 B/key. The hashfull control used 69 B/key. [Page measurements](../../tools/plan153/pages.md) |
 | SQLite cold shards | Reject the extra dependency and per-database cache. At scale13 the local lookup p99 was 24.6 µs against 1.8 µs for the page primitive. SQLite control, components.csv in evidence.zip |
 | Delta encoding | Choose gzip binary with front-coded keys. The prototype found plain binary larger on the wire than JSON on real keys. At the replay-ready boundary front coding matched plain binary's peak memory and used 51.0% and 42.8% less than JSON in the two cases. The earlier 81–88% saving measured cumulative allocation. [Prototype](../../tools/plan153/deltas.md), [decoder gate and live trials](../../tools/plan153/delta-replay-gate.md) |
-| IP and rich data | Switch IP range deltas to gzip binary codec 2 (`PKTD\x02\x03`, `FORMAT` 5 → 6), replacing JSON lines so key, verdict and IP deltas share one bounded binary framing with fixed-width little-endian addresses and one op-table allocation. Keep `rich.json` for now and track in-memory `RichRule` / entity-trie overhead in #67 before reconsidering a binary wire format. [Range control](../../tools/plan153/delta-replay-gate.md), [plan §7](../plans/153-activation-plan.md) |
+| IP and rich data | Switch IP range deltas to gzip binary codec 2 (`PKTD\x02\x03`, `FORMAT` 5 → 6), replacing JSON lines so key, verdict and IP deltas share one bounded binary framing with fixed-width little-endian addresses and one op-table allocation. Keep `rich.json` (`format: 1`) and reject a binary `rich` wire format (#67): flat-arena `RichSegment` storage, compact 12 B/node lookup-only `PublicSuffixList` tries, streaming parse with `scratch` peak hints, and cross-update `EntityCache` bring charged RAM from `4.66–6.05×` JSON (`5.39×` on 1 rule / 92 B) down to `0.35–0.70×` JSON, cold parse peaks from `1.33–12.97 MB` down to `0.09–1.48 MB` (`0.61–0.88×` JSON), and parse CPU (drop outside timer) to `0.36–0.91 ms` without entities (`0.2–2.6%` of realistic HaGeZi activation CPU) and `0.53–1.17 ms` warm with 8 PSL entities (`0.4–3.5%`; `9.46–10.08 ms` cold on first boot). [Range control](../../tools/plan153/delta-replay-gate.md), [plan §7](../plans/153-activation-plan.md) |
 | FST validation | Keep the current validator. The local node-once control used 490 MiB and 40.9 s against 137 MiB and 5.2 s for the current validator. components.csv in evidence.zip |
 | Base replacement | Keep incremental overlays; whole-base replacement and partitions stay pending churn/write measurement (#29). [Plan §6.2 and §7](../plans/153-activation-plan.md) |
 
@@ -110,5 +110,11 @@ mid-revert, response-stage CNAME chains, and client/ctag contexts. Its degraded 
 queries whose profile lists a split bundle, including union-mode and transitional-runtime coverage.
 
 The delta-only live trial does not settle every item in [§7](../plans/153-activation-plan.md).
-The remaining follow-ups are tracked in #29, #67 (rich-rule in-memory RAM and parse CPU on
-modifier-heavy bundles) and #68 (intermediate IP range-merge scratch peak accounting).
+#67 is settled without changing the `rich.json` wire format (`FORMAT` stays 6): flat-arena
+`RichSegment` storage and lookup-only packed `PublicSuffixList` tries keep charged RAM at
+`0.35–0.70×` JSON (well under the `2×` limit) and parse peaks at `0.61–0.88×` JSON (covered by
+`rich_cost` and `overrides_entry` `scratch` hints), while `EntityCache` keeps warm entity-heavy
+updates at `0.53–1.17 ms` parse CPU (`0.4–3.5%` of realistic activation CPU; paired A/B live
+activations show the remaining `+2.45–4.42 ms` delta on 2.4 MB entity files is mostly blob
+transfer, hashing and disk I/O rather than JSON decoding). The remaining follow-ups are tracked in
+#29 and #68 (intermediate IP range-merge scratch peak accounting).

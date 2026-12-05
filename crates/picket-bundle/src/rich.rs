@@ -11,9 +11,16 @@
 //! A key, IP run or pattern with `HAS_RICH` carries a `rich_idx` naming one set. Each
 //! `$dnsrewrite` rule carries `order`, urlfilter's matched-rule order, which orders a query's
 //! rewrites ([`picket_rules::order::sequence`]). `$denyallow` entities are written once, in
-//! `entities`; rules reference them by prefix and the reader links them ([`EntityTable::link`]).
-//! A rule whose entity isn't in the table stays unexpanded: a block or rewrite naming it applies
-//! to nothing (fail safe), and the reader counts it ([`RichSegment::unlinked`]).
+//! `entities`; rules reference them by prefix and the reader links them into compact flat lookup
+//! tries. A rule whose entity isn't in the table stays unexpanded: a block or rewrite naming it
+//! applies to nothing (fail safe), and the reader counts it ([`RichSegment::unlinked`]).
+//!
+//! **In-memory layout (#67):** a loaded [`RichSegment`] stores all rules in one flat byte arena
+//! (`rule_data` + `rule_offsets`), all sets in a flat CSR array (`set_ends` + `set_elems`), and
+//! only the distinct [`PublicSuffixList`] lookup tries referenced by at least one rule. Evaluation
+//! ([`RichRuleRef::conditions_match`]) reads directly from the byte arena without heap
+//! allocations. Across `rich.json` updates, an optional [`EntityCache`] reuses live entity tries
+//! (and skips re-parsing unchanged `"entities"` sections) via weak references.
 //!
 //! **Indices are stable** (bundles.md §6 "Each active part reads rich rules from the `rich.json` of
 //! its own head"; edge.md §13; review round 1, B6). A head moves the parts it leaves unchanged to
@@ -30,36 +37,48 @@
 //!
 //! **Limits** (README §2 "Bounded", "Untrusted input"; edge.md §17; B8; review round 2, CR1):
 //! the reader parses under a memory budget ([`MAX_RICH_MEMORY`]) that every allocation of the
-//! parsed segment is charged to as it is made, however deeply nested: each rule's `$denyallow`
-//! names, entities, `$client` and `$ctag` lists, `unless` suppressors and rewrite values, every
-//! array's growth, every string's buffer, each as the allocator takes it ([`crate::charge`]). It
-//! also counts rules, sets, set elements, entities and each entity's suffix rules while parsing,
-//! and an entity's lookup trie is charged at an upper bound before it is built, then at what it
-//! holds. So a file of millions of tiny items is refused once the budget or a count is spent,
-//! before it costs more, and [`RichSegment::memory_usage`] reports the memory the parsed segment
-//! really holds, not the JSON's length. The writer refuses to write a segment the reader would
-//! refuse ([`RichBuilder::to_bytes`] parses its output as the reader does).
+//! parsed segment and its transient parse scratch is charged to as it is made. It also counts
+//! rules, sets, set elements, entities and each entity's suffix rules while parsing. So a file of
+//! millions of tiny items is refused once the budget or a count is spent, before it costs more,
+//! and [`RichSegment::memory_usage`] reports the memory the parsed segment really holds, not the
+//! JSON's length. The writer refuses to write a segment the reader would refuse
+//! ([`RichBuilder::to_bytes`] parses its output as the reader does).
+
+mod codec;
+mod parse;
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::net::IpAddr;
+use std::sync::Arc;
 
-use picket_rules::entity::{EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, MAX_EXPANSION_RULES};
-use picket_rules::mem::{alloc_bytes, vec_bytes};
-use picket_rules::psl::SuffixRule;
+use picket_rules::Flags;
+use picket_rules::entity::{EntityTable, list_memory_usage};
+use picket_rules::mem::{string_bytes, vec_bytes};
+use picket_rules::modifiers::{NameSemantics, QueryCtx};
+use picket_rules::order::MatchOrder;
+use picket_rules::psl::PublicSuffixList;
+use picket_rules::rewrite::DnsRewrite;
 use picket_rules::rule::RichRule;
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use smallvec::SmallVec;
+
+use self::codec::{
+    BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,
+    BIT_HOSTS_V6, BIT_UNEXPANDED_OWN, BIT_UNEXPANDED_UNLESS, EntitySlot, conditions_match, decode_rich_rule,
+    for_each_entity_prefix, read_dnsrewrite, read_header, read_hosts_ip, read_order, rules_eq,
+};
+pub use self::parse::EntityCache;
+use crate::charge::LIMITS;
 
 const FORMAT: u32 = 1;
-use crate::charge::{Budget, Charge, LIMITS};
 
 /// Largest `rich.json` the reader accepts.
 pub const MAX_RICH_BYTES: usize = 64 * 1024 * 1024;
 /// Most memory a parsed `rich.json` may hold: 96 MiB, a quarter of the default
-/// `bundle_budget_mib` (edge.md §17), room for [`MAX_RULES`] typical rules (~0.4 KiB each with
-/// their sets) and the entity table. Policy bound (owner to confirm).
+/// `bundle_budget_mib` (edge.md §17). Policy bound (owner to confirm).
 pub const MAX_RICH_MEMORY: usize = 96 * 1024 * 1024;
-/// Most rules: 128 Ki, about 50 MiB parsed (a rule is ~384 bytes plus its strings). bundles.md §2
-/// warns from 10k host-IP mappings. Policy bound (owner to confirm).
+/// Most rules: 128 Ki. bundles.md §2 warns from 10k host-IP mappings. Policy bound (owner to confirm).
 pub const MAX_RULES: usize = 128 * 1024;
 /// Most sets.
 pub const MAX_SETS: usize = 256 * 1024;
@@ -69,10 +88,6 @@ pub const MAX_SET_LEN: usize = 65_536;
 pub const MAX_SET_ELEMENTS: usize = 1024 * 1024;
 /// Longest suffix rule an entity may carry: a name of at most 253 bytes with its `*.` or `!`.
 pub const MAX_SUFFIX_RULE: usize = 256;
-/// What one label of a suffix rule can cost in an entity's lookup trie, at most: its node (with
-/// the node array's spare capacity), its slot in its parent's child map (a map of one child takes
-/// a 160-byte table) and its own buffer past 24 bytes, which is charged by length on top.
-const TRIE_LABEL_BYTES: usize = 320;
 
 /// Why a `rich.json` is refused.
 #[derive(Debug, thiserror::Error)]
@@ -107,349 +122,6 @@ struct RichFileOut<'a> {
     sets: &'a [Vec<u32>],
 }
 
-/// A parsed `rich.json`, before its indices are checked and its rules linked.
-struct Parsed {
-    format: u32,
-    entities: EntityTable,
-    rules: Vec<RichRule>,
-    sets: Vec<Vec<u32>>,
-    /// Bytes the parsed structures hold (what the budget was charged).
-    memory: usize,
-    /// Of `memory`, the bytes of the entity table's entries ([`entity_entry_bytes`]).
-    table_memory: usize,
-}
-
-/// What one entity table entry holds: the expansion (its `Arc`, suffix rules and trie), its prefix
-/// twice (the expansion's and the table's key) and its share of the table's node.
-fn entity_entry_bytes(e: &EntityExpansion) -> usize {
-    e.memory_usage()
-        .saturating_add(alloc_bytes(e.prefix.len()).saturating_mul(2))
-        .saturating_add(std::mem::size_of::<(String, EntityExpansion)>())
-        .saturating_add(16)
-}
-
-/// Parses a `rich.json` under the budget (see the module docs).
-fn parse(data: &[u8], limit: usize) -> Result<Parsed, RichError> {
-    if data.len() > MAX_RICH_BYTES {
-        return Err(RichError::TooLarge);
-    }
-    let budget = Budget::new(limit.min(MAX_RICH_MEMORY));
-    let mut de = serde_json::Deserializer::from_slice(data);
-    let table = std::cell::Cell::new(0usize);
-    let (format, entities, rules, sets) = FileSeed(&budget, &table).deserialize(&mut de)?;
-    de.end()?;
-    Ok(Parsed {
-        format,
-        entities,
-        rules,
-        sets,
-        memory: budget.used(),
-        table_memory: table.get(),
-    })
-}
-
-fn limits<E: de::Error>() -> E {
-    E::custom(LIMITS)
-}
-
-/// Pushes onto a vector, charging the growth of its buffer as it happens.
-fn push_charged<T, E: de::Error>(v: &mut Vec<T>, x: T, b: &Budget) -> Result<(), E> {
-    let before = vec_bytes::<T>(v.capacity());
-    v.push(x);
-    b.charge(vec_bytes::<T>(v.capacity()).saturating_sub(before))
-}
-
-/// Shrinks a vector to fit, giving back its spare capacity.
-fn shrink_charged<T>(v: &mut Vec<T>, b: &Budget) {
-    let before = vec_bytes::<T>(v.capacity());
-    v.shrink_to_fit();
-    b.refund(before.saturating_sub(vec_bytes::<T>(v.capacity())));
-}
-
-#[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "lowercase")]
-enum FileField {
-    Format,
-    Entities,
-    Rules,
-    Sets,
-    #[serde(other)]
-    Other,
-}
-
-/// The whole file: `{format, entities, rules, sets}` (unknown fields ignored); the cell gets the
-/// entity table's share of the budget.
-struct FileSeed<'b>(&'b Budget, &'b std::cell::Cell<usize>);
-
-type FileParts = (u32, EntityTable, Vec<RichRule>, Vec<Vec<u32>>);
-
-impl<'de> DeserializeSeed<'de> for FileSeed<'_> {
-    type Value = FileParts;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<FileParts, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for FileSeed<'_> {
-    type Value = FileParts;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a rich.json object")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FileParts, A::Error> {
-        let b = self.0;
-        let (mut format, mut entities, mut rules, mut sets) = (None, None, None, None);
-        while let Some(k) = map.next_key::<FileField>()? {
-            match k {
-                FileField::Format if format.is_none() => format = Some(map.next_value::<u32>()?),
-                FileField::Entities if entities.is_none() => {
-                    entities = Some(map.next_value_seed(EntitiesSeed(b, self.1))?)
-                }
-                FileField::Rules if rules.is_none() => rules = Some(map.next_value_seed(RulesSeed(b))?),
-                FileField::Sets if sets.is_none() => sets = Some(map.next_value_seed(SetsSeed(b))?),
-                FileField::Other => {
-                    map.next_value::<de::IgnoredAny>()?;
-                }
-                _ => return Err(de::Error::custom("rich.json repeats a field")),
-            }
-        }
-        let format = format.ok_or_else(|| de::Error::missing_field("format"))?;
-        Ok((
-            format,
-            entities.unwrap_or_default(),
-            rules.unwrap_or_default(),
-            sets.unwrap_or_default(),
-        ))
-    }
-}
-
-/// `rules`: at most [`MAX_RULES`], each charged as it is parsed.
-struct RulesSeed<'b>(&'b Budget);
-
-impl<'de> DeserializeSeed<'de> for RulesSeed<'_> {
-    type Value = Vec<RichRule>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Vec<RichRule>, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for RulesSeed<'_> {
-    type Value = Vec<RichRule>;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a list of rules")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<RichRule>, A::Error> {
-        let b = self.0;
-        let mut out: Vec<RichRule> = Vec::new();
-        while let Some(r) = seq.next_element_seed(Charge::<RichRule>::new(b))? {
-            if out.len() >= MAX_RULES {
-                return Err(limits());
-            }
-            push_charged(&mut out, r, b)?;
-        }
-        shrink_charged(&mut out, b);
-        Ok(out)
-    }
-}
-
-/// `sets`: at most [`MAX_SETS`], [`MAX_SET_LEN`] each and [`MAX_SET_ELEMENTS`] in all.
-struct SetsSeed<'b>(&'b Budget);
-
-impl<'de> DeserializeSeed<'de> for SetsSeed<'_> {
-    type Value = Vec<Vec<u32>>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Vec<Vec<u32>>, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SetsSeed<'_> {
-    type Value = Vec<Vec<u32>>;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a list of sets")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Vec<u32>>, A::Error> {
-        let b = self.0;
-        let mut left = MAX_SET_ELEMENTS;
-        let mut out: Vec<Vec<u32>> = Vec::new();
-        while let Some(s) = seq.next_element_seed(SetSeed {
-            left: &mut left,
-            budget: b,
-        })? {
-            if out.len() >= MAX_SETS {
-                return Err(limits());
-            }
-            push_charged(&mut out, s, b)?;
-        }
-        shrink_charged(&mut out, b);
-        Ok(out)
-    }
-}
-
-/// One set of rule indices.
-struct SetSeed<'a, 'b> {
-    left: &'a mut usize,
-    budget: &'b Budget,
-}
-
-impl<'de> DeserializeSeed<'de> for SetSeed<'_, '_> {
-    type Value = Vec<u32>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Vec<u32>, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SetSeed<'_, '_> {
-    type Value = Vec<u32>;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a set of rule indices")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u32>, A::Error> {
-        let mut out: Vec<u32> = Vec::new();
-        while let Some(x) = seq.next_element::<u32>()? {
-            if out.len() >= MAX_SET_LEN || *self.left == 0 {
-                return Err(limits());
-            }
-            *self.left = self.left.saturating_sub(1);
-            push_charged(&mut out, x, self.budget)?;
-        }
-        shrink_charged(&mut out, self.budget);
-        Ok(out)
-    }
-}
-
-/// `entities`: at most [`MAX_ENTITIES_PER_BUNDLE`] of at most [`MAX_EXPANSION_RULES`] suffix rules
-/// each, distinct prefixes, counted while parsing (review round 2, CR1: the whole table used to be
-/// parsed before its caps were checked). The cell gets what the entries hold.
-struct EntitiesSeed<'b>(&'b Budget, &'b std::cell::Cell<usize>);
-
-impl<'de> DeserializeSeed<'de> for EntitiesSeed<'_> {
-    type Value = EntityTable;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<EntityTable, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for EntitiesSeed<'_> {
-    type Value = EntityTable;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a list of entities")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<EntityTable, A::Error> {
-        let b = self.0;
-        let mut table = EntityTable::default();
-        loop {
-            let start = b.used();
-            let Some((prefix, rules)) = seq.next_element_seed(EntitySeed(b))? else {
-                break;
-            };
-            if table.len() >= MAX_ENTITIES_PER_BUNDLE {
-                return Err(de::Error::custom(format!(
-                    "more than {MAX_ENTITIES_PER_BUNDLE} entities"
-                )));
-            }
-            if table.get(&prefix).is_some() {
-                return Err(de::Error::custom(format!("entity {prefix:?} listed twice")));
-            }
-            // The trie, at most TRIE_LABEL_BYTES and its text per label, before it is built ...
-            let trie = rules.iter().fold(0usize, |a, r| {
-                r.rule.split('.').fold(a, |a, l| {
-                    a.saturating_add(TRIE_LABEL_BYTES).saturating_add(l.len())
-                })
-            });
-            b.charge::<A::Error>(trie)?;
-            let e = EntityExpansion::from_parts(prefix.clone(), rules);
-            // ... then what the entry holds.
-            let held = entity_entry_bytes(&e);
-            b.refund(b.used().saturating_sub(start));
-            b.charge::<A::Error>(held)?;
-            self.1.set(self.1.get().saturating_add(held));
-            table.insert(&e);
-        }
-        Ok(table)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "lowercase")]
-enum EntityField {
-    Prefix,
-    Rules,
-    #[serde(other)]
-    Other,
-}
-
-/// One stored entity: `{prefix, rules}`.
-struct EntitySeed<'b>(&'b Budget);
-
-impl<'de> DeserializeSeed<'de> for EntitySeed<'_> {
-    type Value = (String, Vec<SuffixRule>);
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for EntitySeed<'_> {
-    type Value = (String, Vec<SuffixRule>);
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an entity")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let b = self.0;
-        let (mut prefix, mut rules) = (None, None);
-        while let Some(k) = map.next_key::<EntityField>()? {
-            match k {
-                EntityField::Prefix if prefix.is_none() => {
-                    prefix = Some(map.next_value_seed(Charge::<String>::new(b))?)
-                }
-                EntityField::Rules if rules.is_none() => {
-                    rules = Some(map.next_value_seed(SuffixRulesSeed(b))?)
-                }
-                EntityField::Other => {
-                    map.next_value::<de::IgnoredAny>()?;
-                }
-                _ => return Err(de::Error::custom("an entity repeats a field")),
-            }
-        }
-        let prefix = prefix.ok_or_else(|| de::Error::missing_field("prefix"))?;
-        let rules = rules.ok_or_else(|| de::Error::missing_field("rules"))?;
-        Ok((prefix, rules))
-    }
-}
-
-/// An entity's suffix rules: at most [`MAX_EXPANSION_RULES`], each at most [`MAX_SUFFIX_RULE`]
-/// bytes.
-struct SuffixRulesSeed<'b>(&'b Budget);
-
-impl<'de> DeserializeSeed<'de> for SuffixRulesSeed<'_> {
-    type Value = Vec<SuffixRule>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Vec<SuffixRule>, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SuffixRulesSeed<'_> {
-    type Value = Vec<SuffixRule>;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a list of suffix rules")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<SuffixRule>, A::Error> {
-        let b = self.0;
-        let mut out: Vec<SuffixRule> = Vec::new();
-        while let Some(r) = seq.next_element_seed(Charge::<SuffixRule>::new(b))? {
-            if out.len() >= MAX_EXPANSION_RULES {
-                return Err(de::Error::custom(format!(
-                    "an entity carries more than {MAX_EXPANSION_RULES} suffix rules"
-                )));
-            }
-            if r.rule.is_empty() || r.rule.len() > MAX_SUFFIX_RULE {
-                return Err(de::Error::custom("a suffix rule is empty or too long"));
-            }
-            push_charged(&mut out, r, b)?;
-        }
-        shrink_charged(&mut out, b);
-        Ok(out)
-    }
-}
-
 /// Builds a `rich.json`: interns rules and sets so each is written once, keeping every index it
 /// was seeded with (see the module docs).
 #[derive(Default)]
@@ -476,30 +148,41 @@ impl RichBuilder {
     /// and runs the build doesn't touch stays valid against the new segment. Empty slots (from
     /// [`RichBuilder::retain_sets`]) are reused before the arrays grow.
     pub fn from_previous(data: &[u8]) -> Result<RichBuilder, RichError> {
-        let (seg, entities) = RichSegment::load(data, MAX_RICH_MEMORY)?;
+        let out = parse::load(data, MAX_RICH_MEMORY, None, true)?;
+        let entities = out.table.unwrap_or_default();
+        let seg = out.segment;
         let mut b = RichBuilder {
             entities,
             ..RichBuilder::default()
         };
         // A reclaimed rule slot is an empty rule no set names (an empty rule a set does name keeps
         // its slot, so reuse can't change that set).
-        let named: BTreeSet<u32> = seg.sets.iter().flatten().copied().collect();
+        let mut named: BTreeSet<u32> = BTreeSet::new();
+        for s_idx in 0..seg.set_count() {
+            let s_u32 = u32::try_from(s_idx).unwrap_or(u32::MAX);
+            named.extend(seg.set(s_u32).iter().copied());
+        }
         // Linked rules, so a rule the compiler interns again (entities expanded) compares equal.
-        for (i, r) in seg.rules.into_iter().enumerate() {
-            let i = u32::try_from(i).unwrap_or(u32::MAX);
-            if r == RichRule::default() && !named.contains(&i) {
-                b.free_rules.insert(i);
+        for i in 0..seg.rule_count() {
+            let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            let r = seg
+                .rule(idx)
+                .and_then(|rr| rr.to_rich_rule_with_table(&b.entities))
+                .unwrap_or_default();
+            if r == RichRule::default() && !named.contains(&idx) {
+                b.free_rules.insert(idx);
             } else {
-                b.rule_index.entry(r.clone()).or_insert(i);
+                b.rule_index.entry(r.clone()).or_insert(idx);
             }
             b.rules.push(r);
         }
-        for (i, s) in seg.sets.into_iter().enumerate() {
-            let i = u32::try_from(i).unwrap_or(u32::MAX);
+        for i in 0..seg.set_count() {
+            let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            let s = seg.set(idx).to_vec();
             if s.is_empty() {
-                b.free_sets.insert(i);
+                b.free_sets.insert(idx);
             } else {
-                b.set_index.entry(s.clone()).or_insert(i);
+                b.set_index.entry(s.clone()).or_insert(idx);
             }
             b.sets.push(s);
         }
@@ -633,16 +316,164 @@ impl RichBuilder {
         }
         // Parsed as the reader parses it, under the same budget, so a segment whose parsed form
         // the edge would refuse is never written (review round 2, CR1).
-        parse(&b, MAX_RICH_MEMORY)?;
+        let _ = parse::load(&b, MAX_RICH_MEMORY, None, false)?;
         Ok(b)
     }
 }
 
-/// A loaded `rich.json`.
+/// A borrowed view of one rule inside a [`RichSegment`]'s flat byte arena.
+#[derive(Clone, Copy)]
+pub struct RichRuleRef<'a> {
+    bytes: &'a [u8],
+    entities: &'a [EntitySlot],
+}
+
+impl<'a> RichRuleRef<'a> {
+    /// Level bits (`_EXACT`/`_SUBS`).
+    pub fn flags(self) -> Flags {
+        read_header(self.bytes).0
+    }
+
+    fn present(self) -> u16 {
+        read_header(self.bytes).1
+    }
+
+    pub fn has_dnstype(self) -> bool {
+        self.present() & BIT_DNSTYPE != 0
+    }
+
+    pub fn has_ctag(self) -> bool {
+        self.present() & BIT_CTAG != 0
+    }
+
+    pub fn has_client(self) -> bool {
+        self.present() & BIT_CLIENT != 0
+    }
+
+    pub fn has_denyallow(self) -> bool {
+        self.present() & (BIT_DENYALLOW | BIT_ENTITIES) != 0
+    }
+
+    pub fn has_dnsrewrite(self) -> bool {
+        self.present() & BIT_DNSREWRITE != 0
+    }
+
+    pub fn has_hosts_ip(self) -> bool {
+        self.present() & (BIT_HOSTS_V4 | BIT_HOSTS_V6) != 0
+    }
+
+    /// True when the rule (or any `$badfilter` suppressor) names an entity not in the segment's
+    /// entity table.
+    pub fn has_unexpanded_entity(self) -> bool {
+        self.present() & (BIT_UNEXPANDED_OWN | BIT_UNEXPANDED_UNLESS) != 0
+    }
+
+    /// True for an allow-kind rich rule: an allow level, no block level and no answer
+    /// (`overrides.bin` invariant).
+    pub fn is_allow_rule(self) -> bool {
+        let f = self.flags();
+        f.intersects(Flags::ALL_ALLOW)
+            && !f.intersects(Flags::ALL_BLOCK)
+            && !self.has_dnsrewrite()
+            && !self.has_hosts_ip()
+    }
+
+    /// urlfilter's specifier count (attribution rank only, rules.md §4).
+    pub fn specifiers(self) -> u32 {
+        let f = self.flags();
+        let p = self.present();
+        let imp = f.intersects(Flags(
+            Flags::IMP_B_EXACT.0 | Flags::IMP_B_SUBS.0 | Flags::IMP_A_EXACT.0 | Flags::IMP_A_SUBS.0,
+        ));
+        u32::from(imp)
+            .saturating_add(u32::from(p & BIT_DNSTYPE != 0))
+            .saturating_add(u32::from(p & BIT_CTAG != 0))
+            .saturating_add(u32::from(p & BIT_CLIENT != 0))
+            .saturating_add(u32::from(p & (BIT_DENYALLOW | BIT_ENTITIES) != 0))
+    }
+
+    /// A host mapping's address, if present.
+    pub fn hosts_ip(self) -> Option<IpAddr> {
+        read_hosts_ip(self.bytes, self.present())
+    }
+
+    /// urlfilter's filing order of a `$dnsrewrite` rule, if present.
+    pub fn order(self) -> Option<MatchOrder> {
+        read_order(self.bytes, self.present())
+    }
+
+    /// The `$dnsrewrite` payload, decoded on demand when a rewrite matches.
+    pub fn dnsrewrite(self) -> Option<DnsRewrite> {
+        read_dnsrewrite(self.bytes, self.present())
+    }
+
+    /// Zero-allocation condition evaluation against one DNS query.
+    pub fn conditions_match(
+        self,
+        labels: &[&[u8]],
+        text: &str,
+        ctx: &QueryCtx<'_>,
+        sem: NameSemantics,
+    ) -> bool {
+        conditions_match(self.bytes, self.entities, labels, text, ctx, sem)
+    }
+
+    /// Visits every `$denyallow` entity prefix named by this rule or its `unless` suppressors.
+    pub fn for_each_entity_prefix(self, f: impl FnMut(&'a str)) {
+        for_each_entity_prefix(self.bytes, self.entities, f);
+    }
+
+    /// Materialises an owned [`RichRule`] (tests, attribution and `RichBuilder::from_previous`).
+    pub fn to_rich_rule(self) -> RichRule {
+        decode_rich_rule(self.bytes, self.entities, None).unwrap_or_default()
+    }
+
+    fn to_rich_rule_with_table(self, table: &EntityTable) -> Option<RichRule> {
+        decode_rich_rule(self.bytes, self.entities, Some(table))
+    }
+}
+
+impl PartialEq for RichRuleRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self.bytes.as_ptr(), other.bytes.as_ptr())
+            && self.bytes.len() == other.bytes.len()
+            && std::ptr::eq(self.entities.as_ptr(), other.entities.as_ptr())
+            && self.entities.len() == other.entities.len()
+        {
+            return true;
+        }
+        rules_eq(self.bytes, self.entities, other.bytes, other.entities)
+    }
+}
+
+impl Eq for RichRuleRef<'_> {}
+
+impl PartialEq<RichRule> for RichRuleRef<'_> {
+    fn eq(&self, other: &RichRule) -> bool {
+        self.to_rich_rule() == *other
+    }
+}
+
+impl fmt::Debug for RichRuleRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.to_rich_rule().fmt(f)
+    }
+}
+
+/// A loaded `rich.json` stored in flat arenas.
 #[derive(Debug, Default)]
 pub struct RichSegment {
-    rules: Vec<RichRule>,
-    sets: Vec<Vec<u32>>,
+    rule_count: usize,
+    /// Byte end offset of rule `i` in `rule_data`, for `0..rule_count - 1` (rule 0 starts at 0;
+    /// the last rule ends at `rule_data.len()`). Empty for 0 or 1 rules.
+    rule_offsets: Vec<u32>,
+    rule_data: Vec<u8>,
+    set_count: usize,
+    /// Element end offset of set `i` in `set_elems`, for `0..set_count - 1` (set 0 starts at 0;
+    /// the last set ends at `set_elems.len()`). Empty for 0 or 1 sets.
+    set_ends: Vec<u32>,
+    set_elems: Vec<u32>,
+    entities: Vec<EntitySlot>,
     unlinked: usize,
     memory: usize,
 }
@@ -655,79 +486,105 @@ impl RichSegment {
 
     /// Parses, checks and links a `rich.json` (within the module docs' limits).
     pub fn from_bytes(data: &[u8]) -> Result<RichSegment, RichError> {
-        Self::load(data, MAX_RICH_MEMORY).map(|(seg, _)| seg)
+        parse::load(data, MAX_RICH_MEMORY, None, false).map(|o| o.segment)
     }
 
     /// [`RichSegment::from_bytes`] with its memory budget cut to `limit` bytes (#153 §5.3: what
     /// the step's allowance has left).
     pub fn from_bytes_within(data: &[u8], limit: usize) -> Result<RichSegment, RichError> {
-        Self::load(data, limit).map(|(seg, _)| seg)
+        parse::load(data, limit, None, false).map(|o| o.segment)
     }
 
-    /// [`RichSegment::from_bytes`], also giving back the entity table.
-    fn load(data: &[u8], limit: usize) -> Result<(RichSegment, EntityTable), RichError> {
-        let p = parse(data, limit)?;
-        if p.format != FORMAT {
-            return Err(RichError::Format(p.format));
-        }
-        for (i, s) in p.sets.iter().enumerate() {
-            if s.iter()
-                .any(|&r| usize::try_from(r).map_or(true, |r| r >= p.rules.len()))
-            {
-                return Err(RichError::Index(i));
+    /// [`RichSegment::from_bytes_within`] reusing compiled entity tries from `cache` when present.
+    pub fn from_bytes_within_cached(
+        data: &[u8],
+        limit: usize,
+        cache: Option<&EntityCache>,
+    ) -> Result<RichSegment, RichError> {
+        parse::load(data, limit, cache, false).map(|o| o.segment)
+    }
+
+    pub(crate) fn from_bytes_within_cached_with_peak(
+        data: &[u8],
+        limit: usize,
+        cache: Option<&EntityCache>,
+    ) -> Result<(RichSegment, usize), RichError> {
+        parse::load(data, limit, cache, false).map(|o| (o.segment, o.peak_memory))
+    }
+
+    /// Parses `data` without a cache and returns `(resident_ram, parse_peak_memory)` for head
+    /// hints (`alloc::rich_cost` and `overrides_entry`).
+    pub fn measure_cost(data: &[u8]) -> Result<(usize, usize), RichError> {
+        let out = parse::load(data, MAX_RICH_MEMORY, None, false)?;
+        Ok((out.segment.memory, out.peak_memory))
+    }
+
+    pub(super) fn compute_memory(&self) -> usize {
+        let mut total = vec_bytes::<u32>(self.rule_offsets.capacity())
+            .saturating_add(vec_bytes::<u8>(self.rule_data.capacity()))
+            .saturating_add(vec_bytes::<u32>(self.set_ends.capacity()))
+            .saturating_add(vec_bytes::<u32>(self.set_elems.capacity()))
+            .saturating_add(vec_bytes::<EntitySlot>(self.entities.capacity()));
+        let mut seen: SmallVec<[*const PublicSuffixList; 8]> = SmallVec::new();
+        for e in &self.entities {
+            total = total.saturating_add(string_bytes(&e.prefix, e.prefix.capacity()));
+            let ptr = Arc::as_ptr(&e.list);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                total = total.saturating_add(list_memory_usage(&e.list));
             }
         }
-        let mut rules = p.rules;
-        let mut unlinked = 0usize;
-        // Linking swaps each entity reference for the table's (an equal prefix and a shared
-        // `Arc`), so what the rules were charged stays what they hold.
-        for r in rules.iter_mut() {
-            if !p.entities.link(r) {
-                unlinked = unlinked.saturating_add(1);
-            }
-        }
-        // The table itself goes; an expansion stays (once) while a linked rule shares it.
-        let mut kept: BTreeSet<&str> = BTreeSet::new();
-        for r in &rules {
-            let refs = r
-                .denyallow_entities
-                .iter()
-                .chain(r.unless.iter().flat_map(|u| u.denyallow_entities.iter()));
-            kept.extend(refs.filter(|e| e.is_expanded()).map(|e| e.prefix.as_str()));
-        }
-        let shared = kept
-            .iter()
-            .filter_map(|k| p.entities.get(k))
-            .fold(0usize, |a, e| a.saturating_add(e.memory_usage()));
-        let memory = p.memory.saturating_sub(p.table_memory).saturating_add(shared);
-        Ok((
-            RichSegment {
-                rules,
-                sets: p.sets,
-                unlinked,
-                memory,
-            },
-            p.entities,
-        ))
+        total
     }
 
     /// The rules of set `idx` (empty for an unknown set; parts check their indices against
     /// [`RichSegment::set_count`] when they load or move, so a lookup never meets one).
     pub fn set(&self, idx: u32) -> &[u32] {
-        usize::try_from(idx)
-            .ok()
-            .and_then(|i| self.sets.get(i))
-            .map_or(&[], Vec::as_slice)
+        let Ok(i) = usize::try_from(idx) else {
+            return &[];
+        };
+        if i >= self.set_count {
+            return &[];
+        }
+        let start = if i == 0 {
+            0usize
+        } else {
+            usize::try_from(self.set_ends.get(i.saturating_sub(1)).copied().unwrap_or(0)).unwrap_or(0)
+        };
+        let end = if i.saturating_add(1) < self.set_count {
+            usize::try_from(self.set_ends.get(i).copied().unwrap_or(0)).unwrap_or(self.set_elems.len())
+        } else {
+            self.set_elems.len()
+        };
+        self.set_elems.get(start..end).unwrap_or(&[])
     }
 
     /// True when `idx` names a set.
     pub fn has_set(&self, idx: u32) -> bool {
-        usize::try_from(idx).is_ok_and(|i| i < self.sets.len())
+        usize::try_from(idx).is_ok_and(|i| i < self.set_count)
     }
 
-    /// Rule `idx`.
-    pub fn rule(&self, idx: u32) -> Option<&RichRule> {
-        usize::try_from(idx).ok().and_then(|i| self.rules.get(i))
+    /// Rule `idx` as a zero-allocation borrowed view into the flat arena.
+    pub fn rule(&self, idx: u32) -> Option<RichRuleRef<'_>> {
+        let i = usize::try_from(idx).ok()?;
+        if i >= self.rule_count {
+            return None;
+        }
+        let start = if i == 0 {
+            0usize
+        } else {
+            usize::try_from(self.rule_offsets.get(i.saturating_sub(1)).copied().unwrap_or(0)).ok()?
+        };
+        let end = if i.saturating_add(1) < self.rule_count {
+            usize::try_from(self.rule_offsets.get(i).copied().unwrap_or(0)).ok()?
+        } else {
+            self.rule_data.len()
+        };
+        let bytes = self.rule_data.get(start..end)?;
+        Some(RichRuleRef {
+            bytes,
+            entities: &self.entities,
+        })
     }
 
     /// Rules naming an entity the table doesn't carry (they fail safe).
@@ -737,16 +594,16 @@ impl RichSegment {
 
     /// Rules held.
     pub fn rule_count(&self) -> usize {
-        self.rules.len()
+        self.rule_count
     }
 
     /// Sets held.
     pub fn set_count(&self) -> usize {
-        self.sets.len()
+        self.set_count
     }
 
-    /// Bytes held by the parsed segment: every allocation of its rules, sets and entity table, as
-    /// charged while parsing (see the module docs).
+    /// Bytes held by the parsed segment: every allocation of its flat arenas and linked entity
+    /// tries, each shared trie counted once (see the module docs).
     pub fn memory_usage(&self) -> usize {
         self.memory
     }
@@ -767,7 +624,9 @@ pub fn check_rich_idx(max: Option<u32>, rich: &RichSegment) -> Result<(), String
 mod tests {
     use super::*;
     use picket_rules::Flags;
+    use picket_rules::entity::{EntityExpansion, MAX_EXPANSION_RULES};
     use picket_rules::modifiers::DnsTypeCond;
+    use picket_rules::psl::SuffixRule;
 
     fn rr(t: &str) -> RichRule {
         RichRule {
@@ -788,7 +647,7 @@ mod tests {
         assert_eq!(b.rule_count(), 3);
         let seg = RichSegment::from_bytes(&b.to_bytes().unwrap()).unwrap();
         assert_eq!(seg.set(s1).len(), 2);
-        assert_eq!(seg.rule(seg.set(s3)[0]), Some(&rr("MX")));
+        assert_eq!(seg.rule(seg.set(s3)[0]).unwrap().to_rich_rule(), rr("MX"));
         assert!(seg.set(99).is_empty());
         assert_eq!(seg.unlinked(), 0);
     }
@@ -810,9 +669,88 @@ mod tests {
         assert!(seg.rule(0).unwrap().has_unexpanded_entity());
     }
 
-    /// Review round 1, B8 (a): counts are checked while parsing, and the reported memory is the
-    /// parsed structures', not the JSON's (a `{"flags":1}` rule is 12 bytes of JSON and ~384 in
-    /// RAM).
+    /// Rules before entities in JSON still link cleanly, and unused entities are dropped from RAM.
+    #[test]
+    fn rules_before_entities_and_unused_entities() {
+        let doc = br#"{"format":1,"rules":[{"flags":3,"denyallow_entities":[{"prefix":"used"}]}],"entities":[{"prefix":"unused","rules":[{"rule":"com","icann":true}]},{"prefix":"used","rules":[{"rule":"com","icann":true}]}],"sets":[[0]]}"#;
+        let seg = RichSegment::from_bytes(doc).unwrap();
+        assert_eq!(seg.unlinked(), 0);
+        assert_eq!(seg.entities.len(), 1);
+        assert_eq!(seg.entities[0].prefix, "used");
+        let r = seg.rule(0).unwrap();
+        assert!(!r.has_unexpanded_entity());
+        let ctx = QueryCtx {
+            qtype: 1,
+            ..Default::default()
+        };
+        assert!(!r.conditions_match(&[b"used", b"com"], "used.com", &ctx, NameSemantics::Labels));
+        assert!(r.conditions_match(&[b"other", b"com"], "other.com", &ctx, NameSemantics::Labels));
+    }
+
+    /// EntityCache reuses compiled tries across `rich.json` updates (both raw-section fast path
+    /// and per-entity fallback).
+    #[test]
+    fn entity_cache_reuses_tries_across_updates() {
+        let cache = EntityCache::new();
+        let make = |extra_rule: &str, second_entity: bool| {
+            let mut t = EntityTable::default();
+            let rules = vec![
+                SuffixRule {
+                    rule: "com".into(),
+                    icann: true,
+                },
+                SuffixRule {
+                    rule: "co.uk".into(),
+                    icann: true,
+                },
+            ];
+            t.insert(&EntityExpansion::from_parts("e1".into(), rules.clone()));
+            if second_entity {
+                t.insert(&EntityExpansion::from_parts("e2".into(), rules));
+            }
+            let mut b = RichBuilder::new();
+            b.set_entities(t);
+            let mut r1 = RichRule {
+                flags: Flags::B_EXACT,
+                denyallow_entities: vec![EntityExpansion::unexpanded("e1")],
+                ..RichRule::default()
+            };
+            let _ = b.set(&[r1.clone()]);
+            if second_entity {
+                r1.denyallow_entities = vec![EntityExpansion::unexpanded("e2")];
+                let _ = b.set(&[r1]);
+            }
+            let _ = b.set(&[rr(extra_rule)]);
+            b.to_bytes().unwrap()
+        };
+
+        let bytes_v1 = make("A", true);
+        let seg1 = RichSegment::from_bytes_within_cached(&bytes_v1, MAX_RICH_MEMORY, Some(&cache)).unwrap();
+        // Within a single segment, e1 and e2 have identical rules and share one PublicSuffixList.
+        assert_eq!(seg1.entities.len(), 2);
+        assert!(Arc::ptr_eq(&seg1.entities[0].list, &seg1.entities[1].list));
+
+        // Update 1: only a rule changes; raw entities section hits cache and shares the Arc.
+        let bytes_v2 = make("AAAA", true);
+        let seg2 = RichSegment::from_bytes_within_cached(&bytes_v2, MAX_RICH_MEMORY, Some(&cache)).unwrap();
+        assert!(Arc::ptr_eq(&seg1.entities[0].list, &seg2.entities[0].list));
+        assert_eq!(
+            seg2.memory_usage(),
+            RichSegment::from_bytes(&bytes_v2).unwrap().memory_usage()
+        );
+
+        // Update 2: entity list changes (e2 removed), raw section misses, per-entity cache hits for e1.
+        let bytes_v3 = make("MX", false);
+        let seg3 = RichSegment::from_bytes_within_cached(&bytes_v3, MAX_RICH_MEMORY, Some(&cache)).unwrap();
+        assert!(Arc::ptr_eq(&seg1.entities[0].list, &seg3.entities[0].list));
+        assert_eq!(
+            seg3.memory_usage(),
+            RichSegment::from_bytes(&bytes_v3).unwrap().memory_usage()
+        );
+    }
+
+    /// Review round 1, B8 (a): counts and tight memory budgets are enforced while parsing, and
+    /// the reported memory reflects the compact flat arenas rather than JSON bytes.
     #[test]
     fn limits_while_parsing_and_true_memory() {
         let doc = |rules: usize, sets: &str| {
@@ -828,12 +766,16 @@ mod tests {
             s.push('}');
             s.into_bytes()
         };
-        let ok = RichSegment::from_bytes(&doc(1000, "[[0],[1,2]]")).unwrap();
-        assert!(
-            ok.memory_usage() >= 1000 * std::mem::size_of::<RichRule>(),
-            "{}",
-            ok.memory_usage()
-        );
+        let d = doc(1000, "[[0],[1,2]]");
+        let ok = RichSegment::from_bytes(&d).unwrap();
+        // Flat storage holds 1,000 header-only rules (4 B each) + 999 u32 offsets (~4 KB) + tiny sets.
+        assert!(ok.memory_usage() >= 8_000, "{}", ok.memory_usage());
+        assert!(ok.memory_usage() < d.len(), "{}", ok.memory_usage());
+        // A tight limit below the flat segment's size refuses while parsing.
+        assert!(matches!(
+            RichSegment::from_bytes_within(&d, 4_096),
+            Err(RichError::Limits)
+        ));
         assert!(matches!(
             RichSegment::from_bytes(&doc(MAX_RULES + 1, "[]")),
             Err(RichError::Limits)
@@ -880,7 +822,6 @@ mod tests {
     /// the reader stops an entity past its rule cap while parsing.
     #[test]
     fn writer_refuses_what_the_reader_refuses() {
-        use picket_rules::psl::SuffixRule;
         let mut t = EntityTable::default();
         t.insert(&EntityExpansion::from_parts(
             "tracker".into(),
@@ -913,7 +854,7 @@ mod tests {
         assert_eq!(b.rule_count(), 2, "MX and TXT are reclaimed");
         let seg = RichSegment::from_bytes(&b.to_bytes().unwrap()).unwrap();
         assert!(seg.set(dead).is_empty());
-        assert_eq!(seg.rule(seg.set(keep)[0]), Some(&rr("A")));
+        assert_eq!(seg.rule(seg.set(keep)[0]).unwrap().to_rich_rule(), rr("A"));
         // Next build: the indices hold, reclaimed slots are reused before the arrays grow.
         let mut b = RichBuilder::from_previous(&b.to_bytes().unwrap()).unwrap();
         assert_eq!(b.set(&[rr("A")]), keep);
@@ -922,15 +863,167 @@ mod tests {
         assert_eq!(new, dead, "the reclaimed set slot");
         assert_eq!(b.slots(), (4, 3), "no growth");
         let seg = RichSegment::from_bytes(&b.to_bytes().unwrap()).unwrap();
-        let mut got: Vec<&RichRule> = seg.set(new).iter().map(|&i| seg.rule(i).unwrap()).collect();
+        let mut got: Vec<RichRule> = seg
+            .set(new)
+            .iter()
+            .map(|&i| seg.rule(i).unwrap().to_rich_rule())
+            .collect();
         got.sort_by_key(|r| format!("{r:?}"));
         let mut want = [rr("CNAME"), rr("HTTPS")];
         want.sort_by_key(|r| format!("{r:?}"));
-        assert_eq!(got, want.iter().collect::<Vec<_>>());
-        assert_eq!(seg.rule(seg.set(keep)[0]), Some(&rr("A")));
+        assert_eq!(got, want);
+        assert_eq!(seg.rule(seg.set(keep)[0]).unwrap().to_rich_rule(), rr("A"));
         // Range checks.
         assert!(check_rich_idx(Some(2), &seg).is_ok());
         assert!(check_rich_idx(Some(3), &seg).is_err());
         assert!(check_rich_idx(None, &RichSegment::empty()).is_ok());
+    }
+
+    #[test]
+    fn rich_rule_ref_full_field_parity_and_relink() {
+        use picket_rules::QueryCtx;
+        use picket_rules::modifiers::{ClientCond, NameSemantics, TagCond};
+        use picket_rules::name::RuleName;
+        use picket_rules::order::MatchOrder;
+        use picket_rules::rewrite::{DnsRewrite, RewriteValue};
+        use picket_rules::rule::Suppressor;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let mut table = EntityTable::default();
+        table.insert(&EntityExpansion::from_parts(
+            "google".into(),
+            vec![
+                SuffixRule {
+                    rule: "com".into(),
+                    icann: true,
+                },
+                SuffixRule {
+                    rule: "co.uk".into(),
+                    icann: true,
+                },
+            ],
+        ));
+        table.insert(&EntityExpansion::from_parts(
+            "unused".into(),
+            vec![SuffixRule {
+                rule: "org".into(),
+                icann: true,
+            }],
+        ));
+
+        let full_rule = RichRule {
+            flags: Flags::B_EXACT | Flags::B_SUBS | Flags::IMP_B_EXACT,
+            dnstype: DnsTypeCond::parse("A|AAAA|~TXT"),
+            client: ClientCond::parse("192.168.1.0/24|2001:db8::/32|~alice"),
+            ctag: TagCond::parse("device_phone|~os_windows"),
+            denyallow: vec![RuleName::parse("safe.example").unwrap()],
+            denyallow_entities: vec![EntityExpansion::unexpanded("google")],
+            dnsrewrite: Some(DnsRewrite {
+                rcode: 0,
+                rrtype: 65,
+                value: Some(RewriteValue::Svcb {
+                    priority: 1,
+                    target: "svc.example.".into(),
+                    params: vec![("alpn".into(), "h3,h2".into())],
+                }),
+                cname: None,
+            }),
+            hosts_ip: Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+            order: Some(MatchOrder {
+                gram: Some(*b"abcde"),
+                seq: 42,
+            }),
+            unless: vec![Suppressor {
+                dnstype: DnsTypeCond::parse("MX"),
+                denyallow: vec![RuleName::parse("allow.example").unwrap()],
+                denyallow_entities: vec![EntityExpansion::unexpanded("google")],
+            }],
+        };
+        let v4_rule = RichRule {
+            flags: Flags::B_EXACT,
+            hosts_ip: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            dnsrewrite: Some(DnsRewrite {
+                rcode: 3,
+                rrtype: 0,
+                value: None,
+                cname: None,
+            }),
+            ..RichRule::default()
+        };
+
+        let mut b = RichBuilder::new();
+        b.set_entities(table);
+        let s0 = b.set(&[full_rule.clone(), v4_rule.clone()]);
+        let bytes = b.to_bytes().unwrap();
+
+        let cache = EntityCache::new();
+        let seg1 = RichSegment::from_bytes_within_cached(&bytes, MAX_RICH_MEMORY, Some(&cache)).unwrap();
+        let seg2 = RichSegment::from_bytes_within_cached(&bytes, MAX_RICH_MEMORY, Some(&cache)).unwrap();
+        assert_eq!(seg1.set(s0).len(), 2);
+        let r0 = seg1.rule(seg1.set(s0)[0]).unwrap();
+        let r0_b = seg2.rule(seg2.set(s0)[0]).unwrap();
+        assert_eq!(r0, r0_b);
+        assert_eq!(r0.to_rich_rule().hosts_ip, full_rule.hosts_ip);
+        assert_eq!(r0.hosts_ip(), full_rule.hosts_ip);
+        assert_eq!(r0.order(), full_rule.order);
+        assert_eq!(r0.dnsrewrite(), full_rule.dnsrewrite);
+        assert_eq!(r0.specifiers(), 5);
+
+        let r1 = seg1.rule(seg1.set(s0)[1]).unwrap();
+        assert_eq!(r1.hosts_ip(), v4_rule.hosts_ip);
+        assert_eq!(r1.dnsrewrite(), v4_rule.dnsrewrite);
+
+        // Conditions evaluation parity against materialized RichRule.
+        let tags = ["device_phone"];
+        let ctx_a = QueryCtx {
+            qtype: 1, // A
+            client_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))),
+            client_names: &[],
+            client_tags: &tags,
+        };
+        let mat = r0.to_rich_rule();
+        for sem in [NameSemantics::Labels, NameSemantics::Text] {
+            let ads_labels: &[&[u8]] = &[b"ads", b"example"];
+            assert_eq!(
+                r0.conditions_match(ads_labels, "ads.example", &ctx_a, sem),
+                mat.conditions_match(ads_labels, "ads.example", &ctx_a, sem)
+            );
+            assert!(r0.conditions_match(ads_labels, "ads.example", &ctx_a, sem));
+
+            let g_labels: &[&[u8]] = &[b"google", b"co", b"uk"];
+            assert!(!r0.conditions_match(g_labels, "google.co.uk", &ctx_a, sem));
+            assert_eq!(
+                r0.conditions_match(g_labels, "google.co.uk", &ctx_a, sem),
+                mat.conditions_match(g_labels, "google.co.uk", &ctx_a, sem)
+            );
+
+            let ctx_mx = QueryCtx {
+                qtype: 15, // MX
+                ..ctx_a
+            };
+            assert!(!r0.conditions_match(ads_labels, "ads.example", &ctx_mx, sem));
+        }
+
+        // Out-of-order JSON ("rules" before "entities") with multiple rules + mixed linked/unlinked
+        // entities exercises in-place relinking and offset updates.
+        let ooo = br#"{"format":1,"rules":[{"flags":1,"denyallow_entities":[{"prefix":"google"},{"prefix":"missing"}]},{"flags":1,"unless":[{"denyallow_entities":[{"prefix":"google"}]}]},{"flags":1,"hosts_ip":"1.2.3.4"}],"sets":[[0,1,2]],"entities":[{"prefix":"google","rules":[{"rule":"com","icann":true}]}]}"#;
+        let seg_ooo = RichSegment::from_bytes(ooo).unwrap();
+        assert_eq!(seg_ooo.unlinked(), 1);
+        assert_eq!(seg_ooo.rule_count(), 3);
+        let o0 = seg_ooo.rule(0).unwrap();
+        assert!(o0.has_unexpanded_entity());
+        let o1 = seg_ooo.rule(1).unwrap();
+        assert!(!o1.has_unexpanded_entity());
+        let o2 = seg_ooo.rule(2).unwrap();
+        assert_eq!(o2.hosts_ip(), Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
+        let ctx_plain = QueryCtx {
+            qtype: 1,
+            ..QueryCtx::default()
+        };
+        let com_labels: &[&[u8]] = &[b"google", b"com"];
+        assert!(!o0.conditions_match(com_labels, "google.com", &ctx_plain, NameSemantics::Labels));
+        assert!(o1.conditions_match(com_labels, "google.com", &ctx_plain, NameSemantics::Labels));
+        let other_labels: &[&[u8]] = &[b"other", b"net"];
+        assert!(!o1.conditions_match(other_labels, "other.net", &ctx_plain, NameSemantics::Labels));
     }
 }

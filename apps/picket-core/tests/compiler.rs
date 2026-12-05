@@ -838,15 +838,15 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
 
 /// The format-6 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
 const ORACLE_HEADS: &[(&str, &str)] = &[
-    ("block 1", "59f5ac69d2b67383a5272c729335fc8fe1ff33b3e7bff31e8f5713872650fe3c"),
+    ("block 1", "3e2db052c8f5e1b5261742e39e22bee0f80dd65acd8ebc6cf67796b66e6683a1"),
     ("allow 1", "2e7df9e26e206ed15f1352c40b961199ccfd4d0cff98f083073b230daa60c23d"),
-    ("block 2", "ef3f15d5ed06c8dd941d70e4ba1c28e8a07d0f7465006ced074437e496e4f673"),
-    ("block 3", "4d0d300214b492aacdcbcb3ffb80e5805c6ac1b4bc8c8f9d5af6949b7183d19a"),
-    ("block 4", "825f386b339b01564295d3e558099499f37726bec94eea212c9b97687a04eda5"),
-    ("block 5", "7746aaa2edff9df0ee98a667213981abff3e4b1e5319a0a624de1a550b3dab66"),
-    ("block 6", "06c7fcd08168d60a538f27f8a8164e0c13325696ffc1455d9a3af28cd6277ab6"),
-    ("block 7", "04e5a4a309b05ce6c16323f31d965b089bb73646e525407af36d65360029385e"),
-    ("block 8", "2387e476efb494906a742de24f245a5990d041eab1b13005a2df7e18f3b7e136"),
+    ("block 2", "0cc4a58d2dfe3007dc407ed150808674ab738e3437f5ed5bdfce282a1fc5a646"),
+    ("block 3", "97a33a97245197525694596ab03871921336eb22c983d24ea3ed6158adb7e018"),
+    ("block 4", "cb4e9addd97a757f5f412d037264a9df299d244de2edd8af358daee3030779e9"),
+    ("block 5", "31fc2e7162543435caec04042b66e184e8aa8ccb30254f0db8075bce1891f8f5"),
+    ("block 6", "9879238a715aaaabfdd6c7c41d688ff9a1a987b4dc825344d225a22d8cdeba64"),
+    ("block 7", "50cfdcc325f6cdf6a71739588ce06fc20ec3a40747e4b185d69f2b01af120dbf"),
+    ("block 8", "854693b30901b75776400b0c9ba8bbef5f78a21060a9c8783aec4fc9fe807bca"),
     ("allow 8", "4cc8f1c2024dee6f67f7206c1e3cab748253730ee88f5f69c4699dd45d4490a0"),
 ];
 
@@ -863,7 +863,9 @@ const ORACLE_HEADS: &[(&str, &str)] = &[
 /// `overrides`, `answers_digest` and `has_answers` and the rewrites' orders stored as ranks
 /// (#153 step 5), and again after `overrides.bin`'s keys loaded as a sorted table, changing its
 /// `ram` (the step 5 review). The format-6 ids followed codec 2 binary IP range deltas
-/// (`PKTD\x02\x03`; stored-entry digests unchanged).
+/// (`PKTD\x02\x03`), and then compact flat-arena `RichSegment` / `PublicSuffixList` hints
+/// (#67: `rich.json` and `overrides.bin` `ram`/`scratch` hints only; stored-entry digests and
+/// non-rich heads unchanged).
 ///
 /// A head id does not hold the feeds' entries themselves, so those are compared as well
 /// ([`ORACLE_ENTRIES`]): every entry the feeds have stored at the end, open or closed, is what
@@ -1553,7 +1555,7 @@ fn canonical_bundle_state(
                 let rule = rich
                     .rule(r)
                     .unwrap_or_else(|| panic!("rich set {idx} references unknown rule {r}"));
-                serde_json::to_string(rule).unwrap()
+                serde_json::to_string(&rule.to_rich_rule()).unwrap()
             })
             .collect();
         rules.sort();

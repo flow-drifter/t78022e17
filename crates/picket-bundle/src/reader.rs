@@ -42,7 +42,7 @@ use crate::ips::{IpBase, IpShardId, IpsError};
 use crate::overlay::{Addr, Entry, HashOverlay, KeyStage, OverlayError, Phase, RangeOverlay, RangeStage};
 use crate::page::{self, PageError, PageReader};
 use crate::patterns::{PatternSegment, PatternsError};
-use crate::rich::{RichError, RichSegment, check_rich_idx};
+use crate::rich::{EntityCache, RichError, RichSegment, check_rich_idx};
 use crate::value::Value;
 
 /// Why a part can't be loaded or a delta applied.
@@ -1121,9 +1121,19 @@ pub fn load_rich_within(
     bytes: &[u8],
     allowance: &Allowance,
 ) -> Result<Arc<RichSegment>, LoadError> {
+    load_rich_within_cached(id, bytes, allowance, None)
+}
+
+/// [`load_rich_within`] reusing compiled entity tries from `cache` when present.
+pub fn load_rich_within_cached(
+    id: &str,
+    bytes: &[u8],
+    allowance: &Allowance,
+    cache: Option<&EntityCache>,
+) -> Result<Arc<RichSegment>, LoadError> {
     verify_blob(bytes, id)?;
     let limit = usize::try_from(allowance.remaining()).unwrap_or(usize::MAX);
-    let r = RichSegment::from_bytes_within(bytes, limit)?;
+    let r = RichSegment::from_bytes_within_cached(bytes, limit, cache)?;
     allowance.charge(to_u64(r.memory_usage()), "rich.json")?;
     Ok(Arc::new(r))
 }

@@ -663,3 +663,60 @@ fn ip_chains_and_bases_stay_within_their_hints() {
         }
     }
 }
+
+/// `rich_cost` and `overrides_entry` cover the cold parse peak (raw file + transient scratch above
+/// resident RAM) for both modifier-heavy rich rules and PSL-expanded entities, so a tight edge
+/// allowance sized from the head hint never fails mid-parse.
+#[test]
+fn rich_and_overrides_hints_cover_parse_peak() {
+    use picket_bundle::alloc::{Allowance, rich_cost};
+    use picket_bundle::overrides::OverridesPart;
+    use picket_bundle::rich::RichSegment;
+
+    let mut lines: Vec<String> = (0..500)
+        .map(|i| {
+            format!(
+                "||ad{i}.example^$dnstype=A|AAAA,client=10.0.{}.0/24,denyallow=safe{i}.example|google.*",
+                i % 250
+            )
+        })
+        .collect();
+    // Allow rules with rich modifiers + entities also populate `overrides.bin`.
+    for i in 0..50 {
+        lines.push(format!(
+            "@@||allow{i}.example^$dnstype=A|AAAA,denyallow=safe{i}.example|google.*"
+        ));
+    }
+    let compiled = rules(&lines);
+    let built = build(&compiled, &BuildOptions::new("rich-peak", BundlePurpose::Block)).unwrap();
+    let rich_ref = built.head.segment_hint(RICH);
+    let rich_id = built.head.segment(RICH).unwrap();
+    let rich_blob = built.blobs.get(rich_id).unwrap();
+
+    let cost = rich_cost(rich_blob).unwrap();
+    assert_eq!(cost.ram, rich_ref.ram);
+    assert_eq!(cost.scratch, rich_ref.scratch);
+
+    // Budget given to RichSegment::from_bytes_within when the file bytes are also held in the
+    // allowance: (ram + scratch) - rich_blob.len() equals the exact measured parse peak.
+    let parse_budget = usize::try_from((cost.ram + cost.scratch) - rich_blob.len() as u64).unwrap();
+    let seg = RichSegment::from_bytes_within(rich_blob, parse_budget).unwrap();
+    assert_eq!(seg.memory_usage() as u64, cost.ram);
+    assert!(
+        cost.scratch >= rich_blob.len() as u64,
+        "scratch {} must at least hold the file {}",
+        cost.scratch,
+        rich_blob.len()
+    );
+
+    // Same check for `overrides.bin` carrying allow rich rules + PSL entities.
+    let ov_entry = built.head.overrides.as_ref().unwrap();
+    let ov_blob = built.blobs.get(&ov_entry.blob).unwrap();
+    let a = Allowance::new(ov_entry.ram + ov_entry.scratch);
+    let file_hold = a.hold(ov_blob.len() as u64, "overrides.bin").unwrap();
+    let part =
+        OverridesPart::load_within("rich-peak".into(), ov_entry, ov_blob, built.head.hash_seed, &a).unwrap();
+    drop(file_hold);
+    assert_eq!(part.memory_usage() as u64, ov_entry.ram);
+    assert!(a.peak() <= ov_entry.ram + ov_entry.scratch);
+}

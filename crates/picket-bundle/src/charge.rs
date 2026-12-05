@@ -27,6 +27,7 @@ pub(crate) const LIMITS: &str = "rich.json is over its limits";
 pub(crate) struct Budget {
     limit: usize,
     used: Cell<usize>,
+    peak: Cell<usize>,
 }
 
 impl Budget {
@@ -34,6 +35,7 @@ impl Budget {
         Budget {
             limit,
             used: Cell::new(0),
+            peak: Cell::new(0),
         }
     }
 
@@ -44,6 +46,9 @@ impl Budget {
             return Err(E::custom(LIMITS));
         }
         self.used.set(used);
+        if used > self.peak.get() {
+            self.peak.set(used);
+        }
         Ok(())
     }
 
@@ -55,6 +60,23 @@ impl Budget {
     /// Bytes charged so far.
     pub fn used(&self) -> usize {
         self.used.get()
+    }
+
+    /// Highest byte total charged at any point during this parse.
+    pub fn peak(&self) -> usize {
+        self.peak.get()
+    }
+
+    /// Maximum bytes this parse may hold at once.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Records a transient peak (such as a `shrink_to_fit` copy) without changing `used`.
+    pub fn note_peak(&self, bytes: usize) {
+        if bytes > self.peak.get() {
+            self.peak.set(bytes);
+        }
     }
 }
 

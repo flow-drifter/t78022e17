@@ -43,12 +43,35 @@ pub fn entity_covers(
 
 /// urlfilter `matchWildcard(domain, prefix + ".*")` on the text form.
 fn covers_text(prefix: &str, text: &str, list: &PublicSuffixList) -> bool {
-    let w = format!("{prefix}.");
-    if !(text.starts_with(&w) || text.contains(&format!(".{w}"))) {
+    let has_prefix_dot = text
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('.'))
+        || {
+            let mut hay = text;
+            let mut found = false;
+            while let Some(dot) = hay.find('.') {
+                let after_dot = hay.get(dot.saturating_add(1)..).unwrap_or("");
+                if after_dot
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+                {
+                    found = true;
+                    break;
+                }
+                hay = after_dot;
+            }
+            found
+        };
+    if !has_prefix_dot {
         return false;
     }
     let (ps, icann) = list.public_suffix(text);
-    icann && !ps.is_empty() && text.ends_with(&format!("{w}{ps}"))
+    icann
+        && !ps.is_empty()
+        && text
+            .strip_suffix(ps)
+            .and_then(|r| r.strip_suffix('.'))
+            .is_some_and(|r| r.ends_with(prefix))
 }
 
 /// Whole labels: the name ends with the entity's labels followed by its ICANN public suffix
@@ -107,7 +130,14 @@ pub struct EntityExpansion {
 
 impl PartialEq for EntityExpansion {
     fn eq(&self, other: &Self) -> bool {
-        self.prefix == other.prefix && self.rules() == other.rules()
+        if self.prefix != other.prefix {
+            return false;
+        }
+        match (&self.list, &other.list) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.trie_eq(b),
+            _ => false,
+        }
     }
 }
 
@@ -116,7 +146,13 @@ impl Eq for EntityExpansion {}
 impl std::hash::Hash for EntityExpansion {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.prefix.hash(state);
-        self.rules().hash(state);
+        match &self.list {
+            Some(l) => {
+                true.hash(state);
+                l.trie_digest().hash(state);
+            }
+            None => false.hash(state),
+        }
     }
 }
 
@@ -181,6 +217,19 @@ impl EntityExpansion {
         }
     }
 
+    /// Builds an expansion sharing an already-constructed [`PublicSuffixList`].
+    pub fn from_list(prefix: String, list: Arc<PublicSuffixList>) -> EntityExpansion {
+        EntityExpansion {
+            prefix,
+            list: Some(list),
+        }
+    }
+
+    /// The shared lookup structure when expanded.
+    pub fn list_arc(&self) -> Option<&Arc<PublicSuffixList>> {
+        self.list.as_ref()
+    }
+
     /// True once expanded (or linked to an [`EntityTable`]).
     pub fn is_expanded(&self) -> bool {
         self.list.is_some()
@@ -194,7 +243,7 @@ impl EntityExpansion {
         }
     }
 
-    /// The suffix rules it carries, in list order (none when unexpanded).
+    /// The suffix rules it carries, in list order (none when unexpanded or lookup-only).
     pub fn rules(&self) -> &[SuffixRule] {
         self.list.as_deref().map_or(&[], PublicSuffixList::rules)
     }
@@ -210,22 +259,19 @@ impl EntityExpansion {
 
     /// Number of suffix rules it carries (what bounds its size).
     pub fn len(&self) -> usize {
-        self.rules().len()
+        self.list.as_deref().map_or(0, PublicSuffixList::len)
     }
 
-    /// Heap bytes the expansion's shared lookup structure holds (its `Arc`, the suffix rules and
-    /// their trie; [`PublicSuffixList::memory_usage`]), 0 when unexpanded. Rules linked to it
-    /// share it, so a table counts it once.
+    /// Heap bytes the expansion's shared lookup structure holds (its `Arc`, the compact trie and,
+    /// when retained, the suffix rules; [`PublicSuffixList::memory_usage`]), 0 when unexpanded.
+    /// Rules linked to it share it, so a table counts it once.
     pub fn memory_usage(&self) -> usize {
-        self.list.as_deref().map_or(0, |l| {
-            crate::mem::alloc_bytes(16usize.saturating_add(std::mem::size_of::<PublicSuffixList>()))
-                .saturating_add(l.memory_usage())
-        })
+        self.list.as_deref().map_or(0, list_memory_usage)
     }
 
     /// True when it carries no rule.
     pub fn is_empty(&self) -> bool {
-        self.rules().is_empty()
+        self.len() == 0
     }
 
     /// The concrete domains it covers by subdomain semantics: `prefix.S` for each ICANN suffix
@@ -246,6 +292,12 @@ impl EntityExpansion {
             None => false,
         }
     }
+}
+
+/// Heap bytes held by one `Arc<PublicSuffixList>` (its `Arc` allocation plus the list's own).
+pub fn list_memory_usage(list: &PublicSuffixList) -> usize {
+    crate::mem::alloc_bytes(16usize.saturating_add(std::mem::size_of::<PublicSuffixList>()))
+        .saturating_add(list.memory_usage())
 }
 
 /// Most suffix rules one stored expansion may carry (the bundled list has about 9,700 rules in
