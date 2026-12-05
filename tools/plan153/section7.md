@@ -269,8 +269,9 @@ separate the drop from the parse.
 **For the lists without entities it is near the line.** The table's 11–30% (10–34% on arm64) sets
 parse plus drop against a standalone 10k-rule bundle whose whole activation is 7–12 ms. Against
 item 1's 44–149 ms, the parse alone (1.0 ms with shared rules, 2.9 ms with unique ones) is
-0.7–2.3% and 1.9–6.6%: around the 5% line rather than far past it, and past it only beside the
-cheapest delta. Those set wall time from one harness against CPU from another, so they place
+0.7–2.3% and 1.9–6.6%: around the 5% line rather than far past it. The unique rules' 2.9 ms is
+past it beside the three deltas of 44–55 ms (6.6%, 5.5%, 5.2%) and under it beside the 69 ms delta
+and the 149 ms base replacement; the shared rules' 1.0 ms is under it beside all of them. Those set wall time from one harness against CPU from another, so they place
 these lists near the line, not on one side of it.
 
 **Where the cost lies is a hypothesis.** The RAM half is the in-memory structure by construction:
