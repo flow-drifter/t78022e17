@@ -123,7 +123,9 @@ impl Answered {
     /// Everyone a checker must be independent of: each answering upstream as its edge logged it
     /// and as core holds it now. `None` when who answered isn't known in full.
     pub fn independent_of(&self, refs: &Refs) -> Option<Vec<Identity>> {
-        if self.incomplete {
+        // Nobody known to have answered (an item no longer queued, a context that didn't parse)
+        // is not "independent of everyone": no answer either.
+        if self.incomplete || self.by.is_empty() || !refs.loaded {
             return None;
         }
         let mut v = self.by.clone();
@@ -536,7 +538,12 @@ mod tests {
         a.join(&by("u1", "10.0.0.1"));
         a.join(&by("u1", "10.0.0.1"));
         assert_eq!(a.by.len(), 1);
-        let mut refs = Refs::default();
+        let mut refs = Refs {
+            loaded: true,
+            ..Refs::default()
+        };
+        // Unread references judge nothing.
+        assert_eq!(a.independent_of(&Refs::default()), None);
         // Each answering upstream also counts as core holds it now (an edit since moved it).
         refs.upstreams
             .insert("u1".into(), ident("u1", "10.0.0.9", "other"));

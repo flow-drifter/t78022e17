@@ -131,18 +131,23 @@ impl RefsRetry {
         let Some(rt) = self.rt.clone() else {
             return;
         };
-        if self.running.swap(true, Ordering::AcqRel) {
+        // The caller stored unread references just before: this fence pairs with the retry's
+        // below, so either this sees the retry finished or the retry sees the new references
+        // (a store-load pattern that weaker orderings let both sides miss).
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
         let me = self.clone();
         rt.spawn(async move {
             loop {
                 Self::read_until_loaded(&db, &refs, &generation).await;
-                me.running.store(false, Ordering::Release);
+                me.running.store(false, Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::SeqCst);
                 // A publication that failed while this retry was finishing saw it running and
                 // left the references to it: carry on unless they are read or another retry
                 // has started.
-                if refs.load().loaded || me.running.swap(true, Ordering::AcqRel) {
+                if refs.load().loaded || me.running.swap(true, Ordering::SeqCst) {
                     break;
                 }
             }

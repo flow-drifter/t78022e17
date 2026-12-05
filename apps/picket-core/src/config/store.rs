@@ -1676,8 +1676,11 @@ fn insert(
                 return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
             }
             let mut body = body;
-            if let (Some(id), Some(fields)) = (path_id, body.as_object_mut()) {
-                fields.entry("id").or_insert_with(|| Value::String(id.into()));
+            // The path's id, also over an empty one: the members' ids are built from it.
+            if let (Some(id), Some(fields)) = (path_id, body.as_object_mut())
+                && fields.get("id").and_then(Value::as_str).is_none_or(str::is_empty)
+            {
+                fields.insert("id".into(), Value::String(id.into()));
             }
             let (managed, stored) = super::net_live::split(super::net_live::Kind::Group, &body);
             let mut g = super::net_live::resolve_group(&managed, &stored)
@@ -1828,7 +1831,17 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
                 invalidate_proxy_consumers(tx, id)?;
             }
         }
-        EntityKind::TrustStore => write_trust_store(tx, &after.trust_stores[id])?,
+        EntityKind::TrustStore => {
+            let store = &after.trust_stores[id];
+            write_trust_store(tx, store)?;
+            if before
+                .trust_stores
+                .get(id)
+                .is_some_and(|old| old.pem != store.pem)
+            {
+                invalidate_trust_store_consumers(tx, after, id)?;
+            }
+        }
         EntityKind::Network => write_network(tx, &after.networks[id])?,
         EntityKind::UpstreamGroup => write_group(tx, &after.upstream_groups[id])?,
         EntityKind::ForwardZone => write_zone(tx, &after.forward_zones[id])?,
@@ -1871,18 +1884,51 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
 /// Discard in-flight observations and HTTP validators when a shared route changes.
 fn invalidate_proxy_consumers(tx: &Transaction<'_>, proxy: &str) -> Result<()> {
     let mut providers = tx.prepare("SELECT id FROM feed_providers WHERE proxy_id = ?1")?;
-    for provider in providers.query_map([proxy], |r| r.get::<_, String>(0))? {
-        let id = provider?;
-        invalidate_provider_source(tx, &id, false)?;
-        tx.execute(
-            "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",
-            [&id],
-        )?;
-        crate::feeds::store::new_provider_list_gen(tx, &id)?;
-        let mut feeds = tx.prepare("SELECT id FROM feeds WHERE provider_id = ?1")?;
-        for feed in feeds.query_map([&id], |r| r.get::<_, String>(0))? {
-            invalidate_feed_source(tx, &feed?)?;
-        }
+    let ids: Vec<String> = providers
+        .query_map([proxy], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ids {
+        invalidate_provider_route(tx, &id)?;
+    }
+    Ok(())
+}
+
+/// A provider whose connection route changed (its proxy, the proxy's settings or trust, or its
+/// own trust store): a new source and route generation, so checks, redirects and SQS
+/// connections in flight stop and pooled clients are rebuilt.
+fn invalidate_provider_route(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    invalidate_provider_source(tx, id, false)?;
+    tx.execute(
+        "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",
+        [id],
+    )?;
+    crate::feeds::store::new_provider_list_gen(tx, id)?;
+    let mut feeds = tx.prepare("SELECT id FROM feeds WHERE provider_id = ?1")?;
+    let feed_ids: Vec<String> = feeds
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for feed in feed_ids {
+        invalidate_feed_source(tx, &feed)?;
+    }
+    Ok(())
+}
+
+/// A trust store whose certificates changed: every feed provider that trusts it, directly or
+/// through its HTTPS proxy, gets a new route ([`invalidate_provider_route`]).
+fn invalidate_trust_store_consumers(tx: &Transaction<'_>, after: &Model, store: &str) -> Result<()> {
+    let mut providers = tx.prepare("SELECT id FROM feed_providers WHERE trust_store_id = ?1")?;
+    let ids: Vec<String> = providers
+        .query_map([store], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ids {
+        invalidate_provider_route(tx, &id)?;
+    }
+    for proxy in after
+        .proxies
+        .values()
+        .filter(|p| p.trust_store.as_deref() == Some(store))
+    {
+        invalidate_proxy_consumers(tx, &proxy.id)?;
     }
     Ok(())
 }
@@ -1924,12 +1970,12 @@ fn persist_provider(tx: &Transaction<'_>, before: &Model, after: &Model, id: &st
             .unwrap_or_default()
     };
     let created = old.is_none();
-    let source_changed =
-        old.is_some_and(|o| o.module != p.module || o.config != p.config || o.proxy != p.proxy);
+    let route_changed = old.is_some_and(|o| o.proxy != p.proxy || o.trust_store != p.trust_store);
+    let source_changed = route_changed || old.is_some_and(|o| o.module != p.module || o.config != p.config);
     let elsewhere = old.is_some_and(|o| key(o) != key(p));
     if created || source_changed {
         invalidate_provider_source(tx, id, created)?;
-        if old.is_some_and(|o| o.proxy != p.proxy) {
+        if route_changed {
             tx.execute(
                 "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",
                 [id],

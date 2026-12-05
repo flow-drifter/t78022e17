@@ -43,16 +43,15 @@ operator. Upstream groups are the shared, named object that consumers reference.
 | Consumer | Before | Now |
 | --- | --- | --- |
 | Core's resolver (feed downloads, SQS, HTTP lookup providers on core) | `resolver`: `system` or one inline DoT/DoH server | `resolver`: `"system"` or `{"group": "<id>"}` |
-| `dns` lookup provider verdict queries | `config.servers`: an inline list | `config.servers`: an inline list, or `{"group": "<id>"}` |
+| `dns` lookup provider verdict queries | `config.servers`: an inline list | `config.servers`: `{"group": "<id>"}` only |
 | Cross-check | `crosscheck.resolver`: one inline server and an operator | `crosscheck.group`: `"<id>"` |
 | Edge forwarding, forward zones | groups | unchanged |
 
-The inline forms of `resolver` and `crosscheck.resolver` are gone. Keeping them would leave two
-ways to define the same endpoint, and an inline copy has no "Used by" entry and no trust or
-route propagation. The explicit `system` resolver stays. A `dns` provider keeps its inline
-`servers` list. That list is the module's own configuration and is what presets fill, and it can
-name plain servers on public addresses (with the plain-DNS warning) that an upstream object
-refuses (`plain_public`).
+The inline forms of `resolver`, `crosscheck.resolver` and a `dns` provider's `servers` are gone.
+Keeping them would leave two ways to define the same endpoint, and an inline copy has no "Used by"
+entry and no trust or route propagation. The explicit `system` resolver stays. A `dns` provider
+names a group only, so it can no longer ask plain DNS of a public resolver: a group refuses udp and
+tcp members outside private and loopback addresses (`plain_public`).
 
 References are resolved on core, by the pure functions in `config::shared`. Validation, the edge
 renderer, core's lookup clients and the published snapshot all use those same functions.

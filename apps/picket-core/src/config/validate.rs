@@ -1887,6 +1887,18 @@ fn upstream_rules(m: &Model, o: &mut Out) {
             reserved_sep(o, e, id);
         }
         check_name(o, e, id, &u.name);
+        if u.owner.is_none()
+            && let Err(why) =
+                super::net_live::preset_layer(super::net_live::Kind::Upstream, u.preset.as_ref())
+        {
+            o.warn(
+                e,
+                id,
+                Some("preset"),
+                "bad_preset",
+                format!("{why}; the upstream keeps its last definition"),
+            );
+        }
         block_page_rules(o, id, u);
         address_rules(o, id, u);
         operator_rule(o, id, u);
@@ -2256,9 +2268,20 @@ fn group_rules(m: &Model, o: &mut Out) {
 /// has, and upstreams of its own that aren't another group's members.
 fn owned_rules(m: &Model, o: &mut Out, id: &str, g: &UpstreamGroupDef) {
     let e = "upstream_group";
-    let preset = super::net_live::preset_layer(super::net_live::Kind::Group, g.preset.as_ref())
-        .ok()
-        .flatten();
+    let preset = match super::net_live::preset_layer(super::net_live::Kind::Group, g.preset.as_ref()) {
+        Ok(p) => p,
+        Err(why) => {
+            // Refused on the group's own save (`preset_issues`); here it keeps its last members.
+            o.warn(
+                e,
+                id,
+                Some("preset"),
+                "bad_preset",
+                format!("{why}; the group keeps the members it last had"),
+            );
+            None
+        }
+    };
     if let Some(p) = &preset {
         if id.len() > super::presets::MAX_PRESET_GROUP_ID {
             o.err(

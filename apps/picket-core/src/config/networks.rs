@@ -359,6 +359,17 @@ pub fn issues(m: &Model) -> Vec<Issue> {
         };
         address_list(m, &mut o, &at, list, ALLOW_LIST_NETS);
     }
+    // The page that changes these settings must stay reachable: a web allow list that admits no
+    // address (none named, or MAC addresses only) would lock every admin out, loopback included.
+    if expand_addresses(m, &s.web.allow_networks).is_empty() {
+        o.err(
+            "settings",
+            "web.allow_networks",
+            None,
+            "nobody_admitted",
+            "who may open the page must admit at least one address range (MAC addresses don't apply here), or nobody could change this setting again".into(),
+        );
+    }
     o.0
 }
 

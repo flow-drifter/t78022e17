@@ -1426,7 +1426,8 @@ impl Model {
             EntityKind::Listener => self.listeners.len(),
             EntityKind::Client => self.clients.len(),
             EntityKind::Profile => self.profiles.len(),
-            EntityKind::Upstream => self.upstreams.len(),
+            // A group preset's members are the group's, not entities of their own.
+            EntityKind::Upstream => self.upstreams.values().filter(|u| u.owner.is_none()).count(),
             EntityKind::Proxy => self.proxies.len(),
             EntityKind::TrustStore => self.trust_stores.len(),
             // The admin's networks; the built-in ones aren't counted against the cap.

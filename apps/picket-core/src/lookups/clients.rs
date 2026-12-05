@@ -43,19 +43,21 @@ const MAX_DNS: usize = 65_535;
 /// DoH clients one provider keeps (one per server it names; README §2 Bounded).
 const MAX_DOH_CLIENTS: usize = 16;
 
+/// The roots a connection trusts: a trust store's certificates and nothing else (replace
+/// semantics, decision record 0220), or the Mozilla roots plus the test hook's extra roots.
 fn roots(extra: &[Vec<u8>], pem: Option<&str>) -> anyhow::Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
-    match pem {
-        Some(pem) => {
-            use rustls_pki_types::pem::PemObject;
-            for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                roots
-                    .add(c.map_err(|e| anyhow::anyhow!("trust_store: {e}"))?)
-                    .map_err(|e| anyhow::anyhow!("trust_store: {e}"))?;
-            }
+    if let Some(pem) = pem {
+        use rustls_pki_types::pem::PemObject;
+        for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            roots
+                .add(c.map_err(|e| anyhow::anyhow!("trust_store: {e}"))?)
+                .map_err(|e| anyhow::anyhow!("trust_store: {e}"))?;
         }
-        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        anyhow::ensure!(!roots.is_empty(), "trust_store holds no certificate");
+        return Ok(roots);
     }
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for der in extra {
         roots
             .add(rustls_pki_types::CertificateDer::from(der.clone()))

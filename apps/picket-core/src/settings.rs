@@ -544,6 +544,18 @@ pub fn release_keys() -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 // Storage
 
+/// Keys an earlier build had and this one replaced (decision record 0220): a restore refuses a
+/// document that holds one, since skipping it would restore its replacement's default (the web
+/// port open to everyone for `web.allow_cidrs`). Other unknown keys (a newer release's) are
+/// skipped as before.
+pub const RETIRED: &[&str] = &[
+    "web.allow_cidrs",
+    "lists.allow_cidrs",
+    "metrics.allow_cidrs",
+    "crosscheck.block_page_ips",
+    "crosscheck.resolver",
+];
+
 /// Settings whose default is more open than what an admin may have set: who may reach the web
 /// port, the lists and the metrics export, and the resolver core asks (system DNS). A stored row
 /// of one that can't be read must never fall back to its default: [`unreadable_fail_closed`].

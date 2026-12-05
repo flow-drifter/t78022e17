@@ -261,9 +261,14 @@ async fn providers_trust_only_their_store() {
     assert_eq!(count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await, 0);
     let downloads = srv.seen().iter().filter(|s| s.path == "/a.txt").count();
     assert_eq!(downloads, 0, "no request reached the server");
-    // The store's certificates become the server's CA: the next check downloads.
+    // The store's certificates become the server's CA: the next check downloads. The rotation
+    // gives the provider a new route generation, so checks, redirects and SQS connections made
+    // with the old roots stop and pooled clients are rebuilt.
+    let route_gen = || count("SELECT proxy_gen FROM feed_provider_state WHERE provider_id = 'lists'");
+    let before = route_gen().await;
     let (st, v) = send(&c, Method::PUT, "/trust-stores/elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": ca_of(&srv)})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(route_gen().await > before, "a rotation renews the provider's route");
     // Check now (past the provider's min_interval since the failed check).
     common::feeds::check_provider(&c, "lists").await;
     assert!(

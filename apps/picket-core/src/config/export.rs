@@ -1299,13 +1299,16 @@ impl From<Refused> for CoreError {
 fn settings_of(rows: &BTreeMap<String, Value>) -> Result<crate::settings::Settings, Refused> {
     let mut patch = Value::Object(Map::new());
     for (k, v) in rows {
-        // Pre-release: a key this release doesn't have is refused, never skipped. A retired key
-        // skipped would restore its setting's default: `web.allow_cidrs` without
-        // `web.allow_networks` would open the web port to everyone (decision record 0220).
-        if !crate::settings::KEYS.contains(&k.as_str()) {
+        // A retired key is refused, never skipped: skipped, its replacement would restore to
+        // its default (`web.allow_cidrs` without `web.allow_networks` would open the web port to
+        // everyone, decision record 0220). Another release's key is skipped.
+        if crate::settings::RETIRED.contains(&k.as_str()) {
             return Err(Refused::Invalid(format!(
-                "the export holds setting {k:?}, which this release doesn't have"
+                "the export holds setting {k:?}, which this release replaced (decision record 0220): set its replacement instead"
             )));
+        }
+        if !crate::settings::KEYS.contains(&k.as_str()) {
+            continue; // another release's key
         }
         let mut cur = &mut patch;
         let parts: Vec<&str> = k.split('.').collect();
@@ -1401,6 +1404,13 @@ fn resolve_intents(
             .map_err(|e| Refused::Invalid(format!("the export's upstream {id:?}: {e}")))?;
     }
     for (id, g) in m.upstream_groups.iter_mut() {
+        // Pre-release: every group exported by this release carries its intent; without one a
+        // preset group's members would be read back as upstreams of its own.
+        if g.preset.is_some() && !cfg.upstream_group_intents.contains_key(id) {
+            return Err(Refused::Invalid(format!(
+                "the export's upstream group {id:?} names a preset but has no intent"
+            )));
+        }
         let def = UpstreamGroupDef {
             stored: cfg.upstream_group_intents.get(id).cloned(),
             members: vec![],
@@ -3138,13 +3148,14 @@ mod tests {
 
     /// #11: a document whose resolver and cross-check name inline servers restores them as
     /// shared upstreams and groups, with their trust store and operator.
-    /// Pre-release: a setting this release doesn't have (a retired key among them) is refused,
-    /// never skipped: `web.allow_cidrs` skipped would restore the page open to everyone.
+    /// A retired setting is refused, never skipped (`web.allow_cidrs` skipped would restore the
+    /// page open to everyone); a newer release's key is skipped.
     #[test]
-    fn unknown_and_retired_settings_keys_are_refused() {
+    fn retired_settings_keys_are_refused() {
         let rows = BTreeMap::from([("web.allow_cidrs".to_string(), json!(["10.0.0.0/8"]))]);
         assert!(matches!(settings_of(&rows), Err(Refused::Invalid(m)) if m.contains("web.allow_cidrs")));
-        assert!(settings_of(&BTreeMap::new()).is_ok());
+        let newer = BTreeMap::from([("future.setting".to_string(), json!(true))]);
+        assert!(settings_of(&newer).is_ok());
     }
 
     #[test]

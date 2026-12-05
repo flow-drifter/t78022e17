@@ -370,18 +370,20 @@ pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     // A stored access list or resolver that can't be read never becomes its open default: the
     // references stay unread (the web guard answers 503, core's resolver builds no client) and
     // are read again until the row is fixed.
-    let unreadable = crate::settings::unreadable_fail_closed(c)?;
+    // One read transaction: the settings, upstreams (with their groups and owned members), trust
+    // stores and networks all as of the same commit.
+    let tx = c.unchecked_transaction()?;
+    let unreadable = crate::settings::unreadable_fail_closed(&tx)?;
     anyhow::ensure!(
         unreadable.is_empty(),
         "stored settings that can't be read: {}",
         unreadable.join(", ")
     );
-    let mut m = super::store::load_selected(c, Some(EntityKind::Upstream), &Default::default())?;
-    m.upstream_groups =
-        super::store::load_selected(c, Some(EntityKind::UpstreamGroup), &Default::default())?.upstream_groups;
+    let mut m = super::store::load_selected(&tx, Some(EntityKind::Upstream), &Default::default())?;
     m.trust_stores =
-        super::store::load_selected(c, Some(EntityKind::TrustStore), &Default::default())?.trust_stores;
-    m.networks = super::store::load_selected(c, Some(EntityKind::Network), &Default::default())?.networks;
+        super::store::load_selected(&tx, Some(EntityKind::TrustStore), &Default::default())?.trust_stores;
+    m.networks = super::store::load_selected(&tx, Some(EntityKind::Network), &Default::default())?.networks;
+    drop(tx);
     Ok(refs(&m))
 }
 
