@@ -3,22 +3,29 @@
 // its limits, each worded with where the limit applies.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { SchemaForm, type FieldOverride } from "@/components/schema-form/schema-form";
+import { RotateCcwIcon } from "lucide-react";
+import { Field as SchemaField, SchemaForm, blockOverride, type FieldOverride, type FieldRenderProps } from "@/components/schema-form/schema-form";
+import { AttentionCallout } from "@/components/patterns/attention";
 import { FormSection } from "@/components/patterns/form";
-import { SettingField } from "@/components/patterns/setting-field";
+import { ProvenanceTag, SettingField } from "@/components/patterns/setting-field";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useEntities } from "@/api/queries";
 import type { BundleDef, LookupProviderDef } from "@/api/types";
 import { nextRuns, parseCron } from "@/lib/cron";
-import { formatTime } from "@/lib/format";
-import type { SchemaRoot } from "@/lib/schema";
+import { formatTime, humanize } from "@/lib/format";
+import { classify, deref, type SchemaObject, type SchemaRoot } from "@/lib/schema";
 import { BUNDLE_PURPOSE, CATEGORY, LOOKUP_FAIL_MODE, label, options, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import type { ListsFormApi } from "@/features/lists/entity-form";
 import { NameIdFields } from "@/features/lists/id-field";
+import { isPlain, under } from "@/features/lists/inherit";
+import { Choice } from "@/features/network/choice";
+import { MAX_ASKED_MEMBERS, groupTransport, lookupGroupProblem } from "@/features/network/references";
 import { WithSecretPicker } from "@/features/secrets/secret-picker";
+import { GroupPicker } from "@/features/upstreams/group-picker";
 import { Setting, SettingsSection, type SettingSpec } from "@/features/lists/settings";
-import { MAX_TTL_S, type LookupModule } from "./data";
+import { MAX_TTL_S, plainDnsWarning, type LookupModule } from "./data";
 
 export type LookupForm = ListsFormApi<"lookup-providers">;
 
@@ -103,13 +110,140 @@ export function validateLookup(v: LookupProviderDef): Record<string, string> {
     const t = v.cache?.[k];
     if (typeof t === "number" && t > MAX_TTL_S) out[`cache.${k}`] = `At most 30 days (${MAX_TTL_S.toLocaleString("en-US")} seconds).`;
   }
+  const servers = isPlain(v.config) ? v.config.servers : undefined;
+  if (isGroupRef(servers) && servers.group.trim() === "") out.config = "Choose the upstream group the provider asks, or list its servers here.";
   return out;
 }
 
-/** The module's own settings, from its schema: where the provider is, and how to ask it. */
-export function ConnectionForm({ module, value, onChange }: { module?: LookupModule; value: unknown; onChange: (v: unknown) => void }) {
-  const overrides = React.useMemo<Record<string, FieldOverride>>(
-    () => ({
+/** `{"group": "<id>"}`: servers from a shared upstream group (#11). */
+export function isGroupRef(v: unknown): v is { group: string } {
+  return isPlain(v) && typeof v.group === "string" && Object.keys(v).length === 1;
+}
+
+/**
+ * The module setting that can name a shared upstream group instead of listing servers (the `dns`
+ * module's `servers`: a list, or a `GroupRef` whose `group` is `x-picket-ref: upstream_group`).
+ */
+export function groupSetting(schema: SchemaRoot): string | null {
+  for (const [key, prop] of Object.entries((schema as SchemaObject).properties ?? {})) {
+    const c = classify(prop, schema);
+    if (c.kind !== "union") continue;
+    if ((c.variants ?? []).some((v) => deref(v.properties?.group, schema)["x-picket-ref"] === "upstream_group") && (c.variants ?? []).some((v) => v.type === "array")) return key;
+  }
+  return null;
+}
+
+/** A module setting's value in words, for what Reset brings back. */
+export function configWords(v: unknown): string {
+  if (typeof v === "string") return v || "empty";
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (v === null || v === undefined) return "not set";
+  if (isGroupRef(v)) return `the upstream group ${v.group}`;
+  if (Array.isArray(v)) {
+    const ips = v.map((x) => (isPlain(x) && typeof x.ip === "string" ? x.ip : null));
+    if (v.length > 0 && ips.every((x) => x !== null)) return `${v.length} ${v.length === 1 ? "server" : "servers"} (${ips.join(", ")})`;
+    return v.length === 0 ? "none" : `${v.length} ${v.length === 1 ? "entry" : "entries"}`;
+  }
+  return Object.entries(v as Record<string, unknown>)
+    .filter(([, x]) => typeof x === "string" || typeof x === "number" || typeof x === "boolean")
+    .map(([k, x]) => `${humanize(k).toLowerCase()} ${String(x)}`)
+    .join(", ");
+}
+
+/** Whether a module setting is shown as a group of controls (labelled by a span, not for one control), as the schema form decides. */
+function isBlock(prop: unknown, root: SchemaRoot): boolean {
+  const c = classify(prop as SchemaObject, root);
+  if (c.kind === "array") return !["string", "number", "integer"].includes(classify(c.schema.items, root).kind);
+  return ["object", "map", "union", "any"].includes(c.kind);
+}
+
+/**
+ * Where a provider's servers come from (#11): listed here (the module's own list, with each
+ * server's address, TLS name and protocol), or a shared upstream group, whose members the
+ * provider asks in the group's order, each with its own protocol, so `transport` doesn't apply.
+ */
+function ServersField({ p, module, origin }: { p: FieldRenderProps; module?: LookupModule; origin?: React.ReactNode }) {
+  const { value, onChange, c, path, id } = p;
+  const list = c.variants?.find((v) => v.type === "array");
+  const group = isGroupRef(value) ? value.group : null;
+  // The list as it was before a group was chosen, to put back when the list is chosen again.
+  const [lastList, setLastList] = React.useState<unknown[]>(Array.isArray(value) ? value : []);
+  return (
+    <div className="space-y-3">
+      <Choice
+        legend="Where the questions go"
+        options={[
+          { value: "list", label: "Servers listed here", help: `Up to ${MAX_ASKED_MEMBERS} servers by address, tried in order, each over the provider's transport or its own of the same kind.` },
+          { value: "group", label: "A shared upstream group", help: `The members of a group from Upstreams, in the group's order, at most ${MAX_ASKED_MEMBERS}. An edit to the group reaches this provider without a save here.` },
+        ]}
+        value={group === null ? "list" : "group"}
+        onChange={(m) => {
+          if (m === "group") {
+            if (Array.isArray(value)) setLastList(value);
+            onChange({ group: "" });
+          } else onChange(lastList);
+        }}
+        field={{ id: `${id}-from`, error: null }}
+      />
+      {group === null ? (
+        list ? (
+          <SchemaField schema={list} name="" path={path} value={Array.isArray(value) ? value : []} onChange={onChange} required depth={2} />
+        ) : (
+          p.renderDefault()
+        )
+      ) : (
+        <GroupPicker
+          label="Upstream group"
+          help={`Plain or encrypted, with at most ${MAX_ASKED_MEMBERS} upstreams. The provider's transport doesn't apply: each upstream keeps its own protocol, and the provider is encrypted when the group is.`}
+          field={{ id: `${id}-group`, error: null }}
+          value={group || null}
+          onChange={(g) => onChange({ group: g ?? "" })}
+          problem={lookupGroupProblem}
+        >
+          {(g, upstreams) =>
+            groupTransport(g.upstreams ?? [], upstreams) === "plain" ? (
+              <AttentionCallout item={{ tone: "attention", title: "This group is plain DNS", effect: plainDnsWarning(module) }} />
+            ) : null
+          }
+        </GroupPicker>
+      )}
+      {origin}
+    </div>
+  );
+}
+
+/** Where a module setting's value comes from (#12): From preset …, Default, or Set here with Reset and what Reset brings back. */
+function ConfigOrigin({ api, path, name }: { api: LookupForm; path: string; name: string }) {
+  const prov = api.prov(path, configWords);
+  if (!prov) return null;
+  const inside = (api.inheritance?.overrides ?? []).filter((p) => under(p, path) && p !== path).map((p) => humanize(p.slice(path.length + 1).split(".").join(" ")).toLowerCase());
+  return (
+    <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground" data-slot="origin" data-path={path}>
+      <ProvenanceTag provenance={prov} />
+      {prov.source === "override" && inside.length > 0 && <span>({inside.join(", ")})</span>}
+      {prov.source === "override" && (
+        <Button type="button" variant="ghost" size="sm" className="h-auto px-1.5 py-0 text-caption" onClick={() => api.reset(path)} aria-label={`Reset ${name}`}>
+          <RotateCcwIcon className="size-3" /> Reset
+        </Button>
+      )}
+      {prov.source === "override" && (
+        <span>{prov.inherited === undefined ? "Without it, the module's own default applies." : `${prov.inheritedFrom ?? "The module's default"} would be ${prov.inherited}.`}</span>
+      )}
+    </p>
+  );
+}
+
+/**
+ * The module's own settings, from its schema: where the provider is, and how to ask it. A setting
+ * that can name a shared upstream group (#11) offers the module's list or a group; with a group,
+ * `transport` doesn't apply and is not shown. `origin` says under each setting where its value
+ * comes from (#12).
+ */
+export function ConnectionForm({ module, value, onChange, origin }: { module?: LookupModule; value: unknown; onChange: (v: unknown) => void; origin?: (key: string, name: string) => React.ReactNode }) {
+  const schema = module?.config_schema as SchemaRoot | undefined;
+  const servers = React.useMemo(() => (schema ? groupSetting(schema) : null), [schema]);
+  const overrides = React.useMemo<Record<string, FieldOverride>>(() => {
+    const out: Record<string, FieldOverride> = {
       "self_test.cron": ({ renderDefault, value: cron }) => {
         const text = typeof cron === "string" ? cron : "";
         const runs = text ? nextRuns(text, 3) : null;
@@ -124,14 +258,32 @@ export function ConnectionForm({ module, value, onChange }: { module?: LookupMod
           </div>
         );
       },
-    }),
-    [],
-  );
-  if (module) {
-    const schema = module.config_schema as SchemaRoot;
+    };
+    if (!schema) return out;
+    for (const [key, prop] of Object.entries((schema as SchemaObject).properties ?? {})) {
+      const name = humanize(key);
+      if (key === servers) {
+        // The list's own control comes back here once more, with the list's schema: that one is drawn as it is.
+        out[key] = blockOverride((p) => (p.c.kind === "union" ? <ServersField p={p} module={module} origin={origin?.(key, p.label)} /> : p.renderDefault()));
+        continue;
+      }
+      if (!origin) continue;
+      const inner = out[key];
+      const render = (p: FieldRenderProps) => (
+        <div className="space-y-1">
+          {inner ? inner(p) : p.renderDefault()}
+          {origin(key, p.label || name)}
+        </div>
+      );
+      out[key] = isBlock(prop, schema) ? blockOverride(render) : render;
+    }
+    return out;
+  }, [schema, servers, module, origin]);
+  if (module && schema) {
+    const hidden = servers && isGroupRef(isPlain(value) ? value[servers] : undefined) ? ["transport"] : [];
     return (
       <WithSecretPicker>
-        <SchemaForm schema={schema} root={schema} value={value} onChange={onChange} overrides={overrides} idPrefix={`lcfg-${module.id}`} />
+        <SchemaForm schema={schema} root={schema} value={value} onChange={onChange} overrides={overrides} hidden={hidden} idPrefix={`lcfg-${module.id}`} />
       </WithSecretPicker>
     );
   }
@@ -198,8 +350,10 @@ export function LookupBasics({ api }: { api: LookupForm }) {
   );
 }
 
-/** How the provider is reached: the module's own form. */
+/** How the provider is reached: the module's own form, each setting with where its value comes from. */
 export function LookupConnection({ api, module }: { api: LookupForm; module?: LookupModule }) {
+  const live = !!api.inheritance;
+  const origin = React.useCallback((key: string, name: string) => <ConfigOrigin api={api} path={`config.${key}`} name={name} />, [api]);
   return (
     <FormSection
       title="Connection"
@@ -211,7 +365,7 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
       }
       errors={api.errorsIn(["config"])}
     >
-      <ConnectionForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} />
+      <ConnectionForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} origin={live ? origin : undefined} />
       {api.field("config").error && (
         <p role="alert" className="text-small text-critical-foreground">
           {api.field("config").error}

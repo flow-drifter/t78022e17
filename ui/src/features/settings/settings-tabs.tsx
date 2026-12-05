@@ -15,12 +15,13 @@ import { useNow } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { formatSeconds, parseDuration, parseTime } from "@/lib/format";
 import { schemaDefault } from "@/lib/provenance";
 import { delayRows } from "./alert-delays";
 import { NumberInput, Setting, type SettingsFormApi } from "./settings-form";
-import { SETTING, firmwareVersion, isAddress, isDefault, type Crosscheck, type CrosscheckResolver, type FirmwareMin, type ResolverUpstream, type ResolverValue } from "./model";
+import { SETTING, firmwareVersion, isAddress, isDefault, type Crosscheck, type FirmwareMin, type ResolverGroup, type ResolverValue } from "./model";
+import { MAX_ASKED_MEMBERS, crosscheckConflicts, encryptedGroupProblem, forwardingUpstreams } from "@/features/network/references";
+import { GroupPicker } from "@/features/upstreams/group-picker";
 
 const SELECT = "h-9 w-full max-w-md rounded-md border border-input bg-background px-3 text-body";
 
@@ -200,51 +201,19 @@ export function AlertsTab({ api }: { api: SettingsFormApi }) {
   );
 }
 
-const QUAD9 = {
-  dot: { protocol: "dot", ip: "9.9.9.10", port: 853, tls_host: "dns10.quad9.net", path: null, operator: "quad9" },
-  doh: { protocol: "doh", ip: "9.9.9.10", port: 443, tls_host: "dns10.quad9.net", path: "/dns-query", operator: "quad9" },
-} satisfies Record<"dot" | "doh", CrosscheckResolver>;
-
-/** The address of an encrypted resolver: protocol, IP, port, TLS name, and the path for DoH. */
-function EndpointFields<T extends { protocol: "dot" | "doh"; ip: string; port?: number; tls_host: string; path?: string | null }>({ id, value, onChange }: { id: string; value: T; onChange: (v: T) => void }) {
-  return (
-    <div className="grid gap-3 sm:grid-cols-2">
-      <Field label="Protocol" id={`${id}-protocol`}>
-        {(c) => (
-          <Choice
-            {...c}
-            value={value.protocol}
-            onChange={(protocol) => onChange({ ...value, protocol, port: protocol === "doh" ? 443 : 853, path: protocol === "doh" ? (value.path ?? "/dns-query") : null })}
-            options={[
-              { value: "dot", label: "DNS over TLS (DoT)" },
-              { value: "doh", label: "DNS over HTTPS (DoH)" },
-            ]}
-          />
-        )}
-      </Field>
-      <Field label="IP address" id={`${id}-ip`} help="By address, so the lookup does not depend on another resolver.">
-        {(c) => <Input {...c} value={value.ip} onChange={(e) => onChange({ ...value, ip: e.target.value.trim() })} placeholder="9.9.9.10" />}
-      </Field>
-      <Field label="Port" id={`${id}-port`}>
-        {(c) => <NumberInput {...c} value={value.port ?? 853} onChange={(port) => onChange({ ...value, port: port ?? 0 })} min={1} max={65_535} />}
-      </Field>
-      <Field label="TLS name" id={`${id}-tls-host`} help="The name the resolver's certificate must be valid for.">
-        {(c) => <Input {...c} value={value.tls_host} onChange={(e) => onChange({ ...value, tls_host: e.target.value.trim() })} placeholder="dns10.quad9.net" />}
-      </Field>
-      {value.protocol === "doh" && (
-        <Field label="Path" id={`${id}-path`}>
-          {(c) => <Input {...c} value={value.path ?? ""} onChange={(e) => onChange({ ...value, path: e.target.value === "" ? null : e.target.value })} placeholder="/dns-query" />}
-        </Field>
-      )}
-    </div>
-  );
-}
+/** The cross-check's independence rule in words (config/validate.rs `crosscheck_independence`). */
+const INDEPENDENT =
+  "Each of its upstreams must be independent of the upstreams that forward your devices' queries (those of every profile's upstream group and of the groups its forward zones use): not one of them, and run by another operator, at another IP address and under another registrable TLS domain. Upstreams that only sit under Upstreams, in no such group, don't count. Core refuses a group that breaks this, naming the upstreams.";
 
 function CrosscheckFields({ api }: { api: SettingsFormApi }) {
   const cc = api.v.crosscheck as Crosscheck;
   const set = (patch: Partial<Crosscheck>) => api.set("crosscheck", { ...cc, ...patch });
   const def = schemaDefault("Settings", "crosscheck") as Crosscheck;
   const { id, error } = api.field("crosscheck");
+  const profiles = useEntities("profiles");
+  const zones = useEntities("forward-zones");
+  const groups = useEntities("upstream-groups");
+  const forwarding = profiles.data && zones.data && groups.data ? forwardingUpstreams(profiles.data, zones.data, groups.data) : null;
   const part = <K extends keyof Crosscheck>(key: K, words: (v: Crosscheck[K]) => string) =>
     JSON.stringify(cc[key]) === JSON.stringify(def[key]) ? ({ source: "default" } as const) : ({ source: "override", inherited: words(def[key]) } as const);
   const onOff = (v: boolean) => (v ? "on" : "off");
@@ -263,27 +232,30 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
         <AttentionCallout
           item={{
             tone: "attention",
-            title: "The cross-check resolver sees every name it checks",
-            effect: "Names that were answered as not existing, with an error or with no address, and names answered with a sinkhole or private address, are sent to it. Choose a resolver you would trust with those names.",
+            title: "The cross-check's upstreams see every name it checks",
+            effect: "Names that were answered as not existing, with an error or with no address, and names answered with a sinkhole or private address, are sent to them. Choose upstreams you would trust with those names.",
           }}
         />
-        <div className="space-y-3 rounded-md border p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-body font-medium">Resolver</span>
-            <span className="text-small text-muted-foreground">Fill in Quad9 (unfiltered):</span>
-            <Button type="button" size="sm" variant="outline" onClick={() => set({ resolver: { ...QUAD9.dot } })}>
-              DoT
-            </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => set({ resolver: { ...QUAD9.doh } })}>
-              DoH
-            </Button>
-          </div>
-          <p className="text-small text-muted-foreground">It must be run by someone other than your upstreams: core refuses a resolver whose operator or address is an upstream's, or whose TLS name belongs to the same domain as an upstream's.</p>
-          <EndpointFields id={`${id}-resolver`} value={cc.resolver ?? { protocol: "dot", ip: "", port: 853, tls_host: "", path: null, operator: "" }} onChange={(resolver) => set({ resolver })} />
-          <Field label="Operator" id={`${id}-operator`} help="Who runs the resolver, as one word (quad9). Core compares it with the operator of each upstream.">
-            {(c) => <Input {...c} className="max-w-xs" value={cc.resolver?.operator ?? ""} onChange={(e) => set({ resolver: { ...(cc.resolver ?? { protocol: "dot", ip: "", port: 853, tls_host: "", path: null }), operator: e.target.value } })} />}
-          </Field>
-        </div>
+        <GroupPicker
+          label="Upstream group that answers the cross-check"
+          help={
+            <>
+              Core asks its upstreams in the group&apos;s order, all over DNS over TLS or DNS over HTTPS, at most {MAX_ASKED_MEMBERS} of them; one that timed out is passed over for 30 s. {INDEPENDENT}
+            </>
+          }
+          field={{ id: `${id}-group`, error: null }}
+          value={cc.group ?? null}
+          onChange={(group) => set({ group })}
+          problem={encryptedGroupProblem}
+          operators
+        >
+          {(g, upstreams) => {
+            const conflicts = forwarding ? crosscheckConflicts(g.upstreams ?? [], upstreams, forwarding) : [];
+            return conflicts.length > 0 ? (
+              <AttentionCallout item={{ tone: "critical", title: "Core refuses this group for the cross-check", effect: `Its upstreams are not independent of the ones that forward queries: ${conflicts.join("; ")}.` }} />
+            ) : null;
+          }}
+        </GroupPicker>
         <SettingField label="Check answers that say a name does not exist" help="Answers of no such name, an error or no address are compared. This check also needs the DNSSEC audit to be on." provenance={part("negative", onOff)} onReset={() => set({ negative: def.negative })} effective={cc.negative ? "On." : "Off."}>
           {(c) => <Switch {...c} checked={cc.negative} onCheckedChange={(negative) => set({ negative })} />}
         </SettingField>
@@ -301,7 +273,7 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
         <SettingField label="Check the same answer again after" help="An answer already checked is not sent again within this time." provenance={part("dedupe_window", (d) => formatSeconds(parseDuration(d)))} onReset={() => set({ dedupe_window: def.dedupe_window })}>
           {(c) => <DurationInput {...c} value={cc.dedupe_window} onChange={(x) => set({ dedupe_window: x ?? "" })} units={["m", "h", "d"]} unitLabel="Check the same answer again after, unit" />}
         </SettingField>
-        <SettingField label="Cross-check lookup limit" help="The most lookups per minute sent to the cross-check resolver." provenance={part("max_per_minute", (n) => `${n} requests per minute`)} onReset={() => set({ max_per_minute: def.max_per_minute })}>
+        <SettingField label="Cross-check lookup limit" help="The most lookups per minute sent to the cross-check's upstreams." provenance={part("max_per_minute", (n) => `${n} requests per minute`)} onReset={() => set({ max_per_minute: def.max_per_minute })}>
           {(c) => <NumberInput {...c} value={cc.max_per_minute} onChange={(n) => set({ max_per_minute: n ?? 0 })} unit="requests per minute" min={1} max={100_000} />}
         </SettingField>
       </When>
@@ -368,11 +340,9 @@ export function AuditsTab({ api }: { api: SettingsFormApi }) {
   );
 }
 
-const NEW_UPSTREAM: ResolverUpstream = { protocol: "dot", ip: "", port: 853, tls_host: "", path: null, trust_store: null };
-
 export function DownloadsTab({ api }: { api: SettingsFormApi }) {
   const resolver = api.v.resolver as ResolverValue;
-  const upstream = resolver === "system" ? null : resolver;
+  const group = resolver === "system" ? null : resolver.group;
   const { id } = api.field("resolver");
   return (
     <>
@@ -380,27 +350,33 @@ export function DownloadsTab({ api }: { api: SettingsFormApi }) {
         <Setting
           api={api}
           k="resolver"
-          effective={upstream ? "Core asks this resolver directly, encrypted." : "Core uses the resolver of the machine it runs on. If that resolver is an edge of this Picket, feeds cannot be downloaded while the edge is down."}
+          effective={
+            group !== null
+              ? `Core asks the group's upstreams directly, encrypted: in the group's order (In order) or the fastest first (Fastest), skipping one that failed for 30 s. When none answers, the lookup fails: core never falls back to the host's resolver.`
+              : "Core uses the resolver of the machine it runs on. If that resolver is an edge of this Picket, feeds cannot be downloaded while the edge is down."
+          }
         >
           {(control) => (
             <Choice
               {...control}
-              value={upstream ? "upstream" : "system"}
-              onChange={(m) => api.set("resolver", m === "system" ? "system" : { ...NEW_UPSTREAM })}
+              value={group !== null ? "group" : "system"}
+              onChange={(m) => api.set("resolver", m === "system" ? "system" : ({ group: group ?? "" } satisfies ResolverGroup))}
               options={[
                 { value: "system", label: "The host's resolver" },
-                { value: "upstream", label: "An encrypted resolver, by address" },
+                { value: "group", label: "A shared upstream group" },
               ]}
             />
           )}
         </Setting>
-        {upstream && (
-          <div className="space-y-3 rounded-md border p-3">
-            <EndpointFields id={`${id}-upstream`} value={upstream} onChange={(u) => api.set("resolver", u)} />
-            <Field label="Certificate authorities" id={`${id}-trust`} help="PEM certificates the resolver's certificate must chain to. Leave empty to use the public certificate authorities.">
-              {(c) => <Textarea {...c} className="font-mono text-small" rows={3} value={upstream.trust_store ?? ""} onChange={(e) => api.set("resolver", { ...upstream, trust_store: e.target.value === "" ? null : e.target.value })} />}
-            </Field>
-          </div>
+        {group !== null && (
+          <GroupPicker
+            label="Upstream group core asks"
+            help={`Only a group of DNS over TLS or DNS over HTTPS upstreams, at most ${MAX_ASKED_MEMBERS} of them, is taken: core never sends these names in clear. A change to the group's upstreams reaches core's lookups at once.`}
+            field={{ id: `${id}-group`, error: null }}
+            value={group || null}
+            onChange={(g) => api.set("resolver", { group: g ?? "" } satisfies ResolverGroup)}
+            problem={encryptedGroupProblem}
+          />
         )}
       </FormSection>
       <FormSection title="Feeds">

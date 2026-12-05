@@ -56,14 +56,18 @@ export { StaleEntity };
  * Creates (no `id`) or replaces an entity, in its write queue; invalidates its kind and what
  * depends on it. A replace with `base` (the saved value the form was edited from) sends `body`
  * only while the entity still equals it; otherwise it throws `StaleEntity` and writes nothing.
+ * `check` replaces that comparison where the form was edited from something else than the
+ * entity's read (a lookup provider's stored intent, #12): it runs in the queue and throws
+ * `StaleEntity` itself.
  */
 export function useSaveEntity<K extends EntityKind>(kind: K) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, body, base, flags }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags }) =>
+    mutationFn: ({ id, body, base, flags, check }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void> }) =>
       id
         ? serialised(entityKey(kind, id), async () => {
-            if (base !== undefined) {
+            if (check) await check();
+            else if (base !== undefined) {
               const current = await getEntity(kind, id);
               if (!deepEqual(current, base)) throw new StaleEntity(current);
             }

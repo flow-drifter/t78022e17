@@ -1,0 +1,227 @@
+// Live defaults (#12, decision record 0220; DESIGN §6.3, API-NEEDS A-11): an entity that stores
+// its intent. Core resolves what it runs with from the code defaults, its preset and its own
+// overrides, and says where each leaf comes from. The form shows the effective value, keeps the
+// leaf paths set here, and a save sends the managed fields and those paths only, so saving an
+// unrelated edit never turns an inherited value into an override.
+//
+// The merge rules are core's (`config::layers`): objects merge key by key, at any depth; arrays,
+// scalars and `null` are leaves, replaced whole, as is a value of another JSON type. A missing
+// key inherits; a present key is an override even when it equals the inherited value, and
+// `null` is a value. Lookup providers are the one kind that adopts this so far.
+import { deepEqual, merge3 } from "@/lib/merge";
+import { schemaDefault } from "@/lib/provenance";
+import type { ResolvedView } from "@/api/types";
+
+/** The key under which a form's values carry the paths set here (sorted), beside the entity's fields. */
+export const OVERRIDES = "$overrides";
+
+const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isPlain(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+const isBranch = (v: unknown) => isPlain(v) && Object.keys(v).length > 0;
+
+/** `path` itself, or a path inside it. */
+export const under = (path: string, root: string) => path === root || path.startsWith(`${root}.`);
+
+/** The value at a dotted path; undefined where a step is not an object. */
+export function at(v: unknown, path: string): unknown {
+  let cur = v;
+  for (const k of path.split(".")) {
+    if (!isPlain(cur) || !Object.hasOwn(cur, k)) return undefined;
+    cur = cur[k];
+  }
+  return cur;
+}
+
+function copy<T>(v: T): T {
+  return v === undefined ? v : structuredClone(v);
+}
+
+/** A copy of `v` with the value at a dotted path replaced (`undefined` removes the key). A step that is not an object becomes one. */
+export function put<T>(v: T, path: string, x: unknown): T {
+  const [head, ...rest] = path.split(".");
+  if (head === undefined || FORBIDDEN.has(head)) return v;
+  const obj: Record<string, unknown> = isPlain(v) ? { ...v } : {};
+  if (rest.length === 0) {
+    if (x === undefined) Reflect.deleteProperty(obj, head);
+    else obj[head] = x;
+    return obj as T;
+  }
+  obj[head] = put(obj[head], rest.join("."), x);
+  return obj as T;
+}
+
+/** `over`'s values on top of `under`'s by core's rules: objects key by key, anything else whole. */
+export function overlay(base: unknown, over: unknown): unknown {
+  if (over === undefined) return copy(base);
+  if (!isPlain(base) || !isPlain(over)) return copy(over);
+  const out: Record<string, unknown> = copy(base);
+  for (const [k, x] of Object.entries(over)) if (!FORBIDDEN.has(k)) out[k] = overlay(out[k], x);
+  return out;
+}
+
+/** The leaf paths of a value: objects are walked key by key; anything else (a list, a scalar, `null`, an empty object) is one leaf. */
+export function leafPaths(v: unknown, prefix = ""): string[] {
+  if (!isBranch(v)) return prefix ? [prefix] : [];
+  return Object.entries(v as Record<string, unknown>).flatMap(([k, x]) => leafPaths(x, prefix ? `${prefix}.${k}` : k));
+}
+
+/** Two values the same for an override: `undefined` (inherit) and `null` (a value) differ at the top; inside a leaf, as `deepEqual` reads them. */
+function same(a: unknown, b: unknown): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return deepEqual(a, b);
+}
+
+/**
+ * The paths an edit at `prefix` changed, from `before` to `after`: each leaf that differs, on
+ * either side. Leaves the edit left as they were are not in it, so editing one field of the
+ * module's settings (the form hands over the whole object) sets that field alone.
+ */
+export function changedLeaves(before: unknown, after: unknown, prefix: string): string[] {
+  if (same(before, after)) return [];
+  if (isBranch(before) && isBranch(after)) {
+    const b = before as Record<string, unknown>;
+    const a = after as Record<string, unknown>;
+    return [...new Set([...Object.keys(b), ...Object.keys(a)])].flatMap((k) => changedLeaves(b[k], a[k], `${prefix}.${k}`));
+  }
+  return [...new Set([prefix, ...leafPaths(after, prefix)])];
+}
+
+/** The paths set here that are still leaves of the values (a path whose value became an object gives way to the object's leaves, one whose key was removed inherits), sorted. */
+export function normalize(overrides: Iterable<string>, values: unknown): string[] {
+  return [...new Set(overrides)].filter((p) => {
+    const x = at(values, p);
+    return x !== undefined && !isBranch(x);
+  }).sort();
+}
+
+/** What a kind keeps out of the layers: fields core manages, and of those the ones a save sends. */
+export interface Layers {
+  /** Identity, relationships, runtime state: never inherited, never an override. */
+  managed: readonly string[];
+  /** The managed fields a save sends (the preset reference among them). */
+  sent: readonly string[];
+  /** Whether the preset gives the inherited value at a path (see `originOf`). */
+  presetGives: (path: string, inherited: unknown) => boolean;
+}
+
+/**
+ * A lookup provider's (decision record 0220, "Lookup providers"). The preset gives the module's
+ * settings and the category it suggests; the defaults give the module no settings (the module
+ * applies its own), so a module setting the preset leaves out is the module's default, and a
+ * category the preset suggests is told from the default one only where it differs.
+ */
+export const LOOKUP_LAYERS: Layers = {
+  managed: ["id", "name", "module", "preset", "cache_generation", "last_self_test"],
+  sent: ["id", "name", "module", "preset"],
+  presetGives: (path, inherited) => (under(path, "config") ? inherited !== undefined : path === "category" && inherited !== undefined && !deepEqual(inherited, schemaDefault("LookupProviderDef", "category"))),
+};
+
+const isManaged = (layers: Layers, path: string) => layers.managed.some((m) => under(path, m));
+
+/** The paths an entity's stored intent sets, by core's view: its leaves outside the managed fields. An empty object over an inherited object sets nothing. */
+export function overridesOf(view: Pick<ResolvedView, "stored" | "inherited">, layers: Layers): string[] {
+  return leafPaths(view.stored).filter((p) => !isManaged(layers, p) && !(isPlain(at(view.stored, p)) && isPlain(at(view.inherited, p))));
+}
+
+/** What a save sends: the managed fields it sends, and the value of each path set here, nested. */
+export function intentOf(values: unknown, overrides: readonly string[], layers: Layers): Record<string, unknown> {
+  let body: Record<string, unknown> = {};
+  for (const k of layers.sent) {
+    const x = at(values, k);
+    body[k] = x === undefined && k === "preset" ? null : copy(x);
+  }
+  for (const p of overrides) {
+    const x = at(values, p);
+    if (x !== undefined) body = put(body, p, copy(x));
+  }
+  return body;
+}
+
+/** A stored intent without what core sets on its own (a self-test's result, the cache generation): what a save's check compares. */
+export function storedIntent(stored: unknown, layers: Layers): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(isPlain(stored) ? stored : {})) {
+    if (layers.managed.includes(k) && !layers.sent.includes(k)) continue;
+    out[k] = copy(x);
+  }
+  return out;
+}
+
+/** An intent as one leaf per path, each wrapped so `null` (a value) and a missing key (inherit) stay apart in a merge. */
+function flat(intent: unknown, layers: Layers): Record<string, [unknown]> {
+  const out: Record<string, [unknown]> = {};
+  const obj = isPlain(intent) ? intent : {};
+  for (const k of layers.sent) if (Object.hasOwn(obj, k)) out[k] = [obj[k]];
+  const rest = Object.fromEntries(Object.entries(obj).filter(([k]) => !layers.managed.includes(k)));
+  for (const p of leafPaths(rest)) out[p] = [at(rest, p)];
+  return out;
+}
+
+/**
+ * "Save mine over it" for an intent: the changes from `base` to `mine` on top of `theirs`, path
+ * by path (mine wins where both changed one). Where one side made a path a leaf and the other
+ * set a path inside it (servers as a list against servers from a group), mine wins too.
+ */
+export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, layers: Layers): Record<string, unknown> {
+  const m = flat(mine, layers);
+  const merged = merge3(flat(base, layers), m, flat(theirs, layers));
+  const paths = Object.keys(merged).sort();
+  const keep = paths.filter((p) => {
+    const clash = paths.find((q) => q !== p && (under(q, p) || under(p, q)));
+    return clash === undefined || (Object.hasOwn(m, p) && deepEqual(m[p], merged[p]));
+  });
+  let out: Record<string, unknown> = {};
+  for (const p of keep) out = put(out, p, copy(merged[p]?.[0]));
+  return out;
+}
+
+/**
+ * The values a form shows on top of what is inherited now: `inherited` (over `display`, what a
+ * control shows where nothing is inherited, such as a module's own defaults), the managed fields
+ * as the form has them, and each path set here with the form's value.
+ */
+export function rebase(values: unknown, overrides: readonly string[], inherited: unknown, layers: Layers, display?: unknown): Record<string, unknown> {
+  let next = overlay(display ?? {}, inherited) as Record<string, unknown>;
+  for (const k of layers.managed) {
+    const x = at(values, k);
+    if (x !== undefined) next = put(next, k, copy(x));
+  }
+  for (const p of overrides) next = put(next, p, copy(at(values, p)));
+  return next;
+}
+
+/** Where an inherited value comes from: the release's default or the preset the entity names. */
+export type Origin = { source: "default" } | { source: "preset"; preset: string };
+
+/** The preset layer of a view's chain, if it names one. */
+export function presetLayer(view: Pick<ResolvedView, "chain"> | undefined) {
+  return view?.chain.find((l) => l.layer === "preset");
+}
+
+/** The preset's title as the chain gives it (its id without one). */
+export const presetTitle = (view: Pick<ResolvedView, "chain"> | undefined) => {
+  const l = presetLayer(view);
+  return l ? l.title || l.id || "" : null;
+};
+
+/**
+ * Where the value at `path` comes from while nothing is set there: core's provenance where it
+ * reported the path inherited, or, for a path set here, the layer core names in `inherited_from`.
+ * Where neither tells (a path set here since the view was read), `presetGives` does.
+ */
+export function originOf(view: ResolvedView | undefined, path: string, presetGives: (path: string, inherited: unknown) => boolean): Origin {
+  const title = presetTitle(view);
+  if (!view) return { source: "default" };
+  const reported = Object.entries(view.provenance).find(([p]) => under(p, path) || under(path, p))?.[1];
+  if (reported?.source === "preset") return { source: "preset", preset: title || reported.preset || "" };
+  if (reported?.source === "default") return { source: "default" };
+  // An override: core says which layer its inherited value comes from.
+  if (reported?.source === "override" && reported.inherited_from === "preset" && title !== null) return { source: "preset", preset: title };
+  if (reported?.source === "override" && reported.inherited_from === "default") return { source: "default" };
+  if (title === null || view.preset_problem) return { source: "default" };
+  return presetGives(path, at(view.inherited, path)) ? { source: "preset", preset: title } : { source: "default" };
+}

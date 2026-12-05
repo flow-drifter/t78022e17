@@ -1,6 +1,7 @@
 import { vi } from "vitest";
 import fixtures from "./fixtures/core.json";
 import alertKinds from "./fixtures/alert-kinds.json";
+import { resolveIntent } from "./lookup-core";
 import { answerViolations, contractViolations, isJsonType, refusalViolations } from "./contract";
 import { protectionAnswer, reachAnswer, withConfigured } from "./devices";
 import { withRollout } from "./rollout";
@@ -158,6 +159,13 @@ export function mockApi(routes: Route[] = []) {
     }
     // Core's catalogue of alert kinds, as a real core answered it (fixtures/alert-kinds.json).
     if (req.method === "GET" && path === "/alert-kinds") return respond(200, alertKinds);
+    // A lookup provider's view (#12) by a core with the captured layers (test/lookup-core.ts):
+    // a draft's, and a provider's that a test serves without one, stored with every field it
+    // holds (core's adoption of a provider without a recorded intent, decision record 0220).
+    if (req.method === "POST" && path === "/lookup-providers/resolve") return respond(200, resolveIntent((body as Record<string, unknown> | undefined) ?? {}));
+    const resolvedOf = req.method === "GET" ? /^\/lookup-providers\/([^/]+)\/resolved$/.exec(path) : null;
+    const adopted = resolvedOf ? lookup(`/lookup-providers/${resolvedOf[1]}`) : undefined;
+    if (adopted && typeof adopted === "object") return respond(200, resolveIntent(adopted as Record<string, unknown>));
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
     if (w5 !== undefined) return respond(200, withConfigured(path, w5, lookup));
     if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
@@ -188,7 +196,7 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
   };
 }
 
-/** The calls that change something: exclude GETs and the read-only listener and interface checks. */
+/** The calls that change something: exclude GETs, the read-only listener and interface checks, and a lookup provider draft's view (#12). */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || c.path === "/lookup-providers/resolve" || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
 }

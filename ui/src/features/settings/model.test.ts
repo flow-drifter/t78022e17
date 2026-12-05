@@ -126,13 +126,14 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
     expect(problems({ crosscheck: { ...cc, block_page_ips: ["146.112.61.0/24"] } }).crosscheck).toMatch(/every block page address must be one IP address, not a range/i);
   });
 
-  it("checks an encrypted resolver as core does: an address, a port, a TLS name, a DoH path from /", () => {
-    const upstream = { protocol: "doh", ip: "9.9.9.9", port: 443, tls_host: "dns.quad9.net", path: "/dns-query", trust_store: null };
-    expect(problems({ resolver: upstream })).toEqual({});
-    expect(problems({ resolver: { ...upstream, ip: "0.0.0.0" } }).resolver).toMatch(/must be one IP address/);
-    expect(problems({ resolver: { ...upstream, port: 0 } }).resolver).toMatch(/port must be from 1 to 65535/);
-    expect(problems({ resolver: { ...upstream, path: "dns-query" } }).resolver).toMatch(/DoH path must start with \//);
-    expect(problems({ resolver: { ...upstream, tls_host: "" } }).resolver).toMatch(/needs its TLS name/);
+  it("asks for the shared upstream group core's resolver and the cross-check name, as core does (#11)", () => {
+    expect(problems({ resolver: { group: "quad9-dot" } })).toEqual({});
+    expect(problems({ resolver: { group: "" } }).resolver).toBe("Choose the upstream group core asks, or use the host's resolver.");
+    expect(problems({ crosscheck: { ...cc, enabled: true, group: "quad9-dot" } })).toEqual({});
+    // settings.rs `validate`: on without a group, or a group named by an empty id.
+    expect(problems({ crosscheck: { ...cc, enabled: true, group: null } }).crosscheck).toBe("The cross-check needs an upstream group.");
+    expect(problems({ crosscheck: { ...cc, enabled: false, group: "" } }).crosscheck).toBe("Choose the cross-check's upstream group.");
+    expect(problems({ crosscheck: { ...cc, enabled: false, group: null } })).toEqual({});
   });
 
   it("names a delay that has no time by the words its row shows, and keeps core's 7 days", () => {

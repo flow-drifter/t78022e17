@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { PlusIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
+import type { Consumer } from "@/components/patterns/impact";
 import { Empty, Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { QueryView } from "@/components/patterns/states";
 import { StatusText } from "@/components/patterns/status";
@@ -11,7 +12,7 @@ import type { ForwardZoneDef, ProfileDef, UpstreamDef, UpstreamGroupDef } from "
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, ZONE_FALLBACK, label } from "@/lib/terms";
 import { ConfigRollout } from "@/features/rollout/rollout";
 import { joinBind } from "@/features/network/addresses";
-import { groupTransport, upstreamUsers, zoneUsers } from "@/features/network/references";
+import { groupTransport, groupUsers, upstreamUsers, zoneUsers, type GroupNamers } from "@/features/network/references";
 import { TRANSPORT_WORD } from "./group-page";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
 
@@ -33,8 +34,8 @@ function More({ n }: { n: number }) {
 }
 
 /** "Used by" as words: the profiles and zones by name, or that nothing uses it (a state, not a blank). */
-function Users({ profiles, zones, none }: { profiles: ProfileDef[]; zones?: ForwardZoneDef[]; none: string }) {
-  const n = profiles.length + (zones?.length ?? 0);
+function Users({ profiles, zones, others = [], none }: { profiles: ProfileDef[]; zones?: ForwardZoneDef[]; /** Core's resolver, the cross-check, lookup providers (#11). */ others?: Consumer[]; none: string }) {
+  const n = profiles.length + (zones?.length ?? 0) + others.length;
   if (n === 0) return <StatusText tone="neutral">{none}</StatusText>;
   const items = [
     ...profiles.map((p) => (
@@ -45,6 +46,12 @@ function Users({ profiles, zones, none }: { profiles: ProfileDef[]; zones?: Forw
     ...(zones ?? []).map((z) => (
       <Link key={`z:${z.id}`} to="/forward-zones/$zoneId" params={{ zoneId: z.id ?? "" }} className="hover:underline">
         zone <SafeText mono>{z.zone || z.id}</SafeText>
+      </Link>
+    )),
+    ...others.map((c) => (
+      <Link key={`o:${c.kind}:${c.label}`} to={c.to} params={c.params as never} search={c.search as never} className="hover:underline">
+        {c.kind === "Lookup provider" ? "lookup provider " : ""}
+        <SafeText>{c.kind === "Setting" ? c.label.toLowerCase() : c.label}</SafeText>
       </Link>
     )),
   ];
@@ -61,7 +68,7 @@ function Users({ profiles, zones, none }: { profiles: ProfileDef[]; zones?: Forw
   );
 }
 
-function Groups({ groups, upstreams, profiles, zones, known }: { groups: UpstreamGroupDef[]; upstreams: UpstreamDef[]; profiles: ProfileDef[]; zones: ForwardZoneDef[]; known: boolean }) {
+function Groups({ groups, upstreams, profiles, zones, namers, known }: { groups: UpstreamGroupDef[]; upstreams: UpstreamDef[]; profiles: ProfileDef[]; zones: ForwardZoneDef[]; namers: GroupNamers; known: boolean }) {
   const by = new Map(upstreams.map((u) => [u.id ?? "", u]));
   const columns: Column<UpstreamGroupDef>[] = [
     {
@@ -115,7 +122,7 @@ function Groups({ groups, upstreams, profiles, zones, known }: { groups: Upstrea
       from: "md",
       cell: (g) =>
         known ? (
-          <Users profiles={profiles.filter((p) => p.upstream_group === g.id)} zones={zones.filter((z) => z.group === g.id)} none="Not used: no query goes through it" />
+          <Users profiles={profiles.filter((p) => p.upstream_group === g.id)} zones={zones.filter((z) => z.group === g.id)} others={groupUsers(g.id ?? "", [], [], namers)} none="Not used: no query goes through it" />
         ) : (
           <span className="text-small text-muted-foreground">Not known yet</span>
         ),
@@ -254,7 +261,9 @@ export function UpstreamsPage() {
   const zones = useEntities("forward-zones");
   const profiles = useEntities("profiles");
   const settings = useSettings();
+  const lookupProviders = useEntities("lookup-providers");
   const resolver = settings.data?.settings.resolver;
+  const namers: GroupNamers = { settings: settings.data?.settings, lookupProviders: lookupProviders.data };
   const known = profiles.data !== undefined && zones.data !== undefined;
   return (
     <div className="space-y-4">
@@ -265,7 +274,7 @@ export function UpstreamsPage() {
       <ConfigRollout followKey={UPSTREAMS_FOLLOW} title="The change's way to the edges" />
       <Panel title="Upstream groups" description="What a profile resolves through. A group's upstreams are all encrypted or all plain." actions={<New to="/new/upstream-group">New upstream group</New>}>
         <QueryView query={groups} what="Upstream groups" rows={3}>
-          {(list) => <Groups groups={list} upstreams={upstreams.data ?? []} profiles={profiles.data ?? []} zones={zones.data ?? []} known={known} />}
+          {(list) => <Groups groups={list} upstreams={upstreams.data ?? []} profiles={profiles.data ?? []} zones={zones.data ?? []} namers={namers} known={known} />}
         </QueryView>
       </Panel>
       <Panel title="Upstreams" description="Single resolvers. One answers queries only through the groups that list it." actions={<New to="/new/upstream">New upstream</New>}>
@@ -289,7 +298,13 @@ export function UpstreamsPage() {
         ) : resolver === "system" ? (
           <>Core&apos;s own lookups (feed and provider host names) use the system resolver of core&apos;s host, not these.</>
         ) : (
-          <>Core&apos;s own lookups (feed and provider host names) use the resolver set for core, not these.</>
+          <>
+            Core&apos;s own lookups (feed and provider host names) go through the upstream group{" "}
+            <Link to="/upstream-groups/$groupId" params={{ groupId: resolver.group }} className="underline underline-offset-2">
+              <SafeText>{resolver.group}</SafeText>
+            </Link>
+            .
+          </>
         )}{" "}
         <Link to="/settings" className="underline underline-offset-2">
           Core&apos;s resolver is in Settings

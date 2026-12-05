@@ -1,6 +1,12 @@
 // The form state of a bundle, a feed, a feed provider or a lookup provider (DESIGN §6.8): one
 // draft of the whole entity, saved by one Save, checked against the entity it was edited from,
 // and followed to the edges under the object's key.
+//
+// An entity that stores its intent (#12: lookup providers) is edited in the inheritance mode
+// (`inherit`, features/lists/inherit.ts): the form shows what the entity runs with, keeps the
+// paths set here beside the values, says where every other value comes from (core's provenance),
+// and a save sends the managed fields and the paths set here only. The other kinds keep the
+// fallback of DESIGN §6.3: a value equal to the document's default reads as Default.
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useHeldText, usePageDraftGuard } from "@/components/patterns/drafts";
@@ -8,14 +14,15 @@ import type { SectionNote } from "@/components/patterns/form";
 import { useFormState, type FormApi } from "@/components/patterns/form-shell";
 import type { Provenance } from "@/components/patterns/setting-field";
 import { ENTITY_SCHEMA, getEntity, type EntityTypes, type SaveFlags } from "@/api/entities";
-import { ApiError } from "@/api/errors";
+import { ApiError, StaleEntity } from "@/api/errors";
 import { invalidateConfig, qk, useSaveEntity } from "@/api/queries";
-import type { Issue, Outcome } from "@/api/types";
+import type { Issue, Outcome, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import { deepEqual, mergeKeepingMine } from "@/lib/merge";
 import { schemaDefault, schemaProvenance } from "@/lib/provenance";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { OVERRIDES, at, changedLeaves, intentOf, mergeIntents, normalize, originOf, overlay, overridesOf, rebase, storedIntent, under as inside, type Layers, type Origin } from "./inherit";
 
 export type ListsKind = "bundles" | "feeds" | "feed-providers" | "lookup-providers";
 
@@ -38,6 +45,37 @@ export function withValueAt<T>(v: T, path: string, x: unknown): T {
   };
 }
 
+/** Live defaults for a form (#12): what the entity inherits, and how its intent is kept. */
+export interface Inherit {
+  /**
+   * Core's view: of the saved entity (`/resolved`) when editing one, of the draft (`/resolve`)
+   * for a new one; undefined while it is read (a new one's draft then inherits `start`).
+   */
+  view: ResolvedView | undefined;
+  layers: Layers;
+  /** What a control shows where nothing is inherited, under the inherited values (a module's own defaults). */
+  display?: unknown;
+  /** Core's view of the saved entity read again: a save's check and "Save mine over it" compare stored intents. */
+  read: (id: string) => Promise<ResolvedView>;
+}
+
+/** The inheritance mode's state, for the page around the form. */
+export interface Inheritance {
+  view: ResolvedView | undefined;
+  /** The paths set here in the draft, sorted. */
+  overrides: string[];
+  /** Whether the draft sets the path, or a path inside it, here. */
+  isSet: (path: string) => boolean;
+  /** Where the value at a path comes from while nothing is set there. */
+  origin: (path: string) => Origin;
+  /** What the path would be without the draft's value (Reset brings it back). */
+  inherited: (path: string) => unknown;
+  /** What a save sends now. */
+  intent: Record<string, unknown>;
+  /** What the saved entity stores, in the same form; null for a new one. */
+  savedIntent: Record<string, unknown> | null;
+}
+
 export interface ListsFormApi<K extends ListsKind> {
   kind: K;
   form: FormApi<EntityTypes[K]>;
@@ -49,13 +87,16 @@ export interface ListsFormApi<K extends ListsKind> {
   set: (path: string, value: unknown) => void;
   /** What a `Field` needs for the field at a path: the id the error summary links to, and its problem. */
   field: (path: string) => { id: string; error: string | null };
-  /** Where a value comes from, by core's API document: Default, or Set here with what Reset brings back. */
+  /**
+   * Where a value comes from: Set here (with what Reset brings back), From preset …, or Default.
+   * In the inheritance mode by core's provenance; otherwise by core's API document.
+   */
   prov: (path: string, say?: (def: unknown) => string) => Provenance | undefined;
-  /** Writes the document's default back. */
+  /** Puts back what is inherited (the document's default outside the inheritance mode). */
   reset: (path: string) => void;
   /** Problems under any of these paths, for a section's head. */
   errorsIn: (paths: string[]) => number;
-  /** Which of these settings differ from the default, for a collapsed section's head. */
+  /** Which of these settings are set here (differ from the default, outside the inheritance mode), for a collapsed section's head. */
   notesIn: (specs: { path: string; label: string; say?: (v: unknown) => string }[]) => SectionNote[];
   /** Field path → label, for the error summary. */
   labels: Record<string, string>;
@@ -66,6 +107,8 @@ export interface ListsFormApi<K extends ListsKind> {
   held: ReturnType<typeof useHeldText>;
   /** What core warned about on the last save. */
   warnings: Issue[];
+  /** The inheritance mode's state; undefined outside it. */
+  inheritance?: Inheritance;
 }
 
 /**
@@ -109,10 +152,30 @@ export class NotSaved extends Error {
   }
 }
 
+type Values = Record<string, unknown>;
+
+/** The paths set here that a form's values carry. */
+const overridesIn = (v: unknown): string[] => ((v as Values | undefined)?.[OVERRIDES] as string[] | undefined) ?? [];
+
+/** A value in words, for "Default would be …" where the caller gives no words of its own. */
+function words(v: unknown): string {
+  if (typeof v === "string") return v || "empty";
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (v === null) return "none";
+  if (Array.isArray(v)) return v.length === 0 ? "none" : v.every((x) => typeof x === "string" || typeof x === "number") ? v.join(", ") : `${v.length} ${v.length === 1 ? "entry" : "entries"}`;
+  return JSON.stringify(v);
+}
+
+/** "Default would be …", or "The preset Quad9 would be …". */
+export const inheritedFrom = (o: Origin) => (o.source === "preset" ? `The preset ${o.preset}` : undefined);
+
+type WriteArgs<K extends ListsKind> = { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void> };
+
 /**
  * The form of one entity of the Lists area. `start` is what a new one begins as. `followKey` is
  * the key its way to the edges is followed under. `flags` are sent with a replace (a lookup
- * provider's "clear cached verdicts", a feed provider's confirmed feed deletion).
+ * provider's "clear cached verdicts", a feed provider's confirmed feed deletion). `inherit` puts
+ * the form in the inheritance mode (lookup providers only).
  */
 export function useListsForm<K extends ListsKind>({
   kind,
@@ -127,6 +190,7 @@ export function useListsForm<K extends ListsKind>({
   onSaved,
   save: saveOver,
   issueAt,
+  inherit,
 }: {
   kind: K;
   saved?: EntityTypes[K];
@@ -146,15 +210,8 @@ export function useListsForm<K extends ListsKind>({
    */
   issueAt?: (issue: Issue) => Issue;
   /** Replaces the write itself (a save that needs a second, confirmed attempt). Gets the default write. */
-  save?: (
-    args: {
-      id?: string;
-      body: EntityTypes[K];
-      base?: EntityTypes[K];
-      flags?: SaveFlags;
-    },
-    write: (args: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags }) => Promise<Outcome>,
-  ) => Promise<Outcome>;
+  save?: (args: WriteArgs<K>, write: (args: WriteArgs<K>) => Promise<Outcome>) => Promise<Outcome>;
+  inherit?: Inherit;
 }): ListsFormApi<K> {
   const edges = useEdgeStatuses();
   const mutation = useSaveEntity(kind);
@@ -167,23 +224,35 @@ export function useListsForm<K extends ListsKind>({
   });
   const component = ENTITY_SCHEMA[kind];
   const creating = saved === undefined;
-  const initial = React.useMemo(() => saved ?? start ?? (schemaDefault(component) as EntityTypes[K]), [saved, start, component]);
+  const view = inherit?.view;
+  const layers = inherit?.layers;
+  const display = inherit?.display;
+  const begin = React.useMemo(() => start ?? (schemaDefault(component) as EntityTypes[K]), [start, component]);
+  // Inheritance mode: a saved entity's values are what it runs with (over what the controls
+  // show where nothing is inherited), with the paths its intent sets; a new one starts from
+  // `start` with none set, and takes what it inherits as its draft view comes (below), so its
+  // starting values stay put under what is typed.
+  const initial = React.useMemo(() => {
+    if (!layers) return saved ?? begin;
+    if (saved && view) return { ...(overlay(display ?? {}, view.effective) as Values), [OVERRIDES]: overridesOf(view, layers) } as EntityTypes[K];
+    return { ...(begin as Values), [OVERRIDES]: [] } as EntityTypes[K];
+  }, [saved, begin, view, layers, display]);
   const [warnings, setWarnings] = React.useState<Issue[]>([]);
 
-  const form = useFormState<EntityTypes[K], EntityTypes[K] | undefined>({
+  const form = useFormState<EntityTypes[K], unknown>({
     initial,
     // The entity the draft was started from (`base` below) is what a save checks core still has:
     // a read that brings other values under an edit does not move it, so a plain Save cannot
-    // write over a change the form has just reported.
-    source: saved,
+    // write over a change the form has just reported. In the inheritance mode, core's view.
+    source: inherit ? view : saved,
     validate,
     save: async (values, { overwrite, base }) => {
       const id = (values as { id?: string }).id ?? "";
       const key = followKey(id);
-      const send = async (args: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags }) => {
+      const send = async (args: WriteArgs<K>) => {
         followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges);
         try {
-          const write = (a: typeof args) => mutation.mutateAsync(a);
+          const write = (a: WriteArgs<K>) => mutation.mutateAsync(a);
           const outcome = saveOver ? await saveOver(args, write) : await write(args);
           followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
           setWarnings(outcome.warnings.filter((w) => w.severity !== "error"));
@@ -199,22 +268,42 @@ export function useListsForm<K extends ListsKind>({
       };
       if (holds.current) throw new NotSaved("Nothing was saved: a field holds text that is not part of the form yet (JSON that does not parse, or an item typed but not added). Correct or clear it, then save.");
       if (beforeSave && !(await beforeSave(values, saved))) throw new NotSaved();
+      // What a save sends: the whole entity, or in the inheritance mode its intent.
+      const intent = layers ? (intentOf(values, overridesIn(values), layers) as EntityTypes[K]) : values;
       if (!saved) {
-        const outcome = await send({ body: values });
+        const outcome = await send({ body: intent });
         void qc.invalidateQueries({ queryKey: qk.changes });
         guard.allowNext();
         onSaved?.(id, outcome);
         return;
       }
-      let against = base ?? saved;
-      let body = values;
-      if (overwrite) {
-        // "Save mine over it": the reader's changes on top of what core has now.
-        const current = await getEntity(kind, id);
-        body = mergeKeepingMine(against, values, current).value;
-        against = current;
+      let outcome: Outcome;
+      if (inherit && layers) {
+        // The intent the draft was edited from, and core's now: "Save mine over it" merges the
+        // stored forms, so a path set elsewhere stays set and one reset elsewhere stays reset.
+        let against = (base as ResolvedView | undefined) ?? view;
+        let body = intent;
+        if (overwrite) {
+          const current = await inherit.read(id);
+          body = mergeIntents(storedIntent(against?.stored, layers), intent, storedIntent(current.stored, layers), layers);
+          against = current;
+        }
+        const check = async () => {
+          const now = await inherit.read(id);
+          if (!deepEqual(storedIntent(now.stored, layers), storedIntent(against?.stored, layers))) throw new StaleEntity(now.effective);
+        };
+        outcome = await send({ id, body, flags: flags?.(), check });
+      } else {
+        let against = (base as EntityTypes[K] | undefined) ?? saved;
+        let body = values;
+        if (overwrite) {
+          // "Save mine over it": the reader's changes on top of what core has now.
+          const current = await getEntity(kind, id);
+          body = mergeKeepingMine(against, values, current).value;
+          against = current;
+        }
+        outcome = await send({ id, body, base: against, flags: flags?.() });
       }
-      const outcome = await send({ id, body, base: against, flags: flags?.() });
       void qc.invalidateQueries({ queryKey: qk.changes });
       // The page reads the entity again before another save can start from it.
       await qc.invalidateQueries({ queryKey: qk.entity(kind, id) });
@@ -224,18 +313,58 @@ export function useListsForm<K extends ListsKind>({
 
   const unshown = useUnshown(form);
   const v = form.values;
-  const set = React.useCallback(
-    (path: string, value: unknown) => {
-      const at = path.indexOf(".");
-      if (at < 0) {
-        form.set(path as keyof EntityTypes[K], value as never);
-        return;
+  // The values with every change of this event in them: several `set`s in one handler (a
+  // module chosen, its settings put back) each start from the one before.
+  const latest = React.useRef(v as Values);
+  React.useLayoutEffect(() => {
+    latest.current = form.values;
+  });
+  // Writes the fields that changed; `touched` (the field an edit was made in) is written in any
+  // case, so core's complaint about the value it replaced goes with it.
+  const write = React.useCallback(
+    (next: Values, touched?: string) => {
+      const cur = latest.current;
+      latest.current = next;
+      for (const k of new Set([...Object.keys(cur), ...Object.keys(next)])) {
+        if (k === touched || (next[k] !== cur[k] && JSON.stringify(next[k]) !== JSON.stringify(cur[k]))) form.set(k as keyof EntityTypes[K], next[k] as never);
       }
-      const top = path.slice(0, at) as keyof EntityTypes[K];
-      form.set(top, withValueAt(form.values, path, value)[top]);
     },
     [form],
   );
+  const managed = React.useCallback((path: string) => !!layers && layers.managed.some((m) => inside(path, m)), [layers]);
+  const set = React.useCallback(
+    (path: string, value: unknown) => {
+      const cur = latest.current;
+      let next = withValueAt(cur, path, value);
+      if (layers && !managed(path)) {
+        // An edit sets the leaves it changed here, and nothing else.
+        const changed = changedLeaves(valueAt(cur, path), value, path);
+        if (changed.length > 0) next = { ...next, [OVERRIDES]: normalize([...overridesIn(cur), ...changed], next) };
+      }
+      write(next, path.split(".")[0]);
+    },
+    [layers, managed, write],
+  );
+
+  // What is inherited, as the controls show it: core's inherited values over what a control
+  // shows where nothing is (a new entity's start until its draft view is read).
+  const inheritedValues = React.useMemo(() => {
+    if (!layers) return undefined;
+    const base = view?.inherited ?? Object.fromEntries(Object.entries(begin as Values).filter(([k]) => !layers.managed.includes(k)));
+    return overlay(display ?? {}, base) as Values;
+  }, [layers, view, display, begin]);
+
+  // A new entity follows what it inherits: a module or a preset chosen brings its values in
+  // under every path set here.
+  const following = creating && layers ? JSON.stringify(inheritedValues ?? null) : "";
+  React.useEffect(() => {
+    if (!following || !layers || !inheritedValues) return;
+    const cur = latest.current;
+    write({ ...rebase(cur, overridesIn(cur), inheritedValues, layers), [OVERRIDES]: overridesIn(cur) });
+    // Once per change of what is inherited.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [following]);
+
   const labels: Record<string, string> = {};
   for (const path of Object.keys(form.errors)) {
     const known = Object.keys(fieldLabels)
@@ -255,6 +384,23 @@ export function useListsForm<K extends ListsKind>({
       held.reset();
     },
   };
+
+  const overrides = overridesIn(v);
+  const isSet = (path: string) => overrides.some((p) => inside(p, path));
+  const origin = (path: string) => originOf(view, path, layers?.presetGives ?? (() => false));
+  const inheritedAt = (path: string) => at(inheritedValues, path);
+  const inheritance: Inheritance | undefined = layers
+    ? {
+        view,
+        overrides,
+        isSet,
+        origin,
+        inherited: inheritedAt,
+        intent: intentOf(v, overrides, layers),
+        savedIntent: saved ? intentOf(initial, overridesIn(initial), layers) : null,
+      }
+    : undefined;
+
   return {
     kind,
     form: shown,
@@ -265,14 +411,31 @@ export function useListsForm<K extends ListsKind>({
     set,
     field: (path) => form.field(path),
     prov: (path, say) => {
-      const p = schemaProvenance(component, path.split("."), valueAt(v, path), say);
-      return p ?? undefined;
+      if (!layers) return schemaProvenance(component, path.split("."), valueAt(v, path), say) ?? undefined;
+      if (managed(path)) return undefined;
+      const o = origin(path);
+      if (isSet(path)) {
+        const back = inheritedAt(path);
+        return { source: "override", inherited: back === undefined ? undefined : say ? say(back) : words(back), inheritedFrom: inheritedFrom(o) };
+      }
+      return o.source === "preset" ? { source: "preset", preset: o.preset } : { source: "default" };
     },
-    reset: (path) => set(path, schemaDefault(component, path.split("."))),
+    reset: (path) => {
+      if (!layers) {
+        set(path, schemaDefault(component, path.split(".")));
+        return;
+      }
+      // Removes what the draft sets at the path and inside it, and puts back what is inherited.
+      const cur = latest.current;
+      const back = inheritedAt(path);
+      const next = withValueAt(cur, path, back === undefined ? undefined : structuredClone(back));
+      write({ ...next, [OVERRIDES]: overridesIn(cur).filter((p) => !inside(p, path)) }, path.split(".")[0]);
+    },
     errorsIn: (paths) => Object.keys(form.errors).filter((e) => paths.some((p) => under(e, p))).length,
     notesIn: (specs) =>
       specs
         .filter((s) => {
+          if (layers) return isSet(s.path);
           const def = schemaDefault(component, s.path.split("."));
           return def !== undefined && !deepEqual(valueAt(v, s.path) ?? null, def ?? null);
         })
@@ -288,5 +451,6 @@ export function useListsForm<K extends ListsKind>({
     guard,
     held,
     warnings,
+    inheritance,
   };
 }

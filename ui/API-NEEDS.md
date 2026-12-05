@@ -32,12 +32,12 @@ fallback, which later streams can replace.
 | A-3 | Rollout status: published vs applied, per edge and per bundle | #119, #129, #177, #130 | P0 | **Served and used** (rollout items in `EdgeStatusView.rollout`, `BundleDetail.edges`, `GET /rollout`; `Outcome.effects` names the edges a save changes) |
 | A-4 | Effective protection of a device, with the reason | #123, #129 | P0 | **Served and used** (`GET /devices/{key}/protection`, `Device.configured`, `GET /profiles/{id}/reach`; the record's `selected` way) |
 | A-5 | Discovered device names with source and freshness | #123 | P2 | Address and MAC only (decision record needed) |
-| A-6 | References ("used by") and change-impact preview | #123, #129, #136 | P1 | **Served** (core, see A-6); the UI still uses its fallback: computed in the UI from entity lists (misses module-config references) |
+| A-6 | References ("used by") and change-impact preview | #123, #129, #136 | P1 | **Served** (core, see A-6); the UI still uses its fallback: computed in the UI from entity lists (misses module-config references other than a `dns` lookup provider's upstream group, which it reads) |
 | A-7 | Held/rejected feed update: state, reason, next step, actions, `held_since` | #126 | P0 | **Served and used** (`FeedStatus.pending_update`, Accept and Discard, `RunRow.resolution`) |
 | A-8 | Provider discovery review with durable per-feed state | #123 | P1 | **Served** (core, see A-8); the UI still uses its fallback: what waits is read from the configuration (on, in no bundle); alerts only date it; a bulk decision is one bundle save or one provider save |
 | A-9 | Alert-kind catalogue: label, area, delay applicability, boundary, resolution, evidence; `Alert.area` | #127, #132 | P0 | **Served and used** (`GET /alert-kinds`, `Alert.area`, `GET /alerts?area=`, see A-9); the UI keeps the labels only |
 | A-10 | Which controls apply per feed format, bundle purpose, profile kind | #123 | P1 | **Served** (core, see A-10); the UI still uses its fallback: UI-side rules for the known cases |
-| A-11 | Effective values with provenance, sparse overrides, reset | #138, #123 | P1 | **Served** (core, see A-11); the UI still uses its fallback: schema default shown as "Default"; no preset layer |
+| A-11 | Effective values with provenance, sparse overrides, reset | #138, #123 | P1 | **Served and used for lookup providers** (#12: `/lookup-providers/{id}/resolved`, `POST /lookup-providers/resolve`, sparse saves, see A-11); the other kinds and settings still use the fallback: schema default shown as "Default"; no preset layer |
 | A-12 | Presentation metadata in the schema | #132 | P1 | **Served** (core, see A-12); the UI still uses its fallback: `lib/terms.ts` |
 | A-13 | Edge interface inventory and listener validation per edge | #125 | P1 | **Served and used** (`EdgeStatusView.interfaces` on the edge page and in the pickers, `POST /listener-checks` for a draft, `EdgeStatusView.listeners[].fit` for a saved listener, see A-13); "opened" after a save is still from the applied configuration and failure reports |
 | A-14 | Feed-provider activity over time | #123, #130 | P1 | **Served** (core, see A-14); the UI still uses its fallback: checks per hour drawn from the check rows read so far, saying how far back they reach; no updates or states |
@@ -342,6 +342,20 @@ last three days (`complete: false` when the query log's cap cut it). Difference:
 not a `used_by` field on each entity view, so a form that writes back what it read never sends
 derived fields.
 
+**Shared upstream groups (#11, decision record 0220):** core's resolver (`settings.resolver:
+{"group"}`), the cross-check (`settings.crosscheck.group`) and a `dns` lookup provider's verdict
+servers (`config.servers: {"group"}`) name upstream groups, and core's references report them
+(roles `core_resolver`, `crosscheck`, `verdict_servers`). The UI still works "used by" out
+itself (`features/network/references.ts` `groupUsers`): an upstream group's page and the
+Upstreams page list those three beside the profiles and forward zones, from the settings and the
+lookup providers it reads, and a group's delete is not offered while any of them names it. The
+group's page also warns before a save that core's resolver or the cross-check would refuse a
+plain upstream or more than 8, and a lookup provider more than 8 (core refuses the group's save
+then: the model must still validate). The cross-check's independence from the forwarding
+upstreams (operator, IP, registrable TLS domain, not one of them) is checked in Settings for the
+operator and the IP; the registrable domain needs the public suffix list and is left to core's
+refusal.
+
 ## A-7 Held and rejected feed updates — P0
 
 **Issue:** #126.
@@ -638,6 +652,25 @@ shape for settings.
 **Served** (`apps/picket-core/src/settings.rs`): `SettingsView.stored` lists the keys stored (the
 rest are defaults), so a form can say "Default" and reset a key by not sending it. Difference: no
 preset layer; there is none in core to report.
+
+**Served and used for lookup providers** (#12, decision record 0220, `config::layers`,
+`config::live`): `GET lookup-providers/{id}/resolved` and `POST lookup-providers/resolve` (a
+draft's managed fields and overrides; changes nothing) answer `{stored, inherited, effective,
+provenance, chain, preset_problem?}`, provenance by dotted leaf path (`source` `default`,
+`preset` with its id, or `override` with what Reset brings back). `POST`/`PUT lookup-providers`
+take the intent: the managed fields (`id`, `name`, `module`, `preset` as `{id, params}`) and the
+overrides only; a field left out inherits, `null` is a value. The provider form shows `effective`
+and each field's source ("Default", "From preset _title_", "Set here" with what it would be),
+sends the managed fields and the paths set here only, merges a "Save mine over it" on the stored
+intents, checks a save against the stored intent the draft started from, and offers Reset per
+field and "Reset the connection to the preset" (a save without `config`) instead of taking a
+preset's settings by hand. A new provider sends its preset by reference only, and reads what it
+inherits from `POST lookup-providers/resolve`. Differences from the shape above: a separate
+read, not `?view=resolved`; managed fields are left out of `provenance` (the UI knows them:
+`LOOKUP_LAYERS`); and for a path set here core gives the inherited value but not the layer it
+comes from, so the UI tells a preset's value from a default by the layers (a preset gives the
+module's settings and the category it suggests). Feed providers (#12 phase 2) and settings keep
+the fallback until they adopt the same view.
 
 ## A-12 Presentation metadata — P1
 

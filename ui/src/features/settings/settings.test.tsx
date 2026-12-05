@@ -54,6 +54,30 @@ function settingsCore() {
 }
 const puts = (calls: ReturnType<typeof mockApi>["calls"]) => mutations(calls).filter((c) => c.path === "/settings");
 
+/**
+ * Upstream groups beside the captured `cloudflare` (which every profile forwards through): an
+ * independent DoT group, a group of plain DNS, and one with more upstreams than core's resolver
+ * and the cross-check take (#11).
+ */
+const Q9_DOT = { id: "q9-dot", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", path: null, operator: "quad9", trust_store: null };
+const ROUTER = { id: "router", name: "Router", protocol: "udp", ip: "192.168.1.1", port: 53, tls_host: null, path: null, operator: "lan", trust_store: null };
+const MANY = Array.from({ length: 9 }, (_, i) => ({ ...Q9_DOT, id: `many-${i}`, name: `Many ${i}`, ip: `9.9.9.${20 + i}`, operator: "many" }));
+const GROUPS = [
+  { id: "quad9", name: "Quad9", strategy: "failover", optimistic: true, upstreams: ["q9-dot"] },
+  { id: "home", name: "Home router", strategy: "failover", optimistic: true, upstreams: ["router"] },
+  { id: "many", name: "Many", strategy: "fastest", optimistic: true, upstreams: MANY.map((u) => u.id) },
+];
+const NET: Route[] = [
+  { method: "GET", path: "/upstream-groups", body: { items: [...(fixtures["/upstream-groups"] as { items: unknown[] }).items, ...GROUPS], next_cursor: null } },
+  { method: "GET", path: "/upstreams", body: { items: [...(fixtures["/upstreams"] as { items: unknown[] }).items, Q9_DOT, ROUTER, ...MANY], next_cursor: null } },
+];
+
+/** Picks an upstream group in a group picker (`features/upstreams/group-picker.tsx`) by its label's start. */
+async function pickGroup(user: ReturnType<typeof userEvent.setup>, picker: string, group: RegExp) {
+  await user.click(screen.getByRole("combobox", { name: picker }));
+  await user.click(await screen.findByRole("option", { name: group }, T));
+}
+
 async function retype(user: ReturnType<typeof userEvent.setup>, label: string, text: string) {
   const input = await screen.findByLabelText(label, undefined, T);
   await user.clear(input);
@@ -345,10 +369,10 @@ describe("a problem in a setting the page does not show now", () => {
 
   it("says at the cross-check's switch that its values are shown while it is on", async () => {
     const user = userEvent.setup();
-    const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
+    const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
     renderApp("/settings?tab=dnssec");
     await user.click(await screen.findByLabelText("Cross-check", undefined, T));
-    await user.click(screen.getByRole("button", { name: "DoT" }));
+    await pickGroup(user, "Upstream group that answers the cross-check", /^Quad9/);
     await retype(user, "Cross-check lookup limit", "0");
     // Off again, with a value core would refuse left behind.
     await user.click(screen.getByLabelText("Cross-check"));
@@ -452,20 +476,42 @@ describe("the tabs", () => {
     expect(puts(calls)[1]!.body).toEqual({ alerts: { delays: {} } });
   });
 
-  it("Audits shows the cross-check's details only while it is on, and sends the cross-check whole", async () => {
+  it("Audits shows the cross-check's details only while it is on, and sends the cross-check whole with its upstream group (#11)", async () => {
     const user = userEvent.setup();
-    const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
+    const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
     renderApp("/settings?tab=dnssec");
     const on = await screen.findByLabelText("Cross-check", undefined, T);
-    expect(screen.queryByLabelText("Operator")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Upstream group that answers the cross-check" })).toBeNull();
     await user.click(on);
-    expect(screen.getByText("The cross-check resolver sees every name it checks")).toBeInTheDocument();
+    expect(screen.getByText("The cross-check's upstreams see every name it checks")).toBeInTheDocument();
+    // The independence rule, in words: core refuses a group that breaks it.
+    expect(screen.getByText(/must be independent of the upstreams that forward your devices' queries/)).toBeInTheDocument();
     await save(user);
-    expect(await screen.findByText(/The cross-check needs a resolver/, { selector: "[role=alert]" }, T)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "DoT" }));
+    expect(await screen.findByText("The cross-check needs an upstream group.", { selector: "[role=alert]" }, T)).toBeInTheDocument();
+    expect(puts(calls)).toHaveLength(0);
+    // Plain DNS and more than 8 upstreams are listed, not offered.
+    await user.click(screen.getByRole("combobox", { name: "Upstream group that answers the cross-check" }));
+    expect(await screen.findByRole("option", { name: /^Home router \(1 upstream, plain DNS\): not taken, it holds plain DNS upstreams/ }, T)).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("option", { name: /^Many \(9 upstreams, encrypted\): not taken, it has 9 upstreams; at most 8/ })).toHaveAttribute("aria-disabled", "true");
+    await user.click(screen.getByRole("option", { name: /^Quad9/ }));
+    // Its upstreams, with who runs each, and where to open it.
+    expect(screen.getByRole("list", { name: "Upstreams of Quad9" })).toHaveTextContent("Quad9 DoT · DNS over TLS · 9.9.9.9:853 · dns.quad9.net · run by quad9");
+    expect(screen.getByRole("link", { name: "Open the group Quad9" })).toHaveAttribute("href", "/upstream-groups/quad9");
+    expect(screen.queryByText("Core refuses this group for the cross-check")).toBeNull();
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
-    expect(puts(calls)[0]!.body).toEqual({ crosscheck: { ...VIEW.settings.crosscheck, enabled: true, resolver: { protocol: "dot", ip: "9.9.9.10", port: 853, tls_host: "dns10.quad9.net", path: null, operator: "quad9" } } });
+    expect(puts(calls)[0]!.body).toEqual({ crosscheck: { ...VIEW.settings.crosscheck, enabled: true, group: "quad9" } });
+  });
+
+  it("says a cross-check group whose upstreams forward queries, or share their operator, is refused (#11)", async () => {
+    const user = userEvent.setup();
+    mockApi(NET);
+    renderApp("/settings?tab=dnssec");
+    await user.click(await screen.findByLabelText("Cross-check", undefined, T));
+    // The captured profiles forward through cloudflare: its own upstreams can't check its answers.
+    await pickGroup(user, "Upstream group that answers the cross-check", /^Cloudflare/);
+    const refused = await screen.findByText("Core refuses this group for the cross-check", undefined, T);
+    expect(refused.closest("[data-slot=attention]")).toHaveTextContent("Cloudflare DoH 1.1.1.1 also forwards your devices' queries (group cloudflare)");
   });
 
   it("Edges shows the default profile read-only, with where it is changed", async () => {
@@ -476,13 +522,32 @@ describe("the tabs", () => {
     expect(within(group).getByRole("link", { name: "Change under Devices" })).toHaveAttribute("href", "/devices?tab=clients");
   });
 
-  it("shows a configured encrypted resolver with its saved endpoint", async () => {
-    const resolver = { protocol: "dot", ip: "9.9.9.10", port: 853, tls_host: "dns10.quad9.net", path: null, trust_store: null };
-    mockApi([{ method: "GET", path: "/settings", body: withSettings({ resolver }) }]);
+  it("shows core's resolver as a shared upstream group with its upstreams, and offers only encrypted groups of up to 8 (#11)", async () => {
+    mockApi([{ method: "GET", path: "/settings", body: withSettings({ resolver: { group: "quad9" } }) }, ...NET]);
     renderApp("/settings?tab=feeds");
     const choice = await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T);
-    expect(choice).toHaveValue("upstream");
-    expect(screen.getByLabelText("IP address")).toHaveValue(resolver.ip);
+    expect(choice).toHaveValue("group");
+    expect(await screen.findByRole("list", { name: "Upstreams of Quad9" }, T)).toHaveTextContent("Quad9 DoT · DNS over TLS · 9.9.9.9:853");
+    expect(screen.getByRole("link", { name: "Open the group Quad9" })).toHaveAttribute("href", "/upstream-groups/quad9");
+    expect(screen.getByRole("link", { name: "New upstream group" })).toHaveAttribute("href", "/new/upstream-group");
+    // No endpoint is typed here any more: the group holds it.
+    expect(screen.queryByLabelText("IP address")).toBeNull();
+    expect(screen.queryByLabelText("Certificate authorities")).toBeNull();
+  });
+
+  it("sends core's resolver as a group reference, after asking for the group (#11)", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
+    renderApp("/settings?tab=feeds");
+    await user.selectOptions(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T), "group");
+    await save(user);
+    expect(await screen.findByText("Choose the upstream group core asks, or use the host's resolver.", { selector: "[role=alert]" }, T)).toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", { name: "Upstream group core asks" }));
+    expect(await screen.findByRole("option", { name: /^Home router.*not taken, it holds plain DNS upstreams/ }, T)).toHaveAttribute("aria-disabled", "true");
+    await user.click(screen.getByRole("option", { name: /^Quad9/ }));
+    await save(user);
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toEqual({ resolver: { group: "quad9" } });
   });
 
   it("leads the old page's tabs on to where they are now", async () => {

@@ -13,7 +13,7 @@ import { useEntities } from "@/api/queries";
 import type { LookupProviderDef, ProfileDef } from "@/api/types";
 import { CATEGORY, LOOKUP_FAIL_MODE, LOOKUP_TIMING, SELF_TEST_RESULT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { SELF_TEST_TONE, profilesAsking, providerWarnings, selfTestOf, useLookupModules, type LookupModule } from "./data";
+import { SELF_TEST_TONE, profilesAsking, providerWarnings, selfTestOf, useLookupModules, type LookupModule, type Network } from "./data";
 
 function AskedByCell({ id, profiles }: { id: string; profiles: ProfileDef[] | null }) {
   if (!profiles) return <span className="text-muted-foreground">Not known yet</span>;
@@ -33,7 +33,7 @@ function AskedByCell({ id, profiles }: { id: string; profiles: ProfileDef[] | nu
   );
 }
 
-function columns(modules: LookupModule[], profiles: ProfileDef[] | null): Column<LookupProviderDef>[] {
+function columns(modules: LookupModule[], profiles: ProfileDef[] | null, net: Network): Column<LookupProviderDef>[] {
   return [
     {
       id: "provider",
@@ -46,7 +46,7 @@ function columns(modules: LookupModule[], profiles: ProfileDef[] | null): Column
             <Link to="/lookup-providers/$providerId" params={{ providerId: p.id ?? "" }} className="font-medium underline underline-offset-2">
               <SafeText>{p.name || p.id}</SafeText>
             </Link>
-            {providerWarnings(p, modules).length > 0 && <StatusBadge tone="attention">Unencrypted</StatusBadge>}
+            {providerWarnings(p, modules, net).length > 0 && <StatusBadge tone="attention">Unencrypted</StatusBadge>}
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
         </span>
@@ -78,6 +78,9 @@ export function LookupProvidersPage() {
   const providers = useEntities("lookup-providers");
   const modules = useLookupModules();
   const profiles = useEntities("profiles");
+  // A provider whose servers are a shared upstream group is unencrypted when the group is (#11).
+  const groups = useEntities("upstream-groups");
+  const upstreams = useEntities("upstreams");
   const create = (
     <Button asChild>
       <Link to="/new/lookup-provider">
@@ -97,7 +100,7 @@ export function LookupProvidersPage() {
           {(list) => (
             <CollectionTable
               label="Lookup providers"
-              columns={columns(modules.data ?? [], profiles.data ?? null)}
+              columns={columns(modules.data ?? [], profiles.data ?? null, { groups: groups.data, upstreams: upstreams.data })}
               rows={list}
               rowKey={(p) => p.id ?? ""}
               rowLabel={(p) => p.name || p.id || ""}

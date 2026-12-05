@@ -35,6 +35,7 @@ export function FormSection({
   description,
   advanced,
   notes = [],
+  inherits,
   errors = 0,
   warning,
   open: openProp,
@@ -46,6 +47,11 @@ export function FormSection({
   description?: React.ReactNode;
   advanced?: boolean;
   notes?: SectionNote[];
+  /**
+   * The object inherits its values (#12, lookup providers): `notes` are the settings set on the
+   * object, and the summary says "Set here" and "inherited" rather than "default".
+   */
+  inherits?: boolean;
   /** Validation errors inside the section. */
   errors?: number;
   /** A warning about a setting inside, shown while collapsed too. */
@@ -73,10 +79,10 @@ export function FormSection({
       {advanced && !open && (
         <p className="mt-1 text-small" data-slot="section-summary">
           {notes.length === 0 ? (
-            <span className="text-muted-foreground">Everything here is at its default.</span>
+            <span className="text-muted-foreground">{inherits ? "Nothing here is set on this object: everything is inherited." : "Everything here is at its default."}</span>
           ) : (
             <>
-              <span className="text-muted-foreground">Changed from default: </span>
+              <span className="text-muted-foreground">{inherits ? "Set here: " : "Changed from default: "}</span>
               {notes.map((n, i) => (
                 <span key={n.label}>
                   {i > 0 && <span className="text-muted-foreground"> · </span>}

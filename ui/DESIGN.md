@@ -275,25 +275,50 @@ not in it. `SettingField` is a `Field` with provenance.
 
 Every setting shows the value in effect and where it comes from: **Set here**, **From preset
 _name_**, **Default**, or **Managed by Picket**. Never "Not set". When "Set here", the inherited
-value is shown beneath ("Default would be 300 s") with **Reset**. Saving unrelated edits never
-turns an inherited value into an override (the form sends only overrides once A-11 exists).
-Effective values that depend on runtime context say so instead of showing a schema default.
-A collapsed form section lists the consequential settings inside it that differ from the default,
-and any warning or validation error inside it, so a section explains behaviour without being
-opened.
+value is shown beneath ("Default would be 300 s", "The preset Quad9 would be …") with **Reset**.
+Saving unrelated edits never turns an inherited value into an override: an object that stores its
+intent is sent its overrides only. Effective values that depend on runtime context say so instead
+of showing a schema default. A collapsed form section lists the consequential settings inside it
+that are set here (or differ from the default, below), and any warning or validation error inside
+it, so a section explains behaviour without being opened.
 
-**Until A-11** (`lib/provenance.ts`). Core stores a default the same way as a value typed in and
-does not say which fields the admin set. `schemaProvenance(component, path, value)` therefore
-answers only what the document can tell: **Default** when the value equals the default the
-OpenAPI document states, **Set here** when it differs, with the default in words for "Default
-would be". Reset writes that default back; it is offered only where core would accept the
-result. What this cannot tell is a value typed in that happens to equal the default (shown as
-Default), and a default that changes with a core upgrade (the stored value stays and turns into
-"Set here"). A field gets no provenance where a default is not a setting: a name, a reference to
-another object (a profile's upstream), or a list core resolves (lookup providers for alerts). The
-**managed** and **preset** sources are an object's own rules and stay with its feature until
-A-10 serves them (`features/profiles/model.ts` holds what Picket fixes on the DNSSEC validator's
-profile).
+**Live defaults (A-11, lookup providers)** (`features/lists/inherit.ts`, `useListsForm`'s
+`inherit`). A lookup provider stores its intent (#12, decision record 0220): its managed fields
+(`id`, `name`, `module`, `preset` as `{id, params}`) and the fields set on it. Core resolves the
+rest from Picket's code defaults and the preset it names, on every read, and a release that
+changes a default or a preset changes every provider that inherits it. The form reads
+`/lookup-providers/{id}/resolved` and shows `effective`; it keeps the dotted leaf paths set here
+beside the values (initially the leaves of `stored` outside the managed fields; lists, scalars,
+`null` and a value of another type are leaves). An edit sets the leaves it changed and nothing
+else: the module's own settings form hands over its whole object, and the paths that differ are
+set. `prov` says Set here (with core's `inherited`, in the caller's words, from "Default" or "The
+preset _title_"), From preset _title_ (the chain's title) or Default, from core's `provenance`;
+where core reported a path set here, the layers tell where its inherited value comes from (a
+preset gives the module's settings and the category it suggests). **Reset** removes what is set
+at the path and inside it and puts back the inherited value; a save sends the managed fields and
+the paths set here as a sparse nested object, `null` included as a value. "Save mine over it"
+merges the stored intents path by path (a path set elsewhere stays set, one reset elsewhere stays
+reset), and a save checks that the stored intent is still the one the draft started from (a
+self-test's result or a flush aside). A new provider names its preset by reference only:
+`POST /lookup-providers/resolve` with `{module, preset}` says what it inherits, and the draft
+follows that under the paths set here. The provider's page shows the chain (Picket's defaults →
+Preset _title_ → this provider), what is set here, a preset that is not applied (`preset_problem`)
+and **Reset the connection to the preset**, which saves the intent without `config` at once. A
+module setting shows where its value comes from under it, with Reset. Nothing is copied from a
+preset, so there is no "take the preset's settings" step: its changes arrive on their own.
+
+**Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`). The other kinds store a default
+the same way as a value typed in and core does not say which fields the admin set.
+`schemaProvenance(component, path, value)` therefore answers only what the document can tell:
+**Default** when the value equals the default the OpenAPI document states, **Set here** when it
+differs, with the default in words for "Default would be". Reset writes that default back; it is
+offered only where core would accept the result. What this cannot tell is a value typed in that
+happens to equal the default (shown as Default), and a default that changes with a core upgrade
+(the stored value stays and turns into "Set here"). A field gets no provenance where a default is
+not a setting: a name, a reference to another object (a profile's upstream), or a list core
+resolves (lookup providers for alerts). The **managed** and **preset** sources of these kinds are
+an object's own rules and stay with its feature until A-10 serves them
+(`features/profiles/model.ts` holds what Picket fixes on the DNSSEC validator's profile).
 
 ### 6.4 Saved / built / published / applied (`patterns/rollout.tsx`, `features/rollout/`)
 
@@ -471,7 +496,7 @@ tabs:
   keeps its place in the tree whether the form shows or not, so a save or a discard made from
   another tab does not mount it again;
 - an action on another tab that writes the object itself (a bundle's feeds, taking a provider's
-  file, deleting a provider's feeds, taking a lookup preset's settings) is off while the draft
+  file, deleting a provider's feeds, resetting a lookup provider's connection to its preset) is off while the draft
   holds changes, with the reason where it is ("Save or discard your settings changes first"):
   done under a draft it would read as a change made elsewhere, and saving the draft over it
   would put the old lists back.
@@ -829,7 +854,8 @@ System area (Overview, Status, Settings).
 
 **The Lists and lookups area** shares one layer, `features/lists/`, across its five families so
 their forms read the same: `useListsForm` (the form of a feed, bundle, feed provider or lookup
-provider over `FormShell`: provenance from the schema, validation, a refused save kept with
+provider over `FormShell`: provenance from the schema, or for a lookup provider core's live
+defaults and provenance (`inherit`, §6.3), validation, a refused save kept with
 core's issues, a newer saved value, a save checked against the entity its draft started from
 (`useFormState`'s `source`), a problem no control on the page holds said by its field's name
 and not as a link (`unshown`, read from which controls the document has), and an optional
@@ -933,7 +959,17 @@ keeps `useWindowState` for the old pages that still import it).
   base, and "Load the latest" drops the draft. When nothing the form holds moved (the default
   profile, the LAN CA's zones), the save is sent again on the new version without asking.
   `lanca.zones` is not in the form (it is a new root: the LAN CA page), nor is the default
-  profile (an assignment: Devices). Password and Backup and restore sit after a divider in the
+  profile (an assignment: Devices). Core's own resolver and the cross-check name a shared
+  upstream group (#11, decision record 0220; `features/upstreams/group-picker.tsx`): the picker
+  lists every group and offers only those core takes (DNS over TLS or DNS over HTTPS, at most 8
+  upstreams), the others with why, shows the chosen group's upstreams in order (the cross-check's
+  with their operators, beside the independence rule in words and the conflicts the page can see
+  from the forwarding groups), and links to open the group or make a new one. The endpoints are
+  the group's: none is typed in Settings any more. A `dns` lookup provider's servers are its own
+  list or such a group (plain or encrypted, at most 8, with the plain-DNS warning for a plain one;
+  its `transport` does not apply then and is not shown), and an upstream group's page lists core's
+  resolver, the cross-check and those providers among what uses it, and warns before a save that
+  one of them would refuse a plain upstream or more than 8. Password and Backup and restore sit after a divider in the
   tab row and outside the save bar. At phone width the tabs are one row that scrolls.
 - **Delay before alerting** (Settings → Alerts) offers a typed duration for the kinds that honour
   one, with the default and Reset; see API-NEEDS A-9 for how the kinds are known today.

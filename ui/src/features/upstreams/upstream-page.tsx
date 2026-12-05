@@ -233,7 +233,7 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
           <Field
             label="Operator"
             required
-            help="Who runs this resolver, in one word: cloudflare, quad9, lan. Core uses it to keep the cross-check resolver independent: it refuses a cross-check resolver run by the same operator as an upstream."
+            help="Who runs this resolver, in one word: cloudflare, quad9, lan. Core uses it to keep the cross-check independent: it refuses a cross-check upstream run by the same operator as an upstream that forwards queries."
             {...form.field("operator")}
           >
             {(control) => <Input {...control} value={v.operator} onChange={(e) => form.set("operator", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-md" />}

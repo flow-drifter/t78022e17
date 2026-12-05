@@ -9187,7 +9187,7 @@
         "type": "object"
       },
       "LookupProviderDef": {
-        "description": "The per-provider settings the `LookupClient` applies, on edge and core alike.",
+        "description": "A lookup provider. Read, it is the effective definition. Saved (`POST`, `PUT`), the body is\nits intent (#12): `id`, `name`, `module`, `preset` and only the fields set on it. A field left\nout inherits from the code defaults and the preset; a field sent is set here, even when it\nequals the inherited value, and `null` is a value, not a reset. `GET\nlookup-providers/{id}/resolved` shows what it stores, inherits and runs with.",
         "properties": {
           "after_answer_max_attempts": {
             "default": 5,
@@ -13230,6 +13230,17 @@
         "properties": {
           "inherited": {
             "description": "What the field would be without the object's override (layers 1 and 2): the value Reset\nbrings back. Left out where nothing is inherited."
+          },
+          "inherited_from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Source"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For an override: the layer `inherited` comes from (`default` or `preset`)."
           },
           "preset": {
             "description": "The preset's id, when `source` is `preset`.",

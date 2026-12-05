@@ -36,11 +36,11 @@ describe("classify", () => {
     expect(matchVariant(c, { kind: "sqs" })).toBe(2);
   });
 
-  it("handles a union of a const and an object (core's resolver)", () => {
+  it("handles a union of a const and an object (core's resolver: the host's, or a shared upstream group)", () => {
     const c = classify(ref("Resolver"), openapiRoot);
     expect(c.kind).toBe("union");
     expect(matchVariant(c, "system")).toBe(0);
-    expect(matchVariant(c, { protocol: "dot", ip: "9.9.9.10", tls_host: "dns10.quad9.net" })).toBe(1);
+    expect(matchVariant(c, { group: "quad9-dot" })).toBe(1);
   });
 
   it("reads rule policy options as nullable enums (null = the default)", () => {

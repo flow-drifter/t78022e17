@@ -162,6 +162,7 @@ export function SettingsSection<K extends ListsKind>({
       title={title}
       description={description}
       advanced={advanced}
+      inherits={!!api.inheritance}
       warning={warning}
       errors={api.errorsIn(specs.map((s) => s.path))}
       notes={advanced ? api.notesIn(live.map((s) => ({ path: s.path, label: s.label, say: (v: unknown) => sayValue(s, v) }))) : []}

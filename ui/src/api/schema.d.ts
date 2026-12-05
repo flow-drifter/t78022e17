@@ -6241,7 +6241,13 @@ export interface components {
             params_schema: unknown;
             title: string;
         };
-        /** @description The per-provider settings the `LookupClient` applies, on edge and core alike. */
+        /**
+         * @description A lookup provider. Read, it is the effective definition. Saved (`POST`, `PUT`), the body is
+         *     its intent (#12): `id`, `name`, `module`, `preset` and only the fields set on it. A field left
+         *     out inherits from the code defaults and the preset; a field sent is set here, even when it
+         *     equals the inherited value, and `null` is a value, not a reset. `GET
+         *     lookup-providers/{id}/resolved` shows what it stores, inherits and runs with.
+         */
         LookupProviderDef: {
             /**
              * Format: uint32
@@ -7381,6 +7387,8 @@ export interface components {
              *     brings back. Left out where nothing is inherited.
              */
             inherited?: unknown;
+            /** @description For an override: the layer `inherited` comes from (`default` or `preset`). */
+            inherited_from?: components["schemas"]["Source"] | null;
             /** @description The preset's id, when `source` is `preset`. */
             preset?: string | null;
             source: components["schemas"]["Source"];

@@ -9,7 +9,7 @@ import fixtures from "@/test/fixtures/core.json";
 import { mockApi, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
-import { groupTransport, groupUsers, listenerUsers, upstreamUsers, zoneUsers } from "@/features/network/references";
+import { crosscheckConflicts, encryptedGroupProblem, forwardingUpstreams, groupTransport, groupUsers, listenerUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
 import { isIpAddress, isUnspecified, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
 import type { EdgeView, ListenerDef, ProfileDef, UpstreamDef } from "@/api/types";
 
@@ -232,11 +232,51 @@ describe("an upstream group", () => {
     const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
     expect(within(form).queryByRole("button", { name: /Delete/ })).toBeNull();
     expect(within(form).getByText("Built in: it can be changed, not deleted.")).toBeInTheDocument();
-    const users = await screen.findByRole("list", { name: "Profiles and forward zones that use it" }, T);
+    const users = await screen.findByRole("list", { name: "What uses it" }, T);
     expect(within(users).getByRole("link", { name: "Default" })).toBeInTheDocument();
     expect(within(users).getByRole("link", { name: "lan.example" })).toHaveAttribute("href", "/forward-zones/lan");
     // What a change reaches, before saving.
     expect(within(form).getByText(/get their answers through it\./)).toBeInTheDocument();
+  });
+
+  it("lists core's resolver, the cross-check and the dns lookup providers that name it, and what a change does to them (#11)", async () => {
+    const settings = fixtures["/settings"] as { settings: Rec };
+    core([
+      { method: "GET", path: "/settings", body: { ...settings, settings: { ...settings.settings, resolver: { group: "cloudflare" }, crosscheck: { ...(settings.settings.crosscheck as Rec), enabled: true, group: "cloudflare" } } } },
+      { method: "GET", path: "/lookup-providers", body: page([{ id: "cf-check", name: "Cloudflare check", module: "dns", config: { servers: { group: "cloudflare" } } }, { id: "other", name: "Other", module: "dns", config: { servers: [{ ip: "9.9.9.9" }] } }]) },
+    ]);
+    renderApp("/upstream-groups/cloudflare");
+    const users = await screen.findByRole("list", { name: "What uses it" }, T);
+    await waitFor(() => expect(within(users).getByRole("link", { name: "Cloudflare check" })).toHaveAttribute("href", "/lookup-providers/cf-check"), T);
+    expect(users).toHaveTextContent(/Lookup provider\s*Cloudflare check\s*sends its verdict queries to it/);
+    expect(within(users).getByRole("link", { name: "Core's resolver" })).toHaveAttribute("href", "/settings?tab=feeds");
+    expect(within(users).getByRole("link", { name: "Cross-check" })).toHaveAttribute("href", "/settings?tab=dnssec");
+    expect(within(users).queryByRole("link", { name: "Other" })).toBeNull();
+    const form = screen.getByRole("form", { name: "Edit upstream group" });
+    expect(form).toHaveTextContent("Core's resolver and Cross-check use the changed upstreams from the save on, on core.");
+    expect(form).toHaveTextContent("The lookup provider Cloudflare check asks the changed upstreams once core and the edges have the change");
+  });
+
+  it("warns, before saving, that core's resolver and a lookup provider would refuse a plain member or more than 8 (#11)", async () => {
+    const user = userEvent.setup();
+    const settings = fixtures["/settings"] as { settings: Rec };
+    const more = Array.from({ length: 4 }, (_, i) => ({ id: `extra-${i}`, name: `Extra ${i}`, protocol: "dot", ip: `9.9.9.${10 + i}`, port: 853, tls_host: "dns.example", path: null, operator: "example", trust_store: null }));
+    core([
+      { method: "GET", path: "/settings", body: { ...settings, settings: { ...settings.settings, resolver: { group: "cloudflare" } } } },
+      { method: "GET", path: "/lookup-providers", body: page([{ id: "cf-check", name: "Cloudflare check", module: "dns", config: { servers: { group: "cloudflare" } } }]) },
+      { method: "GET", path: "/upstreams", body: page([...fx["/upstreams"]!.items, LOCAL, ...more]) },
+    ]);
+    renderApp("/upstream-groups/cloudflare");
+    const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
+    await waitFor(() => expect(within(form).getAllByRole("listitem").length).toBeGreaterThanOrEqual(5), T);
+    expect(within(form).queryByText("Core refuses these upstreams for what uses this group")).toBeNull();
+    for (const u of more) {
+      await user.click(within(form).getByRole("combobox", { name: /Upstreams/ }));
+      await user.click(await screen.findByRole("option", { name: new RegExp(`^${u.name} `) }, T));
+    }
+    const warning = (await within(form).findByText("Core refuses these upstreams for what uses this group", undefined, T)).closest("[data-slot=attention]") as HTMLElement;
+    expect(warning).toHaveTextContent("Core's resolver uses this group, and it has 9 upstreams; at most 8 are taken");
+    expect(warning).toHaveTextContent("The lookup provider Cloudflare check sends its verdict queries to this group, and it has 9 upstreams; at most 8 are taken");
   });
 
   it("orders its upstreams, refuses a mix of encrypted and plain in place, and saves the order", async () => {
@@ -415,6 +455,14 @@ describe("what uses a Network object", () => {
 
   it("a group is used by profiles and forward zones; a zone by the profiles that list it", () => {
     expect(groupUsers("g", [profile("p1", "g"), profile("p2", "other")], [{ id: "z", zone: "lan", group: "g" }]).map((c) => `${c.kind} ${c.label}`)).toEqual(["Profile p1", "Forward zone lan"]);
+    // #11: core's resolver, the cross-check (on or off) and dns lookup providers whose servers are the group.
+    const more = { settings: { resolver: { group: "g" }, crosscheck: { enabled: false, group: "g" } }, lookupProviders: [{ id: "lp", name: "LP", config: { servers: { group: "g" } } }, { id: "list", config: { servers: [{ ip: "9.9.9.9" }] } }] } as Parameters<typeof groupUsers>[3];
+    expect(groupUsers("g", [], [], more).map((c) => `${c.kind} ${c.label}: ${c.effect}`)).toEqual([
+      "Setting Core's resolver: looks up the servers of feeds and lookup providers through it",
+      "Setting Cross-check: names it (the cross-check is off)",
+      "Lookup provider LP: sends its verdict queries to it",
+    ]);
+    expect(groupUsers("other", [], [], more)).toEqual([]);
     expect(zoneUsers("z", [profile("p1", "g", ["z"]), profile("p2", "g")]).map((c) => c.label)).toEqual(["p1"]);
   });
 
@@ -434,6 +482,37 @@ describe("what uses a Network object", () => {
     expect(groupTransport(["t", "u"], all)).toBe("mixed");
     expect(groupTransport(["gone"], all)).toBe("unknown");
     expect(groupTransport([], all)).toBe("empty");
+  });
+
+  it("says why core's resolver, the cross-check or a dns lookup provider cannot ask a group (#11)", () => {
+    const all = [ups("t", "dot"), ups("h", "doh"), ups("u", "udp"), ups("v", "tcp"), ...Array.from({ length: 9 }, (_, i) => ups(`m${i}`, "dot"))];
+    const nine = Array.from({ length: 9 }, (_, i) => `m${i}`);
+    expect(encryptedGroupProblem(["t", "h"], all)).toBeNull();
+    expect(encryptedGroupProblem(["u"], all)).toBe("it holds plain DNS upstreams; only DNS over TLS and DNS over HTTPS are taken");
+    expect(encryptedGroupProblem(nine, all)).toBe("it has 9 upstreams; at most 8 are taken");
+    expect(encryptedGroupProblem(nine.slice(1), all)).toBeNull();
+    expect(encryptedGroupProblem([], all)).toBe("it has no upstreams");
+    // A lookup provider takes a plain group too (with the plain-DNS warning), never a mix.
+    expect(lookupGroupProblem(["u", "v"], all)).toBeNull();
+    expect(lookupGroupProblem(["t", "u"], all)).toBe("it mixes plain and encrypted upstreams");
+    expect(lookupGroupProblem(nine, all)).toBe("it has 9 upstreams; at most 8 are taken");
+    expect(lookupGroupProblem(["gone"], all)).toBe("it lists an upstream that does not exist");
+  });
+
+  it("finds cross-check upstreams that are not independent of the forwarding ones (#11)", () => {
+    const u = (id: string, operator: string, ip: string) => ({ id, name: id, protocol: "dot", operator, ip }) as UpstreamDef;
+    const all = [u("cf", "cloudflare", "1.1.1.1"), u("q9", "quad9", "9.9.9.9"), u("q9b", "Quad9", "149.112.112.112"), u("same-ip", "other", "1.1.1.1"), u("zone-up", "lan", "192.168.1.1")];
+    const forwarding = forwardingUpstreams([profile("p", "main", ["z"])], [{ id: "z", zone: "lan", group: "zg" }], [
+      { id: "main", upstreams: ["cf", "q9"] },
+      { id: "zg", upstreams: ["zone-up"] },
+      { id: "checker", upstreams: ["q9b"] },
+    ]);
+    // Only groups that forward count: a profile's and its forward zones'.
+    expect([...forwarding.keys()].sort()).toEqual(["cf", "q9", "zone-up"]);
+    expect(crosscheckConflicts(["q9b"], all, forwarding)).toEqual(["q9b is run by Quad9, who also runs q9 (group main)"]);
+    expect(crosscheckConflicts(["cf"], all, forwarding)).toEqual(["cf also forwards your devices' queries (group main)"]);
+    expect(crosscheckConflicts(["same-ip"], all, forwarding)).toEqual(["same-ip has the IP address of cf (group main)"]);
+    expect(crosscheckConflicts(["q9b"], all, forwardingUpstreams([profile("p", "checker")], [], [{ id: "checker", upstreams: ["q9b"] }]))).toEqual(["q9b also forwards your devices' queries (group checker)"]);
   });
 });
 

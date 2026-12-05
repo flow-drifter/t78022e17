@@ -357,11 +357,9 @@ export function validate(v: Values): Record<string, string> {
   const cc = v.crosscheck as Crosscheck | undefined;
   if (cc) {
     const problems: string[] = [];
-    if (cc.enabled && !cc.resolver) problems.push("the cross-check needs a resolver");
-    if (cc.resolver) {
-      problems.push(...endpointProblems(cc.resolver));
-      if (!cc.resolver.operator.trim()) problems.push("the resolver must name who runs it");
-    }
+    // settings.rs `validate`: an upstream group (#11) while on; a group named, if any, by its id.
+    if (typeof cc.group === "string" && cc.group.trim() === "") problems.push("choose the cross-check's upstream group");
+    else if (cc.enabled && !cc.group) problems.push("the cross-check needs an upstream group");
     if (!(Number.isInteger(cc.max_per_minute) && cc.max_per_minute >= 1 && cc.max_per_minute <= 100_000)) problems.push("the lookup limit must be from 1 to 100,000 per minute");
     const w = parseDuration(cc.dedupe_window);
     if (w === null || w < WINDOW_S.min || w > WINDOW_S.max) problems.push("the repeat time must be between 1 minute and 30 days");
@@ -369,10 +367,7 @@ export function validate(v: Values): Record<string, string> {
     if (problems.length > 0) bad.crosscheck = `${problems.join("; ")}.`.replace(/^./, (c) => c.toUpperCase());
   }
   const r = v.resolver as ResolverValue | undefined;
-  if (r && r !== "system") {
-    const problems = endpointProblems(r);
-    if (problems.length > 0) bad.resolver = `${problems.join("; ")}.`.replace(/^./, (c) => c.toUpperCase());
-  }
+  if (r && r !== "system" && !r.group.trim()) bad.resolver = "Choose the upstream group core asks, or use the host's resolver.";
   const fw = v["edges.min_firmware"] as FirmwareMin[] | undefined;
   if (fw?.some((f) => !f.target.trim() || f.target.length > 64 || firmwareVersion(f.min) === null)) bad["edges.min_firmware"] = "Each row needs a device model and a version such as 6.0.17.";
   const delays = v["alerts.delays"] as Record<string, string> | undefined;
@@ -387,17 +382,6 @@ export function validate(v: Values): Record<string, string> {
   return bad;
 }
 
-/** What core checks of an encrypted resolver's address (settings.rs `check_encrypted_endpoint`). */
-function endpointProblems(r: { protocol: string; ip: string; port?: number; tls_host: string; path?: string | null }): string[] {
-  const problems: string[] = [];
-  if (!r.ip.trim()) problems.push("the resolver needs an IP address");
-  else if (!isAddress(r.ip) || /^[0:.]+$/.test(r.ip.trim())) problems.push("the resolver's address must be one IP address");
-  if (r.port !== undefined && !isPort(r.port)) problems.push("the resolver's port must be from 1 to 65535");
-  if (!r.tls_host.trim()) problems.push("the resolver needs its TLS name");
-  if (r.protocol === "doh" && r.path && !r.path.startsWith("/")) problems.push("the DoH path must start with /");
-  return problems;
-}
-
 export type Crosscheck = NonNullable<Settings["crosscheck"]> & {
   enabled: boolean;
   negative: boolean;
@@ -405,10 +389,11 @@ export type Crosscheck = NonNullable<Settings["crosscheck"]> & {
   dedupe_window: string;
   max_per_minute: number;
   block_page_ips: string[];
+  group?: string | null;
 };
-export type CrosscheckResolver = NonNullable<Crosscheck["resolver"]>;
 export type ResolverValue = NonNullable<Settings["resolver"]>;
-export type ResolverUpstream = Exclude<ResolverValue, string>;
+/** Core's resolver as a shared upstream group (#11): `{"group": "<id>"}`. */
+export type ResolverGroup = Exclude<ResolverValue, string>;
 export type FirmwareMin = { target: string; min: string };
 
 /** The settings a change to which takes effect later or reaches open sign-ins, among `keys`. */

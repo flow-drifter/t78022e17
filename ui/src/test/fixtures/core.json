@@ -2691,7 +2691,7 @@
     "enabled": false,
     "max_per_minute": 60,
     "negative": true,
-    "resolver": null,
+    "group": null,
     "sinkhole": true
    },
    "default_profile": "default",

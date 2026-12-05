@@ -16,8 +16,9 @@ import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
-import type { UpstreamDef, UpstreamGroupDef } from "@/api/types";
+import { AttentionCallout } from "@/components/patterns/attention";
+import { useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
+import type { LookupProviderDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { schemaProvenance } from "@/lib/provenance";
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -26,7 +27,7 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { joinBind } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
-import { consumersFrom, groupTransport, groupUsers, isPlainUpstream } from "@/features/network/references";
+import { MAX_ASKED_MEMBERS, consumersFrom, encryptedGroupProblem, groupTransport, groupUsers, isPlainUpstream, lookupGroupOf, lookupGroupProblem, resolverGroupOf, type GroupNamers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
 
@@ -146,22 +147,49 @@ function Members({ value, onChange, all, strategy, control }: { value: string[];
   );
 }
 
-function Impact({ saved }: { saved: UpstreamGroupDef | undefined }) {
+/** What names upstream groups besides profiles and forward zones (#11): core's resolver, the cross-check, `dns` lookup providers. */
+function useNamers(): { namers: GroupNamers; queries: { data: unknown; error: unknown }[] } {
+  const settings = useSettings();
+  const providers = useEntities("lookup-providers");
+  return { namers: { settings: settings.data?.settings, lookupProviders: providers.data }, queries: [settings, providers] };
+}
+
+/**
+ * Why a consumer that is not a profile would refuse the group's upstreams (#11): core's resolver
+ * and the cross-check take 1 to 8 DNS over TLS or DNS over HTTPS upstreams, a `dns` lookup
+ * provider 1 to 8 of one kind. Core refuses the group's save while any of them would.
+ */
+export function consumerRefusals(id: string, ids: string[], upstreams: UpstreamDef[], settings: Settings | undefined, providers: LookupProviderDef[] | undefined): string[] {
+  const out: string[] = [];
+  const core = encryptedGroupProblem(ids, upstreams);
+  if (core && resolverGroupOf(settings) === id) out.push(`core's resolver uses this group, and ${core}`);
+  if (core && settings?.crosscheck?.group === id) out.push(`the cross-check uses this group, and ${core}`);
+  const lookup = lookupGroupProblem(ids, upstreams);
+  const asking = (providers ?? []).filter((p) => lookupGroupOf(p) === id);
+  if (lookup && asking.length > 0) out.push(`${asking.length === 1 ? "the lookup provider" : "the lookup providers"} ${asking.map((p) => p.name || p.id).join(", ")} ${asking.length === 1 ? "sends its" : "send their"} verdict queries to this group, and ${lookup}`);
+  return out;
+}
+
+function Impact({ saved, namers }: { saved: UpstreamGroupDef | undefined; namers: GroupNamers }) {
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
-  if (!saved) return <ImpactNote title="What uses this group" lines={["A new group resolves nothing until a profile or a forward zone chooses it."]} />;
+  if (!saved) return <ImpactNote title="What uses this group" lines={["A new group resolves nothing until a profile, a forward zone, core's resolver, the cross-check or a lookup provider chooses it."]} />;
   if (!profiles.data || !zones.data) return <ImpactNote title="What uses this group" lines={[]} unknown="Which profiles and forward zones use this group is not known yet." />;
-  const users = groupUsers(saved.id ?? "", profiles.data, zones.data);
+  const users = groupUsers(saved.id ?? "", profiles.data, zones.data, namers);
   const p = users.filter((c) => c.kind === "Profile");
   const z = users.filter((c) => c.kind === "Forward zone");
+  const settings = users.filter((c) => c.kind === "Setting");
+  const lookups = users.filter((c) => c.kind === "Lookup provider");
   return (
     <ImpactNote
       title="What uses this group"
       lines={[
-        users.length === 0 && "No profile and no forward zone uses it, so a change reaches no device.",
+        users.length === 0 && "Nothing uses it, so a change reaches no device and no lookup.",
         p.length > 0 && `Devices on ${p.length === 1 ? "the profile" : `${p.length} profiles:`} ${p.map((c) => c.label).join(", ")} get their answers through it.`,
         z.length > 0 && `${z.length === 1 ? "The forward zone" : `${z.length} forward zones:`} ${z.map((c) => c.label).join(", ")} ${z.length === 1 ? "sends its" : "send their"} names to it.`,
-        users.length > 0 && "Edges use the change once they apply it; an offline edge follows when it reconnects. Answers cached from this group are fetched again when its upstreams change.",
+        (p.length > 0 || z.length > 0) && "Edges use the change once they apply it; an offline edge follows when it reconnects. Answers cached from this group are fetched again when its upstreams change.",
+        settings.length > 0 && `${settings.map((c) => c.label).join(" and ")} ${settings.length === 1 ? "uses" : "use"} the changed upstreams from the save on, on core.`,
+        lookups.length > 0 && `${lookups.length === 1 ? "The lookup provider" : `${lookups.length} lookup providers:`} ${lookups.map((c) => c.label).join(", ")} ${lookups.length === 1 ? "asks" : "ask"} the changed upstreams once core and the edges have the change, as after a save of the provider (its self-test runs on core; cached verdicts are kept).`,
       ]}
     />
   );
@@ -171,6 +199,7 @@ function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; on
   const upstreams = useEntities("upstreams");
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
+  const { namers, queries } = useNamers();
   const edges = useEdgeStatuses();
   const save = useSaveEntity("upstream-groups");
   const remove = useDeleteEntity("upstream-groups");
@@ -201,9 +230,9 @@ function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; on
   const del = useDelete({
     what: "upstream group",
     name: saved?.name || saved?.id || "",
-    consumers: consumersFrom([profiles, zones], () => groupUsers(saved?.id ?? "", profiles.data ?? [], zones.data ?? [])),
+    consumers: consumersFrom([profiles, zones, ...queries], () => groupUsers(saved?.id ?? "", profiles.data ?? [], zones.data ?? [], namers)),
     effect: "Its upstreams stay; they are only no longer asked through this group.",
-    none: "No profile and no forward zone uses it, so nothing changes for any device.",
+    none: "Nothing uses it, so nothing changes for any device or lookup.",
     fixed: system ? "built in" : undefined,
     run: () => {
       followConfigChange(UPSTREAMS_FOLLOW, `Upstream group ${saved?.name || saved?.id} deleted`, edges);
@@ -218,6 +247,7 @@ function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; on
     },
   });
   const transport = all ? groupTransport(v.upstreams, all) : "unknown";
+  const refusals = saved && all ? consumerRefusals(saved.id ?? "", v.upstreams, all, namers.settings, namers.lookupProviders) : [];
   return (
     <>
       <FormShell
@@ -256,6 +286,15 @@ function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; on
           >
             {(control) => (all ? <Members value={v.upstreams} onChange={(x) => form.set("upstreams", x)} all={all} strategy={v.strategy} control={control} /> : <p className="text-small text-muted-foreground">Reading the upstreams…</p>)}
           </Field>
+          {refusals.length > 0 && (
+            <AttentionCallout
+              item={{
+                tone: "critical",
+                title: "Core refuses these upstreams for what uses this group",
+                effect: `${refusals.map((r) => r.replace(/^./, (c) => c.toUpperCase())).join(". ")}. Change those first, or keep this group to at most ${MAX_ASKED_MEMBERS} upstreams of the kind they take.`,
+              }}
+            />
+          )}
           <Choice
             legend="How an upstream is picked"
             options={options(GROUP_STRATEGY).map((o) => ({ value: o.value as Strategy, label: o.label, help: o.help }))}
@@ -280,7 +319,7 @@ function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; on
             )}
           </SettingField>
         </FormSection>
-        <Impact saved={saved} />
+        <Impact saved={saved} namers={namers} />
       </FormShell>
       {del.dialogs}
     </>
@@ -306,6 +345,7 @@ export function UpstreamGroupPage() {
   const upstreams = useEntities("upstreams");
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
+  const { namers, queries } = useNamers();
   const g = group.data;
   const transport = g && upstreams.data ? groupTransport(g.upstreams ?? [], upstreams.data) : null;
   return (
@@ -335,11 +375,11 @@ export function UpstreamGroupPage() {
         description="The set of resolvers a profile, or a forward zone, gets its answers from."
       />
       <ConfigRollout followKey={groupFollowKey(groupId)} title="This group's way to the edges" />
-      <Panel title="Profiles and forward zones that use it">
+      <Panel title="What uses it" description="Profiles and forward zones, core's own resolver, the cross-check, and lookup providers whose servers are this group.">
         <UsedBy
-          label="Profiles and forward zones that use it"
-          consumers={consumersFrom([profiles, zones], () => groupUsers(groupId, profiles.data ?? [], zones.data ?? []))}
-          none="No profile and no forward zone uses it, so no query goes through it."
+          label="What uses it"
+          consumers={consumersFrom([profiles, zones, ...queries], () => groupUsers(groupId, profiles.data ?? [], zones.data ?? [], namers))}
+          none="Nothing uses it, so no query and no lookup goes through it."
         />
       </Panel>
       <QueryView query={group} what="The upstream group" rows={6}>

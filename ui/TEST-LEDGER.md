@@ -6,6 +6,44 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Shared upstream groups and lookup providers' live defaults — #11, #12 (decision record 0220)
+
+Core's resolver, the cross-check and a `dns` lookup provider's servers name shared upstream
+groups instead of an inline endpoint, and a lookup provider stores its intent (its managed fields
+and overrides) and inherits the rest. Lookup provider mocks keep intents and resolve them as core
+does (`test/lookup-core.ts`, with the layers captured from core); `mockApi` answers a draft's
+`POST /lookup-providers/resolve` and a provider served without a view the same way, and
+`mutations()` leaves out that read-only call.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/settings/settings.test.tsx` › Audits shows the cross-check's details only while it is on, and sends the cross-check whole | Renamed "…with its upstream group (#11)": picks a group (plain and over-8 groups listed, not offered; its upstreams shown with operators) instead of the Quad9 DoT button, and the body carries `group` instead of `resolver` |
+| `features/settings/settings.test.tsx` › says at the cross-check's switch that its values are shown while it is on | Picks the Quad9 group instead of the DoT button |
+| `features/settings/settings.test.tsx` › shows a configured encrypted resolver with its saved endpoint | Replaced by "shows core's resolver as a shared upstream group with its upstreams, and offers only encrypted groups of up to 8 (#11)": no endpoint is typed in Settings any more |
+| `features/settings/model.test.ts` › checks an encrypted resolver as core does: an address, a port, a TLS name, a DoH path from / | Replaced by "asks for the shared upstream group core's resolver and the cross-check name, as core does (#11)": the endpoint is the group's upstreams', checked on the upstream's own form |
+| `lib/schema.test.ts` › handles a union of a const and an object (core's resolver) | The object variant is `{"group": …}` |
+| `features/status/status.test.tsx` › charts the cross-check only while it is on… | The settings' cross-check names a `group` |
+| `features/upstreams/upstreams.test.tsx` › the built-in group can be changed but offers no delete; its users are on the page | The list is "What uses it": it holds core's resolver, the cross-check and lookup providers too |
+| `features/lookup-providers/pages.test.tsx` › builds the connection settings from a preset and saves the preset with it | Replaced by "inherits from a preset: shows what it gives, and saves only the reference with what is set here (#12)": nothing is copied from the preset (no Fill step) |
+| `features/lookup-providers/pages.test.tsx` › is created from a name and a module core lists, and takes its id from the name | The body is exactly the intent: id, name, module, `preset: null` |
+| `features/lookup-providers/pages.test.tsx` › says where each limit counts, saves one change, and sends Clear cached verdicts only when ticked… | Also checks the body is the managed fields and the one setting changed |
+| `features/lookup-providers/pages.test.tsx` › a change saved elsewhere while a setting is edited asks: Load the latest or Save mine over it | The merged body is checked as an intent |
+| `pages/review-fixes-r3.test.tsx` › W1 › keeps a lookup provider's form draft when its page's refetch fails | The provider's resolved view is served, and fails, with it |
+| (PresetCheck: "The preset changed / Take the preset's settings") | Had no test of its own; replaced by the Inherits from panel, tested in › shows the chain it inherits from, and resets the connection to the preset with a save of its own |
+
+Added: `features/lists/inherit.test.ts` (paths set here, what a save sends, merging intents,
+where an inherited value comes from); in `features/lookup-providers/pages.test.tsx` › live
+defaults (provenance, sparse saves, Reset per field and of a module setting, the chain and Reset
+the connection to the preset, a preset not applied, Save mine over it on intents), › a new
+provider keeps a setting set here when its preset changes and says when the preset does not
+build, › a dns provider's servers from a shared upstream group (the list or a group, no
+transport with a group, the plain-DNS warning, `providerWarnings`); in
+`features/settings/settings.test.tsx` › a cross-check group whose upstreams forward queries is
+refused, › core's resolver sent as a group reference; in `features/upstreams/upstreams.test.tsx`
+› core's resolver, the cross-check and dns lookup providers among what uses a group, › the
+warning before saving a group they would refuse, › the group rules and the cross-check's
+independence (units).
+
 ## Interface inventory on the edge page, in the pickers and for saved listeners — #7
 
 Tests whose expectations changed because the pages now say more of what core reports. The

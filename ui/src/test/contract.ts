@@ -742,6 +742,14 @@ export function contractViolations(method: string, path: string, query: URLSearc
   // `PUT /clients/order`), so core refuses an edge or a client so named (`422`, issue `reserved_id`).
   if (method === "POST" && found.template === "/clients" && (body as { name?: unknown } | null)?.name === "order") out.push('POST /clients: 422 reserved_id: "order" can\'t be used as the name of a client');
   if (method === "POST" && found.template === "/edges" && (body as { id?: unknown } | null)?.id === "pending") out.push('POST /edges: 422 reserved_id: "pending" can\'t be used as the id of an edge');
+  // A lookup provider's body is its intent (#12, config/live.rs `split`): core stores every key
+  // that isn't managed as an override, so a key it doesn't know (a form's own bookkeeping) would
+  // stay in the provider's intent for good.
+  if ((method === "POST" && (found.template === "/lookup-providers" || found.template === "/lookup-providers/resolve")) || (method === "PUT" && found.template === "/lookup-providers/{id}")) {
+    const known = (resolve(root.components.schemas.LookupProviderDef).properties as Record<string, unknown> | undefined) ?? {};
+    const b = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+    for (const k of Object.keys(b)) if (!Object.hasOwn(known, k)) out.push(`${method} ${found.template}: core would store the unknown field ${k} as an override`);
+  }
   const create = method === "POST" ? ENTITY_CREATES[found.template] : undefined;
   if (create) {
     const id = (body as { id?: unknown } | null)?.id;

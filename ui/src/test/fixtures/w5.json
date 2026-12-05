@@ -75,7 +75,7 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
     "block_page_ips": [],
@@ -250,6 +250,21 @@
       ],
       "type": "string"
      },
+     "GroupRef": {
+      "additionalProperties": false,
+      "description": "A shared upstream group by id.",
+      "properties": {
+       "group": {
+        "description": "The upstream group's id. Its strategy and `optimistic` don't apply here: the provider asks\nthe members in the group's order. All its members are plain (`udp`, `tcp`) or all\nencrypted (`dot`, `doh`), and each keeps its own protocol; `transport` then doesn't apply.",
+        "type": "string",
+        "x-picket-ref": "upstream_group"
+       }
+      },
+      "required": [
+       "group"
+      ],
+      "type": "object"
+     },
      "Qtype": {
       "enum": [
        "A",
@@ -287,7 +302,7 @@
       "type": "object"
      },
      "RawServer": {
-      "description": "A server, by IP (never resolved), as for upstreams (edge.md §6).",
+      "description": "A server, by IP (never resolved), as for upstreams (edge.md \u00a76).",
       "properties": {
        "ip": {
         "format": "ip",
@@ -317,6 +332,17 @@
          "null"
         ]
        },
+       "transport": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/UpstreamProtocol"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "description": "This server's own protocol, of the same kind as `transport` (plain `udp`/`tcp`, or\nencrypted `dot`/`doh`); default `transport`. Core sets it for a group's members."
+       },
        "trust_store": {
         "description": "PEM text (`dot`, `doh`); none: the Mozilla roots.",
         "type": [
@@ -329,6 +355,24 @@
        "ip"
       ],
       "type": "object"
+     },
+     "RawServers": {
+      "anyOf": [
+       {
+        "description": "Servers listed here, tried in order.",
+        "items": {
+         "$ref": "#/$defs/RawServer"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "type": "array"
+       },
+       {
+        "$ref": "#/$defs/GroupRef",
+        "description": "A shared upstream group's members, in its order."
+       }
+      ],
+      "description": "`servers`: listed here, or a shared upstream group's members."
      },
      "RawWhen": {
       "description": "The conditions; all set ones must hold.",
@@ -410,7 +454,7 @@
       "type": "string"
      },
      "SelfTest": {
-      "description": "A self-test (providers.md §4 \"Self-tests\"): `cron` is UTC and parsed with `croner`.",
+      "description": "A self-test (providers.md \u00a74 \"Self-tests\"): `cron` is UTC and parsed with `croner`.",
       "properties": {
        "cron": {
         "type": "string"
@@ -536,13 +580,8 @@
       ]
      },
      "servers": {
-      "description": "Tried in order; a server that failed is skipped for 30 s while another works.",
-      "items": {
-       "$ref": "#/$defs/RawServer"
-      },
-      "maxItems": 8,
-      "minItems": 1,
-      "type": "array"
+      "$ref": "#/$defs/RawServers",
+      "description": "Where the questions go: 1\u20138 servers listed here, tried in order, or `{\"group\": \"<id>\"}`,\nthe members of a shared upstream group in the group's order (at most 8; core puts them\nhere before the provider runs, with each member's own protocol, so an edge never needs the\ngroup). A server that failed is skipped for 30 s while another works."
      },
      "transport": {
       "$ref": "#/$defs/UpstreamProtocol",
@@ -673,7 +712,7 @@
      }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "The config as stored and edited (the UI form comes from its schema).",
+    "description": "The config as stored and edited (the UI form comes from its schema). Its `Debug` leaves out\nthe URL's query and user info and the header values, and redacts resolved secret values, as\n[`Config`]'s does.",
     "properties": {
      "headers": {
       "additionalProperties": {
@@ -13386,6 +13425,7 @@
    "entity": {
     "after_answer_max_attempts": 5,
     "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
     "breaker": {
      "failures": 5,
      "half_open": 2,
@@ -13398,7 +13438,7 @@
      "max_mib": 2,
      "unknown_ttl_s": 60
     },
-    "cache_generation": "53cb39410a0bba7d",
+    "cache_generation": "35cd8a1720ca00f1",
     "category": "security",
     "config": {
      "qtype": "A",
@@ -13477,7 +13517,10 @@
     },
     "module": "dns",
     "name": "q9",
-    "preset": null,
+    "preset": {
+     "id": "quad9",
+     "params": {}
+    },
     "recheck": {
      "after": [
       "1d",
@@ -13500,15 +13543,20 @@
       "HTTPS",
       "CNAME"
      ]
-    },
-    "before_answer_timeout_ms": 150
+    }
    },
-   "warnings": []
+   "warnings": [],
+   "effects": {
+    "builds": [],
+    "edges": [],
+    "none": true
+   }
   }
  },
  "/lookup-providers/q9": {
   "after_answer_max_attempts": 5,
   "after_answer_timeout_ms": 10000,
+  "before_answer_timeout_ms": 150,
   "breaker": {
    "failures": 5,
    "half_open": 2,
@@ -13521,7 +13569,7 @@
    "max_mib": 2,
    "unknown_ttl_s": 60
   },
-  "cache_generation": "53cb39410a0bba7d",
+  "cache_generation": "35cd8a1720ca00f1",
   "category": "security",
   "config": {
    "qtype": "A",
@@ -13600,7 +13648,10 @@
   },
   "module": "dns",
   "name": "q9",
-  "preset": null,
+  "preset": {
+   "id": "quad9",
+   "params": {}
+  },
   "recheck": {
    "after": [
     "1d",
@@ -13623,8 +13674,932 @@
     "HTTPS",
     "CNAME"
    ]
+  }
+ },
+ "/lookup-providers/q9/resolved": {
+  "stored": {
+   "cache_generation": "35cd8a1720ca00f1",
+   "id": "q9",
+   "last_self_test": null,
+   "module": "dns",
+   "name": "q9",
+   "preset": {
+    "id": "quad9",
+    "params": {}
+   }
   },
-  "before_answer_timeout_ms": 150
+  "inherited": {
+   "after_answer_max_attempts": 5,
+   "after_answer_timeout_ms": 10000,
+   "before_answer_timeout_ms": 150,
+   "breaker": {
+    "failures": 5,
+    "half_open": 2,
+    "open_s": 30
+   },
+   "cache": {
+    "block_ttl_s": 86400,
+    "clean_ttl_s": 21600,
+    "error_ttl_s": 30,
+    "max_mib": 2,
+    "unknown_ttl_s": 60
+   },
+   "category": "security",
+   "config": {
+    "qtype": "A",
+    "rules": [
+     {
+      "id": "blocked",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        15
+       ]
+      }
+     },
+     {
+      "id": "censored",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        16
+       ]
+      }
+     },
+     {
+      "id": "filtered",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        17
+       ]
+      }
+     },
+     {
+      "id": "nxdomain_without_soa",
+      "verdict": "unknown",
+      "when": {
+       "ede": "none",
+       "rcode": [
+        "NXDOMAIN"
+       ],
+       "soa": false
+      }
+     }
+    ],
+    "self_test": {
+     "cron": "0 * * * *",
+     "expect": "block",
+     "name": "isitblocked.org"
+    },
+    "servers": [
+     {
+      "ip": "9.9.9.9",
+      "tls_host": "dns.quad9.net"
+     },
+     {
+      "ip": "149.112.112.112",
+      "tls_host": "dns.quad9.net"
+     },
+     {
+      "ip": "2620:fe::fe",
+      "tls_host": "dns.quad9.net"
+     },
+     {
+      "ip": "2620:fe::9",
+      "tls_host": "dns.quad9.net"
+     }
+    ],
+    "transport": "dot"
+   },
+   "fail_mode": "open",
+   "limits": {
+    "burst": 300,
+    "max_inflight": 64,
+    "rps": 50
+   },
+   "recheck": {
+    "after": [
+     "1d",
+     "2d"
+    ],
+    "enabled": true,
+    "jitter": "1h",
+    "max_per_day": null
+   },
+   "retries": true,
+   "scope": {
+    "exclude_bundles": [
+     "lookup-exclude",
+     "allow-common"
+    ],
+    "include_bundles": [],
+    "qtypes": [
+     "A",
+     "AAAA",
+     "HTTPS",
+     "CNAME"
+    ]
+   }
+  },
+  "effective": {
+   "after_answer_max_attempts": 5,
+   "after_answer_timeout_ms": 10000,
+   "before_answer_timeout_ms": 150,
+   "breaker": {
+    "failures": 5,
+    "half_open": 2,
+    "open_s": 30
+   },
+   "cache": {
+    "block_ttl_s": 86400,
+    "clean_ttl_s": 21600,
+    "error_ttl_s": 30,
+    "max_mib": 2,
+    "unknown_ttl_s": 60
+   },
+   "cache_generation": "35cd8a1720ca00f1",
+   "category": "security",
+   "config": {
+    "qtype": "A",
+    "rules": [
+     {
+      "id": "blocked",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        15
+       ]
+      }
+     },
+     {
+      "id": "censored",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        16
+       ]
+      }
+     },
+     {
+      "id": "filtered",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        17
+       ]
+      }
+     },
+     {
+      "id": "nxdomain_without_soa",
+      "verdict": "unknown",
+      "when": {
+       "ede": "none",
+       "rcode": [
+        "NXDOMAIN"
+       ],
+       "soa": false
+      }
+     }
+    ],
+    "self_test": {
+     "cron": "0 * * * *",
+     "expect": "block",
+     "name": "isitblocked.org"
+    },
+    "servers": [
+     {
+      "ip": "9.9.9.9",
+      "tls_host": "dns.quad9.net"
+     },
+     {
+      "ip": "149.112.112.112",
+      "tls_host": "dns.quad9.net"
+     },
+     {
+      "ip": "2620:fe::fe",
+      "tls_host": "dns.quad9.net"
+     },
+     {
+      "ip": "2620:fe::9",
+      "tls_host": "dns.quad9.net"
+     }
+    ],
+    "transport": "dot"
+   },
+   "fail_mode": "open",
+   "id": "q9",
+   "last_self_test": null,
+   "limits": {
+    "burst": 300,
+    "max_inflight": 64,
+    "rps": 50
+   },
+   "module": "dns",
+   "name": "q9",
+   "preset": {
+    "id": "quad9",
+    "params": {}
+   },
+   "recheck": {
+    "after": [
+     "1d",
+     "2d"
+    ],
+    "enabled": true,
+    "jitter": "1h",
+    "max_per_day": null
+   },
+   "retries": true,
+   "scope": {
+    "exclude_bundles": [
+     "lookup-exclude",
+     "allow-common"
+    ],
+    "include_bundles": [],
+    "qtypes": [
+     "A",
+     "AAAA",
+     "HTTPS",
+     "CNAME"
+    ]
+   }
+  },
+  "provenance": {
+   "after_answer_max_attempts": {
+    "source": "default"
+   },
+   "after_answer_timeout_ms": {
+    "source": "default"
+   },
+   "before_answer_timeout_ms": {
+    "source": "default"
+   },
+   "breaker.failures": {
+    "source": "default"
+   },
+   "breaker.half_open": {
+    "source": "default"
+   },
+   "breaker.open_s": {
+    "source": "default"
+   },
+   "cache.block_ttl_s": {
+    "source": "default"
+   },
+   "cache.clean_ttl_s": {
+    "source": "default"
+   },
+   "cache.error_ttl_s": {
+    "source": "default"
+   },
+   "cache.max_mib": {
+    "source": "default"
+   },
+   "cache.unknown_ttl_s": {
+    "source": "default"
+   },
+   "category": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.qtype": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.rules": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.self_test.cron": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.self_test.expect": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.self_test.name": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.servers": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.transport": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "fail_mode": {
+    "source": "default"
+   },
+   "limits.burst": {
+    "source": "default"
+   },
+   "limits.max_inflight": {
+    "source": "default"
+   },
+   "limits.rps": {
+    "source": "default"
+   },
+   "recheck.after": {
+    "source": "default"
+   },
+   "recheck.enabled": {
+    "source": "default"
+   },
+   "recheck.jitter": {
+    "source": "default"
+   },
+   "recheck.max_per_day": {
+    "source": "default"
+   },
+   "retries": {
+    "source": "default"
+   },
+   "scope.exclude_bundles": {
+    "source": "default"
+   },
+   "scope.include_bundles": {
+    "source": "default"
+   },
+   "scope.qtypes": {
+    "source": "default"
+   }
+  },
+  "chain": [
+   {
+    "layer": "defaults",
+    "revision": "0.1.0"
+   },
+   {
+    "layer": "preset",
+    "id": "quad9",
+    "title": "Quad9",
+    "revision": "0.1.0+9ff53c8c61ff"
+   },
+   {
+    "layer": "provider",
+    "id": "q9"
+   }
+  ]
+ },
+ "POST /lookup-providers/resolve (quad9)": {
+  "status": 200,
+  "body": {
+   "stored": {
+    "module": "dns",
+    "preset": {
+     "id": "quad9",
+     "params": {}
+    }
+   },
+   "inherited": {
+    "after_answer_max_attempts": 5,
+    "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
+    "breaker": {
+     "failures": 5,
+     "half_open": 2,
+     "open_s": 30
+    },
+    "cache": {
+     "block_ttl_s": 86400,
+     "clean_ttl_s": 21600,
+     "error_ttl_s": 30,
+     "max_mib": 2,
+     "unknown_ttl_s": 60
+    },
+    "category": "security",
+    "config": {
+     "qtype": "A",
+     "rules": [
+      {
+       "id": "blocked",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         15
+        ]
+       }
+      },
+      {
+       "id": "censored",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         16
+        ]
+       }
+      },
+      {
+       "id": "filtered",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         17
+        ]
+       }
+      },
+      {
+       "id": "nxdomain_without_soa",
+       "verdict": "unknown",
+       "when": {
+        "ede": "none",
+        "rcode": [
+         "NXDOMAIN"
+        ],
+        "soa": false
+       }
+      }
+     ],
+     "self_test": {
+      "cron": "0 * * * *",
+      "expect": "block",
+      "name": "isitblocked.org"
+     },
+     "servers": [
+      {
+       "ip": "9.9.9.9",
+       "tls_host": "dns.quad9.net"
+      },
+      {
+       "ip": "149.112.112.112",
+       "tls_host": "dns.quad9.net"
+      },
+      {
+       "ip": "2620:fe::fe",
+       "tls_host": "dns.quad9.net"
+      },
+      {
+       "ip": "2620:fe::9",
+       "tls_host": "dns.quad9.net"
+      }
+     ],
+     "transport": "dot"
+    },
+    "fail_mode": "open",
+    "limits": {
+     "burst": 300,
+     "max_inflight": 64,
+     "rps": 50
+    },
+    "recheck": {
+     "after": [
+      "1d",
+      "2d"
+     ],
+     "enabled": true,
+     "jitter": "1h",
+     "max_per_day": null
+    },
+    "retries": true,
+    "scope": {
+     "exclude_bundles": [
+      "lookup-exclude",
+      "allow-common"
+     ],
+     "include_bundles": [],
+     "qtypes": [
+      "A",
+      "AAAA",
+      "HTTPS",
+      "CNAME"
+     ]
+    }
+   },
+   "effective": {
+    "after_answer_max_attempts": 5,
+    "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
+    "breaker": {
+     "failures": 5,
+     "half_open": 2,
+     "open_s": 30
+    },
+    "cache": {
+     "block_ttl_s": 86400,
+     "clean_ttl_s": 21600,
+     "error_ttl_s": 30,
+     "max_mib": 2,
+     "unknown_ttl_s": 60
+    },
+    "category": "security",
+    "config": {
+     "qtype": "A",
+     "rules": [
+      {
+       "id": "blocked",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         15
+        ]
+       }
+      },
+      {
+       "id": "censored",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         16
+        ]
+       }
+      },
+      {
+       "id": "filtered",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         17
+        ]
+       }
+      },
+      {
+       "id": "nxdomain_without_soa",
+       "verdict": "unknown",
+       "when": {
+        "ede": "none",
+        "rcode": [
+         "NXDOMAIN"
+        ],
+        "soa": false
+       }
+      }
+     ],
+     "self_test": {
+      "cron": "0 * * * *",
+      "expect": "block",
+      "name": "isitblocked.org"
+     },
+     "servers": [
+      {
+       "ip": "9.9.9.9",
+       "tls_host": "dns.quad9.net"
+      },
+      {
+       "ip": "149.112.112.112",
+       "tls_host": "dns.quad9.net"
+      },
+      {
+       "ip": "2620:fe::fe",
+       "tls_host": "dns.quad9.net"
+      },
+      {
+       "ip": "2620:fe::9",
+       "tls_host": "dns.quad9.net"
+      }
+     ],
+     "transport": "dot"
+    },
+    "fail_mode": "open",
+    "limits": {
+     "burst": 300,
+     "max_inflight": 64,
+     "rps": 50
+    },
+    "module": "dns",
+    "preset": {
+     "id": "quad9",
+     "params": {}
+    },
+    "recheck": {
+     "after": [
+      "1d",
+      "2d"
+     ],
+     "enabled": true,
+     "jitter": "1h",
+     "max_per_day": null
+    },
+    "retries": true,
+    "scope": {
+     "exclude_bundles": [
+      "lookup-exclude",
+      "allow-common"
+     ],
+     "include_bundles": [],
+     "qtypes": [
+      "A",
+      "AAAA",
+      "HTTPS",
+      "CNAME"
+     ]
+    }
+   },
+   "provenance": {
+    "after_answer_max_attempts": {
+     "source": "default"
+    },
+    "after_answer_timeout_ms": {
+     "source": "default"
+    },
+    "before_answer_timeout_ms": {
+     "source": "default"
+    },
+    "breaker.failures": {
+     "source": "default"
+    },
+    "breaker.half_open": {
+     "source": "default"
+    },
+    "breaker.open_s": {
+     "source": "default"
+    },
+    "cache.block_ttl_s": {
+     "source": "default"
+    },
+    "cache.clean_ttl_s": {
+     "source": "default"
+    },
+    "cache.error_ttl_s": {
+     "source": "default"
+    },
+    "cache.max_mib": {
+     "source": "default"
+    },
+    "cache.unknown_ttl_s": {
+     "source": "default"
+    },
+    "category": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.qtype": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.rules": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.self_test.cron": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.self_test.expect": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.self_test.name": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.servers": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.transport": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "fail_mode": {
+     "source": "default"
+    },
+    "limits.burst": {
+     "source": "default"
+    },
+    "limits.max_inflight": {
+     "source": "default"
+    },
+    "limits.rps": {
+     "source": "default"
+    },
+    "recheck.after": {
+     "source": "default"
+    },
+    "recheck.enabled": {
+     "source": "default"
+    },
+    "recheck.jitter": {
+     "source": "default"
+    },
+    "recheck.max_per_day": {
+     "source": "default"
+    },
+    "retries": {
+     "source": "default"
+    },
+    "scope.exclude_bundles": {
+     "source": "default"
+    },
+    "scope.include_bundles": {
+     "source": "default"
+    },
+    "scope.qtypes": {
+     "source": "default"
+    }
+   },
+   "chain": [
+    {
+     "layer": "defaults",
+     "revision": "0.1.0"
+    },
+    {
+     "layer": "preset",
+     "id": "quad9",
+     "title": "Quad9",
+     "revision": "0.1.0+9ff53c8c61ff"
+    },
+    {
+     "layer": "provider"
+    }
+   ]
+  }
+ },
+ "POST /lookup-providers/resolve (dns)": {
+  "status": 200,
+  "body": {
+   "stored": {
+    "module": "dns",
+    "preset": null
+   },
+   "inherited": {
+    "after_answer_max_attempts": 5,
+    "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
+    "breaker": {
+     "failures": 5,
+     "half_open": 2,
+     "open_s": 30
+    },
+    "cache": {
+     "block_ttl_s": 86400,
+     "clean_ttl_s": 21600,
+     "error_ttl_s": 30,
+     "max_mib": 2,
+     "unknown_ttl_s": 60
+    },
+    "category": "security",
+    "config": {},
+    "fail_mode": "open",
+    "limits": {
+     "burst": 300,
+     "max_inflight": 64,
+     "rps": 50
+    },
+    "recheck": {
+     "after": [
+      "1d",
+      "2d"
+     ],
+     "enabled": true,
+     "jitter": "1h",
+     "max_per_day": null
+    },
+    "retries": true,
+    "scope": {
+     "exclude_bundles": [
+      "lookup-exclude",
+      "allow-common"
+     ],
+     "include_bundles": [],
+     "qtypes": [
+      "A",
+      "AAAA",
+      "HTTPS",
+      "CNAME"
+     ]
+    }
+   },
+   "effective": {
+    "after_answer_max_attempts": 5,
+    "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
+    "breaker": {
+     "failures": 5,
+     "half_open": 2,
+     "open_s": 30
+    },
+    "cache": {
+     "block_ttl_s": 86400,
+     "clean_ttl_s": 21600,
+     "error_ttl_s": 30,
+     "max_mib": 2,
+     "unknown_ttl_s": 60
+    },
+    "category": "security",
+    "config": {},
+    "fail_mode": "open",
+    "limits": {
+     "burst": 300,
+     "max_inflight": 64,
+     "rps": 50
+    },
+    "module": "dns",
+    "preset": null,
+    "recheck": {
+     "after": [
+      "1d",
+      "2d"
+     ],
+     "enabled": true,
+     "jitter": "1h",
+     "max_per_day": null
+    },
+    "retries": true,
+    "scope": {
+     "exclude_bundles": [
+      "lookup-exclude",
+      "allow-common"
+     ],
+     "include_bundles": [],
+     "qtypes": [
+      "A",
+      "AAAA",
+      "HTTPS",
+      "CNAME"
+     ]
+    }
+   },
+   "provenance": {
+    "after_answer_max_attempts": {
+     "source": "default"
+    },
+    "after_answer_timeout_ms": {
+     "source": "default"
+    },
+    "before_answer_timeout_ms": {
+     "source": "default"
+    },
+    "breaker.failures": {
+     "source": "default"
+    },
+    "breaker.half_open": {
+     "source": "default"
+    },
+    "breaker.open_s": {
+     "source": "default"
+    },
+    "cache.block_ttl_s": {
+     "source": "default"
+    },
+    "cache.clean_ttl_s": {
+     "source": "default"
+    },
+    "cache.error_ttl_s": {
+     "source": "default"
+    },
+    "cache.max_mib": {
+     "source": "default"
+    },
+    "cache.unknown_ttl_s": {
+     "source": "default"
+    },
+    "category": {
+     "source": "default"
+    },
+    "config": {
+     "source": "default"
+    },
+    "fail_mode": {
+     "source": "default"
+    },
+    "limits.burst": {
+     "source": "default"
+    },
+    "limits.max_inflight": {
+     "source": "default"
+    },
+    "limits.rps": {
+     "source": "default"
+    },
+    "recheck.after": {
+     "source": "default"
+    },
+    "recheck.enabled": {
+     "source": "default"
+    },
+    "recheck.jitter": {
+     "source": "default"
+    },
+    "recheck.max_per_day": {
+     "source": "default"
+    },
+    "retries": {
+     "source": "default"
+    },
+    "scope.exclude_bundles": {
+     "source": "default"
+    },
+    "scope.include_bundles": {
+     "source": "default"
+    },
+    "scope.qtypes": {
+     "source": "default"
+    }
+   },
+   "chain": [
+    {
+     "layer": "defaults",
+     "revision": "0.1.0"
+    },
+    {
+     "layer": "provider"
+    }
+   ]
+  }
  },
  "/lookup-providers/q9/status (right after the create)": {
   "status": 200,
@@ -27530,7 +28505,7 @@
     },
     "crosscheck": {
      "enabled": false,
-     "resolver": null,
+     "group": null,
      "negative": true,
      "sinkhole": true,
      "block_page_ips": [],
@@ -27651,7 +28626,7 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
     "block_page_ips": [],
@@ -27781,7 +28756,7 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
     "block_page_ips": [],
@@ -27894,7 +28869,7 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
     "block_page_ips": [],
@@ -28020,7 +28995,7 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
     "block_page_ips": [],
@@ -29684,7 +30659,7 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
     "block_page_ips": [],
