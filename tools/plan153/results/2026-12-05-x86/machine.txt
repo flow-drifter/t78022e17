@@ -1,0 +1,13 @@
+date_utc=2026-12-05T12:32:32Z
+product_sha=06179bbd26780a37d424c9de5ffd5343c7006bf1
+uname=Linux 7.0.0-1020-azure x86_64 GNU/Linux
+rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
+edge_prod_sha256=420ca4c63927cb6116c780b66ce8a008ed463067f7d83bd5d86bb54d22ed40d0
+edge_prod_features=Verified prod features (zero testkit): {"picket-edge-bin": [], "picket_api": ["envelope"], "picket_bundle": [], "picket_edge": [], "picket_lookup": [], "picket_rules": [], "picket_wire": []}
+model name	: AMD EPYC 7763 64-Core Processor
+nproc=4
+cgroup_cpu_max=none
+cgroup_memory_max=none
+               total        used        free      shared  buff/cache   available
+Mem:           15983        1151        8950          46        6273       14831
+Swap:           3071           0        3071

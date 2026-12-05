@@ -1,6 +1,6 @@
 # Delta replay gate
 
-The gate passes. Adopt front-coded delta codec 2 for hot, cold and verdict deltas and publish head format 3. IP range deltas keep gzip JSON lines. Front-coded and plain binary used the same peak live bytes and eight allocations in each real-key case. Front-coded median decode time was 0.90× and 0.93× plain binary. Against JSON, peak live bytes fell 51.0% and 42.8%. The plan’s earlier 81–88% figure measured total allocated bytes across a decode. Lead decision
+The gate passes. Adopt front-coded delta codec 2 for hot, cold and verdict deltas and publish head format 3. IP range deltas kept gzip JSON lines at this gate; #69 later moved them to binary codec 2 (`PKTD\x02\x03`), and `section7.md` (item 4) measures that codec against these JSON lines. Front-coded and plain binary used the same peak live bytes and eight allocations in each real-key case. Front-coded median decode time was 0.90× and 0.93× plain binary. Against JSON, peak live bytes fell 51.0% and 42.8%. The plan’s earlier 81–88% figure measured total allocated bytes across a decode. Lead decision
 
 ## Decoder measurements
 
