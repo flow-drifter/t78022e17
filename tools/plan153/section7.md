@@ -1,25 +1,27 @@
 # Plan 153 §7: what the hosted-runner campaign measured, and what it couldn't
 
 Issue #29. The raw output of each run is under `results/`, with its machine metadata, and
-[`results/summary.md`](results/summary.md) holds every table below for both runs, generated from
-those files by `summarise.py`. Nothing here is copied by hand: a figure that disagrees with a file
-is a bug in the script. Times are median [min–max] over the repeats stated; counts are as the run
-wrote them.
+[`results/summary.md`](results/summary.md) holds every figure below for both runs, generated from
+those files by `summarise.py`. The tables here are trimmed from it, and a prose figure is either in
+it or worked out from figures that are, as the text says; one that disagrees with `summary.md` is
+an error in this file. Items 1, 2 and 4–7 quote the x86_64 run unless they say otherwise. Times are
+median [min–max] over the repeats stated; counts are as the run wrote them.
 
 ## Where each decision stands
 
 | §7 item | Rule | Where it stands |
 |---|---|---|
 | 4. IP range deltas | JSON lines against binary | **Settled**: codec 2 (#69) wins on wire, decode time and allocations. |
-| 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. Fixed partitions: undecided. |
+| 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. Physical writes, journal included, and fixed partitions: open. |
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
-| 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Recorded**, with the batch counts at large budgets an artefact of the padding the test uses. |
-| 7. `status.activations` | the counts §9 item 3 reads | **The counters work.** Which taints to narrow needs real deployments. |
+| 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
+| 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired. Which taints to narrow needs real deployments. |
 | 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Not settled.** No baseline ran, and the window p99 of an update isn't comparable with its control's. `BATCH_RESERVE`: #88. |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Not settled.** The cold rounds timed reads, not CPU, on a runner that isn't a gateway. |
 
-#29 stays open for items 1 and 3 and for fixed partitions; "What would settle the rest", at the
-end, lists the method each needs. Decision record 0190 records the settled outcomes.
+#29 stays open for items 1 and 3, item 2's physical writes and fixed partitions, item 6 on real
+configs, and item 7 from deployed edges; "What would settle the rest", at the end, lists the method
+each needs. Decision record 0190 records the settled outcomes.
 
 ## The runs
 
@@ -46,8 +48,9 @@ that no query times out or answers wrongly; a violation would have failed the ru
 ## Item 1 — the update window
 
 Five repeats of each variant, x86_64. Each update variant has a control with the same budget and
-companion bundles and no update. `net activation CPU` is the window's scheduler CPU less what the
-control spends serving the same load for the same time.
+no update, and the same companion bundles except for `base_layered_tight` (below). `net activation
+CPU` is the window's scheduler CPU less what the control spends serving the same load for the same
+time.
 
 | variant | peak RSS KiB | RSS over window start KiB | window ms | window samples | window p99 µs | whole-run p99 µs | net activation CPU ms | contended reps |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -62,19 +65,23 @@ control spends serving the same load for the same time.
 | `delta_layered_384_companions` | 416796 [415528–417716] | 584 [328–640] | 102 [100–107] | 102 | 1326 [834–6313] | 460 [456–506] | 68.8 [63.6–70.7] | 5 |
 
 **What it shows.** A delta update costs 44–69 ms of CPU on top of serving the load, and a base
-replacement 149 ms — 2.8 times a layered delta on the same 24 MiB budget. Over the whole run, p99
-moves from 403–454 µs in the controls to 414–460 µs with an update in it.
+replacement 149 ms — 2.8 times a layered delta on the same 24 MiB budget, while the edge writes
+4,882,432 B against the delta's 286,720 B (17×). Over the whole run, p99 moves from 403–454 µs in
+the controls to 414–460 µs with an update in it.
 
 **What it can't show.**
 - *Regression.* The rule compares against `d309166`. No baseline ran — not `d309166` on its own
   format, and not another delta codec on this build — so the window's cost is measured against an
   idle window, which says what an update costs, not whether the format change made it cost more.
-- *The window's p99.* An update window holds 67–102 queries, so its "p99" is its slowest query;
-  a control's 502 make a real p99. The two columns aren't comparable, and the update rows' tail
+- *The window's p99.* An update window holds 66–107 queries, or 198–282 for the base replacement.
+  The harness takes the sample at rank ⌈0.99 n⌉, so an update's "p99" is one of its three slowest
+  queries, its slowest below 100; a control's 502 make a real p99. The two columns aren't comparable, and the update rows' tail
   (up to 6.3 ms) is a maximum on a contended runner, sender lag p99 running 1.1–2.0 ms throughout.
-- *RSS against the control.* The load asks 200 names a second the cache hasn't seen, so RSS grows
+- *RSS against the control.* The load sends 1,000 queries a second, and one in five is a name the
+  cache hasn't seen, so RSS grows
   without any update: an idle control rose by up to 992 KiB in its 500 ms. And `base_layered_tight`
-  is set against a control with other companion bundles (it starts 1.7 MiB lower), so its 2 MiB
+  is set against a control with other companion bundles (its activation starts at 50,344 KiB
+  against the control's 52,044, 1.7 MiB lower), so its 2 MiB
   rise within the window is the cleaner figure for a base replacement.
 
 **`BATCH_RESERVE` against RSS** — the rule's second half — gives a mixed picture, and #88 has it.
@@ -103,7 +110,7 @@ have to cover is not calibrated by these runs.
 **Compaction** over 69 pinned HaGeZi revisions, 27.2 days, simulated per revision (x86_64; the
 simulation is deterministic, so arm64's table is identical):
 
-| mode | overlay MiB | bundles | compactions | hot rebuilds | cold rebuilds | split/merge | peak overlay B |
+| mode | overlay MiB, shared | bundles | compactions | hot rebuilds | cold rebuilds | split/merge | peak overlay B |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | exact | 16 | 1 | 0 | 0 | 0 | 0 | 16,416,454 |
 | slot-only | 16 | 1 | 0 | 0 | 0 | 0 | 9,848,088 |
@@ -115,17 +122,21 @@ simulation is deterministic, so arm64's table is identical):
 | slot-only | 2 | 1 | 29 | 23 | 32 | 0 | 3,256,560 |
 | exact | 1 | 1 | 47 | 93 | 76 | 0 | 3,377,874 |
 | slot-only | 1 | 1 | 36 | 56 | 54 | 0 | 2,263,272 |
+| exact | 4 | 4 | 47 | 93 | 76 | 0 | 13,511,496 |
+| slot-only | 4 | 4 | 36 | 56 | 54 | 0 | 9,053,088 |
 | exact | none | 1 | 68 | 1088 | 272 | 0 | 2,430,651 |
 | slot-only | none | 1 | 68 | 1088 | 272 | 0 | 1,446,096 |
 
 Exact entries peak at 1.1–1.7× the overlay bytes of slot-only ones. Where the budget compacts at
 all, exact overlays compact 1.2–2.1× as often: twice as often at 4 MiB a bundle, 1.2–1.3× at 1 and
-2 MiB. Four bundles sharing 16 MiB behave exactly as one bundle with 4 MiB (the rows are
-identical), so the budget a bundle gets is what matters. At 16 MiB for one bundle neither scheme
-compacts within the 27.2 days, but the exact overlay ends at 15.66 MiB, 97.9% of the budget, and
-2.8 days short of the 30-day age backstop: the trace is too short to say it never compacts.
+2 MiB. The budget is shared: four bundles sharing 16 MiB compact exactly as one bundle with 4 MiB,
+and four sharing 4 MiB as one with 1 MiB, so the budget each bundle gets is what matters. At 16 MiB
+for one bundle neither scheme compacts within the 27.2 days, but the exact overlay peaks at
+15.66 MiB, 97.9% of the budget (it ends at 15.39 MiB), 2.8 days short of the 30-day age backstop:
+the trace is too short to say it never compacts.
 
-**Writes**, one run each, counted by `/proc/self/io`:
+**Writes**, one run each. `logical B` is what the files hold; `write_bytes` is what `/proc/self/io`
+counted, rounded to pages. The four-bundle run shares 4 MiB, so it is the 1 MiB run four times over:
 
 | run | codec | base logical B | delta logical B | logical B | write_bytes | files |
 |---|---|---:|---:|---:|---:|---:|
@@ -133,27 +144,33 @@ compacts within the 27.2 days, but the exact overlay ends at 15.66 MiB, 97.9% of
 | 16 MiB, 1 bundle | legacy | 0 | 2,944,770 | 2,944,770 | 3,522,560 | 272 |
 | 1 MiB, 1 bundle | codec 2 | 42,613,662 | 987,775 | 43,601,437 | 44,720,128 | 500 |
 | 1 MiB, 1 bundle | legacy | 69,504,064 | 1,458,298 | 70,962,362 | 71,802,880 | 380 |
-| 4 MiB, 4 bundles | codec 2 | 170,454,648 | 3,951,100 | 174,405,748 | 178,880,512 | 2000 |
-| 4 MiB, 4 bundles | legacy | 278,016,256 | 5,833,192 | 283,849,448 | 287,211,520 | 1520 |
+| 4 MiB shared, 4 bundles | codec 2 | 170,454,648 | 3,951,100 | 174,405,748 | 178,880,512 | 2000 |
+| 4 MiB shared, 4 bundles | legacy | 278,016,256 | 5,833,192 | 283,849,448 | 287,211,520 | 1520 |
 | whole base every revision | codec 2 | 153,331,291 | 0 | 153,331,291 | 155,639,808 | 1088 |
 
 A cold base replaced by an identical one, three repeats: legacy writes 41,251,081 B in 3 files
 (32.4 [32.1–32.9] ms), front-coded 14,287,450 B in 4 files (15.2 [14.7–20.3] ms) — **0.35× the
-bytes**. Where compaction runs, front-coded writes 0.61× what legacy does (1 MiB, and 4 MiB × 4),
-because every rebuilt base is a third the size; at 16 MiB, with no compaction, the deltas alone
-differ little (0.96×).
+bytes**. Where compaction runs, front-coded writes 0.61× the logical bytes legacy does (0.62× by
+`write_bytes`; the 1 MiB run and its four-bundle copy), because every rebuilt base is a third the
+size; at 16 MiB, with no compaction, the deltas alone differ little (0.96×, 0.97×).
 
-**Replacing the whole base at every revision** writes 153 MB of cold files: 54× the 16 MiB run's
-deltas, which never compacted, and 3.5× the 1 MiB run, which compacted 47 times. Even against a
-budget that compacts constantly, it writes several times more, which settles it, and settles
-retiring overlays with it, since a retired overlay is a base rewrite at every revision.
+**Replacing the whole base at every revision** writes 153 MB of cold files (156 MB by
+`write_bytes`): 54× the 16 MiB run's logical bytes and 45× its `write_bytes`, where the overlay
+never compacted, and 3.5× the 1 MiB run, which compacted 47 times. The 16 MiB figure is the one
+that carries the decision, because 16 MiB is the budget the edge ships with, and item 1's edge
+writes point the same way (17× for one update). The 1 MiB margin is the less certain: under
+production's shard caps a compaction rewrites more of the cold base than here, so that gap could
+be narrower. Either way it settles whole-base replacement as the default, and settles retiring
+overlays with it, since a retired overlay is a base rewrite at every revision.
 
 **Limits.** `/proc/self/io` counts the process's file data, rounded to pages: the filesystem's
 journal writes, which two `fsync`s a file make real, happen in kernel threads and aren't in it,
 and front-coded writes a third more files. Only cold shards are written — no hot shards, heads or
 `overrides.bin`. The simulation caps shards at 16,384 hot and 65,536 cold keys with even hash
 tiering, where production allows a million and tiers by policy; it never split or merged a shard,
-which, under those caps, says nothing about fixed partitions.
+which, under those caps, says nothing about fixed partitions. So front-coded against legacy on the
+device, and exact against slot-only at 4 MiB a bundle where exact overlays compact twice as often,
+are open.
 
 ## Item 3 — the cold probe, on arm64
 
@@ -197,9 +214,9 @@ path, `read_range_input` with a `DeltaRef` listing and an `Allowance`.
 | RIR US v6 | 198 | 1 | 1,507 → 1,224 (0.81×) | 804 → 8 | 0.135 [0.134–0.149] → 0.020 [0.019–0.021] | 6.9× |
 
 Codec 2 takes 0.51–0.81× the wire, decodes 1.8–12.2× faster (2.0–14.4× on arm64), and makes 6–8
-allocations a shard where JSON made 4–5 an operation. The two listed paths peak at about the same
-live bytes, because the `DeltaRef` sizes both op tables up front; read without one, JSON peaked at
-641,858 B on the controls. **Settled**, as #69 had it.
+allocations a shard where JSON made 4.0–5.2 an operation. The two listed paths peak at about the
+same live bytes, because the `DeltaRef` sizes both op tables up front; read without one, JSON
+peaked at about 642 KB on the controls. **Settled**, as #69 had it.
 
 ## Item 5 — rich-rule cost
 
@@ -214,7 +231,8 @@ checks.
 | 10k custom, unique, PSL entities | 3,037 | 2,426,514 | 14,679,104 | 6.05× | 24.64 [23.87–24.86] | 12,974,950 | 208,517 |
 | 10k custom, unique, no entities | 3,037 | 325,767 | 1,930,432 | 5.93× | 2.87 [2.83–2.90] | 3,105,364 | 21,122 |
 
-Parse as a share of an activation's scheduler CPU, five repeats:
+Parse as a share of an activation's scheduler CPU, five repeats. The numerator parses and drops
+the segment in a loop of its own; the denominator is an activation of that bundle alone:
 
 | fixture | delta update | base replacement |
 |---|---:|---:|
@@ -229,12 +247,15 @@ Parse as a share of an activation's scheduler CPU, five repeats:
 is the per-rule structure, not anything the wire could fix; the parse also peaks at 1.6–2.0× what
 it ends up charging on the no-entity fixtures.
 
-**The CPU half fails for lists with PSL entities** — 58–62% of the activation, with the parse
-taking 22–25 ms, most of it building entity tries. For the lists without entities, the 11–30% is
-measured against a standalone 10k-rule bundle whose whole activation is 7–12 ms. Set against the
-44–149 ms activations of item 1, the same parse is 0.7–2.3% (1.0 ms, shared rules) and 1.9–6.6%
-(2.9 ms, unique rules): around the 5% line rather than far past it, and only past it beside the
-cheapest delta. The share also counts dropping the segment, about a fifth of the parse figure.
+**The CPU half fails for lists with PSL entities.** Parsing and dropping the segment takes
+26–30 ms of scheduler CPU, 58–62% of the activation (55–62% on arm64). The parse alone takes
+22–25 ms of wall time against 1.0–2.9 ms for the same rules without entities, so building entity
+tries is most of it. For the lists without entities, the 11–30% (10–34% on arm64) is measured
+against a standalone 10k-rule bundle whose whole activation is 7–12 ms. Set against the 44–149 ms
+of net activation CPU in item 1, the same 1.0 ms (shared rules) and 3.1 ms (unique rules) are
+0.7–2.3% and 2.1–7.1%: around the 5% line rather than far past it, and past it only beside the
+cheapest delta. Dropping the segment is a fifth of the parse alone for the PSL-entity lists, 7–8%
+for unique rules without entities, and under 1% for shared ones.
 
 Both point at the in-memory representation — `RichRule`'s layout and the entity tries — rather
 than the JSON on the wire, which is #67. A binary `rich` format waits until #67 shows whether the
@@ -263,14 +284,21 @@ A realistic block bundle's layer is 78 KB to 747 KB resident; every measured tra
 | HaGeZi + AdGuard exc | base | 64 | 7 | 58 [56–63] | 269 [253–291] |
 | HaGeZi + AdGuard exc | base | 384 | 35 | 87 [81–107] | 305 [300–341] |
 
-**The revert** — from the failure to O published again — takes 56–102 ms, from a store the attempt
-had just written, so warm in the page cache: a best case, not a cold disk. The whole attempt, its
-failure and its revert take 151–305 ms. The in-process check confirms each revert republished its
-batches and fetched no old blob in any of the eight cases.
+**The revert** — from the failure to O published again — takes 58–102 ms (medians; 45–84 ms on
+arm64), from a store the attempt had just written, so warm in the page cache: a best case, not a
+cold disk. The whole attempt, its failure and its revert take 151–305 ms (134–286 ms on arm64).
+The in-process check, a separate run, confirms each revert republished its batches and fetched no
+old blob in all eight cases. Its padding differs, though: its HaGeZi base replacement at 384 MiB
+planned 7 batches, not the 35 above.
+
+**Per-batch peaks.** The largest batch peaks 2,920,456 B above the plan's start in seven cases and
+3,020,680 B in the AdGuard base replacement at 24 MiB, whatever the bundle, mode or budget. A step
+the padded cases share sets it, not the update, so it doesn't say what a batch costs on a real
+config.
 
 **The batch counts don't describe the planner on a real config.** Every case fills its budget
 with companion bundles to force several batches, and `BATCH_RESERVE` is 2% of the budget: 8 MB at
-384 MiB against 0.5–1.3 MB on the small budgets. So the 384 MiB cases have *less* room to join a
+384 MiB against 0.5–4.0 MB on the others. So the 384 MiB cases have *less* room to join a
 step into a batch, and the 35 batches against 7 for the HaGeZi base replacement are that padding.
 No unpadded large-budget case ran, so how many batches a real config takes there isn't measured.
 
@@ -285,8 +313,10 @@ No unpadded large-budget case ran, so how many batches a real config takes there
 | resumes, `recovery_unavailable` | 0, 0 | 0, 0 |
 | `activation_unstaged` | none | `headroom` 1 |
 
-Every counter reports, and `by_mode.several` is populated — the counter #69 made reachable. But
-both boots are scripts that set off one taint of each kind they show, so the counts say the
+The counters that fired report, and `by_mode.several` is populated — the counter #69 made
+reachable. `by_mode.staged`, the `answer_rule`, `pattern_budget` and `closure` taints, failed
+reverts, resumes, `recovery_unavailable` and `activation_unstaged` other than `headroom` never
+fired, so their plumbing isn't tested here. Both boots are scripts that set off one taint of each kind they show, so the counts say the
 plumbing works, not which taints a real fleet hits. §9 item 3's question — which to narrow — needs
 deployed edges. (The script's step meant for `answer_rule` lands as `bundle_class`: an answer rule
 needs an allow change beside it.)
@@ -295,24 +325,33 @@ needs an allow change beside it.)
 
 For #29, the measurements the method above couldn't make:
 
-- **Item 1 against a baseline.** Run `d309166` on its own format with the same pinned feeds, or an
-  A/B of the delta codec on this build. Give update and control the same fixed window with a
+- **Item 1 against a baseline, on a quiet machine.** On an uncontended machine, as #29 asks, run
+  `d309166` on its own format with the same pinned feeds. (An A/B of the delta codec on this build
+  would answer only the codec's share, not exact overlays', front-coded pages' or the layer's.)
+  Give update and control the same fixed window with a
   thousand samples or more, so p99 means the same thing on both. Take CPU from thread or process
   CPU clocks rather than ticks, give the base replacement a control with its own companions, and
   ask names from a bounded, pre-warmed pool so the cache doesn't grow RSS under the measurement.
-- **`BATCH_RESERVE` (#88).** Read the edge's peak from a cgroup v2 `memory.peak`, with and without
-  query load, and set it against the joining-step reserve the planner actually applies.
+- **`BATCH_RESERVE` (#88).** Read the edge's peak from a cgroup v2 `memory.peak`, each case in a
+  process of its own and with and without query load, and set it against the joining-step reserve
+  the planner actually applies. (`heap_verify` ran its six cases in one process, so allocator
+  retention carried over between them.)
 - **Physical writes.** Count block-device writes, journal included (a loopback ext4 image and its
   `/sys/block` statistics on a runner, `nvme smart-log` on hardware); write hot shards, heads and
   `overrides.bin` too; use production's shard caps and tiering; replay at least 60 days so the
-  16 MiB budget and the 30-day backstop both come into play. Fixed partitions get their answer
-  from that run.
+  16 MiB budget and the 30-day backstop both come into play. Compare front-coded with legacy, and
+  exact with slot-only at 4 MiB a bundle. Fixed partitions get their answer from that run.
 - **Item 3 on the hardware.** On a UniFi-class Cortex-A53 with its NVMe, time each cold round with
   `CLOCK_THREAD_CPUTIME_ID`, and add an end-to-end lookup through `cold.idx` and the filter.
 - **Rich-rule CPU in context.** Change `rich.json` inside a realistic activation and compare it with
   the same activation unchanged on the same build, the segment's drop outside the timer.
-- **The revert from a cold store**, and batches on unpadded configs at 64, 128 and 384 MiB.
-- **Item 7 from deployed edges**, once there are some.
+- **The revert from a cold store**, and batch counts and per-batch peaks on unpadded configs at 64,
+  128 and 384 MiB.
+- **Item 7 from deployed edges**, once there are some, and a scripted boot that fires the counters
+  that never did (an `answer_rule` taint needs an allow change beside it).
 
 `run_campaign.sh` now runs the cold probe on aarch64 and records `lscpu`, and its binary check
-fails closed. The harness changes the rest would need are new work, not fixes to this run.
+fails closed. `run_unifi_arm.sh`, for the gateway run, predates those fixes: it skips the
+companion variants and the in-process checks, names its files apart from what `summarise.py`
+reads, and times cold rounds with the same ticks, so it needs the item 3 change before it can
+settle anything. The harness changes the rest would need are new work, not fixes to this run.

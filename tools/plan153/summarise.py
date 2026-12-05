@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Every figure section7.md quotes, computed from the raw campaign output under results/.
 
-    python3 tools/plan153/summarise.py tools/plan153/results/2026-12-05-{x86,arm64} \
-        > tools/plan153/results/summary.md
+    python3 tools/plan153/summarise.py > tools/plan153/results/summary.md
+
+It reads every run directory under results/ beside it, in name order; naming runs on the command
+line (`2026-12-05-x86`) limits it to those. It reads nothing outside results/.
 
 The write-up's tables are this script's output, so a figure there that disagrees with a file
 here is a bug in one of the two, not a transcription. Times are median [min-max]; counts are as
@@ -55,7 +57,9 @@ def item1(d):
     by = {}
     for r in live:
         by.setdefault(r["variant"], []).append(r)
-    # The control each update variant is matched with: same budget and companions, no update.
+    # The control each update variant is matched with: the same budget, no update. Each has the
+    # same companions as its update, except `base_layered_tight`, whose companions are smaller and
+    # which no control matches (compare `activation start RSS`).
     control = {
         "delta_fast_384": "no_update_384",
         "delta_layered_tight": "no_update_tight",
@@ -67,18 +71,21 @@ def item1(d):
     def rate(v):
         # CPU a millisecond while serving the offered load alone (the control's window).
         rs = by[v]
-        return statistics.median(r["window_sched_cpu_ms"] / r["update_ms"] for r in rs)
+        v = [r["window_sched_cpu_ms"] / r["update_ms"] for r in rs if r["window_sched_cpu_ms"] is not None]
+        return statistics.median(v) if v else None
 
     print("#### Item 1 - the live window, by variant\n")
     body = []
     for v, rs in by.items():
         net = "-"
-        if v in control:
-            ctrl = rate(control[v])
-            net = mr([r["window_sched_cpu_ms"] - ctrl * r["update_ms"] for r in rs], "{:.1f}")
+        ctrl = rate(control[v]) if v in control else None
+        if ctrl is not None:
+            net = mr([r["window_sched_cpu_ms"] - ctrl * r["update_ms"] for r in rs
+                      if r["window_sched_cpu_ms"] is not None], "{:.1f}")
         body.append([
             f"`{v}`",
             len(rs),
+            mr([r["activation_start_rss_kib"] for r in rs]),
             mr([r["peak_rss_kib"] for r in rs]),
             mr([r["delta_rss_kib"] for r in rs]),
             mr([r["update_ms"] for r in rs]),
@@ -88,11 +95,13 @@ def item1(d):
             mr([r["sender_lag_p99_us"] for r in rs]),
             mr([r["window_sched_cpu_ms"] for r in rs], "{:.1f}"),
             net,
+            mr([r["edge_write_bytes"] for r in rs]),
             sum(1 for r in rs if r["contended_gt_025_cores"]),
         ])
-    table(["variant", "n", "peak RSS KiB", "RSS over window start KiB", "window ms", "window samples",
+    table(["variant", "n", "activation start RSS KiB", "peak RSS KiB", "RSS over window start KiB", "window ms", "window samples",
            "window p99 us", "whole-run p99 us", "sender lag p99 us", "window CPU ms (sched)",
-           "net activation CPU ms", "contended reps"], body)
+           "net activation CPU ms", "edge write B", "contended reps"], body)
+    print("The window p99 is the sample at rank ceil(0.99 n): the slowest one when n < 100.\n")
 
     print("#### Item 1 - BATCH_RESERVE against RSS, live window\n")
     body = []
@@ -122,11 +131,13 @@ def item2(d):
     c = json.load(open(d / "compaction_ssd_x86.json"))
     h = c["history"]
     print(f"#### Item 2 - compaction over {h['revisions']} revisions, {h['span_days']:.1f} days\n")
-    table(["mode", "overlay MiB", "bundles", "compactions", "hot rebuilds", "cold rebuilds",
-           "split/merge rebuilds", "peak overlay B"], [
+    # The overlay budget is the total the bundles share: 4 MiB over 4 bundles is 1 MiB each.
+    table(["mode", "overlay MiB, shared", "bundles", "compactions", "hot rebuilds", "cold rebuilds",
+           "split/merge rebuilds", "peak overlay B", "end overlay B"], [
         [s["mode"], s["overlay_budget_mib"], s["bundle_copies"], s["budget_compaction_events"],
          s["budget_rebuilds_hot"], s["budget_rebuilds_cold"],
-         s["split_merge_rebuilds_hot"] + s["split_merge_rebuilds_cold"], s["peak_overlay_bytes"]]
+         s["split_merge_rebuilds_hot"] + s["split_merge_rebuilds_cold"], s["peak_overlay_bytes"],
+         s["end_overlay_bytes"]]
         for s in c["simulations"]
     ])
     print("#### Item 2 - writes under churn (one run each)\n")
@@ -137,13 +148,27 @@ def item2(d):
          r["write_window"]["files_written"], f"{r['write_window']['elapsed_ms']:.0f}"]
         for r in c["ssd_writes"]["compacted_churn_runs"]
     ])
+    runs = {(r["tag"], r["mode"]): r["write_window"] for r in c["ssd_writes"]["compacted_churn_runs"]}
+    whole = runs[("whole_base_by_default_1bundle", "exact_codec2")]
+    print("Ratios, logical B / write_bytes:\n")
+    for tag in ("16mib_1bundle_unifi_default", "1mib_1bundle", "4mib_4bundle"):
+        c2, c1 = runs[(tag, "exact_codec2")], runs[(tag, "legacy_codec1")]
+        # The whole-base run is one bundle, so it compares only with the other one-bundle runs.
+        vs_whole = (f"whole base every revision over codec 2 "
+                    f"{whole['logical_bytes'] / c2['logical_bytes']:.1f}x / "
+                    f"{whole['proc_io_raw_write_bytes'] / c2['proc_io_raw_write_bytes']:.1f}x; "
+                    if tag.endswith("1bundle") or "_1bundle_" in tag else "")
+        print(f"- `{tag}`: {vs_whole}codec 2 over legacy {c2['logical_bytes'] / c1['logical_bytes']:.3f}x / "
+              f"{c2['proc_io_raw_write_bytes'] / c1['proc_io_raw_write_bytes']:.3f}x")
+    print()
     ir = c["ssd_writes"]["identical_replacement_scale1"]
     print("#### Item 2 - a cold base replaced by an identical one\n")
     body = []
     for codec in ("c1", "c2"):
         runs = [r for r in ir["runs"] if f"_{codec}_" in r["label"]]
-        body.append([codec, len(runs), runs[0]["logical_bytes"], runs[0]["proc_io_raw_write_bytes"],
-                     runs[0]["files_written"], mr([r["elapsed_ms"] for r in runs], "{:.1f}")])
+        body.append([codec, len(runs), mr([r["logical_bytes"] for r in runs]),
+                     mr([r["proc_io_raw_write_bytes"] for r in runs]),
+                     mr([r["files_written"] for r in runs]), mr([r["elapsed_ms"] for r in runs], "{:.1f}")])
     table(["codec", "reps", "logical B", "write_bytes", "files", "ms"], body)
 
 
@@ -179,6 +204,10 @@ def item3(d):
             if k.endswith("_all_probes") and isinstance(o[k], dict):
                 a = o[k]
                 print(f"- `{lay['layout']}` {k}: p50 {a.get('p50_us')} us, p99 {a.get('p99_us')} us, n {a.get('n')}")
+    # The cold rounds' CPU came from /proc/self/stat ticks; count the medians that read zero.
+    cpu = [statistics.median(lay["os_cold_probe"][k]["samples"]) for lay in c["layouts"]
+           for k in lay["os_cold_probe"] if k.endswith("_cpu_us_per_probe_by_round")]
+    print(f"- cold-round CPU medians (tick-based) that read zero: {sum(1 for x in cpu if x == 0)} of {len(cpu)}")
     print()
 
 
@@ -211,21 +240,17 @@ def item5(d):
          r["peak_live_alloc_bytes"], r["total_allocations"]]
         for r in c["rich_rules"]
     ])
-    text = (d / "rich_activation_cpu.log").read_text()
-    dec = json.JSONDecoder()
-    found = []
-    i = 0
-    while True:
-        i = text.find('{"activation_cpu_ms_median"', i)
-        if i < 0:
-            break
-        obj, end = dec.raw_decode(text[i:])
-        found.append(obj)
-        i += end
+    found = tagged(d / "rich_activation_cpu.log", "RICH_ACTIVATION_SUMMARY")["results"]
+    # The share's numerator parses and drops the segment, timed in a loop apart from the
+    # activation; its denominator is a standalone activation of that bundle alone.
     print("#### Item 5 - parse CPU as a share of an activation's\n")
-    table(["fixture", "update", "rich rules", "charged / json", "parse % of activation sched CPU",
-           "parse % of activation wall"], [
-        [f"`{r['fixture']}`", r["update_kind"], r["rich_rules"], f"{r['charged_to_json_ratio']:.2f}x",
+    table(["fixture", "update", "rich rules", "rich.json B", "charged B", "charged / json",
+           "parse + drop sched CPU ms", "parse + drop wall ms", "activation sched CPU ms",
+           "parse % of activation sched CPU", "parse % of activation wall"], [
+        [f"`{r['fixture']}`", r["update_kind"], r["rich_rules"], r["rich_json_bytes"],
+         r["rich_charged_bytes"], f"{r['charged_to_json_ratio']:.2f}x",
+         f"{r['standalone_parse_sched_cpu_ms_median']:.3f}", f"{r['standalone_parse_wall_ms_median']:.3f}",
+         f"{r['activation_sched_cpu_ms_median']:.2f}",
          f"{r['parse_pct_of_activation_sched_cpu']:.3f}", f"{r['parse_pct_of_activation_wall']:.3f}"]
         for r in found
     ])
@@ -244,20 +269,30 @@ def item6(d):
     s = tagged(d / "overrides_revert.log", "OVERRIDES_REVERT_SUMMARY")
     print("#### Item 6 - batches and the revert\n")
     table(["case", "mode", "budget MiB", "plan start B", "reserve B", "batches", "max batch peak B",
-           "max revert peak B", "reverting ms", "attempt + revert wall ms", "store cache"], [
+           "max batch peak over plan start B", "max revert peak B", "layer RAM B", "reverting ms",
+           "attempt + revert wall ms", "store cache"], [
         [f"`{c['case']}`", c["mode"], c["budget_mib"], c["plan_start_bytes"], c["plan_reserve_bytes"],
-         c["batches_count"], c["max_planned_batch_peak_bytes"], c["max_planned_revert_peak_bytes"],
-         mr(c["status_reverting_ms"]), mr(c["attempt_plus_revert_wall_ms"]), c["store_cache_state"]]
+         c["batches_count"], c["max_planned_batch_peak_bytes"],
+         c["max_planned_batch_peak_bytes"] - c["plan_start_bytes"], c["max_planned_revert_peak_bytes"],
+         c["layer_ram_bytes"], mr(c["status_reverting_ms"]), mr(c["attempt_plus_revert_wall_ms"]),
+         c["store_cache_state"]]
         for c in s["cases"]
     ])
     rv = tagged(d / "revert_verify.log", "REVERT_VERIFY_SUMMARY")
     print("#### Item 6 - the revert, verified in process\n")
-    table(["case", "mode", "batches published", "revert batches published", "old blobs fetched",
-           "reverting ms"], [
-        [f"`{c['case']}`", c["mode"], c["forward_batches_published"], c["revert_batches_published"],
+    # Its own run, padded separately: its plan can differ from the table above's.
+    table(["case", "mode", "plan start B", "planned batches", "batches published",
+           "revert batches published", "old blobs fetched", "reverting ms"], [
+        [f"`{c['case']}`", c["mode"], c["plan_start_bytes"], planned(c["planned_batches"]),
+         c["forward_batches_published"], c["revert_batches_published"],
          c["unconditional_old_object_fetches"], c["reverting_ms"]]
         for c in rv["cases"]
     ])
+
+
+def planned(p):
+    """A plan's batch count, whether the log wrote the count or the batches."""
+    return len(p) if isinstance(p, list) else p
 
 
 def item7(d):
@@ -268,12 +303,19 @@ def item7(d):
     print()
 
 
+RESULTS = Path(__file__).resolve().parent / "results"
+
+
 def main():
+    wanted = set(sys.argv[1:])
+    runs = sorted(p for p in RESULTS.iterdir() if p.is_dir() and (not wanted or p.name in wanted))
+    missing = wanted - {p.name for p in runs}
+    if missing:
+        sys.exit(f"no run directory under {RESULTS.name}/ named: {', '.join(sorted(missing))}")
     print("<!-- Generated by tools/plan153/summarise.py from the files beside it; "
           "do not edit by hand. -->\n")
     print("# The campaign's figures, from the raw output\n")
-    for run in sys.argv[1:]:
-        d = Path(run)
+    for d in runs:
         print(f"## {d.name}\n")
         print("```\n" + (d / "machine.txt").read_text().strip() + "\n```\n")
         for f in (item1, item2, item3, item4, item5, item6, item7):

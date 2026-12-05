@@ -2,6 +2,11 @@
 # Standalone ARM64 gateway runner for #29 / Plan 153 §7 measurements.
 # Expects cross-compiled aarch64 binaries (with clean non-testkit production picket-edge-prod)
 # and verified feeds already staged in <work_dir>.
+#
+# Not yet fit to settle item 3: it predates run_campaign.sh's fixes. It skips the companion variants
+# and the in-process checks (heap_verify, revert_verify), names its outputs apart from what
+# summarise.py reads, and the cold rounds it runs still take CPU from 10 ms ticks. See section7.md,
+# "What would settle the rest".
 set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
