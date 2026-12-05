@@ -142,8 +142,9 @@ export interface Layers {
  * category the preset suggests is told from the default one only where it differs.
  */
 export const LOOKUP_LAYERS: Layers = {
-  managed: ["id", "name", "module", "preset", "cache_generation", "last_self_test"],
-  sent: ["id", "name", "module", "preset"],
+  // `trust_store` names a shared trust store: a relationship, never inherited from a preset.
+  managed: ["id", "name", "module", "preset", "cache_generation", "last_self_test", "trust_store"],
+  sent: ["id", "name", "module", "preset", "trust_store"],
   presetGives: (path, inherited) => (under(path, "config") ? inherited !== undefined : path === "category" && inherited !== undefined && !deepEqual(inherited, schemaDefault("LookupProviderDef", "category"))),
 };
 
@@ -159,6 +160,8 @@ export function intentOf(values: unknown, overrides: readonly string[], layers: 
   let body: Record<string, unknown> = {};
   for (const k of layers.sent) {
     const x = at(values, k);
+    // `preset: null` detaches; any other managed field left empty (no trust store) is left out.
+    if (k !== "preset" && (x === undefined || x === null)) continue;
     body[k] = x === undefined && k === "preset" ? null : copy(x);
   }
   for (const p of overrides) {

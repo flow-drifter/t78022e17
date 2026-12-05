@@ -949,6 +949,42 @@ async fn settings_update_keeps_state_and_connections() {
     assert_eq!(f.client.metrics().entries, 5);
 }
 
+/// A new trust store gives the provider new connections, built with it (decision record 0220): the
+/// factory sees the store, the cache and breaker stay as for a config change, and the same store
+/// again changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_new_trust_store_replaces_the_connections() {
+    let mut reg = Registry::empty();
+    reg.insert(configurable());
+    let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
+    let s2 = seen.clone();
+    let factory: ConnectionFactory = Arc::new(move |spec: &crate::client::ProviderSpec| {
+        s2.lock().unwrap().push(spec.trust_store.clone());
+        Connections::none()
+    });
+    let opts = ClientOptions::new(Role::Edge, Arc::new(reg), factory);
+    let cfg = json!({"verdict": "clean"});
+    let client = LookupClient::new(
+        spec("p1", cfg.clone(), LookupSettings::default()),
+        &BTreeMap::new(),
+        opts,
+    );
+    let with_store = |pem: Option<&str>| ProviderSpec {
+        trust_store: pem.map(str::to_owned),
+        ..spec("p1", cfg.clone(), LookupSettings::default())
+    };
+    let eff = client.update(with_store(Some("PEM-1")), &BTreeMap::new());
+    assert!(eff.config_changed && !eff.generation_changed);
+    client.update(with_store(Some("PEM-1")), &BTreeMap::new());
+    client.update(with_store(Some("PEM-2")), &BTreeMap::new());
+    client.update(with_store(None), &BTreeMap::new());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [None, Some("PEM-1".into()), Some("PEM-2".into()), None],
+        "one build per store, each with its certificates"
+    );
+}
+
 #[tokio::test]
 async fn secrets_resolved_redacted_and_missing() {
     let secrets = BTreeMap::from([("tok".to_owned(), "hunter2-secret".to_owned())]);

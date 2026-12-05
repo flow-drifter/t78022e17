@@ -11,7 +11,6 @@ import { SettingField } from "@/components/patterns/setting-field";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
 import type { UpstreamDef } from "@/api/types";
 import { UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
@@ -22,6 +21,8 @@ import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
 import { consumersFrom, groupUsers, isPlainUpstream, upstreamUsers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
+import { PUBLIC_ROOTS } from "@/features/trust-stores/certificates";
+import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 
 /** The key an upstream's change is followed under (features/rollout/follow.ts). */
 export const upstreamFollowKey = (id: string) => `upstream:${id}`;
@@ -52,7 +53,7 @@ const LABELS: Record<string, string> = {
   tls_host: "TLS name",
   path: "DNS-over-HTTPS path",
   operator: "Operator",
-  trust_store: "Certificate authorities to trust",
+  trust_store: "Trust store",
 };
 
 /** The port a protocol is usually served on. */
@@ -100,7 +101,8 @@ function bodyOf(v: UpstreamValues, saved: UpstreamDef | undefined): UpstreamDef 
     tls_host: encrypted ? v.tls_host.trim() || null : null,
     path: v.protocol === "doh" ? v.path.trim() || null : null,
     operator: v.operator.trim() || null,
-    trust_store: encrypted && v.trust_store.trim() !== "" ? v.trust_store : null,
+    // A trust store's id; only DoT and DoH check a certificate (core refuses one on udp or tcp).
+    trust_store: encrypted && v.trust_store !== "" ? v.trust_store : null,
   };
 }
 
@@ -240,16 +242,23 @@ function UpstreamForm({ saved, onSaved, onDeleted }: { saved?: UpstreamDef; onSa
           </Field>
         </FormSection>
         <When applies={encrypted}>
-          <FormSection title="Advanced" advanced description="Which certificate authorities the edge accepts for this upstream." notes={v.trust_store.trim() !== "" ? [{ label: "Certificate authorities to trust", value: "set here" }] : []} errors={form.field("trust_store").error ? 1 : 0}>
+          <FormSection title="Advanced" advanced description="Which certificate authorities the edge accepts for this upstream." notes={v.trust_store !== "" ? [{ label: "Trust store", value: "set here" }] : []} errors={form.field("trust_store").error ? 1 : 0}>
             <SettingField
-              label="Certificate authorities to trust"
-              help="PEM certificates. Set this only for a resolver whose certificate comes from your own authority."
-              provenance={v.trust_store.trim() === "" ? { source: "default" } : { source: "override", inherited: "the public certificate authorities" }}
+              label="Trust store"
+              help="The certificate authorities that vouch for this resolver's certificate. Choose a trust store only for a resolver whose certificate comes from your own authority: its certificates are then the only ones trusted."
+              provenance={v.trust_store === "" ? { source: "default" } : { source: "override", inherited: PUBLIC_ROOTS }}
               onReset={() => form.set("trust_store", "")}
-              effective={v.trust_store.trim() === "" ? "The public certificate authorities (Mozilla's list) are trusted." : undefined}
+              effective={v.trust_store === "" ? `${PUBLIC_ROOTS} are trusted.` : undefined}
               {...form.field("trust_store")}
             >
-              {(control) => <Textarea {...control} value={v.trust_store} onChange={(e) => form.set("trust_store", e.target.value)} rows={5} spellCheck={false} placeholder="-----BEGIN CERTIFICATE-----" className="font-mono text-small" />}
+              {(control) => (
+                <TrustStorePicker
+                  {...control}
+                  value={v.trust_store || null}
+                  onChange={(id) => form.set("trust_store", id ?? "")}
+                  purpose="The certificate authorities whose certificates the edges accept for this resolver, in place of the public ones."
+                />
+              )}
             </SettingField>
           </FormSection>
         </When>

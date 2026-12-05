@@ -21,6 +21,7 @@ import { NameIdFields } from "@/features/lists/id-field";
 import { Setting } from "@/features/lists/settings";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { ProxyPicker } from "@/features/proxies/proxy-picker";
+import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { WithSecretPicker } from "@/features/secrets/secret-picker";
 import { EXCLUDE_CAP, moduleFacts } from "./data";
 
@@ -34,6 +35,7 @@ export const PROVIDER_LABELS: Record<string, string> = {
   config: "The module's settings",
   trigger: "When it is checked",
   proxy: "Proxy",
+  trust_store: "Trust store",
   files: "Files taken",
   exclude: "Files excluded",
 };
@@ -136,6 +138,20 @@ export function ProviderBasics({ api }: { api: ProviderForm }) {
       )}
       <Field {...api.field("proxy")} label="Proxy" help="The proxy handles feed downloads and SQS requests and resolves their destination names.">
         {(control) => <ProxyPicker {...control} value={api.v.proxy} onChange={(proxy) => api.set("proxy", proxy)} />}
+      </Field>
+      <Field
+        {...api.field("trust_store")}
+        label="Trust store"
+        help="The certificate authorities its downloads trust, through the proxy's tunnel when it has one. SQS requests keep the public certificate authorities."
+      >
+        {(control) => (
+          <TrustStorePicker
+            {...control}
+            value={api.v.trust_store}
+            onChange={(id) => api.set("trust_store", id)}
+            purpose="The certificate authorities this provider's downloads trust, in place of the public ones. SQS requests keep the public ones."
+          />
+        )}
       </Field>
       <Setting
         api={api}

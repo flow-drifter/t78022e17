@@ -939,7 +939,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Trust store certificate expires soon",
-        "A certificate in a trust store that an upstream or a provider uses expires within 30 days. Once it has expired, the \
+        "A certificate in a trust store that an upstream, a provider or an HTTPS proxy uses expires within 30 days. Once it has expired, the \
          servers it vouches for are refused. The alert names the store, the certificate and what uses the store.",
         Now(
             "Checked when core starts, after each configuration change and daily; a certificate's expiry date is its own delay.",
@@ -956,7 +956,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Trust store certificate expired",
-        "A certificate in a trust store that an upstream or a provider uses has expired: the servers it vouches for are \
+        "A certificate in a trust store that an upstream, a provider or an HTTPS proxy uses has expired: the servers it vouches for are \
          refused. The alert names the store, the certificate and what uses the store.",
         Now("Checked when core starts, after each configuration change and daily."),
         Condition(

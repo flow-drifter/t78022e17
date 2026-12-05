@@ -111,6 +111,7 @@ const isProfileId = (s: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s
 
 const ENTITY_CREATES: Record<string, (id: string) => boolean> = {
   "/proxies": isSlug,
+  "/trust-stores": isSlug,
   "/profiles": isProfileId,
   "/feeds": isSlug,
   "/feed-providers": isSlug,

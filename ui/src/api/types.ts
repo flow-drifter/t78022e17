@@ -62,6 +62,7 @@ export type SecretView = S["SecretView"];
 export type SecretOnEdge = S["SecretOnEdge"];
 export type Settings = S["Settings"];
 export type SettingsView = S["SettingsView"];
+export type TrustStoreDef = S["TrustStoreDef"];
 export type UpstreamDef = S["UpstreamDef"];
 export type UpstreamGroupDef = S["UpstreamGroupDef"];
 export type VersionView = S["VersionView"];
