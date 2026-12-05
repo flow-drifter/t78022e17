@@ -356,6 +356,81 @@ pub async fn run(state: SharedState) {
     }
 }
 
+/// Providers whose stored head blob fails to parse under the current bundle `FORMAT` or carries
+/// an outdated `hash_seed` (triggering a base rebuild on the first tick after a format cutover).
+async fn stale_verdict_heads(
+    state: &SharedState,
+    model: &Model,
+    sync: &[String],
+    rows: &BTreeMap<String, SetState>,
+) -> Result<HashSet<String>> {
+    let head_checks: Vec<(String, String, u64)> = {
+        let mut verified = state
+            .lookups
+            .sets
+            .verified_heads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        verified.retain(|provider, _| sync.iter().any(|p| p == provider));
+        sync.iter()
+            .filter_map(|p| {
+                let def = model.lookup_providers.get(p)?;
+                let s = rows.get(p)?;
+                if s.generation != def.cache_generation {
+                    return None;
+                }
+                let expected_seed = verdict_hash_seed(p, &def.cache_generation);
+                if verified
+                    .get(p)
+                    .is_some_and(|(id, seed)| id == &s.head_id && *seed == expected_seed)
+                {
+                    return None;
+                }
+                Some((p.clone(), s.head_id.clone(), expected_seed))
+            })
+            .collect()
+    };
+    if head_checks.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let data_dir = state.data_dir.clone();
+    let (ok_heads, stale): (Vec<(String, String, u64)>, HashSet<String>) =
+        tokio::task::spawn_blocking(move || {
+            let mut ok_heads = Vec::new();
+            let mut stale = HashSet::new();
+            for (p, head_id, expected_seed) in head_checks {
+                if head_matches_seed(&data_dir, &head_id, expected_seed) {
+                    ok_heads.push((p, head_id, expected_seed));
+                } else {
+                    stale.insert(p);
+                }
+            }
+            (ok_heads, stale)
+        })
+        .await?;
+    let mut verified = state
+        .lookups
+        .sets
+        .verified_heads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (p, head_id, seed) in ok_heads {
+        verified.insert(p, (head_id, seed));
+    }
+    for p in &stale {
+        verified.remove(p);
+    }
+    Ok(stale)
+}
+
+fn head_matches_seed(data_dir: &std::path::Path, head_id: &str, expected_seed: u64) -> bool {
+    crate::blobs::path(data_dir, head_id)
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| VerdictHead::from_bytes(&bytes).ok())
+        .is_some_and(|h| h.hash_seed == expected_seed)
+}
+
 /// One planning pass (module docs).
 pub async fn plan(state: &SharedState) -> Result<()> {
     let model = state.lookups.model();
@@ -413,70 +488,7 @@ pub async fn plan(state: &SharedState) -> Result<()> {
     }
     let interval = Duration::from_secs(u64::from(state.settings().lookups.verdict_delta_s.max(1)));
     let now = crate::util::now();
-    // Check that each stored head blob still matches the current bundle FORMAT and derived seed
-    // so a pre-release format cutover rebuilds stale verdict bases on the first tick.
-    let head_checks: Vec<(String, String, u64)> = {
-        let verified = state
-            .lookups
-            .sets
-            .verified_heads
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        sync.iter()
-            .filter_map(|p| {
-                let def = model.lookup_providers.get(p)?;
-                let s = rows.get(p)?;
-                if s.generation != def.cache_generation {
-                    return None;
-                }
-                let expected_seed = verdict_hash_seed(p, &def.cache_generation);
-                if verified
-                    .get(p)
-                    .is_some_and(|(id, seed)| id == &s.head_id && *seed == expected_seed)
-                {
-                    return None;
-                }
-                Some((p.clone(), s.head_id.clone(), expected_seed))
-            })
-            .collect()
-    };
-    let stale_heads: std::collections::HashSet<String> = if head_checks.is_empty() {
-        std::collections::HashSet::new()
-    } else {
-        let data_dir = state.data_dir.clone();
-        let (ok_heads, stale): (Vec<(String, String, u64)>, std::collections::HashSet<String>) =
-            tokio::task::spawn_blocking(move || {
-                let mut ok_heads = Vec::new();
-                let mut stale = std::collections::HashSet::new();
-                for (p, head_id, expected_seed) in head_checks {
-                    let valid = crate::blobs::path(&data_dir, &head_id)
-                        .ok()
-                        .and_then(|path| std::fs::read(path).ok())
-                        .and_then(|bytes| VerdictHead::from_bytes(&bytes).ok())
-                        .is_some_and(|h| h.hash_seed == expected_seed);
-                    if valid {
-                        ok_heads.push((p, head_id, expected_seed));
-                    } else {
-                        stale.insert(p);
-                    }
-                }
-                (ok_heads, stale)
-            })
-            .await?;
-        let mut verified = state
-            .lookups
-            .sets
-            .verified_heads
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        for (p, head_id, seed) in ok_heads {
-            verified.insert(p, (head_id, seed));
-        }
-        for p in &stale {
-            verified.remove(p);
-        }
-        stale
-    };
+    let stale_heads = stale_verdict_heads(state, &model, &sync, &rows).await?;
     for p in sync {
         let Some(def) = model.lookup_providers.get(&p) else {
             continue;
