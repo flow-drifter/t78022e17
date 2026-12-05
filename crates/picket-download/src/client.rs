@@ -1267,4 +1267,46 @@ mod tests {
             .unwrap();
         rt.block_on(async { Http::new(opts).unwrap() });
     }
+
+    /// A resolver group's lookups count against neither the connect nor the response deadline:
+    /// with both shorter than one member's attempt, a silent member still gets its whole
+    /// [`resolver::MEMBER_TIMEOUT`] and the request ends with the resolver's error, not a timeout.
+    #[tokio::test]
+    async fn the_deadlines_leave_room_for_the_resolver_group() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = l.accept().await {
+                held.push(sock);
+            }
+        });
+        let opts = HttpOptions {
+            connect_timeout: Duration::from_millis(200),
+            response_timeout: Duration::from_millis(200),
+            resolver: Some(resolver::ResolverGroup {
+                id: "g".into(),
+                order: resolver::MemberOrder::Failover,
+                members: vec![resolver::ResolverUpstream {
+                    protocol: resolver::EncryptedProtocol::Dot,
+                    ip: "127.0.0.1".parse().unwrap(),
+                    port,
+                    tls_host: "silent.example".into(),
+                    path: None,
+                    trust_store: None,
+                }],
+            }),
+            ..HttpOptions::default()
+        };
+        let http = Http::new(opts).unwrap();
+        let started = std::time::Instant::now();
+        let e = http
+            .send(Req::get("https://lists.example/".parse().unwrap()))
+            .await
+            .unwrap_err();
+        let took = started.elapsed();
+        assert!(!matches!(e, HttpError::Timeout(_)), "{e}");
+        assert!(e.to_string().contains("no answer within"), "{e}");
+        assert!(took >= resolver::MEMBER_TIMEOUT, "{took:?}");
+    }
 }
