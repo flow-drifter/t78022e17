@@ -86,7 +86,7 @@ export function settingLabel(path: string): string {
 
 /** One layer of the chain in words. */
 function layerWords(l: ResolvedLayer, set: number): string {
-  if (l.layer === "defaults") return l.revision ? `Picket ${l.revision}'s defaults` : "Picket's defaults";
+  if (l.layer === "defaults") return "Picket's defaults";
   if (l.layer === "preset") return `Preset ${l.title || l.id || ""}`;
   return set === 0 ? "This provider (nothing set here)" : `This provider (${set} set here)`;
 }
@@ -143,7 +143,7 @@ function InheritsPanel({
           item={{
             tone: "critical",
             title: `The preset ${title || named || ""} is not applied`,
-            effect: `${view.preset_problem}. The provider runs with Picket's defaults and what is set here until the preset builds again.`,
+            effect: `${view.preset_problem}. Core keeps running the provider with the last definition it applied until the preset builds again.`,
             next: detached ? "Detached in the draft: save to run without a preset." : "Choose its parameters again, or another preset, under Preset below, or detach it.",
           }}
           actions={

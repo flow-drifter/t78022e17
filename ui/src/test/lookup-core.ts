@@ -50,9 +50,9 @@ export function resolveIntent(stored: Rec) {
     effective: { ...resolved, ...managed },
     provenance,
     chain: [
-      { layer: "defaults", revision: "0.1.0" },
+      { layer: "defaults" },
       // A preset that does not build is no layer (its problem says why).
-      ...(preset.layer ? [{ layer: "preset", id: preset.id, title: "Quad9", revision: "0.1.0+0123456789ab" }] : []),
+      ...(preset.layer ? [{ layer: "preset", id: preset.id, title: "Quad9" }] : []),
       { layer: "provider", ...(typeof stored.id === "string" ? { id: stored.id } : {}) },
     ],
     ...(preset.problem ? { preset_problem: preset.problem } : {}),

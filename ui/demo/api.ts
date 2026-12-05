@@ -36,6 +36,14 @@ export interface Answer {
 }
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
+
+/** The captured draft view for a `dns` draft's preset reference, or null when none was captured for it. */
+function capturedDraft(preset: { id?: unknown; params?: unknown } | null | undefined): string | null {
+  if (preset === undefined || preset === null) return "POST /lookup-providers/resolve (dns)";
+  const params = preset.params ?? {};
+  const none = typeof params === "object" && params !== null && !Array.isArray(params) && Object.keys(params).length === 0;
+  return preset.id === "quad9" && none ? "POST /lookup-providers/resolve (quad9)" : null;
+}
 const notFound = (what: string): Answer => ({ status: 404, body: { error: { code: "not_found", message: `no such ${what}` } } });
 const page = <T>(items: T[]) => ({ items, next_cursor: null });
 
@@ -443,10 +451,12 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   }
   // What a new lookup provider inherits (#12): core's captured answers for a `dns` draft with the
   // quad9 preset and without one. Saving a provider is not part of the demo.
-  if (method === "POST" && /^\/lookup-modules\/[^/]+\/resolve$/.test(path)) {
-    const preset = (body as { preset?: { id?: string } | null } | undefined)?.preset;
-    const key = preset?.id === "quad9" ? "POST /lookup-providers/resolve (quad9)" : "POST /lookup-providers/resolve (dns)";
-    const captured = s.fixtures[key] as { body: Record<string, unknown> } | undefined;
+  // Only what was captured: the dns module without a preset, and with quad9 built from no
+  // parameters. Anything else is not supported here (the answer at the end).
+  const draftModule = method === "POST" ? /^\/lookup-modules\/([^/]+)\/resolve$/.exec(path)?.[1] : undefined;
+  const draftKey = draftModule === "dns" ? capturedDraft((body as { preset?: { id?: unknown; params?: unknown } | null } | undefined)?.preset) : null;
+  if (draftKey) {
+    const captured = s.fixtures[draftKey] as { body: Record<string, unknown> } | undefined;
     // Core puts the module named by the path among the draft's managed fields (lookups/api.rs `resolve_draft`).
     if (captured) return ok({ ...captured.body, stored: { ...((body as Record<string, unknown> | undefined) ?? {}), module: seg[1] } });
   }

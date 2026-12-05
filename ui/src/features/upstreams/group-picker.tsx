@@ -107,12 +107,25 @@ function GroupDialog({
   const groups = useEntities("upstream-groups");
   const upstreams = useEntities("upstreams");
   const [creating, setCreating] = React.useState(false);
+  // A group made here that this use does not take: made, not chosen, and said why.
+  const [refused, setRefused] = React.useState<{ name: string; why: string } | null>(null);
   const [query, setQuery] = React.useState("");
   const all = upstreams.data ?? [];
   const by = new Map(all.map((u) => [u.id ?? "", u]));
   const term = query.trim().toLowerCase();
   const matches = (groups.data ?? []).filter((g) => groupText(g, by).some((t) => t.toLowerCase().includes(term)));
-  if (creating) return <NewGroupDialog onClose={() => setCreating(false)} onSaved={onChoose} />;
+  // Until the upstreams are read, whether a group is taken here is not known: none is offered.
+  const why = (g: UpstreamGroupDef) => (upstreams.data ? problem(g.upstreams ?? [], upstreams.data) : "its upstreams are not read yet");
+  const made = (id: string, g: UpstreamGroupDef) => {
+    const no = why(g);
+    if (no === null) {
+      onChoose(id);
+      return;
+    }
+    setCreating(false);
+    setRefused({ name: g.name || id, why: no });
+  };
+  if (creating) return <NewGroupDialog onClose={() => setCreating(false)} onSaved={made} />;
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
@@ -121,30 +134,17 @@ function GroupDialog({
           <DialogDescription>{purpose}</DialogDescription>
         </DialogHeader>
         <Input autoFocus aria-label="Search upstream groups" placeholder="Search by name, id or an upstream's address" value={query} onChange={(e) => setQuery(e.target.value)} />
+        {refused && (
+          <p role="alert" className="text-small text-critical-foreground" data-slot="new-group-refused">
+            The group {refused.name} was made, but it is not taken here: {refused.why}. Choose another group, or change its upstreams on its page.
+          </p>
+        )}
         <ul aria-label="Upstream groups" className="max-h-72 space-y-1 overflow-y-auto">
-          {matches.map((g) => {
-            const no = upstreams.data ? problem(g.upstreams ?? [], all) : null;
-            return (
-              <li key={g.id}>
-                <Button type="button" variant="ghost" className="h-auto w-full justify-between gap-3 py-2 text-left whitespace-normal" disabled={no !== null && g.id !== value} onClick={() => onChoose(g.id ?? "")}>
-                  <span className="min-w-0">
-                    <span className="block font-medium">
-                      <SafeText>{g.name || g.id}</SafeText>
-                    </span>{" "}
-                    <span className="block text-small text-muted-foreground">
-                      {groupWords(g, all)}
-                      {no ? ` · not taken: ${no}` : ""}
-                    </span>
-                  </span>
-                  {value === g.id && <CheckIcon aria-label="chosen" />}
-                </Button>
-              </li>
-            );
-          })}
+          {matches.map((g) => (
+            <GroupOption key={g.id} group={g} upstreams={all} why={upstreams.data ? why(g) : null} offered={upstreams.data !== undefined} chosen={value === g.id} onChoose={() => onChoose(g.id ?? "")} />
+          ))}
         </ul>
-        {(groups.isPending || upstreams.isPending) && <output className="text-small text-muted-foreground">Reading the upstream groups…</output>}
-        {groups.error ? <ErrorState error={groups.error} onRetry={() => void groups.refetch()} /> : null}
-        {groups.data && term && matches.length === 0 && <p className="text-small text-muted-foreground">No upstream group matches.</p>}
+        <ReadNotes groups={groups} upstreams={upstreams} empty={!!groups.data && !!term && matches.length === 0} />
         <Button type="button" variant="outline" onClick={() => setCreating(true)}>
           <PlusIcon /> New upstream group
         </Button>
@@ -153,8 +153,42 @@ function GroupDialog({
   );
 }
 
-/** A new upstream group made where it is needed, with the group page's own form; once saved, it is the one chosen. */
-function NewGroupDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (id: string) => void }) {
+/** One group to choose: offered when this use takes it (the chosen one stays choosable), else not, with why. */
+function GroupOption({ group, upstreams, why, offered, chosen, onChoose }: { group: UpstreamGroupDef; upstreams: UpstreamDef[]; why: string | null; offered: boolean; chosen: boolean; onChoose: () => void }) {
+  return (
+    <li>
+      <Button type="button" variant="ghost" className="h-auto w-full justify-between gap-3 py-2 text-left whitespace-normal" disabled={(!offered || why !== null) && !chosen} onClick={onChoose}>
+        <span className="min-w-0">
+          <span className="block font-medium">
+            <SafeText>{group.name || group.id}</SafeText>
+          </span>{" "}
+          <span className="block text-small text-muted-foreground">
+            {offered ? groupWords(group, upstreams) : `${(group.upstreams ?? []).length} upstreams`}
+            {why ? ` · not taken: ${why}` : ""}
+          </span>
+        </span>
+        {chosen && <CheckIcon aria-label="chosen" />}
+      </Button>
+    </li>
+  );
+}
+
+type Read = { isPending: boolean; error: unknown; refetch: () => unknown };
+
+/** Whether the groups and their upstreams are read: being read, failed (with Retry), or nothing matching the search. */
+function ReadNotes({ groups, upstreams, empty }: { groups: Read; upstreams: Read; empty: boolean }) {
+  return (
+    <>
+      {(groups.isPending || upstreams.isPending) && <output className="text-small text-muted-foreground">Reading the upstream groups and their upstreams…</output>}
+      {groups.error ? <ErrorState error={groups.error} onRetry={() => void groups.refetch()} /> : null}
+      {upstreams.error ? <ErrorState error={upstreams.error} onRetry={() => void upstreams.refetch()} /> : null}
+      {empty && <p className="text-small text-muted-foreground">No upstream group matches.</p>}
+    </>
+  );
+}
+
+/** A new upstream group made where it is needed, with the group page's own form; once saved, it is the one chosen if this use takes it. */
+function NewGroupDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (id: string, group: UpstreamGroupDef) => void }) {
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">

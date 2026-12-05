@@ -866,6 +866,7 @@ async fn apply(
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let now = state.clock.now();
     let alerts = state.alerts.clone();
+    let refs = state.config.refs();
     let st = state.clone();
     let (new, ch) = state
         .db
@@ -905,6 +906,20 @@ async fn apply(
                 else {
                     continue;
                 };
+                // A record that joined while the query was out may have come through a group
+                // the answering member isn't independent of: the item is checked again, by a
+                // member independent of every group it holds now (or ends with no answer if
+                // none is).
+                if let Some(m) = &by.member
+                    && answered_by(&ctx, &refs).iter().any(|f| f.shares(&m.identity))
+                {
+                    tx.execute(
+                        "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
+                        params![it.qname, it.qtype, crate::util::ts(&now)],
+                    )?;
+                    changed.crosscheck_retried += 1;
+                    continue;
+                }
                 tx.execute(
                     "DELETE FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
                     params![it.qname, it.qtype],

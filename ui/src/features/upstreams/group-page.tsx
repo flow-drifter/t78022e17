@@ -242,7 +242,7 @@ function GroupFormActions({ saved, system, del, onCancel }: { saved?: UpstreamGr
  * An upstream group's form: on its page, and in the group picker for a group made at the point
  * of use (`onCancel`: the picker's dialog closes; `onSaved` gets the new group's id).
  */
-export function GroupForm({ saved, onSaved, onDeleted, onCancel }: { saved?: UpstreamGroupDef; onSaved: (id: string) => void; onDeleted?: () => void; onCancel?: () => void }) {
+export function GroupForm({ saved, onSaved, onDeleted, onCancel }: { saved?: UpstreamGroupDef; onSaved: (id: string, group: UpstreamGroupDef) => void; onDeleted?: () => void; onCancel?: () => void }) {
   const upstreams = useEntities("upstreams");
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
@@ -268,7 +268,7 @@ export function GroupForm({ saved, onSaved, onDeleted, onCancel }: { saved?: Ups
         throw e;
       }
       guard.allowNext();
-      onSaved(body.id ?? "");
+      onSaved(body.id ?? "", body);
     },
   });
   const v = form.values;

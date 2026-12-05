@@ -543,9 +543,13 @@ impl Publisher {
                     self.refs.store(Arc::new(r));
                 }
             }
-            // The commit stands; the runtime keeps the references it had until the next one.
+            // The commit stands, but what it resolves to is unknown: fail closed. Not-loaded
+            // references build no resolver client (`core_resolver`) and give the cross-check no
+            // member, so nothing keeps using the route the commit may have replaced; the next
+            // commit's publication reads them again.
             Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed")
+                tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed; core's resolver and the cross-check stop until they are read again");
+                self.refs.store(Arc::new(shared::Refs::default()));
             }
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));

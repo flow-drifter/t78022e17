@@ -14030,14 +14030,12 @@
   },
   "chain": [
    {
-    "layer": "defaults",
-    "revision": "0.1.0"
+    "layer": "defaults"
    },
    {
     "layer": "preset",
     "id": "quad9",
-    "title": "Quad9",
-    "revision": "0.1.0+9ff53c8c61ff"
+    "title": "Quad9"
    },
    {
     "layer": "provider",
@@ -14393,14 +14391,12 @@
    },
    "chain": [
     {
-     "layer": "defaults",
-     "revision": "0.1.0"
+     "layer": "defaults"
     },
     {
      "layer": "preset",
      "id": "quad9",
-     "title": "Quad9",
-     "revision": "0.1.0+9ff53c8c61ff"
+     "title": "Quad9"
     },
     {
      "layer": "provider"
@@ -14592,8 +14588,7 @@
    },
    "chain": [
     {
-     "layer": "defaults",
-     "revision": "0.1.0"
+     "layer": "defaults"
     },
     {
      "layer": "provider"

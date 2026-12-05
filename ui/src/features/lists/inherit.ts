@@ -189,28 +189,41 @@ function flat(intent: unknown, layers: Layers): Record<string, [unknown]> {
 }
 
 /**
- * "Save mine over it" for an intent: the changes from `base` to `mine` on top of `theirs`, path
- * by path (mine wins where both changed one). Where one side made a path a leaf and the other
- * set a path inside it (servers as a list against servers from a group), mine wins too.
+ * The slot each path is in: the shortest path, among all three sides', that is the path itself or
+ * one above it. A slot holds what one side keeps as one leaf and another side as an object (servers
+ * as a list or as `{"group"}`, a self-test as `null` or as its fields), so it is merged as one.
+ */
+function slotsOf(paths: string[]): Map<string, string[]> {
+  const sorted = [...paths].sort((a, c) => a.length - c.length || byPath(a, c));
+  const slots = new Map<string, string[]>();
+  for (const p of sorted) {
+    const root = [...slots.keys()].find((r) => under(p, r)) ?? p;
+    slots.set(root, [...(slots.get(root) ?? []), p]);
+  }
+  return slots;
+}
+
+/** The part of a flat intent in a slot. */
+const inSlot = (f: Record<string, [unknown]>, paths: string[]) => Object.fromEntries(paths.filter((p) => Object.hasOwn(f, p)).map((p) => [p, f[p]]));
+
+/**
+ * "Save mine over it" for an intent: the changes from `base` to `mine` on top of `theirs`, slot by
+ * slot (`slotsOf`; a plain leaf is a slot of its own). A slot only one side changed takes that
+ * side's; where both changed it, mine wins, whole: a reset here stays a reset whatever the other
+ * side set there (servers turned from a list into a group, or back), and an object kept here keeps
+ * all its fields against a leaf set there (a self-test's name edited here against `null` there).
+ * Every value is compared strictly (`sameJson`): an explicit `null` is a change from a key left out.
  */
 export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, layers: Layers): Record<string, unknown> {
   const b = flat(base, layers);
   const m = flat(mine, layers);
   const t = flat(theirs, layers);
-  // Path by path, every value compared strictly (`sameJson`): an explicit `null` set on one side
-  // is a change from a key the other leaves out.
-  const merged: Record<string, [unknown]> = {};
-  for (const p of new Set([...Object.keys(b), ...Object.keys(m), ...Object.keys(t)])) {
-    const v = sameJson(m[p], b[p]) ? t[p] : m[p];
-    if (v !== undefined) merged[p] = v;
-  }
-  const paths = Object.keys(merged).sort(byPath);
-  const keep = paths.filter((p) => {
-    const clash = paths.find((q) => q !== p && (under(q, p) || under(p, q)));
-    return clash === undefined || (Object.hasOwn(m, p) && sameJson(m[p], merged[p]));
-  });
   let out: Record<string, unknown> = {};
-  for (const p of keep) out = put(out, p, copy(merged[p]?.[0]));
+  for (const paths of slotsOf([...new Set([...Object.keys(b), ...Object.keys(m), ...Object.keys(t)])]).values()) {
+    const [sb, sm, st] = [inSlot(b, paths), inSlot(m, paths), inSlot(t, paths)];
+    const take = sameJson(sm, sb) ? st : sm;
+    for (const [p, v] of Object.entries(take)) if (v) out = put(out, p, copy(v[0]));
+  }
   return out;
 }
 

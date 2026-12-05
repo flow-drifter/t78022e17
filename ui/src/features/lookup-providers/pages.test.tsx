@@ -609,7 +609,7 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
     const { calls, providers } = core([], [{ ...STORED, category: "privacy", config: { servers: [{ ip: "1.2.3.4", tls_host: "dns.example" }], self_test: null } }]);
     renderApp("/lookup-providers/q9?tab=settings");
     const chain = await screen.findByRole("list", { name: "Where its settings come from" }, T);
-    expect(chain).toHaveTextContent(/Picket 0\.1\.0's defaults\s*Preset Quad9\s*This provider \(3 set here\)/);
+    expect(chain).toHaveTextContent(/Picket's defaults\s*Preset Quad9\s*This provider \(3 set here\)/);
     expect(document.querySelector("[data-slot=set-here]")).toHaveTextContent("Set here: Category, Connection: servers, Connection: self test.");
     const form = screen.getByRole("form", { name: "Edit lookup provider" });
     // `null` is a value set here: the preset's self-test is off.
@@ -788,6 +788,24 @@ describe("a dns provider's servers from a shared upstream group (#11)", () => {
     // Back to a list: the one it had before is not known here, so the list starts empty.
     await user.click(within(form).getByRole("radio", { name: "Servers listed here" }));
     expect(document.getElementById("lcfg-dns-transport")).not.toBeNull();
+  });
+
+  it("forgets a list typed while servers came from a group once the draft is discarded (CodeRabbit)", async () => {
+    const user = userEvent.setup();
+    const stored = (W5["/lookup-providers/q9/resolved"] as { stored: Rec }).stored;
+    core(net(), [{ ...stored, config: { servers: { group: "cloudflare" } } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    const servers = () => form.querySelector('[data-field="servers"]') as HTMLElement;
+    await user.click(within(servers()).getByRole("radio", { name: "Servers listed here" }));
+    await user.click(within(servers()).getByRole("button", { name: /add/i }));
+    await user.type(within(servers()).getAllByLabelText(/^Ip/)[0]!, "192.0.2.53");
+    await user.click(within(servers()).getByRole("radio", { name: "A shared upstream group" }));
+    await user.click(screen.getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(within(servers()).getByRole("radio", { name: "A shared upstream group" })).toBeChecked(), T);
+    // The list typed before the discard is not brought back.
+    await user.click(within(servers()).getByRole("radio", { name: "Servers listed here" }));
+    expect(within(servers()).queryByDisplayValue("192.0.2.53")).toBeNull();
   });
 
   it("takes a plain group's warning from the module and leaves out a transport that doesn't apply (unit)", () => {

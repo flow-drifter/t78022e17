@@ -64,6 +64,14 @@ with why. Added: `settings.test.tsx` › makes a new upstream group from the pic
 the page, and chooses it; the cross-check test also searches by an upstream's address and checks
 that the error summary's link lands on the group while the cross-check is on. `features/upstreams/upstreams.test.tsx` › finds cross-check upstreams that are not independent… also checks that an upstream which forwards queries itself is said once, not compared with its own group's other upstreams.
 
+Added for the CodeRabbit review: `features/lists/inherit.test.ts` › Save mine over it keeps a
+reset here a reset when the other side turned the same setting from a list into a group or back,
+and keeps the whole object set here against a leaf set there (merged slot by slot);
+`features/settings/settings.test.tsx` › a new group from the picker that this use refuses is made
+but not chosen, with why, › no group is offered until the upstreams are read, with Retry;
+`features/lookup-providers/pages.test.tsx` › a list typed while servers came from a group is
+forgotten once the draft is discarded.
+
 ## Interface inventory on the edge page, in the pickers and for saved listeners — #7
 
 Tests whose expectations changed because the pages now say more of what core reports. The

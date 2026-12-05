@@ -79,6 +79,25 @@ describe("comparing intents strictly", () => {
 });
 
 describe("Save mine over it, on intents", () => {
+  it("keeps a reset here a reset when the other side turned the same setting from a list into a group, or back (CodeRabbit)", () => {
+    const list = { ...MANAGED, config: { servers: [{ ip: "1.1.1.1" }] }, retries: true };
+    const group = { ...MANAGED, config: { servers: { group: "g" } }, retries: true };
+    // Reset here (inherit the preset's servers); there, list → group, and an unrelated edit.
+    expect(mergeIntents(list, { ...MANAGED, retries: true }, { ...group, retries: false }, LOOKUP_LAYERS)).toEqual({ ...MANAGED, retries: false });
+    // And group → list.
+    expect(mergeIntents(group, { ...MANAGED, retries: true }, { ...list, retries: false }, LOOKUP_LAYERS)).toEqual({ ...MANAGED, retries: false });
+  });
+
+  it("keeps the whole object set here when the other side set a leaf over it (CodeRabbit)", () => {
+    const base = { ...MANAGED, config: { self_test: { name: "a.example", expect: "block", cron: "5 * * * *" } } };
+    const mine = { ...MANAGED, config: { self_test: { name: "b.example", expect: "block", cron: "5 * * * *" } } };
+    const theirs = { ...MANAGED, config: { self_test: null, qtype: "AAAA" } };
+    // The self-test as edited here, every field of it; their unrelated change stays.
+    expect(mergeIntents(base, mine, theirs, LOOKUP_LAYERS)).toEqual({ ...MANAGED, config: { self_test: mine.config.self_test, qtype: "AAAA" } });
+    // Untouched here, their leaf replaces it.
+    expect(mergeIntents(base, base, theirs, LOOKUP_LAYERS)).toEqual(theirs);
+  });
+
   it("keeps a null set here apart from a key left out, inside the module's settings too", () => {
     const base = { ...MANAGED, config: { self_test: null } };
     // Another admin reset the self-test (it inherits the preset's again); the draft changed nothing there.

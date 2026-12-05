@@ -561,6 +561,63 @@ describe("the tabs", () => {
     expect(puts(calls)[0]!.body).toEqual({ resolver: { group: "quad9" } });
   });
 
+  it("makes a new group from the picker but does not choose one this use refuses, and says why (CodeRabbit)", async () => {
+    const user = userEvent.setup();
+    let groups = [...(fixtures["/upstream-groups"] as { items: Record<string, unknown>[] }).items, ...GROUPS];
+    const { calls } = mockApi([
+      { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: groups, next_cursor: null }) },
+      {
+        method: "POST",
+        path: "/upstream-groups",
+        status: 201,
+        body: (c: Call) => {
+          groups = [...groups, c.body as Record<string, unknown>];
+          return { id: (c.body as { id: string }).id, entity: c.body, warnings: [] };
+        },
+      },
+      NET[1]!,
+    ]);
+    renderApp("/settings?tab=feeds");
+    await user.click(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T));
+    await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
+    await user.click(screen.getByRole("button", { name: "Upstream group core asks" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T)).getByRole("button", { name: "New upstream group" }));
+    const form = within(await screen.findByRole("dialog", { name: "New upstream group" }, T)).getByRole("form", { name: "New upstream group" });
+    await user.type(within(form).getByLabelText(/^Name/), "LAN router");
+    await user.click(within(form).getByRole("combobox", { name: /Upstreams/ }));
+    await user.click(await screen.findByRole("option", { name: /^Router/ }, T));
+    await user.click(within(form).getByRole("button", { name: "Create upstream group" }));
+    // Made, but core's resolver takes no plain group: back in the list, not chosen, with why.
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    expect(await dialog.findByText(/The group LAN router was made, but it is not taken here: it holds plain DNS upstreams/, undefined, T)).toBeInTheDocument();
+    expect(mutations(calls).filter((c) => c.path === "/upstream-groups")).toHaveLength(1);
+    await waitFor(() => expect(dialog.getByRole("button", { name: /^LAN router/ })).toBeDisabled(), T);
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Choose an upstream group");
+  });
+
+  it("offers no group until the upstreams are read, and says when they could not be, with Retry (CodeRabbit)", async () => {
+    const user = userEvent.setup();
+    let failing = true;
+    mockApi([
+      NET[0]!,
+      { method: "GET", path: "/upstreams", refuses: true, body: () => (failing ? reply(503, { error: { code: "busy", message: "core is busy" } }) : NET[1]!.body) },
+    ]);
+    renderApp("/settings?tab=feeds");
+    await user.click(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T));
+    await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
+    await user.click(screen.getByRole("button", { name: "Upstream group core asks" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    // Not even the plain group is offered while whether a group is taken is not known.
+    await waitFor(() => expect(dialog.getByRole("button", { name: /^Home router/ })).toBeDisabled(), T);
+    expect(dialog.getByRole("button", { name: /^Quad9/ })).toBeDisabled();
+    expect(await dialog.findByText(/core is busy/, undefined, T)).toBeInTheDocument();
+    failing = false;
+    await user.click(dialog.getByRole("button", { name: /Retry/ }));
+    await waitFor(() => expect(dialog.getByRole("button", { name: /^Quad9/ })).toBeEnabled(), T);
+    expect(dialog.getByRole("button", { name: /^Home router/ })).toBeDisabled();
+  });
+
   it("makes a new upstream group from the picker without leaving the page, and chooses it (#11)", async () => {
     const user = userEvent.setup();
     let groups = [...(fixtures["/upstream-groups"] as { items: Record<string, unknown>[] }).items, ...GROUPS];
