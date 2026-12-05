@@ -22,13 +22,14 @@ env:
   CARGO_NET_RETRY: '5'
   RUST_BACKTRACE: '1'
 jobs:
+  # Read-only: this job builds and runs the workspace's code, so it gets no write authority. The
+  # report job below, which runs no repository code, holds the one write.
   gates:
     name: Activation gates (48 seeds)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       contents: read
-      issues: write  # reports a scheduled failure as an issue
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -57,8 +58,19 @@ jobs:
       - name: Run the gates at their long seed counts
         run: scripts/activation-gates-live.sh --cargo-profile ci
 
+  # A scheduled failure opens an issue, or comments on the one this workflow opened before. Its
+  # own job, so issue-write authority goes only to a step that runs no repository code, and only
+  # on the schedule: a manual run's failure is in front of whoever started it.
+  report:
+    name: Report a scheduled failure
+    needs: gates
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
       - name: Open or update the gate issue
-        if: failure() && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -66,7 +78,10 @@ jobs:
         run: |
           title="The weekly activation gates failed"
           body="An activation parity gate failed at its long seed count: $RUN_URL (the failure names every violating seed and phase, and the coverage the run reached)"
-          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+          # Only an issue this workflow opened: another issue that happens to carry the same
+          # title is somebody's own, and the notice doesn't belong on it.
+          number=$(gh issue list --state open --author "app/github-actions" \
+            --search "\"$title\" in:title" --json number,title \
             --jq "map(select(.title == \"$title\")) | first | .number // empty")
           if [ -n "$number" ]; then
             gh issue comment "$number" --body "$body"

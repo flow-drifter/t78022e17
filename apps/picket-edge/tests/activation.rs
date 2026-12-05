@@ -7875,11 +7875,16 @@ struct ObjectCoverage {
     transitional_held: usize,
 }
 
-/// True when `p` served a profile's allow list as the transitional runtime left it: old ∪ new,
-/// not O's own (#153 §3.9). The phase that publishes those lists is followed by the tier
+/// True when `p`, a publication of a degraded attempt, served a profile's allow list as the
+/// transitional runtime left it — old ∪ new — rather than the lists of `start`, the state the
+/// attempt began from (#153 §3.9). The phase that publishes those lists is followed by the tier
 /// publications that still serve them, so a record's own step names answer only for the first.
-fn served_transitional(p: &objects::ObjectPublication, o: &objects::ObjectPublication, held: &Held) -> bool {
-    held.degraded && p.allow != o.allow
+fn served_transitional(
+    p: &objects::ObjectPublication,
+    start: &objects::ObjectPublication,
+    held: &Held,
+) -> bool {
+    held.degraded && p.allow != start.allow
 }
 
 impl ObjectCoverage {
@@ -8854,10 +8859,19 @@ async fn check_object_transition(
         cov.note(p, &held, served_transitional(p, &at_old, &held));
         v.intermediate(&forward, &queries, &revisions, &p.seen, &upstream, &held.all);
     }
-    match fwd {
-        Some(p) => v.complete(&forward, &queries, &ref_new, &p.seen),
-        None => v.0.push(format!("{forward}: the target never went live")),
-    }
+    // The way back starts from the state the target went live in: its publications are compared
+    // with that one's allow lists, not O's. Against O's, a list the way back shrinks would count
+    // as transitional and one it grows wouldn't.
+    let at_target = match fwd {
+        Some(p) => {
+            v.complete(&forward, &queries, &ref_new, &p.seen);
+            Some(p)
+        }
+        None => {
+            v.0.push(format!("{forward}: the target never went live"));
+            None
+        }
+    };
 
     let back_revisions: [&[Seen]; 2] = [&ref_new, &ref_old];
     let mut seen: Vec<objects::ObjectPublication> = Vec::new();
@@ -8877,8 +8891,9 @@ async fn check_object_transition(
     xs.extend(back.as_ref().map(|p| p.executed.clone()));
     records(&back_phase, &xs.iter().collect::<Vec<_>>(), v);
     let held = held_queries(&x, &new, &old, &queries, cov);
+    let start = at_target.as_ref().unwrap_or(&at_old);
     for p in &seen {
-        cov.note(p, &held, served_transitional(p, &at_old, &held));
+        cov.note(p, &held, served_transitional(p, start, &held));
         v.intermediate(
             &back_phase,
             &queries,
