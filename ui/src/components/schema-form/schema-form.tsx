@@ -456,17 +456,25 @@ function Control(p: ControlProps) {
   return <BaseControl {...p} />;
 }
 
-/** A nullable complex value: unset (null) until "Set" is ticked. */
+/**
+ * A nullable complex value (a block of settings that may be off, such as a `dns` provider's self
+ * test), switched as every on/off setting is: the switch is named by the field's label, says
+ * "On: …" or "Off", and shows the block's fields while on. Off is `null`, which a page that
+ * inherits values keeps as set here (over a preset's block), with its provenance and Reset.
+ */
 function NullableControl(p: ControlProps) {
   const ctx = useCtx();
   const isSet = p.value !== null && p.value !== undefined;
+  // The block's label names the switch (a nameless value, an array item, says what it is).
+  const named = p.name ? { "aria-labelledby": `${p.id}-label` } : { "aria-label": p.label || "Value" };
   return (
-    <div className="space-y-2">
-      <label className="flex items-center gap-2 text-xs text-muted-foreground">
-        <Checkbox
+    <div className="space-y-2" data-slot="optional-block">
+      <span className="flex items-center gap-2 text-body">
+        <Switch
+          {...named}
+          aria-describedby={`${p.id}-state`}
           checked={isSet}
           disabled={p.disabled}
-          aria-label={`Set ${p.name || "value"}`}
           onCheckedChange={(on) => {
             if (on) {
               const d = defaultValue({ ...p.c.schema, nullable: false, default: undefined }, ctx.root);
@@ -474,8 +482,8 @@ function NullableControl(p: ControlProps) {
             } else p.onChange(null);
           }}
         />
-        {isSet ? "Set" : "Not set (core's default)"}
-      </label>
+        <span id={`${p.id}-state`}>{isSet ? "On: with the settings below" : "Off"}</span>
+      </span>
       {isSet && <BaseControl {...p} />}
     </div>
   );

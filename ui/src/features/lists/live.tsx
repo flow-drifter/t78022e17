@@ -175,31 +175,11 @@ export function paramsProblem(schema: unknown, value: unknown): string | null {
   return null;
 }
 
-/** Choosing one of a few values: buttons side by side, one pressed. */
-function Segmented({ id, options, value, onChange }: { id: string; options: { value: string; label: string }[]; value: string; onChange: (v: string) => void }) {
-  return (
-    <div role="radiogroup" aria-labelledby={`${id}-label`} id={id} className="inline-flex flex-wrap rounded-md border p-0.5" data-slot="segmented">
-      {options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          role="radio"
-          aria-checked={o.value === value}
-          aria-label={o.label}
-          onClick={() => onChange(o.value)}
-          className={cn("rounded px-3 py-1 text-body", o.value === value ? "bg-primary text-primary-foreground" : "hover:bg-accent")}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 /**
- * A preset's parameters (#12): a choice of a few values as buttons, text as a field, each with
- * words for people (the schema's are a developer's); a parameter of another kind falls back to
- * the schema form. A parameter left as its default is not written.
+ * A preset's parameters (#12): a choice of two values as the app's radio group (`Choice`, as a
+ * protocol or a strategy is chosen), of more as a select, text as a field, each with words for
+ * people (the schema's are a developer's); a parameter of another kind falls back to the schema
+ * form. A parameter left as its default is not written.
  */
 export function PresetParams({ schema, value, onChange, idPrefix }: { schema: unknown; value: unknown; onChange: (params: Record<string, unknown>) => void; idPrefix: string }) {
   const params = paramsOf(schema);
@@ -221,9 +201,10 @@ export function PresetParams({ schema, value, onChange, idPrefix }: { schema: un
           const current = typeof v[p.key] === "string" ? (v[p.key] as string) : typeof p.schema.default === "string" ? p.schema.default : (p.choices[0]?.value ?? "");
           const choices = p.choices.map((o) => ({ value: o.value, label: VALUE_WORDS[o.value] ?? o.label ?? o.value }));
           const choose = (x: string | null) => set(p.key, x === null || x === p.schema.default ? undefined : x);
+          if (choices.length <= 2) return <Choice key={p.key} legend={p.label} help={p.help} options={choices} value={current} onChange={choose} field={{ id, error: null }} />;
           return (
             <Field key={p.key} id={id} label={p.label} help={p.help} required={p.required}>
-              {(control) => (choices.length <= 2 ? <Segmented id={id} value={current} options={choices} onChange={choose} /> : <IdSelect {...control} value={current} onChange={choose} options={choices} className="w-full sm:w-64" />)}
+              {(control) => <IdSelect {...control} value={current} onChange={choose} options={choices} className="w-full sm:w-64" />}
             </Field>
           );
         }

@@ -61,13 +61,21 @@ describe("SchemaForm: module Config schemas", () => {
     expect((onValue.mock.lastCall?.[0] as ServerVal | undefined)?.servers[0]?.port).toBeNull();
   });
 
-  it("toggles a nullable object between unset (null) and its defaults", async () => {
+  it("switches a nullable object, named by its label and saying On or Off, between null and its defaults", async () => {
     const user = userEvent.setup();
     const onValue = vi.fn();
     render(<Harness schema={dnsRoot} root={dnsRoot} initial={{ transport: "dot", servers: [], self_test: null }} onValue={onValue} />);
-    await user.click(screen.getByRole("checkbox", { name: "Set self_test" }));
+    const toggle = screen.getByRole("switch", { name: "Self test" });
+    expect(toggle).toHaveAccessibleDescription("Off");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByLabelText("Cron")).toBeNull();
+    await user.click(toggle);
     expect(onValue).toHaveBeenLastCalledWith(expect.objectContaining({ self_test: { name: "", expect: "block", cron: "" } }));
+    expect(toggle).toHaveAccessibleDescription("On: with the settings below");
     expect(screen.getByLabelText("Cron")).toBeInTheDocument();
+    // Off is null.
+    await user.click(toggle);
+    expect(onValue).toHaveBeenLastCalledWith(expect.objectContaining({ self_test: null }));
   });
 
   it("shows server-side errors by field path", () => {

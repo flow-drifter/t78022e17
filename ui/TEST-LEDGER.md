@@ -6,6 +6,24 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Optional blocks switch, the group picker shows its group, preset parameters as a radio group
+
+An optional block of a schema form (a `dns` provider's Self test) is switched with the app's
+Switch (named by its label, "On: with the settings below" / "Off") instead of a "Set" checkbox;
+the group picker shows the chosen group read-only (name, id, its upstreams' count and kind, its
+preset) with Change, and "Choose an upstream group…" while none is, in place of a select-like
+button; a preset's two-value parameter (Transport) is `Choice`, and the ad-hoc `Segmented` is gone.
+
+| Where the test is | What changed |
+| --- | --- |
+| `components/schema-form/schema-form.test.tsx` › toggles a nullable object between unset (null) and its defaults | Renamed "switches a nullable object, named by its label and saying On or Off, between null and its defaults": a switch, and Off is null again |
+| `features/settings/settings.test.tsx` › the resolver's group picker tests | The chosen group is the button's description ("Quad9 quad9 · 1 upstream, encrypted"), the button says Change; none chosen reads "Choose an upstream group…" |
+| `features/lookup-providers/pages.test.tsx` › the servers group picker tests | As above; also checks there is no combobox |
+
+Added: in `features/lookup-providers/pages.test.tsx` › turns the preset's self test off with its
+switch (null over the preset's, Set here, Reset); `scripts/layout.test.mjs` checks the Transport
+parameter's rows against the preset choice's in the new-group dialog at phone width.
+
 ## Secret fields everywhere, no reference syntax — #122
 
 Every setting that takes a stored secret uses `SecretField` (always a secret) or

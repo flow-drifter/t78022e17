@@ -538,7 +538,7 @@ describe("the tabs", () => {
     expect(choice).toHaveTextContent("A shared upstream group");
     expect(await screen.findByRole("list", { name: "Upstreams of Quad9" }, T)).toHaveTextContent("Quad9 DoT · DNS over TLS · 9.9.9.9:853");
     expect(screen.getByRole("link", { name: "Open the group Quad9" })).toHaveAttribute("href", "/upstream-groups/quad9");
-    expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Quad9 (quad9) · 1 upstream, encrypted");
+    expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveAccessibleDescription(/^Quad9 quad9\s*1 upstream, encrypted/);
     // No endpoint is typed here any more: the group holds it.
     expect(screen.queryByLabelText("IP address")).toBeNull();
     expect(screen.queryByLabelText("Certificate authorities")).toBeNull();
@@ -595,7 +595,7 @@ describe("the tabs", () => {
     expect(mutations(calls).filter((c) => c.path === "/upstream-groups")).toHaveLength(1);
     await waitFor(() => expect(dialog.getByRole("button", { name: /^LAN router/ })).toBeDisabled(), T);
     await user.keyboard("{Escape}");
-    expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Choose an upstream group");
+    expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Choose an upstream group…");
   });
 
   it("offers no group until the upstreams are read, and says when they could not be, with Retry (CodeRabbit)", async () => {
@@ -652,7 +652,7 @@ describe("the tabs", () => {
     // The stored form: no preset, its own upstreams.
     expect(mutations(calls).find((c) => c.path === "/upstream-groups")!.body).toEqual({ id: "quad9-again", name: "Quad9 again", preset: null, upstreams: ["q9-dot"] });
     // Chosen, still on Settings, with the draft as it was.
-    await waitFor(() => expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Quad9 again (quad9-again) · 1 upstream, encrypted"), T);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveAccessibleDescription(/^Quad9 again quad9-again\s*1 upstream, encrypted/), T);
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toEqual({ resolver: { group: "quad9-again" } });

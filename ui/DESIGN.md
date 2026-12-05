@@ -283,6 +283,13 @@ of showing a schema default. A collapsed form section lists the consequential se
 that are set here (or differ from the default, below), and any warning or validation error inside
 it, so a section explains behaviour without being opened.
 
+A block of settings that may be off (an optional object in a module's schema, such as a `dns`
+provider's Self test) is switched like every on/off setting: the app's Switch, named by the
+block's label and saying "On: with the settings below" or "Off", the block's fields shown while on.
+Off stores null, which over a preset's block is a value set here, with its provenance and Reset
+for the whole block. A choice of a few values is `Choice` (radio rows, as a protocol or a
+strategy), a preset's two-value parameter included.
+
 **Live defaults (A-11: lookup providers, upstreams, upstream groups)** (`features/lists/inherit.ts`,
 `features/lists/live.tsx`; `useListsForm`'s `inherit` for lookup providers, `liveFields` for the
 upstream and group forms). An entity that adopts live defaults stores its intent (#12, decision
@@ -1009,7 +1016,9 @@ keeps `useWindowState` for the old pages that still import it).
   `lanca.zones` is not in the form (it is a new root: the LAN CA page), nor is the default
   profile (an assignment: Devices). Core's own resolver and the cross-check name a shared
   upstream group (#11, decision record 0220; `features/upstreams/group-picker.tsx`): as the
-  proxy picker (#38), a searchable dialog (by name, id or an upstream's address or TLS name) that
+  proxy picker (#38), the chosen group shown read-only (name, id in mono, its upstreams' count
+  and kind, its preset badge) with Change, never a select, opening a searchable dialog (by name,
+  id or an upstream's address or TLS name) that
   lists every group and offers only those core takes (DNS over TLS or DNS over HTTPS, at most 8
   upstreams), the others with why, and makes a new group at the point of use with the group
   page's own form; under it, the chosen group's upstreams in order (the cross-check's with their
