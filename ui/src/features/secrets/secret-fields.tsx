@@ -168,7 +168,8 @@ function NewSecretForm({ taken, suggest, onCancel, onStored }: { taken: Set<stri
         </p>
       )}
       <div className="flex flex-wrap justify-end gap-2">
-        <Button type="button" variant="ghost" onClick={onCancel}>
+        {/* Not while storing: the stored secret is then chosen, which a later choice would lose. */}
+        <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
           Back to the list
         </Button>
         <Button type="submit" disabled={busy}>
@@ -234,6 +235,9 @@ export interface SecretFieldProps {
   scheme?: boolean;
 }
 
+/** A credential header's scheme as typed: empty, or one word core's header takes before the secret. */
+const isSchemeWord = (w: string) => w.trim() === "" || /^[A-Za-z][A-Za-z0-9._-]{0,31}$/.test(w.trim());
+
 /** A field that always takes a stored secret: the chosen one with Change (and Remove when it may be empty), or "Choose a secret…". */
 export function SecretField({ control, label, value, onChange, optional, disabled, note, scheme }: SecretFieldProps) {
   const [open, setOpen] = React.useState(false);
@@ -246,6 +250,11 @@ export function SecretField({ control, label, value, onChange, optional, disable
     setSeen(value);
     if (schemed && schemed.scheme !== word.trim()) setWord(schemed.scheme);
   }
+  // The secret chosen, kept while the scheme being typed isn't a valid word yet, so fixing the
+  // scheme restores the header instead of leaving it half-written.
+  const [chosen, setChosen] = React.useState(name);
+  if (name !== null && name !== chosen) setChosen(name);
+  const schemeOk = !scheme || isSchemeWord(word);
   const store = (w: string, n: string | null) => {
     if (n === null) {
       onChange(null);
@@ -268,10 +277,12 @@ export function SecretField({ control, label, value, onChange, optional, disable
           maxLength={32}
           onChange={(e) => {
             setWord(e.target.value);
-            if (name) store(e.target.value, name);
+            const n = name ?? chosen;
+            if (n && isSchemeWord(e.target.value)) store(e.target.value, n);
           }}
         />
       )}
+      {!schemeOk && <StatusText tone="attention">A scheme is one word of letters, digits, dots, hyphens or underscores (e.g. Bearer).</StatusText>}
       {name ? (
         <ChosenSecret id={control.id} name={name} label={label} disabled={disabled} control={control} onChange={() => setOpen(true)}>
           {optional && (

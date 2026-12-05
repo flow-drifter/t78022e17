@@ -537,7 +537,10 @@ impl Http {
             .brotli(true)
             .no_proxy()
             .referer(false)
-            .connect_timeout(opts.connect_timeout)
+            // The resolver group's lookup is part of connecting: its budget (each member's
+            // attempt in turn) comes on top of the TCP/TLS one, so a silent member can't spend
+            // the connection's time before a healthy one is asked.
+            .connect_timeout(opts.connect_timeout + resolver::lookup_budget(opts.resolver.as_ref()))
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(4);
         if let Some(guard) = opts.route_guard.clone() {
@@ -713,6 +716,14 @@ pub mod resolver {
     /// the HTTP client's connect deadline (10 s), and a lookup that deadline ends counts against
     /// the member being asked, so the next lookup starts with another.
     pub const MEMBER_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+    /// The most a lookup through `group` can take: every member's attempt, in turn. Nothing
+    /// without a group (the host's resolver is covered by the connection timeout as before).
+    pub fn lookup_budget(group: Option<&ResolverGroup>) -> Duration {
+        group.map_or(Duration::ZERO, |g| {
+            MEMBER_TIMEOUT * u32::try_from(g.members.len()).unwrap_or(u32::MAX)
+        })
+    }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "lowercase")]
@@ -915,6 +926,7 @@ pub mod resolver {
             let health = self.health.clone();
             Box::pin(async move {
                 let mut last = String::new();
+                let mut negative = None;
                 for (i, r, label) in tries {
                     let started = Instant::now();
                     // Dropped while asking (the HTTP client's deadline ended the lookup): this
@@ -937,11 +949,19 @@ pub mod resolver {
                             let it: reqwest::dns::Addrs = Box::new(addrs.into_iter());
                             return Ok(it);
                         }
-                        // A name that doesn't exist (or has no address) is an answer, not a
-                        // failed member: asking the next one would only repeat it.
-                        Err(Some(e)) if e.is_no_records_found() || e.is_nx_domain() => {
+                        // A name that doesn't exist is an answer, not a failed member: asking the
+                        // next one would only repeat it.
+                        Err(Some(e)) if e.is_nx_domain() => {
                             record(&health, i, Ok(started.elapsed()), Instant::now());
                             return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
+                        }
+                        // No address of one family can hide the other family's failure (the A
+                        // and AAAA queries run together and the first error is kept): the member
+                        // answered, but the next one is asked too; the negative stands only when
+                        // no member gives an address.
+                        Err(Some(e)) if e.is_no_records_found() => {
+                            record(&health, i, Ok(started.elapsed()), Instant::now());
+                            negative.get_or_insert(e);
                         }
                         Err(e) => {
                             record(&health, i, Err(()), Instant::now());
@@ -953,6 +973,9 @@ pub mod resolver {
                             };
                         }
                     }
+                }
+                if let Some(e) = negative {
+                    return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
                 }
                 Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
                     "no member of core's resolver group answered (last: {last})"
@@ -1040,6 +1063,9 @@ pub mod resolver {
                 order: MemberOrder::Failover,
                 members: vec![silent().await, silent().await],
             };
+            // The connection's budget covers every member's attempt on top of TCP/TLS.
+            assert_eq!(lookup_budget(Some(&g)), MEMBER_TIMEOUT * 2);
+            assert_eq!(lookup_budget(None), Duration::ZERO);
             let r = CoreResolver::new(&g).unwrap();
             let started = Instant::now();
             let out = r.resolve("lists.example".parse().unwrap()).await;

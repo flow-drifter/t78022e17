@@ -257,7 +257,11 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
         .brotli(true)
         .no_proxy()
         .referer(false)
-        .connect_timeout(opts.connect_timeout)
+        // The resolver group's lookup comes on top of the TCP/TLS budget (`lookup_budget`).
+        .connect_timeout(
+            opts.connect_timeout
+                + crate::modules::download::client::resolver::lookup_budget(opts.resolver.as_ref()),
+        )
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(8);
     for (host, addr) in &opts.resolve {

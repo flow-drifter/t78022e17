@@ -460,7 +460,9 @@ export function useListsForm<K extends ListsKind>({
         inherited: inheritedAt,
         pin: (path) => {
           const cur = latest.current;
-          const now = at(cur, path) ?? inheritedAt(path);
+          // A stored null is a value (a preset's block turned off), not a missing one.
+          const own = at(cur, path);
+          const now = own === undefined ? inheritedAt(path) : own;
           if (now === undefined || managed(path)) return;
           const next = put(cur, path, structuredClone(now));
           write({ ...next, [OVERRIDES]: normalize([...overridesIn(cur), path], next) }, path.split(".")[0]);

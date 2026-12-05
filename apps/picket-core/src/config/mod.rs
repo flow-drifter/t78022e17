@@ -474,8 +474,11 @@ impl ConfigStore {
                 let out = f(&tx, key.as_deref())?;
                 tx.commit()?;
                 after(&out);
-                let settings = crate::settings::load(c).map_err(CoreError::Other)?;
-                p.publish(c, Some(settings));
+                // The commit stands whatever happens next: it is published (the shared
+                // references read again, or failing closed) even when the settings can't be read.
+                let settings = crate::settings::load(c);
+                p.publish(c, settings.as_ref().ok().cloned());
+                settings.map_err(CoreError::Other)?;
                 Ok::<_, CoreError>(out)
             })
             .await
@@ -500,8 +503,9 @@ impl ConfigStore {
                 if !after(&out) {
                     return Ok::<_, CoreError>((out, false));
                 }
-                let settings = crate::settings::load(c).map_err(CoreError::Other)?;
-                p.publish(c, Some(settings));
+                let settings = crate::settings::load(c);
+                p.publish(c, settings.as_ref().ok().cloned());
+                settings.map_err(CoreError::Other)?;
                 Ok((out, true))
             })
             .await
