@@ -125,6 +125,54 @@ pub fn at<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     keys(path).try_fold(v, |cur, k| cur.as_object()?.get(&k))
 }
 
+/// The leaf paths of `v`, dotted (objects walked, anything else a leaf).
+pub fn leaf_paths(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    leaves(v, "", &[], &mut out);
+    out
+}
+
+/// `v` with the value at a dotted path set to `to`, or taken out when `to` is `None` (objects
+/// along the path are made where `to` is set).
+pub fn put(v: &mut Value, path: &str, to: Option<Value>) {
+    let keys: Vec<String> = keys(path).collect();
+    let Some((last, parents)) = keys.split_last() else {
+        return;
+    };
+    let mut cur = v;
+    for k in parents {
+        if !cur.is_object() {
+            if to.is_none() {
+                return;
+            }
+            *cur = Value::Object(serde_json::Map::new());
+        }
+        let Some(o) = cur.as_object_mut() else { return };
+        if to.is_none() && !o.contains_key(k) {
+            return;
+        }
+        cur = o
+            .entry(k.clone())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    }
+    if !cur.is_object() {
+        if to.is_none() {
+            return;
+        }
+        *cur = Value::Object(serde_json::Map::new());
+    }
+    if let Some(o) = cur.as_object_mut() {
+        match to {
+            Some(x) => {
+                o.insert(last.clone(), x);
+            }
+            None => {
+                o.remove(last);
+            }
+        }
+    }
+}
+
 /// True when `path` or one of its ancestors is set in `layer` (a leaf there covers everything
 /// below it).
 fn covers(layer: &Value, path: &str) -> bool {
@@ -278,6 +326,17 @@ pub fn difference(inherited: &Value, full: &Value) -> Option<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn put_sets_and_takes_out_by_path() {
+        let mut v = json!({"headers": {"A": "1", "X.Y": "2"}});
+        put(&mut v, "headers.X~1Y", None);
+        put(&mut v, "headers.B", Some(json!("3")));
+        put(&mut v, "missing.C", None);
+        put(&mut v, "new.D", Some(json!(4)));
+        assert_eq!(v, json!({"headers": {"A": "1", "B": "3"}, "new": {"D": 4}}));
+        assert_eq!(leaf_paths(&v), ["headers.A", "headers.B", "new.D"]);
+    }
 
     #[test]
     fn nested_overrides_keep_their_siblings_inherited() {
