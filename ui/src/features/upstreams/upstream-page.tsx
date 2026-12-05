@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { StaleEntity } from "@/api/errors";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
-import type { ResolvedView, UpstreamDef } from "@/api/types";
+import type { ResolvedView, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
@@ -122,30 +122,53 @@ function shownOf(v: UpstreamValues, view: ResolvedView | undefined) {
   };
 }
 
-function validate(v: UpstreamValues, view: ResolvedView | undefined, isNew: boolean, presets: PresetInfo[] | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  const s = shownOf(v, view);
-  if (v.name.trim() === "") out.name = "Give the upstream a name: groups list it by this.";
-  if (isNew) {
-    const id = idProblem(v.id);
-    if (id) out.id = id;
-    else if (v.id.includes(OWNED_SEP)) out.id = "An id may not hold --: it is kept for the members of a group's preset.";
-  }
+/** A new upstream's id: core's rule, and `--`, which only a group's members hold. */
+function idError(id: string): string | null {
+  const problem = idProblem(id);
+  if (problem) return problem;
+  return id.includes(OWNED_SEP) ? "An id may not hold --: it is kept for the members of a group's preset." : null;
+}
+
+function presetError(v: UpstreamValues, presets: PresetInfo[] | undefined): string | null {
   const schema = presets?.find((p) => p.id === v.preset?.id)?.params_schema;
-  const params = v.preset && schema ? paramsProblem(schema, v.preset.params) : null;
-  if (params) out.preset = params;
-  if (!isIpAddress(s.ip.trim())) out.ip = "Write the resolver's IP address, such as 1.1.1.1 or 2606:4700:4700::1111. An upstream is never looked up by name.";
-  else if (isUnspecified(s.ip.trim())) out.ip = "0.0.0.0 and :: are not a resolver's address.";
-  if (parsePort(s.port) === null) out.port = "A port is a whole number from 1 to 65535.";
-  if (!isPlainUpstream(s) && s.tls_host.trim() === "") out.tls_host = "DNS over TLS and DNS over HTTPS need the name on the upstream's certificate.";
-  if (s.protocol === "doh" && s.path.trim() !== "" && !s.path.trim().startsWith("/")) out.path = "The path starts with /, such as /dns-query.";
-  if (s.operator.trim() === "") out.operator = "Say who runs this resolver, such as cloudflare, quad9 or lan.";
-  else if (!/^[A-Za-z0-9._-]{1,64}$/.test(s.operator.trim())) out.operator = "1 to 64 letters, digits, dots, underscores and hyphens.";
-  const ips = s.block_page_ips.map((x) => x.trim());
-  if (ips.some((x) => !isIpAddress(x))) out.block_page_ips = "Each entry is one IP address: a range is not accepted here.";
-  else if (ips.length > 16) out.block_page_ips = "At most 16 addresses.";
-  else if (new Set(ips).size !== ips.length) out.block_page_ips = "Each address once.";
-  return out;
+  return v.preset && schema ? paramsProblem(schema, v.preset.params) : null;
+}
+
+function ipError(ip: string): string | null {
+  if (!isIpAddress(ip)) return "Write the resolver's IP address, such as 1.1.1.1 or 2606:4700:4700::1111. An upstream is never looked up by name.";
+  return isUnspecified(ip) ? "0.0.0.0 and :: are not a resolver's address." : null;
+}
+
+function pathError(protocol: Protocol, path: string): string | null {
+  return protocol === "doh" && path !== "" && !path.startsWith("/") ? "The path starts with /, such as /dns-query." : null;
+}
+
+function operatorError(operator: string): string | null {
+  if (operator === "") return "Say who runs this resolver, such as cloudflare, quad9 or lan.";
+  return /^[A-Za-z0-9._-]{1,64}$/.test(operator) ? null : "1 to 64 letters, digits, dots, underscores and hyphens.";
+}
+
+function blockPageError(ips: string[]): string | null {
+  if (ips.some((x) => !isIpAddress(x))) return "Each entry is one IP address: a range is not accepted here.";
+  if (ips.length > 16) return "At most 16 addresses.";
+  return new Set(ips).size === ips.length ? null : "Each address once.";
+}
+
+function validate(v: UpstreamValues, view: ResolvedView | undefined, isNew: boolean, presets: PresetInfo[] | undefined): Record<string, string> {
+  const s = shownOf(v, view);
+  // In the order the form shows them (the error summary lists them so).
+  const found: Record<string, string | null> = {
+    name: v.name.trim() === "" ? "Give the upstream a name: groups list it by this." : null,
+    id: isNew ? idError(v.id) : null,
+    preset: presetError(v, presets),
+    ip: ipError(s.ip.trim()),
+    port: parsePort(s.port) === null ? "A port is a whole number from 1 to 65535." : null,
+    tls_host: !isPlainUpstream(s) && s.tls_host.trim() === "" ? "DNS over TLS and DNS over HTTPS need the name on the upstream's certificate." : null,
+    path: pathError(s.protocol, s.path.trim()),
+    operator: operatorError(s.operator.trim()),
+    block_page_ips: blockPageError(s.block_page_ips.map((x) => x.trim())),
+  };
+  return Object.fromEntries(Object.entries(found).filter((e): e is [string, string] => e[1] !== null));
 }
 
 /**
@@ -154,27 +177,51 @@ function validate(v: UpstreamValues, view: ResolvedView | undefined, isNew: bool
  * as none where the preset gives one (core refuses a TLS name on plain DNS, a path on anything but
  * DoH, a trust store on anything but DoT and DoH).
  */
+type Shown = ReturnType<typeof shownOf>;
+
+/** Each field as core takes it, from the values in effect; null where it does not apply to the protocol. */
+const SENT: Record<Live, (s: Shown, encrypted: boolean) => unknown> = {
+  protocol: (s) => s.protocol,
+  ip: (s) => s.ip.trim(),
+  port: (s) => parsePort(s.port) ?? 0,
+  tls_host: (s, encrypted) => (encrypted ? s.tls_host.trim() || null : null),
+  path: (s) => (s.protocol === "doh" ? s.path.trim() || null : null),
+  operator: (s) => s.operator.trim() || null,
+  // A trust store's id; null is the public roots.
+  trust_store: (s, encrypted) => (encrypted ? s.trust_store || null : null),
+  block_page_ips: (s) => s.block_page_ips.map((x) => x.trim()).filter(Boolean),
+};
+
+/** The fields core refuses on this protocol: sent as none when a preset gives one. */
+function notApplying(s: Shown, encrypted: boolean): Live[] {
+  const out: Live[] = encrypted ? [] : ["tls_host", "trust_store"];
+  if (s.protocol !== "doh") out.push("path");
+  return out;
+}
+
 function bodyOf(v: UpstreamValues, view: ResolvedView | undefined): Record<string, unknown> {
   const s = shownOf(v, view);
   const encrypted = !isPlainUpstream(s);
   const inherited = isPlain(view?.inherited) ? view.inherited : {};
   const body: Record<string, unknown> = { id: v.id, name: v.name.trim(), preset: v.preset };
-  for (const k of LIVE) {
-    if (!Object.hasOwn(v.own, k)) continue;
-    if (k === "protocol") body.protocol = s.protocol;
-    else if (k === "ip") body.ip = s.ip.trim();
-    else if (k === "port") body.port = parsePort(s.port) ?? 0;
-    else if (k === "tls_host") body.tls_host = encrypted ? s.tls_host.trim() || null : null;
-    else if (k === "path") body.path = s.protocol === "doh" ? s.path.trim() || null : null;
-    else if (k === "operator") body.operator = s.operator.trim() || null;
-    // A trust store's id; null is the public roots.
-    else if (k === "trust_store") body.trust_store = encrypted ? s.trust_store || null : null;
-    else body.block_page_ips = s.block_page_ips.map((x) => x.trim()).filter(Boolean);
-  }
-  if (!encrypted && inherited.tls_host != null && !("tls_host" in body)) body.tls_host = null;
-  if (s.protocol !== "doh" && inherited.path != null && !("path" in body)) body.path = null;
-  if (!encrypted && inherited.trust_store != null && !("trust_store" in body)) body.trust_store = null;
+  for (const k of LIVE) if (Object.hasOwn(v.own, k)) body[k] = SENT[k](s, encrypted);
+  for (const k of notApplying(s, encrypted)) if (inherited[k] != null && !Object.hasOwn(body, k)) body[k] = null;
   return body;
+}
+
+/** Whom the groups that list the upstream answer, in words. */
+function forWhom(users: Set<string>): string {
+  if (users.size === 0) return ", but no profile or forward zone uses those groups";
+  const more = users.size > 6 ? ` and ${users.size - 6} more` : "";
+  return `, for ${[...users].slice(0, 6).join(", ")}${more}`;
+}
+
+/** Which groups send queries to the upstream, and for whom. */
+function reachLine(mine: UpstreamGroupDef[], users: Set<string>, saved: boolean): string {
+  if (mine.length === 0) return saved ? "No upstream group lists it, so no query is sent to it. Add it to a group to use it." : "A new upstream answers nothing until an upstream group lists it.";
+  const groups = mine.length === 1 ? "The group" : `${mine.length} groups:`;
+  const verb = mine.length === 1 ? "sends" : "send";
+  return `${groups} ${mine.map((g) => g.name || g.id).join(", ")} ${verb} queries to it${forWhom(users)}.`;
 }
 
 /** Which groups and, through them, which profiles a change to this upstream reaches. */
@@ -189,13 +236,7 @@ function Impact({ protocol, saved }: { protocol: Protocol; saved: UpstreamDef | 
     <ImpactNote
       title="What uses this upstream"
       lines={[
-        mine.length === 0
-          ? saved
-            ? "No upstream group lists it, so no query is sent to it. Add it to a group to use it."
-            : "A new upstream answers nothing until an upstream group lists it."
-          : `${mine.length === 1 ? "The group" : `${mine.length} groups:`} ${mine.map((g) => g.name || g.id).join(", ")} ${mine.length === 1 ? "sends" : "send"} queries to it${
-              users.size > 0 ? `, for ${[...users].slice(0, 6).join(", ")}${users.size > 6 ? ` and ${users.size - 6} more` : ""}` : ", but no profile or forward zone uses those groups"
-            }.`,
+        reachLine(mine, users, !!saved),
         isPlainUpstream({ protocol }) && "Queries to it are not encrypted, so core accepts it only on a private or loopback address.",
         mine.length > 0 && "Edges use the change once they apply it; an offline edge follows when it reconnects. Answers cached from its groups are fetched again.",
       ]}
@@ -274,12 +315,104 @@ function PresetActions({ presets, v, view, source, set, isSet }: { presets: Pres
   );
 }
 
-function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef; view?: ResolvedView; onSaved: (id: string) => void; onDeleted?: () => void }) {
+type SaveUpstream = (args: { id?: string; body: Record<string, unknown>; check?: () => Promise<void> }) => Promise<unknown>;
+
+/**
+ * Saves a saved upstream's stored form (#12): core's stored intent is what the save checks, and
+ * "Save mine over it" (`overwrite`) merges the draft's fields into what core holds now.
+ */
+async function updateUpstream(send: SaveUpstream, id: string, body: Record<string, unknown>, base: ResolvedView | undefined, overwrite: boolean): Promise<unknown> {
+  let against = base;
+  let sent = body;
+  if (overwrite) {
+    const current = await getUpstreamResolved(id);
+    sent = mergeIntents(storedIntent(against?.stored, UPSTREAM_LAYERS), body, storedIntent(current.stored, UPSTREAM_LAYERS), UPSTREAM_LAYERS);
+    against = current;
+  }
+  const check = async () => {
+    const now = await getUpstreamResolved(id);
+    if (!sameJson(storedIntent(now.stored, UPSTREAM_LAYERS), storedIntent(against?.stored, UPSTREAM_LAYERS))) throw new StaleEntity(now.effective);
+  };
+  return send({ id, body: sent, check });
+}
+
+/** The fields set here once a protocol is chosen: the port follows while it is still the one the previous protocol suggested. */
+function ownForProtocol(own: UpstreamValues["own"], shown: Shown, p: Protocol, inheritedPort: unknown): UpstreamValues["own"] {
+  const next: UpstreamValues["own"] = { ...own, protocol: p };
+  if (shown.port !== DEFAULT_PORT[shown.protocol]) return next;
+  if (textOf("port", inheritedPort) === DEFAULT_PORT[p]) Reflect.deleteProperty(next, "port");
+  else next.port = DEFAULT_PORT[p];
+  return next;
+}
+
+/** The Endpoint section's fields that apply to the protocol, for its tally. */
+function endpointFields(shown: Shown): Live[] {
+  const encrypted = !isPlainUpstream(shown);
+  return LIVE.filter((k) => k !== "block_page_ips" && k !== "trust_store" && (k !== "tls_host" || encrypted) && (k !== "path" || shown.protocol === "doh"));
+}
+
+/** A saved upstream's "Inherits from": the chain, what is set here, Change and Remove preset, and what a save does to the preset. */
+function UpstreamInherits({ v, view, source, presets, isSet, setPreset }: { v: UpstreamValues; view: ResolvedView; source: ResolvedView | undefined; presets: PresetInfo[] | undefined; isSet: (k: string) => boolean; setPreset: (p: PresetRef | null) => void }) {
+  const problem = source?.preset_problem;
+  return (
+    <InheritsPanel
+      view={source ?? view}
+      own="This upstream"
+      what="upstream"
+      setLabels={LIVE.filter((k) => isSet(k)).map((k) => LABELS[k] ?? k)}
+      preset={(l) => <PresetLink kind="upstream" title={l.title || l.id || ""} id={l.id ?? ""} />}
+      problem={
+        problem ? (
+          <p role="alert" className="text-small text-critical-foreground">
+            Core cannot apply the preset {v.preset?.id}: {problem}. Change its parameters or remove it.
+          </p>
+        ) : null
+      }
+    >
+      {presets && <PresetActions presets={presets} v={v} view={view} source={source} set={setPreset} isSet={isSet} />}
+      {!sameJson(v.preset, presetRefOf(view.stored)) && (
+        <span className="text-small text-muted-foreground" data-slot="preset-note">
+          {v.preset ? "Saving makes it inherit from this preset: every field not set here follows it." : "Saving removes the preset: where nothing is set here, Picket's defaults apply."}
+        </span>
+      )}
+    </InheritsPanel>
+  );
+}
+
+/** The block page addresses in effect when there are none, in words: set so here, the preset's, or the default. */
+function noBlockPage(isSet: boolean, fromPreset: boolean): string {
+  if (isSet) return "None: set here.";
+  return fromPreset ? "None: the preset says this resolver doesn't answer with a block page." : "None.";
+}
+
+/** Delete for a saved upstream: what uses it (its groups), followed to the edges. */
+function useUpstreamDelete(saved: UpstreamDef | undefined, onDeleted: () => void) {
   const groups = useEntities("upstream-groups");
+  const edges = useEdgeStatuses();
+  const remove = useDeleteEntity("upstreams");
+  const id = saved?.id ?? "";
+  const name = saved?.name || id;
+  return useDelete({
+    what: "upstream",
+    name,
+    consumers: consumersFrom([groups], () => upstreamUsers(id, groups.data ?? [])),
+    effect: "No query is sent to it any more.",
+    none: "No upstream group lists it, so nothing changes for any device.",
+    run: () => {
+      followConfigChange(UPSTREAMS_FOLLOW, `Upstream ${name} deleted`, edges);
+      return remove.mutateAsync(id).catch((e: unknown) => {
+        endFollow(UPSTREAMS_FOLLOW);
+        throw e;
+      });
+    },
+    onDeleted,
+  });
+}
+
+function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef; view?: ResolvedView; onSaved: (id: string) => void; onDeleted?: () => void }) {
   const presets = useUpstreamPresets();
   const edges = useEdgeStatuses();
   const save = useSaveEntity("upstreams");
-  const remove = useDeleteEntity("upstreams");
   const guard = usePageDraftGuard();
   const start = React.useMemo(() => (view ? valuesOf(view) : START), [view]);
   // What the draft inherits: core's view of the saved upstream, or of the draft while it names
@@ -295,34 +428,17 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
     validate: (v) => validate(v, source, !saved, presets.data),
     save: async (v, { overwrite, base }) => {
       const body = bodyOf(v, source);
-      const id = v.id;
-      const key = upstreamFollowKey(id);
+      const key = upstreamFollowKey(v.id);
       followConfigChange(key, saved ? "Upstream saved" : "Upstream created", edges);
       try {
-        let outcome;
-        if (!saved) outcome = await save.mutateAsync({ body });
-        else {
-          // Core's stored intent is what a save checks and "Save mine over it" merges (#12).
-          let against = base ?? view;
-          let send = body;
-          if (overwrite) {
-            const current = await getUpstreamResolved(id);
-            send = mergeIntents(storedIntent(against?.stored, UPSTREAM_LAYERS), body, storedIntent(current.stored, UPSTREAM_LAYERS), UPSTREAM_LAYERS);
-            against = current;
-          }
-          const check = async () => {
-            const now = await getUpstreamResolved(id);
-            if (!sameJson(storedIntent(now.stored, UPSTREAM_LAYERS), storedIntent(against?.stored, UPSTREAM_LAYERS))) throw new StaleEntity(now.effective);
-          };
-          outcome = await save.mutateAsync({ id, body: send, check });
-        }
+        const outcome = saved ? await updateUpstream(save.mutateAsync, v.id, body, base ?? view, overwrite) : await save.mutateAsync({ body });
         followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
       } catch (e) {
         endFollow(key);
         throw e;
       }
       guard.allowNext();
-      onSaved(id);
+      onSaved(v.id);
     },
   });
   const v = form.values;
@@ -334,51 +450,14 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
   const setText = (k: Live, x: string | string[]) => live.set(k, x);
   const prov = (k: Live) => live.prov(k, (x) => sayField(k, x));
   const fieldProps = (k: Live) => ({ live: true, provenance: prov(k), onReset: () => live.reset(k), ...form.field(k) });
-  const del = useDelete({
-    what: "upstream",
-    name: saved?.name || saved?.id || "",
-    consumers: consumersFrom([groups], () => upstreamUsers(saved?.id ?? "", groups.data ?? [])),
-    effect: "No query is sent to it any more.",
-    none: "No upstream group lists it, so nothing changes for any device.",
-    run: () => {
-      followConfigChange(UPSTREAMS_FOLLOW, `Upstream ${saved?.name || saved?.id} deleted`, edges);
-      return remove.mutateAsync(saved?.id ?? "").catch((e: unknown) => {
-        endFollow(UPSTREAMS_FOLLOW);
-        throw e;
-      });
-    },
-    onDeleted: () => {
-      guard.allowNext();
-      onDeleted?.();
-    },
+  const del = useUpstreamDelete(saved, () => {
+    guard.allowNext();
+    onDeleted?.();
   });
   const presetName = presetOfView(source);
-  const setLabels = LIVE.filter((k) => live.isSet(k)).map((k) => LABELS[k] ?? k);
   return (
     <>
-      {saved && view && (
-        <InheritsPanel
-          view={source ?? view}
-          own="This upstream"
-          what="upstream"
-          setLabels={setLabels}
-          preset={(l) => <PresetLink kind="upstream" title={l.title || l.id || ""} id={l.id ?? ""} />}
-          problem={
-            source?.preset_problem ? (
-              <p role="alert" className="text-small text-critical-foreground">
-                Core cannot apply the preset {v.preset?.id}: {source.preset_problem}. Change its parameters or remove it.
-              </p>
-            ) : null
-          }
-        >
-          {presets.data && <PresetActions presets={presets.data} v={v} view={view} source={source} set={(p) => form.set("preset", p)} isSet={(k) => live.isSet(k as Live)} />}
-          {!sameJson(v.preset, presetRefOf(view.stored)) && (
-            <span className="text-small text-muted-foreground" data-slot="preset-note">
-              {v.preset ? "Saving makes it inherit from this preset: every field not set here follows it." : "Saving removes the preset: where nothing is set here, Picket's defaults apply."}
-            </span>
-          )}
-        </InheritsPanel>
-      )}
+      {saved && view && <UpstreamInherits v={v} view={view} source={source} presets={presets.data} isSet={(k) => live.isSet(k as Live)} setPreset={(p) => form.set("preset", p)} />}
       <FormShell form={form} label={saved ? "Edit upstream" : "New upstream"} labels={LABELS} saveLabel={saved ? "Save upstream" : "Create upstream"} guard={guard} actions={saved && del.button}>
         {!saved && presets.data && <StartFrom presets={presets.data} value={v.preset} onChange={(p) => form.set("preset", p)} error={form.field("preset")} />}
         <FormSection title="Basics">
@@ -389,7 +468,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
         </FormSection>
         <FormSection
           title="Endpoint"
-          tally={live.tally(LIVE.filter((k) => k !== "block_page_ips" && k !== "trust_store" && (k !== "tls_host" || encrypted) && (k !== "path" || shown.protocol === "doh")))}
+          tally={live.tally(endpointFields(shown))}
           description={
             presetName ? (
               <>
@@ -405,16 +484,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
             help="How edges reach this resolver. A group holds either encrypted or plain upstreams, never both."
             options={options(UPSTREAM_PROTOCOL).map((o) => ({ value: o.value as Protocol, label: o.label, help: o.help }))}
             value={shown.protocol}
-            onChange={(p) => {
-              // The port follows the protocol while it is still the one the previous protocol suggested.
-              if (shown.port === DEFAULT_PORT[shown.protocol]) {
-                const next = DEFAULT_PORT[p];
-                const own = { ...v.own, protocol: p };
-                if (textOf("port", live.inherited("port")) === next) Reflect.deleteProperty(own, "port");
-                else own.port = next;
-                form.set("own", own);
-              } else setText("protocol", p);
-            }}
+            onChange={(p) => form.set("own", ownForProtocol(v.own, shown, p, live.inherited("port")))}
             field={form.field("protocol")}
             live={liveState(true, prov("protocol"))}
             className={liveClass(liveState(true, prov("protocol")))}
@@ -461,15 +531,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
             {...fieldProps("block_page_ips")}
             label="Block page addresses"
             help="Addresses this resolver answers with when it blocks a name; the cross-check treats an answer holding one like a sinkhole answer."
-            effective={
-              shown.block_page_ips.length === 0
-                ? live.isSet("block_page_ips")
-                  ? "None: set here."
-                  : live.origin("block_page_ips").source === "preset"
-                    ? "None: the preset says this resolver doesn't answer with a block page."
-                    : "None."
-                : undefined
-            }
+            effective={shown.block_page_ips.length === 0 ? noBlockPage(live.isSet("block_page_ips"), live.origin("block_page_ips").source === "preset") : undefined}
           >
             {(control) => <AddressListInput {...control} value={shown.block_page_ips} onChange={(x) => setText("block_page_ips", x)} placeholder="Add an address, such as 146.112.61.104" />}
           </SettingField>

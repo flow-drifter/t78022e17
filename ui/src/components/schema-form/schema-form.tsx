@@ -96,7 +96,7 @@ export interface SecretControlProps {
 export const SecretControlContext = React.createContext<((p: SecretControlProps) => React.ReactNode) | null>(null);
 
 /** A value of a map whose values take secrets: the map's label and description, and the value's key. */
-const SecretScope = React.createContext<{ field: string; description?: string; key: string } | null>(null);
+const SecretScope = React.createContext<SecretScopeValue | null>(null);
 
 const takesSecret = (s: SchemaObject | undefined) => /\$\{secret/.test(s?.description ?? "");
 
@@ -568,6 +568,37 @@ function EnumControl({ c, id, value, onChange, disabled, error }: ControlProps) 
   );
 }
 
+type SecretScopeValue = { field: string; description?: string; key: string };
+
+/** How a text field takes a stored secret, if it does: a map's value by its key (a header), another field by its description. */
+function secretKindOf(scope: SecretScopeValue | null, s: SchemaObject): SecretKind | null {
+  if (scope) return headerSecretKind(scope.key, scope.description);
+  return takesSecret(s) ? fieldSecretKind(s.description) : null;
+}
+
+/** Why a header's value is always a stored secret: it carries a credential, or the module sends no other header in clear. */
+function headerNote(scope: SecretScopeValue | null, kind: SecretKind): string | undefined {
+  if (!scope || kind !== "secret") return undefined;
+  const key = displayValue(scope.key);
+  if ((CREDENTIAL_HEADERS as readonly string[]).includes(scope.key.trim().toLowerCase())) return `${key} carries a credential, so its value is always a stored secret.`;
+  return `This module sends ${key} only with a stored secret as its value.`;
+}
+
+/** A text field's placeholder: the page's, "Not set" for a nullable one without a default, its first example, or a duration's form. */
+function placeholderOf(c: Classified, given: string | undefined): string | undefined {
+  const s = c.schema;
+  if (given !== undefined) return given;
+  if (c.nullable && s.default === undefined) return "Not set";
+  if (s.examples?.[0] !== undefined) return scalarText(s.examples[0]);
+  return s.__ref === "#/components/schemas/Duration" ? "e.g. 30s, 5m, 24h, 7d" : undefined;
+}
+
+/** What an emptied text field stores: null where null is allowed, nothing where it was not given, else the empty text. */
+function emptied(c: Classified, value: unknown): string | null | undefined {
+  if (c.nullable) return null;
+  return value === undefined || value === null ? undefined : "";
+}
+
 function StringControl({ c, id, name, label, path, value, onChange, required, disabled, error }: ControlProps) {
   const s = c.schema;
   const { placeholders } = useCtx();
@@ -575,23 +606,14 @@ function StringControl({ c, id, name, label, path, value, onChange, required, di
   const secretControl = React.useContext(SecretControlContext);
   const mapValue = React.useContext(SecretScope);
   const str = scalarText(value);
-  const set = (v: string) => onChange(v === "" && (c.nullable || value === undefined || value === null) ? (c.nullable ? null : undefined) : v);
-  const placeholder =
-    given ??
-    (c.nullable && s.default === undefined
-      ? "Not set"
-      : s.examples?.[0] !== undefined
-        ? scalarText(s.examples[0])
-        : s.__ref === "#/components/schemas/Duration"
-          ? "e.g. 30s, 5m, 24h, 7d"
-          : undefined);
-  const kind = mapValue ? headerSecretKind(mapValue.key, mapValue.description) : takesSecret(s) ? fieldSecretKind(s.description) : null;
+  const set = (v: string) => onChange(v === "" ? emptied(c, value) : v);
+  const placeholder = placeholderOf(c, given);
+  const kind = secretKindOf(mapValue, s);
   if (secretControl && kind) {
-    const named = label || (mapValue ? `${mapValue.field}: ${displayValue(mapValue.key)}` : humanize(name));
-    const credential = mapValue && kind === "secret" ? (CREDENTIAL_HEADERS as readonly string[]).includes(mapValue.key.trim().toLowerCase()) : false;
+    const scoped = mapValue ? `${mapValue.field}: ${displayValue(mapValue.key)}` : humanize(name);
     return secretControl({
       id,
-      label: named,
+      label: label || scoped,
       value: str,
       onChange: (v) => set(v ?? ""),
       kind,
@@ -601,7 +623,7 @@ function StringControl({ c, id, name, label, path, value, onChange, required, di
       describedBy: error ? `${id}-error` : undefined,
       placeholder,
       maxLength: s.maxLength,
-      note: mapValue && kind === "secret" ? (credential ? `${displayValue(mapValue.key)} carries a credential, so its value is always a stored secret.` : `This module sends ${displayValue(mapValue.key)} only with a stored secret as its value.`) : undefined,
+      note: headerNote(mapValue, kind),
     });
   }
   if (isMultiline(name, s)) {

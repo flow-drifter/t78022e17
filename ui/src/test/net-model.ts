@@ -38,32 +38,38 @@ function profileOf(p: unknown): Built<string> {
   return { ok: s.toLowerCase() };
 }
 
+/** A service's TLS name and DoH path over DoT or DoH (`presets::build_upstream`); NextDNS's carry the profile. */
+const ENDPOINTS: Record<string, (t: string, prof: string | null) => [string, string | null]> = {
+  cloudflare: (t) => (t === "dot" ? ["one.one.one.one", null] : ["cloudflare-dns.com", "/dns-query"]),
+  nextdns: (t, prof) => (t === "dot" ? [`${prof}.dns.nextdns.io`, null] : ["dns.nextdns.io", `/${prof}`]),
+  quad9: (t) => ["dns.quad9.net", t === "doh" ? "/dns-query" : null],
+};
+
+/** The NextDNS profile a preset's parameters name (required for NextDNS, none for the others). */
+function presetProfile(id: string, params: Rec): Built<string | null> {
+  if (id !== "nextdns") return { ok: null };
+  if (params.profile === undefined) return { error: "invalid preset parameters: missing field `profile`" };
+  return profileOf(params.profile);
+}
+
 /** An upstream preset built (`presets::build_upstream`): its layer and the name an owned member takes. */
 export function buildUpstream(id: string, params: unknown): Built<{ title: string; name: string; layer: Rec }> {
   const service = SERVICES[id];
   if (!service) return { error: `there is no upstream preset "${id}"` };
   const p = paramsOf(params, id === "nextdns" ? ["profile", "transport", "address"] : ["transport", "address"]);
   if ("error" in p) return p;
-  let prof: string | null = null;
-  if (id === "nextdns") {
-    if (p.ok.profile === undefined) return { error: "invalid preset parameters: missing field `profile`" };
-    const r = profileOf(p.ok.profile);
-    if ("error" in r) return r;
-    prof = r.ok;
-  }
+  const prof = presetProfile(id, p.ok);
+  if ("error" in prof) return prof;
   const t = (p.ok.transport as string | undefined) ?? "dot";
   const slot = (p.ok.address as string | undefined) ?? "v4a";
   const ip = service.addrs[SLOTS.indexOf(slot as never)]!;
-  let tls: string;
-  let path: string | null;
-  if (id === "cloudflare") [tls, path] = t === "dot" ? ["one.one.one.one", null] : ["cloudflare-dns.com", "/dns-query"];
-  else if (id === "nextdns") [tls, path] = t === "dot" ? [`${prof}.dns.nextdns.io`, null] : ["dns.nextdns.io", `/${prof}`];
-  else [tls, path] = ["dns.quad9.net", t === "doh" ? "/dns-query" : null];
+  const [tls, path] = (ENDPOINTS[id] ?? ENDPOINTS.quad9!)(t, prof.ok);
+  const dot = t === "dot";
   return {
     ok: {
       title: service.title,
-      name: `${service.title} ${t === "dot" ? "DoT" : "DoH"} ${ip}`,
-      layer: { protocol: t, ip, port: t === "dot" ? 853 : 443, tls_host: tls, path, operator: id, block_page_ips: [] },
+      name: `${service.title} ${dot ? "DoT" : "DoH"} ${ip}`,
+      layer: { protocol: t, ip, port: dot ? 853 : 443, tls_host: tls, path, operator: id, block_page_ips: [] },
     },
   };
 }

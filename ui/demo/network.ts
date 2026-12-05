@@ -121,29 +121,47 @@ function network(s: DemoState): Network {
   return n;
 }
 
+/** Core's refusal of a line outside a certificate block: null for a blank line or the start of a CERTIFICATE block. */
+function outsideRefusal(line: string): string | null {
+  if (line === "") return null;
+  const label = /^-----BEGIN (.*)-----$/.exec(line)?.[1];
+  if (label === "CERTIFICATE") return null;
+  return label ? `a ${label} block; a trust store holds CERTIFICATE blocks only (never a key)` : "text outside a certificate block";
+}
+
+const certificateBlock = (lines: string[]) => `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n-----END CERTIFICATE-----\n`;
+
+/** The CERTIFICATE blocks of PEM text, as core splits them; core's refusal for anything else. */
+function pemBlocks(pem: string): { blocks: string[] } | { refusal: string } {
+  const blocks: string[] = [];
+  let open: string[] | null = null;
+  for (const raw of pem.split("\n")) {
+    const line = raw.trim();
+    if (open !== null) {
+      if (line === "-----END CERTIFICATE-----") {
+        blocks.push(certificateBlock(open));
+        open = null;
+      } else open.push(line);
+      continue;
+    }
+    const refusal = outsideRefusal(line);
+    if (refusal) return { refusal };
+    if (line !== "") open = [];
+  }
+  if (open !== null || blocks.length === 0) return { refusal: "no complete certificate" };
+  return { blocks };
+}
+
 /**
  * A trust store's certificates as core reads them (config/trust.rs): CERTIFICATE blocks only,
  * each one X.509; null with core's refusal otherwise. The demo parses with Node's own reader.
  */
 function readCertificates(pem: string): { certificates: Rec[] } | { refusal: string } {
-  const blocks: string[] = [];
-  let open: string[] | null = null;
-  for (const raw of pem.split("\n")) {
-    const line = raw.trim();
-    if (open === null) {
-      if (line === "") continue;
-      const label = /^-----BEGIN (.*)-----$/.exec(line)?.[1];
-      if (label !== "CERTIFICATE") return { refusal: label ? `a ${label} block; a trust store holds CERTIFICATE blocks only (never a key)` : "text outside a certificate block" };
-      open = [];
-    } else if (line === "-----END CERTIFICATE-----") {
-      blocks.push(`-----BEGIN CERTIFICATE-----\n${open.join("\n")}\n-----END CERTIFICATE-----\n`);
-      open = null;
-    } else open.push(line);
-  }
-  if (open !== null || blocks.length === 0) return { refusal: "no complete certificate" };
+  const read = pemBlocks(pem);
+  if ("refusal" in read) return read;
   try {
     return {
-      certificates: blocks.map((b) => {
+      certificates: read.blocks.map((b) => {
         const c = new X509Certificate(b);
         return { subject: c.subject.replace(/\n/g, ", "), issuer: c.issuer.replace(/\n/g, ", "), not_before: new Date(c.validFrom).toISOString(), not_after: new Date(c.validTo).toISOString(), ca: c.ca };
       }),

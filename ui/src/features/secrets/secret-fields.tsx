@@ -32,7 +32,16 @@ export function useSecretUses(): Map<string, number> | null {
   }, [feeds.data, lookups.data, proxies.data]);
 }
 
-const usesWords = (n: number) => (n === 0 ? "Not used yet" : n === 1 ? "Used in 1 place" : `Used in ${n} places`);
+function usesWords(n: number): string {
+  if (n === 0) return "Not used yet";
+  return n === 1 ? "Used in 1 place" : `Used in ${n} places`;
+}
+
+/** What is wrong with a new secret's name: core's rule, or a name already stored. */
+function nameProblem(name: string, taken: Set<string>): string | null {
+  if (!SECRET_NAME.test(name)) return "Use 1 to 64 lower-case letters, digits, hyphens or underscores.";
+  return taken.has(name) ? "A secret of this name is stored: choose it from the list instead." : null;
+}
 
 /** A dialog on a wide screen, a sheet the screen's full height on a narrow one, its list taking the room left. */
 const SHEET =
@@ -123,7 +132,7 @@ function NewSecretForm({ taken, suggest, onCancel, onStored }: { taken: Set<stri
   const [busy, setBusy] = React.useState(false);
   const [failed, setFailed] = React.useState<string | null>(null);
   const problems = {
-    name: !SECRET_NAME.test(name) ? "Use 1 to 64 lower-case letters, digits, hyphens or underscores." : taken.has(name) ? "A secret of this name is stored: choose it from the list instead." : null,
+    name: nameProblem(name, taken),
     value: value === "" ? "Enter the value." : null,
   };
   const store = async (e: React.SubmitEvent) => {

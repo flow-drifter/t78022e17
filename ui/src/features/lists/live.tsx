@@ -263,6 +263,31 @@ function ChangeList({ changes, empty }: { changes: ReturnType<typeof changesOf>;
   );
 }
 
+/** Whether core's view of the draft is read and applies its preset. */
+const previewed = (draft: ResolvedView | undefined): draft is ResolvedView => !!draft && !draft.preset_problem;
+
+/**
+ * What a preset choice changes, once core has previewed it: the parameters' problem, core's
+ * refusal, the preview being read, or `children` (the changes).
+ */
+function DraftPreview({ problem, error, draft, children }: { problem: string | null; error: unknown; draft: ResolvedView | undefined; children: React.ReactNode }) {
+  if (problem) return <p className="text-small text-muted-foreground">{problem}</p>;
+  if (error)
+    return (
+      <p role="alert" className="text-small text-critical-foreground">
+        Core could not preview it: {errorMessage(error)}
+      </p>
+    );
+  if (!draft) return <output className="text-small text-muted-foreground">Asking core what it gives…</output>;
+  if (draft.preset_problem)
+    return (
+      <p role="alert" className="text-small text-critical-foreground">
+        Core cannot apply it: {draft.preset_problem}
+      </p>
+    );
+  return <>{children}</>;
+}
+
 /**
  * Change preset… (#12): one of the presets with its parameters, previewed through core's draft
  * endpoint before anything is saved: which inherited values change, and what `extra` says about
@@ -323,30 +348,16 @@ export function ChangePresetDialog({
         {info && <PresetParams schema={info.params_schema} value={choice.params} onChange={(params) => setChoice({ id: choice.id, params })} idPrefix="change-preset" />}
         <section aria-label="What changes" className="space-y-1.5 rounded-md border bg-muted/30 p-3">
           <h3 className="text-body font-medium">What changes</h3>
-          {problem ? (
-            <p className="text-small text-muted-foreground">{problem}</p>
-          ) : draft.error ? (
-            <p role="alert" className="text-small text-critical-foreground">
-              Core could not preview it: {errorMessage(draft.error)}
-            </p>
-          ) : !view2 ? (
-            <output className="text-small text-muted-foreground">Asking core what it gives…</output>
-          ) : view2.preset_problem ? (
-            <p role="alert" className="text-small text-critical-foreground">
-              Core cannot apply it: {view2.preset_problem}
-            </p>
-          ) : (
-            <>
-              <ChangeList changes={changes} empty={same ? "This is the preset it has now." : "No inherited value changes."} />
-              {extra?.(view2, choice)}
-            </>
-          )}
+          <DraftPreview problem={problem} error={draft.error} draft={view2}>
+            <ChangeList changes={changes} empty={same ? "This is the preset it has now." : "No inherited value changes."} />
+            {view2 && extra?.(view2, choice)}
+          </DraftPreview>
         </section>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="button" disabled={same || problem !== null || !view2 || !!view2.preset_problem} onClick={() => onApply(choice)}>
+          <Button type="button" disabled={same || problem !== null || !previewed(view2)} onClick={() => onApply(choice)}>
             {applyLabel}
           </Button>
         </DialogFooter>
