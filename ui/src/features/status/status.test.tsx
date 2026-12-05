@@ -130,7 +130,7 @@ describe("Status: now", () => {
     expect(await panel("Now")).toHaveTextContent("Cross-check: Off");
     view.unmount();
     mockApi([
-      { method: "GET", path: "/settings", body: { ...SETTINGS, settings: { ...SETTINGS.settings, crosscheck: { ...SETTINGS.settings.crosscheck, enabled: true, resolver: { kind: "dot", addr: "9.9.9.9:853", name: "dns.quad9.net" } } } } },
+      { method: "GET", path: "/settings", body: { ...SETTINGS, settings: { ...SETTINGS.settings, crosscheck: { ...SETTINGS.settings.crosscheck, enabled: true, group: "quad9" } } } },
       { method: "GET", path: "/dnssec/queue", body: { depth: 3, crosscheck_depth: 12 } },
     ]);
     renderApp("/system");

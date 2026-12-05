@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { PlusIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
+import type { Consumer } from "@/components/patterns/impact";
 import { Empty, Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { QueryView } from "@/components/patterns/states";
 import { StatusText } from "@/components/patterns/status";
@@ -11,9 +12,20 @@ import type { ForwardZoneDef, ProfileDef, UpstreamDef, UpstreamGroupDef } from "
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, ZONE_FALLBACK, label } from "@/lib/terms";
 import { ConfigRollout } from "@/features/rollout/rollout";
 import { joinBind } from "@/features/network/addresses";
-import { groupTransport, upstreamUsers, zoneUsers } from "@/features/network/references";
+import { groupTransport, groupUsers, upstreamUsers, zoneUsers, type GroupNamers } from "@/features/network/references";
+import { presetRefOf } from "@/features/lists/inherit";
+import type { PresetInfo } from "@/features/lists/live";
+import { PresetLink } from "@/features/presets/preset-link";
+import { useGroupPresets, useUpstreamPresets } from "./data";
 import { TRANSPORT_WORD } from "./group-page";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
+
+/** An object's preset as a link to the Presets page, by its title from core's list (its id while that is read). */
+function PresetOf({ kind, def, presets }: { kind: "group" | "upstream"; def: { preset?: unknown }; presets: PresetInfo[] | undefined }) {
+  const ref = presetRefOf(def);
+  if (!ref) return null;
+  return <PresetLink kind={kind} id={ref.id} title={presets?.find((p) => p.id === ref.id)?.title ?? ref.id} badge />;
+}
 
 /** How many of a row's related objects are named before "and N more". */
 const SHOWN = 5;
@@ -33,8 +45,8 @@ function More({ n }: { n: number }) {
 }
 
 /** "Used by" as words: the profiles and zones by name, or that nothing uses it (a state, not a blank). */
-function Users({ profiles, zones, none }: { profiles: ProfileDef[]; zones?: ForwardZoneDef[]; none: string }) {
-  const n = profiles.length + (zones?.length ?? 0);
+function Users({ profiles, zones, others = [], none }: { profiles: ProfileDef[]; zones?: ForwardZoneDef[]; /** Core's resolver, the cross-check, lookup providers (#11). */ others?: Consumer[]; none: string }) {
+  const n = profiles.length + (zones?.length ?? 0) + others.length;
   if (n === 0) return <StatusText tone="neutral">{none}</StatusText>;
   const items = [
     ...profiles.map((p) => (
@@ -45,6 +57,12 @@ function Users({ profiles, zones, none }: { profiles: ProfileDef[]; zones?: Forw
     ...(zones ?? []).map((z) => (
       <Link key={`z:${z.id}`} to="/forward-zones/$zoneId" params={{ zoneId: z.id ?? "" }} className="hover:underline">
         zone <SafeText mono>{z.zone || z.id}</SafeText>
+      </Link>
+    )),
+    ...others.map((c) => (
+      <Link key={`o:${c.kind}:${c.label}`} to={c.to} params={c.params as never} search={c.search as never} className="hover:underline">
+        {c.kind === "Lookup provider" ? "lookup provider " : ""}
+        <SafeText>{c.kind === "Setting" ? c.label.toLowerCase() : c.label}</SafeText>
       </Link>
     )),
   ];
@@ -61,7 +79,7 @@ function Users({ profiles, zones, none }: { profiles: ProfileDef[]; zones?: Forw
   );
 }
 
-function Groups({ groups, upstreams, profiles, zones, known }: { groups: UpstreamGroupDef[]; upstreams: UpstreamDef[]; profiles: ProfileDef[]; zones: ForwardZoneDef[]; known: boolean }) {
+function Groups({ groups, upstreams, profiles, zones, namers, known, presets }: { groups: UpstreamGroupDef[]; upstreams: UpstreamDef[]; profiles: ProfileDef[]; zones: ForwardZoneDef[]; namers: GroupNamers; known: boolean; presets: PresetInfo[] | undefined }) {
   const by = new Map(upstreams.map((u) => [u.id ?? "", u]));
   const columns: Column<UpstreamGroupDef>[] = [
     {
@@ -70,9 +88,12 @@ function Groups({ groups, upstreams, profiles, zones, known }: { groups: Upstrea
       priority: "primary",
       sort: (a, b) => (a.name || a.id || "").localeCompare(b.name || b.id || ""),
       cell: (g) => (
-        <Link to="/upstream-groups/$groupId" params={{ groupId: g.id ?? "" }} className="font-medium hover:underline">
-          <SafeText>{g.name || g.id}</SafeText>
-        </Link>
+        <span className="flex flex-col items-start gap-1">
+          <Link to="/upstream-groups/$groupId" params={{ groupId: g.id ?? "" }} className="font-medium hover:underline">
+            <SafeText>{g.name || g.id}</SafeText>
+          </Link>
+          <PresetOf kind="group" def={g} presets={presets} />
+        </span>
       ),
     },
     {
@@ -115,7 +136,7 @@ function Groups({ groups, upstreams, profiles, zones, known }: { groups: Upstrea
       from: "md",
       cell: (g) =>
         known ? (
-          <Users profiles={profiles.filter((p) => p.upstream_group === g.id)} zones={zones.filter((z) => z.group === g.id)} none="Not used: no query goes through it" />
+          <Users profiles={profiles.filter((p) => p.upstream_group === g.id)} zones={zones.filter((z) => z.group === g.id)} others={groupUsers(g.id ?? "", [], [], namers)} none="Not used: no query goes through it" />
         ) : (
           <span className="text-small text-muted-foreground">Not known yet</span>
         ),
@@ -138,7 +159,15 @@ function Groups({ groups, upstreams, profiles, zones, known }: { groups: Upstrea
   );
 }
 
-function Upstreams({ upstreams, groups }: { upstreams: UpstreamDef[]; groups: UpstreamGroupDef[] }) {
+/** A group's name by its id. */
+const groupName = (groups: UpstreamGroupDef[], id: string) => groups.find((g) => g.id === id)?.name || id;
+
+/**
+ * The upstreams: the admin's own first, then each group's members (built from its preset, read-only),
+ * badged with their group. The rows say which groups ask each one, as before.
+ */
+function Upstreams({ upstreams, groups, presets }: { upstreams: UpstreamDef[]; groups: UpstreamGroupDef[]; presets: PresetInfo[] | undefined }) {
+  const rows = [...upstreams.filter((u) => !u.owner), ...upstreams.filter((u) => u.owner)];
   const columns: Column<UpstreamDef>[] = [
     {
       id: "upstream",
@@ -146,9 +175,18 @@ function Upstreams({ upstreams, groups }: { upstreams: UpstreamDef[]; groups: Up
       priority: "primary",
       sort: (a, b) => (a.name || a.id || "").localeCompare(b.name || b.id || ""),
       cell: (u) => (
-        <Link to="/upstreams/$upstreamId" params={{ upstreamId: u.id ?? "" }} className="font-medium hover:underline">
-          <SafeText>{u.name || u.id}</SafeText>
-        </Link>
+        <span className="flex flex-col items-start gap-1">
+          <Link to="/upstreams/$upstreamId" params={{ upstreamId: u.id ?? "" }} className="font-medium hover:underline">
+            <SafeText>{u.name || u.id}</SafeText>
+          </Link>
+          {u.owner ? (
+            <Link to="/upstream-groups/$groupId" params={{ groupId: u.owner }} className="inline-flex items-center gap-1 rounded-md border bg-muted px-1.5 py-0.5 text-caption hover:bg-accent" data-slot="owned-badge">
+              <span>From group</span> <SafeText>{groupName(groups, u.owner)}</SafeText>
+            </Link>
+          ) : (
+            <PresetOf kind="upstream" def={u} presets={presets} />
+          )}
+        </span>
       ),
     },
     {
@@ -182,7 +220,7 @@ function Upstreams({ upstreams, groups }: { upstreams: UpstreamDef[]; groups: Up
     <CollectionTable
       label="Upstreams"
       columns={columns}
-      rows={upstreams}
+      rows={rows}
       rowKey={(u) => u.id ?? ""}
       rowLabel={(u) => u.name || u.id || ""}
       empty={
@@ -254,8 +292,13 @@ export function UpstreamsPage() {
   const zones = useEntities("forward-zones");
   const profiles = useEntities("profiles");
   const settings = useSettings();
+  const lookupProviders = useEntities("lookup-providers");
+  const groupPresets = useGroupPresets();
+  const upstreamPresets = useUpstreamPresets();
   const resolver = settings.data?.settings.resolver;
-  const known = profiles.data !== undefined && zones.data !== undefined;
+  const namers: GroupNamers = { settings: settings.data?.settings, lookupProviders: lookupProviders.data };
+  // What uses a group is known once every list that can name one is read: never "Not used" before.
+  const known = profiles.data !== undefined && zones.data !== undefined && settings.data !== undefined && lookupProviders.data !== undefined;
   return (
     <div className="space-y-4">
       <PageHeader
@@ -263,14 +306,25 @@ export function UpstreamsPage() {
         description="An upstream is one resolver the edges ask, reached by IP address. A profile gets its answers through an upstream group; a forward zone sends the names of one DNS zone to a group of its own."
       />
       <ConfigRollout followKey={UPSTREAMS_FOLLOW} title="The change's way to the edges" />
-      <Panel title="Upstream groups" description="What a profile resolves through. A group's upstreams are all encrypted or all plain." actions={<New to="/new/upstream-group">New upstream group</New>}>
+      <Panel
+        title="Upstream groups"
+        description="What a profile resolves through. A group's upstreams are all encrypted or all plain. A group may start from a preset, which gives it members and follows the service's changes."
+        actions={
+          <>
+            <Button asChild variant="ghost" size="sm">
+              <Link to="/presets">Presets</Link>
+            </Button>
+            <New to="/new/upstream-group">New upstream group</New>
+          </>
+        }
+      >
         <QueryView query={groups} what="Upstream groups" rows={3}>
-          {(list) => <Groups groups={list} upstreams={upstreams.data ?? []} profiles={profiles.data ?? []} zones={zones.data ?? []} known={known} />}
+          {(list) => <Groups groups={list} upstreams={upstreams.data ?? []} profiles={profiles.data ?? []} zones={zones.data ?? []} namers={namers} known={known} presets={groupPresets.data} />}
         </QueryView>
       </Panel>
-      <Panel title="Upstreams" description="Single resolvers. One answers queries only through the groups that list it." actions={<New to="/new/upstream">New upstream</New>}>
+      <Panel title="Upstreams" description="Single resolvers. One answers queries only through the groups that list it. A group's members, built from its preset, are listed after your own." actions={<New to="/new/upstream">New upstream</New>}>
         <QueryView query={upstreams} what="Upstreams" rows={4}>
-          {(list) => <Upstreams upstreams={list} groups={groups.data ?? []} />}
+          {(list) => <Upstreams upstreams={list} groups={groups.data ?? []} presets={upstreamPresets.data} />}
         </QueryView>
       </Panel>
       <Panel
@@ -289,7 +343,13 @@ export function UpstreamsPage() {
         ) : resolver === "system" ? (
           <>Core&apos;s own lookups (feed and provider host names) use the system resolver of core&apos;s host, not these.</>
         ) : (
-          <>Core&apos;s own lookups (feed and provider host names) use the resolver set for core, not these.</>
+          <>
+            Core&apos;s own lookups (feed and provider host names) go through the upstream group{" "}
+            <Link to="/upstream-groups/$groupId" params={{ groupId: resolver.group }} className="underline underline-offset-2">
+              <SafeText>{resolver.group}</SafeText>
+            </Link>
+            .
+          </>
         )}{" "}
         <Link to="/settings" className="underline underline-offset-2">
           Core&apos;s resolver is in Settings

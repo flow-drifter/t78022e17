@@ -1,5 +1,11 @@
 //! Outbound routes for HTTPS provider requests. HTTP and HTTPS proxies receive CONNECT
 //! with the destination authority. Destination TLS is established inside the tunnel.
+//!
+//! An HTTPS proxy's own certificate is checked against the proxy's trust store (or the public
+//! roots), never the provider's: [`HttpRoute::https_proxy`] gives the client the proxy's TLS
+//! identity and certificates, so it checks that one name against them and every destination
+//! against its own roots (decision record 0220). A destination with the proxy's own name is
+//! refused ([`HttpRoute::validate_http_destination`]), so the two never meet.
 
 use std::{fmt, net::SocketAddr, sync::Arc};
 
@@ -20,6 +26,9 @@ pub struct ConnectProxy {
     endpoint: Url,
     address: SocketAddr,
     authorization: Option<HeaderValue>,
+    /// An HTTPS proxy's trust store (PEM): the only roots for the proxy's own certificate.
+    /// `None`: the public roots.
+    trust_store: Option<String>,
 }
 
 impl fmt::Debug for HttpRoute {
@@ -90,12 +99,55 @@ impl HttpRoute {
             endpoint,
             address,
             authorization,
+            trust_store: None,
         }))
+    }
+
+    /// The certificates (PEM) that alone vouch for an HTTPS proxy's own certificate; `None` for
+    /// the public roots. Only an HTTPS proxy has a certificate to check.
+    pub fn with_proxy_trust_store(self, trust_store: Option<String>) -> Result<Self> {
+        match (self, trust_store) {
+            // `None` selects the public roots: it clears a store set before.
+            (Self::Connect(mut proxy), None) => {
+                proxy.trust_store = None;
+                Ok(Self::Connect(proxy))
+            }
+            (route, None) => Ok(route),
+            (Self::Connect(mut proxy), Some(pem)) if proxy.endpoint.scheme() == "https" => {
+                proxy.trust_store = Some(pem);
+                Ok(Self::Connect(proxy))
+            }
+            _ => anyhow::bail!("only an HTTPS proxy takes a trust store"),
+        }
+    }
+
+    /// An HTTPS proxy's TLS identity (its TLS server name, else its address) and the
+    /// certificates that alone vouch for it (`None`: the public roots). `None` for a route
+    /// without a TLS hop of its own.
+    pub fn https_proxy(&self) -> Option<(rustls_pki_types::ServerName<'static>, Option<&str>)> {
+        let Self::Connect(proxy) = self else { return None };
+        if proxy.endpoint.scheme() != "https" {
+            return None;
+        }
+        let name = match proxy.endpoint.domain() {
+            Some(domain) => rustls_pki_types::ServerName::try_from(domain.to_owned()).ok()?,
+            None => rustls_pki_types::ServerName::IpAddress(proxy.address.ip().into()),
+        };
+        Some((name, proxy.trust_store.as_deref()))
     }
 
     pub fn validate_http_destination(&self, url: &Url) -> Result<()> {
         if let Self::Socks5(route) = self {
             route.validate_http_destination(url)?;
+        }
+        // The proxy's own name is checked against the proxy's trust store: a destination of
+        // that name would be too.
+        if let Some((proxy, _)) = self.https_proxy()
+            && url.host().is_some_and(|host| same_host(&proxy, &host))
+        {
+            anyhow::bail!(
+                "the destination has the HTTPS proxy's own name; reach it directly or through another route"
+            );
         }
         Ok(())
     }
@@ -118,9 +170,89 @@ impl HttpRoute {
     }
 }
 
+/// Whether a URL's host is the same TLS identity as `name` (DNS names without case or a
+/// trailing dot; addresses as addresses).
+pub fn same_host(name: &rustls_pki_types::ServerName<'_>, host: &url::Host<&str>) -> bool {
+    use rustls_pki_types::ServerName;
+    let dns = |s: &str| s.trim_end_matches('.').to_ascii_lowercase();
+    match (name, host) {
+        (ServerName::DnsName(n), url::Host::Domain(d)) => dns(n.as_ref()) == dns(d),
+        (ServerName::IpAddress(ip), url::Host::Ipv4(a)) => {
+            std::net::IpAddr::from(*ip) == std::net::IpAddr::V4(*a)
+        }
+        (ServerName::IpAddress(ip), url::Host::Ipv6(a)) => {
+            std::net::IpAddr::from(*ip) == std::net::IpAddr::V6(*a)
+        }
+        _ => false,
+    }
+}
+
+/// Whether two TLS identities are the same (DNS names without case or a trailing dot).
+pub fn same_name(a: &rustls_pki_types::ServerName<'_>, b: &rustls_pki_types::ServerName<'_>) -> bool {
+    use rustls_pki_types::ServerName;
+    match (a, b) {
+        (ServerName::DnsName(x), ServerName::DnsName(y)) => x
+            .as_ref()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(y.as_ref().trim_end_matches('.')),
+        (ServerName::IpAddress(x), ServerName::IpAddress(y)) => x == y,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_https_proxy_has_a_tls_identity_and_takes_a_trust_store() {
+        let addr: SocketAddr = "192.0.2.10:8443".parse().unwrap();
+        let named = HttpRoute::connect_proxy(addr, true, Some("relay.example"), None).unwrap();
+        let (name, store) = named.https_proxy().unwrap();
+        assert!(same_name(
+            &name,
+            &rustls_pki_types::ServerName::try_from("RELAY.example.").unwrap()
+        ));
+        assert_eq!(store, None);
+        // `None` after a store clears it: the public roots again.
+        let cleared = named
+            .clone()
+            .with_proxy_trust_store(Some("PEM".into()))
+            .and_then(|r| r.with_proxy_trust_store(None))
+            .unwrap();
+        assert_eq!(cleared.https_proxy().map(|(_, t)| t.is_none()), Some(true));
+        let named = named.with_proxy_trust_store(Some("PEM".into())).unwrap();
+        assert_eq!(named.https_proxy().unwrap().1, Some("PEM"));
+        // Its own name is no destination; any other is.
+        for url in ["https://relay.example/x", "https://Relay.Example./x"] {
+            assert!(
+                named.validate_http_destination(&url.parse().unwrap()).is_err(),
+                "{url}"
+            );
+        }
+        assert!(
+            named
+                .validate_http_destination(&"https://lists.example/x".parse().unwrap())
+                .is_ok()
+        );
+        let by_ip = HttpRoute::connect_proxy(addr, true, None, None).unwrap();
+        assert!(matches!(
+            by_ip.https_proxy().unwrap().0,
+            rustls_pki_types::ServerName::IpAddress(_)
+        ));
+        assert!(
+            by_ip
+                .validate_http_destination(&"https://192.0.2.10/x".parse().unwrap())
+                .is_err()
+        );
+        // A plain HTTP proxy and SOCKS5 have no TLS hop and take no store.
+        let plain = HttpRoute::connect_proxy(addr, false, None, None).unwrap();
+        assert!(plain.https_proxy().is_none());
+        assert!(plain.clone().with_proxy_trust_store(Some("PEM".into())).is_err());
+        assert!(plain.with_proxy_trust_store(None).is_ok());
+        let socks = HttpRoute::Socks5(crate::Socks5::new(addr, None).unwrap());
+        assert!(socks.with_proxy_trust_store(Some("PEM".into())).is_err());
+    }
 
     #[test]
     fn tls_identity_accepts_dns_names_and_rejects_addresses_and_url_syntax() {

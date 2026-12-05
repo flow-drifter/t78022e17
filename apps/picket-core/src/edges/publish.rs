@@ -687,10 +687,13 @@ impl Publisher {
                 }
                 (None, _) => render(&model, edge, &es),
             };
+            // A request is retired only with a candidate that is served: one held back keeps the
+            // manifest that still carries it.
             let built = match rendered {
                 Ok(r) => {
-                    retire.extend(r.retire.iter().map(|x| (edge.clone(), x.clone())));
+                    let retiring: Vec<_> = r.retire.iter().map(|x| (edge.clone(), x.clone())).collect();
                     candidate(edge, r, &shared, current.as_deref(), decision.clone())
+                        .inspect(|_| retire.extend(retiring))
                 }
                 Err(e) => Err(e),
             };
@@ -754,7 +757,6 @@ impl Publisher {
             changed.push(cand);
         }
         over_budget_alerts(state, budgets).await?;
-        retire_requests(state, retire).await?;
         for p in &rebase_sets {
             crate::lookups::verdict_sets::request_base(state, p);
         }
@@ -782,15 +784,25 @@ impl Publisher {
             cur.objects.retain(|e, _| model.edges.contains_key(e));
             cur.decisions.retain(|e, _| model.edges.contains_key(e));
         }
-        if !changed.is_empty() {
-            self.publish(state, changed).await?;
+        // Requests retire in the transaction that stores the manifests leaving them out, so a
+        // request reads as retired exactly when no manifest core serves carries it, and a
+        // failure between the two can't leave a withdrawn request to come back later.
+        if changed.is_empty() {
+            retire_requests(state, retire).await?;
+        } else {
+            self.publish(state, changed, retire).await?;
         }
         failed.map_or(Ok(()), Err)
     }
 
     /// Stores, swaps in and announces changed manifests, in one writer transaction (module
     /// docs). Each manifest's decision is swapped in with it.
-    async fn publish(&self, state: &SharedState, changed: Vec<Candidate>) -> CoreResult<()> {
+    async fn publish(
+        &self,
+        state: &SharedState,
+        changed: Vec<Candidate>,
+        retire: Vec<(String, super::render::Retire)>,
+    ) -> CoreResult<()> {
         let current = self.current.clone();
         let hub = state.edges.hub.clone();
         let published = state
@@ -859,10 +871,17 @@ impl Publisher {
                     name_versions(&tx, &p, &now)?;
                     out.push((p, decision));
                 }
+                let retired = retire_in(&tx, &retire)?;
+                // The served map is held across the commit and the swap: no reader sees the old
+                // manifest (with a request already retired in core.db) between the two.
+                let mut cur = current.lock().ok();
                 tx.commit()?;
+                if retired > 0 {
+                    tracing::info!(requests = retired, "edge requests that no longer apply were retired");
+                }
                 // Right after the commit, in commit order (module docs).
                 let mut names = Vec::new();
-                if let Ok(mut cur) = current.lock() {
+                if let Some(cur) = cur.as_mut() {
                     for (p, decision) in out {
                         hub.notify_changed(&p.edge, &p.id);
                         names.push((p.edge.clone(), p.config_id.clone(), p.envelope.as_ref().map(|e| e.id.clone())));
@@ -1147,22 +1166,31 @@ async fn retire_requests(
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let now = crate::util::now_ts();
-            let mut n = 0;
-            for (edge, r) in &retire {
-                // By id: a request made since this render read its state stays as it is.
-                n += tx.execute(
-                    "UPDATE edge_requests SET retired_at = ?5, retired_reason = ?6
-                     WHERE edge_id = ?1 AND kind = ?2 AND provider = ?3 AND request_id = ?4 AND retired_at IS NULL",
-                    params![edge, r.kind, r.provider, r.request_id, now, r.reason],
-                )?;
-            }
+            let n = retire_in(&tx, &retire)?;
             tx.commit()?;
             Ok::<_, CoreError>(n)
         })
         .await?;
     tracing::info!(requests = n, "edge requests that no longer apply were retired");
     Ok(())
+}
+
+/// Retires requests in `tx`, by id: a request made since the render read its state stays as it
+/// is.
+fn retire_in(
+    tx: &rusqlite::Transaction<'_>,
+    retire: &[(String, super::render::Retire)],
+) -> rusqlite::Result<usize> {
+    let now = crate::util::now_ts();
+    let mut n = 0;
+    for (edge, r) in retire {
+        n += tx.execute(
+            "UPDATE edge_requests SET retired_at = ?5, retired_reason = ?6
+             WHERE edge_id = ?1 AND kind = ?2 AND provider = ?3 AND request_id = ?4 AND retired_at IS NULL",
+            params![edge, r.kind, r.provider, r.request_id, now, r.reason],
+        )?;
+    }
+    Ok(n)
 }
 
 /// Render inputs shared by every edge.

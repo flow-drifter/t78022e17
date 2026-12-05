@@ -109,8 +109,19 @@ const isSlug = (s: string) => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(s);
 /** config/validate.rs `is_profile_id` (core.md §2). */
 const isProfileId = (s: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s) && !s.endsWith("-all");
 
+/** The definitions an upstream's or a group's body (an intent, or a draft's) takes its fields from. */
+const NET_BODIES: Record<string, string | undefined> = {
+  "/upstreams": "UpstreamDef",
+  "/upstreams/{id}": "UpstreamDef",
+  "/upstream-groups": "UpstreamGroupDef",
+  "/upstream-groups/{id}": "UpstreamGroupDef",
+  "/upstream-drafts/resolve": "UpstreamDef",
+  "/upstream-group-drafts/resolve": "UpstreamGroupDef",
+};
+
 const ENTITY_CREATES: Record<string, (id: string) => boolean> = {
   "/proxies": isSlug,
+  "/trust-stores": isSlug,
   "/profiles": isProfileId,
   "/feeds": isSlug,
   "/feed-providers": isSlug,
@@ -743,6 +754,38 @@ export function contractViolations(method: string, path: string, query: URLSearc
   // `PUT /clients/order`), so core refuses an edge or a client so named (`422`, issue `reserved_id`).
   if (method === "POST" && found.template === "/clients" && (body as { name?: unknown } | null)?.name === "order") out.push('POST /clients: 422 reserved_id: "order" can\'t be used as the name of a client');
   if (method === "POST" && found.template === "/edges" && (body as { id?: unknown } | null)?.id === "pending") out.push('POST /edges: 422 reserved_id: "pending" can\'t be used as the id of an edge');
+  // A lookup provider's body is its intent (#12, config/live.rs `split`): core stores every key
+  // that isn't managed as an override, so a key it doesn't know (a form's own bookkeeping) would
+  // stay in the provider's intent for good.
+  if ((method === "POST" && (found.template === "/lookup-providers" || found.template === "/lookup-modules/{module}/resolve")) || (method === "PUT" && found.template === "/lookup-providers/{id}")) {
+    const known = (resolve(root.components.schemas.LookupProviderDef).properties as Record<string, unknown> | undefined) ?? {};
+    const b = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+    for (const k of Object.keys(b)) if (!Object.hasOwn(known, k)) out.push(`${method} ${found.template}: core would store the unknown field ${k} as an override`);
+  }
+  // A `dns` provider names a shared upstream group and only that (#11, #12; config/validate.rs
+  // `servers_group_only`, `transport_from_group`): no server list, and no transport of its own.
+  if ((method === "POST" && found.template === "/lookup-providers") || (method === "PUT" && found.template === "/lookup-providers/{id}")) {
+    const b = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+    const config = b.config && typeof b.config === "object" && !Array.isArray(b.config) ? (b.config as Record<string, unknown>) : undefined;
+    if (b.module === "dns" && config && "transport" in config) out.push(`${method} ${found.template}: 422 transport_from_group: a dns provider's transport follows its group`);
+    if (b.module === "dns" && config && "servers" in config) {
+      const sv = config.servers as Record<string, unknown> | null;
+      if (!sv || typeof sv !== "object" || Array.isArray(sv) || typeof sv.group !== "string") out.push(`${method} ${found.template}: 422 servers_group_only: a dns provider's servers are an upstream group`);
+    }
+  }
+  // Upstreams and groups take their intent too (config/net_live.rs `split`): a field core doesn't
+  // know is refused, and an owned member (`<group>--<slot>`) is never written on its own;
+  // `--` is kept out of every other id (`owned_member`).
+  const netKind = NET_BODIES[found.template];
+  if (netKind && (method === "POST" || method === "PUT")) {
+    const known = (resolve(root.components.schemas[netKind]).properties as Record<string, unknown> | undefined) ?? {};
+    const b = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+    for (const k of Object.keys(b)) if (!Object.hasOwn(known, k)) out.push(`${method} ${found.template}: 422 unknown field ${k}`);
+    if (!found.template.endsWith("/resolve")) for (const k of ["owner", "members"]) if (Object.hasOwn(b, k)) out.push(`${method} ${found.template}: ${k} is read-only: core drops it from a save`);
+    // A draft's view is not a save: core resolves it whatever its id.
+    if (!found.template.endsWith("/resolve") && typeof b.id === "string" && b.id.includes("--")) out.push(`${method} ${found.template}: 422 owned_member: -- is kept for a group's own members`);
+  }
+  if ((method === "PUT" || method === "DELETE") && (found.template === "/upstreams/{id}" || found.template === "/upstream-groups/{id}") && decodeURIComponent(path.split("/")[2] ?? "").includes("--")) out.push(`${method} ${found.template}: 422 owned_member: a group's member is changed through its group`);
   const create = method === "POST" ? ENTITY_CREATES[found.template] : undefined;
   if (create) {
     const id = (body as { id?: unknown } | null)?.id;

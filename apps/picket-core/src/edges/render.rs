@@ -356,10 +356,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     let mut sync: BTreeSet<String> = BTreeSet::new();
     for (id, p) in &model.profiles {
         let mut ep = p.edge.clone();
-        if id == DNSSEC_PROFILE {
+        ep.admitted_sources = if id == DNSSEC_PROFILE {
             // core.md §8: only core's (source) addresses may name it.
-            ep.admitted_sources = dnssec_sources(model, state);
-        }
+            dnssec_sources(model, state)
+        } else {
+            // The networks' ranges and MACs and the client entries' names (decision record 0220).
+            crate::config::networks::admitted_sources(model, p)
+        };
         zones.extend(ep.forward_zones.iter().cloned());
         bundles.extend(ep.allow.iter().cloned());
         bundles.extend(ep.block.iter().cloned());
@@ -404,7 +407,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             );
             for u in &def.upstreams {
                 if let Some(ud) = model.upstreams.get(u) {
-                    // `operator` is core-only and isn't rendered (edge.md §6).
+                    // `operator` goes too: the edge logs who answered (core.md §8).
                     cfg.upstreams.insert(
                         u.clone(),
                         Upstream {
@@ -413,7 +416,12 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                             port: ud.port,
                             tls_host: ud.tls_host.clone(),
                             path: ud.path.clone(),
-                            trust_store: ud.trust_store.clone(),
+                            trust_store: crate::config::trust::pem_of(model, ud.trust_store.as_deref()),
+                            operator: ud
+                                .operator
+                                .as_deref()
+                                .map(|o| o.trim().to_ascii_lowercase())
+                                .filter(|o| picket_api::logs::is_operator_token(o)),
                         },
                     );
                 }
@@ -439,8 +447,16 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                 pid.clone(),
                 LookupProviderConfig {
                     module: lp.module.clone(),
-                    config: lp.config.clone(),
+                    // A shared upstream group in the config goes as its members (#11): the edge
+                    // never resolves a reference, and restarts without core. Validation refuses
+                    // a group that can't be resolved, so the fallback only keeps an invalid
+                    // stored config from stopping the render.
+                    config: crate::config::shared::runtime_lookup_config(model, lp)
+                        .unwrap_or_else(|_| lp.config.clone()),
                     cache_generation: lp.cache_generation.clone(),
+                    // The provider's trust store as its certificates: an edge restarts without
+                    // core, and a rotation is a new config.
+                    trust_store: crate::config::trust::pem_of(model, lp.trust_store.as_deref()),
                     settings: lp.settings.clone(),
                 },
             );
@@ -470,7 +486,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
 
     let s = &edge.settings;
     cfg.cache = s.cache;
-    cfg.firewall = s.firewall.clone();
+    // The firewall's networks as their address ranges (decision record 0220).
+    cfg.firewall = picket_api::edge_config::FirewallConfig {
+        interfaces: s.firewall.interfaces.clone(),
+        always_reachable: crate::config::networks::expand_addresses(model, &s.firewall.always_reachable),
+        exempt_sources: crate::config::networks::expand_addresses(model, &s.firewall.exempt_sources),
+        ack_wait_ms: s.firewall.ack_wait_ms,
+    };
     cfg.unifi = s.unifi.clone();
     cfg.logging = s.logging;
     // The edge's spool keeps records for the log retention window (storage.md §4), rounded up
@@ -1056,6 +1078,83 @@ mod tests {
         assert!(render(&m, "e-01", &s).is_ok());
     }
 
+    /// #11: a `dns` provider whose servers name a shared upstream group goes to the edge with the
+    /// group's members in its config (the edge never resolves a reference), and an edit to the
+    /// group changes the config the edge gets.
+    #[test]
+    fn a_dns_providers_group_goes_to_the_edge_as_its_members() {
+        let mut m = model();
+        let group = m.profiles["adults"].edge.upstream_group.clone();
+        let members = m.upstream_groups[&group].upstreams.clone();
+        let p = m.lookup_providers.get_mut("am-rt").unwrap();
+        p.module = "dns".into();
+        p.config = serde_json::json!({"servers": {"group": group}});
+        let mut s = state();
+        s.lookup_modules = Some(vec!["dns".into(), "http_json".into()]);
+        let r = render(&m, "e-01", &s).unwrap();
+        let cfg = &r.config.lookup_providers["am-rt"].config;
+        assert_eq!(cfg["group"], serde_json::json!(group), "{cfg}");
+        let ids: Vec<&str> = cfg["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["upstream"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, members.iter().map(String::as_str).collect::<Vec<_>>());
+        let first = &m.upstreams[&members[0]];
+        assert_eq!(cfg["servers"][0]["ip"], serde_json::json!(first.ip));
+        let before = r.config_id.clone();
+        let id = members[0].clone();
+        m.upstreams.get_mut(&id).unwrap().ip = "192.0.2.99".parse().unwrap();
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].config["servers"][0]["ip"],
+            "192.0.2.99"
+        );
+        assert_ne!(r.config_id, before, "a group edit is a new config for the edge");
+    }
+
+    /// #11, decision record 0220: an upstream's and a sync lookup provider's trust stores go to
+    /// the edge as their certificates (it restarts without core); a rotation of the store is a
+    /// new config.
+    #[test]
+    fn trust_stores_go_to_the_edge_as_their_certificates() {
+        use crate::config::model::{TrustStoreDef, UpstreamDef};
+        let mut m = model();
+        let store = |pem: &str| TrustStoreDef {
+            id: "lan-ca".into(),
+            name: "LAN CA".into(),
+            pem: pem.into(),
+            certificates: vec![],
+        };
+        m.trust_stores.insert("lan-ca".into(), store("PEM-1"));
+        let group = m.profiles["adults"].edge.upstream_group.clone();
+        let member = m.upstream_groups[&group].upstreams[0].clone();
+        let u: &mut UpstreamDef = m.upstreams.get_mut(&member).unwrap();
+        u.trust_store = Some("lan-ca".into());
+        m.lookup_providers.get_mut("am-rt").unwrap().trust_store = Some("lan-ca".into());
+        let s = state();
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.upstreams[&member].trust_store.as_deref(), Some("PEM-1"));
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].trust_store.as_deref(),
+            Some("PEM-1")
+        );
+        let before = r.config_id.clone();
+        m.trust_stores.insert("lan-ca".into(), store("PEM-2"));
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.upstreams[&member].trust_store.as_deref(), Some("PEM-2"));
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].trust_store.as_deref(),
+            Some("PEM-2")
+        );
+        assert_ne!(r.config_id, before, "a rotation is a new config");
+        // A provider without a store sends none: the edge keeps the public roots.
+        m.lookup_providers.get_mut("am-rt").unwrap().trust_store = None;
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.lookup_providers["am-rt"].trust_store, None);
+    }
+
     #[test]
     fn only_a_report_naming_the_module_supports_it() {
         let listed = ["dns".to_string(), "http_json".to_string()];
@@ -1149,7 +1248,7 @@ mod tests {
             c.upstream_groups.keys().collect::<Vec<_>>(),
             vec!["cloudflare", "local"]
         );
-        assert!(c.upstreams.contains_key("dnsmasq") && c.upstreams.contains_key("cf-doh"));
+        assert!(c.upstreams.contains_key("dnsmasq") && c.upstreams.contains_key("cloudflare--doh-v4a"));
         assert!(!c.upstreams.contains_key("unused-up"));
         assert_eq!(c.forward_zones.keys().collect::<Vec<_>>(), vec!["localdomain"]);
         // Sync providers only, with their cache generation; the envelope holds their secrets

@@ -20,20 +20,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -67,7 +61,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -75,10 +71,9 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -250,6 +245,21 @@
       ],
       "type": "string"
      },
+     "GroupRef": {
+      "additionalProperties": false,
+      "description": "A shared upstream group by id.",
+      "properties": {
+       "group": {
+        "description": "The upstream group's id. Its strategy and `optimistic` don't apply here: the provider asks\nthe members in the group's order. All its members are plain (`udp`, `tcp`) or all\nencrypted (`dot`, `doh`), and each keeps its own protocol; `transport` then doesn't apply.",
+        "type": "string",
+        "x-picket-ref": "upstream_group"
+       }
+      },
+      "required": [
+       "group"
+      ],
+      "type": "object"
+     },
      "Qtype": {
       "enum": [
        "A",
@@ -317,6 +327,17 @@
          "null"
         ]
        },
+       "transport": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/UpstreamProtocol"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "description": "This server's own protocol, of the same kind as `transport` (plain `udp`/`tcp`, or\nencrypted `dot`/`doh`); default `transport`. Core sets it for a group's members."
+       },
        "trust_store": {
         "description": "PEM text (`dot`, `doh`); none: the Mozilla roots.",
         "type": [
@@ -329,6 +350,24 @@
        "ip"
       ],
       "type": "object"
+     },
+     "RawServers": {
+      "anyOf": [
+       {
+        "description": "Servers listed here, tried in order.",
+        "items": {
+         "$ref": "#/$defs/RawServer"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "type": "array"
+       },
+       {
+        "$ref": "#/$defs/GroupRef",
+        "description": "A shared upstream group's members, in its order."
+       }
+      ],
+      "description": "`servers`: listed here, or a shared upstream group's members."
      },
      "RawWhen": {
       "description": "The conditions; all set ones must hold.",
@@ -536,13 +575,8 @@
       ]
      },
      "servers": {
-      "description": "Tried in order; a server that failed is skipped for 30 s while another works.",
-      "items": {
-       "$ref": "#/$defs/RawServer"
-      },
-      "maxItems": 8,
-      "minItems": 1,
-      "type": "array"
+      "$ref": "#/$defs/RawServers",
+      "description": "Where the questions go: 1–8 servers listed here, tried in order, or `{\"group\": \"<id>\"}`,\nthe members of a shared upstream group in the group's order (at most 8; core puts them\nhere before the provider runs, with each member's own protocol, so an edge never needs the\ngroup). A server that failed is skipped for 30 s while another works."
      },
      "transport": {
       "$ref": "#/$defs/UpstreamProtocol",
@@ -568,25 +602,10 @@
      "id": "quad9",
      "title": "Quad9",
      "params_schema": {
-      "$defs": {
-       "Encrypted": {
-        "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
-        "enum": [
-         "dot",
-         "doh"
-        ],
-        "type": "string"
-       }
-      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "`quad9` parameters.",
-      "properties": {
-       "transport": {
-        "$ref": "#/$defs/Encrypted",
-        "description": "`dot` (default) or `doh`."
-       }
-      },
-      "title": "Quad9Params",
+      "additionalProperties": false,
+      "description": "`quad9` preset parameters: none (the servers come from the provider's group).",
+      "title": "Quad9PresetParams",
       "type": "object"
      }
     },
@@ -594,24 +613,10 @@
      "id": "nextdns",
      "title": "NextDNS",
      "params_schema": {
-      "$defs": {
-       "Encrypted": {
-        "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
-        "enum": [
-         "dot",
-         "doh"
-        ],
-        "type": "string"
-       }
-      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "`nextdns` parameters.",
+      "additionalProperties": false,
+      "description": "`nextdns` preset parameters (the profile is the group's: core's `nextdns` group preset).",
       "properties": {
-       "profile": {
-        "description": "The NextDNS configuration ID (e.g. `abc123`).",
-        "pattern": "^[A-Za-z0-9]{1,32}$",
-        "type": "string"
-       },
        "self_test": {
         "default": null,
         "description": "A name on the profile's denylist, checked hourly (catches the free plan's monthly limit,\npast which NextDNS answers without filtering).",
@@ -619,16 +624,9 @@
          "string",
          "null"
         ]
-       },
-       "transport": {
-        "$ref": "#/$defs/Encrypted",
-        "description": "`dot` (default) or `doh`."
        }
       },
-      "required": [
-       "profile"
-      ],
-      "title": "NextDnsParams",
+      "title": "NextDnsPresetParams",
       "type": "object"
      }
     }
@@ -673,7 +671,7 @@
      }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "The config as stored and edited (the UI form comes from its schema).",
+    "description": "The config as stored and edited (the UI form comes from its schema). Its `Debug` leaves out\nthe URL's query and user info and the header values, and redacts resolved secret values, as\n[`Config`]'s does.",
     "properties": {
      "headers": {
       "additionalProperties": {
@@ -755,26 +753,7 @@
      "cron": "0 * * * *",
      "expect": "block",
      "name": "isitblocked.org"
-    },
-    "servers": [
-     {
-      "ip": "9.9.9.9",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "149.112.112.112",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "2620:fe::fe",
-      "tls_host": "dns.quad9.net"
-     },
-     {
-      "ip": "2620:fe::9",
-      "tls_host": "dns.quad9.net"
-     }
-    ],
-    "transport": "dot"
+    }
    },
    "category": "security"
   }
@@ -987,16 +966,16 @@
      "optimistic": true,
      "strategy": "fastest",
      "upstreams": [
-      "cf-dot-1",
-      "cf-dot-2",
-      "cf-dot-3",
-      "cf-dot-4",
-      "cf-doh"
+      "cloudflare--dot-v4a",
+      "cloudflare--dot-v4b",
+      "cloudflare--dot-v6a",
+      "cloudflare--dot-v6b",
+      "cloudflare--doh-v4a"
      ]
     }
    },
    "upstreams": {
-    "cf-doh": {
+    "cloudflare--doh-v4a": {
      "ip": "1.1.1.1",
      "path": "/dns-query",
      "port": 443,
@@ -1004,28 +983,28 @@
      "tls_host": "cloudflare-dns.com",
      "trust_store": null
     },
-    "cf-dot-1": {
+    "cloudflare--dot-v4a": {
      "ip": "1.1.1.1",
      "port": 853,
      "protocol": "dot",
      "tls_host": "one.one.one.one",
      "trust_store": null
     },
-    "cf-dot-2": {
+    "cloudflare--dot-v4b": {
      "ip": "1.0.0.1",
      "port": 853,
      "protocol": "dot",
      "tls_host": "one.one.one.one",
      "trust_store": null
     },
-    "cf-dot-3": {
+    "cloudflare--dot-v6a": {
      "ip": "2606:4700:4700::1111",
      "port": 853,
      "protocol": "dot",
      "tls_host": "one.one.one.one",
      "trust_store": null
     },
-    "cf-dot-4": {
+    "cloudflare--dot-v6b": {
      "ip": "2606:4700:4700::1001",
      "port": 853,
      "protocol": "dot",
@@ -13386,6 +13365,7 @@
    "entity": {
     "after_answer_max_attempts": 5,
     "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
     "breaker": {
      "failures": 5,
      "half_open": 2,
@@ -13398,7 +13378,7 @@
      "max_mib": 2,
      "unknown_ttl_s": 60
     },
-    "cache_generation": "53cb39410a0bba7d",
+    "cache_generation": "35cd8a1720ca00f1",
     "category": "security",
     "config": {
      "qtype": "A",
@@ -13447,25 +13427,9 @@
       "expect": "block",
       "name": "isitblocked.org"
      },
-     "servers": [
-      {
-       "ip": "9.9.9.9",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "149.112.112.112",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "2620:fe::fe",
-       "tls_host": "dns.quad9.net"
-      },
-      {
-       "ip": "2620:fe::9",
-       "tls_host": "dns.quad9.net"
-      }
-     ],
-     "transport": "dot"
+     "servers": {
+      "group": "quad9"
+     }
     },
     "fail_mode": "open",
     "id": "q9",
@@ -13477,7 +13441,10 @@
     },
     "module": "dns",
     "name": "q9",
-    "preset": null,
+    "preset": {
+     "id": "quad9",
+     "params": {}
+    },
     "recheck": {
      "after": [
       "1d",
@@ -13500,15 +13467,20 @@
       "HTTPS",
       "CNAME"
      ]
-    },
-    "before_answer_timeout_ms": 150
+    }
    },
-   "warnings": []
+   "warnings": [],
+   "effects": {
+    "builds": [],
+    "edges": [],
+    "none": true
+   }
   }
  },
  "/lookup-providers/q9": {
   "after_answer_max_attempts": 5,
   "after_answer_timeout_ms": 10000,
+  "before_answer_timeout_ms": 150,
   "breaker": {
    "failures": 5,
    "half_open": 2,
@@ -13521,7 +13493,7 @@
    "max_mib": 2,
    "unknown_ttl_s": 60
   },
-  "cache_generation": "53cb39410a0bba7d",
+  "cache_generation": "35cd8a1720ca00f1",
   "category": "security",
   "config": {
    "qtype": "A",
@@ -13570,25 +13542,9 @@
     "expect": "block",
     "name": "isitblocked.org"
    },
-   "servers": [
-    {
-     "ip": "9.9.9.9",
-     "tls_host": "dns.quad9.net"
-    },
-    {
-     "ip": "149.112.112.112",
-     "tls_host": "dns.quad9.net"
-    },
-    {
-     "ip": "2620:fe::fe",
-     "tls_host": "dns.quad9.net"
-    },
-    {
-     "ip": "2620:fe::9",
-     "tls_host": "dns.quad9.net"
-    }
-   ],
-   "transport": "dot"
+   "servers": {
+    "group": "quad9"
+   }
   },
   "fail_mode": "open",
   "id": "q9",
@@ -13600,7 +13556,10 @@
   },
   "module": "dns",
   "name": "q9",
-  "preset": null,
+  "preset": {
+   "id": "quad9",
+   "params": {}
+  },
   "recheck": {
    "after": [
     "1d",
@@ -13623,8 +13582,855 @@
     "HTTPS",
     "CNAME"
    ]
+  }
+ },
+ "/lookup-providers/q9/resolved": {
+  "stored": {
+   "cache_generation": "35cd8a1720ca00f1",
+   "config": {
+    "servers": {
+     "group": "quad9"
+    }
+   },
+   "id": "q9",
+   "last_self_test": null,
+   "module": "dns",
+   "name": "q9",
+   "preset": {
+    "id": "quad9",
+    "params": {}
+   }
   },
-  "before_answer_timeout_ms": 150
+  "inherited": {
+   "after_answer_max_attempts": 5,
+   "after_answer_timeout_ms": 10000,
+   "before_answer_timeout_ms": 150,
+   "breaker": {
+    "failures": 5,
+    "half_open": 2,
+    "open_s": 30
+   },
+   "cache": {
+    "block_ttl_s": 86400,
+    "clean_ttl_s": 21600,
+    "error_ttl_s": 30,
+    "max_mib": 2,
+    "unknown_ttl_s": 60
+   },
+   "category": "security",
+   "config": {
+    "qtype": "A",
+    "rules": [
+     {
+      "id": "blocked",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        15
+       ]
+      }
+     },
+     {
+      "id": "censored",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        16
+       ]
+      }
+     },
+     {
+      "id": "filtered",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        17
+       ]
+      }
+     },
+     {
+      "id": "nxdomain_without_soa",
+      "verdict": "unknown",
+      "when": {
+       "ede": "none",
+       "rcode": [
+        "NXDOMAIN"
+       ],
+       "soa": false
+      }
+     }
+    ],
+    "self_test": {
+     "cron": "0 * * * *",
+     "expect": "block",
+     "name": "isitblocked.org"
+    }
+   },
+   "fail_mode": "open",
+   "limits": {
+    "burst": 300,
+    "max_inflight": 64,
+    "rps": 50
+   },
+   "recheck": {
+    "after": [
+     "1d",
+     "2d"
+    ],
+    "enabled": true,
+    "jitter": "1h",
+    "max_per_day": null
+   },
+   "retries": true,
+   "scope": {
+    "exclude_bundles": [
+     "lookup-exclude",
+     "allow-common"
+    ],
+    "include_bundles": [],
+    "qtypes": [
+     "A",
+     "AAAA",
+     "HTTPS",
+     "CNAME"
+    ]
+   }
+  },
+  "effective": {
+   "after_answer_max_attempts": 5,
+   "after_answer_timeout_ms": 10000,
+   "before_answer_timeout_ms": 150,
+   "breaker": {
+    "failures": 5,
+    "half_open": 2,
+    "open_s": 30
+   },
+   "cache": {
+    "block_ttl_s": 86400,
+    "clean_ttl_s": 21600,
+    "error_ttl_s": 30,
+    "max_mib": 2,
+    "unknown_ttl_s": 60
+   },
+   "cache_generation": "35cd8a1720ca00f1",
+   "category": "security",
+   "config": {
+    "qtype": "A",
+    "rules": [
+     {
+      "id": "blocked",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        15
+       ]
+      }
+     },
+     {
+      "id": "censored",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        16
+       ]
+      }
+     },
+     {
+      "id": "filtered",
+      "verdict": "block",
+      "when": {
+       "ede": [
+        17
+       ]
+      }
+     },
+     {
+      "id": "nxdomain_without_soa",
+      "verdict": "unknown",
+      "when": {
+       "ede": "none",
+       "rcode": [
+        "NXDOMAIN"
+       ],
+       "soa": false
+      }
+     }
+    ],
+    "self_test": {
+     "cron": "0 * * * *",
+     "expect": "block",
+     "name": "isitblocked.org"
+    },
+    "servers": {
+     "group": "quad9"
+    }
+   },
+   "fail_mode": "open",
+   "id": "q9",
+   "last_self_test": null,
+   "limits": {
+    "burst": 300,
+    "max_inflight": 64,
+    "rps": 50
+   },
+   "module": "dns",
+   "name": "q9",
+   "preset": {
+    "id": "quad9",
+    "params": {}
+   },
+   "recheck": {
+    "after": [
+     "1d",
+     "2d"
+    ],
+    "enabled": true,
+    "jitter": "1h",
+    "max_per_day": null
+   },
+   "retries": true,
+   "scope": {
+    "exclude_bundles": [
+     "lookup-exclude",
+     "allow-common"
+    ],
+    "include_bundles": [],
+    "qtypes": [
+     "A",
+     "AAAA",
+     "HTTPS",
+     "CNAME"
+    ]
+   }
+  },
+  "provenance": {
+   "after_answer_max_attempts": {
+    "source": "default"
+   },
+   "after_answer_timeout_ms": {
+    "source": "default"
+   },
+   "before_answer_timeout_ms": {
+    "source": "default"
+   },
+   "breaker.failures": {
+    "source": "default"
+   },
+   "breaker.half_open": {
+    "source": "default"
+   },
+   "breaker.open_s": {
+    "source": "default"
+   },
+   "cache.block_ttl_s": {
+    "source": "default"
+   },
+   "cache.clean_ttl_s": {
+    "source": "default"
+   },
+   "cache.error_ttl_s": {
+    "source": "default"
+   },
+   "cache.max_mib": {
+    "source": "default"
+   },
+   "cache.unknown_ttl_s": {
+    "source": "default"
+   },
+   "category": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.qtype": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.rules": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.self_test.cron": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.self_test.expect": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.self_test.name": {
+    "source": "preset",
+    "preset": "quad9"
+   },
+   "config.servers.group": {
+    "source": "override"
+   },
+   "fail_mode": {
+    "source": "default"
+   },
+   "limits.burst": {
+    "source": "default"
+   },
+   "limits.max_inflight": {
+    "source": "default"
+   },
+   "limits.rps": {
+    "source": "default"
+   },
+   "recheck.after": {
+    "source": "default"
+   },
+   "recheck.enabled": {
+    "source": "default"
+   },
+   "recheck.jitter": {
+    "source": "default"
+   },
+   "recheck.max_per_day": {
+    "source": "default"
+   },
+   "retries": {
+    "source": "default"
+   },
+   "scope.exclude_bundles": {
+    "source": "default"
+   },
+   "scope.include_bundles": {
+    "source": "default"
+   },
+   "scope.qtypes": {
+    "source": "default"
+   }
+  },
+  "chain": [
+   {
+    "layer": "defaults"
+   },
+   {
+    "layer": "preset",
+    "id": "quad9",
+    "title": "Quad9"
+   },
+   {
+    "layer": "provider",
+    "id": "q9"
+   }
+  ]
+ },
+ "POST /lookup-providers/resolve (quad9)": {
+  "status": 200,
+  "body": {
+   "stored": {
+    "module": "dns",
+    "preset": {
+     "id": "quad9",
+     "params": {}
+    }
+   },
+   "inherited": {
+    "after_answer_max_attempts": 5,
+    "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
+    "breaker": {
+     "failures": 5,
+     "half_open": 2,
+     "open_s": 30
+    },
+    "cache": {
+     "block_ttl_s": 86400,
+     "clean_ttl_s": 21600,
+     "error_ttl_s": 30,
+     "max_mib": 2,
+     "unknown_ttl_s": 60
+    },
+    "category": "security",
+    "config": {
+     "qtype": "A",
+     "rules": [
+      {
+       "id": "blocked",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         15
+        ]
+       }
+      },
+      {
+       "id": "censored",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         16
+        ]
+       }
+      },
+      {
+       "id": "filtered",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         17
+        ]
+       }
+      },
+      {
+       "id": "nxdomain_without_soa",
+       "verdict": "unknown",
+       "when": {
+        "ede": "none",
+        "rcode": [
+         "NXDOMAIN"
+        ],
+        "soa": false
+       }
+      }
+     ],
+     "self_test": {
+      "cron": "0 * * * *",
+      "expect": "block",
+      "name": "isitblocked.org"
+     }
+    },
+    "fail_mode": "open",
+    "limits": {
+     "burst": 300,
+     "max_inflight": 64,
+     "rps": 50
+    },
+    "recheck": {
+     "after": [
+      "1d",
+      "2d"
+     ],
+     "enabled": true,
+     "jitter": "1h",
+     "max_per_day": null
+    },
+    "retries": true,
+    "scope": {
+     "exclude_bundles": [
+      "lookup-exclude",
+      "allow-common"
+     ],
+     "include_bundles": [],
+     "qtypes": [
+      "A",
+      "AAAA",
+      "HTTPS",
+      "CNAME"
+     ]
+    }
+   },
+   "effective": {
+    "after_answer_max_attempts": 5,
+    "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
+    "breaker": {
+     "failures": 5,
+     "half_open": 2,
+     "open_s": 30
+    },
+    "cache": {
+     "block_ttl_s": 86400,
+     "clean_ttl_s": 21600,
+     "error_ttl_s": 30,
+     "max_mib": 2,
+     "unknown_ttl_s": 60
+    },
+    "category": "security",
+    "config": {
+     "qtype": "A",
+     "rules": [
+      {
+       "id": "blocked",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         15
+        ]
+       }
+      },
+      {
+       "id": "censored",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         16
+        ]
+       }
+      },
+      {
+       "id": "filtered",
+       "verdict": "block",
+       "when": {
+        "ede": [
+         17
+        ]
+       }
+      },
+      {
+       "id": "nxdomain_without_soa",
+       "verdict": "unknown",
+       "when": {
+        "ede": "none",
+        "rcode": [
+         "NXDOMAIN"
+        ],
+        "soa": false
+       }
+      }
+     ],
+     "self_test": {
+      "cron": "0 * * * *",
+      "expect": "block",
+      "name": "isitblocked.org"
+     }
+    },
+    "fail_mode": "open",
+    "limits": {
+     "burst": 300,
+     "max_inflight": 64,
+     "rps": 50
+    },
+    "module": "dns",
+    "preset": {
+     "id": "quad9",
+     "params": {}
+    },
+    "recheck": {
+     "after": [
+      "1d",
+      "2d"
+     ],
+     "enabled": true,
+     "jitter": "1h",
+     "max_per_day": null
+    },
+    "retries": true,
+    "scope": {
+     "exclude_bundles": [
+      "lookup-exclude",
+      "allow-common"
+     ],
+     "include_bundles": [],
+     "qtypes": [
+      "A",
+      "AAAA",
+      "HTTPS",
+      "CNAME"
+     ]
+    }
+   },
+   "provenance": {
+    "after_answer_max_attempts": {
+     "source": "default"
+    },
+    "after_answer_timeout_ms": {
+     "source": "default"
+    },
+    "before_answer_timeout_ms": {
+     "source": "default"
+    },
+    "breaker.failures": {
+     "source": "default"
+    },
+    "breaker.half_open": {
+     "source": "default"
+    },
+    "breaker.open_s": {
+     "source": "default"
+    },
+    "cache.block_ttl_s": {
+     "source": "default"
+    },
+    "cache.clean_ttl_s": {
+     "source": "default"
+    },
+    "cache.error_ttl_s": {
+     "source": "default"
+    },
+    "cache.max_mib": {
+     "source": "default"
+    },
+    "cache.unknown_ttl_s": {
+     "source": "default"
+    },
+    "category": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.qtype": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.rules": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.self_test.cron": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.self_test.expect": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "config.self_test.name": {
+     "source": "preset",
+     "preset": "quad9"
+    },
+    "fail_mode": {
+     "source": "default"
+    },
+    "limits.burst": {
+     "source": "default"
+    },
+    "limits.max_inflight": {
+     "source": "default"
+    },
+    "limits.rps": {
+     "source": "default"
+    },
+    "recheck.after": {
+     "source": "default"
+    },
+    "recheck.enabled": {
+     "source": "default"
+    },
+    "recheck.jitter": {
+     "source": "default"
+    },
+    "recheck.max_per_day": {
+     "source": "default"
+    },
+    "retries": {
+     "source": "default"
+    },
+    "scope.exclude_bundles": {
+     "source": "default"
+    },
+    "scope.include_bundles": {
+     "source": "default"
+    },
+    "scope.qtypes": {
+     "source": "default"
+    }
+   },
+   "chain": [
+    {
+     "layer": "defaults"
+    },
+    {
+     "layer": "preset",
+     "id": "quad9",
+     "title": "Quad9"
+    },
+    {
+     "layer": "provider"
+    }
+   ]
+  }
+ },
+ "POST /lookup-providers/resolve (dns)": {
+  "status": 200,
+  "body": {
+   "stored": {
+    "module": "dns",
+    "preset": null
+   },
+   "inherited": {
+    "after_answer_max_attempts": 5,
+    "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
+    "breaker": {
+     "failures": 5,
+     "half_open": 2,
+     "open_s": 30
+    },
+    "cache": {
+     "block_ttl_s": 86400,
+     "clean_ttl_s": 21600,
+     "error_ttl_s": 30,
+     "max_mib": 2,
+     "unknown_ttl_s": 60
+    },
+    "category": "security",
+    "config": {
+     "qtype": "A",
+     "rules": []
+    },
+    "fail_mode": "open",
+    "limits": {
+     "burst": 300,
+     "max_inflight": 64,
+     "rps": 50
+    },
+    "recheck": {
+     "after": [
+      "1d",
+      "2d"
+     ],
+     "enabled": true,
+     "jitter": "1h",
+     "max_per_day": null
+    },
+    "retries": true,
+    "scope": {
+     "exclude_bundles": [
+      "lookup-exclude",
+      "allow-common"
+     ],
+     "include_bundles": [],
+     "qtypes": [
+      "A",
+      "AAAA",
+      "HTTPS",
+      "CNAME"
+     ]
+    }
+   },
+   "effective": {
+    "after_answer_max_attempts": 5,
+    "after_answer_timeout_ms": 10000,
+    "before_answer_timeout_ms": 150,
+    "breaker": {
+     "failures": 5,
+     "half_open": 2,
+     "open_s": 30
+    },
+    "cache": {
+     "block_ttl_s": 86400,
+     "clean_ttl_s": 21600,
+     "error_ttl_s": 30,
+     "max_mib": 2,
+     "unknown_ttl_s": 60
+    },
+    "category": "security",
+    "config": {
+     "qtype": "A",
+     "rules": []
+    },
+    "fail_mode": "open",
+    "limits": {
+     "burst": 300,
+     "max_inflight": 64,
+     "rps": 50
+    },
+    "module": "dns",
+    "preset": null,
+    "recheck": {
+     "after": [
+      "1d",
+      "2d"
+     ],
+     "enabled": true,
+     "jitter": "1h",
+     "max_per_day": null
+    },
+    "retries": true,
+    "scope": {
+     "exclude_bundles": [
+      "lookup-exclude",
+      "allow-common"
+     ],
+     "include_bundles": [],
+     "qtypes": [
+      "A",
+      "AAAA",
+      "HTTPS",
+      "CNAME"
+     ]
+    }
+   },
+   "provenance": {
+    "after_answer_max_attempts": {
+     "source": "default"
+    },
+    "after_answer_timeout_ms": {
+     "source": "default"
+    },
+    "before_answer_timeout_ms": {
+     "source": "default"
+    },
+    "breaker.failures": {
+     "source": "default"
+    },
+    "breaker.half_open": {
+     "source": "default"
+    },
+    "breaker.open_s": {
+     "source": "default"
+    },
+    "cache.block_ttl_s": {
+     "source": "default"
+    },
+    "cache.clean_ttl_s": {
+     "source": "default"
+    },
+    "cache.error_ttl_s": {
+     "source": "default"
+    },
+    "cache.max_mib": {
+     "source": "default"
+    },
+    "cache.unknown_ttl_s": {
+     "source": "default"
+    },
+    "category": {
+     "source": "default"
+    },
+    "config.qtype": {
+     "source": "default"
+    },
+    "config.rules": {
+     "source": "default"
+    },
+    "fail_mode": {
+     "source": "default"
+    },
+    "limits.burst": {
+     "source": "default"
+    },
+    "limits.max_inflight": {
+     "source": "default"
+    },
+    "limits.rps": {
+     "source": "default"
+    },
+    "recheck.after": {
+     "source": "default"
+    },
+    "recheck.enabled": {
+     "source": "default"
+    },
+    "recheck.jitter": {
+     "source": "default"
+    },
+    "recheck.max_per_day": {
+     "source": "default"
+    },
+    "retries": {
+     "source": "default"
+    },
+    "scope.exclude_bundles": {
+     "source": "default"
+    },
+    "scope.include_bundles": {
+     "source": "default"
+    },
+    "scope.qtypes": {
+     "source": "default"
+    }
+   },
+   "chain": [
+    {
+     "layer": "defaults"
+    },
+    {
+     "layer": "provider"
+    }
+   ]
+  }
  },
  "/lookup-providers/q9/status (right after the create)": {
   "status": 200,
@@ -25792,10 +26598,7 @@
      "id": "default",
      "name": "Default",
      "system": false,
-     "admitted_sources": [
-      "0.0.0.0/0",
-      "::/0"
-     ],
+     "admitted_sources": [{"network": "everyone"}],
      "allow": [
       "allow-common"
      ],
@@ -25831,9 +26634,12 @@
       "rate_per_hour": 20
      },
      "trial_bundles": [],
-     "traffic_alerts": { "feed_categories": [
-      "security"
-     ] ,  "lookup_providers": null },
+     "traffic_alerts": {
+      "feed_categories": [
+       "security"
+      ],
+      "lookup_providers": null
+     },
      "browser_list": {
       "enabled": false
      }
@@ -25874,7 +26680,10 @@
       "rate_per_hour": 20
      },
      "trial_bundles": [],
-     "traffic_alerts": { "feed_categories": [] ,  "lookup_providers": [] },
+     "traffic_alerts": {
+      "feed_categories": [],
+      "lookup_providers": []
+     },
      "browser_list": {
       "enabled": false
      }
@@ -25883,10 +26692,7 @@
      "id": "p1",
      "name": "p1",
      "system": false,
-     "admitted_sources": [
-      "0.0.0.0/0",
-      "::/0"
-     ],
+     "admitted_sources": [{"network": "everyone"}],
      "allow": [],
      "block": [
       "b1"
@@ -25922,86 +26728,71 @@
      "trial_bundles": [
       "trial-b"
      ],
-     "traffic_alerts": { "feed_categories": [
-      "security"
-     ] ,  "lookup_providers": null },
+     "traffic_alerts": {
+      "feed_categories": [
+       "security"
+      ],
+      "lookup_providers": null
+     },
      "browser_list": {
       "enabled": false
      }
     }
    ],
-   "upstreams": [
-    {
-     "id": "cf-doh",
-     "name": "Cloudflare DoH 1.1.1.1",
-     "protocol": "doh",
-     "ip": "1.1.1.1",
-     "port": 443,
-     "tls_host": "cloudflare-dns.com",
-     "path": "/dns-query",
-     "trust_store": null,
-     "operator": "cloudflare"
-    },
-    {
-     "id": "cf-dot-1",
-     "name": "Cloudflare DoT 1.1.1.1",
-     "protocol": "dot",
-     "ip": "1.1.1.1",
-     "port": 853,
-     "tls_host": "one.one.one.one",
-     "path": null,
-     "trust_store": null,
-     "operator": "cloudflare"
-    },
-    {
-     "id": "cf-dot-2",
-     "name": "Cloudflare DoT 1.0.0.1",
-     "protocol": "dot",
-     "ip": "1.0.0.1",
-     "port": 853,
-     "tls_host": "one.one.one.one",
-     "path": null,
-     "trust_store": null,
-     "operator": "cloudflare"
-    },
-    {
-     "id": "cf-dot-3",
-     "name": "Cloudflare DoT 2606:4700:4700::1111",
-     "protocol": "dot",
-     "ip": "2606:4700:4700::1111",
-     "port": 853,
-     "tls_host": "one.one.one.one",
-     "path": null,
-     "trust_store": null,
-     "operator": "cloudflare"
-    },
-    {
-     "id": "cf-dot-4",
-     "name": "Cloudflare DoT 2606:4700:4700::1001",
-     "protocol": "dot",
-     "ip": "2606:4700:4700::1001",
-     "port": 853,
-     "tls_host": "one.one.one.one",
-     "path": null,
-     "trust_store": null,
-     "operator": "cloudflare"
-    }
-   ],
+   "upstreams": [],
    "upstream_groups": [
     {
+     "exclude": [],
      "id": "cloudflare",
-     "name": "Cloudflare",
-     "upstreams": [
-      "cf-dot-1",
-      "cf-dot-2",
-      "cf-dot-3",
-      "cf-dot-4",
-      "cf-doh"
+     "members": [
+      "cloudflare--dot-v4a",
+      "cloudflare--dot-v4b",
+      "cloudflare--dot-v6a",
+      "cloudflare--dot-v6b",
+      "cloudflare--doh-v4a"
      ],
+     "name": "Cloudflare",
+     "optimistic": true,
+     "preset": {
+      "id": "cloudflare"
+     },
      "strategy": "fastest",
-     "optimistic": true
+     "upstreams": [
+      "cloudflare--dot-v4a",
+      "cloudflare--dot-v4b",
+      "cloudflare--dot-v6a",
+      "cloudflare--dot-v6b",
+      "cloudflare--doh-v4a"
+     ]
+    },
+    {
+     "exclude": [],
+     "id": "quad9",
+     "members": [
+      "quad9--v4a",
+      "quad9--v4b",
+      "quad9--v6a",
+      "quad9--v6b"
+     ],
+     "name": "Quad9",
+     "optimistic": true,
+     "preset": {
+      "id": "quad9",
+      "params": {}
+     },
+     "strategy": "fastest",
+     "upstreams": [
+      "quad9--v4a",
+      "quad9--v4b",
+      "quad9--v6a",
+      "quad9--v6b"
+     ]
     }
    ],
+   "upstream_group_intents": {
+    "cloudflare": {},
+    "quad9": {}
+   },
    "forward_zones": [],
    "feed_providers": [
     {
@@ -26459,25 +27250,9 @@
        "expect": "block",
        "name": "isitblocked.org"
       },
-      "servers": [
-       {
-        "ip": "9.9.9.9",
-        "tls_host": "dns.quad9.net"
-       },
-       {
-        "ip": "149.112.112.112",
-        "tls_host": "dns.quad9.net"
-       },
-       {
-        "ip": "2620:fe::fe",
-        "tls_host": "dns.quad9.net"
-       },
-       {
-        "ip": "2620:fe::9",
-        "tls_host": "dns.quad9.net"
-       }
-      ],
-      "transport": "dot"
+      "servers": {
+       "group": "quad9"
+      }
      },
      "before_answer_timeout_ms": 150,
      "after_answer_timeout_ms": 10000,
@@ -27136,46 +27911,6 @@
     "source_ip": null
    },
    {
-    "at": "2026-11-25T01:19:06.157203Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-dot-1",
-    "id": 10,
-    "source_ip": null
-   },
-   {
-    "at": "2026-11-25T01:19:06.157210Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-dot-2",
-    "id": 11,
-    "source_ip": null
-   },
-   {
-    "at": "2026-11-25T01:19:06.157216Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-dot-3",
-    "id": 12,
-    "source_ip": null
-   },
-   {
-    "at": "2026-11-25T01:19:06.157223Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-dot-4",
-    "id": 13,
-    "source_ip": null
-   },
-   {
-    "at": "2026-11-25T01:19:06.157229Z",
-    "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
-    "entity": "upstream",
-    "entity_id": "cf-doh",
-    "id": 14,
-    "source_ip": null
-   },
-   {
     "at": "2026-11-25T01:19:06.157235Z",
     "diff_json": "{\"by\":\"system objects at start\",\"op\":\"create\",\"source\":\"system\"}",
     "entity": "upstream_group",
@@ -27474,20 +28209,14 @@
      "key_file": null,
      "names": [],
      "http_port": null,
-     "allow_cidrs": [
-      "0.0.0.0/0",
-      "::/0"
-     ]
+     "allow_networks": [{"network": "everyone"}]
     },
     "lists": {
-     "allow_cidrs": [
-      "0.0.0.0/0",
-      "::/0"
-     ],
+     "allow_networks": [{"network": "everyone"}],
      "profile_recheck_interval": "30m"
     },
     "metrics": {
-     "allow_cidrs": []
+     "allow_networks": []
     },
     "edge_api": {
      "port": 18964
@@ -27522,7 +28251,9 @@
      "verdict_delta_s": 300
     },
     "dnssec": {
-     "audit": { "enabled": true },
+     "audit": {
+      "enabled": true
+     },
      "listener": null,
      "source_ips": null,
      "dedupe_window": "1d",
@@ -27530,10 +28261,9 @@
     },
     "crosscheck": {
      "enabled": false,
-     "resolver": null,
+     "group": null,
      "negative": true,
      "sinkhole": true,
-     "block_page_ips": [],
      "dedupe_window": "1d",
      "max_per_minute": 60
     },
@@ -27595,20 +28325,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -27643,7 +28367,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -27651,10 +28377,9 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -27725,20 +28450,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -27773,7 +28492,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -27781,10 +28502,9 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -27838,20 +28558,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -27886,7 +28600,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -27894,10 +28610,9 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -27964,20 +28679,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18964
@@ -28012,7 +28721,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -28020,10 +28731,9 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },
@@ -29629,20 +30339,14 @@
     "key_file": null,
     "names": [],
     "http_port": null,
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ]
+    "allow_networks": [{"network": "everyone"}]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "edge_api": {
     "port": 18966
@@ -29676,7 +30380,9 @@
     "verdict_delta_s": 300
    },
    "dnssec": {
-    "audit": { "enabled": true },
+    "audit": {
+     "enabled": true
+    },
     "listener": null,
     "source_ips": null,
     "dedupe_window": "1d",
@@ -29684,10 +30390,9 @@
    },
    "crosscheck": {
     "enabled": false,
-    "resolver": null,
+    "group": null,
     "negative": true,
     "sinkhole": true,
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "max_per_minute": 60
    },

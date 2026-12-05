@@ -35,6 +35,8 @@ export function FormSection({
   description,
   advanced,
   notes = [],
+  inherits,
+  tally,
   errors = 0,
   warning,
   open: openProp,
@@ -46,6 +48,16 @@ export function FormSection({
   description?: React.ReactNode;
   advanced?: boolean;
   notes?: SectionNote[];
+  /**
+   * The object inherits its values (#12, lookup providers): `notes` are the settings set on the
+   * object, and the summary says "Set here" and "inherited" rather than "default".
+   */
+  inherits?: boolean;
+  /**
+   * Where the section's values come from, said in its head whether it is open or not (#12): "2 set
+   * here · 4 from preset Quad9", so a reviewer sees what is custom at a glance.
+   */
+  tally?: React.ReactNode;
   /** Validation errors inside the section. */
   errors?: number;
   /** A warning about a setting inside, shown while collapsed too. */
@@ -63,6 +75,11 @@ export function FormSection({
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <h3 className="text-section font-semibold">{title}</h3>
+        {tally && (
+          <span className="text-small text-muted-foreground" data-slot="section-tally">
+            {tally}
+          </span>
+        )}
         {errors > 0 && (
           <span className="text-small font-medium text-critical-foreground">
             {errors} {errors === 1 ? "problem" : "problems"}
@@ -73,10 +90,10 @@ export function FormSection({
       {advanced && !open && (
         <p className="mt-1 text-small" data-slot="section-summary">
           {notes.length === 0 ? (
-            <span className="text-muted-foreground">Everything here is at its default.</span>
+            <span className="text-muted-foreground">{inherits ? "Nothing here is set on this object: everything is inherited." : "Everything here is at its default."}</span>
           ) : (
             <>
-              <span className="text-muted-foreground">Changed from default: </span>
+              <span className="text-muted-foreground">{inherits ? "Set here: " : "Changed from default: "}</span>
               {notes.map((n, i) => (
                 <span key={n.label}>
                   {i > 0 && <span className="text-muted-foreground"> · </span>}

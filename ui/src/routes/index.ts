@@ -16,11 +16,14 @@ import * as lookupProviders from "./lookup-providers";
 import * as edges from "./edges";
 import * as listeners from "./listeners";
 import * as upstreams from "./upstreams";
+import * as trustStores from "./trust-stores";
+import * as networks from "./networks";
 import * as lanCa from "./lan-ca";
 import * as dnssec from "./dnssec";
 import * as system from "./system";
 import * as browserExtension from "./browser-extension";
 import * as settings from "./settings";
+import * as presets from "./presets";
 import type { NavEntry } from "@/nav/types";
 
 /** Spread one by one, so the router keeps each route's path, parameters and search as types. */
@@ -39,11 +42,14 @@ export const routes = [
   ...edges.routes,
   ...listeners.routes,
   ...upstreams.routes,
+  ...trustStores.routes,
+  ...networks.routes,
   ...lanCa.routes,
   ...dnssec.routes,
   ...system.routes,
   ...browserExtension.routes,
   ...settings.routes,
+  ...presets.routes,
 ];
 
 export const navEntries: NavEntry[] = [
@@ -61,9 +67,12 @@ export const navEntries: NavEntry[] = [
   ...edges.nav,
   ...listeners.nav,
   ...upstreams.nav,
+  ...trustStores.nav,
+  ...networks.nav,
   ...lanCa.nav,
   ...dnssec.nav,
   ...system.nav,
   ...browserExtension.nav,
   ...settings.nav,
+  ...presets.nav,
 ];

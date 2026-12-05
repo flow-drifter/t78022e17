@@ -7,7 +7,6 @@ import { FormShell, useFormState } from "@/components/patterns/form-shell";
 import { ImpactNote } from "@/components/patterns/impact";
 import { PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
-import { IdSelect } from "@/components/patterns/select";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Input } from "@/components/ui/input";
@@ -20,8 +19,9 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { isDnsName } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
 import { IdField, idProblem } from "@/features/network/id-field";
-import { consumersFrom, zoneUsers } from "@/features/network/references";
+import { consumersFrom, forwardingGroupProblem, zoneUsers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
+import { GroupPicker } from "./group-picker";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
 
 export const zoneFollowKey = (id: string) => `forward-zone:${id}`;
@@ -53,7 +53,6 @@ function validate(v: ZoneValues, isNew: boolean): Record<string, string> {
 }
 
 function ZoneForm({ saved, onSaved, onDeleted }: { saved?: ForwardZoneDef; onSaved: (id: string) => void; onDeleted?: () => void }) {
-  const groups = useEntities("upstream-groups");
   const profiles = useEntities("profiles");
   const edges = useEdgeStatuses();
   const save = useSaveEntity("forward-zones");
@@ -128,9 +127,16 @@ function ZoneForm({ saved, onSaved, onDeleted }: { saved?: ForwardZoneDef; onSav
               field={form.field("id")}
             />
           )}
-          <Field label="Upstream group" required help="The resolvers that answer for this zone, usually the router or a local DNS server." {...form.field("group")}>
-            {(control) => <IdSelect {...control} className="w-full max-w-md" value={v.group || null} onChange={(g) => form.set("group", g ?? "")} options={(groups.data ?? []).map((g) => ({ value: g.id ?? "", label: g.name ? `${g.name} (${g.id})` : g.id }))} />}
-          </Field>
+          <GroupPicker
+            label="Upstream group"
+            required
+            help="The resolvers that answer for this zone, usually the router or a local DNS server."
+            purpose="The zone's names go to the group's upstreams, in the group's order. Groups of plain DNS upstreams and of encrypted ones are offered."
+            field={form.field("group")}
+            value={v.group || null}
+            onChange={(g) => form.set("group", g ?? "")}
+            problem={forwardingGroupProblem}
+          />
           <Choice legend="While the group is down" options={options(ZONE_FALLBACK).map((o) => ({ value: o.value as Fallback, label: o.label, help: o.help }))} value={v.fallback} onChange={(f) => form.set("fallback", f)} field={form.field("fallback")} />
         </FormSection>
         <ImpactNote

@@ -4,7 +4,26 @@ Asks a filtering resolver whether it blocks a name, and takes only the verdict f
 (providers.md §5 `dns`). The config, rules, detail and presets are specified there; this file gives
 the presets' sources and the fixtures' provenance.
 
+## Servers from a shared upstream group
+
+A provider's stored config names its servers as `{"group": "<id>"}`: a shared upstream group
+(#11, decision record 0220). It holds no server list and no `transport` of its own, so it never
+asks plain DNS of a public resolver (a group takes UDP and TCP members on private or loopback
+addresses only). Core resolves the group: the module, and every edge, receive the members as an
+ordinary list (`servers` 1–8), each with its own `transport` (a group may mix DoT and DoH, or UDP
+and TCP, never plain and encrypted), its upstream id (`upstream`) and the group id (`group`), so
+an edge never needs the group and restarts without core. The group's strategy and `optimistic`
+don't apply: the members are asked in the group's order with this module's own failover, skip and
+deadlines.
+
 ## Presets
+
+A preset says what the service's answers mean: its rules, query type and self-test. The servers
+are the provider's group, which core's own `quad9` and `nextdns` group presets build from the
+addresses below (`apps/picket-core/src/config/presets.rs`, #12): a provider made from the `quad9`
+preset names a group made from the `quad9` group preset. `quad9_config` and `nextdns_config` in
+`presets.rs` build the whole config as it runs, the servers listed, for the module's examples and
+tests.
 
 ### `quad9` (category `security`)
 
@@ -30,8 +49,9 @@ the presets' sources and the fixtures' provenance.
   text `Blocked by NextDNS: blacklist`. NextDNS also uses `::` for blocked AAAA queries. This
   is undocumented; with the profile's Block Page on, A answers point at
   the block page instead (the EDE rule still matches, or add the page's addresses to `sinkhole`).
-- Self-test: optional, a name on the profile's denylist, expected Block, hourly. It catches the
-  free plan's monthly limit, past which NextDNS answers without filtering.
+- Self-test: optional (the preset's `self_test` parameter), a name on the profile's denylist,
+  expected Block, hourly. It catches the free plan's monthly limit, past which NextDNS answers
+  without filtering. The profile ID is the group's (the `nextdns` group preset's `profile`).
 
 ## Fixtures (`tests/`)
 

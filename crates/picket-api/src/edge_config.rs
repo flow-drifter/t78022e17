@@ -498,8 +498,7 @@ impl UpstreamProtocol {
     }
 }
 
-/// One resolver endpoint, by IP plus TLS name (hard rule 9). `operator` is core-only and isn't
-/// rendered into `EdgeConfig`.
+/// One resolver endpoint, by IP plus TLS name (hard rule 9).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Upstream {
@@ -511,8 +510,14 @@ pub struct Upstream {
     /// DoH path, default `/dns-query` ([`is_doh_path`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// PEM text; `None` = the Mozilla roots.
+    /// PEM certificates, the only roots its certificate is checked against (core resolves the
+    /// upstream's trust store to them); `None` = the Mozilla roots.
     pub trust_store: Option<String>,
+    /// Who runs it (`cloudflare`, `quad9`, …), as core holds it: the edge logs it with each
+    /// answer the upstream gave, so core's cross-check knows who answered as the edge saw it
+    /// (core.md §8). Never used to reach the upstream. 1–64 of `a-z`, `0-9`, `.`, `_`, `-`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
 }
 
 /// The longest block TTL the edge serves (`block_response.ttl`): the extension's shortest allow
@@ -603,6 +608,7 @@ impl Default for Upstream {
             tls_host: None,
             path: None,
             trust_store: None,
+            operator: None,
         }
     }
 }
@@ -824,6 +830,10 @@ pub struct LookupProviderConfig {
     /// the manifest names.
     pub config: serde_json::Value,
     pub cache_generation: String,
+    /// PEM certificates, the only roots for the provider's HTTPS requests (core resolves the
+    /// provider's trust store to them); `None` = the Mozilla roots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_store: Option<String>,
     #[serde(flatten)]
     pub settings: LookupSettings,
 }

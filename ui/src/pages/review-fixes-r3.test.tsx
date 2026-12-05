@@ -8,6 +8,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { EditorView } from "@codemirror/view";
 import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
+import { resolveIntent } from "@/test/lookup-core";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
 import { invalidateAll } from "@/api/events";
@@ -94,15 +95,21 @@ describe("W1: a failed refetch never takes away a draft (core.md §12)", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
   });
 
+  const LOOKUP_PROVIDER = { id: "q9", name: "Quad9", module: "dns", category: "security", config: {} };
   it.each([
     { name: "a feed provider", path: "/feed-providers/hagezi?tab=settings", api: "/feed-providers/hagezi", key: qk.entity("feed-providers", "hagezi") },
     { name: "a bundle", path: "/bundles/block-common?tab=settings", api: "/bundles/block-common", key: qk.entity("bundles", "block-common") },
-    { name: "a lookup provider", path: "/lookup-providers/q9?tab=settings", api: "/lookup-providers/q9", key: qk.entity("lookup-providers", "q9"), body: { id: "q9", name: "Quad9", module: "dns", category: "security", config: {} } },
+    // A lookup provider's form is its resolved view (#12), read with it and read again with it.
+    { name: "a lookup provider", path: "/lookup-providers/q9?tab=settings", api: "/lookup-providers/q9", key: qk.entity("lookup-providers", "q9"), body: LOOKUP_PROVIDER, also: { path: "/lookup-providers/q9/resolved", body: resolveIntent(LOOKUP_PROVIDER) } },
     { name: "an edge", path: "/edges/e-cacc845b?tab=settings", api: "/edges", key: qk.edges },
-  ])("keeps $name's form draft when its page's refetch fails", async ({ path, api, key, body }) => {
+  ])("keeps $name's form draft when its page's refetch fails", async ({ path, api, key, body, also }) => {
     const user = userEvent.setup();
     let failing = false;
-    const { fixtures } = mockApi([{ method: "GET", path: api, body: () => (failing ? reply(503, { error: { code: "busy", message: "temporary failure" } }) : (body ?? fixtures[api])) }]);
+    const fail = () => reply(503, { error: { code: "busy", message: "temporary failure" } });
+    const { fixtures } = mockApi([
+      { method: "GET", path: api, body: () => (failing ? fail() : (body ?? fixtures[api])) },
+      ...(also ? [{ method: "GET", path: also.path, body: () => (failing ? fail() : also.body) }] : []),
+    ]);
     const { queryClient } = renderApp(path);
     const name = await screen.findByLabelText("Name", undefined, T);
     await user.clear(name);

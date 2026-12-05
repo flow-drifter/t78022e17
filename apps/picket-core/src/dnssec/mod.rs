@@ -335,6 +335,8 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
     let classes: Vec<(Class, Option<Vec<std::net::IpAddr>>)> = {
         let model = model.clone();
         let cc = settings.crosscheck.clone();
+        // The upstreams' block page addresses (#12: each upstream's, its preset's or its own).
+        let block_page = state.config.refs().block_page_ips.clone();
         state
             .db
             .read(move |c| {
@@ -348,8 +350,8 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
                         .get(c, &r.edge, &short)?
                         .unwrap_or_else(|| current.clone());
                     let class = candidate::classify(r, &parts, enabled);
-                    let sink = if cc.enabled && cc.sinkhole && cc.resolver.is_some() {
-                        crosscheck::sinkhole_candidate(c, &st.entries, &model, &parts, r, &cc.block_page_ips)?
+                    let sink = if cc.enabled && cc.sinkhole && cc.group.is_some() {
+                        crosscheck::sinkhole_candidate(c, &st.entries, &model, &parts, r, &block_page)?
                     } else {
                         None
                     };
@@ -423,6 +425,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
                     client: client_of(r),
                     group: up.as_ref().and_then(|u| u.group.clone()),
                     profile: r.profile.clone(),
+                    answered: up.as_ref().and_then(candidate::UpstreamRef::answered),
                 };
                 let kind = match class {
                     Class::NotAnswer => continue,
@@ -509,6 +512,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
                             rcode: &r.rcode,
                             addrs: addrs.clone(),
                             rec: rec.clone(),
+                            carried: None,
                         },
                         &now_s,
                         cc_from.as_deref(),
@@ -904,7 +908,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>, generation: u
                 if outcome == Outcome::Insecure
                     && cc.enabled
                     && cc.negative
-                    && cc.resolver.is_some()
+                    && cc.group.is_some()
                     && candidate::negative_candidate(&ctx.rcode, &it.qtype, ctx.nodata)
                 {
                     let res = crosscheck::admit_negative_in(&tx, it, &ctx, &now_s, &cc_from, &mut cc_sizes)?;

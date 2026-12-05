@@ -46,6 +46,12 @@ export type PendingEdge = S["PendingEdge"];
 export type PresetView = S["PresetView"];
 export type PresetPending = S["Pending"];
 export type ProxyDef = S["ProxyDef"];
+/** A named set of address ranges and MAC addresses (decision record 0220, "Networks"); `system`: built in, read-only. */
+export type NetworkDef = S["NetworkDef"];
+/** One entry of a list of networks and client entries: `{network}` or `{client}`. */
+export type SourceRef = S["SourceRef"];
+/** One entry of a list of networks only: `{network}`. */
+export type NetworkRef = S["NetworkRef"];
 export type ProfileDef = S["ProfileDef"];
 export type ProviderCheckView = S["ProviderCheckView"];
 export type ProviderFile = S["ProviderFile"];
@@ -62,6 +68,7 @@ export type SecretView = S["SecretView"];
 export type SecretOnEdge = S["SecretOnEdge"];
 export type Settings = S["Settings"];
 export type SettingsView = S["SettingsView"];
+export type TrustStoreDef = S["TrustStoreDef"];
 export type UpstreamDef = S["UpstreamDef"];
 export type UpstreamGroupDef = S["UpstreamGroupDef"];
 export type VersionView = S["VersionView"];
@@ -124,6 +131,11 @@ export type AlertEvent = S["AlertEvent"];
 export type AlertEventItem = S["AlertEventItem"];
 export type FeedRunEvent = S["FeedRunEvent"];
 export type FeedRunItem = S["FeedRunItem"];
+// #12 (decision record 0220): a lookup provider's intent, what it inherits and from where (A-11).
+/** `GET lookup-providers/{id}/resolved`, `POST lookup-modules/{module}/resolve`. */
+export type ResolvedView = S["View"];
+export type ResolvedLayer = S["Layer"];
+export type FieldProvenance = S["Provenance"];
 
 /** A page of a cursor-paginated list (api.md §7). */
 export interface Page<T> {

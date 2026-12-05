@@ -6,6 +6,236 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Sonar major code smells in the UI
+
+The network picker's three sections (Built-in networks, Your networks, Clients) are named lists
+instead of lists with `role="group"` (Sonar S6819); the section around each keeps the same name.
+`withoutSecretSyntax` finds ", as `${secret:…}`" without a pattern that backtracks (S8786).
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/networks/networks.test.tsx` › shows the profile's admitted sources as chips, Everyone by default, and saves references | Queries each section as a `list` by its name instead of a `group` |
+
+Added: `lib/secret-refs.test.ts` › reads a long hostile description in linear time (100,000
+spaces, which the old pattern took seconds over), and a case with a comma and spaces before "as".
+
+## A forward zone's and a profile's upstream group in the group picker
+
+A forward zone's group and a profile's upstream group are chosen with the group picker
+(`features/upstreams/group-picker.tsx`) instead of a select: the chosen group read-only with
+Change, the searchable dialog with "New upstream group". Both take any group core takes, plain or
+encrypted (`forwardingGroupProblem`); a group with no upstreams, a mix of plain and encrypted, or
+an upstream that does not exist is listed, not offered.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/upstreams/upstreams.test.tsx` › says it routes nothing until a profile lists it, and is created with the id its zone gives | Picks Cloudflare in the dialog (after a search) instead of the combobox; checks a plain group is offered, a mixed one is not with why, and the chosen group is shown with Change |
+
+Added: in `features/upstreams/upstreams.test.tsx` › a forward zone asks for a group before it is
+created, and the error summary lands on the picker, and the unit test of the group rules covers
+`forwardingGroupProblem`; in `features/profiles/settings.test.tsx` › chooses its upstream group in
+the searchable dialog, plain or encrypted, never a dropdown.
+
+## Block page addresses belong to upstreams — #11 (decision record 0220)
+
+Core dropped the setting `crosscheck.block_page_ips`: each upstream states its own
+`block_page_ips`. Settings no longer offers "Block page addresses", and the settings fixtures
+(`test/fixtures/core.json`, `w5.json`) lose the key. `features/settings/model.test.ts` › takes
+only addresses, not ranges, as the cross-check's block page addresses is deleted: core checks an
+upstream's addresses as it parses them (a list of `IpAddr`).
+
+## Optional blocks switch, the group picker shows its group, preset parameters as a radio group
+
+An optional block of a schema form (a `dns` provider's Self test) is switched with the app's
+Switch (named by its label, "On: with the settings below" / "Off") instead of a "Set" checkbox;
+the group picker shows the chosen group read-only (name, id, its upstreams' count and kind, its
+preset) with Change, and "Choose an upstream group…" while none is, in place of a select-like
+button; a preset's two-value parameter (Transport) is `Choice`, and the ad-hoc `Segmented` is gone.
+
+| Where the test is | What changed |
+| --- | --- |
+| `components/schema-form/schema-form.test.tsx` › toggles a nullable object between unset (null) and its defaults | Renamed "switches a nullable object, named by its label and saying On or Off, between null and its defaults": a switch, and Off is null again |
+| `features/settings/settings.test.tsx` › the resolver's group picker tests | The chosen group is the button's description ("Quad9 quad9 · 1 upstream, encrypted"), the button says Change; none chosen reads "Choose an upstream group…" |
+| `features/lookup-providers/pages.test.tsx` › the servers group picker tests | As above; also checks there is no combobox |
+
+Added: in `features/lookup-providers/pages.test.tsx` › turns the preset's self test off with its
+switch (null over the preset's, Set here, Reset); `scripts/layout.test.mjs` checks the Transport
+parameter's rows against the preset choice's in the new-group dialog at phone width.
+
+## Secret fields everywhere, no reference syntax — #122
+
+Every setting that takes a stored secret uses `SecretField` (always a secret) or
+`TextOrSecretField` (text or a secret) with the "Choose a secret" dialog
+(`features/secrets/secret-fields.tsx`); the menu beside a text box (`secret-picker.tsx`), the
+proxy's secret dropdowns, the Secrets page's "Copy the reference" and every mention of the
+reference syntax are gone. Schema forms hand secret fields to the page through
+`SecretControlContext` instead of `SecretPickerContext`, and `insertReference` (a reference put
+after typed text) went with it: a secret field holds exactly one reference.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/secrets/secret-picker.test.tsx` (3 tests) | Moved to `secret-fields.test.tsx`: the dialog (search over 55 secrets, "No value", uses, "No secret" only when optional, a new secret stored and chosen, a refused one), each field kind, and the places: an http_json provider's headers, the GitHub token, the SQS trigger, an http feed's headers |
+| `components/schema-form/schema-form.test.tsx` › shows the page's picker beside a field… / › shows no picker… / › puts a reference in place… | Replaced by › hands the page each field whose description names a secret…, › asks for text or a secret where the description offers both…, › shows text boxes where the page gives no secret fields; `insertReference` deleted |
+| `features/proxies/proxies.test.tsx` › switches an existing proxy between a literal username and a global secret | Renamed "…typed username and a stored secret, and keeps the password a secret": Change, "Type a value instead" and "Use a secret" in place of the dropdowns and "Enter as text" |
+| `features/proxies/proxies.test.tsx` › disables inline creation when the list of global secrets cannot be read | Replaced by › says the secrets cannot be read in the picker, with Retry, and keeps the chosen ones |
+| `features/proxies/proxies.test.tsx` › creates global secrets from both required credential fields | Renamed "stores new secrets from both credential fields and chooses them", through the dialog's "+ New secret" |
+| `features/secrets/secrets.test.tsx` › says where each value comes from, copies a reference… | Renamed "…never the reference syntax…": no Copy button, no syntax on the page |
+| `demo/system.test.ts` › lists metadata for seeded… secrets | The demo seeds 52 secrets (`DEMO_SECRETS`) |
+
+Added: `lib/secret-refs.test.ts` (references, which headers and fields always take a secret, core's
+descriptions without the syntax). Core: an SQS trigger's access key id may be typed
+(`tests/validation.rs`). `scripts/layout.test.mjs` covers the dialog at phone width.
+
+## Named trust stores — #11 (decision record 0220)
+
+An upstream's trust store is a reference to a named store chosen with a picker, no longer PEM
+typed into the upstream's form; feed providers, HTTP lookup providers and HTTPS proxies choose one
+the same way. No test targeted the upstream's PEM textarea. `features/alerts/kinds.test.ts` › all
+kinds of core's API document have a label now counts 67: core added
+`trust_store_certificate_expiring` and `trust_store_certificate_expired` (labels in `lib/terms.ts`,
+words in `features/attention`, the catalogue captured in `test/fixtures/alert-kinds.json`). New:
+`features/trust-stores/trust-stores.test.tsx` (the list, a store's pages, the refused delete, the
+picker on an upstream, a feed provider, an HTTP lookup provider and an HTTPS proxy). A lookup
+provider's intent leaves out a managed field that is empty (`features/lists/inherit.ts`
+`intentOf`): `preset: null` still detaches, and no trust store is sent as no key. Merged with
+upstreams' live defaults: an upstream's trust store is one of its overrides (core's `net_live`),
+with its source and Reset like the endpoint's fields; the picker test on an upstream also resets it.
+
+## Upstreams' and groups' live defaults, group-only `dns` servers, Presets — #11, #12 (decision record 0220)
+
+Upstreams and groups store their intent and inherit from presets; a `dns` lookup provider's
+servers are an upstream group and nothing else; block page addresses moved from Settings onto
+upstreams. Mock cores now resolve as core's `config::layers` does, `inherited_from` and
+`inherited_path` included (`test/layers.ts`); `test/net-model.ts` builds the presets and keeps
+upstreams and groups as intents (also the demo's), `test/net-core.ts` serves it to tests, and
+`mockApi` answers the upstream and group views and drafts from the entities it serves. The fixtures'
+`cf-dot-*` / `cf-doh` upstreams are the system group's members `cloudflare--…`; the `dns` defaults
+capture holds the module's `qtype` and `rules` (no `transport`).
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/upstreams/upstreams.test.tsx` › leads with the groups… | Members link to `cloudflare--dot-v4a`; also checks the preset badges and "From group Cloudflare" |
+| `features/upstreams/upstreams.test.tsx` › shows only what applies to its protocol, and sends none of what does not | Against a preset upstream (`q9-ecs`): the body is the stored form, the TLS name it set sent as none for plain DNS |
+| `features/upstreams/upstreams.test.tsx` › names its problems by field before sending anything | Renamed "…and sends only what it sets": "No preset" by default; protocol and port inherit and are not sent |
+| `features/upstreams/upstreams.test.tsx` › a half-typed port is a draft… / › in a group it cannot be deleted… | On `q9-ecs`, which the Quad9 group lists (the system group's members are read-only) |
+| `features/upstreams/upstreams.test.tsx` › orders its upstreams, refuses a mix of encrypted and plain in place, and saves the order | Renamed "a group of its own upstreams orders them…": a group with no preset; the body is its stored form |
+| `features/upstreams/upstreams.test.tsx` › keeps the keyboard focus in its list of upstreams… | On a group of five own upstreams |
+| `features/upstreams/upstreams.test.tsx` › a new group needs an upstream… | "Start empty" by default; the body is `{id, name, preset: null, upstreams}` |
+| `features/upstreams/upstreams.test.tsx` › warns, before saving, that core's resolver and a lookup provider would refuse… | The extra upstreams are added as the group's own, after its preset's five members |
+| `features/lookup-providers/pages.test.tsx` › offers the module's list or a group, takes no transport with a group… | Replaced by "asks for one upstream group, with no server list and no transport…" (`servers_group_only`) |
+| `features/lookup-providers/pages.test.tsx` › sets the transport here with the servers it lists… / › forgets a list typed while servers came from a group… | Deleted: a `dns` provider lists no servers and stores no transport (`transport_from_group`) |
+| `features/lookup-providers/pages.test.tsx` › changes or detaches the preset of a saved provider… | Replaced by "changes or removes the preset of a saved provider, previewing what changes…" (Change preset…, Remove preset) |
+| `features/lookup-providers/pages.test.tsx` › names a preset core cannot apply by its reference, and offers to detach it | Renamed "…offers to remove it": Remove preset instead of Detach |
+| `features/lookup-providers/pages.test.tsx` › is created from a name and a module… / › inherits from a preset… / › keeps a setting set here when the preset changes… / › puts the module and the preset back on Discard… | A group is chosen (required); the origin checked is a module setting the preset gives (`qtype`, `rules`); the second makes the group from the Quad9 group preset in place; the third changes to a preset the mock core cannot build |
+| `features/lookup-providers/pages.test.tsx` › shows the chain it inherits from, and resets the connection… | "Preset: Quad9 (quad9)" in the chain; Reset the connection keeps the provider's group |
+| `features/lookup-providers/pages.test.tsx` and `features/lists/inherit.test.ts` (live defaults) | Bodies carry the provider's group; Reset says what it brings back ("Reset to 86,400 seconds (default)") |
+| `features/settings/settings.test.tsx` › the group picker tests | Rows read name then id; a new group made in place starts empty and saves its stored form ("Create and choose") |
+| `features/settings/model.test.ts` › takes only addresses, not ranges, as the cross-check's block page addresses | Deleted with the setting: block page addresses are each upstream's (on its page, inheritable from its preset) |
+
+Added: `test/layers.test.ts` (the mocks' provenance, the `dns` module defaults, group members and
+upstream overrides), `features/presets/presets.test.tsx` (each kind's presets with parameters, what
+they set and Used by; a badge leads to its entry), `demo/net.test.ts` (draft views apply their
+overrides in the demo; the system group's members), and in `features/upstreams/upstreams.test.tsx`
+› where each upstream field comes from with Reset, › a new upstream from a preset, › Change preset…
+and Remove preset on an upstream, › a group's member read-only, › a group's preset members with
+Leave out, its own upstreams and the strategy with Reset, › removing a group's preset warns its
+members go, › a new group from the NextDNS preset; in `features/lookup-providers/pages.test.tsx` ›
+a NextDNS provider's new group starts on the NextDNS group preset; in `features/lists/inherit.test.ts`
+› upstream and group layers, preset references, section tallies. `scripts/layout.test.mjs` covers
+the Presets tabs, a group's preset members, the upstream page and the new-group dialog at phone width.
+
+## Networks: shared address sets — part of #11 (decision record 0220, "Networks")
+
+A profile's admitted sources, an edge's firewall lists and Settings' allow lists name networks
+(and, for admitted sources, client entries) instead of holding addresses; the settings keys are
+`web.allow_networks`, `lists.allow_networks` and `metrics.allow_networks`. The fixtures
+(`test/fixtures/core.json`, `w5.json`) were changed by hand to core's new shapes (stored profiles,
+settings and the export; edges' rendered configs keep the expanded strings), and `core.json`
+gains `/networks` with core's built-in networks.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/edges/edges.test.tsx` › an edge's settings, checked before saving › accepts the captured edge and names each range core checks | The firewall lists name networks: the address check moved to the network's own form, and a list of references passes |
+| `features/settings/model.test.ts` › takes only IP addresses written out as this server's extra addresses, not ranges | The allow lists name networks; their ranges are checked on the network |
+| `features/profiles/model.test.ts` › fills in core's defaults, and sends back the saved profile's own keys | The default admitted sources are `[{network: "everyone"}]` |
+| `lib/provenance.test.ts` › reads a field's stated default… › gives a copy each time… › refuses a path that names no field… | The default and the comparison are of references |
+| `lib/schema.test.ts` › fills a new profile from the schema's defaults | The default admitted sources are `[{network: "everyone"}]` |
+| `features/queries/context.test.tsx` › the profile the client list gives a source, in the edge's order (unit) | `chooseProfile` takes the networks and expands a profile's references as core does; the test's profiles hold their ranges as a network of their own |
+
+Added: `features/networks/networks.test.tsx` › networks (unit): expanding references as core does,
+the summaries, what uses a network; › the Networks page: the built-in networks marked, entries in
+brief, Used by; a built-in network read-only; making a network with MAC addresses in core's form
+and its problems before a save; a network in use not deleted; › the network picker: chips,
+"Everyone" by default, the dialog's groups and search, toggling, saving references; a new network
+made in place and chosen; an empty metrics list reads that the export is off. `scripts/layout.test.mjs`
+covers `/networks`, `/networks/home-lan` and `/new/network`.
+
+## Shared upstream groups and lookup providers' live defaults — #11, #12 (decision record 0220)
+
+Core's resolver, the cross-check and a `dns` lookup provider's servers name shared upstream
+groups instead of an inline endpoint, and a lookup provider stores its intent (its managed fields
+and overrides) and inherits the rest. Lookup provider mocks keep intents and resolve them as core
+does (`test/lookup-core.ts`, with the layers captured from core); `mockApi` answers a draft's
+`POST /lookup-modules/{module}/resolve` and a provider served without a view the same way, and
+`mutations()` leaves out that read-only call.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/settings/settings.test.tsx` › Audits shows the cross-check's details only while it is on, and sends the cross-check whole | Renamed "…with its upstream group (#11)": picks a group (plain and over-8 groups listed, not offered; its upstreams shown with operators) instead of the Quad9 DoT button, and the body carries `group` instead of `resolver` |
+| `features/settings/settings.test.tsx` › says at the cross-check's switch that its values are shown while it is on | Picks the Quad9 group instead of the DoT button |
+| `features/settings/settings.test.tsx` › shows a configured encrypted resolver with its saved endpoint | Replaced by "shows core's resolver as a shared upstream group with its upstreams, and offers only encrypted groups of up to 8 (#11)": no endpoint is typed in Settings any more |
+| `features/settings/model.test.ts` › checks an encrypted resolver as core does: an address, a port, a TLS name, a DoH path from / | Replaced by "asks for the shared upstream group core's resolver and the cross-check name, as core does (#11)": the endpoint is the group's upstreams', checked on the upstream's own form |
+| `lib/schema.test.ts` › handles a union of a const and an object (core's resolver) | The object variant is `{"group": …}` |
+| `features/status/status.test.tsx` › charts the cross-check only while it is on… | The settings' cross-check names a `group` |
+| `features/upstreams/upstreams.test.tsx` › the built-in group can be changed but offers no delete; its users are on the page | The list is "What uses it": it holds core's resolver, the cross-check and lookup providers too |
+| `features/lookup-providers/pages.test.tsx` › builds the connection settings from a preset and saves the preset with it | Replaced by "inherits from a preset: shows what it gives, and saves only the reference with what is set here (#12)": nothing is copied from the preset (no Fill step) |
+| `features/lookup-providers/pages.test.tsx` › is created from a name and a module core lists, and takes its id from the name | The body is exactly the intent: id, name, module, `preset: null` |
+| `features/lookup-providers/pages.test.tsx` › says where each limit counts, saves one change, and sends Clear cached verdicts only when ticked… | Also checks the body is the managed fields and the one setting changed |
+| `features/lookup-providers/pages.test.tsx` › a change saved elsewhere while a setting is edited asks: Load the latest or Save mine over it | The merged body is checked as an intent |
+| `pages/review-fixes-r3.test.tsx` › W1 › keeps a lookup provider's form draft when its page's refetch fails | The provider's resolved view is served, and fails, with it |
+| (PresetCheck: "The preset changed / Take the preset's settings") | Had no test of its own; replaced by the Inherits from panel, tested in › shows the chain it inherits from, and resets the connection to the preset with a save of its own |
+| `features/lookup-providers/pages.test.tsx` › keeps a setting set here when the preset changes under it, and says when the preset does not build (#12) | The problem is worded "Core cannot apply this preset: …" (it also names a preset the module lacks) |
+| `features/lookup-providers/pages.test.tsx` › says why a preset it names is not applied | The mock core's chain has no preset layer for a preset that does not build, as core's: the banner names the preset from the stored reference |
+
+Added: `features/lists/inherit.test.ts` (paths set here, what a save sends, merging intents,
+where an inherited value comes from); in `features/lookup-providers/pages.test.tsx` › live
+defaults (provenance, sparse saves, Reset per field and of a module setting, the chain and Reset
+the connection to the preset, a preset not applied, Save mine over it on intents), › a new
+provider keeps a setting set here when its preset changes and says when the preset does not
+build, › a dns provider's servers from a shared upstream group (the list or a group, no
+transport with a group, the plain-DNS warning, `providerWarnings`); in
+`features/settings/settings.test.tsx` › a cross-check group whose upstreams forward queries is
+refused, › core's resolver sent as a group reference; in `features/upstreams/upstreams.test.tsx`
+› core's resolver, the cross-check and dns lookup providers among what uses a group, › the
+warning before saving a group they would refuse, › the group rules and the cross-check's
+independence (units).
+
+Added after the PR reviews: in `features/lists/inherit.test.ts` › comparing intents strictly
+(`sameJson`: an explicit `null` is never a key left out, at any depth; `put` leaves no own
+property behind) and › Save mine over it keeps a null set here apart from a key left out; in
+`features/lookup-providers/pages.test.tsx` › an explicit null reset elsewhere makes a save from
+before it ask first, › a saved provider's preset changed or detached (the draft's view read from
+core), › a preset core cannot apply named by its reference, with Detach, › servers listed here
+set the transport here too, › Discard changes on a new provider puts the module and the preset
+back; in `features/upstreams/upstreams.test.tsx` › never says nothing uses a group while the
+settings or the lookup providers are unread.
+
+The group picker became a searchable dialog with a new group made in place, as the proxy picker
+(#38): the tests that chose a group from a select (`features/settings/settings.test.tsx`: the
+cross-check, core's resolver; `features/lookup-providers/pages.test.tsx`: a dns provider's
+servers) open the dialog and choose a group's button; a group not offered is a disabled button
+with why. Added: `settings.test.tsx` › makes a new upstream group from the picker without leaving
+the page, and chooses it; the cross-check test also searches by an upstream's address and checks
+that the error summary's link lands on the group while the cross-check is on. `features/upstreams/upstreams.test.tsx` › finds cross-check upstreams that are not independent… also checks that an upstream which forwards queries itself is said once, not compared with its own group's other upstreams.
+
+Added for the CodeRabbit review: `features/lists/inherit.test.ts` › Save mine over it keeps a
+reset here a reset when the other side turned the same setting from a list into a group or back,
+and keeps the whole object set here against a leaf set there (merged slot by slot);
+`features/settings/settings.test.tsx` › a new group from the picker that this use refuses is made
+but not chosen, with why, › no group is offered until the upstreams are read, with Retry;
+`features/lookup-providers/pages.test.tsx` › a list typed while servers came from a group is
+forgotten once the draft is discarded.
+
 ## Interface inventory on the edge page, in the pickers and for saved listeners — #7
 
 Tests whose expectations changed because the pages now say more of what core reports. The

@@ -45,6 +45,26 @@ fn parse_enum<T: DeserializeOwned + Default>(s: &str) -> T {
     serde_json::from_value(Value::String(s.to_string())).unwrap_or_default()
 }
 
+/// A nullable JSON column: `None` for NULL, JSON null or text that doesn't parse.
+fn opt_json(s: Option<String>) -> Option<Value> {
+    s.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| !v.is_null())
+}
+
+/// A stored intent: `None` for SQL NULL; text that doesn't parse is kept as a JSON string, so it
+/// never resolves (the row keeps its last definition) and is never rewritten as something else.
+fn intent_json(s: Option<String>) -> Option<Value> {
+    let s = s?;
+    match serde_json::from_str::<Value>(&s) {
+        Ok(Value::Null) => None,
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(error = %e, "a stored intent can't be read; keeping the last definition");
+            Some(Value::String(s))
+        }
+    }
+}
+
 fn to_json<T: Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string(v)?)
 }
@@ -78,13 +98,59 @@ pub fn load_selected(
 ) -> Result<Model> {
     let mut m = load_parts(conn, only)?;
     m.modules = modules.clone();
+    // Live defaults (#12): each lookup provider resolved again from its intent, with this
+    // release's code defaults and presets.
+    let providers = std::mem::take(&mut m.lookup_providers);
+    m.lookup_providers = providers
+        .into_iter()
+        .map(|(id, p)| (id, super::live::refreshed(modules, p)))
+        .collect();
     Ok(m)
+}
+
+/// Writes each lookup provider's effective definition into its typed columns where it no longer
+/// matches what they hold (#12): a release with other defaults or presets changes the
+/// definitions of providers that inherit them, and SQL readers of those columns (verdict
+/// retention's `cache_json`) see the change too. Run at start, before the runtime reads them.
+/// Returns the providers whose definition changed.
+pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalogues) -> Result<Vec<String>> {
+    let raw = load_parts(tx, Some(EntityKind::LookupProvider))?;
+    let mut changed = Vec::new();
+    for (id, p) in raw.lookup_providers {
+        let now = super::live::refreshed(modules, p.clone());
+        if now != p {
+            write_provider(tx, &now)?;
+            changed.push(id);
+        }
+    }
+    // Upstreams and groups (#12, `net_live`): `load_parts` resolves them from their intents;
+    // their rows are brought in line here.
+    // A row whose intent can't be read keeps its text: it isn't rewritten.
+    let unreadable = |s: &Option<Value>| matches!(s, Some(Value::String(_)));
+    let m = load_parts(tx, Some(EntityKind::Upstream))?;
+    for u in m
+        .upstreams
+        .values()
+        .filter(|u| u.owner.is_none() && !unreadable(&u.stored))
+    {
+        write_upstream(tx, u)?;
+    }
+    for g in m.upstream_groups.values().filter(|g| !unreadable(&g.stored)) {
+        write_group(tx, g)?;
+    }
+    Ok(changed)
 }
 
 fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     // Feeds come with their providers (the feeds runtime and the feed pages need both).
+    // Upstreams come with their groups: a group preset's members are built from the group
+    // (`net_live::add_owned`).
     let want = |k: EntityKind| {
-        only.is_none_or(|o| o == k || (o == EntityKind::Feed && k == EntityKind::FeedProvider))
+        only.is_none_or(|o| {
+            o == k
+                || (o == EntityKind::Feed && k == EntityKind::FeedProvider)
+                || (o == EntityKind::Upstream && k == EntityKind::UpstreamGroup)
+        })
     };
     let mut m = Model {
         settings: settings::load(conn)?,
@@ -185,7 +251,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
 
     if want(EntityKind::Upstream) {
         let mut st = conn.prepare(
-            "SELECT id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator FROM upstreams",
+            "SELECT id, name, protocol, ip, port, tls_host, path, trust_store_id, operator, preset_json, intent_json, block_page_ips_json FROM upstreams",
         )?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamDef {
@@ -202,10 +268,17 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 path: r.get(6)?,
                 trust_store: r.get(7)?,
                 operator: r.get(8)?,
+                preset: opt_json(r.get(9)?),
+                owner: None,
+                stored: intent_json(r.get(10)?),
+                block_page_ips: opt_json(r.get(11)?)
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default(),
             })
         })?;
         for u in rows {
-            let u = u?;
+            // Live defaults (#12): resolved again from its intent with this release's presets.
+            let u = super::net_live::refreshed_upstream(u?);
             m.upstreams.insert(u.id.clone(), u);
         }
     }
@@ -217,9 +290,31 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             m.proxies.insert(p.id.clone(), p);
         }
     }
+    if want(EntityKind::TrustStore) {
+        let mut st = conn.prepare("SELECT id, name, pem FROM trust_stores")?;
+        let rows = st.query_map([], |r| {
+            Ok(TrustStoreDef {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                pem: r.get(2)?,
+                certificates: vec![],
+            })
+        })?;
+        for t in rows {
+            let t = t?;
+            m.trust_stores.insert(t.id.clone(), t);
+        }
+    }
+    if want(EntityKind::Network) {
+        let mut st = conn.prepare("SELECT body_json FROM networks")?;
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            let n: NetworkDef = serde_json::from_str(&row?)?;
+            m.networks.insert(n.id.clone(), n);
+        }
+    }
     if want(EntityKind::UpstreamGroup) {
         let mut st =
-            conn.prepare("SELECT id, name, strategy, optimistic, members_json FROM upstream_groups")?;
+            conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json FROM upstream_groups")?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamGroupDef {
                 proxy: DirectConnection,
@@ -228,11 +323,23 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 strategy: parse_enum(&r.get::<_, String>(2)?),
                 optimistic: r.get::<_, i64>(3)? != 0,
                 upstreams: json("group members", r.get(4)?),
+                preset: opt_json(r.get(5)?),
+                exclude: opt_json(r.get(6)?)
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default(),
+                members: vec![],
+                stored: intent_json(r.get(7)?),
+                owned_last: opt_json(r.get(8)?)
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default(),
             })
         })?;
         for g in rows {
-            let g = g?;
+            let g = super::net_live::refreshed_group(g?);
             m.upstream_groups.insert(g.id.clone(), g);
+        }
+        if want(EntityKind::Upstream) {
+            super::net_live::add_owned(&mut m);
         }
     }
 
@@ -259,7 +366,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut st = conn.prepare(
-            "SELECT id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id
+            "SELECT id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id,
+                    trust_store_id
              FROM feed_providers",
         )?;
         let rows = st.query_map([], |r| {
@@ -275,6 +383,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 files: json("feed provider files", r.get(7)?),
                 exclude: json("feed provider exclude", r.get(8)?),
                 proxy: r.get(9)?,
+                trust_store: r.get(10)?,
             })
         })?;
         for p in rows {
@@ -363,7 +472,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         let mut st = conn.prepare(
             "SELECT id, name, module, config_json, before_answer_timeout_ms, after_answer_timeout_ms, fail_mode, retries,
                     recheck_json, scope_json, cache_json, limits_json, breaker_json, after_answer_max_attempts,
-                    category, cache_generation, preset_json, last_self_test_json FROM lookup_providers",
+                    category, cache_generation, preset_json, last_self_test_json, intent_json, trust_store_id
+             FROM lookup_providers",
         )?;
         let rows = st.query_map([], |r| {
             let mut settings = picket_api::edge_config::LookupSettings {
@@ -381,6 +491,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             settings.after_answer_max_attempts = u32::try_from(r.get::<_, i64>(13)?).unwrap_or(5);
             Ok(LookupProviderDef {
                 proxy: DirectConnection,
+                trust_store: r.get(19)?,
                 id: r.get(0)?,
                 name: r.get(1)?,
                 module: r.get(2)?,
@@ -394,6 +505,15 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 last_self_test: r
                     .get::<_, Option<String>>(17)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
+                // SQL NULL: a row written without an intent (adopted). Text that doesn't read is
+                // kept as it is (a string, which never resolves), so the provider keeps its
+                // definition and nothing overwrites the intent with adopted overrides.
+                stored: r.get::<_, Option<String>>(18)?.map(|s| {
+                    serde_json::from_str(&s).unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "a lookup provider's stored intent doesn't read; keeping its last definition");
+                        Value::String(s)
+                    })
+                }),
             })
         })?;
         for p in rows {
@@ -505,13 +625,20 @@ pub fn write_profile(tx: &Transaction<'_>, p: &ProfileDef) -> Result<()> {
     Ok(())
 }
 
+/// Writes an upstream's row (its effective definition, preset and intent). A group's owned
+/// member is never stored: every read builds it from the group (`net_live`).
 pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
+    if u.owner.is_some() {
+        return Ok(());
+    }
     tx.execute(
-        "INSERT INTO upstreams(id, name, protocol, ip, port, tls_host, path, trust_store_pem, operator)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO upstreams(id, name, protocol, ip, port, tls_host, path, trust_store_id, operator, preset_json, intent_json, block_page_ips_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, protocol = excluded.protocol, ip = excluded.ip,
             port = excluded.port, tls_host = excluded.tls_host, path = excluded.path,
-            trust_store_pem = excluded.trust_store_pem, operator = excluded.operator",
+            trust_store_id = excluded.trust_store_id, operator = excluded.operator,
+            preset_json = excluded.preset_json, intent_json = excluded.intent_json,
+            block_page_ips_json = excluded.block_page_ips_json",
         params![
             u.id,
             u.name,
@@ -521,7 +648,10 @@ pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
             u.tls_host,
             u.path,
             u.trust_store,
-            u.operator
+            u.operator,
+            u.preset.as_ref().map(to_json).transpose()?,
+            to_json(&super::net_live::stored_of_upstream(u))?,
+            to_json(&u.block_page_ips)?
         ],
     )?;
     Ok(())
@@ -536,12 +666,44 @@ pub fn write_proxy(tx: &Transaction<'_>, p: &ProxyDef) -> Result<()> {
     Ok(())
 }
 
+pub fn write_trust_store(tx: &Transaction<'_>, t: &TrustStoreDef) -> Result<()> {
+    tx.execute(
+        "INSERT INTO trust_stores(id, name, pem) VALUES (?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, pem = excluded.pem",
+        params![t.id, t.name, t.pem],
+    )?;
+    Ok(())
+}
+
+/// Stores one of the admin's networks (the built-in ones are never stored).
+pub fn write_network(tx: &Transaction<'_>, n: &NetworkDef) -> Result<()> {
+    tx.execute(
+        "INSERT INTO networks(id, body_json) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET body_json = excluded.body_json",
+        params![n.id, to_json(n)?],
+    )?;
+    Ok(())
+}
+
 pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
     tx.execute(
-        "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json) VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, strategy = excluded.strategy,
-            optimistic = excluded.optimistic, members_json = excluded.members_json",
-        params![g.id, g.name, enum_str(&g.strategy), g.optimistic as i64, to_json(&g.upstreams)?],
+            optimistic = excluded.optimistic, members_json = excluded.members_json,
+            preset_json = excluded.preset_json, exclude_json = excluded.exclude_json, intent_json = excluded.intent_json,
+            owned_json = excluded.owned_json",
+        params![
+            g.id,
+            g.name,
+            enum_str(&g.strategy),
+            g.optimistic as i64,
+            to_json(&g.upstreams)?,
+            g.preset.as_ref().map(to_json).transpose()?,
+            to_json(&g.exclude)?,
+            to_json(&super::net_live::stored_of_group(g))?,
+            to_json(&super::net_live::owned(g))?
+        ],
     )?;
     Ok(())
 }
@@ -586,11 +748,12 @@ pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
 
 pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<()> {
     tx.execute(
-        "INSERT INTO feed_providers(id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "INSERT INTO feed_providers(id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id,
+            trust_store_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled, module = excluded.module,
             config_json = excluded.config_json, trigger_json = excluded.trigger_json, files_json = excluded.files_json,
-            exclude_json = excluded.exclude_json, proxy_id = excluded.proxy_id",
+            exclude_json = excluded.exclude_json, proxy_id = excluded.proxy_id, trust_store_id = excluded.trust_store_id",
         params![
             p.id,
             p.name,
@@ -601,7 +764,8 @@ pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<
             to_json(&p.trigger)?,
             to_json(&p.files)?,
             to_json(&p.exclude)?,
-            p.proxy
+            p.proxy,
+            p.trust_store
         ],
     )?;
     tx.execute(
@@ -646,15 +810,16 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
     tx.execute(
         "INSERT INTO lookup_providers(id, name, module, config_json, before_answer_timeout_ms, after_answer_timeout_ms, fail_mode,
             retries, recheck_json, scope_json, cache_json, limits_json, breaker_json, after_answer_max_attempts, category,
-            cache_generation, preset_json, last_self_test_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            cache_generation, preset_json, last_self_test_json, intent_json, trust_store_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, module = excluded.module,
             config_json = excluded.config_json, before_answer_timeout_ms = excluded.before_answer_timeout_ms,
             after_answer_timeout_ms = excluded.after_answer_timeout_ms, fail_mode = excluded.fail_mode, retries = excluded.retries,
             recheck_json = excluded.recheck_json, scope_json = excluded.scope_json, cache_json = excluded.cache_json,
             limits_json = excluded.limits_json, breaker_json = excluded.breaker_json,
             after_answer_max_attempts = excluded.after_answer_max_attempts, category = excluded.category,
-            cache_generation = excluded.cache_generation, preset_json = excluded.preset_json",
+            cache_generation = excluded.cache_generation, preset_json = excluded.preset_json,
+            intent_json = excluded.intent_json, trust_store_id = excluded.trust_store_id",
         params![
             p.id,
             p.name,
@@ -673,7 +838,9 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
             p.category.as_str(),
             p.cache_generation,
             p.preset.as_ref().map(to_json).transpose()?,
-            p.last_self_test.as_ref().map(to_json).transpose()?
+            p.last_self_test.as_ref().map(to_json).transpose()?,
+            to_json(&super::live::stored_of(p))?,
+            p.trust_store
         ],
     )?;
     Ok(())
@@ -761,6 +928,12 @@ fn delete_rows(tx: &Transaction<'_>, kind: EntityKind, id: &str) -> Result<()> {
         }
         EntityKind::Proxy => {
             tx.execute("DELETE FROM proxies WHERE id = ?1", [id])?;
+        }
+        EntityKind::TrustStore => {
+            tx.execute("DELETE FROM trust_stores WHERE id = ?1", [id])?;
+        }
+        EntityKind::Network => {
+            tx.execute("DELETE FROM networks WHERE id = ?1", [id])?;
         }
         EntityKind::UpstreamGroup => {
             tx.execute("DELETE FROM upstream_groups WHERE id = ?1", [id])?;
@@ -1013,6 +1186,9 @@ pub fn apply_selected(
     let mut unselected: Vec<String> = Vec::new();
     let id = match op {
         Op::Delete(id) => {
+            if kind == EntityKind::Network {
+                super::networks::refuse_delete(&before, &id)?;
+            }
             if system::is_system(kind, &id)
                 || (kind == EntityKind::FeedProvider
                     && before.feed_providers.get(&id).is_some_and(|p| p.system))
@@ -1025,6 +1201,13 @@ pub fn apply_selected(
             if before.entity_value(kind, &id).is_none() {
                 return Err(CoreError::NotFound(format!("no {} {id:?}", kind.as_str())));
             }
+            if kind == EntityKind::Upstream
+                && let Some(owner) = before.upstreams.get(&id).and_then(|u| u.owner.as_deref())
+            {
+                return Err(CoreError::Conflict(format!(
+                    "upstream {id:?} is a member of group {owner:?}'s preset: leave it out of that group instead (exclude its slot)"
+                )));
+            }
             if kind == EntityKind::Proxy {
                 let users: Vec<_> = before
                     .feed_providers
@@ -1035,6 +1218,21 @@ pub fn apply_selected(
                 if !users.is_empty() {
                     return Err(CoreError::Conflict(format!(
                         "proxy {id:?} is used by feed providers {}",
+                        users.join(", ")
+                    )));
+                }
+            }
+            if kind == EntityKind::TrustStore {
+                // Decision record 0220: a store is never deleted while something trusts it (its
+                // "Used by", from the references graph).
+                let users: Vec<String> = super::refs::of(&before, kind, &id)
+                    .used_by
+                    .iter()
+                    .map(|r| format!("{} {:?}", r.kind.as_str().replace('_', " "), r.id))
+                    .collect();
+                if !users.is_empty() {
+                    return Err(CoreError::Conflict(format!(
+                        "trust store {id:?} is used by {}: choose another trust store there first",
                         users.join(", ")
                     )));
                 }
@@ -1142,6 +1340,16 @@ pub fn apply_selected(
         for i in validate::credential_issues(&after, kind, &id) {
             if !errors.contains(&i) {
                 errors.push(i);
+            }
+        }
+        if matches!(
+            kind,
+            EntityKind::LookupProvider | EntityKind::Upstream | EntityKind::UpstreamGroup
+        ) {
+            for i in validate::preset_issues(&after, kind, &id) {
+                if !errors.iter().any(|e| e.code == i.code && e.id == i.id) {
+                    errors.push(i);
+                }
             }
         }
     }
@@ -1274,6 +1482,18 @@ pub fn for_ui(kind: EntityKind, mut v: Value) -> Value {
             *x = super::credentials::mask(x);
         }
     }
+    // A trust store's certificates as parsed (subject, issuer, validity), for the UI.
+    if kind == EntityKind::TrustStore
+        && let Some(pem) = v.get("pem").and_then(Value::as_str)
+    {
+        let certs = super::trust::summaries(pem);
+        if let Some(o) = v.as_object_mut() {
+            o.insert(
+                "certificates".into(),
+                serde_json::to_value(certs).unwrap_or(Value::Null),
+            );
+        }
+    }
     v
 }
 
@@ -1307,7 +1527,13 @@ fn remove(m: &mut Model, kind: EntityKind, id: &str) {
         EntityKind::Profile => drop(m.profiles.remove(id)),
         EntityKind::Upstream => drop(m.upstreams.remove(id)),
         EntityKind::Proxy => drop(m.proxies.remove(id)),
-        EntityKind::UpstreamGroup => drop(m.upstream_groups.remove(id)),
+        EntityKind::TrustStore => drop(m.trust_stores.remove(id)),
+        EntityKind::Network => drop(m.networks.remove(id)),
+        EntityKind::UpstreamGroup => {
+            m.upstream_groups.remove(id);
+            // Its owned members go with it.
+            super::net_live::add_owned(m);
+        }
         EntityKind::ForwardZone => drop(m.forward_zones.remove(id)),
         EntityKind::FeedProvider => drop(m.feed_providers.remove(id)),
         EntityKind::Feed => drop(m.feeds.remove(id)),
@@ -1401,8 +1627,20 @@ fn insert(
             id
         }
         EntityKind::Upstream => {
-            let mut u: UpstreamDef = parse(kind, body)?;
+            // Live defaults (#12): the body is the upstream's intent (`net_live`).
+            if !body.is_object() {
+                return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
+            }
+            let (managed, stored) = super::net_live::split(super::net_live::Kind::Upstream, &body);
+            let mut u = super::net_live::resolve_upstream(&managed, &stored)
+                .map_err(|e| invalid(crate::util::sanitize_for_message(&e, 400)))?
+                .0;
             let id = resolve_id!(u, id);
+            if let Some(owner) = m.upstreams.get(&id).and_then(|o| o.owner.clone()) {
+                return Err(invalid(format!(
+                    "upstream {id} is a member of group {owner}'s preset: change the group (leave the member out, or add your own upstreams)"
+                )));
+            }
             m.upstreams.insert(id.clone(), u);
             id
         }
@@ -1416,10 +1654,61 @@ fn insert(
             m.proxies.insert(id.clone(), p);
             id
         }
+        EntityKind::TrustStore => {
+            let mut body = body;
+            if let (Some(id), Some(fields)) = (path_id, body.as_object_mut()) {
+                fields.entry("id").or_insert_with(|| Value::String(id.into()));
+            }
+            let mut t: TrustStoreDef = parse(kind, body)?;
+            let id = resolve_id!(t, id);
+            // Read-only: what a read shows of the certificates is worked out from the PEM.
+            t.certificates.clear();
+            // Stored as plain PEM, so every reader takes exactly what validation took.
+            t.pem = super::trust::normalized(&t.pem);
+            m.trust_stores.insert(id.clone(), t);
+            id
+        }
+        EntityKind::Network => {
+            if let Some(p) = path_id.filter(|p| super::networks::is_builtin(p)) {
+                return Err(CoreError::Forbidden(format!(
+                    "network {p:?} is built in: it can't be edited or deleted"
+                )));
+            }
+            let mut body = body;
+            if let (Some(id), Some(fields)) = (path_id, body.as_object_mut()) {
+                fields.entry("id").or_insert_with(|| Value::String(id.into()));
+            }
+            let mut n: NetworkDef = parse(kind, body)?;
+            let id = resolve_id!(n, id);
+            n.system = false;
+            n.entries = n
+                .entries
+                .iter()
+                .map(|e| super::networks::normalize_entry(e))
+                .collect();
+            m.networks.insert(id.clone(), n);
+            id
+        }
         EntityKind::UpstreamGroup => {
-            let mut g: UpstreamGroupDef = parse(kind, body)?;
+            // Live defaults (#12): the body is the group's intent (`net_live`); its preset's
+            // members are built again in the model.
+            if !body.is_object() {
+                return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
+            }
+            let mut body = body;
+            // The path's id, also over an empty one: the members' ids are built from it.
+            if let (Some(id), Some(fields)) = (path_id, body.as_object_mut())
+                && fields.get("id").and_then(Value::as_str).is_none_or(str::is_empty)
+            {
+                fields.insert("id".into(), Value::String(id.into()));
+            }
+            let (managed, stored) = super::net_live::split(super::net_live::Kind::Group, &body);
+            let mut g = super::net_live::resolve_group(&managed, &stored)
+                .map_err(|e| invalid(crate::util::sanitize_for_message(&e, 400)))?
+                .0;
             let id = resolve_id!(g, id);
             m.upstream_groups.insert(id.clone(), g);
+            super::net_live::add_owned(m);
             id
         }
         EntityKind::ForwardZone => {
@@ -1488,7 +1777,17 @@ fn insert(
             id
         }
         EntityKind::LookupProvider => {
-            let mut p: LookupProviderDef = parse(kind, body)?;
+            // Live defaults (#12): the body is the provider's intent. What it sends is stored
+            // as overrides (a field it leaves out inherits; a full object overrides every
+            // field); the definition is resolved from the code defaults, the preset it names and
+            // those overrides.
+            let (managed, stored) = super::live::split(&body);
+            if !body.is_object() {
+                return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
+            }
+            let mut p = super::live::resolve(&m.modules, &managed, &stored)
+                .map_err(|e| invalid(crate::util::sanitize_for_message(&e, 400)))?
+                .0;
             let id = resolve_id!(p, id);
             match m.lookup_providers.get(&id) {
                 None => p.cache_generation = picket_api::ids::new_id64(),
@@ -1547,10 +1846,23 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
                     || old.authentication != proxy.authentication
                     || old.protocol != proxy.protocol
                     || old.tls_server_name != proxy.tls_server_name
+                    || old.trust_store != proxy.trust_store
             }) {
                 invalidate_proxy_consumers(tx, id)?;
             }
         }
+        EntityKind::TrustStore => {
+            let store = &after.trust_stores[id];
+            write_trust_store(tx, store)?;
+            if before
+                .trust_stores
+                .get(id)
+                .is_some_and(|old| old.pem != store.pem)
+            {
+                invalidate_trust_store_consumers(tx, after, id)?;
+            }
+        }
+        EntityKind::Network => write_network(tx, &after.networks[id])?,
         EntityKind::UpstreamGroup => write_group(tx, &after.upstream_groups[id])?,
         EntityKind::ForwardZone => write_zone(tx, &after.forward_zones[id])?,
         EntityKind::FeedProvider => persist_provider(tx, before, after, id)?,
@@ -1592,18 +1904,51 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
 /// Discard in-flight observations and HTTP validators when a shared route changes.
 fn invalidate_proxy_consumers(tx: &Transaction<'_>, proxy: &str) -> Result<()> {
     let mut providers = tx.prepare("SELECT id FROM feed_providers WHERE proxy_id = ?1")?;
-    for provider in providers.query_map([proxy], |r| r.get::<_, String>(0))? {
-        let id = provider?;
-        invalidate_provider_source(tx, &id, false)?;
-        tx.execute(
-            "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",
-            [&id],
-        )?;
-        crate::feeds::store::new_provider_list_gen(tx, &id)?;
-        let mut feeds = tx.prepare("SELECT id FROM feeds WHERE provider_id = ?1")?;
-        for feed in feeds.query_map([&id], |r| r.get::<_, String>(0))? {
-            invalidate_feed_source(tx, &feed?)?;
-        }
+    let ids: Vec<String> = providers
+        .query_map([proxy], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ids {
+        invalidate_provider_route(tx, &id)?;
+    }
+    Ok(())
+}
+
+/// A provider whose connection route changed (its proxy, the proxy's settings or trust, or its
+/// own trust store): a new source and route generation, so checks, redirects and SQS
+/// connections in flight stop and pooled clients are rebuilt.
+fn invalidate_provider_route(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    invalidate_provider_source(tx, id, false)?;
+    tx.execute(
+        "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",
+        [id],
+    )?;
+    crate::feeds::store::new_provider_list_gen(tx, id)?;
+    let mut feeds = tx.prepare("SELECT id FROM feeds WHERE provider_id = ?1")?;
+    let feed_ids: Vec<String> = feeds
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for feed in feed_ids {
+        invalidate_feed_source(tx, &feed)?;
+    }
+    Ok(())
+}
+
+/// A trust store whose certificates changed: every feed provider that trusts it, directly or
+/// through its HTTPS proxy, gets a new route ([`invalidate_provider_route`]).
+fn invalidate_trust_store_consumers(tx: &Transaction<'_>, after: &Model, store: &str) -> Result<()> {
+    let mut providers = tx.prepare("SELECT id FROM feed_providers WHERE trust_store_id = ?1")?;
+    let ids: Vec<String> = providers
+        .query_map([store], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ids {
+        invalidate_provider_route(tx, &id)?;
+    }
+    for proxy in after
+        .proxies
+        .values()
+        .filter(|p| p.trust_store.as_deref() == Some(store))
+    {
+        invalidate_proxy_consumers(tx, &proxy.id)?;
     }
     Ok(())
 }
@@ -1645,12 +1990,12 @@ fn persist_provider(tx: &Transaction<'_>, before: &Model, after: &Model, id: &st
             .unwrap_or_default()
     };
     let created = old.is_none();
-    let source_changed =
-        old.is_some_and(|o| o.module != p.module || o.config != p.config || o.proxy != p.proxy);
+    let route_changed = old.is_some_and(|o| o.proxy != p.proxy || o.trust_store != p.trust_store);
+    let source_changed = route_changed || old.is_some_and(|o| o.module != p.module || o.config != p.config);
     let elsewhere = old.is_some_and(|o| key(o) != key(p));
     if created || source_changed {
         invalidate_provider_source(tx, id, created)?;
-        if old.is_some_and(|o| o.proxy != p.proxy) {
+        if route_changed {
             tx.execute(
                 "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",
                 [id],
@@ -1964,6 +2309,10 @@ fn entity_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
         EntityKind::Profile => vals(&m.profiles),
         EntityKind::Upstream => vals(&m.upstreams),
         EntityKind::Proxy => vals(&m.proxies),
+        EntityKind::TrustStore => vals(&m.trust_stores),
+        EntityKind::Network => super::networks::all(m)
+            .filter_map(|n| serde_json::to_value(n).ok().map(|v| (n.id.clone(), v)))
+            .collect(),
         EntityKind::UpstreamGroup => vals(&m.upstream_groups),
         EntityKind::ForwardZone => vals(&m.forward_zones),
         EntityKind::FeedProvider => vals(&m.feed_providers),

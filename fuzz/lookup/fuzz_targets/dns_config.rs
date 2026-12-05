@@ -1,5 +1,6 @@
 //! `dns` configs and preset parameters from arbitrary JSON: never panic; an accepted config keeps
-//! the spec's bounds; a preset's config is always accepted.
+//! the spec's bounds; a preset's config, with the servers core expands from a provider's group
+//! (#11: presets leave the servers to the group), is always accepted.
 
 #![no_main]
 
@@ -27,7 +28,9 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     for p in dns::Module.presets() {
-        if let Ok((built, _)) = (p.build)(&value) {
+        if let Ok((mut built, _)) = (p.build)(&value) {
+            built["transport"] = serde_json::json!("dot");
+            built["servers"] = serde_json::json!([{"ip": "192.0.2.1", "tls_host": "dns.example"}]);
             serde_json::from_value::<Config>(built).expect("a preset builds a valid config");
         }
     }

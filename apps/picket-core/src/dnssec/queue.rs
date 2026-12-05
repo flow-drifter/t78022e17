@@ -15,6 +15,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::validator::Outcome;
+use crate::config::shared::{Identity, Refs};
 
 /// The queue's cap (README §2 Bounded).
 pub const QUEUE_CAP: i64 = 50_000;
@@ -71,6 +72,71 @@ pub struct RecRef {
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The upstream that answered it, as its edge logged it (`None` when the record doesn't say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Identity>,
+}
+
+/// Who answered an item's records (core.md §8 "Cross-check of unsigned answers"): kept apart
+/// from the example records, so every record that joins counts, however many there are.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answered {
+    /// The answering upstreams, as their edges logged them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by: Vec<Identity>,
+    /// Who answered isn't known in full: a record that doesn't say which upstream answered (an
+    /// answer the edge made itself), or more answering upstreams than an item keeps
+    /// ([`MAX_NAMED`]). The cross-check then gives no answer: the group's members now may not be
+    /// who answered then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+}
+
+impl Answered {
+    /// Adds one record's answering upstream; a record that doesn't say makes it incomplete.
+    pub fn join(&mut self, r: &RecRef) {
+        match &r.answered {
+            Some(a) => self.add(a),
+            None => self.incomplete = true,
+        }
+    }
+
+    /// Adds everything `other` holds.
+    pub fn absorb(&mut self, other: &Answered) {
+        for a in &other.by {
+            self.add(a);
+        }
+        self.incomplete |= other.incomplete;
+    }
+
+    fn add(&mut self, a: &Identity) {
+        if self.by.contains(a) {
+            return;
+        }
+        if self.by.len() < MAX_NAMED {
+            self.by.push(a.clone());
+        } else {
+            self.incomplete = true;
+        }
+    }
+
+    /// Everyone a checker must be independent of: each answering upstream as its edge logged it
+    /// and as core holds it now. `None` when who answered isn't known in full.
+    pub fn independent_of(&self, refs: &Refs) -> Option<Vec<Identity>> {
+        // Nobody known to have answered (an item no longer queued, a context that didn't parse)
+        // is not "independent of everyone": no answer either.
+        if self.incomplete || self.by.is_empty() || !refs.loaded {
+            return None;
+        }
+        let mut v = self.by.clone();
+        v.extend(
+            self.by
+                .iter()
+                .filter_map(|a| refs.upstreams.get(&a.upstream))
+                .cloned(),
+        );
+        Some(v)
+    }
 }
 
 /// What an item gathers from the records that share its check (core.md §8: "A queued item
@@ -97,6 +163,9 @@ pub struct Context {
     /// Records that joined.
     #[serde(default)]
     pub n: u64,
+    /// Who answered them (the negative cross-check carries it over, [`super::crosscheck`]).
+    #[serde(default)]
+    pub answered: Answered,
 }
 
 fn push_named(v: &mut Vec<String>, s: &str) {
@@ -120,6 +189,7 @@ impl Context {
         if let Some(g) = &r.group {
             push_named(&mut self.groups, g);
         }
+        self.answered.join(r);
         if self.records.len() < MAX_RECORDS {
             self.records.push(r.clone());
         }
@@ -450,7 +520,51 @@ mod tests {
             client: format!("10.0.0.{seq}"),
             group: Some("cloudflare".into()),
             profile: None,
+            answered: None,
         }
+    }
+
+    fn ident(upstream: &str, ip: &str, operator: &str) -> Identity {
+        Identity::logged(upstream, ip.parse().unwrap(), None, Some(operator))
+    }
+
+    #[test]
+    fn who_answered_counts_every_record_and_fails_closed() {
+        let mut a = Answered::default();
+        let by = |u: &str, ip: &str| RecRef {
+            answered: Some(ident(u, ip, "lan")),
+            ..rec("e1", 1)
+        };
+        a.join(&by("u1", "10.0.0.1"));
+        a.join(&by("u1", "10.0.0.1"));
+        assert_eq!(a.by.len(), 1);
+        let mut refs = Refs {
+            loaded: true,
+            ..Refs::default()
+        };
+        // Unread references judge nothing.
+        assert_eq!(a.independent_of(&Refs::default()), None);
+        // Each answering upstream also counts as core holds it now (an edit since moved it).
+        refs.upstreams
+            .insert("u1".into(), ident("u1", "10.0.0.9", "other"));
+        let v = a.independent_of(&refs).unwrap();
+        assert!(v.contains(&ident("u1", "10.0.0.1", "lan")));
+        assert!(v.contains(&ident("u1", "10.0.0.9", "other")));
+        // It carries over whole.
+        let mut c = Answered::default();
+        c.absorb(&a);
+        assert_eq!(c, a);
+        // A record that doesn't say who answered: its group's members now may not be who
+        // answered then, so nobody can be judged independent.
+        a.join(&rec("e1", 2));
+        assert_eq!(a.independent_of(&refs), None);
+        // Past the cap, who answered isn't known in full either.
+        let mut full = Answered::default();
+        for i in 0..=MAX_NAMED {
+            full.join(&by(&format!("u{i}"), &format!("10.1.{}.{}", i / 250, i % 250)));
+        }
+        assert!(full.incomplete);
+        assert_eq!(full.independent_of(&Refs::default()), None);
     }
 
     #[test]

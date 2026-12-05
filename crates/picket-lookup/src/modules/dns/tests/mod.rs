@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use self::msg::{Msg, a, aaaa, ede, n, ptr, soa};
-use super::config::{Config, PLAIN_DNS_WARNING};
+use super::config::{Config, PLAIN_DNS_WARNING, RawConfig};
 use super::presets::{Encrypted, NextDnsParams, nextdns_config, quad9_config};
 use super::{Module, SERVER_TIMEOUT};
 use crate::ctx::{DnsClientError, DnsServer, LookupCtx, SystemClock};
@@ -685,7 +685,7 @@ async fn per_server_timeout_fits_a_short_async_timeout() {
             sent: Default::default(),
         });
         let d2 = dns.clone();
-        let factory: crate::ctx::ConnectionFactory = Arc::new(move |_: &str| {
+        let factory: crate::ctx::ConnectionFactory = Arc::new(move |_: &crate::client::ProviderSpec| {
             connections(
                 MockHttp::new(|_| Err(crate::ctx::HttpError::Refused("no".into()))),
                 d2.clone(),
@@ -703,6 +703,7 @@ async fn per_server_timeout_fits_a_short_async_timeout() {
                                                            {"ip": "192.0.2.2", "tls_host": "r.example"}]}),
                 generation: "3f9a0c17d2e84b65".into(),
                 settings,
+                trust_store: None,
             },
             &Default::default(),
             ClientOptions::new(Role::Core, Arc::new(crate::Registry::builtin()), factory),
@@ -954,7 +955,15 @@ fn schema_warns_about_plain_dns() {
         PLAIN_DNS_WARNING,
         "Plain DNS is unencrypted. Every name this provider looks up is sent in clear text, and anyone on the network path can read it or change the answer, letting a blocked name through or blocking any name. Use DoT or DoH unless the resolver offers neither."
     );
-    assert_eq!(schema["properties"]["servers"]["maxItems"], 8);
+    // `servers`: a list of 1–8, or a shared upstream group by id.
+    let servers = &schema["$defs"]["RawServers"]["anyOf"];
+    assert_eq!(servers[0]["maxItems"], 8);
+    assert_eq!(servers[0]["minItems"], 1);
+    assert_eq!(servers[1]["$ref"], "#/$defs/GroupRef");
+    assert_eq!(
+        schema["$defs"]["GroupRef"]["properties"]["group"]["x-picket-ref"],
+        "upstream_group"
+    );
     assert_eq!(schema["properties"]["rules"]["maxItems"], 32);
 }
 
@@ -972,22 +981,29 @@ fn quad9_preset_exactly() {
      "self_test": {"name": "isitblocked.org", "expect": "block", "cron": "0 * * * *"}});
     let presets = Module.presets();
     let q9 = presets.iter().find(|p| p.id == "quad9").unwrap();
+    // The preset says what Quad9's answers mean; the servers are the provider's group (#11).
+    let built = |s: &Value| {
+        let mut s = s.clone();
+        let o = s.as_object_mut().unwrap();
+        o.remove("transport");
+        o.remove("servers");
+        s
+    };
     let (cfg, cat) = (q9.build)(&json!({})).unwrap();
-    assert_eq!(cfg, spec);
+    assert_eq!(cfg, built(&spec));
     assert_eq!(cat, Some(Category::Security));
-    assert_eq!((q9.build)(&Value::Null).unwrap().0, spec);
-    let (doh, _) = (q9.build)(&json!({"transport": "doh"})).unwrap();
-    assert_eq!(doh["transport"], "doh");
+    assert_eq!((q9.build)(&Value::Null).unwrap().0, cfg);
+    assert!(
+        (q9.build)(&json!({"transport": "doh"})).is_err(),
+        "the transport is the group's"
+    );
+    // As core expands a `quad9` group, it runs as the spec gives it.
+    check(spec).unwrap();
+    let doh = quad9_config(Encrypted::Doh);
     for s in doh["servers"].as_array().unwrap() {
         assert_eq!(s["tls_host"], "dns.quad9.net");
         assert_eq!(s["path"], "/dns-query");
     }
-    assert_eq!(doh["rules"], spec["rules"]);
-    assert!(
-        (q9.build)(&json!({"transport": "udp"})).is_err(),
-        "presets don't offer plain DNS"
-    );
-    check(cfg).unwrap();
     check(doh).unwrap();
 }
 
@@ -995,29 +1011,43 @@ fn quad9_preset_exactly() {
 fn nextdns_preset_exactly() {
     let presets = Module.presets();
     let nd = presets.iter().find(|p| p.id == "nextdns").unwrap();
-    let (cfg, cat) = (nd.build)(&json!({"profile": "abc123", "self_test": "denied.example"})).unwrap();
+    let (cfg, cat) = (nd.build)(&json!({"self_test": "denied.example"})).unwrap();
     assert_eq!(cat, Some(Category::Mixed));
     assert_eq!(
         cfg,
-        json!({"transport": "dot",
-               "servers": [{"ip": "45.90.28.0", "tls_host": "abc123.dns.nextdns.io"},
-                           {"ip": "45.90.30.0", "tls_host": "abc123.dns.nextdns.io"},
-                           {"ip": "2a07:a8c0::", "tls_host": "abc123.dns.nextdns.io"},
-                           {"ip": "2a07:a8c1::", "tls_host": "abc123.dns.nextdns.io"}],
-               "qtype": "A",
+        json!({"qtype": "A",
                "rules": [{"id": "blocked", "when": {"ede": [15, 16, 17]}, "verdict": "block"},
                          {"id": "sinkhole", "when": {"answers_in": ["0.0.0.0", "::"]}, "verdict": "block"}],
                "self_test": {"name": "denied.example", "expect": "block", "cron": "0 * * * *"}})
     );
-    let (doh, _) = (nd.build)(&json!({"profile": "abc123", "transport": "doh"})).unwrap();
+    assert!((nd.build)(&json!({})).unwrap().0.get("self_test").is_none());
+    assert!(
+        (nd.build)(&json!({"profile": "abc123"})).is_err(),
+        "the profile is the group's"
+    );
+    assert!((nd.build)(&json!({"self_test": "../x"})).is_err());
+    // As core expands a `nextdns` group for profile abc123.
+    let p = NextDnsParams {
+        profile: "abc123".into(),
+        transport: Encrypted::Dot,
+        self_test: Some("denied.example".into()),
+    };
+    let runs = nextdns_config(&p).unwrap();
+    assert_eq!(
+        runs["servers"][0],
+        json!({"ip": "45.90.28.0", "tls_host": "abc123.dns.nextdns.io"})
+    );
+    check(runs).unwrap();
+    let doh = nextdns_config(&NextDnsParams {
+        transport: Encrypted::Doh,
+        self_test: None,
+        ..p
+    })
+    .unwrap();
     for s in doh["servers"].as_array().unwrap() {
         assert_eq!(s["tls_host"], "dns.nextdns.io");
         assert_eq!(s["path"], "/abc123");
     }
-    assert!(doh.get("self_test").is_none());
-    assert!((nd.build)(&json!({"profile": "../x"})).is_err());
-    assert!((nd.build)(&json!({})).is_err());
-    check(cfg).unwrap();
     check(doh).unwrap();
 }
 
@@ -1050,12 +1080,13 @@ async fn config_errors_never_show_part_of_a_secret() {
                                    "rules": [{"id": "r", "when": {field: ["${secret:s}"]}, "verdict": "block"}]}),
                     generation: "3f9a0c17d2e84b65".into(),
                     settings: Default::default(),
+                    trust_store: None,
                 },
                 &secrets,
                 ClientOptions::new(
                     Role::Core,
                     Arc::new(crate::Registry::builtin()),
-                    Arc::new(|_: &str| crate::ctx::Connections::none()),
+                    Arc::new(|_: &crate::client::ProviderSpec| crate::ctx::Connections::none()),
                 ),
             );
             match client
@@ -1108,12 +1139,13 @@ async fn config_errors_quote_values_untransformed() {
                 config,
                 generation: "3f9a0c17d2e84b65".into(),
                 settings: Default::default(),
+                trust_store: None,
             },
             &secrets,
             ClientOptions::new(
                 Role::Core,
                 Arc::new(crate::Registry::builtin()),
-                Arc::new(|_: &str| crate::ctx::Connections::none()),
+                Arc::new(|_: &crate::client::ProviderSpec| crate::ctx::Connections::none()),
             ),
         );
         match client
@@ -1136,5 +1168,65 @@ async fn invalid_config_is_other() {
     match lookup(&json!({"servers": []}), dns, "x.example").await {
         Err(LookupError::Other(e)) => assert!(e.to_string().contains("servers")),
         other => panic!("{other:?}"),
+    }
+}
+
+/// #11: `servers` may name a shared upstream group; core puts its members in the config before
+/// the provider runs, so a group left in the config is refused rather than asked nothing.
+#[test]
+fn a_group_reference_must_be_resolved_before_it_runs() {
+    let raw: RawConfig = serde_json::from_value(json!({"servers": {"group": "filtering"}})).unwrap();
+    assert_eq!(raw.servers.group(), Some("filtering"));
+    let e = check(json!({"servers": {"group": "filtering"}})).unwrap_err();
+    assert!(e.contains("was not resolved"), "{e}");
+    // Only `group` is read from the reference.
+    assert!(serde_json::from_value::<RawConfig>(json!({"servers": {"group": "g", "x": 1}})).is_err());
+}
+
+/// #11: a group may mix DoT and DoH members, each with its own protocol, but plain and
+/// encrypted servers never mix in one provider (an encrypted provider never falls back).
+#[test]
+fn servers_keep_their_own_protocol_within_one_kind() {
+    let c = check(json!({"transport": "dot", "servers": [
+        {"ip": "9.9.9.9", "tls_host": "dns.quad9.net"},
+        {"transport": "doh", "ip": "149.112.112.112", "tls_host": "dns.quad9.net"}
+    ]}))
+    .unwrap();
+    assert_eq!(c.servers[0].dns.transport, UpstreamProtocol::Dot);
+    assert_eq!(
+        (c.servers[0].dns.port, c.servers[0].dns.path.as_deref()),
+        (853, None)
+    );
+    assert_eq!(c.servers[1].dns.transport, UpstreamProtocol::Doh);
+    assert_eq!(
+        (c.servers[1].dns.port, c.servers[1].dns.path.as_deref()),
+        (443, Some("/dns-query"))
+    );
+    for (top, other) in [("dot", "udp"), ("doh", "tcp"), ("udp", "dot"), ("tcp", "doh")] {
+        let e = check(json!({"transport": top, "servers": [
+            {"transport": other, "ip": "192.168.1.1", "tls_host": "dns.example"}
+        ]}))
+        .unwrap_err();
+        assert!(
+            e.contains("plain and encrypted servers don't mix"),
+            "{top}/{other}: {e}"
+        );
+    }
+    let c =
+        check(json!({"transport": "udp", "servers": [{"transport": "tcp", "ip": "192.168.1.1"}]})).unwrap();
+    assert_eq!(c.servers[0].dns.transport, UpstreamProtocol::Tcp);
+}
+
+/// The presets take no transport or profile: those are the group's (#11, #12).
+#[test]
+fn presets_leave_the_servers_to_the_group() {
+    for p in Module.presets() {
+        let schema = serde_json::to_value(&p.params_schema).unwrap();
+        let props = schema["properties"].as_object().cloned().unwrap_or_default();
+        assert!(
+            !props.contains_key("transport") && !props.contains_key("profile"),
+            "{}: {schema}",
+            p.id
+        );
     }
 }

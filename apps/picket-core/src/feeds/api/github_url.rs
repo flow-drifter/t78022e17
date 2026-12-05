@@ -10,11 +10,11 @@ use super::{AddUrl, AddedUrl, select_file, unchanged_provider};
 use crate::config::model::FeedProviderDef;
 use crate::config::{Actor, EntityKind, Model, Op, store};
 use crate::error::{CoreError, CoreResult};
-use crate::feeds::proxy::{RouteRevision, Selection, direct_resolver, route_changed};
+use crate::feeds::proxy::{RouteRevision, Selection, route_changed};
 use crate::feeds::{ProviderGenerations, feed_config, provider_generations, select};
 use crate::modules::download::github::{self, UrlFile};
 use crate::modules::download::{CheckError, client::HttpError};
-use crate::settings::Resolver;
+use crate::settings::ResolverGroup;
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiResult};
 
@@ -100,7 +100,7 @@ async fn discover(
     s: &SharedState,
     repo: &[Candidate],
     url: &UrlFile,
-    resolver: &Resolver,
+    resolver: Option<&ResolverGroup>,
 ) -> ApiResult<Option<String>> {
     let Some(candidate) = repo.first() else {
         return Ok(None);
@@ -120,7 +120,7 @@ async fn discover(
     let http = s.feeds.provider_http(s, &candidate.id, selection).await?;
     // The save rechecks this same resolver. A client prepared during an intervening
     // settings edit must not send discovery through a different one.
-    if candidate.proxy.is_none() && http.options().resolver.as_ref() != direct_resolver(resolver) {
+    if candidate.proxy.is_none() && http.options().resolver.as_ref() != resolver {
         return Err(route_changed().into());
     }
     github::default_branch(&http, &url.owner, &url.repo, None)
@@ -179,11 +179,14 @@ pub(super) async fn add(
     {
         return Ok(added);
     }
-    let default = discover(s, &repo, &url, &model.settings.resolver).await?;
+    // Core's resolver as it runs now (#11): the group's members, not the reference (the
+    // feeds' snapshot holds no upstreams). The save checks core.db still resolves to it.
+    let resolved = s.config.core_resolver();
+    let default = discover(s, &repo, &url, resolved.as_ref()).await?;
     let direct_resolver = repo
         .first()
         .filter(|p| p.proxy.is_none() && default.is_some())
-        .map(|_| model.settings.resolver);
+        .map(|_| resolved.clone());
     let modules = s.config.modules.clone();
     let mut added = s
         .config
@@ -195,7 +198,7 @@ pub(super) async fn add(
                 if candidates(&before, &provider_generations(tx)?, &url) != repo
                     || direct_resolver
                         .as_ref()
-                        .is_some_and(|r| *r != before.settings.resolver)
+                        .is_some_and(|r| *r != crate::config::shared::core_resolver(&before))
                 {
                     return Err(route_changed());
                 }

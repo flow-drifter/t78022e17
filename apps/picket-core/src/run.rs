@@ -282,6 +282,29 @@ pub async fn start_with(
     let state = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
 
     // `job` UI events from the first job on, and the coalesced ones (api.md §7).
+    // Live defaults (#12): lookup providers' effective definitions as this release resolves them,
+    // in their rows before anything reads those.
+    let modules = state.config.modules.clone();
+    let refreshed = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let changed = crate::config::store::refresh_effective(&tx, &modules)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(changed)
+        })
+        .await
+        .map_err(|e| failed(format!("cannot refresh the lookup providers' definitions: {e:#}")))?;
+    if !refreshed.is_empty() {
+        tracing::info!(providers = ?refreshed, "lookup providers follow this release's defaults and presets");
+    }
+    // The shared references (core's resolver, the cross-check's group) before anything that
+    // connects out starts.
+    state
+        .config
+        .load_refs()
+        .await
+        .map_err(|e| failed(format!("cannot read the shared references: {e}")))?;
     crate::web::events::forward_jobs(&state);
     crate::web::events::forward_coalesced(&state);
     state.scheduler.start(shutdown.clone());
@@ -299,6 +322,9 @@ pub async fn start_with(
     if opts.disk_watch {
         spawn_disk_watch(state.clone());
     }
+    // Trust store certificates' expiry (core.md §9): at start, after each configuration change
+    // and daily.
+    crate::config::trust::spawn_expiry_watch(state.clone());
     crate::metrics::spawn_core_sampler(state.clone());
     // Blob files a stopped run wrote and never registered, before anything writes blobs.
     match crate::blobs::sweep_unregistered(&state.db, &state.data_dir).await {

@@ -2269,6 +2269,39 @@
           }
         ]
       },
+      "CertificateSummary": {
+        "description": "One certificate of a store, as the UI shows it.",
+        "properties": {
+          "ca": {
+            "description": "Whether the certificate says it is a CA (informational: not required).",
+            "type": "boolean"
+          },
+          "issuer": {
+            "description": "The issuer's distinguished name (the subject again for a self-signed certificate).",
+            "type": "string"
+          },
+          "not_after": {
+            "description": "Valid until (RFC 3339).",
+            "type": "string"
+          },
+          "not_before": {
+            "description": "Valid from (RFC 3339).",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The subject's distinguished name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "issuer",
+          "not_before",
+          "not_after",
+          "ca"
+        ],
+        "type": "object"
+      },
       "Chart": {
         "description": "The reply of `GET metrics`.",
         "properties": {
@@ -2779,10 +2812,23 @@
             },
             "type": "array"
           },
+          "lookup_provider_intents": {
+            "additionalProperties": true,
+            "description": "Each lookup provider's stored intent, by id (#12, `config::live`): the overrides it\nstores, without what it inherits from the code defaults and its preset. `lookup_providers`\nkeeps the effective definitions (what a release without live defaults reads). A provider\nleft out (a document from before #12) stores every field its definition holds.",
+            "type": "object"
+          },
           "lookup_providers": {
             "default": [],
             "items": {
               "$ref": "#/components/schemas/LookupProviderDef"
+            },
+            "type": "array"
+          },
+          "networks": {
+            "default": [],
+            "description": "The admin's networks; the built-in ones come with the release.",
+            "items": {
+              "$ref": "#/components/schemas/NetworkDef"
             },
             "type": "array"
           },
@@ -2814,12 +2860,30 @@
             "description": "The stored settings rows, by key (a key left out has its default).",
             "type": "object"
           },
+          "trust_stores": {
+            "default": [],
+            "description": "Named trust stores (PEM certificates only); upstreams and providers name them by id.",
+            "items": {
+              "$ref": "#/components/schemas/TrustStoreDef"
+            },
+            "type": "array"
+          },
+          "upstream_group_intents": {
+            "additionalProperties": true,
+            "description": "Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and\nits overrides.",
+            "type": "object"
+          },
           "upstream_groups": {
             "default": [],
             "items": {
               "$ref": "#/components/schemas/UpstreamGroupDef"
             },
             "type": "array"
+          },
+          "upstream_intents": {
+            "additionalProperties": true,
+            "description": "Each upstream's stored intent, by id (#12, `config::net_live`); `upstreams` keeps the\neffective definitions. A group preset's members aren't exported: the group's intent\nbuilds them again.",
+            "type": "object"
           },
           "upstreams": {
             "default": [],
@@ -2889,14 +2953,6 @@
       "Crosscheck": {
         "description": "The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every\nname checked.",
         "properties": {
-          "block_page_ips": {
-            "default": [],
-            "items": {
-              "format": "ip",
-              "type": "string"
-            },
-            "type": "array"
-          },
           "dedupe_window": {
             "$ref": "#/components/schemas/Duration",
             "default": "1d"
@@ -2904,6 +2960,15 @@
           "enabled": {
             "default": false,
             "type": "boolean"
+          },
+          "group": {
+            "default": null,
+            "description": "The upstream group that answers the cross-check: all DoT or DoH members, asked in the\ngroup's order. Each member must be independent of every upstream that forwards queries\n(a profile's or a forward zone's group): another operator, IP and registrable TLS domain,\nand not one of them (core.md §8).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket-ref": "upstream_group"
           },
           "max_per_minute": {
             "default": 60,
@@ -2914,17 +2979,6 @@
           "negative": {
             "default": true,
             "type": "boolean"
-          },
-          "resolver": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/CrosscheckResolver"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
           },
           "sinkhole": {
             "default": true,
@@ -2968,44 +3022,6 @@
           "attempts",
           "next_at",
           "queued_at"
-        ],
-        "type": "object"
-      },
-      "CrosscheckResolver": {
-        "properties": {
-          "ip": {
-            "format": "ip",
-            "type": "string"
-          },
-          "operator": {
-            "description": "Who runs the resolver; it must differ from every upstream's operator (core.md §8).",
-            "type": "string"
-          },
-          "path": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "port": {
-            "default": 853,
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "protocol": {
-            "$ref": "#/components/schemas/EncryptedProtocol"
-          },
-          "tls_host": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "protocol",
-          "ip",
-          "tls_host",
-          "operator"
         ],
         "type": "object"
       },
@@ -4106,7 +4122,7 @@
             ]
           },
           "firewall": {
-            "$ref": "#/components/schemas/FirewallConfig",
+            "$ref": "#/components/schemas/EdgeFirewall",
             "default": {
               "ack_wait_ms": 20,
               "always_reachable": [],
@@ -4176,6 +4192,42 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "EdgeFirewall": {
+        "description": "An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references\nto networks. Rendering an edge's config expands them to the networks' address ranges\n(`config::networks`), so the edge receives the same strings as before.",
+        "properties": {
+          "ack_wait_ms": {
+            "default": 20,
+            "description": "How long an answer waits for the firewall to let its addresses through, in ms (0–2000).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "always_reachable": {
+            "default": [],
+            "description": "Networks every device may reach without a DNS answer, such as a local server reached by\naddress. Their address ranges apply; MAC addresses don't.",
+            "items": {
+              "$ref": "#/components/schemas/NetworkRef"
+            },
+            "type": "array"
+          },
+          "exempt_sources": {
+            "default": [],
+            "description": "Networks whose devices' connections the firewall lets through unchecked; their DNS\nqueries are still filtered. Their address ranges apply; MAC addresses don't.",
+            "items": {
+              "$ref": "#/components/schemas/NetworkRef"
+            },
+            "type": "array"
+          },
+          "interfaces": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/FwInterface"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -4572,7 +4624,7 @@
             ]
           },
           "firewall": {
-            "$ref": "#/components/schemas/FirewallConfig",
+            "$ref": "#/components/schemas/EdgeFirewall",
             "default": {
               "ack_wait_ms": 20,
               "always_reachable": [],
@@ -4772,13 +4824,6 @@
         "description": "An empty JSON object, ignored: the operation takes no input.",
         "type": "object"
       },
-      "EncryptedProtocol": {
-        "enum": [
-          "dot",
-          "doh"
-        ],
-        "type": "string"
-      },
       "EntityKind": {
         "description": "The kinds of entity the UI API edits generically.",
         "enum": [
@@ -4789,6 +4834,8 @@
           "upstream",
           "upstream_group",
           "proxy",
+          "trust_store",
+          "network",
           "forward_zone",
           "feed_provider",
           "feed",
@@ -5531,10 +5578,12 @@
               "forward_zones": [],
               "listeners": [],
               "lookup_providers": [],
+              "networks": [],
               "profiles": [],
               "proxies": [],
               "secrets": [],
               "settings": {},
+              "trust_stores": [],
               "upstream_groups": [],
               "upstreams": []
             }
@@ -5994,6 +6043,13 @@
               "kind": "dynamic",
               "min_interval": "2m"
             }
+          },
+          "trust_store": {
+            "description": "The trust store whose certificates are the only roots for this provider's downloads, through\nits proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own\ncertificate is checked against the proxy's trust store). Omit for the public roots\n(Mozilla's list).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -6464,38 +6520,6 @@
         ],
         "type": "object"
       },
-      "FirewallConfig": {
-        "properties": {
-          "ack_wait_ms": {
-            "default": 20,
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "always_reachable": {
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "exempt_sources": {
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "interfaces": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/FwInterface"
-            },
-            "type": "array"
-          }
-        },
-        "type": "object"
-      },
       "FirmwareMin": {
         "properties": {
           "min": {
@@ -6810,6 +6834,21 @@
             "type": "string"
           }
         ]
+      },
+      "GroupRef": {
+        "additionalProperties": false,
+        "description": "A shared upstream group by id.",
+        "properties": {
+          "group": {
+            "description": "The upstream group's id.",
+            "type": "string",
+            "x-picket-ref": "upstream_group"
+          }
+        },
+        "required": [
+          "group"
+        ],
+        "type": "object"
       },
       "GroupStrategy": {
         "enum": [
@@ -7866,6 +7905,33 @@
         ],
         "type": "object"
       },
+      "Layer": {
+        "description": "One layer of a provider's chain, first to last.",
+        "properties": {
+          "id": {
+            "description": "The preset's or the provider's id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "layer": {
+            "description": "`defaults` (the release's code defaults), `preset` or `provider` (its own overrides).",
+            "type": "string"
+          },
+          "title": {
+            "description": "The preset's title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "layer"
+        ],
+        "type": "object"
+      },
       "Level": {
         "description": "Precedence levels inside one bundle, highest first (rules.md §4, urlfilter `IsHigherPriority`).",
         "oneOf": [
@@ -8417,14 +8483,15 @@
       },
       "ListsSettings": {
         "properties": {
-          "allow_cidrs": {
+          "allow_networks": {
             "default": [
-              "0.0.0.0/0",
-              "::/0"
+              {
+                "network": "everyone"
+              }
             ],
-            "description": "Who may fetch browser lists, the LAN CA root and the extension downloads.",
+            "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NetworkRef"
             },
             "type": "array"
           },
@@ -9196,7 +9263,7 @@
         "type": "object"
       },
       "LookupProviderDef": {
-        "description": "The per-provider settings the `LookupClient` applies, on edge and core alike.",
+        "description": "A lookup provider. Read, it is the effective definition. Saved (`POST`, `PUT`), the body is\nits intent (#12): `id`, `name`, `module`, `preset` and only the fields set on it. A field left\nout inherits from the code defaults and the preset; a field sent is set here, even when it\nequals the inherited value, and `null` is a value, not a reset. `GET\nlookup-providers/{id}/resolved` shows what it stores, inherits and runs with.",
         "properties": {
           "after_answer_max_attempts": {
             "default": 5,
@@ -9279,7 +9346,7 @@
           },
           "preset": {
             "default": null,
-            "description": "The preset id and parameters the config was built from, if any."
+            "description": "The preset the provider inherits from, `{\"id\", \"params\"}` (#12): its module config and\nsuggested category apply wherever the provider doesn't set its own, as this release builds\nthem; null for none."
           },
           "recheck": {
             "$ref": "#/components/schemas/Recheck",
@@ -9312,6 +9379,13 @@
                 "CNAME"
               ]
             }
+          },
+          "trust_store": {
+            "description": "HTTP modules (`http_json`): the trust store whose certificates are the only roots for the\nprovider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's\nlist). Managed: it never inherits from a preset.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -9337,6 +9411,11 @@
           "items",
           "next_cursor"
         ],
+        "type": "object"
+      },
+      "LookupProviderDraft": {
+        "additionalProperties": true,
+        "description": "A lookup provider as a save would send it: its managed fields (id, name, preset; the path names the module) and its overrides only.",
         "type": "object"
       },
       "LookupProviderStatus": {
@@ -11166,11 +11245,11 @@
       },
       "MetricsSettings": {
         "properties": {
-          "allow_cidrs": {
+          "allow_networks": {
             "default": [],
-            "description": "Ranges that may read `GET /metrics`; empty turns the export off.",
+            "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't).",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NetworkRef"
             },
             "type": "array"
           }
@@ -11346,6 +11425,75 @@
           "named_at",
           "lag_s",
           "state"
+        ],
+        "type": "object"
+      },
+      "NetworkDef": {
+        "additionalProperties": false,
+        "description": "A named set of address ranges and MAC addresses that profiles, edges and settings refer to\nby id. The built-in ones (`everyone`, `private`, `this-machine`) come from code: they are\nlisted with `system: true` and can't be edited or deleted.",
+        "properties": {
+          "entries": {
+            "description": "Address ranges (CIDR), single addresses and MAC addresses (`aa:bb:cc:dd:ee:ff`): 1 to\n256, each once. A MAC address matches only on an edge that sees the device on its own\nnetwork, and only where a consumer matches devices by MAC (a profile's admitted sources).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Stable id (`[a-z0-9-_]`); the built-in networks' ids are reserved.",
+            "type": "string"
+          },
+          "name": {
+            "description": "How pickers list the network.",
+            "type": "string"
+          },
+          "system": {
+            "default": false,
+            "description": "Built in (read-only).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "NetworkDefPage": {
+        "description": "A page of NetworkDef items (cursor pagination).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkDef"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "NetworkRef": {
+        "additionalProperties": false,
+        "description": "One entry of a list of networks only, such as an allow list: `{\"network\": \"<id>\"}`.",
+        "properties": {
+          "network": {
+            "description": "A network's id, built in or the admin's.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "network"
         ],
         "type": "object"
       },
@@ -12940,12 +13088,13 @@
         "properties": {
           "admitted_sources": {
             "default": [
-              "0.0.0.0/0",
-              "::/0"
+              {
+                "network": "everyone"
+              }
             ],
-            "description": "Address ranges, MACs and client names admitted; default everyone.",
+            "description": "Networks and client entries admitted to this profile; by default everyone\n(`[{\"network\": \"everyone\"}]`). A query from elsewhere is refused before any rule is looked\nat. Edges receive the networks' ranges and MAC addresses and the client entries' names.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/SourceRef"
             },
             "type": "array"
           },
@@ -13235,6 +13384,46 @@
           "observed",
           "complete",
           "range"
+        ],
+        "type": "object"
+      },
+      "Provenance": {
+        "description": "One field's provenance.",
+        "properties": {
+          "inherited": {
+            "description": "What the field would be without the object's override (layers 1 and 2): the value Reset\nbrings back. Left out where nothing is inherited."
+          },
+          "inherited_from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Source"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For an override: the layer `inherited` comes from (`default` or `preset`)."
+          },
+          "inherited_path": {
+            "description": "Where `inherited` sits, when the override replaced an ancestor of another type (a\n`dns` provider's `servers: {\"group\": …}` over the preset's server list: the entry for\n`config.servers.group` inherits the list at `config.servers`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preset": {
+            "description": "The preset's id, when `source` is `preset`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          }
+        },
+        "required": [
+          "source"
         ],
         "type": "object"
       },
@@ -13557,6 +13746,13 @@
           },
           "tls_server_name": {
             "description": "DNS identity on the HTTPS proxy certificate. Omit to verify the address IP.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trust_store": {
+            "description": "HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own\ncertificate; never for a destination inside its tunnel. Omit for the public roots\n(Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -14966,7 +15162,8 @@
             "$ref": "#/components/schemas/ResolverName"
           },
           {
-            "$ref": "#/components/schemas/ResolverUpstream"
+            "$ref": "#/components/schemas/GroupRef",
+            "description": "An upstream group whose members are all DoT or DoH: core asks them in the group's order\n(`failover`) or fastest first (`fastest`), skipping one that failed for 30 s."
           }
         ]
       },
@@ -14978,48 +15175,6 @@
             "type": "string"
           }
         ]
-      },
-      "ResolverUpstream": {
-        "properties": {
-          "ip": {
-            "format": "ip",
-            "type": "string"
-          },
-          "path": {
-            "description": "DoH path, default `/dns-query`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "port": {
-            "default": 853,
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "protocol": {
-            "$ref": "#/components/schemas/EncryptedProtocol"
-          },
-          "tls_host": {
-            "type": "string"
-          },
-          "trust_store": {
-            "default": null,
-            "description": "PEM text; null = the Mozilla roots.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "protocol",
-          "ip",
-          "tls_host"
-        ],
-        "type": "object"
       },
       "ResolvesView": {
         "description": "How a kind's alerts resolve. Any alert can also be resolved by hand (`POST\nalerts/{id}/resolve`); a later raise of the same key reopens it.",
@@ -16567,12 +16722,11 @@
           "crosscheck": {
             "$ref": "#/components/schemas/Crosscheck",
             "default": {
-              "block_page_ips": [],
               "dedupe_window": "1d",
               "enabled": false,
+              "group": null,
               "max_per_minute": 60,
               "negative": true,
-              "resolver": null,
               "sinkhole": true
             }
           },
@@ -16631,9 +16785,10 @@
           "lists": {
             "$ref": "#/components/schemas/ListsSettings",
             "default": {
-              "allow_cidrs": [
-                "0.0.0.0/0",
-                "::/0"
+              "allow_networks": [
+                {
+                  "network": "everyone"
+                }
               ],
               "profile_recheck_interval": "30m"
             }
@@ -16647,13 +16802,13 @@
           "metrics": {
             "$ref": "#/components/schemas/MetricsSettings",
             "default": {
-              "allow_cidrs": []
+              "allow_networks": []
             }
           },
           "resolver": {
             "$ref": "#/components/schemas/Resolver",
             "default": "system",
-            "description": "Core's own resolver for feed and provider hostnames: `system`, or an upstream by IP over\nDoT or DoH (README §3)."
+            "description": "Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or\n`{\"group\": \"<id>\"}`, a shared upstream group whose members are all DoT or DoH (README §3)."
           },
           "retention": {
             "$ref": "#/components/schemas/RetentionSettings",
@@ -16678,9 +16833,10 @@
             "$ref": "#/components/schemas/WebSettings",
             "default": {
               "addresses": [],
-              "allow_cidrs": [
-                "0.0.0.0/0",
-                "::/0"
+              "allow_networks": [
+                {
+                  "network": "everyone"
+                }
               ],
               "cert_file": null,
               "http_port": null,
@@ -16765,12 +16921,11 @@
               {
                 "$ref": "#/components/schemas/Crosscheck",
                 "default": {
-                  "block_page_ips": [],
                   "dedupe_window": "1d",
                   "enabled": false,
+                  "group": null,
                   "max_per_minute": 60,
                   "negative": true,
-                  "resolver": null,
                   "sinkhole": true
                 }
               },
@@ -16996,16 +17151,17 @@
           },
           "lists": {
             "properties": {
-              "allow_cidrs": {
+              "allow_networks": {
                 "anyOf": [
                   {
                     "default": [
-                      "0.0.0.0/0",
-                      "::/0"
+                      {
+                        "network": "everyone"
+                      }
                     ],
-                    "description": "Who may fetch browser lists, the LAN CA root and the extension downloads.",
+                    "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone.",
                     "items": {
-                      "type": "string"
+                      "$ref": "#/components/schemas/NetworkRef"
                     },
                     "type": "array"
                   },
@@ -17013,7 +17169,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Who may fetch browser lists, the LAN CA root and the extension downloads."
+                "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone."
               },
               "profile_recheck_interval": {
                 "anyOf": [
@@ -17053,13 +17209,13 @@
           },
           "metrics": {
             "properties": {
-              "allow_cidrs": {
+              "allow_networks": {
                 "anyOf": [
                   {
                     "default": [],
-                    "description": "Ranges that may read `GET /metrics`; empty turns the export off.",
+                    "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't).",
                     "items": {
-                      "type": "string"
+                      "$ref": "#/components/schemas/NetworkRef"
                     },
                     "type": "array"
                   },
@@ -17067,7 +17223,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Ranges that may read `GET /metrics`; empty turns the export off."
+                "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't)."
               }
             },
             "type": "object"
@@ -17077,7 +17233,7 @@
               {
                 "$ref": "#/components/schemas/Resolver",
                 "default": "system",
-                "description": "Core's own resolver for feed and provider hostnames: `system`, or an upstream by IP over\nDoT or DoH (README §3)."
+                "description": "Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or\n`{\"group\": \"<id>\"}`, a shared upstream group whose members are all DoT or DoH (README §3)."
               },
               {
                 "type": "null"
@@ -17286,16 +17442,17 @@
                 ],
                 "description": "Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter\nthe managed certificate; other addresses need a file certificate or a configured DNS name\nfor verified HTTPS. This does not change binding or client access."
               },
-              "allow_cidrs": {
+              "allow_networks": {
                 "anyOf": [
                   {
                     "default": [
-                      "0.0.0.0/0",
-                      "::/0"
+                      {
+                        "network": "everyone"
+                      }
                     ],
-                    "description": "Who may reach the UI, the UI API and `/healthz`.",
+                    "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone.",
                     "items": {
-                      "type": "string"
+                      "$ref": "#/components/schemas/NetworkRef"
                     },
                     "type": "array"
                   },
@@ -17303,7 +17460,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Who may reach the UI, the UI API and `/healthz`."
+                "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone."
               },
               "cert_file": {
                 "anyOf": [
@@ -17740,6 +17897,62 @@
           "counts"
         ],
         "type": "object"
+      },
+      "Source": {
+        "description": "Where a field's effective value comes from.",
+        "oneOf": [
+          {
+            "const": "default",
+            "description": "The release's code default.",
+            "type": "string"
+          },
+          {
+            "const": "preset",
+            "description": "The preset the object names.",
+            "type": "string"
+          },
+          {
+            "const": "override",
+            "description": "Set on the object itself.",
+            "type": "string"
+          },
+          {
+            "const": "managed",
+            "description": "Set by core, never inherited (identity, relationships, runtime state).",
+            "type": "string"
+          }
+        ]
+      },
+      "SourceRef": {
+        "description": "One entry of a list of networks and client entries, such as a profile's admitted sources:\n`{\"network\": \"<id>\"}` or `{\"client\": \"<name>\"}`.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A network's id, built in or the admin's.",
+            "properties": {
+              "network": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "network"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A client entry's name: its MACs and address ranges.",
+            "properties": {
+              "client": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "client"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "StateSpan": {
         "description": "A span in which the provider wasn't checking as usual.",
@@ -18479,10 +18692,10 @@
             "type": "object"
           },
           {
-            "description": "When a message arrives on an AWS SQS queue, and at least every `backstop`\n(feed-scheduling.md §7). The AWS keys take only `${secret:name}` references.",
+            "description": "When a message arrives on an AWS SQS queue, and at least every `backstop`\n(feed-scheduling.md §7). The secret access key takes only a `${secret:name}` reference;\nthe access key id, an identifier rather than a credential, is typed or a reference.",
             "properties": {
               "access_key_id": {
-                "description": "`${secret:name}`: an access key id allowed `sqs:ReceiveMessage` and\n`sqs:DeleteMessage` on that queue only.",
+                "description": "An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue\nonly: 16 to 128 letters and digits, or `${secret:name}`.",
                 "type": "string"
               },
               "backstop": {
@@ -18585,6 +18798,58 @@
             "type": "array"
           }
         },
+        "type": "object"
+      },
+      "TrustStoreDef": {
+        "additionalProperties": false,
+        "description": "A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are\nthe only roots for whatever names it (an upstream, a feed provider's downloads, a lookup\nprovider's HTTPS requests). Trust anchors only: never a key or other secret.",
+        "properties": {
+          "certificates": {
+            "description": "Each certificate as parsed: subject, issuer, validity (read-only; ignored on save).",
+            "items": {
+              "$ref": "#/components/schemas/CertificateSummary"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pem": {
+            "description": "`-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,\nat most 64 KiB. The CA flag isn't required.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "pem"
+        ],
+        "type": "object"
+      },
+      "TrustStoreDefPage": {
+        "description": "A page of TrustStoreDef items (cursor pagination).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TrustStoreDef"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
         "type": "object"
       },
       "TtlClamp": {
@@ -19041,7 +19306,17 @@
         "type": "object"
       },
       "UpstreamDef": {
+        "description": "One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an\nupstream preset (`preset: {\"id\", \"params\"}`, `config::presets`), whose fields apply wherever\nthe upstream doesn't set its own, as this release builds them. A group that names a group\npreset owns its members (`owner`): built from their presets, read-only.",
         "properties": {
+          "block_page_ips": {
+            "default": [],
+            "description": "Addresses it answers with when it blocks a name (its block page), at most 16: the\ncross-check treats an answer holding one like a sinkhole answer (core.md §8). Its preset\nsays what the service does; empty when it blocks without a block page.",
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "default": "",
             "type": "string"
@@ -19058,7 +19333,15 @@
           },
           "operator": {
             "default": null,
-            "description": "Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Core-only:\nkeeps the cross-check resolver independent (core.md §8).",
+            "description": "Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the\ncross-check resolver independent (core.md §8); edges log it with the answers it gives.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "default": null,
+            "description": "The group that owns it (read-only): a member of a group preset, `<group>--<slot>`.",
             "type": [
               "string",
               "null"
@@ -19079,6 +19362,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "preset": {
+            "default": null,
+            "description": "The upstream preset it inherits from, `{\"id\", \"params\"}`; null for none."
+          },
           "protocol": {
             "$ref": "#/components/schemas/UpstreamProtocol",
             "default": "dot"
@@ -19093,7 +19380,7 @@
           },
           "trust_store": {
             "default": null,
-            "description": "PEM text; null = the Mozilla roots.",
+            "description": "DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's\ncertificate is checked against; null = the public roots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -19125,11 +19412,32 @@
         ],
         "type": "object"
       },
+      "UpstreamDraft": {
+        "additionalProperties": true,
+        "description": "An upstream as a save would send it: its managed fields (id, name, preset) and its overrides only.",
+        "type": "object"
+      },
       "UpstreamGroupDef": {
         "properties": {
+          "exclude": {
+            "default": [],
+            "description": "Slots of its preset's members it leaves out (`v6a`, `dot-v6b`, …).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "default": "",
             "type": "string"
+          },
+          "members": {
+            "default": [],
+            "description": "The members its preset gives it (read-only), in order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "name": {
             "default": "",
@@ -19139,13 +19447,17 @@
             "default": true,
             "type": "boolean"
           },
+          "preset": {
+            "default": null,
+            "description": "The group preset it inherits from, `{\"id\", \"params\"}` (#12, `config::presets`): its\nmembers (owned upstreams `<group>--<slot>`) and strategy; null for none."
+          },
           "strategy": {
             "$ref": "#/components/schemas/GroupStrategy",
             "default": "fastest"
           },
           "upstreams": {
             "default": [],
-            "description": "Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH).",
+            "description": "Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH). In the group's JSON:\nevery member, its preset's members first; in what it stores: its own upstreams.",
             "items": {
               "type": "string"
             },
@@ -19174,6 +19486,31 @@
         "required": [
           "items",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "UpstreamGroupDraft": {
+        "additionalProperties": true,
+        "description": "An upstream group as a save would send it: its managed fields (id, name, preset), its own upstreams, the slots it excludes and its other overrides only.",
+        "type": "object"
+      },
+      "UpstreamPresetInfo": {
+        "description": "A preset as `GET upstream-presets` and `GET upstream-group-presets` list it.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "params_schema": {
+            "description": "The JSON schema of its parameters."
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "params_schema"
         ],
         "type": "object"
       },
@@ -19331,6 +19668,49 @@
         ],
         "type": "object"
       },
+      "View": {
+        "description": "`GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (#12, UI need A-11):\na provider's intent, what it inherits, what it runs with, and where each field comes from.\nCredentials typed into a module config are masked throughout, as in any entity the UI reads.",
+        "properties": {
+          "chain": {
+            "description": "The layers, first to last.",
+            "items": {
+              "$ref": "#/components/schemas/Layer"
+            },
+            "type": "array"
+          },
+          "effective": {
+            "description": "The definition it runs with."
+          },
+          "inherited": {
+            "description": "What it would run with without its overrides (the code defaults, then its preset): the\nvalue Reset brings back, field by field."
+          },
+          "preset_problem": {
+            "description": "Why the preset it names isn't applied (no such preset, parameters that don't build), if so.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provenance": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Provenance"
+            },
+            "description": "Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists\nare leaves. A key's `~` is written `~0` and its `.` `~1` (`config.headers.X~1Api~1Key`).\nManaged fields are left out.",
+            "type": "object"
+          },
+          "stored": {
+            "description": "What the provider stores: its managed fields (`id`, `name`, `module`, `preset`, …) and\nits overrides. A save sends this form: a field it leaves out inherits; a field it holds\nis set here, even when its value equals the inherited one."
+          }
+        },
+        "required": [
+          "stored",
+          "inherited",
+          "effective",
+          "provenance",
+          "chain"
+        ],
+        "type": "object"
+      },
       "Waiting": {
         "description": "What waits for a person without being an alert.",
         "properties": {
@@ -19447,14 +19827,15 @@
             },
             "type": "array"
           },
-          "allow_cidrs": {
+          "allow_networks": {
             "default": [
-              "0.0.0.0/0",
-              "::/0"
+              {
+                "network": "everyone"
+              }
             ],
-            "description": "Who may reach the UI, the UI API and `/healthz`.",
+            "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NetworkRef"
             },
             "type": "array"
           },
@@ -19976,6 +20357,8 @@
                 "lookup_self_test_failed",
                 "dnssec_unavailable",
                 "lanca_listener_other_root",
+                "trust_store_certificate_expiring",
+                "trust_store_certificate_expired",
                 "attribution_mismatch",
                 "attribution_unavailable",
                 "wire_mismatch",
@@ -27483,6 +27866,73 @@
         ]
       }
     },
+    "/api/ui/v1/lookup-modules/{module}/resolve": {
+      "post": {
+        "operationId": "resolveLookupProviderDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LookupProviderDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft provider of the module (its managed fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing",
+        "tags": [
+          "lookups"
+        ]
+      }
+    },
     "/api/ui/v1/lookup-providers": {
       "get": {
         "operationId": "listLookupProviders",
@@ -27836,6 +28286,50 @@
         ]
       }
     },
+    "/api/ui/v1/lookup-providers/{id}/resolved": {
+      "get": {
+        "operationId": "getLookupProviderResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The provider's stored intent (managed fields and overrides), what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers with their revisions (#12)",
+        "tags": [
+          "lookups"
+        ]
+      }
+    },
     "/api/ui/v1/lookup-providers/{id}/status": {
       "get": {
         "operationId": "getLookupProviderStatus",
@@ -28031,6 +28525,283 @@
         "summary": "Chart series over a window",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/ui/v1/networks": {
+      "get": {
+        "operationId": "listNetworks",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkDefPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List networks",
+        "tags": [
+          "networks"
+        ]
+      },
+      "post": {
+        "operationId": "createNetworks",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetworkDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Create one of the networks",
+        "tags": [
+          "networks"
+        ]
+      }
+    },
+    "/api/ui/v1/networks/{id}": {
+      "delete": {
+        "operationId": "deleteNetworks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Delete one of the networks",
+        "tags": [
+          "networks"
+        ]
+      },
+      "get": {
+        "operationId": "getNetworks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkDef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get one of the networks",
+        "tags": [
+          "networks"
+        ]
+      },
+      "put": {
+        "operationId": "putNetworks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetworkDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Replace one of the networks",
+        "tags": [
+          "networks"
         ]
       }
     },
@@ -29141,6 +29912,8 @@
                 "upstream",
                 "upstream_group",
                 "proxy",
+                "trust_store",
+                "network",
                 "forward_zone",
                 "feed_provider",
                 "feed",
@@ -30013,6 +30786,438 @@
         ]
       }
     },
+    "/api/ui/v1/trust-stores": {
+      "get": {
+        "operationId": "listTrustStores",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustStoreDefPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      },
+      "post": {
+        "operationId": "createTrustStores",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrustStoreDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Create one of the trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      }
+    },
+    "/api/ui/v1/trust-stores/{id}": {
+      "delete": {
+        "operationId": "deleteTrustStores",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Delete one of the trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      },
+      "get": {
+        "operationId": "getTrustStores",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustStoreDef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get one of the trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      },
+      "put": {
+        "operationId": "putTrustStores",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrustStoreDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Replace one of the trust stores",
+        "tags": [
+          "trust-stores"
+        ]
+      }
+    },
+    "/api/ui/v1/upstream-drafts/resolve": {
+      "post": {
+        "operationId": "resolveUpstreamDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpstreamDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft upstream (its managed fields and overrides only); changes nothing",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstream-group-drafts/resolve": {
+      "post": {
+        "operationId": "resolveUpstreamGroupDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpstreamGroupDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft upstream group (its managed fields and overrides only); changes nothing",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstream-group-presets": {
+      "get": {
+        "operationId": "listUpstreamGroupPresets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/UpstreamPresetInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The group presets an upstream group can inherit from: each gives the group its members (#12)",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
     "/api/ui/v1/upstream-groups": {
       "get": {
         "operationId": "listUpstreamGroups",
@@ -30290,6 +31495,87 @@
         ]
       }
     },
+    "/api/ui/v1/upstream-groups/{id}/resolved": {
+      "get": {
+        "operationId": "getUpstreamGroupResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The group's stored intent, what it inherits, the definition it runs with (its preset's members first, then its own upstreams; `members` names the preset's; `preset_members` gives every member the preset offers, the ones left out marked, each with its slot, id, upstream preset and the upstream it is), each field's source, and the layers (#12)",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstream-presets": {
+      "get": {
+        "operationId": "listUpstreamPresets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/UpstreamPresetInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The upstream presets an upstream can inherit from (id, title, parameter schema) (#12)",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
     "/api/ui/v1/upstreams": {
       "get": {
         "operationId": "listUpstreams",
@@ -30562,6 +31848,50 @@
           }
         ],
         "summary": "Replace one of the upstreams",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstreams/{id}/resolved": {
+      "get": {
+        "operationId": "getUpstreamResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The upstream's stored intent, what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers (#12)",
         "tags": [
           "upstreams"
         ]

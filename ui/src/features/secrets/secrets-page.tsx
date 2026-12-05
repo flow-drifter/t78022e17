@@ -1,15 +1,14 @@
-// Secrets (#122): named credentials that providers refer to as ${secret:name}. A value can be
+// Secrets (#122): named credentials that providers and proxies use. A value can be
 // set and replaced, never read back. The page shows which secrets have a value, where each comes
 // from, what uses each, where each stands on each edge that needs it (#169: a new value is in
 // use only once the edge reports using it), and which names are used but not stored.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { CheckIcon, CopyIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { qk, useEntities, useSecrets } from "@/api/queries";
-import type { ProxyDef, SecretOnEdge } from "@/api/types";
+import type { SecretOnEdge, SecretView } from "@/api/types";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Field } from "@/components/patterns/field";
 import { ConfirmImpact } from "@/components/patterns/impact";
@@ -22,48 +21,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SECRET_DELIVERY, term } from "@/lib/terms";
-import { copyText } from "@/features/network/copy";
-import { SECRET_NAME, secretReference } from "./secret-picker";
+import { SECRET_NAME, secretUsers, type SecretUser } from "@/lib/secret-refs";
 
-export { SECRET_NAME };
-
-/** What uses a secret: a provider whose settings name it. */
-export interface SecretUser {
-  kind: "Feed provider" | "Lookup provider" | "Proxy";
-  id: string;
-  label: string;
-}
-
-/** The secret names a value refers to as `${secret:name}`, anywhere inside it (config/model.rs `collect_secret_refs`). */
-export function secretRefs(value: unknown, out = new Set<string>()): Set<string> {
-  if (typeof value === "string") {
-    for (const m of value.matchAll(/\$\{secret:([^}]*)\}/g)) if (m[1] !== undefined) out.add(m[1]);
-  } else if (Array.isArray(value)) {
-    for (const v of value) secretRefs(v, out);
-  } else if (value !== null && typeof value === "object") {
-    for (const v of Object.values(value)) secretRefs(v, out);
-  }
-  return out;
-}
-
-/**
- * Who uses each secret, read the way core reads it before it refuses a delete: a feed provider's
- * settings and its change notifications, and a lookup provider's settings.
- */
-export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown; trigger?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[], proxies: ProxyDef[] = []): Map<string, SecretUser[]> {
-  const out = new Map<string, SecretUser[]>();
-  const add = (name: string, u: SecretUser) => out.set(name, [...(out.get(name) ?? []), u]);
-  for (const p of feedProviders) for (const n of secretRefs([p.config, p.trigger])) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
-  for (const p of lookupProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Lookup provider", id: p.id ?? "", label: p.name || p.id || "" });
-  for (const p of proxies) {
-    const auth = p.authentication;
-    if (!auth) continue;
-    const refs = [auth.password_secret];
-    if ("username_secret" in auth) refs.push(auth.username_secret);
-    for (const n of secretRefs(refs)) add(n, { kind: "Proxy", id: p.id, label: p.name });
-  }
-  return out;
-}
+export { SECRET_NAME, secretRefs, secretUsers, type SecretUser } from "@/lib/secret-refs";
 
 interface Row {
   name: string;
@@ -78,29 +38,10 @@ interface Row {
   users: SecretUser[] | null;
 }
 
-/** Copies how provider settings refer to the secret, and says in words whether it worked. */
-function CopyReference({ name }: { name: string }) {
-  const [state, setState] = React.useState<"idle" | "copied" | "refused">("idle");
-  React.useEffect(() => {
-    if (state === "idle") return;
-    const t = window.setTimeout(() => setState("idle"), 4_000);
-    return () => window.clearTimeout(t);
-  }, [state]);
-  return (
-    <>
-      <Button type="button" variant="ghost" size="icon-sm" aria-label={`Copy the reference to ${name}`} title={secretReference(name)} onClick={() => { void copyText(secretReference(name)).then((ok) => setState(ok ? "copied" : "refused")); }}>
-        {state === "copied" ? <CheckIcon /> : <CopyIcon />}
-      </Button>
-      <span role="status" className="text-caption text-muted-foreground">
-        {state === "copied" ? "Copied" : state === "refused" ? "The browser did not allow copying." : ""}
-      </span>
-    </>
-  );
-}
-
 /** Where a value comes from, in words. */
 function sourceLabel(source: string): string {
-  return source === "local" ? "Picket" : source === "" ? "No source lists it" : source;
+  if (source === "local") return "Picket";
+  return source === "" ? "No source lists it" : source;
 }
 
 const DELIVERY_TONE: Record<string, Tone> = { applied: "ok", pending: "info", waiting_for_key: "attention", source_unavailable: "attention", no_value: "critical" };
@@ -150,6 +91,136 @@ function UserLinks({ users }: { users: SecretUser[] | null }) {
   );
 }
 
+/** A stored secret's state: listed by no source (it is down, or nothing provides it), stored with a value, or stored without one. */
+function stateOf(s: SecretView): Row["state"] {
+  if (s.source === "") return "missing";
+  return s.has_value ? "set" : "empty";
+}
+
+/**
+ * The page's rows, by name: each stored secret, and (once what uses secrets is read) each name
+ * something uses that no source stores.
+ */
+function rowsOf(stored: SecretView[], users: Map<string, SecretUser[]> | null): Row[] {
+  const rows = stored.map(
+    (s): Row => ({
+      name: s.name,
+      state: stateOf(s),
+      source: s.source,
+      // Listed by no source (it is down, or nothing provides it): stored here, it is Picket's.
+      writable: s.writable || s.source === "",
+      edges: s.edges,
+      users: users ? (users.get(s.name) ?? []) : null,
+    }),
+  );
+  const unstored = users ? [...users.keys()].filter((n) => !stored.some((s) => s.name === n)).map((n): Row => ({ name: n, state: "missing", source: "", writable: true, edges: [], users: users.get(n) ?? [] })) : [];
+  return [...rows, ...unstored].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Why a name cannot be stored, or null: its form, or a read-only source that provides it. */
+function nameProblem(name: string, stored: SecretView[]): string | null {
+  if (!SECRET_NAME.test(name)) return "Use 1 to 64 lower-case letters, digits, hyphens or underscores.";
+  const elsewhere = stored.find((s) => s.name === name && !s.writable && s.source !== "");
+  return elsewhere ? `${elsewhere.source} provides this secret: change its value there.` : null;
+}
+
+const STATE_TEXT: Record<Row["state"], { tone: Tone; text: string }> = {
+  set: { tone: "ok", text: "Has a value" },
+  empty: { tone: "attention", text: "No value" },
+  missing: { tone: "attention", text: "Not stored" },
+};
+
+function SourceCell({ row }: { row: Row }) {
+  return (
+    <span className={row.source === "" ? "text-muted-foreground" : undefined}>
+      {sourceLabel(row.source)}
+      {row.source !== "" && !row.writable && <span className="text-small text-muted-foreground"> (read-only)</span>}
+    </span>
+  );
+}
+
+/** Set or replace the value of a secret managed here, and delete one Picket stores; a read-only source's is managed there. */
+function RowActions({ row, busy, onEdit, onDelete }: { row: Row; busy: boolean; onEdit: (name: string) => void; onDelete: (row: Row) => void }) {
+  if (!row.writable) return <span className="text-small text-muted-foreground">Managed in {row.source}</span>;
+  const used = row.users !== null && row.users.length > 0;
+  const set = row.state === "set";
+  return (
+    <span className="flex flex-wrap justify-end gap-2">
+      <Button type="button" variant="outline" size="sm" className="max-sm:h-auto max-sm:max-w-full max-sm:py-1 max-sm:whitespace-normal" onClick={() => onEdit(row.name)} aria-label={`${set ? "Replace the value of" : "Set the value of"} ${row.name}`}>
+        {set ? "Replace value" : "Set value"}
+      </Button>
+      {row.state !== "missing" && row.source === "local" && (
+        <Button type="button" variant="outline" size="sm" disabled={used || busy} title={used ? "Still used. Remove it from what uses it first." : undefined} onClick={() => onDelete(row)} aria-label={`Delete ${row.name}`}>
+          Delete
+        </Button>
+      )}
+    </span>
+  );
+}
+
+/** The table's columns; `onEdit` and `onDelete` are the row actions. */
+function secretColumns(busy: boolean, onEdit: (name: string) => void, onDelete: (row: Row) => void): Column<Row>[] {
+  return [
+    {
+      id: "name",
+      header: "Name",
+      priority: "primary",
+      cell: (r) => <Mono>{r.name}</Mono>,
+      sort: (a, b) => a.name.localeCompare(b.name),
+    },
+    { id: "state", header: "Value", priority: "status", cell: (r) => <StatusText tone={STATE_TEXT[r.state].tone}>{STATE_TEXT[r.state].text}</StatusText> },
+    { id: "source", header: "Source", priority: "detail", from: "md", cell: (r) => <SourceCell row={r} /> },
+    { id: "users", header: "Used by", priority: "detail", from: "md", cell: (r) => <UserLinks users={r.users} /> },
+    { id: "edges", header: "On edges", priority: "detail", from: "md", cell: (r) => <EdgeStates edges={r.edges} /> },
+    { id: "actions", header: "Actions", headerHidden: true, priority: "action", cell: (r) => <RowActions row={r} busy={busy} onEdit={onEdit} onDelete={onDelete} /> },
+  ];
+}
+
+type Read = { error: unknown };
+
+/**
+ * The secrets in a table, once read: a failed read with Retry, or a skeleton while it is read. Says
+ * when what uses each secret is not known, and why a used secret cannot be deleted. `onEdit` and
+ * `onDelete` are the row actions.
+ */
+function SecretsList({ secrets, sources, usersKnown, rows, busy, onEdit, onDelete }: { secrets: ReturnType<typeof useSecrets>; sources: Read[]; usersKnown: boolean; rows: Row[]; busy: boolean; onEdit: (name: string) => void; onDelete: (row: Row) => void }) {
+  if (secrets.data === undefined) {
+    if (secrets.error) return <ErrorState error={secrets.error} onRetry={() => void secrets.refetch()} />;
+    return <Skeleton className="h-32 w-full" aria-label="Loading" />;
+  }
+  return (
+    <>
+      {secrets.error && <RefetchError error={secrets.error} onRetry={() => void secrets.refetch()} />}
+      {!usersKnown && sources.some((q) => q.error) && (
+        <p role="status" className="rounded-md border border-dashed px-3 py-2 text-body text-muted-foreground">
+          The providers or proxies could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.
+        </p>
+      )}
+      <CollectionTable
+        label="Secrets"
+        columns={secretColumns(busy, onEdit, onDelete)}
+        rows={rows}
+        rowKey={(r) => r.name}
+        rowLabel={(r) => r.name}
+        empty={<Empty title="No secrets yet">Add one below when a provider needs a token or password. Until a provider's settings name it, a secret is not used by anything.</Empty>}
+      />
+      {rows.some((r) => r.users !== null && r.users.length > 0 && r.state !== "missing") && <Explain>A secret that is still used cannot be deleted: core refuses it. Remove it from the provider or proxy settings first.</Explain>}
+      {rows.some((r) => r.edges.length > 0) && <Explain>A new value shows as in use on an edge only once the edge reports using it. Until then the edge keeps using the value it had.</Explain>}
+    </>
+  );
+}
+
+/** Deletes a secret; core refuses one a provider still names, and says so. */
+async function deleteSecret(name: string): Promise<void> {
+  try {
+    await unwrap(client.DELETE("/api/ui/v1/secrets/{name}", { params: { path: { name } } }));
+  } catch (e) {
+    // Core refuses to delete a secret a provider still names.
+    if (e instanceof ApiError && e.status === 409) throw new Error(`It is still used: ${errorMessage(e)}. Remove it from what uses it first.`, { cause: e });
+    throw e;
+  }
+}
+
 export function SecretsPage() {
   const qc = useQueryClient();
   const secrets = useSecrets();
@@ -165,32 +236,9 @@ export function SecretsPage() {
   const usersKnown = feedProviders.data !== undefined && lookupProviders.data !== undefined && proxies.data !== undefined;
   const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data, proxies.data) : null;
   const stored = secrets.data ?? [];
-  const rows: Row[] = [
-    ...stored.map(
-      (s): Row => ({
-        name: s.name,
-        // Listed by no source (it is down, or nothing provides it): stored here, it is Picket's.
-        state: s.source === "" ? "missing" : s.has_value ? "set" : "empty",
-        source: s.source,
-        writable: s.writable || s.source === "",
-        edges: s.edges,
-        users: users ? (users.get(s.name) ?? []) : null,
-      }),
-    ),
-    ...(users
-      ? [...users.keys()].filter((n) => !stored.some((s) => s.name === n)).map((n): Row => ({ name: n, state: "missing", source: "", writable: true, edges: [], users: users.get(n) ?? [] }))
-      : []),
-  ].sort((a, b) => a.name.localeCompare(b.name));
+  const rows = rowsOf(stored, users);
   const replacing = stored.some((s) => s.name === name && s.has_value && s.writable);
-  const elsewhere = stored.find((s) => s.name === name && !s.writable && s.source !== "");
-  const problems = {
-    name: !SECRET_NAME.test(name)
-      ? "Use 1 to 64 lower-case letters, digits, hyphens or underscores."
-      : elsewhere
-        ? `${elsewhere.source} provides this secret: change its value there.`
-        : null,
-    value: value === "" ? "Enter the value." : null,
-  };
+  const problems = { name: nameProblem(name, stored), value: value === "" ? "Enter the value." : null };
   const edit = (n: string) => {
     setName(n);
     setValue("");
@@ -212,121 +260,23 @@ export function SecretsPage() {
   };
   const remove = (row: Row) => {
     setDeleting(null);
-    void run({ doing: `Deleting ${row.name}…`, done: `${row.name} was deleted`, failed: `${row.name} was not deleted` }, async () => {
-      try {
-        await unwrap(client.DELETE("/api/ui/v1/secrets/{name}", { params: { path: { name: row.name } } }));
-      } catch (e) {
-        // Core refuses to delete a secret a provider still names.
-        if (e instanceof ApiError && e.status === 409) throw new Error(`It is still used: ${errorMessage(e)}. Remove it from what uses it first.`, { cause: e });
-        throw e;
-      } finally {
-        await qc.invalidateQueries({ queryKey: qk.secrets });
-      }
-    });
+    void run({ doing: `Deleting ${row.name}…`, done: `${row.name} was deleted`, failed: `${row.name} was not deleted` }, () => deleteSecret(row.name).finally(() => qc.invalidateQueries({ queryKey: qk.secrets })));
   };
-  const columns: Column<Row>[] = [
-    {
-      id: "name",
-      header: "Name",
-      priority: "primary",
-      cell: (r) => (
-        <span className="inline-flex items-center gap-1">
-          <Mono>{r.name}</Mono>
-          <CopyReference name={r.name} />
-        </span>
-      ),
-      sort: (a, b) => a.name.localeCompare(b.name),
-    },
-    {
-      id: "state",
-      header: "Value",
-      priority: "status",
-      cell: (r) =>
-        r.state === "set" ? (
-          <StatusText tone="ok">Has a value</StatusText>
-        ) : r.state === "empty" ? (
-          <StatusText tone="attention">No value</StatusText>
-        ) : (
-          <StatusText tone="attention">Not stored</StatusText>
-        ),
-    },
-    {
-      id: "source",
-      header: "Source",
-      priority: "detail",
-      from: "md",
-      cell: (r) => (
-        <span className={r.source === "" ? "text-muted-foreground" : undefined}>
-          {sourceLabel(r.source)}
-          {r.source !== "" && !r.writable && <span className="text-small text-muted-foreground"> (read-only)</span>}
-        </span>
-      ),
-    },
-    { id: "users", header: "Used by", priority: "detail", from: "md", cell: (r) => <UserLinks users={r.users} /> },
-    { id: "edges", header: "On edges", priority: "detail", from: "md", cell: (r) => <EdgeStates edges={r.edges} /> },
-    {
-      id: "actions",
-      header: "Actions",
-      headerHidden: true,
-      priority: "action",
-      cell: (r) => {
-        const used = r.users !== null && r.users.length > 0;
-        if (!r.writable) return <span className="text-small text-muted-foreground">Managed in {r.source}</span>;
-        return (
-          <span className="flex flex-wrap justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" className="max-sm:h-auto max-sm:max-w-full max-sm:py-1 max-sm:whitespace-normal" onClick={() => edit(r.name)} aria-label={`${r.state === "set" ? "Replace the value of" : "Set the value of"} ${r.name}`}>
-              {r.state === "set" ? "Replace value" : "Set value"}
-            </Button>
-            {r.state !== "missing" && r.source === "local" && (
-              <Button type="button" variant="outline" size="sm" disabled={used || busy} title={used ? "Still used. Remove it from what uses it first." : undefined} onClick={() => setDeleting(r)} aria-label={`Delete ${r.name}`}>
-                Delete
-              </Button>
-            )}
-          </span>
-        );
-      },
-    },
-  ];
   return (
     <div>
       <PageHeader
         title="Secrets"
-        description="A secret is a named credential, such as an API token, that a provider or proxy needs to sign in to its service. The provider's settings name it as ${secret:name}. A value can be set and replaced but never read back: it is not shown, exported or written to the history. An edge gets only the secrets its own lookup providers need, encrypted to that edge's key."
+        description="A secret is a named credential, such as an API token, that a provider or proxy needs to sign in to its service. A provider's or proxy's settings choose it by name. A value can be set and replaced but never read back: it is not shown, exported or written to the history. An edge gets only the secrets its own lookup providers need, encrypted to that edge's key."
       />
       <div className="space-y-4">
-        {secrets.data === undefined ? (
-          secrets.error ? (
-            <ErrorState error={secrets.error} onRetry={() => void secrets.refetch()} />
-          ) : (
-            <Skeleton className="h-32 w-full" aria-label="Loading" />
-          )
-        ) : (
-          <>
-            {secrets.error && <RefetchError error={secrets.error} onRetry={() => void secrets.refetch()} />}
-            {!usersKnown && (feedProviders.error || lookupProviders.error || proxies.error) && (
-              <p role="status" className="rounded-md border border-dashed px-3 py-2 text-body text-muted-foreground">
-                The providers or proxies could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.
-              </p>
-            )}
-            <CollectionTable
-              label="Secrets"
-              columns={columns}
-              rows={rows}
-              rowKey={(r) => r.name}
-              rowLabel={(r) => r.name}
-              empty={<Empty title="No secrets yet">Add one below when a provider needs a token or password. Until a provider's settings name it, a secret is not used by anything.</Empty>}
-            />
-            {rows.some((r) => r.users !== null && r.users.length > 0 && r.state !== "missing") && <Explain>A secret that is still used cannot be deleted: core refuses it. Remove it from the provider or proxy settings first.</Explain>}
-            {rows.some((r) => r.edges.length > 0) && <Explain>A new value shows as in use on an edge only once the edge reports using it. Until then the edge keeps using the value it had.</Explain>}
-          </>
-        )}
+        <SecretsList secrets={secrets} sources={[feedProviders, lookupProviders, proxies]} usersKnown={usersKnown} rows={rows} busy={busy} onEdit={edit} onDelete={setDeleting} />
         <OutcomeNote outcome={outcome} onDismiss={clear} />
         <Panel
           title={replacing ? "Replace a secret's value" : "Add a secret or set its value"}
           description="Storing a value under a name that exists replaces its value. Core uses the new value at its next request; each edge that needs it gets it encrypted to its own key and uses it once it has it."
         >
           <form className="max-w-md space-y-4" noValidate onSubmit={store} aria-label="Store a secret">
-            <Field label="Name" help="Lower-case letters, digits, hyphens and underscores, up to 64. Providers refer to it as ${secret:name}." error={tried ? problems.name : null} required>
+            <Field label="Name" help="Lower-case letters, digits, hyphens and underscores, up to 64. Providers and proxies choose it by this name." error={tried ? problems.name : null} required>
               {(c) => <Input {...c} className="font-mono" autoComplete="off" spellCheck={false} value={name} onChange={(e) => setName(e.target.value.trim())} />}
             </Field>
             <Field label="Value" help="It cannot be read back once it is stored." error={tried ? problems.value : null} required>

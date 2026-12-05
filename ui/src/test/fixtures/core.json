@@ -323,7 +323,19 @@
   "built_at": "2026-11-23T10:40:34.925464Z",
   "bundle": "block-common",
   "edges": {
-   "e-cacc845b": {"applied": null, "applied_at": null, "detail": null, "kind": "bundle", "mixed": false, "pending_since": "2026-11-23T10:40:35.242400Z", "published": "853ad822f1864f393cd77a02c5bf7f608159ef87b44e5cf0128e2b278173e775", "published_at": "2026-11-23T10:40:35.242400Z", "reason": "offline", "state": "pending", "target": "block-common"}
+   "e-cacc845b": {
+    "applied": null,
+    "applied_at": null,
+    "detail": null,
+    "kind": "bundle",
+    "mixed": false,
+    "pending_since": "2026-11-23T10:40:35.242400Z",
+    "published": "853ad822f1864f393cd77a02c5bf7f608159ef87b44e5cf0128e2b278173e775",
+    "published_at": "2026-11-23T10:40:35.242400Z",
+    "reason": "offline",
+    "state": "pending",
+    "target": "block-common"
+   }
   },
   "error": null,
   "feed_runs": {
@@ -537,7 +549,11 @@
  },
  "/bundles/block-common/safety-findings": {
   "alerts": [],
-  "counts": {"allow": 0, "complete": true, "warn": 0},
+  "counts": {
+   "allow": 0,
+   "complete": true,
+   "warn": 0
+  },
   "findings": {
    "items": [],
    "next_cursor": null
@@ -545,7 +561,11 @@
  },
  "/bundles/warn-common/safety-findings": {
   "alerts": [],
-  "counts": {"allow": 0, "complete": true, "warn": 0},
+  "counts": {
+   "allow": 0,
+   "complete": true,
+   "warn": 0
+  },
   "findings": {
    "items": [],
    "next_cursor": null
@@ -1653,7 +1673,15 @@
      "updated_at": "2026-11-23T09:52:42.750117Z",
      "version": "7b214782ec8616e3"
     },
-    "delay": {"median_s": null, "p90_s": null, "sample": {"exact": 0, "interval_only": 0}, "window_s": 604800},
+    "delay": {
+     "median_s": null,
+     "p90_s": null,
+     "sample": {
+      "exact": 0,
+      "interval_only": 0
+     },
+     "window_s": 604800
+    },
     "manual": true,
     "name": "Canaries",
     "next_ask": null,
@@ -1734,7 +1762,15 @@
      "updated_at": "2026-11-23T09:52:42.737635Z",
      "version": "bfda6a841d713372"
     },
-    "delay": {"median_s": null, "p90_s": null, "sample": {"exact": 0, "interval_only": 0}, "window_s": 604800},
+    "delay": {
+     "median_s": null,
+     "p90_s": null,
+     "sample": {
+      "exact": 0,
+      "interval_only": 0
+     },
+     "window_s": 604800
+    },
     "manual": true,
     "name": "Lookup exclusions",
     "next_ask": null,
@@ -1815,7 +1851,15 @@
      "updated_at": "2026-11-23T09:52:42.726846Z",
      "version": "af1349b9f5f9a1a6"
     },
-    "delay": {"median_s": null, "p90_s": null, "sample": {"exact": 0, "interval_only": 0}, "window_s": 604800},
+    "delay": {
+     "median_s": null,
+     "p90_s": null,
+     "sample": {
+      "exact": 0,
+      "interval_only": 0
+     },
+     "window_s": 604800
+    },
     "manual": true,
     "name": "Manual allow",
     "next_ask": null,
@@ -1896,7 +1940,15 @@
      "updated_at": "2026-11-23T10:40:24.176301Z",
      "version": "406dfda686b20c67"
     },
-    "delay": {"median_s": null, "p90_s": null, "sample": {"exact": 0, "interval_only": 0}, "window_s": 604800},
+    "delay": {
+     "median_s": null,
+     "p90_s": null,
+     "sample": {
+      "exact": 0,
+      "interval_only": 0
+     },
+     "window_s": 604800
+    },
     "manual": true,
     "name": "Manual block",
     "next_ask": null,
@@ -1977,7 +2029,15 @@
      "updated_at": "2026-11-23T09:52:42.727070Z",
      "version": "af1349b9f5f9a1a6"
     },
-    "delay": {"median_s": null, "p90_s": null, "sample": {"exact": 0, "interval_only": 0}, "window_s": 604800},
+    "delay": {
+     "median_s": null,
+     "p90_s": null,
+     "sample": {
+      "exact": 0,
+      "interval_only": 0
+     },
+     "window_s": 604800
+    },
     "manual": true,
     "name": "Manual warn",
     "next_ask": null,
@@ -2435,7 +2495,15 @@
    "updated_at": "2026-11-23T10:40:24.176301Z",
    "version": "406dfda686b20c67"
   },
-  "delay": {"median_s": null, "p90_s": null, "sample": {"exact": 0, "interval_only": 0}, "window_s": 604800},
+  "delay": {
+   "median_s": null,
+   "p90_s": null,
+   "sample": {
+    "exact": 0,
+    "interval_only": 0
+   },
+   "window_s": 604800
+  },
   "manual": true,
   "name": "Manual block",
   "next_ask": null,
@@ -2507,19 +2575,27 @@
   "items": [],
   "next_cursor": null
  },
+ "/networks": {
+  "items": [
+   {"entries": ["0.0.0.0/0", "::/0"], "id": "everyone", "name": "Everyone", "system": true},
+   {"entries": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10"], "id": "private", "name": "Private networks", "system": true},
+   {"entries": ["127.0.0.0/8", "::1/128"], "id": "this-machine", "name": "This machine", "system": true}
+  ],
+  "next_cursor": null
+ },
  "/profiles": {
   "items": [
    {
-    "traffic_alerts": { "feed_categories": [
-     "security"
-    ] ,  "lookup_providers": null },
+    "traffic_alerts": {
+     "feed_categories": [
+      "security"
+     ],
+     "lookup_providers": null
+    },
     "allow": [
      "allow-common"
     ],
-    "admitted_sources": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "admitted_sources": [{"network": "everyone"}],
     "block": [
      "block-common"
     ],
@@ -2560,7 +2636,10 @@
     "upstream_group": "cloudflare"
    },
    {
-    "traffic_alerts": { "feed_categories": [] ,  "lookup_providers": [] },
+    "traffic_alerts": {
+     "feed_categories": [],
+     "lookup_providers": []
+    },
     "allow": [],
     "admitted_sources": [],
     "block": [],
@@ -2604,16 +2683,16 @@
   "next_cursor": null
  },
  "/profiles/default": {
-  "traffic_alerts": { "feed_categories": [
-   "security"
-  ] ,  "lookup_providers": null },
+  "traffic_alerts": {
+   "feed_categories": [
+    "security"
+   ],
+   "lookup_providers": null
+  },
   "allow": [
    "allow-common"
   ],
-  "admitted_sources": [
-   "0.0.0.0/0",
-   "::/0"
-  ],
+  "admitted_sources": [{"network": "everyone"}],
   "block": [
    "block-common"
   ],
@@ -2657,6 +2736,10 @@
   "items": [],
   "next_cursor": null
  },
+ "/trust-stores": {
+  "items": [],
+  "next_cursor": null
+ },
  "/secrets": {
   "items": [],
   "next_cursor": null
@@ -2676,7 +2759,9 @@
      "state": "current"
     }
    ],
-   "zones": ["home.arpa"]
+   "zones": [
+    "home.arpa"
+   ]
   },
   "read_only": [],
   "release_keys": [
@@ -2690,12 +2775,11 @@
     "delays": {}
    },
    "crosscheck": {
-    "block_page_ips": [],
     "dedupe_window": "1d",
     "enabled": false,
     "max_per_minute": 60,
     "negative": true,
-    "resolver": null,
+    "group": null,
     "sinkhole": true
    },
    "default_profile": "default",
@@ -2727,17 +2811,14 @@
     ]
    },
    "lists": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "lookups": {
     "verdict_delta_s": 300
    },
    "metrics": {
-    "allow_cidrs": []
+    "allow_networks": []
    },
    "resolver": "system",
    "retention": {
@@ -2756,10 +2837,7 @@
     "safety_findings": "3d"
    },
    "web": {
-    "allow_cidrs": [
-     "0.0.0.0/0",
-     "::/0"
-    ],
+    "allow_networks": [{"network": "everyone"}],
     "cert_file": null,
     "http_port": null,
     "key_file": null,
@@ -2773,16 +2851,27 @@
  "/upstream-groups": {
   "items": [
    {
+    "exclude": [],
     "id": "cloudflare",
+    "members": [
+     "cloudflare--dot-v4a",
+     "cloudflare--dot-v4b",
+     "cloudflare--dot-v6a",
+     "cloudflare--dot-v6b",
+     "cloudflare--doh-v4a"
+    ],
     "name": "Cloudflare",
     "optimistic": true,
+    "preset": {
+     "id": "cloudflare"
+    },
     "strategy": "fastest",
     "upstreams": [
-     "cf-dot-1",
-     "cf-dot-2",
-     "cf-dot-3",
-     "cf-dot-4",
-     "cf-doh"
+     "cloudflare--dot-v4a",
+     "cloudflare--dot-v4b",
+     "cloudflare--dot-v6a",
+     "cloudflare--dot-v6b",
+     "cloudflare--doh-v4a"
     ]
    }
   ],
@@ -2791,58 +2880,103 @@
  "/upstreams": {
   "items": [
    {
-    "id": "cf-doh",
-    "ip": "1.1.1.1",
-    "name": "Cloudflare DoH 1.1.1.1",
-    "operator": "cloudflare",
-    "path": "/dns-query",
-    "port": 443,
-    "protocol": "doh",
-    "tls_host": "cloudflare-dns.com",
-    "trust_store": null
-   },
-   {
-    "id": "cf-dot-1",
+    "block_page_ips": [],
+    "id": "cloudflare--dot-v4a",
     "ip": "1.1.1.1",
     "name": "Cloudflare DoT 1.1.1.1",
     "operator": "cloudflare",
+    "owner": "cloudflare",
     "path": null,
     "port": 853,
+    "preset": {
+     "id": "cloudflare",
+     "params": {
+      "transport": "dot",
+      "address": "v4a"
+     }
+    },
     "protocol": "dot",
     "tls_host": "one.one.one.one",
     "trust_store": null
    },
    {
-    "id": "cf-dot-2",
+    "block_page_ips": [],
+    "id": "cloudflare--dot-v4b",
     "ip": "1.0.0.1",
     "name": "Cloudflare DoT 1.0.0.1",
     "operator": "cloudflare",
+    "owner": "cloudflare",
     "path": null,
     "port": 853,
+    "preset": {
+     "id": "cloudflare",
+     "params": {
+      "transport": "dot",
+      "address": "v4b"
+     }
+    },
     "protocol": "dot",
     "tls_host": "one.one.one.one",
     "trust_store": null
    },
    {
-    "id": "cf-dot-3",
+    "block_page_ips": [],
+    "id": "cloudflare--dot-v6a",
     "ip": "2606:4700:4700::1111",
     "name": "Cloudflare DoT 2606:4700:4700::1111",
     "operator": "cloudflare",
+    "owner": "cloudflare",
     "path": null,
     "port": 853,
+    "preset": {
+     "id": "cloudflare",
+     "params": {
+      "transport": "dot",
+      "address": "v6a"
+     }
+    },
     "protocol": "dot",
     "tls_host": "one.one.one.one",
     "trust_store": null
    },
    {
-    "id": "cf-dot-4",
+    "block_page_ips": [],
+    "id": "cloudflare--dot-v6b",
     "ip": "2606:4700:4700::1001",
     "name": "Cloudflare DoT 2606:4700:4700::1001",
     "operator": "cloudflare",
+    "owner": "cloudflare",
     "path": null,
     "port": 853,
+    "preset": {
+     "id": "cloudflare",
+     "params": {
+      "transport": "dot",
+      "address": "v6b"
+     }
+    },
     "protocol": "dot",
     "tls_host": "one.one.one.one",
+    "trust_store": null
+   },
+   {
+    "block_page_ips": [],
+    "id": "cloudflare--doh-v4a",
+    "ip": "1.1.1.1",
+    "name": "Cloudflare DoH 1.1.1.1",
+    "operator": "cloudflare",
+    "owner": "cloudflare",
+    "path": "/dns-query",
+    "port": 443,
+    "preset": {
+     "id": "cloudflare",
+     "params": {
+      "transport": "doh",
+      "address": "v4a"
+     }
+    },
+    "protocol": "doh",
+    "tls_host": "cloudflare-dns.com",
     "trust_store": null
    }
   ],
@@ -2857,6 +2991,267 @@
    ],
    "name": "Common warninglist",
    "open_findings": 0
+  }
+ ],
+ "/upstream-presets": [
+  {
+   "id": "cloudflare",
+   "title": "Cloudflare",
+   "params_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "ServiceParams",
+    "description": "`cloudflare` and `quad9` upstream parameters.",
+    "type": "object",
+    "properties": {
+     "transport": {
+      "description": "`dot` (default) or `doh`.",
+      "$ref": "#/$defs/Encrypted",
+      "default": "dot"
+     },
+     "address": {
+      "description": "Which of the service's addresses: `v4a` (default), `v4b`, `v6a` or `v6b`.",
+      "$ref": "#/$defs/Slot",
+      "default": "v4a"
+     }
+    },
+    "additionalProperties": false,
+    "$defs": {
+     "Encrypted": {
+      "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
+      "type": "string",
+      "enum": [
+       "dot",
+       "doh"
+      ]
+     },
+     "Slot": {
+      "description": "One resolver address of a service, by its stable slot.",
+      "oneOf": [
+       {
+        "description": "The first IPv4 address.",
+        "type": "string",
+        "const": "v4a"
+       },
+       {
+        "description": "The second IPv4 address.",
+        "type": "string",
+        "const": "v4b"
+       },
+       {
+        "description": "The first IPv6 address.",
+        "type": "string",
+        "const": "v6a"
+       },
+       {
+        "description": "The second IPv6 address.",
+        "type": "string",
+        "const": "v6b"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "quad9",
+   "title": "Quad9",
+   "params_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "ServiceParams",
+    "description": "`cloudflare` and `quad9` upstream parameters.",
+    "type": "object",
+    "properties": {
+     "transport": {
+      "description": "`dot` (default) or `doh`.",
+      "$ref": "#/$defs/Encrypted",
+      "default": "dot"
+     },
+     "address": {
+      "description": "Which of the service's addresses: `v4a` (default), `v4b`, `v6a` or `v6b`.",
+      "$ref": "#/$defs/Slot",
+      "default": "v4a"
+     }
+    },
+    "additionalProperties": false,
+    "$defs": {
+     "Encrypted": {
+      "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
+      "type": "string",
+      "enum": [
+       "dot",
+       "doh"
+      ]
+     },
+     "Slot": {
+      "description": "One resolver address of a service, by its stable slot.",
+      "oneOf": [
+       {
+        "description": "The first IPv4 address.",
+        "type": "string",
+        "const": "v4a"
+       },
+       {
+        "description": "The second IPv4 address.",
+        "type": "string",
+        "const": "v4b"
+       },
+       {
+        "description": "The first IPv6 address.",
+        "type": "string",
+        "const": "v6a"
+       },
+       {
+        "description": "The second IPv6 address.",
+        "type": "string",
+        "const": "v6b"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "nextdns",
+   "title": "NextDNS",
+   "params_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "NextDnsParams",
+    "description": "`nextdns` upstream parameters.",
+    "type": "object",
+    "properties": {
+     "profile": {
+      "description": "The NextDNS configuration ID (e.g. `abc123`).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9]{1,32}$"
+     },
+     "transport": {
+      "description": "`dot` (default) or `doh`.",
+      "$ref": "#/$defs/Encrypted",
+      "default": "dot"
+     },
+     "address": {
+      "description": "Which of the service's addresses: `v4a` (default), `v4b`, `v6a` or `v6b`.",
+      "$ref": "#/$defs/Slot",
+      "default": "v4a"
+     }
+    },
+    "required": [
+     "profile"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "Encrypted": {
+      "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
+      "type": "string",
+      "enum": [
+       "dot",
+       "doh"
+      ]
+     },
+     "Slot": {
+      "description": "One resolver address of a service, by its stable slot.",
+      "oneOf": [
+       {
+        "description": "The first IPv4 address.",
+        "type": "string",
+        "const": "v4a"
+       },
+       {
+        "description": "The second IPv4 address.",
+        "type": "string",
+        "const": "v4b"
+       },
+       {
+        "description": "The first IPv6 address.",
+        "type": "string",
+        "const": "v6a"
+       },
+       {
+        "description": "The second IPv6 address.",
+        "type": "string",
+        "const": "v6b"
+       }
+      ]
+     }
+    }
+   }
+  }
+ ],
+ "/upstream-group-presets": [
+  {
+   "id": "cloudflare",
+   "title": "Cloudflare",
+   "params_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "NoParams",
+    "description": "`cloudflare` group parameters: none.",
+    "type": "object",
+    "additionalProperties": false
+   }
+  },
+  {
+   "id": "quad9",
+   "title": "Quad9",
+   "params_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "TransportParams",
+    "description": "`quad9` group parameters.",
+    "type": "object",
+    "properties": {
+     "transport": {
+      "description": "`dot` (default) or `doh`.",
+      "$ref": "#/$defs/Encrypted",
+      "default": "dot"
+     }
+    },
+    "additionalProperties": false,
+    "$defs": {
+     "Encrypted": {
+      "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
+      "type": "string",
+      "enum": [
+       "dot",
+       "doh"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "nextdns",
+   "title": "NextDNS",
+   "params_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "NextDnsGroupParams",
+    "description": "`nextdns` group parameters.",
+    "type": "object",
+    "properties": {
+     "profile": {
+      "description": "The NextDNS configuration ID (e.g. `abc123`).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9]{1,32}$"
+     },
+     "transport": {
+      "description": "`dot` (default) or `doh`.",
+      "$ref": "#/$defs/Encrypted",
+      "default": "dot"
+     }
+    },
+    "required": [
+     "profile"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "Encrypted": {
+      "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
+      "type": "string",
+      "enum": [
+       "dot",
+       "doh"
+      ]
+     }
+    }
+   }
   }
  ]
 }

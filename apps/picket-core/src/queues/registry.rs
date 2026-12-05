@@ -260,7 +260,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
         || (table == "crosscheck_queue" && !cfg.crosscheck.enabled)
     {
         out.gate(WaitingReason::Disabled);
-    } else if table == "crosscheck_queue" && cfg.crosscheck.resolver.is_none() {
+    } else if table == "crosscheck_queue" && cfg.crosscheck.group.is_none() {
         out.gate(WaitingReason::NotConfigured);
     }
     if out.ready > 0 && s.scheduler.light.is_full() {

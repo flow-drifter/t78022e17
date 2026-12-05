@@ -606,6 +606,8 @@ export const ALERT_KIND: Record<string, string> = {
   safety_finding: "Blocking entry on a reference list",
   transition_false_allow: "Query allowed or wrongly rewritten during a rule transition",
   transition_false_block: "Query blocked only during a rule transition",
+  trust_store_certificate_expired: "Certificate in a trust store has expired",
+  trust_store_certificate_expiring: "Certificate in a trust store expires soon",
   wire_mismatch: "Edge's log differs from the answer on the wire",
 };
 

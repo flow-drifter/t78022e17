@@ -209,10 +209,10 @@ impl Connections {
     }
 }
 
-/// Builds a lookup provider's own connections, given its id. Called when the client is created
-/// and whenever the provider's config changes ("saving a provider's config replaces its
-/// connections", providers.md §4).
-pub type ConnectionFactory = Arc<dyn Fn(&str) -> Connections + Send + Sync>;
+/// Builds a lookup provider's own connections, given its definition (its id, and the trust store
+/// its HTTPS requests use). Called when the client is created and whenever the provider's config
+/// or trust store changes ("saving a provider's config replaces its connections", providers.md §4).
+pub type ConnectionFactory = Arc<dyn Fn(&crate::client::ProviderSpec) -> Connections + Send + Sync>;
 
 // ---------------------------------------------------------------------------------------------
 // Clock

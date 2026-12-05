@@ -268,6 +268,8 @@ export interface RestorePreview {
    */
   secrets: { name: string; hasValue: boolean }[];
   edges: { id: string; name: string }[];
+  /** The admin's networks (the built-in ones come with the release), with their entries. */
+  networks: { id: string; entries: string[] }[];
   /** The stored settings by key (`web.port`); a key left out has core's default. */
   settings: Record<string, unknown>;
 }
@@ -301,8 +303,14 @@ export async function readRestorePreview(file: Blob): Promise<RestorePreview | n
       if (entry.name !== undefined && entry.name !== null && typeof entry.name !== "string") return null;
       edges.push({ id: entry.id, name: typeof entry.name === "string" ? entry.name : entry.id });
     }
+    if (c.networks !== undefined && !Array.isArray(c.networks)) return null;
+    const networks: RestorePreview["networks"] = [];
+    for (const entry of c.networks ?? []) {
+      if (!isRecord(entry) || typeof entry.id !== "string" || !Array.isArray(entry.entries)) return null;
+      networks.push({ id: entry.id, entries: entry.entries.filter((e): e is string => typeof e === "string") });
+    }
     const settings = c.settings ?? {};
-    return { secrets, edges, settings };
+    return { secrets, edges, networks, settings };
   } catch {
     return null;
   }

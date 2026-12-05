@@ -304,6 +304,12 @@ impl Lookups {
         // Read before the model: every commit published by now is in what it loads (a commit's
         // generation moves on after it committed).
         let generation = *state.config.subscribe().borrow();
+        // Core's connection options first, before anything that can fail: a resolver change (or
+        // shared references that couldn't be read, which build no client) reaches every
+        // existing client even when the model doesn't load this time.
+        if self.http.set(lookup_http_options(state)) {
+            tracing::info!("lookup providers' connections follow core's new connection options");
+        }
         let model = state.config.model().await?;
         let names: Vec<String> = model
             .lookup_providers
@@ -321,9 +327,6 @@ impl Lookups {
             })
             .await?;
         let registry = self.registry.load_full();
-        if self.http.set(lookup_http_options(state)) {
-            tracing::info!("lookup providers' connections follow core's new connection options");
-        }
         let mut opts = ClientOptions::new(Role::Core, registry, clients::factory(self.http.clone()));
         // Calls wait for a synchronised clock (README §2 Clocks; clients::WallClock).
         self.wall.follow(&state.clock);
@@ -346,9 +349,14 @@ impl Lookups {
                 let spec = ProviderSpec {
                     id: id.clone(),
                     module: p.module.clone(),
-                    config: p.config.clone(),
+                    // As it runs: a shared upstream group as its members (#11), so an edit to the
+                    // group or one of its upstreams is a new config here too.
+                    config: crate::config::shared::runtime_lookup_config(&model, p)
+                        .unwrap_or_else(|_| p.config.clone()),
                     generation: p.cache_generation.clone(),
                     settings: p.settings.clone(),
+                    // Its trust store as its certificates: a rotation gives it new connections.
+                    trust_store: crate::config::trust::pem_of(&model, p.trust_store.as_deref()),
                 };
                 let mine: BTreeMap<String, String> = p
                     .secret_refs()
@@ -419,18 +427,11 @@ fn lane_limit(p: &LookupProviderDef) -> usize {
 }
 
 /// The HTTP options lookup clients use: the feed client's (test roots and host overrides) with
-/// core's current `resolver` (core.md §11), no redirects.
+/// core's resolver as it runs now (core.md §11: the `resolver` setting's group resolved to its
+/// members), no redirects.
 fn lookup_http_options(state: &AppState) -> crate::modules::download::client::HttpOptions {
-    let settings = state.settings();
-    let mut o = state
-        .feeds
-        .http(&settings.resolver)
-        .map(|h| h.options().clone())
-        .unwrap_or_default();
-    o.resolver = match &settings.resolver {
-        crate::settings::Resolver::Upstream(u) => Some(u.clone()),
-        crate::settings::Resolver::Named(_) => None,
-    };
+    let mut o = state.feeds.base_http_options();
+    o.resolver = state.config.core_resolver();
     o.max_redirects = 0;
     o
 }

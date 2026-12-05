@@ -5,13 +5,29 @@ use std::str::FromStr;
 
 use ipnet::IpNet;
 
+/// RFC 1918 and ULA: what [`lan_ranges`] holds.
+pub const LAN_RANGES: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
+/// Link-local addresses: IPv4 (RFC 3927) and IPv6 (`fe80::/10`).
+pub const LINK_LOCAL_RANGES: [&str; 2] = ["169.254.0.0/16", "fe80::/10"];
+/// Carrier-grade NAT's shared address space (RFC 6598).
+pub const CGNAT_RANGE: &str = "100.64.0.0/10";
+
 /// The LAN ranges the LAN CA may sign and the web certificate covers: RFC 1918 and ULA
 /// (security.md §2).
 pub fn lan_ranges() -> Vec<IpNet> {
-    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
+    LAN_RANGES
         .iter()
         .filter_map(|s| IpNet::from_str(s).ok())
         .collect()
+}
+
+/// True for a link-local address, IPv4 or IPv6 ([`LINK_LOCAL_RANGES`]).
+pub fn is_link_local(ip: &IpAddr) -> bool {
+    let ip = canonical_ip(*ip);
+    LINK_LOCAL_RANGES
+        .iter()
+        .filter_map(|s| IpNet::from_str(s).ok())
+        .any(|n| n.contains(&ip))
 }
 
 /// True when `ip` is in RFC 1918 or ULA space.

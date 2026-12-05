@@ -32,12 +32,12 @@ fallback, which later streams can replace.
 | A-3 | Rollout status: published vs applied, per edge and per bundle | #119, #129, #177, #130 | P0 | **Served and used** (rollout items in `EdgeStatusView.rollout`, `BundleDetail.edges`, `GET /rollout`; `Outcome.effects` names the edges a save changes) |
 | A-4 | Effective protection of a device, with the reason | #123, #129 | P0 | **Served and used** (`GET /devices/{key}/protection`, `Device.configured`, `GET /profiles/{id}/reach`; the record's `selected` way) |
 | A-5 | Discovered device names with source and freshness | #123 | P2 | Address and MAC only (decision record needed) |
-| A-6 | References ("used by") and change-impact preview | #123, #129, #136 | P1 | **Served** (core, see A-6); the UI still uses its fallback: computed in the UI from entity lists (misses module-config references) |
+| A-6 | References ("used by") and change-impact preview | #123, #129, #136 | P1 | **Served** (core, see A-6); the UI still uses its fallback: computed in the UI from entity lists (misses module-config references other than a `dns` lookup provider's upstream group, which it reads) |
 | A-7 | Held/rejected feed update: state, reason, next step, actions, `held_since` | #126 | P0 | **Served and used** (`FeedStatus.pending_update`, Accept and Discard, `RunRow.resolution`) |
 | A-8 | Provider discovery review with durable per-feed state | #123 | P1 | **Served** (core, see A-8); the UI still uses its fallback: what waits is read from the configuration (on, in no bundle); alerts only date it; a bulk decision is one bundle save or one provider save |
 | A-9 | Alert-kind catalogue: label, area, delay applicability, boundary, resolution, evidence; `Alert.area` | #127, #132 | P0 | **Served and used** (`GET /alert-kinds`, `Alert.area`, `GET /alerts?area=`, see A-9); the UI keeps the labels only |
 | A-10 | Which controls apply per feed format, bundle purpose, profile kind | #123 | P1 | **Served** (core, see A-10); the UI still uses its fallback: UI-side rules for the known cases |
-| A-11 | Effective values with provenance, sparse overrides, reset | #138, #123 | P1 | **Served** (core, see A-11); the UI still uses its fallback: schema default shown as "Default"; no preset layer |
+| A-11 | Effective values with provenance, sparse overrides, reset | #138, #123 | P1 | **Served and used for lookup providers** (#12: `/lookup-providers/{id}/resolved`, `POST /lookup-modules/{module}/resolve`, sparse saves, see A-11); the other kinds and settings still use the fallback: schema default shown as "Default"; no preset layer |
 | A-12 | Presentation metadata in the schema | #132 | P1 | **Served** (core, see A-12); the UI still uses its fallback: `lib/terms.ts` |
 | A-13 | Edge interface inventory and listener validation per edge | #125 | P1 | **Served and used** (`EdgeStatusView.interfaces` on the edge page and in the pickers, `POST /listener-checks` for a draft, `EdgeStatusView.listeners[].fit` for a saved listener, see A-13); "opened" after a save is still from the applied configuration and failure reports |
 | A-14 | Feed-provider activity over time | #123, #130 | P1 | **Served** (core, see A-14); the UI still uses its fallback: checks per hour drawn from the check rows read so far, saying how far back they reach; no updates or states |
@@ -50,7 +50,7 @@ fallback, which later streams can replace.
 | A-21 | Session endpoints and expiry signalling | #142 | Built (F1) | — |
 | A-22 | Queues registry | #121 | P2 | System → Queues |
 | A-23 | Application logs, operation outcomes, component status | #130 | P1 | None |
-| A-24 | Secrets: used-by, create at point of use | #122, #136 | P1 | Name list |
+| A-24 | Secrets: used-by, create at point of use | #122, #136 | P1 | Name list; created at the point of use; used-by counted in the UI |
 | A-25 | Staged import/backup operations and dataset identity | #143 | P2 | Live restore page |
 | A-26 | Create a temporary allow from core | #123 | P1 | **Served** (core, see A-26); the UI still uses its fallback: only revoke; the record and the Temporary allows page say where allows are made |
 | A-27 | Effective lookup scope per profile attachment; limit scope | #132, #123 | P2 | **Served** (core, see A-27); the UI still uses its fallback: the UI computes scope; limits labelled by rule |
@@ -318,6 +318,16 @@ DHCP` and its age.
 and `/devices`; it cannot see module-config references and says "references inside provider
 settings are not checked".
 
+Trust stores (#11) do too (`features/trust-stores/usage.ts`): the upstreams, feed providers, lookup
+providers and HTTPS proxies whose `trust_store` names the store; core's references list the same
+(role `trust`), refuse the delete while any does (409, naming them), and the page names them first.
+
+Networks (decision record 0220, "Networks") work out "used by" the same way
+(`features/networks/model.ts` `networkUsers`): the profiles that admit a network, the edges whose
+firewall lists name it, and Settings' allow lists. Core's references carry the same roles
+(`admits`, `always_reachable`, `firewall_exempt`, `allow_list`) and core refuses (`409`) to delete
+a network any of them names, so the page names them first instead of offering the delete.
+
 The Lists pages work out "used by" the same way (`features/lists/delete.tsx`,
 `features/bundles/delivery.tsx`): the bundles a feed is in, the profiles that block with, allow
 with, try or scope a lookup by a bundle, the profiles that ask a lookup provider or alert on its
@@ -341,6 +351,20 @@ motion: builds, edges, profiles and clients reached, and devices seen with those
 last three days (`complete: false` when the query log's cap cut it). Difference: a separate read,
 not a `used_by` field on each entity view, so a form that writes back what it read never sends
 derived fields.
+
+**Shared upstream groups (#11, decision record 0220):** core's resolver (`settings.resolver:
+{"group"}`), the cross-check (`settings.crosscheck.group`) and a `dns` lookup provider's verdict
+servers (`config.servers: {"group"}`) name upstream groups, and core's references report them
+(roles `core_resolver`, `crosscheck`, `verdict_servers`). The UI still works "used by" out
+itself (`features/network/references.ts` `groupUsers`): an upstream group's page and the
+Upstreams page list those three beside the profiles and forward zones, from the settings and the
+lookup providers it reads, and a group's delete is not offered while any of them names it. The
+group's page also warns before a save that core's resolver or the cross-check would refuse a
+plain upstream or more than 8, and a lookup provider more than 8 (core refuses the group's save
+then: the model must still validate). The cross-check's independence from the forwarding
+upstreams (operator, IP, registrable TLS domain, not one of them) is checked in Settings for the
+operator and the IP; the registrable domain needs the public suffix list and is left to core's
+refusal.
 
 ## A-7 Held and rejected feed updates — P0
 
@@ -496,7 +520,8 @@ all 58 kinds it listed; #160's `lanca_listener_other_root` is `health`.
 - `resolves`: `{how, condition, when}`. `how` is `condition` (core resolves the alert when the
   condition it reports stops holding: every kind with a delay, and `edge_crash_loop`,
   `edge_fw_repairs`, `edge_tls_version_refused`, `edge_firmware_unsupported`,
-  `feed_limit_reached`, `alert_evidence_full`), `event` (a later event resolves it: a build, an
+  `feed_limit_reached`, `alert_evidence_full`, `trust_store_certificate_expiring`,
+  `trust_store_certificate_expired`), `event` (a later event resolves it: a build, an
   install, a run, a change; e.g. `bundle_build_failed`, `edge_update_failed`, `feed_stale`,
   `feed_added`, `feed_held`) or `by_hand` (only an admin: the 14 kinds `dnssec_bogus`,
   `upstream_disagrees`, `category_answered`, `category_blocked`, `edge_key_mismatch`,
@@ -640,6 +665,36 @@ shape for settings.
 **Served** (`apps/picket-core/src/settings.rs`): `SettingsView.stored` lists the keys stored (the
 rest are defaults), so a form can say "Default" and reset a key by not sending it. Difference: no
 preset layer; there is none in core to report.
+
+**Served and used for lookup providers** (#12, decision record 0220, `config::layers`,
+`config::live`): `GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (a
+draft's managed fields and overrides; changes nothing) answer `{stored, inherited, effective,
+provenance, chain, preset_problem?}`, provenance by dotted leaf path (`source` `default`,
+`preset` with its id, or `override` with what Reset brings back). `POST`/`PUT lookup-providers`
+take the intent: the managed fields (`id`, `name`, `module`, `preset` as `{id, params}`) and the
+overrides only; a field left out inherits, `null` is a value. The provider form shows `effective`
+and each field's source ("Default", "From preset _title_", "Set here" with what it would be),
+sends the managed fields and the paths set here only, merges a "Save mine over it" on the stored
+intents, checks a save against the stored intent the draft started from, and offers Reset per
+field and "Reset the connection to the preset" (a save without `config`) instead of taking a
+preset's settings by hand. A new provider sends its preset by reference only, and reads what it
+inherits from `POST lookup-modules/{module}/resolve`. Differences from the shape above: a separate
+read, not `?view=resolved`; managed fields are left out of `provenance` (the UI knows them:
+`LOOKUP_LAYERS`); and for a path set here core gives the inherited value but not the layer it
+comes from, so the UI tells a preset's value from a default by the layers (a preset gives the
+module's settings and the category it suggests). Feed providers (#12 phase 2) and settings keep
+the fallback until they adopt the same view.
+
+**Served and used for upstreams and groups** (#12, decision record 0220 "Upstreams and groups",
+`config::net_live`): `GET upstreams/{id}/resolved`, `GET upstream-groups/{id}/resolved`, `POST
+upstream-drafts/resolve` and `POST upstream-group-drafts/resolve` answer the same view, with
+`inherited_from` on overrides; `GET upstream-presets` and `GET upstream-group-presets` list the
+presets (`{id, title, params_schema}`). The upstream and group forms send the stored form (`id`,
+`name`, `preset`, the overrides; for a group its own `upstreams` and the slots it `exclude`s) and
+preview a preset choice through the draft endpoints. A group's view gives every member its preset
+offers in `effective.preset_members` (`[{slot, id, preset, left_out, upstream}]`, the ones left out
+included); the group form and the Presets page read them from the group's draft view, so no slot
+convention is copied into the UI.
 
 ## A-12 Presentation metadata — P1
 
@@ -1094,12 +1149,19 @@ and this page's own connection to core. There is no application log page.
 `writable`. Fields that take a secret reference are marked in the schema
 (`x-picket.secret_ref: true`, A-12) so the form offers the picker and "Create secret" in place.
 
-**Until then:** the Secrets page works out what uses each secret the way core does before it
-refuses a delete (`config/model.rs` `collect_secret_refs`): `${secret:name}` anywhere in a feed
-provider's settings or change notifications, or in a lookup provider's settings. Delete is
-disabled for a secret that is used, with links to what uses it; when the providers cannot be read
-it says "not known" and leaves the refusal to core (`409`). Names that are used but not stored are
-listed as "Not stored". A secret is created on the Secrets page, not yet at the point of use.
+**Until then:** the Secrets page and the secret picker work out what uses each secret the way
+core does before it refuses a delete (`config/model.rs` `collect_secret_refs`): a reference
+anywhere in a feed provider's settings or change notifications, in a lookup provider's settings,
+or in a proxy's sign-in (`lib/secret-refs.ts` `secretUsers`). Delete is disabled for a secret
+that is used, with links to what uses it; when the providers cannot be read it says "not known"
+and leaves the refusal to core (`409`), and the picker leaves the counts out. Names that are used
+but not stored are listed as "Not stored". A secret is created on the Secrets page or at the point
+of use, in the "Choose a secret" dialog. Which fields take a secret, and of which kind, the UI
+reads from each field's description (a reference named in it; "… or `${secret:name}`" for text
+or a secret) and, for headers, from the header's name (credential headers, and an http feed's
+headers but the six it sends in clear): the schema marker above would replace that. The SQS
+trigger's access key id is typed or a secret (core accepts a literal id of 16 to 128 letters and
+digits); its secret access key is always a secret.
 
 ## A-25 Import, backup, recovery — P2
 

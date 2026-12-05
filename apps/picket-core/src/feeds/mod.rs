@@ -103,7 +103,7 @@ use crate::config::model::{FeedDef, FeedProviderDef, Trigger};
 use crate::modules::download::Registry;
 use crate::modules::download::client::{Http, HttpOptions};
 use crate::scheduler::Priority;
-use crate::settings::{Resolver, ResolverUpstream};
+use crate::settings::ResolverGroup;
 use crate::state::SharedState;
 use ingest::{IngestJob, Work};
 pub use schedule::learner::Learner;
@@ -489,7 +489,7 @@ pub struct Feeds {
     registry: Registry,
     http_opts: HttpOptions,
     transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
-    http: Mutex<Option<(Option<ResolverUpstream>, Http)>>,
+    http: Mutex<Option<(Option<ResolverGroup>, Http)>>,
     provider_pools: Mutex<HashMap<String, proxy::ProviderPools>>,
     inner: Mutex<Inner>,
     pub(crate) claims: Arc<crate::queues::Claims<String>>,
@@ -655,12 +655,11 @@ impl Feeds {
         &self.config_seen
     }
 
-    /// The HTTP client for the current `resolver` setting (rebuilt when it changes).
-    pub fn http(&self, resolver: &Resolver) -> anyhow::Result<Http> {
-        let want = match resolver {
-            Resolver::Upstream(u) => Some(u.clone()),
-            Resolver::Named(_) => None,
-        };
+    /// The HTTP client for core's resolver as it runs now (`ConfigStore::refs`: the `resolver`
+    /// setting's group resolved to its members), rebuilt when that changes: an edit to the group
+    /// or one of its upstreams included.
+    pub fn http(&self, resolver: Option<&ResolverGroup>) -> anyhow::Result<Http> {
+        let want = resolver.cloned();
         let mut g = self
             .http
             .lock()
@@ -680,6 +679,12 @@ impl Feeds {
         };
         *g = Some((want, h.clone()));
         Ok(h)
+    }
+
+    /// The options every feed client starts from (test roots and host overrides), without a
+    /// resolver.
+    pub fn base_http_options(&self) -> HttpOptions {
+        self.http_opts.clone()
     }
 
     /// The save lock of a manual feed (saves to one feed run one at a time, feeds.md §1).

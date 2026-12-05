@@ -58,7 +58,7 @@ On an existing instance, set it under Settings → Web and access. Forward the h
 literals: no names, brackets, ports or CIDR prefixes, and no unspecified, multicast or broadcast
 addresses. `::ffff:192.168.1.50` and `192.168.1.50` are the same entry. Unknown DNS names stay
 refused even when they resolve to a declared address. The setting changes nothing else: not what
-core binds, not who may connect (`web.allow_cidrs`), not outbound source addresses, not DNS.
+core binds, not who may connect (`web.allow_networks`), not outbound source addresses, not DNS.
 
 With managed TLS (the default), declared RFC 1918 and ULA addresses join the web certificate's IP
 SANs, re-issued as soon as the setting is saved, so a client that trusts the LAN CA root verifies

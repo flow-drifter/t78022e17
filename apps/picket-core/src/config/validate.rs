@@ -99,13 +99,18 @@ pub fn max_entities(kind: EntityKind) -> usize {
     match kind {
         EntityKind::Edge => MAX_ENTITIES,
         EntityKind::Client => edge_limits::CLIENTS,
-        EntityKind::Proxy | EntityKind::Listener | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
+        EntityKind::Proxy
+        | EntityKind::Network
+        | EntityKind::Listener
+        | EntityKind::Profile
+        | EntityKind::UpstreamGroup => 256,
         EntityKind::Upstream | EntityKind::Bundle | EntityKind::Secret => 512,
         EntityKind::ForwardZone | EntityKind::Feed => 1024,
         // 256, plus one per feed (1,024): an `http` provider is one URL, so each feed of its
         // own URL takes a provider of its own.
         EntityKind::FeedProvider => 1280,
         EntityKind::LookupProvider => 64,
+        EntityKind::TrustStore => super::trust::MAX_STORES,
         EntityKind::Settings => 1,
     }
 }
@@ -138,6 +143,8 @@ const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Profile,
     EntityKind::Upstream,
     EntityKind::Proxy,
+    EntityKind::TrustStore,
+    EntityKind::Network,
     EntityKind::UpstreamGroup,
     EntityKind::ForwardZone,
     EntityKind::FeedProvider,
@@ -176,7 +183,25 @@ fn size_rules(m: &Model, o: &mut Out) {
         }
     }
     let mut n = Count(0);
-    let parts: [&dyn erased::Json; 14] = [
+    // The export also carries each lookup provider's intent beside its definition (#12).
+    let intents: BTreeMap<&String, serde_json::Value> = m
+        .lookup_providers
+        .iter()
+        .map(|(id, p)| (id, super::live::stored_of(p)))
+        .collect();
+    // And each upstream's and group's (owned members aren't exported).
+    let net_intents: BTreeMap<String, serde_json::Value> = m
+        .upstreams
+        .values()
+        .filter(|u| u.owner.is_none())
+        .map(|u| (format!("u:{}", u.id), super::net_live::stored_of_upstream(u)))
+        .chain(
+            m.upstream_groups
+                .values()
+                .map(|g| (format!("g:{}", g.id), super::net_live::stored_of_group(g))),
+        )
+        .collect();
+    let parts: [&dyn erased::Json; 18] = [
         &m.settings,
         &m.edges,
         &m.listeners,
@@ -184,12 +209,16 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.profiles,
         &m.upstreams,
         &m.proxies,
+        &m.trust_stores,
+        &m.networks,
         &m.upstream_groups,
         &m.forward_zones,
         &m.feed_providers,
         &m.feeds,
         &m.bundles,
         &m.lookup_providers,
+        &intents,
+        &net_intents,
         &m.secrets,
     ];
     for p in parts {
@@ -247,6 +276,51 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
 /// refused while it has any, even if an older release stored them (README §2 Secrets): a save
 /// can't keep a credential in clear or swap it for another.
 #[deny(clippy::wildcard_enum_match_arm)]
+/// A saved lookup provider naming a preset this release can't build (#12): refused on its own
+/// save even when it was already so (a save would store a definition without the preset's
+/// servers and rules, which a later start would keep). Other saves aren't held up by it.
+pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
+    use super::net_live::{Kind, preset_layer};
+    let mut o = Out(Vec::new());
+    let why = match kind {
+        EntityKind::LookupProvider => m
+            .lookup_providers
+            .get(id)
+            .and_then(|p| super::live::preset_layer(&m.modules, &p.module, p.preset.as_ref()).err()),
+        EntityKind::Upstream => m
+            .upstreams
+            .get(id)
+            .and_then(|u| preset_layer(Kind::Upstream, u.preset.as_ref()).err()),
+        EntityKind::UpstreamGroup => m
+            .upstream_groups
+            .get(id)
+            .and_then(|g| preset_layer(Kind::Group, g.preset.as_ref()).err()),
+        EntityKind::Edge
+        | EntityKind::Listener
+        | EntityKind::Client
+        | EntityKind::Profile
+        | EntityKind::Proxy
+        | EntityKind::TrustStore
+        | EntityKind::Network
+        | EntityKind::ForwardZone
+        | EntityKind::FeedProvider
+        | EntityKind::Feed
+        | EntityKind::Bundle
+        | EntityKind::Secret
+        | EntityKind::Settings => None,
+    };
+    if let Some(why) = why {
+        o.err(
+            kind.as_str(),
+            id,
+            Some("preset"),
+            "bad_preset",
+            format!("{why}; change its parameters, pick another preset or detach it"),
+        );
+    }
+    o.0
+}
+
 pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
     let mut o = Out(Vec::new());
     match kind {
@@ -266,6 +340,8 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Profile
         | EntityKind::Upstream
         | EntityKind::Proxy
+        | EntityKind::TrustStore
+        | EntityKind::Network
         | EntityKind::UpstreamGroup
         | EntityKind::ForwardZone
         | EntityKind::Feed
@@ -300,7 +376,9 @@ pub(crate) fn model_issues(m: &Model) -> Vec<Issue> {
 pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
     let shared_changed = before.clients != after.clients
         || before.profiles != after.profiles
+        || before.networks != after.networks
         || before.upstreams != after.upstreams
+        || before.trust_stores != after.trust_stores
         || before.upstream_groups != after.upstream_groups
         || before.forward_zones != after.forward_zones
         || before.lookup_providers != after.lookup_providers
@@ -344,6 +422,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     profile_rules(m, &mut o);
     upstream_rules(m, &mut o);
     proxy_rules(m, &mut o);
+    trust_store_rules(m, &mut o);
     group_rules(m, &mut o);
     edge_upstream_rules(m, &mut o);
     zone_rules(m, &mut o);
@@ -353,6 +432,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     provider_rules(m, &mut o);
     secret_rules(m, &mut o);
     trial_scope_rules(m, &mut o);
+    o.0.extend(super::networks::issues(m));
     edge_object_rules(m, edges, &mut o);
     let mut v = o.0;
     v.sort();
@@ -413,24 +493,6 @@ fn is_ifname(s: &str) -> bool {
     !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
 }
 
-/// True when `pem` holds one or more PEM certificates and nothing unparseable (a trust store,
-/// ≤ 64 KiB and at most the [`edge_limits::TRUST_STORE_CERTS`] certificates an edge reads).
-pub fn pem_has_certificate(pem: &str) -> bool {
-    use rustls_pki_types::CertificateDer;
-    use rustls_pki_types::pem::PemObject;
-    if pem.len() > 64 * 1024 {
-        return false;
-    }
-    let mut n = 0usize;
-    for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-        match c {
-            Ok(der) if x509_parser::parse_x509_certificate(der.as_ref()).is_ok() => n += 1,
-            _ => return false,
-        }
-    }
-    (1..=edge_limits::TRUST_STORE_CERTS).contains(&n)
-}
-
 /// A client name must not read as an address range or a MAC: `admitted_sources` mixes all three
 /// (core.md §2). It also has no leading or trailing whitespace.
 pub fn client_name_problem(name: &str) -> Option<&'static str> {
@@ -471,6 +533,19 @@ fn check_reserved(o: &mut Out, entity: &str, id: &str, field: &str) {
                 "{id:?} can't be used as the {field} of a {entity}: the API uses /{entity}s/{id} for \
                  something else"
             ),
+        );
+    }
+}
+
+/// `--` is kept for a group preset's members (`<group>--<slot>`, `config::presets`).
+fn reserved_sep(o: &mut Out, entity: &str, id: &str) {
+    if id.contains(super::presets::OWNED_SEP) {
+        o.err(
+            entity,
+            id,
+            Some("id"),
+            "bad_id",
+            format!("{id:?}: \"--\" is kept for the members of a group's preset"),
         );
     }
 }
@@ -610,30 +685,104 @@ fn settings_rules(m: &Model, o: &mut Out) {
             ),
         }
     }
-    // The cross-check resolver must be run by another operator than the upstreams (core.md §8).
-    if let Some(r) = &s.crosscheck.resolver {
-        let r_domain = registrable_domain(&r.tls_host);
-        for u in m.upstreams.values() {
-            if let Some(op) = &u.operator
-                && op.trim().eq_ignore_ascii_case(r.operator.trim())
-            {
-                o.err("settings", "crosscheck", Some("resolver.operator"), "crosscheck_operator",
-                    format!("the cross-check resolver's operator {:?} also runs upstream {:?}; pick a resolver run by another operator", r.operator, u.id));
+    // #11: core's resolver and the cross-check name shared upstream groups, all DoT or DoH.
+    if let Some(g) = s.resolver.group() {
+        core_group_rules(m, o, "resolver", g, "core's resolver");
+    }
+    if let Some(g) = &s.crosscheck.group {
+        core_group_rules(m, o, "crosscheck", g, "the cross-check");
+        crosscheck_independence(m, o, g);
+    }
+}
+
+/// A group core itself asks (its resolver, the cross-check): it exists, has 1 to
+/// [`MAX_CORE_GROUP_MEMBERS`](super::shared::MAX_CORE_GROUP_MEMBERS) members, and every member
+/// is DoT or DoH (core never sends these names in clear).
+fn core_group_rules(m: &Model, o: &mut Out, key: &str, group: &str, what: &str) {
+    let Some(def) = m.upstream_groups.get(group) else {
+        o.err(
+            "settings",
+            key,
+            Some("group"),
+            "unknown_upstream_group",
+            format!("{what} names no upstream group {group:?}"),
+        );
+        return;
+    };
+    let max = super::shared::MAX_CORE_GROUP_MEMBERS;
+    if def.upstreams.is_empty() || def.upstreams.len() > max {
+        o.err(
+            "settings",
+            key,
+            Some("group"),
+            "group_size",
+            format!(
+                "upstream group {group:?} has {} members; {what} takes a group of 1 to {max} (each is tried in turn before a name fails)",
+                def.upstreams.len()
+            ),
+        );
+    }
+    for u in def.upstreams.iter().filter_map(|u| m.upstreams.get(u)) {
+        if !u.protocol.is_encrypted() {
+            o.err(
+                "settings",
+                key,
+                Some("group"),
+                "group_not_encrypted",
+                format!(
+                    "upstream group {group:?} holds plain upstream {:?}; {what} takes DoT and DoH upstreams only",
+                    u.id
+                ),
+            );
+        }
+    }
+}
+
+/// The cross-check's members are independent of the upstreams that forward queries
+/// (core.md §8; #11): none of them, and none run by the same operator, at the same IP or under
+/// the same registrable TLS domain. Only forwarding upstreams count (a profile's group and its
+/// forward zones' groups), so the checker's own upstreams, kept in the shared registry, never
+/// conflict with themselves.
+fn crosscheck_independence(m: &Model, o: &mut Out, group: &str) {
+    let Some(members) = super::shared::group_members(m, group) else {
+        return;
+    };
+    let forwarding = super::shared::forwarding_upstreams(m);
+    for c in members {
+        let c_op = c.operator.as_deref().map(str::trim).unwrap_or("");
+        let c_domain = c.tls_host.as_deref().and_then(registrable_domain);
+        for (fid, groups) in &forwarding {
+            let Some(f) = m.upstreams.get(fid) else { continue };
+            let via = groups.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+            if f.id == c.id {
+                o.err("settings", "crosscheck", Some("group"), "crosscheck_forwards",
+                    format!("upstream {:?} answers the cross-check and also forwards queries (group {via}); the cross-check needs upstreams that don't", c.id));
+                continue;
             }
-            if crate::net::canonical_ip(u.ip) == crate::net::canonical_ip(r.ip) {
+            if let Some(op) = &f.operator
+                && !c_op.is_empty()
+                && op.trim().eq_ignore_ascii_case(c_op)
+            {
+                o.err("settings", "crosscheck", Some("group"), "crosscheck_operator",
+                    format!("cross-check upstream {:?} is run by {c_op:?}, who also runs forwarding upstream {:?} (group {via}); pick one run by another operator", c.id, f.id));
+            }
+            if crate::net::canonical_ip(f.ip) == crate::net::canonical_ip(c.ip) {
                 o.err(
                     "settings",
                     "crosscheck",
-                    Some("resolver.ip"),
+                    Some("group"),
                     "crosscheck_ip",
-                    format!("the cross-check resolver's IP {} is upstream {:?}'s", r.ip, u.id),
+                    format!(
+                        "cross-check upstream {:?} has the IP {} of forwarding upstream {:?} (group {via})",
+                        c.id, c.ip, f.id
+                    ),
                 );
             }
-            if let (Some(h), Some(rd)) = (&u.tls_host, &r_domain)
-                && registrable_domain(h).as_ref() == Some(rd)
+            if let (Some(h), Some(cd)) = (&f.tls_host, &c_domain)
+                && registrable_domain(h).as_ref() == Some(cd)
             {
-                o.err("settings", "crosscheck", Some("resolver.tls_host"), "crosscheck_domain",
-                    format!("the cross-check resolver's TLS host shares the registrable domain {rd:?} with upstream {:?}", u.id));
+                o.err("settings", "crosscheck", Some("group"), "crosscheck_domain",
+                    format!("cross-check upstream {:?}'s TLS host shares the registrable domain {cd:?} with forwarding upstream {:?} (group {via})", c.id, f.id));
             }
         }
     }
@@ -735,8 +884,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 );
             }
         }
-        check_cidrs(o, e, id, "firewall.always_reachable", &fw.always_reachable);
-        check_cidrs(o, e, id, "firewall.exempt_sources", &fw.exempt_sources);
         if fw.ack_wait_ms > 2000 {
             o.err(
                 e,
@@ -1307,36 +1454,14 @@ fn client_rules(m: &Model, o: &mut Out) {
 
 fn profile_rules(m: &Model, o: &mut Out) {
     let e = "profile";
-    let client_names: HashSet<&str> = m.clients.iter().map(|c| c.name.as_str()).collect();
     for (id, p) in &m.profiles {
         if !is_profile_id(id) {
             o.err(e, id, Some("id"), "bad_profile_id",
                 format!("{id:?} is not a profile id: a DNS label (lowercase letters, digits, hyphens) not ending in -all"));
         }
         check_name(o, e, id, &p.name);
+        // `admitted_sources`: `config::networks`.
         let ep = &p.edge;
-        check_edge_len(
-            o,
-            e,
-            id,
-            "admitted_sources",
-            ep.admitted_sources.len(),
-            edge_limits::PROFILE_SOURCES,
-        );
-        for s in &ep.admitted_sources {
-            let ok = crate::net::parse_net(s).is_some()
-                || crate::net::normalize_mac(s).is_some()
-                || client_names.contains(s.as_str());
-            if !ok {
-                o.err(
-                    e,
-                    id,
-                    Some("admitted_sources"),
-                    "bad_source",
-                    format!("{s:?} is neither an address range, a MAC nor a client name"),
-                );
-            }
-        }
         for (field, list, want) in [
             ("allow", &ep.allow, BundlePurpose::Allow),
             ("block", &ep.block, BundlePurpose::Block),
@@ -1644,7 +1769,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
-        if ep.admitted_sources.is_empty() && id != system::DNSSEC_PROFILE {
+        if p.admitted_sources.is_empty() && id != system::DNSSEC_PROFILE {
             o.warn(
                 e,
                 id,
@@ -1756,117 +1881,231 @@ fn is_link_local(ip: IpAddr) -> bool {
 fn upstream_rules(m: &Model, o: &mut Out) {
     let e = "upstream";
     for (id, u) in &m.upstreams {
-        check_id(o, e, id);
+        // A group's owned member (`<group>--<slot>`) is the group's: its id is checked there.
+        if u.owner.is_none() {
+            check_id(o, e, id);
+            reserved_sep(o, e, id);
+        }
         check_name(o, e, id, &u.name);
-        if picket_api::is_unspecified(u.ip) {
-            o.err(
+        if u.owner.is_none()
+            && let Err(why) =
+                super::net_live::preset_layer(super::net_live::Kind::Upstream, u.preset.as_ref())
+        {
+            o.warn(
                 e,
                 id,
-                Some("ip"),
-                "bad_ip",
-                "an upstream needs an IP (it is never resolved)".into(),
+                Some("preset"),
+                "bad_preset",
+                format!("{why}; the upstream keeps its last definition"),
             );
         }
-        if u.port == 0 {
-            o.err(e, id, Some("port"), "range", "the port can't be 0".into());
-        }
-        // An IPv6 link-local address is reachable only through the interface it is scoped to,
-        // which an upstream (an IP and a port) can't say: the edge's socket would carry no scope
-        // and every query would fail (EINVAL), whatever the protocol.
-        if is_link_local(u.ip) {
-            o.err(
-                e,
-                id,
-                Some("ip"),
-                "link_local",
-                "an IPv6 link-local address (fe80::/10) needs an interface scope, which an upstream can't carry; use the resolver's ULA, private or global address, or 127.0.0.1/::1 for one beside the edge".into(),
-            );
-        }
-        // edge.md §6: presets fill `operator`, and a custom endpoint must set it.
-        match u.operator.as_deref().map(str::trim) {
-            None | Some("") => o.err(
-                e,
-                id,
-                Some("operator"),
-                "operator_missing",
-                "set the operator who runs this upstream (cloudflare, quad9, lan, …)".into(),
-            ),
-            Some(op) if !is_operator(op) => o.err(
-                e,
-                id,
-                Some("operator"),
-                "bad_operator",
-                "the operator is 1–64 of letters, digits, '.', '_' and '-'".into(),
-            ),
-            Some(_) => {}
-        }
-        if u.protocol.is_encrypted() {
-            match &u.tls_host {
-                Some(h) if is_dns_name(&h.to_ascii_lowercase()) => {}
-                _ => o.err(
-                    e,
-                    id,
-                    Some("tls_host"),
-                    "tls_host_missing",
-                    "DoT and DoH upstreams need a TLS host name".into(),
-                ),
-            }
-        } else {
-            // edge.md §6: plain upstreams only to private or loopback IPs.
-            let ip = crate::net::canonical_ip(u.ip);
-            let local = ip.is_loopback() || crate::net::is_lan_ip(&ip) || is_link_local(ip);
-            if !local {
+        block_page_rules(o, id, u);
+        address_rules(o, id, u);
+        operator_rule(o, id, u);
+        transport_rules(o, id, u);
+        if let Some(ts) = &u.trust_store {
+            if !u.protocol.is_encrypted() {
                 o.err(
                     e,
                     id,
-                    Some("ip"),
-                    "plain_public",
-                    "udp and tcp upstreams only go to private or loopback IPs".into(),
+                    Some("trust_store"),
+                    "trust_store_plain",
+                    "only DoT and DoH upstreams check a certificate: remove the trust store from this udp or tcp upstream".into(),
                 );
             }
-            if u.path.is_some() {
-                o.err(
-                    e,
-                    id,
-                    Some("path"),
-                    "path_not_doh",
-                    "only DoH upstreams have a path".into(),
-                );
-            }
+            trust_store_ref(m, o, e, id, ts);
         }
-        match (&u.protocol, &u.path) {
-            (UpstreamProtocol::Doh, Some(p)) if !picket_api::edge_config::is_doh_path(p) => o.err(
-                e,
-                id,
-                Some("path"),
-                "bad_path",
-                format!(
-                    "the DoH path must be {} (default /dns-query)",
-                    picket_api::edge_config::DOH_PATH_RULE
-                ),
-            ),
-            (UpstreamProtocol::Dot, Some(_)) => o.err(
-                e,
-                id,
-                Some("path"),
-                "path_not_doh",
-                "only DoH upstreams have a path".into(),
-            ),
-            _ => {}
-        }
-        if let Some(ts) = &u.trust_store
-            && !pem_has_certificate(ts)
+    }
+}
+
+/// An upstream's block page addresses: at most 16, each once.
+fn block_page_rules(o: &mut Out, id: &str, u: &UpstreamDef) {
+    let e = "upstream";
+    if u.block_page_ips.len() > 16 {
+        o.err(
+            e,
+            id,
+            Some("block_page_ips"),
+            "too_many",
+            "an upstream has at most 16 block page addresses".into(),
+        );
+    }
+    let canon: Vec<String> = u
+        .block_page_ips
+        .iter()
+        .map(|ip| ip.to_canonical().to_string())
+        .collect();
+    for d in dupes(&canon) {
+        o.err(
+            e,
+            id,
+            Some("block_page_ips"),
+            "duplicate",
+            format!("block page address {d} is listed twice"),
+        );
+    }
+}
+
+/// An upstream's IP and port: an address it can be reached at, never resolved.
+fn address_rules(o: &mut Out, id: &str, u: &UpstreamDef) {
+    let e = "upstream";
+    if picket_api::is_unspecified(u.ip) {
+        o.err(
+            e,
+            id,
+            Some("ip"),
+            "bad_ip",
+            "an upstream needs an IP (it is never resolved)".into(),
+        );
+    }
+    if u.port == 0 {
+        o.err(e, id, Some("port"), "range", "the port can't be 0".into());
+    }
+    // An IPv6 link-local address is reachable only through the interface it is scoped to,
+    // which an upstream (an IP and a port) can't say: the edge's socket would carry no scope
+    // and every query would fail (EINVAL), whatever the protocol.
+    if is_link_local(u.ip) {
+        o.err(
+            e,
+            id,
+            Some("ip"),
+            "link_local",
+            "an IPv6 link-local address (fe80::/10) needs an interface scope, which an upstream can't carry; use the resolver's ULA, private or global address, or 127.0.0.1/::1 for one beside the edge".into(),
+        );
+    }
+}
+
+/// edge.md §6: presets fill `operator`, and a custom endpoint must set it.
+fn operator_rule(o: &mut Out, id: &str, u: &UpstreamDef) {
+    let e = "upstream";
+    match u.operator.as_deref().map(str::trim) {
+        None | Some("") => o.err(
+            e,
+            id,
+            Some("operator"),
+            "operator_missing",
+            "set the operator who runs this upstream (cloudflare, quad9, lan, …)".into(),
+        ),
+        Some(op) if !is_operator(op) => o.err(
+            e,
+            id,
+            Some("operator"),
+            "bad_operator",
+            "the operator is 1–64 of letters, digits, '.', '_' and '-'".into(),
+        ),
+        Some(_) => {}
+    }
+}
+
+/// What an upstream's protocol needs: a TLS name for DoT and DoH, a private or loopback IP for
+/// udp and tcp (edge.md §6), and a path for DoH only.
+fn transport_rules(o: &mut Out, id: &str, u: &UpstreamDef) {
+    let e = "upstream";
+    if u.protocol.is_encrypted() {
+        if !u
+            .tls_host
+            .as_deref()
+            .is_some_and(|h| is_dns_name(&h.to_ascii_lowercase()))
         {
             o.err(
                 e,
                 id,
-                Some("trust_store"),
-                "bad_trust_store",
-                format!(
-                    "trust_store must be PEM certificates (at most {}, 64 KiB)",
-                    edge_limits::TRUST_STORE_CERTS
-                ),
+                Some("tls_host"),
+                "tls_host_missing",
+                "DoT and DoH upstreams need a TLS host name".into(),
             );
+        }
+    } else {
+        let ip = crate::net::canonical_ip(u.ip);
+        let local = ip.is_loopback() || crate::net::is_lan_ip(&ip) || is_link_local(ip);
+        if !local {
+            o.err(
+                e,
+                id,
+                Some("ip"),
+                "plain_public",
+                "udp and tcp upstreams only go to private or loopback IPs".into(),
+            );
+        }
+    }
+    match (&u.protocol, &u.path) {
+        (UpstreamProtocol::Doh, Some(p)) if !picket_api::edge_config::is_doh_path(p) => o.err(
+            e,
+            id,
+            Some("path"),
+            "bad_path",
+            format!(
+                "the DoH path must be {} (default /dns-query)",
+                picket_api::edge_config::DOH_PATH_RULE
+            ),
+        ),
+        (UpstreamProtocol::Doh, _) | (_, None) => {}
+        (_, Some(_)) => o.err(
+            e,
+            id,
+            Some("path"),
+            "path_not_doh",
+            "only DoH upstreams have a path".into(),
+        ),
+    }
+}
+
+/// A `trust_store` reference to a store that doesn't exist.
+fn trust_store_ref(m: &Model, o: &mut Out, entity: &str, id: &str, store: &str) {
+    if !m.trust_stores.contains_key(store) {
+        // A store is named by its id (certificates pasted here instead aren't quoted back).
+        let message = if is_slug(store) {
+            format!("trust store {store:?} doesn't exist")
+        } else {
+            "trust_store names a trust store by its id; add the certificates under Trust stores".into()
+        };
+        o.err(entity, id, Some("trust_store"), "unknown_trust_store", message);
+    }
+}
+
+/// Each trust store's certificates (`config::trust`): `CERTIFICATE` blocks only, each a root
+/// rustls accepts, within the bounds an edge reads; a warning for one that has expired or expires
+/// within 30 days.
+fn trust_store_rules(m: &Model, o: &mut Out) {
+    let e = "trust_store";
+    let now = crate::util::now().as_second();
+    for (id, t) in &m.trust_stores {
+        check_id(o, e, id);
+        check_name(o, e, id, &t.name);
+        match super::trust::parse(&t.pem) {
+            Err(why) => o.err(e, id, Some("pem"), "bad_trust_store", why),
+            Ok(certs) => {
+                let soon = now.saturating_add(super::trust::EXPIRY_WARNING_DAYS * 86_400);
+                for (i, c) in certs.iter().enumerate() {
+                    if c.not_after <= now {
+                        o.warn(
+                            e,
+                            id,
+                            Some("pem"),
+                            "certificate_expired",
+                            format!(
+                                "certificate {} ({}) expired on {}: replace it (servers it vouches for are still accepted while their own certificates are valid)",
+                                i + 1,
+                                c.summary.subject,
+                                c.summary.not_after
+                            ),
+                        );
+                    } else if c.not_after <= soon {
+                        o.warn(
+                            e,
+                            id,
+                            Some("pem"),
+                            "certificate_expiring",
+                            format!(
+                                "certificate {} ({}) expires on {}: add its replacement before then",
+                                i + 1,
+                                c.summary.subject,
+                                c.summary.not_after
+                            ),
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -1902,6 +2141,19 @@ fn proxy_rules(m: &Model, o: &mut Out) {
         }
         if let Some(auth) = &p.authentication {
             check_proxy_auth(m, o, id, p.protocol, auth);
+        }
+        // Only an HTTPS proxy presents a certificate of its own (decision record 0220).
+        if let Some(ts) = &p.trust_store {
+            trust_store_ref(m, o, "proxy", id, ts);
+            if p.protocol != ProxyProtocol::Https {
+                o.err(
+                    "proxy",
+                    id,
+                    Some("trust_store"),
+                    "trust_store_not_https",
+                    "only an HTTPS proxy has a certificate of its own to check: remove the trust store, or make it an HTTPS proxy".into(),
+                );
+            }
         }
     }
     for (id, p) in &m.feed_providers {
@@ -1955,7 +2207,9 @@ fn group_rules(m: &Model, o: &mut Out) {
     let e = "upstream_group";
     for (id, g) in &m.upstream_groups {
         check_id(o, e, id);
+        reserved_sep(o, e, id);
         check_name(o, e, id, &g.name);
+        owned_rules(m, o, id, g);
         if g.upstreams.is_empty() {
             o.err(
                 e,
@@ -2005,6 +2259,67 @@ fn group_rules(m: &Model, o: &mut Out) {
                 Some("upstreams"),
                 "mixed_group",
                 "a group's upstreams must be all plain (udp, tcp) or all encrypted (DoT, DoH)".into(),
+            );
+        }
+    }
+}
+
+/// A group's preset members (#12, `net_live`): ids that fit, slots it excludes that its preset
+/// has, and upstreams of its own that aren't another group's members.
+fn owned_rules(m: &Model, o: &mut Out, id: &str, g: &UpstreamGroupDef) {
+    let e = "upstream_group";
+    let preset = match super::net_live::preset_layer(super::net_live::Kind::Group, g.preset.as_ref()) {
+        Ok(p) => p,
+        Err(why) => {
+            // Refused on the group's own save (`preset_issues`); here it keeps its last members.
+            o.warn(
+                e,
+                id,
+                Some("preset"),
+                "bad_preset",
+                format!("{why}; the group keeps the members it last had"),
+            );
+            None
+        }
+    };
+    if let Some(p) = &preset {
+        if id.len() > super::presets::MAX_PRESET_GROUP_ID {
+            o.err(
+                e,
+                id,
+                Some("id"),
+                "bad_id",
+                format!(
+                    "a group that names a preset has an id of at most {} characters (its members' ids are <group>--<slot>)",
+                    super::presets::MAX_PRESET_GROUP_ID
+                ),
+            );
+        }
+        for x in &g.exclude {
+            if !p.members.iter().any(|mb| &mb.slot == x) {
+                o.warn(
+                    e,
+                    id,
+                    Some("exclude"),
+                    "unknown_slot",
+                    format!(
+                        "preset {:?} has no member {x:?} (this release may have removed it)",
+                        p.id
+                    ),
+                );
+            }
+        }
+    }
+    for u in g.upstreams.iter().filter(|u| !g.members.contains(*u)) {
+        if let Some(owner) = m.upstreams.get(u).and_then(|d| d.owner.as_deref()) {
+            o.err(
+                e,
+                id,
+                Some("upstreams"),
+                "owned_member",
+                format!(
+                    "upstream {u:?} is a member of group {owner:?}'s preset: name that group where it's used, or add an upstream of your own from the same preset"
+                ),
             );
         }
     }
@@ -2182,6 +2497,9 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             );
         }
         literal_credential_rule(o, e, id, "config", &p.config);
+        if let Some(ts) = &p.trust_store {
+            trust_store_ref(m, o, e, id, ts);
+        }
         for name in p.secret_refs() {
             match m.secrets.get(&name) {
                 Some(sm) if sm.has_value => {}
@@ -2256,19 +2574,28 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                 } else {
                     queues.entry(queue_url.as_str()).or_default().push(id.as_str());
                 }
-                for (field, v) in [
-                    ("trigger.access_key_id", access_key_id),
-                    ("trigger.secret_access_key", secret_access_key),
-                ] {
-                    if !crate::modules::download::is_secret_ref(v) {
-                        o.err(
-                            e,
-                            id,
-                            Some(field),
-                            "secret_required",
-                            format!("{field} takes a ${{secret:name}} reference"),
-                        );
-                    }
+                // The access key id identifies the key and may be typed; a value holding a
+                // reference is that one reference.
+                let literal_id = !access_key_id.contains("${")
+                    && (16..=128).contains(&access_key_id.len())
+                    && access_key_id.bytes().all(|b| b.is_ascii_alphanumeric());
+                if !literal_id && !crate::modules::download::is_secret_ref(access_key_id) {
+                    o.err(
+                        e,
+                        id,
+                        Some("trigger.access_key_id"),
+                        "bad_access_key_id",
+                        "trigger.access_key_id is an access key id (16 to 128 letters and digits) or a ${secret:name} reference".into(),
+                    );
+                }
+                if !crate::modules::download::is_secret_ref(secret_access_key) {
+                    o.err(
+                        e,
+                        id,
+                        Some("trigger.secret_access_key"),
+                        "secret_required",
+                        "trigger.secret_access_key takes a ${secret:name} reference".into(),
+                    );
                 }
                 if backstop.as_secs() < 60 || backstop.as_secs() > 7 * 86_400 {
                     o.err(
@@ -2786,12 +3113,95 @@ fn provider_rules(m: &Model, o: &mut Out) {
             );
         }
         provider_credential_rules(o, id, p);
+        if let Some(ts) = &p.trust_store {
+            trust_store_ref(m, o, e, id, ts);
+            if p.module == picket_lookup::modules::dns::ID {
+                o.err(
+                    e,
+                    id,
+                    Some("trust_store"),
+                    "trust_store_dns",
+                    "a dns provider makes no HTTPS request: its servers carry their own trust (an upstream's trust store, or an inline server's)".into(),
+                );
+            }
+        }
+        // The preset it inherits from (#12): one this release builds from its parameters.
+        if known && let Err(why) = super::live::preset_layer(&m.modules, &p.module, p.preset.as_ref()) {
+            o.err(e, id, Some("preset"), "bad_preset", why);
+        }
+        // A `dns` provider's config as stored, before a group is resolved: every key known at any
+        // depth (a misspelt server setting, or anything beside `group` in a group reference, is
+        // refused rather than ignored).
+        if p.module == picket_lookup::modules::dns::ID
+            && p.config.is_object()
+            && let Err(err) = serde_json::from_value::<picket_lookup::modules::dns::RawConfig>(
+                picket_lookup::secrets::with_placeholders(&p.config).unwrap_or_else(|_| p.config.clone()),
+            )
+        {
+            o.err(
+                e,
+                id,
+                Some("config"),
+                "bad_config",
+                crate::util::sanitize_for_message(&err.to_string(), 400),
+            );
+        }
+        // A `dns` provider's shared upstream group (#11): it exists, and its members can serve
+        // as the provider's servers; the config is then checked as it runs, with them.
+        let runs = match super::shared::lookup_group(p) {
+            Some(g) if !m.upstream_groups.contains_key(g) => {
+                o.err(
+                    e,
+                    id,
+                    Some("config.servers.group"),
+                    "unknown_upstream_group",
+                    format!("servers names no upstream group {g:?}"),
+                );
+                None
+            }
+            Some(_) => match super::shared::runtime_lookup_config(m, p) {
+                Ok(c) => Some(c),
+                Err(why) => {
+                    o.err(e, id, Some("config.servers.group"), "lookup_group", why);
+                    None
+                }
+            },
+            // A `dns` provider names a shared group (#11, #12): no servers of its own, and so
+            // no plain DNS to public resolvers (groups only take those on private addresses).
+            None if p.module == picket_lookup::modules::dns::ID => {
+                o.err(
+                    e,
+                    id,
+                    Some("config.servers"),
+                    "servers_group_only",
+                    "servers: choose an upstream group (a dns lookup provider asks a shared group's members; make one from the Quad9, NextDNS or Cloudflare preset, or of your own upstreams)".into(),
+                );
+                None
+            }
+            None => Some(p.config.clone()),
+        };
+        // The transport follows the group's members (`shared::runtime_lookup_config`).
+        if p.module == picket_lookup::modules::dns::ID
+            && p.stored
+                .as_ref()
+                .and_then(|s| s.get("config"))
+                .is_some_and(|c| c.get("transport").is_some())
+        {
+            o.err(
+                e,
+                id,
+                Some("config.transport"),
+                "transport_from_group",
+                "transport follows the upstream group's members: leave it out".into(),
+            );
+        }
         // The config against the module's `Config` (providers.md §1, §4): `${secret:name}`
         // references well formed, and the config parsing with placeholders in their place, so a
         // message never quotes a secret's value.
         if known
             && p.config.is_object()
-            && let Err(err) = registry.validate_config(&p.module, &p.config)
+            && let Some(runs) = &runs
+            && let Err(err) = registry.validate_config(&p.module, runs)
         {
             o.err(
                 e,

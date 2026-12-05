@@ -67,9 +67,14 @@ pub struct Schema {
 /// (`allow_coverage_zero`, `allow_coverage_zero_profiles_json`, `logging_off_profiles_json`),
 /// counts the transition-only records kept and not kept, as `activation_query_bounds` does before
 /// the window exists, and records the transition-only rows a checked window still has to delete.
+/// Version 25 stores a lookup provider's intent (`lookup_providers.intent_json`): its typed
+/// columns hold the effective definition, refreshed at each start (#12, decision record 0220).
+/// It also stores named trust stores (`trust_stores`), which upstreams, feed providers and lookup
+/// providers reference by id (`trust_store_id`) instead of holding PEM text (#11), and the
+/// admin's networks (`networks`), which profiles, edges and settings refer to.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 24,
+    version: 25,
     sql: CORE_SQL,
 };
 
@@ -243,11 +248,26 @@ CREATE TABLE upstreams (
     port INTEGER NOT NULL,
     tls_host TEXT,
     path TEXT,
-    trust_store_pem TEXT,
-    operator TEXT
+    trust_store_id TEXT,
+    operator TEXT,
+    block_page_ips_json TEXT,
+    preset_json TEXT,
+    intent_json TEXT
 ) STRICT;
 
 CREATE TABLE proxies (
+    id TEXT PRIMARY KEY,
+    body_json TEXT NOT NULL
+) STRICT;
+
+-- Named trust stores (#11, decision record 0220): PEM certificates only.
+CREATE TABLE trust_stores (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    pem TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE networks (
     id TEXT PRIMARY KEY,
     body_json TEXT NOT NULL
 ) STRICT;
@@ -257,7 +277,11 @@ CREATE TABLE upstream_groups (
     name TEXT NOT NULL,
     strategy TEXT NOT NULL,
     optimistic INTEGER NOT NULL,
-    members_json TEXT NOT NULL
+    members_json TEXT NOT NULL,
+    preset_json TEXT,
+    exclude_json TEXT,
+    intent_json TEXT,
+    owned_json TEXT
 ) STRICT;
 
 CREATE TABLE forward_zones (
@@ -278,6 +302,7 @@ CREATE TABLE feed_providers (
     trigger_json TEXT NOT NULL,
     files_json TEXT NOT NULL DEFAULT '[]',
     proxy_id TEXT,
+    trust_store_id TEXT,
     exclude_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
@@ -347,7 +372,15 @@ CREATE TABLE lookup_providers (
     category TEXT NOT NULL,
     cache_generation TEXT NOT NULL,
     preset_json TEXT,
-    last_self_test_json TEXT
+    last_self_test_json TEXT,
+    -- What the provider stores (#12): the settings and module config the admin set, without what
+    -- it inherits from the code defaults and its preset. The columns above hold the effective
+    -- definition those resolve to (what SQL readers such as verdict retention use), written with
+    -- every save and refreshed at each start, so a release's new defaults reach them.
+    -- NULL: a row written without one (adopted with every field set here, `config::live`).
+    intent_json TEXT,
+    -- The trust store its HTTPS requests trust alone (managed, never in the intent; #11).
+    trust_store_id TEXT
 ) STRICT;
 
 -- value_enc: XChaCha20-Poly1305 when secrets.key exists, else the plain value with a marker
@@ -1858,6 +1891,7 @@ mod tests {
         "lookup_verdicts",
         "manual_files",
         "metric_outbox",
+        "networks",
         "policy_drops",
         "preset_pending",
         "profiles",
@@ -1876,6 +1910,7 @@ mod tests {
         "temp_allows",
         "tier_dry_runs",
         "trial_pending",
+        "trust_stores",
         "ui_account",
         "upstream_groups",
         "upstreams",

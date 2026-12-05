@@ -5,6 +5,7 @@
 import type { BundleDef, ClientDef, LogRecord } from "../src/api/types";
 import { withInvestigate } from "./investigate";
 import { withNetwork } from "./network";
+import { withNetworks } from "./networks";
 import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
@@ -12,6 +13,7 @@ import { withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
+import { resolveLayers } from "../src/test/layers";
 
 /** The demo's client matcher: a MAC, else an IPv4 address in an entry's range (the app's own matcher has IPv6 too). */
 const demoEntryFor: EntryFor = (d, clients) => {
@@ -36,6 +38,64 @@ export interface Answer {
 }
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
+
+type Rec = Record<string, unknown>;
+
+/** A lookup provider's managed fields (features/lists/inherit.ts `LOOKUP_LAYERS`): never a layer. */
+const LOOKUP_MANAGED = ["id", "name", "module", "preset", "cache_generation", "last_self_test"];
+
+/**
+ * The preset layer a `dns` draft's reference gives, as core's presets build it (the captured
+ * `quad9`; `nextdns` from the module's code, crates/picket-lookup/src/modules/dns/presets.rs), null
+ * for none, or undefined for a reference the demo cannot build.
+ */
+function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { id: string; layer: Rec } | null | undefined {
+  if (preset === undefined || preset === null) return null;
+  const ref = preset as { id?: unknown; params?: unknown };
+  const params = (ref.params ?? {}) as Rec;
+  if (typeof params !== "object" || Array.isArray(params)) return undefined;
+  if (ref.id === "quad9" && Object.keys(params).length === 0) {
+    const built = (fixtures["POST /lookup-modules/dns/presets/quad9"] as { body: { config: Rec; category: string | null } }).body;
+    return { id: "quad9", layer: { config: built.config, ...(built.category ? { category: built.category } : {}) } };
+  }
+  if (ref.id === "nextdns" && Object.keys(params).every((k) => k === "self_test")) {
+    const name = typeof params.self_test === "string" ? params.self_test.trim() : "";
+    const config: Rec = {
+      qtype: "A",
+      rules: [
+        { id: "blocked", when: { ede: [15, 16, 17] }, verdict: "block" },
+        { id: "sinkhole", when: { answers_in: ["0.0.0.0", "::"] }, verdict: "block" },
+      ],
+      ...(name ? { self_test: { name, expect: "block", cron: "0 * * * *" } } : {}),
+    };
+    return { id: "nextdns", layer: { config, category: "mixed" } };
+  }
+  return undefined;
+}
+
+/**
+ * A `dns` draft's view (`POST lookup-modules/dns/resolve`): its overrides over the preset it names
+ * over the module's defaults (core's captured answer for a draft without a preset), by core's rules
+ * (test/layers.ts), so what a draft sets is in `effective` and `provenance`. Null for a preset the
+ * demo cannot build.
+ */
+function dnsDraft(fixtures: Record<string, unknown>, body: unknown) {
+  const draft: Rec = { ...((body ?? {}) as Rec), module: "dns" };
+  const preset = dnsPresetLayer(fixtures, draft.preset);
+  if (preset === undefined) return null;
+  const defaults = (fixtures["POST /lookup-providers/resolve (dns)"] as { body: { inherited: Rec } }).body.inherited;
+  const managed = Object.fromEntries(Object.entries(draft).filter(([k]) => LOOKUP_MANAGED.includes(k)));
+  const overrides = Object.fromEntries(Object.entries(draft).filter(([k]) => !LOOKUP_MANAGED.includes(k)));
+  const { inherited, effective, provenance } = resolveLayers(defaults, preset, overrides);
+  const title = preset?.id === "quad9" ? "Quad9" : "NextDNS";
+  return {
+    stored: draft,
+    inherited,
+    effective: { ...effective, ...managed },
+    provenance,
+    chain: [{ layer: "defaults" }, ...(preset ? [{ layer: "preset", id: preset.id, title }] : []), { layer: "provider", ...(typeof draft.id === "string" ? { id: draft.id } : {}) }],
+  };
+}
 const notFound = (what: string): Answer => ({ status: 404, body: { error: { code: "not_found", message: `no such ${what}` } } });
 const page = <T>(items: T[]) => ({ items, next_cursor: null });
 
@@ -271,7 +331,7 @@ function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null 
  * area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
  */
 export function handle(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now = Date.now()): Answer {
-  return withSession(withInvestigate(withSettingsVersion(withNetwork(withSystem(rest), publishConfig))))(s, method, rawPath, q, body, now);
+  return withSession(withInvestigate(withSettingsVersion(withNetworks(withNetwork(withSystem(rest), publishConfig), publishConfig))))(s, method, rawPath, q, body, now);
 }
 
 function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now: number): Answer {
@@ -440,6 +500,12 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       publishConfig(s, now);
       return ok({});
     }
+  }
+  // A `dns` draft's view (#12): its overrides applied over what it inherits. Saving a provider is
+  // not part of the demo; a preset the demo cannot build is not supported (the answer at the end).
+  if (method === "POST" && path === "/lookup-modules/dns/resolve") {
+    const view = dnsDraft(s.fixtures, body);
+    if (view) return ok(view);
   }
   if (method === "PUT" && seg[0] === "bundles" && seg.length === 2) {
     const b = s.bundles.find((x) => x.def.id === seg[1]);

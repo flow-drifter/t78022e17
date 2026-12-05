@@ -37,8 +37,8 @@ tasks, not schema objects. On narrow screens the sidebar becomes a sheet behind 
 | **Investigate** | Queries · Alerts · Temporary allows · *Check a name* (A-16) | Why did this happen? |
 | **Protect** | Devices · Profiles | Who gets which protection? |
 | **Lists and lookups** | Feed providers · Feeds · Bundles · Safety checks · Lookup providers | What do we block, and where does it come from? |
-| **Network** | Edges · Listeners · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
-| **System** | Status · Secrets (#122) · *Queues* (A-22) · *Application logs* (A-23) · Browser extension · Settings · History | Is Picket itself healthy? |
+| **Network** | Edges · Listeners · Networks · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
+| **System** | Status · Secrets (#122) · *Queues* (A-22) · Proxies · Presets · *Application logs* (A-23) · Browser extension · Settings · History | Is Picket itself healthy? What does this release ship? |
 
 Items in italics appear when their page exists. Changes from today:
 
@@ -179,13 +179,15 @@ Rules:
 | `/lookup-providers`, `/lookup-providers/$providerId` | Lookup providers (tabs: Overview, Settings, Activity) | Lists |
 | `/edges`, `/edges/$edgeId` | Edges | Network |
 | `/listeners`, `/upstreams`, `/lan-ca` | Network objects | Network |
+| `/trust-stores`, `/trust-stores/$storeId` | Trust stores: each store's certificates, first expiry and what uses it; a store's page shows the certificates as core read them, "Used by" and the PEM form (`/new/trust-store` creates one) | Network |
+| `/networks`, `/networks/$networkId` | Networks: named sets of address ranges and MAC addresses (the built-in ones read-only) and what uses each | Network |
 | `/dnssec` | DNSSEC audit (`?outcome=`, `?result=` opens a result); in the Network group of the navigation | Investigate |
 | `/system`, `/system/queues`, `/system/logs` | Status, queues, application logs | System |
 | `/secrets` | Secrets: which have a value, what uses each, names used but not stored | System |
 | `/settings` | Settings (tabs: Identity, Access, Retention, Alerts, Audits, Downloads and lookups, Edges; apart from the form: Password, Backup and restore) | System |
 | `/history` | The change journal for every object (A-32) | System |
 | `/browser-extension` | | System |
-| `/new/<kind>` | Create: `/new/profile`, `/new/client`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider` today; `listener`, `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |
+| `/new/<kind>` | Create: `/new/profile`, `/new/client`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider`, `/new/network` today; `listener`, `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |
 
 Rows without a page yet (`/system/queues`, `/system/logs`) are reserved names, not routes.
 
@@ -275,25 +277,104 @@ not in it. `SettingField` is a `Field` with provenance.
 
 Every setting shows the value in effect and where it comes from: **Set here**, **From preset
 _name_**, **Default**, or **Managed by Picket**. Never "Not set". When "Set here", the inherited
-value is shown beneath ("Default would be 300 s") with **Reset**. Saving unrelated edits never
-turns an inherited value into an override (the form sends only overrides once A-11 exists).
-Effective values that depend on runtime context say so instead of showing a schema default.
-A collapsed form section lists the consequential settings inside it that differ from the default,
-and any warning or validation error inside it, so a section explains behaviour without being
-opened.
+value is shown beneath ("Default would be 300 s", "The preset Quad9 would be …") with **Reset**.
+Saving unrelated edits never turns an inherited value into an override: an object that stores its
+intent is sent its overrides only. Effective values that depend on runtime context say so instead
+of showing a schema default. A collapsed form section lists the consequential settings inside it
+that are set here (or differ from the default, below), and any warning or validation error inside
+it, so a section explains behaviour without being opened.
 
-**Until A-11** (`lib/provenance.ts`). Core stores a default the same way as a value typed in and
-does not say which fields the admin set. `schemaProvenance(component, path, value)` therefore
-answers only what the document can tell: **Default** when the value equals the default the
-OpenAPI document states, **Set here** when it differs, with the default in words for "Default
-would be". Reset writes that default back; it is offered only where core would accept the
-result. What this cannot tell is a value typed in that happens to equal the default (shown as
-Default), and a default that changes with a core upgrade (the stored value stays and turns into
-"Set here"). A field gets no provenance where a default is not a setting: a name, a reference to
-another object (a profile's upstream), or a list core resolves (lookup providers for alerts). The
-**managed** and **preset** sources are an object's own rules and stay with its feature until
-A-10 serves them (`features/profiles/model.ts` holds what Picket fixes on the DNSSEC validator's
-profile).
+A block of settings that may be off (an optional object in a module's schema, such as a `dns`
+provider's Self test) is switched like every on/off setting: the app's Switch, named by the
+block's label and saying "On: with the settings below" or "Off", the block's fields shown while on.
+Off stores null, which over a preset's block is a value set here, with its provenance and Reset
+for the whole block. A choice of a few values is `Choice` (radio rows, as a protocol or a
+strategy), a preset's two-value parameter included.
+
+**Live defaults (A-11: lookup providers, upstreams, upstream groups)** (`features/lists/inherit.ts`,
+`features/lists/live.tsx`; `useListsForm`'s `inherit` for lookup providers, `liveFields` for the
+upstream and group forms). An entity that adopts live defaults stores its intent (#12, decision
+record 0220): its managed fields (identity and the preset reference `{id, params}`) and the fields
+set on it. Core resolves the rest from Picket's code defaults and the preset it names, on every
+read, and a release that changes a default or a preset changes every entity that inherits it. The
+form reads the entity's `/resolved` view and shows `effective`; it keeps what is set here beside
+the values (the leaves of `stored` outside the managed fields; lists, scalars, `null` and a value of
+another type are leaves). An edit sets the leaves it changed and nothing else. **Reset** removes
+what is set at the path and inside it and puts back the inherited value; a save sends the managed
+fields and what is set here as a sparse object, `null` included as a value. "Save mine over it"
+merges the stored intents path by path, and a save checks that the stored intent is still the one
+the draft started from. Intents are compared strictly (`sameJson`): an explicit `null` is a value
+set here, never the same as a key left out.
+
+How it looks, everywhere live defaults show (`SettingField live`, `ProvenanceAside`, `Choice
+aside`, `FormSection tally`):
+
+- **Every inheritable field is editable.** An inherited value shows in its control in a muted
+  style with a small "From preset Quad9 (`quad9`)" or "Default" tag (`data-live="inherited"`).
+  Typing or choosing a value makes it an override at once; there is no unlock step.
+- **Overrides stand out**: an accent bar at the field's left (`data-live="override"`), normal
+  text, a "Set here" tag, and a Reset that says what it brings back ("Reset to 853 from the preset
+  Quad9"; a value too long for a button is said under the control instead).
+- **Each section's head says where its values come from**, open or closed: "2 set here · 3 from
+  preset · 1 default".
+- **"Inherits from"** shows the chain — Picket's defaults → Preset: Quad9 (`quad9`) → this group
+  (2 set here) — with what is set here, why a named preset is not applied (`preset_problem`), and
+  the preset's actions: **Change preset…** (the presets with their parameters, previewed through
+  core's draft endpoint before anything is saved, listing each inherited value that changes and
+  which ones are set here and keep their value) and **Remove preset** (confirming what stops being
+  inherited, from core's view of the draft without it, and, for a group, that its members go).
+  Both change the draft; the save sends the reference. A new entity chooses its preset in a
+  "Start from" section instead.
+- A preset is always named **"Preset: _title_ (`id`)"**, never "Inherits from _title_" (next to an
+  object of the same name that read as one object inheriting from another), and the name links to
+  the preset's entry on the **Presets** page (`features/presets/preset-link.tsx`).
+
+Lookup providers: a new provider names its preset by reference only; `POST
+/lookup-modules/{module}/resolve` with `{preset}` says what it inherits, and the draft follows it
+under the paths set here. A module setting shows where its value comes from under it. **Reset the
+connection to the preset** saves the intent without the module settings at once, keeping the
+upstream group a `dns` provider names. A `dns` provider's servers are an upstream group and only
+that (`servers_group_only`): one required group picker, no server list and no transport (it
+follows the group's members). Its "New upstream group" starts on the group preset of the same
+service as the provider's preset (`quad9`, `nextdns`).
+
+Upstreams (`features/upstreams/upstream-page.tsx`): a standalone upstream may name an upstream
+preset (a service's address by slot, over DoT or DoH); protocol, address, port, TLS name, path,
+operator and block page addresses each show their source with Reset; the name stays the
+upstream's own. A group's member (`owner`, `<group>--<slot>`) is read-only: a banner says it is a
+member of the group, built from its preset, and how to leave it out; there is no Save or Delete.
+The Upstreams list badges members "From group _X_" after the admin's own upstreams.
+
+Upstream groups (`features/upstreams/group-page.tsx`): a group may name a group preset. The
+preset's members are read-only rows (slot, address, protocol, TLS name, a link to the member),
+each with **Leave out / Include** (`exclude`); the group's own upstreams are a separate ordered
+list (the stored `upstreams`); strategy and the cache setting show their source with Reset. The
+group picker lists each group by name and id, with its member count, transport and preset badge;
+**New upstream group** starts from a preset choice (the group presets, or "Start empty"), its
+parameters, a name and id, and a preview of the members core will build. The API gives a group's
+members by id only, so a member core has not built yet (a draft's, one left out) is described from
+core's view of its upstream preset (API-NEEDS A-11, "Upstreams and groups").
+
+**Presets** (`features/presets/presets-page.tsx`, `/presets`, under System): every preset the
+release ships, one tab per kind (upstream groups, upstreams, lookup providers, feed providers),
+each entry with its title and id, its parameters, what it sets (a group preset's members and an
+upstream preset's endpoint from the draft endpoints with default parameters, a NextDNS preset once
+a profile ID is typed; a lookup preset's settings from `POST lookup-modules/{module}/resolve`; a
+feed preset's provider and feeds) and **Used by** (from the entity lists' `preset` fields).
+Read-only; an object chooses a preset on its own page.
+
+**Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`). The other kinds store a default
+the same way as a value typed in and core does not say which fields the admin set.
+`schemaProvenance(component, path, value)` therefore answers only what the document can tell:
+**Default** when the value equals the default the OpenAPI document states, **Set here** when it
+differs, with the default in words for "Default would be". Reset writes that default back; it is
+offered only where core would accept the result. What this cannot tell is a value typed in that
+happens to equal the default (shown as Default), and a default that changes with a core upgrade
+(the stored value stays and turns into "Set here"). A field gets no provenance where a default is
+not a setting: a name, a reference to another object (a profile's upstream), or a list core
+resolves (lookup providers for alerts). The **managed** and **preset** sources of these kinds are
+an object's own rules and stay with its feature until A-10 serves them
+(`features/profiles/model.ts` holds what Picket fixes on the DNSSEC validator's profile).
 
 ### 6.4 Saved / built / published / applied (`patterns/rollout.tsx`, `features/rollout/`)
 
@@ -471,7 +552,7 @@ tabs:
   keeps its place in the tree whether the form shows or not, so a save or a discard made from
   another tab does not mount it again;
 - an action on another tab that writes the object itself (a bundle's feeds, taking a provider's
-  file, deleting a provider's feeds, taking a lookup preset's settings) is off while the draft
+  file, deleting a provider's feeds, resetting a lookup provider's connection to its preset) is off while the draft
   holds changes, with the reason where it is ("Save or discard your settings changes first"):
   done under a draft it would read as a change made elsewhere, and saving the draft over it
   would put the old lists back.
@@ -829,7 +910,8 @@ System area (Overview, Status, Settings).
 
 **The Lists and lookups area** shares one layer, `features/lists/`, across its five families so
 their forms read the same: `useListsForm` (the form of a feed, bundle, feed provider or lookup
-provider over `FormShell`: provenance from the schema, validation, a refused save kept with
+provider over `FormShell`: provenance from the schema, or for a lookup provider core's live
+defaults and provenance (`inherit`, §6.3), validation, a refused save kept with
 core's issues, a newer saved value, a save checked against the entity its draft started from
 (`useFormState`'s `source`), a problem no control on the page holds said by its field's name
 and not as a link (`unshown`, read from which controls the document has), and an optional
@@ -865,8 +947,8 @@ gone). Its screens are taken by `rework/ui-shots-lists.cjs` into `rework/ui-scre
 
 The System area's module is `demo/system.ts`: settings kept per stored key as core keeps them
 (a save is applied, `null` resets, a port out of range is refused with the issue at its key),
-secrets that can be stored and deleted (a delete is refused while the GitHub provider names the
-secret), the export download and a restore that replaces the settings and the secrets' names and
+secrets that can be stored and deleted (52 of them, so the secret picker shows the many-secrets
+case, one without a value; a delete is refused while the GitHub provider names the secret), the export download and a restore that replaces the settings and the secrets' names and
 says in its warning that the demo restores no more than that, the password change (the current
 password "wrong" is refused), the job queues, and plausible series for core's own resources so
 the evidence limit has a value beside it. Its screens are taken by `rework/ui-shots-system.cjs`
@@ -933,7 +1015,56 @@ keeps `useWindowState` for the old pages that still import it).
   base, and "Load the latest" drops the draft. When nothing the form holds moved (the default
   profile, the LAN CA's zones), the save is sent again on the new version without asking.
   `lanca.zones` is not in the form (it is a new root: the LAN CA page), nor is the default
-  profile (an assignment: Devices). Password and Backup and restore sit after a divider in the
+  profile (an assignment: Devices). Core's own resolver and the cross-check name a shared
+  upstream group (#11, decision record 0220; `features/upstreams/group-picker.tsx`): as the
+  proxy picker (#38), the chosen group shown read-only (name, id in mono, its upstreams' count
+  and kind, its preset badge) with Change, never a select, opening a searchable dialog (by name,
+  id or an upstream's address or TLS name) that
+  lists every group and offers only those core takes (DNS over TLS or DNS over HTTPS, at most 8
+  upstreams), the others with why, and makes a new group at the point of use with the group
+  page's own form; under it, the chosen group's upstreams in order (the cross-check's with their
+  operators, beside the independence rule in words and the conflicts the page can see from the
+  forwarding groups) and a link to open it. As for every choice with a field under it, the error
+  summary's link lands on the group picker. The endpoints are
+  the group's: none is typed in Settings any more. A `dns` lookup provider's servers are its own
+  list or such a group (plain or encrypted, at most 8, with the plain-DNS warning for a plain one;
+  its `transport` does not apply then and is not shown), and an upstream group's page lists core's
+  resolver, the cross-check and those providers among what uses it, and warns before a save that
+  one of them would refuse a plain upstream or more than 8. A trust store (#11, decision record
+  0220; `features/trust-stores/trust-store-picker.tsx`) is chosen the same way where something
+  checks a certificate: a searchable dialog with the default, "Public certificate authorities
+  (Mozilla's list)", first, the saved stores (each with its certificates and first expiry), and a
+  new store made in place with the store's own form, which is then the one chosen. It sits in an
+  upstream's Advanced section (DoT and DoH only), beside a feed provider's proxy, in an HTTP lookup
+  provider's Connection section (not a `dns` provider's: its servers carry their own trust; a
+  managed field, never shown as inherited) and in an HTTPS proxy's dialog (for the proxy's own
+  certificate only). Under the chosen store: a warning when one of its certificates has expired
+  or expires within 30 days, and a link to open it. The page's three allow lists (who may open
+  the page, download lists, read the metrics export) name **networks** with the network
+  picker (decision record 0220, "Networks"; `features/networks/network-picker.tsx`): the chosen
+  networks are chips with × (the field holds several), "Everyone" by default, and an empty
+  metrics list reads "Nobody: the export is off". Add opens a searchable dialog, never a long
+  dropdown, so it works at phone width: the built-in networks, the admin's, client entries where
+  the field takes them (a profile's admitted sources; not the firewall's or Settings' lists, which
+  core matches by address), and "New network…", made in place with the network page's own form
+  and then chosen. A field that sees addresses only says which chosen networks hold MAC addresses
+  it leaves out. The same picker is a profile's Admitted sources and an edge's two firewall lists.
+  A stored secret (#122,
+  `features/secrets/secret-fields.tsx`) is chosen with one pair of fields everywhere a setting
+  takes one, and the reference syntax is never shown or typed (descriptions from core's schema
+  are put in the UI's words, `lib/secret-refs.ts`). A field that always takes a secret (a proxy
+  password, the GitHub token, the SQS secret access key, a credential header such as
+  Authorization, Cookie, X-Api-Key or Proxy-Authorization, and an http feed's headers other than
+  the six it sends in clear) shows the chosen secret read-only, `🔒 github_token`, with Change, or
+  "Choose a secret…" while empty; one that may be empty also has Remove. Never a chip with ×, never
+  a dropdown. A field that takes text or a secret (a proxy username, another header's value, the
+  SQS access key id) is a text box with "Use a secret"; a chosen secret replaces the box, with
+  Change and "Type a value instead". Both open the "Choose a secret" dialog, as the group and
+  proxy pickers: a search box (focused), the secrets filtered as typed, each with "No value"
+  when it has none and how many places use it (counted as the Secrets page counts), "No secret"
+  only for a field that may be empty, and "+ New secret", a name and a value written once that is
+  stored and chosen in place. At phone width the dialog is a sheet the screen's full height, its
+  list taking the room left. Password and Backup and restore sit after a divider in the
   tab row and outside the save bar. At phone width the tabs are one row that scrolls.
 - **Delay before alerting** (Settings → Alerts) offers a typed duration for the kinds that honour
   one, with the default and Reset; see API-NEEDS A-9 for how the kinds are known today.

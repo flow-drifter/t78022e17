@@ -292,7 +292,8 @@ fn client(http: Arc<MockHttp>, settings: LookupSettings) -> LookupClient {
         http,
         MockDns::new(|_, _| Err(crate::ctx::DnsClientError::Timeout)),
     );
-    let factory: crate::ctx::ConnectionFactory = Arc::new(move |_: &str| -> Connections { conns.clone() });
+    let factory: crate::ctx::ConnectionFactory =
+        Arc::new(move |_: &crate::client::ProviderSpec| -> Connections { conns.clone() });
     let secrets = BTreeMap::from([("key".to_owned(), "s3cr3t-token".to_owned())]);
     LookupClient::new(
         ProviderSpec {
@@ -301,6 +302,7 @@ fn client(http: Arc<MockHttp>, settings: LookupSettings) -> LookupClient {
             config: spec_cfg(),
             generation: "3f9a0c17d2e84b65".into(),
             settings,
+            trust_store: None,
         },
         &secrets,
         ClientOptions::new(Role::Edge, Arc::new(Registry::builtin()), factory),

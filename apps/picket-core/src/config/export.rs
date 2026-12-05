@@ -81,7 +81,7 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     BundleDef, ClientDef, EdgeDef, FeedDef, FeedProviderDef, ForwardZoneDef, ListenerDef, LookupProviderDef,
-    Model, ProfileDef, ProxyDef, SecretMeta, UpstreamDef, UpstreamGroupDef,
+    Model, NetworkDef, ProfileDef, ProxyDef, SecretMeta, TrustStoreDef, UpstreamDef, UpstreamGroupDef,
 };
 use super::{EntityKind, store, validate};
 
@@ -151,6 +151,12 @@ pub struct Configuration {
     pub upstream_groups: Vec<UpstreamGroupDef>,
     #[serde(default)]
     pub proxies: Vec<ProxyDef>,
+    /// Named trust stores (PEM certificates only); upstreams and providers name them by id.
+    #[serde(default)]
+    pub trust_stores: Vec<TrustStoreDef>,
+    /// The admin's networks; the built-in ones come with the release.
+    #[serde(default)]
+    pub networks: Vec<NetworkDef>,
     #[serde(default)]
     pub forward_zones: Vec<ForwardZoneDef>,
     #[serde(default)]
@@ -161,6 +167,21 @@ pub struct Configuration {
     pub bundles: Vec<BundleDef>,
     #[serde(default)]
     pub lookup_providers: Vec<LookupProviderDef>,
+    /// Each lookup provider's stored intent, by id (#12, `config::live`): the overrides it
+    /// stores, without what it inherits from the code defaults and its preset. `lookup_providers`
+    /// keeps the effective definitions (what a release without live defaults reads). A provider
+    /// left out (a document from before #12) stores every field its definition holds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lookup_provider_intents: BTreeMap<String, Value>,
+    /// Each upstream's stored intent, by id (#12, `config::net_live`); `upstreams` keeps the
+    /// effective definitions. A group preset's members aren't exported: the group's intent
+    /// builds them again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_intents: BTreeMap<String, Value>,
+    /// Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and
+    /// its overrides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_group_intents: BTreeMap<String, Value>,
     /// Secrets by name only. On restore a name may carry a `value`; one without keeps the stored
     /// value of that secret.
     #[serde(default)]
@@ -296,6 +317,8 @@ pub const TABLES: &[(&str, Fate)] = &[
     ("profiles", Fate::Restored),
     ("upstreams", Fate::Restored),
     ("proxies", Fate::Restored),
+    ("trust_stores", Fate::Restored),
+    ("networks", Fate::Restored),
     ("upstream_groups", Fate::Restored),
     ("forward_zones", Fate::Restored),
     ("feed_providers", Fate::Restored),
@@ -1046,9 +1069,27 @@ pub fn write_export_checked<W: std::io::Write>(
         listeners: m.listeners.values().cloned().collect(),
         clients: m.clients.clone(),
         profiles: m.profiles.values().cloned().collect(),
-        upstreams: m.upstreams.values().cloned().collect(),
+        upstreams: m
+            .upstreams
+            .values()
+            .filter(|u| u.owner.is_none())
+            .cloned()
+            .collect(),
         proxies: m.proxies.values().cloned().collect(),
+        trust_stores: m.trust_stores.values().cloned().collect(),
+        networks: m.networks.values().cloned().collect(),
         upstream_groups: m.upstream_groups.values().cloned().collect(),
+        upstream_intents: m
+            .upstreams
+            .values()
+            .filter(|u| u.owner.is_none())
+            .map(|u| (u.id.clone(), super::net_live::stored_of_upstream(u)))
+            .collect(),
+        upstream_group_intents: m
+            .upstream_groups
+            .values()
+            .map(|g| (g.id.clone(), super::net_live::stored_of_group(g)))
+            .collect(),
         forward_zones: m.forward_zones.values().cloned().collect(),
         feed_providers: m
             .feed_providers
@@ -1062,6 +1103,17 @@ pub fn write_export_checked<W: std::io::Write>(
             .values()
             .map(|p| masked(EntityKind::LookupProvider, p))
             .collect::<Result<_>>()?,
+        lookup_provider_intents: m
+            .lookup_providers
+            .iter()
+            .map(|(id, p)| {
+                let mut intent = super::live::stored_of(p);
+                if let Some(c) = intent.get_mut("config") {
+                    *c = super::credentials::mask(c);
+                }
+                (id.clone(), intent)
+            })
+            .collect(),
         secrets: m
             .secrets
             .keys()
@@ -1247,6 +1299,19 @@ impl From<Refused> for CoreError {
 fn settings_of(rows: &BTreeMap<String, Value>) -> Result<crate::settings::Settings, Refused> {
     let mut patch = Value::Object(Map::new());
     for (k, v) in rows {
+        // A retired key is refused, never skipped: skipped, its replacement would restore to
+        // its default (`web.allow_cidrs` without `web.allow_networks` would open the web port to
+        // everyone, decision record 0220). Another release's key is skipped.
+        // A retired field inside a row that stores a whole object (`crosscheck`) counts too.
+        let nested = crate::settings::RETIRED.iter().find(|r| {
+            r.split_once('.')
+                .is_some_and(|(row, field)| row == k && v.get(field).is_some())
+        });
+        if let Some(r) = crate::settings::RETIRED.iter().find(|r| **r == k).or(nested) {
+            return Err(Refused::Invalid(format!(
+                "the export holds setting {r:?}, which this release replaced (decision record 0220): set its replacement instead"
+            )));
+        }
         if !crate::settings::KEYS.contains(&k.as_str()) {
             continue; // another release's key
         }
@@ -1289,6 +1354,101 @@ fn zones_refusal(want: &[String], have: &[String]) -> String {
 /// with a stored value.
 pub fn check_head(doc: &stream::Head, zones: &[String], stored: &BTreeSet<String>) -> Result<Model, Refused> {
     check_head_with(doc, zones, stored, &Default::default())
+}
+
+/// The document's live-defaults intents (#12), resolved with this release's defaults and presets:
+/// each lookup provider's, upstream's and group's, then the groups' preset members built again.
+/// An intent a save would refuse is refused here too, before anything is replaced.
+fn resolve_intents(
+    cfg: &Configuration,
+    modules: &crate::modules::Catalogues,
+    m: &mut Model,
+) -> Result<(), Refused> {
+    // An intent for an entity the document doesn't hold (a misspelt id) would be dropped
+    // unread, and its entity adopted without it: refused.
+    fn orphan<V>(
+        what: &str,
+        intents: &BTreeMap<String, V>,
+        has: impl Fn(&str) -> bool,
+    ) -> Result<(), Refused> {
+        match intents.keys().find(|id| !has(id)) {
+            Some(id) => Err(Refused::Invalid(format!(
+                "the export holds an intent for {what} {id:?}, which it doesn't hold"
+            ))),
+            None => Ok(()),
+        }
+    }
+    orphan("lookup provider", &cfg.lookup_provider_intents, |id| {
+        m.lookup_providers.contains_key(id)
+    })?;
+    orphan("upstream", &cfg.upstream_intents, |id| {
+        m.upstreams.contains_key(id)
+    })?;
+    orphan("upstream group", &cfg.upstream_group_intents, |id| {
+        m.upstream_groups.contains_key(id)
+    })?;
+    // Live defaults (#12): a provider's intent, where the document keeps one, is what it stores,
+    // resolved with this release's defaults and presets; one without (a document from before
+    // #12) is adopted with every field it holds set, so nothing it set is replaced by a default.
+    // An intent a save would refuse is refused here too, before anything is replaced.
+    for (id, p) in m.lookup_providers.iter_mut() {
+        let stored = cfg.lookup_provider_intents.get(id).cloned();
+        // Before #12 a provider's preset was only a note of what filled its config, and nothing
+        // checked that it still built. An adopted provider (no intent) whose preset doesn't
+        // build keeps the definition it holds and drops the note; an intent's preset must build.
+        let preset = match (
+            &stored,
+            super::live::preset_layer(modules, &p.module, p.preset.as_ref()),
+        ) {
+            (None, Err(why)) => {
+                tracing::info!(provider = %id, why = %why, "config restore: an older provider's preset doesn't build; it keeps its definition without it");
+                None
+            }
+            _ => p.preset.clone(),
+        };
+        let def = LookupProviderDef {
+            stored,
+            preset,
+            ..p.clone()
+        };
+        *p = super::live::resolve_definition(modules, &def)
+            .map_err(|e| Refused::Invalid(format!("the export's lookup provider {id:?}: {e}")))?;
+    }
+    // Upstreams and groups (#12, `net_live`): each intent resolved with this release's presets;
+    // a group preset's members are built again from their group.
+    for (id, u) in m.upstreams.iter_mut() {
+        // `--` is kept for a group preset's members: one in the document would be replaced by a
+        // member built from its group before validation could refuse it.
+        if id.contains(super::presets::OWNED_SEP) || u.owner.is_some() {
+            return Err(Refused::Invalid(format!(
+                "the export's upstream {id:?} names an owner: a group preset's members come from their group"
+            )));
+        }
+        let def = UpstreamDef {
+            stored: cfg.upstream_intents.get(id).cloned(),
+            ..u.clone()
+        };
+        *u = super::net_live::resolve_upstream_definition(&def)
+            .map_err(|e| Refused::Invalid(format!("the export's upstream {id:?}: {e}")))?;
+    }
+    for (id, g) in m.upstream_groups.iter_mut() {
+        // Pre-release: every group exported by this release carries its intent; without one a
+        // preset group's members would be read back as upstreams of its own.
+        if g.preset.is_some() && !cfg.upstream_group_intents.contains_key(id) {
+            return Err(Refused::Invalid(format!(
+                "the export's upstream group {id:?} names a preset but has no intent"
+            )));
+        }
+        let def = UpstreamGroupDef {
+            stored: cfg.upstream_group_intents.get(id).cloned(),
+            members: vec![],
+            ..g.clone()
+        };
+        *g = super::net_live::resolve_group_definition(&def)
+            .map_err(|e| Refused::Invalid(format!("the export's upstream group {id:?}: {e}")))?;
+    }
+    super::net_live::add_owned(m);
+    Ok(())
 }
 
 fn check_head_with(
@@ -1339,6 +1499,26 @@ fn check_head_with(
     unique("listener", &cfg.listeners, |e| e.id.clone(), &mut m.listeners)?;
     unique("profile", &cfg.profiles, |e| e.id.clone(), &mut m.profiles)?;
     unique("proxy", &cfg.proxies, |e| e.id.clone(), &mut m.proxies)?;
+    unique(
+        "trust store",
+        &cfg.trust_stores,
+        |e| e.id.clone(),
+        &mut m.trust_stores,
+    )?;
+    // Read-only: a document's certificate summaries are worked out again, never stored.
+    for t in m.trust_stores.values_mut() {
+        t.certificates.clear();
+        t.pem = super::trust::normalized(&t.pem);
+    }
+    unique("network", &cfg.networks, |e| e.id.clone(), &mut m.networks)?;
+    for n in m.networks.values_mut() {
+        n.system = false;
+        n.entries = n
+            .entries
+            .iter()
+            .map(|e| super::networks::normalize_entry(e))
+            .collect();
+    }
     unique("upstream", &cfg.upstreams, |e| e.id.clone(), &mut m.upstreams)?;
     unique(
         "upstream group",
@@ -1366,6 +1546,7 @@ fn check_head_with(
         |e| e.id.clone(),
         &mut m.lookup_providers,
     )?;
+    resolve_intents(cfg, modules, &mut m)?;
     let mut clients = BTreeMap::new();
     unique("client", &cfg.clients, |c| c.name.clone(), &mut clients)?;
     m.clients = cfg.clients.clone();
@@ -1406,6 +1587,8 @@ fn check_head_with(
         EntityKind::Profile,
         EntityKind::Upstream,
         EntityKind::Proxy,
+        EntityKind::TrustStore,
+        EntityKind::Network,
         EntityKind::UpstreamGroup,
         EntityKind::ForwardZone,
         EntityKind::FeedProvider,
@@ -1850,6 +2033,12 @@ pub fn restore_in(
     }
     for p in m.proxies.values() {
         store::write_proxy(tx, p)?;
+    }
+    for t in m.trust_stores.values() {
+        store::write_trust_store(tx, t)?;
+    }
+    for n in m.networks.values() {
+        store::write_network(tx, n)?;
     }
     for g in m.upstream_groups.values() {
         store::write_group(tx, g)?;
@@ -2984,6 +3173,26 @@ fn too_large_body() -> crate::web::error::ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #11: a document whose resolver and cross-check name inline servers restores them as
+    /// shared upstreams and groups, with their trust store and operator.
+    /// A retired setting is refused, never skipped (`web.allow_cidrs` skipped would restore the
+    /// page open to everyone); a newer release's key is skipped.
+    #[test]
+    fn retired_settings_keys_are_refused() {
+        let rows = BTreeMap::from([("web.allow_cidrs".to_string(), json!(["10.0.0.0/8"]))]);
+        assert!(matches!(settings_of(&rows), Err(Refused::Invalid(m)) if m.contains("web.allow_cidrs")));
+        let newer = BTreeMap::from([("future.setting".to_string(), json!(true))]);
+        assert!(settings_of(&newer).is_ok());
+        // Inside a row that stores a whole object.
+        let nested = BTreeMap::from([(
+            "crosscheck".to_string(),
+            json!({"enabled": false, "block_page_ips": ["203.0.113.9"]}),
+        )]);
+        assert!(
+            matches!(settings_of(&nested), Err(Refused::Invalid(m)) if m.contains("crosscheck.block_page_ips"))
+        );
+    }
 
     #[test]
     fn every_table_has_a_fate() {

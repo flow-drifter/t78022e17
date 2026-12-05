@@ -413,12 +413,12 @@ async fn stored_settings_restart_marks_and_staleness() {
     let stored: Vec<&str> = v["stored"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(stored.contains(&"feeds.max_per_provider"), "{stored:?}");
     assert!(stored.contains(&"web.tls"), "set at start: {stored:?}");
-    assert!(!stored.contains(&"web.allow_cidrs"), "a default is not stored: {stored:?}");
+    assert!(!stored.contains(&"web.allow_networks"), "a default is not stored: {stored:?}");
     let (st, doc) = get(&c, "/openapi.json").await;
     assert_eq!(st, StatusCode::OK);
     let web = &doc["components"]["schemas"]["WebSettings"]["properties"];
     assert_eq!(web["port"]["x-picket"]["applies"], "restart", "{web}");
-    assert!(web["allow_cidrs"].get("x-picket").is_none(), "applies at once: {web}");
+    assert!(web["allow_networks"].get("x-picket").is_none(), "applies at once: {web}");
     let (st, chart) = get(&c, "/metrics?series=queries,core_rss&window=1h").await;
     assert_eq!(st, StatusCode::OK, "{chart}");
     assert_eq!(chart["stale_after_s"]["queries"], 90, "{chart}");
@@ -442,10 +442,24 @@ async fn references_and_impact_preview() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (st, out) = send(&c, Method::POST, "/profiles", json!({"id": "kids", "name": "Kids", "block": ["b"]})).await;
+    let (st, out) = send(&c, Method::POST, "/networks", json!({"id": "home", "name": "Home", "entries": ["192.168.1.0/24"]})).await;
+    assert_eq!(st, StatusCode::CREATED, "{out}");
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "kids", "name": "Kids", "block": ["b"], "admitted_sources": [{"network": "home"}]}),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
     let (st, out) = send(&c, Method::POST, "/clients", json!({"name": "tablet", "macs": ["02:00:00:00:00:01"], "profile": "kids"})).await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
+    let (st, out) = send(&c, Method::PUT, "/settings", json!({"metrics": {"allow_networks": [{"network": "home"}]}})).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let (_, r) = get(&c, "/references?kind=network&id=home").await;
+    for (kind, field, role) in [("profile", "admitted_sources", "admits"), ("settings", "metrics.allow_networks", "allow_list")] {
+        assert!(r["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == kind && u["field"] == field && u["role"] == role), "{r}");
+    }
 
     let (st, r) = get(&c, "/references?kind=bundle&id=b").await;
     assert_eq!(st, StatusCode::OK, "{r}");
@@ -469,6 +483,8 @@ async fn references_and_impact_preview() {
     targets.extend(m.clients.iter().map(|c| (K::Client, c.name.clone())));
     targets.extend(m.profiles.keys().map(|i| (K::Profile, i.clone())));
     targets.extend(m.proxies.keys().map(|i| (K::Proxy, i.clone())));
+    targets.extend(m.trust_stores.keys().map(|i| (K::TrustStore, i.clone())));
+    targets.extend(m.networks.keys().map(|i| (K::Network, i.clone())));
     targets.extend(m.upstreams.keys().map(|i| (K::Upstream, i.clone())));
     targets.extend(m.upstream_groups.keys().map(|i| (K::UpstreamGroup, i.clone())));
     targets.extend(m.forward_zones.keys().map(|i| (K::ForwardZone, i.clone())));
@@ -490,6 +506,8 @@ async fn references_and_impact_preview() {
             }
             K::Profile => cut.profiles.remove(&id).is_some(),
             K::Proxy => cut.proxies.remove(&id).is_some(),
+            K::TrustStore => cut.trust_stores.remove(&id).is_some(),
+            K::Network => cut.networks.remove(&id).is_some(),
             K::Upstream => cut.upstreams.remove(&id).is_some(),
             K::UpstreamGroup => cut.upstream_groups.remove(&id).is_some(),
             K::ForwardZone => cut.forward_zones.remove(&id).is_some(),

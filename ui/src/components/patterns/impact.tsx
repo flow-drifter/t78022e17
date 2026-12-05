@@ -50,6 +50,8 @@ export interface Consumer {
   /** Where it can be looked at. */
   to?: LinkProps["to"];
   params?: Record<string, string>;
+  /** The page's search, where it opens on a part of the page (a Settings tab). */
+  search?: Record<string, string>;
   /** What happens to it: "follows the default profile instead". */
   effect?: string;
 }
@@ -120,7 +122,7 @@ export function ConfirmImpact({
                         <li key={`${c.kind}:${c.label}`} className="flex flex-wrap items-baseline gap-x-1.5">
                           <span className="text-small text-muted-foreground">{c.kind}</span>
                           {c.to ? (
-                            <Link to={c.to} params={c.params as never} className="font-medium underline underline-offset-2">
+                            <Link to={c.to} params={c.params as never} search={c.search as never} className="font-medium underline underline-offset-2">
                               <SafeText>{c.label}</SafeText>
                             </Link>
                           ) : (

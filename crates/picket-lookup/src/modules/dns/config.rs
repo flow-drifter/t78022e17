@@ -36,6 +36,7 @@ pub const DEFAULT_DOH_PATH: &str = "/dns-query";
 
 /// The config as stored and edited. The example is the `quad9` preset for DoT.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(example = example())]
 pub struct RawConfig {
     /// One transport per provider, so an encrypted provider never falls back to plain DNS:
@@ -44,9 +45,11 @@ pub struct RawConfig {
     #[serde(default)]
     #[schemars(extend("x-picket-warning" = {"when": ["udp", "tcp"], "text": PLAIN_DNS_WARNING}))]
     pub transport: UpstreamProtocol,
-    /// Tried in order; a server that failed is skipped for 30 s while another works.
-    #[schemars(length(min = 1, max = 8))]
-    pub servers: Vec<RawServer>,
+    /// Where the questions go: 1–8 servers listed here, tried in order, or `{"group": "<id>"}`,
+    /// the members of a shared upstream group in the group's order (at most 8; core puts them
+    /// here before the provider runs, with each member's own protocol, so an edge never needs the
+    /// group). A server that failed is skipped for 30 s while another works.
+    pub servers: RawServers,
     /// The query type, whatever the client asked.
     #[serde(default)]
     pub qtype: Qtype,
@@ -56,15 +59,55 @@ pub struct RawConfig {
     pub rules: Vec<RawRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_test: Option<SelfTest>,
+    /// The shared upstream group `servers` came from (read-only; core sets it when it puts the
+    /// group's members in `servers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 fn example() -> serde_json::Value {
     super::presets::quad9_config(super::presets::Encrypted::Dot)
 }
 
+/// `servers`: listed here, or a shared upstream group's members.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RawServers {
+    /// Servers listed here, tried in order.
+    List(#[schemars(length(min = 1, max = 8))] Vec<RawServer>),
+    /// A shared upstream group's members, in its order.
+    Group(GroupRef),
+}
+
+/// A shared upstream group by id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupRef {
+    /// The upstream group's id. Its strategy and `optimistic` don't apply here: the provider asks
+    /// the members in the group's order. All its members are plain (`udp`, `tcp`) or all
+    /// encrypted (`dot`, `doh`), and each keeps its own protocol; `transport` then doesn't apply.
+    #[schemars(extend("x-picket-ref" = "upstream_group"))]
+    pub group: String,
+}
+
+impl RawServers {
+    /// The group referenced, if the servers come from one.
+    pub fn group(&self) -> Option<&str> {
+        match self {
+            Self::Group(g) => Some(&g.group),
+            Self::List(_) => None,
+        }
+    }
+}
+
 /// A server, by IP (never resolved), as for upstreams (edge.md §6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RawServer {
+    /// This server's own protocol, of the same kind as `transport` (plain `udp`/`tcp`, or
+    /// encrypted `dot`/`doh`); default `transport`. Core sets it for a group's members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<UpstreamProtocol>,
     pub ip: IpAddr,
     /// Default: 53 for `udp`/`tcp`, 853 for `dot`, 443 for `doh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +121,9 @@ pub struct RawServer {
     /// The DoH path, default `/dns-query`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The upstream this server is (read-only; core sets it for a shared group's members).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -278,11 +324,21 @@ impl TryFrom<RawConfig> for Config {
     type Error = ConfigError;
 
     fn try_from(raw: RawConfig) -> Result<Self, ConfigError> {
-        if raw.servers.is_empty() || raw.servers.len() > MAX_SERVERS {
+        let list = match &raw.servers {
+            RawServers::List(l) => l,
+            // Core puts a group's members in `servers` before the provider runs; a group here
+            // was never resolved.
+            RawServers::Group(g) => {
+                return Err(err(format!(
+                    "servers: upstream group {:?} was not resolved to its members",
+                    g.group
+                )));
+            }
+        };
+        if list.is_empty() || list.len() > MAX_SERVERS {
             return Err(err(format!("servers: 1 to {MAX_SERVERS}")));
         }
-        let servers = raw
-            .servers
+        let servers = list
             .iter()
             .enumerate()
             .map(|(i, s)| server(raw.transport, s).map_err(|e| err(format!("servers[{i}]: {e}"))))
@@ -344,7 +400,18 @@ fn tls_name(s: &str) -> Option<String> {
     ok.then(|| s.to_ascii_lowercase())
 }
 
-fn server(t: UpstreamProtocol, s: &RawServer) -> Result<Server, String> {
+fn server(top: UpstreamProtocol, s: &RawServer) -> Result<Server, String> {
+    // One kind of transport per provider (providers.md §5 "Transport"): a server may use the
+    // other protocol of its kind (a group mixing DoT and DoH members), never plain DNS for an
+    // encrypted provider or the reverse.
+    let t = s.transport.unwrap_or(top);
+    if t.is_encrypted() != top.is_encrypted() {
+        return Err(format!(
+            "transport: {} doesn't go with the provider's {}; plain and encrypted servers don't mix",
+            super::detail::transport_text(t),
+            super::detail::transport_text(top)
+        ));
+    }
     let ip = s.ip.to_canonical();
     if picket_api::is_unspecified(ip) || ip.is_multicast() {
         return Err("ip: a unicast address".into());

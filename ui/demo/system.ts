@@ -98,17 +98,35 @@ function system(s: DemoState): SystemState {
     st = {
       fresh,
       settings: structuredClone(fresh),
-      secrets: [
-        { name: "github_token", has_value: true },
-        { name: "old_api_key", has_value: true },
-        { name: "quad9_key", has_value: false },
-      ],
+      secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
       restores: 0,
     };
     states.set(s, st);
   }
   return st;
 }
+
+/**
+ * The demo's stored secrets: enough (52) that the secret picker shows the many-secrets case, one
+ * without a value (`quad9_key`, as after a restore). The GitHub provider uses `github_token`.
+ */
+export const DEMO_SECRETS = [
+  "github_token",
+  "old_api_key",
+  "quad9_key",
+  "proxy-user",
+  "proxy-password",
+  "threat_api_token",
+  "feed_api_key",
+  "aws_access_key_id",
+  "aws_secret_key",
+  ...["abuseipdb", "alienvault", "censys", "crowdsec", "greynoise", "hybrid_analysis", "ipinfo", "maxmind", "misp", "opencti", "phishtank", "pulsedive", "safebrowsing", "securitytrails", "shodan", "spamhaus", "threatfox", "urlhaus", "urlscan", "virustotal", "whoisxml"].map((v) => `${v}_key`),
+  ...["cabin", "home", "office"].flatMap((site) => [`${site}-proxy-user`, `${site}-proxy-password`]),
+  ...["partner_a", "partner_b", "partner_c", "partner_d", "partner_e", "partner_f", "partner_g"].map((p) => `${p}_feed_token`),
+  ...["s3_lists", "sqs_lists", "sqs_staging"].flatMap((q) => [`${q}_access_key`, `${q}_secret_key`]),
+  "webhook_signing_key",
+  "nextdns_api_key",
+];
 
 /** The settings core stores as one value each although they are objects (settings.rs `KEYS`). */
 const WHOLE = new Set(["crosscheck", "resolver", "default_profile"]);
@@ -238,12 +256,12 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number) => ReturnTyp
   "latency_us.p99": (q, now) => [line("latency_us.p99", {}, q, now, 14_000, flat(0.3, 1))],
   stale_served: (q, now) => [line("stale_served", {}, q, now, 1, (i) => (i % 37 === 0 ? 1 : 0))],
   queries_by_transport: (q, now) => ["udp", "dot", "doh"].map((transport, k) => line("queries_by_transport", { transport }, q, now, [40, 9, 22][k], flat(0.4, k))),
-  "upstream.queries": (q, now) => ["cf-doh", "cf-dot-1"].map((upstream, k) => line("upstream.queries", { upstream }, q, now, [30, 11][k], flat(0.4, k))),
-  "upstream.hedges": (q, now) => ["cf-doh", "cf-dot-1"].map((upstream, k) => line("upstream.hedges", { upstream }, q, now, [1, 2][k], flat(0.9, k))),
-  "upstream.errors": (q, now) => ["cf-doh", "cf-dot-1"].map((upstream, k) => line("upstream.errors", { upstream }, q, now, [0, 1][k], flat(0.9, k))),
-  "upstream.rtt_ms.p50": (q, now) => ["cf-doh", "cf-dot-1"].map((upstream, k) => line("upstream.rtt_ms.p50", { upstream }, q, now, [14, 19][k], flat(0.15, k))),
-  "upstream.rtt_ms.p99": (q, now) => ["cf-doh", "cf-dot-1"].map((upstream, k) => line("upstream.rtt_ms.p99", { upstream }, q, now, [61, 88][k], flat(0.25, k))),
-  "upstream.scrubbed": (q, now) => [line("upstream.scrubbed", { upstream: "cf-doh", reason: "padding" }, q, now, 30, flat(0.4))],
+  "upstream.queries": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.queries", { upstream }, q, now, [30, 11][k], flat(0.4, k))),
+  "upstream.hedges": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.hedges", { upstream }, q, now, [1, 2][k], flat(0.9, k))),
+  "upstream.errors": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.errors", { upstream }, q, now, [0, 1][k], flat(0.9, k))),
+  "upstream.rtt_ms.p50": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p50", { upstream }, q, now, [14, 19][k], flat(0.15, k))),
+  "upstream.rtt_ms.p99": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p99", { upstream }, q, now, [61, 88][k], flat(0.25, k))),
+  "upstream.scrubbed": (q, now) => [line("upstream.scrubbed", { upstream: "cloudflare--doh-v4a", reason: "padding" }, q, now, 30, flat(0.4))],
 };
 
 /**

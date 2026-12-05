@@ -1,15 +1,20 @@
 //! What names what in the configuration (UI need A-6): every reference one object makes to
 //! another, with the field that makes it and how it is used (`role`), worked out from the whole
-//! model. It covers each reference the validator checks (`unknown_*`), a profile's
-//! `admitted_sources` naming a client, the warn bundles a provider's file template gives new
+//! model. It covers each reference the validator checks (`unknown_*`), the networks and client
+//! entries a profile admits, the warn bundles a provider's file template gives new
 //! feeds, and the secrets a provider's module config and trigger reference (#136); a test checks
 //! that deleting any object makes `unknown_*` errors only where `used_by` says it is named.
 //!
-//! Roles: `default_profile`, `dnssec_listener` (settings); `runs_on` (a listener's edges);
+//! Roles: `default_profile`, `dnssec_listener`, `core_resolver`, `crosscheck` (settings: the
+//! upstream groups core's resolver and the cross-check ask, #11), `allow_list` (settings: the
+//! networks the web port admits); `always_reachable`, `firewall_exempt` (an edge's firewall
+//! networks); `verdict_servers` (a `dns`
+//! lookup provider's shared upstream group); `runs_on` (a listener's edges);
 //! `profile` (a client's); `allow`, `block`, `trial`, `forward_zone`, `lookup`, `lookup_scope`,
 //! `upstream_group`, `alert_lookup`, `admits` (a profile's); `member` (a group's upstreams, a
 //! bundle's feeds); `provider` (a feed's); `safety_check` (a feed's or a provider template's
-//! warn bundles); `credential` (a provider's secrets).
+//! warn bundles); `credential` (a provider's secrets); `trust` (the trust store an upstream or a
+//! provider checks certificates against).
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -89,12 +94,70 @@ pub fn edges(m: &Model) -> Vec<Edge> {
             l,
         );
     }
+    if let Some(g) = s.resolver.group() {
+        push(
+            K::Settings,
+            "settings",
+            "resolver",
+            "core_resolver",
+            K::UpstreamGroup,
+            g,
+        );
+    }
+    if let Some(g) = &s.crosscheck.group {
+        push(
+            K::Settings,
+            "settings",
+            "crosscheck.group",
+            "crosscheck",
+            K::UpstreamGroup,
+            g,
+        );
+    }
+    for (field, list) in [
+        ("web.allow_networks", &s.web.allow_networks),
+        ("lists.allow_networks", &s.lists.allow_networks),
+        ("metrics.allow_networks", &s.metrics.allow_networks),
+    ] {
+        for r in list {
+            push(
+                K::Settings,
+                "settings",
+                field,
+                "allow_list",
+                K::Network,
+                &r.network,
+            );
+        }
+    }
+    for (id, e) in &m.edges {
+        let fw = &e.settings.firewall;
+        for r in &fw.always_reachable {
+            push(
+                K::Edge,
+                id,
+                "firewall.always_reachable",
+                "always_reachable",
+                K::Network,
+                &r.network,
+            );
+        }
+        for r in &fw.exempt_sources {
+            push(
+                K::Edge,
+                id,
+                "firewall.exempt_sources",
+                "firewall_exempt",
+                K::Network,
+                &r.network,
+            );
+        }
+    }
     for (id, l) in &m.listeners {
         for e in &l.edges {
             push(K::Listener, id, "edges", "runs_on", K::Edge, e);
         }
     }
-    let client_names: BTreeSet<&str> = m.clients.iter().map(|c| c.name.as_str()).collect();
     for c in &m.clients {
         if let Some(p) = &c.profile {
             push(K::Client, &c.name, "profile", "profile", K::Profile, p);
@@ -162,9 +225,14 @@ pub fn edges(m: &Model) -> Vec<Edge> {
                 lp,
             );
         }
-        for src in &ep.admitted_sources {
-            if client_names.contains(src.as_str()) {
-                push(K::Profile, id, "admitted_sources", "admits", K::Client, src);
+        for src in &p.admitted_sources {
+            match src {
+                super::model::SourceRef::Network(n) => {
+                    push(K::Profile, id, "admitted_sources", "admits", K::Network, n);
+                }
+                super::model::SourceRef::Client(c) => {
+                    push(K::Profile, id, "admitted_sources", "admits", K::Client, c);
+                }
             }
         }
     }
@@ -173,6 +241,14 @@ pub fn edges(m: &Model) -> Vec<Edge> {
             for (field, name) in auth.secret_fields() {
                 push(K::Proxy, id, field, "credential", K::Secret, name);
             }
+        }
+        if let Some(t) = &proxy.trust_store {
+            push(K::Proxy, id, "trust_store", "trust", K::TrustStore, t);
+        }
+    }
+    for (id, u) in &m.upstreams {
+        if let Some(t) = &u.trust_store {
+            push(K::Upstream, id, "trust_store", "trust", K::TrustStore, t);
         }
     }
     for (id, g) in &m.upstream_groups {
@@ -193,6 +269,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
     for (id, p) in &m.feed_providers {
         if let Some(proxy) = &p.proxy {
             push(K::FeedProvider, id, "proxy", "proxy", K::Proxy, proxy);
+        }
+        if let Some(t) = &p.trust_store {
+            push(K::FeedProvider, id, "trust_store", "trust", K::TrustStore, t);
         }
         for (i, f) in p.files.iter().enumerate() {
             let safety_check_against = f
@@ -256,6 +335,19 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         for name in p.secret_refs() {
             push(K::LookupProvider, id, "config", "credential", K::Secret, &name);
         }
+        if let Some(t) = &p.trust_store {
+            push(K::LookupProvider, id, "trust_store", "trust", K::TrustStore, t);
+        }
+        if let Some(g) = super::shared::lookup_group(p) {
+            push(
+                K::LookupProvider,
+                id,
+                "config.servers.group",
+                "verdict_servers",
+                K::UpstreamGroup,
+                g,
+            );
+        }
     }
     out.sort();
     out.dedup();
@@ -272,6 +364,8 @@ pub fn name_of(m: &Model, kind: EntityKind, id: &str) -> Option<String> {
         K::Profile => m.profiles.get(id).map(|e| e.name.clone()),
         K::Upstream => m.upstreams.get(id).map(|e| e.name.clone()),
         K::Proxy => m.proxies.get(id).map(|p| p.name.clone()),
+        K::TrustStore => m.trust_stores.get(id).map(|t| t.name.clone()),
+        K::Network => super::networks::get(m, id).map(|n| n.name.clone()),
         K::UpstreamGroup => m.upstream_groups.get(id).map(|e| e.name.clone()),
         K::ForwardZone => m.forward_zones.get(id).map(|e| e.zone.clone()),
         K::FeedProvider => m.feed_providers.get(id).map(|e| e.name.clone()),

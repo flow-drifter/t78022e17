@@ -72,6 +72,8 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   category_blocked: { effect: "A device asked for a name that a list or lookup provider your traffic alert rules cover blocked. The alert shows which of them blocked it, and the provider's reason." },
   category_answered: { effect: "A device got an answer for a name that a list or lookup provider marked bad afterwards. It was not blocked at the time." },
   core_disk_low: { effect: "Core is running out of disk space. Downloads, builds and logging will start to fail." },
+  trust_store_certificate_expiring: { effect: "A certificate in a trust store expires within 30 days. Once it has, the servers it vouches for are refused by what uses the store.", next: "Add its replacement to the trust store; the alert clears once the old certificate is gone." },
+  trust_store_certificate_expired: { effect: "A certificate in a trust store has expired: what uses the store refuses the servers it vouches for.", next: "Replace the certificate in the trust store, or choose another store; the alert clears once it is gone or the store is no longer used." },
   ui_auth_failures: { effect: "Repeated failed sign-in attempts to this UI." },
   wire_mismatch: { effect: "Core decoded an answer differently from what the edge logged about it: two DNS decoders disagree. The device already got the answer." },
   transition_false_block: { effect: "During a rule activation transition, an edge blocked a query that neither the previous nor the new manifest blocks. Core checks the transition's queries whatever the profile's query log keeps, about 100,000 of those the log doesn't keep (the alert counts the rest as not kept), and counts indeterminate results separately." },

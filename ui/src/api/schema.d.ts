@@ -1695,6 +1695,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/lookup-modules/{module}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft provider of the module (its managed fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing */
+        post: operations["resolveLookupProviderDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/lookup-providers": {
         parameters: {
             query?: never;
@@ -1749,6 +1766,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/lookup-providers/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The provider's stored intent (managed fields and overrides), what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers with their revisions (#12) */
+        get: operations["getLookupProviderResolved"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/lookup-providers/{id}/status": {
         parameters: {
             query?: never;
@@ -1795,6 +1829,43 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/networks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List networks */
+        get: operations["listNetworks"];
+        put?: never;
+        /** Create one of the networks */
+        post: operations["createNetworks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/networks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one of the networks */
+        get: operations["getNetworks"];
+        /** Replace one of the networks */
+        put: operations["putNetworks"];
+        post?: never;
+        /** Delete one of the networks */
+        delete: operations["deleteNetworks"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2184,6 +2255,94 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/trust-stores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List trust stores */
+        get: operations["listTrustStores"];
+        put?: never;
+        /** Create one of the trust stores */
+        post: operations["createTrustStores"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/trust-stores/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one of the trust stores */
+        get: operations["getTrustStores"];
+        /** Replace one of the trust stores */
+        put: operations["putTrustStores"];
+        post?: never;
+        /** Delete one of the trust stores */
+        delete: operations["deleteTrustStores"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstream-drafts/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft upstream (its managed fields and overrides only); changes nothing */
+        post: operations["resolveUpstreamDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstream-group-drafts/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft upstream group (its managed fields and overrides only); changes nothing */
+        post: operations["resolveUpstreamGroupDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstream-group-presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The group presets an upstream group can inherit from: each gives the group its members (#12) */
+        get: operations["listUpstreamGroupPresets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/upstream-groups": {
         parameters: {
             query?: never;
@@ -2221,6 +2380,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/upstream-groups/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The group's stored intent, what it inherits, the definition it runs with (its preset's members first, then its own upstreams; `members` names the preset's; `preset_members` gives every member the preset offers, the ones left out marked, each with its slot, id, upstream preset and the upstream it is), each field's source, and the layers (#12) */
+        get: operations["getUpstreamGroupResolved"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstream-presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The upstream presets an upstream can inherit from (id, title, parameter schema) (#12) */
+        get: operations["listUpstreamPresets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/upstreams": {
         parameters: {
             query?: never;
@@ -2253,6 +2446,23 @@ export interface paths {
         post?: never;
         /** Delete one of the upstreams */
         delete: operations["deleteUpstreams"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/upstreams/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The upstream's stored intent, what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers (#12) */
+        get: operations["getUpstreamResolved"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -3186,6 +3396,19 @@ export interface components {
             stale_ttl_s?: number;
         };
         Category: "security" | "privacy" | "mixed";
+        /** @description One certificate of a store, as the UI shows it. */
+        CertificateSummary: {
+            /** @description Whether the certificate says it is a CA (informational: not required). */
+            ca: boolean;
+            /** @description The issuer's distinguished name (the subject again for a self-signed certificate). */
+            issuer: string;
+            /** @description Valid until (RFC 3339). */
+            not_after: string;
+            /** @description Valid from (RFC 3339). */
+            not_before: string;
+            /** @description The subject's distinguished name. */
+            subject: string;
+        };
         /** @description The reply of `GET metrics`. */
         Chart: {
             /**
@@ -3387,8 +3610,22 @@ export interface components {
             forward_zones?: components["schemas"]["ForwardZoneDef"][];
             /** @default [] */
             listeners?: components["schemas"]["ListenerDef"][];
+            /**
+             * @description Each lookup provider's stored intent, by id (#12, `config::live`): the overrides it
+             *     stores, without what it inherits from the code defaults and its preset. `lookup_providers`
+             *     keeps the effective definitions (what a release without live defaults reads). A provider
+             *     left out (a document from before #12) stores every field its definition holds.
+             */
+            lookup_provider_intents?: {
+                [key: string]: unknown;
+            };
             /** @default [] */
             lookup_providers?: components["schemas"]["LookupProviderDef"][];
+            /**
+             * @description The admin's networks; the built-in ones come with the release.
+             * @default []
+             */
+            networks?: components["schemas"]["NetworkDef"][];
             /** @default [] */
             profiles?: components["schemas"]["ProfileDef"][];
             /** @default [] */
@@ -3406,8 +3643,28 @@ export interface components {
             settings?: {
                 [key: string]: unknown;
             };
+            /**
+             * @description Named trust stores (PEM certificates only); upstreams and providers name them by id.
+             * @default []
+             */
+            trust_stores?: components["schemas"]["TrustStoreDef"][];
+            /**
+             * @description Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and
+             *     its overrides.
+             */
+            upstream_group_intents?: {
+                [key: string]: unknown;
+            };
             /** @default [] */
             upstream_groups?: components["schemas"]["UpstreamGroupDef"][];
+            /**
+             * @description Each upstream's stored intent, by id (#12, `config::net_live`); `upstreams` keeps the
+             *     effective definitions. A group preset's members aren't exported: the group's intent
+             *     builds them again.
+             */
+            upstream_intents?: {
+                [key: string]: unknown;
+            };
             /** @default [] */
             upstreams?: components["schemas"]["UpstreamDef"][];
         };
@@ -3442,12 +3699,18 @@ export interface components {
          *     name checked.
          */
         Crosscheck: {
-            /** @default [] */
-            block_page_ips?: string[];
             /** @default 1d */
             dedupe_window?: components["schemas"]["Duration"];
             /** @default false */
             enabled?: boolean;
+            /**
+             * @description The upstream group that answers the cross-check: all DoT or DoH members, asked in the
+             *     group's order. Each member must be independent of every upstream that forwards queries
+             *     (a profile's or a forward zone's group): another operator, IP and registrable TLS domain,
+             *     and not one of them (core.md §8).
+             * @default null
+             */
+            group?: string | null;
             /**
              * Format: uint32
              * @default 60
@@ -3455,8 +3718,6 @@ export interface components {
             max_per_minute?: number;
             /** @default true */
             negative?: boolean;
-            /** @default null */
-            resolver?: components["schemas"]["CrosscheckResolver"] | null;
             /** @default true */
             sinkhole?: boolean;
         };
@@ -3489,20 +3750,6 @@ export interface components {
             qtype: string;
             /** @description When it was queued (or stamped, for an item queued before the clock was synchronised). */
             queued_at: string;
-        };
-        CrosscheckResolver: {
-            /** Format: ip */
-            ip: string;
-            /** @description Who runs the resolver; it must differ from every upstream's operator (core.md §8). */
-            operator: string;
-            path?: string | null;
-            /**
-             * Format: uint16
-             * @default 853
-             */
-            port?: number;
-            protocol: components["schemas"]["EncryptedProtocol"];
-            tls_host: string;
         };
         /**
          * @description The records of a message in presentation format (decoded with `domain`; bounded).
@@ -3973,7 +4220,7 @@ export interface components {
              *       "interfaces": []
              *     }
              */
-            firewall?: components["schemas"]["FirewallConfig"];
+            firewall?: components["schemas"]["EdgeFirewall"];
             /**
              * @description Stable id (`[a-z0-9-]`); generated when left out.
              * @default
@@ -4030,6 +4277,33 @@ export interface components {
              * @default 16
              */
             verdict_budget_mib?: number;
+        };
+        /**
+         * @description An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references
+         *     to networks. Rendering an edge's config expands them to the networks' address ranges
+         *     (`config::networks`), so the edge receives the same strings as before.
+         */
+        EdgeFirewall: {
+            /**
+             * Format: uint32
+             * @description How long an answer waits for the firewall to let its addresses through, in ms (0–2000).
+             * @default 20
+             */
+            ack_wait_ms?: number;
+            /**
+             * @description Networks every device may reach without a DNS answer, such as a local server reached by
+             *     address. Their address ranges apply; MAC addresses don't.
+             * @default []
+             */
+            always_reachable?: components["schemas"]["NetworkRef"][];
+            /**
+             * @description Networks whose devices' connections the firewall lets through unchecked; their DNS
+             *     queries are still filtered. Their address ranges apply; MAC addresses don't.
+             * @default []
+             */
+            exempt_sources?: components["schemas"]["NetworkRef"][];
+            /** @default [] */
+            interfaces?: components["schemas"]["FwInterface"][];
         };
         /** @description Advisory check of the interface names used by an edge's firewall and UniFi redirect settings. */
         EdgeInterfaceCheck: {
@@ -4194,7 +4468,7 @@ export interface components {
              *       "interfaces": []
              *     }
              */
-            firewall?: components["schemas"]["FirewallConfig"];
+            firewall?: components["schemas"]["EdgeFirewall"];
             /**
              * @description Stable id (`[a-z0-9-]`); generated when left out.
              * @default
@@ -4315,13 +4589,11 @@ export interface components {
         };
         /** @description An empty JSON object, ignored: the operation takes no input. */
         Empty: Record<string, never>;
-        /** @enum {string} */
-        EncryptedProtocol: "dot" | "doh";
         /**
          * @description The kinds of entity the UI API edits generically.
          * @enum {string}
          */
-        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
         /**
          * @description One entry of the feed's accepted version (storage.md §3 `feed_entries`): as its latest applied
          *     run left it, never an unfinished run's (#185).
@@ -4616,10 +4888,12 @@ export interface components {
              *       "forward_zones": [],
              *       "listeners": [],
              *       "lookup_providers": [],
+             *       "networks": [],
              *       "profiles": [],
              *       "proxies": [],
              *       "secrets": [],
              *       "settings": {},
+             *       "trust_stores": [],
              *       "upstream_groups": [],
              *       "upstreams": []
              *     }
@@ -4892,6 +5166,13 @@ export interface components {
              *     }
              */
             trigger?: components["schemas"]["Trigger"];
+            /**
+             * @description The trust store whose certificates are the only roots for this provider's downloads, through
+             *     its proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own
+             *     certificate is checked against the proxy's trust store). Omit for the public roots
+             *     (Mozilla's list).
+             */
+            trust_store?: string | null;
         };
         /** @description A page of FeedProviderDef items (cursor pagination). */
         FeedProviderDefPage: {
@@ -5106,19 +5387,6 @@ export interface components {
              */
             match: string;
         };
-        FirewallConfig: {
-            /**
-             * Format: uint32
-             * @default 20
-             */
-            ack_wait_ms?: number;
-            /** @default [] */
-            always_reachable?: string[];
-            /** @default [] */
-            exempt_sources?: string[];
-            /** @default [] */
-            interfaces?: components["schemas"]["FwInterface"][];
-        };
         FirmwareMin: {
             /** @description The minimum UniFi OS version. */
             min: string;
@@ -5231,6 +5499,11 @@ export interface components {
         };
         /** @description Where a grant stands. */
         GrantState: "requested" | "made" | "refused" | "expired" | "revoked";
+        /** @description A shared upstream group by id. */
+        GroupRef: {
+            /** @description The upstream group's id. */
+            group: string;
+        };
         /** @enum {string} */
         GroupStrategy: "fastest" | "failover";
         HeavyQueue: {
@@ -5712,6 +5985,15 @@ export interface components {
             /** @description `lanca.zones`: the zones the current root signs names under. */
             zones: string[];
         };
+        /** @description One layer of a provider's chain, first to last. */
+        Layer: {
+            /** @description The preset's or the provider's id. */
+            id?: string | null;
+            /** @description `defaults` (the release's code defaults), `preset` or `provider` (its own overrides). */
+            layer: string;
+            /** @description The preset's title. */
+            title?: string | null;
+        };
         /** @description Precedence levels inside one bundle, highest first (rules.md §4, urlfilter `IsHigherPriority`). */
         Level: "important_allow" | "important_block" | "allow" | "block";
         Limits: {
@@ -5923,13 +6205,15 @@ export interface components {
         };
         ListsSettings: {
             /**
-             * @description Who may fetch browser lists, the LAN CA root and the extension downloads.
+             * @description Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their
+             *     address ranges apply (MAC addresses don't). Default: everyone.
              * @default [
-             *       "0.0.0.0/0",
-             *       "::/0"
+             *       {
+             *         "network": "everyone"
+             *       }
              *     ]
              */
-            allow_cidrs?: string[];
+            allow_networks?: components["schemas"]["NetworkRef"][];
             /**
              * @description The most often a DNS change rebuilds a profile's pruned browser list.
              * @default 30m
@@ -6236,7 +6520,13 @@ export interface components {
             params_schema: unknown;
             title: string;
         };
-        /** @description The per-provider settings the `LookupClient` applies, on edge and core alike. */
+        /**
+         * @description A lookup provider. Read, it is the effective definition. Saved (`POST`, `PUT`), the body is
+         *     its intent (#12): `id`, `name`, `module`, `preset` and only the fields set on it. A field left
+         *     out inherits from the code defaults and the preset; a field sent is set here, even when it
+         *     equals the inherited value, and `null` is a value, not a reset. `GET
+         *     lookup-providers/{id}/resolved` shows what it stores, inherits and runs with.
+         */
         LookupProviderDef: {
             /**
              * Format: uint32
@@ -6312,7 +6602,9 @@ export interface components {
             /** @default  */
             name?: string;
             /**
-             * @description The preset id and parameters the config was built from, if any.
+             * @description The preset the provider inherits from, `{"id", "params"}` (#12): its module config and
+             *     suggested category apply wherever the provider doesn't set its own, as this release builds
+             *     them; null for none.
              * @default null
              */
             preset?: unknown;
@@ -6346,12 +6638,22 @@ export interface components {
              *     }
              */
             scope?: components["schemas"]["LookupScope"];
+            /**
+             * @description HTTP modules (`http_json`): the trust store whose certificates are the only roots for the
+             *     provider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's
+             *     list). Managed: it never inherits from a preset.
+             */
+            trust_store?: string | null;
         };
         /** @description A page of LookupProviderDef items (cursor pagination). */
         LookupProviderDefPage: {
             items: components["schemas"]["LookupProviderDef"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
+        };
+        /** @description A lookup provider as a save would send it: its managed fields (id, name, preset; the path names the module) and its overrides only. */
+        LookupProviderDraft: {
+            [key: string]: unknown;
         };
         /** @description A provider's status on core (core.md §12 Lookup providers: status, queue). */
         LookupProviderStatus: {
@@ -6578,10 +6880,11 @@ export interface components {
         MetricSeries: "queries" | "by_decision.allow" | "by_decision.block" | "by_decision.rewrite" | "by_decision.refused" | "by_decision.servfail" | "rejected" | "refused" | "cache_hits" | "cache_misses" | "stale_served" | "latency_us" | "panics" | "fw_ack_late" | "fw_servfail" | "upstream.queries" | "upstream.hedges" | "upstream.rtt_ms" | "upstream.errors" | "upstream.invalid" | "upstream.scrubbed" | "lookups.calls" | "lookups.call_ms" | "lookups.timeouts" | "lookups.late" | "lookups.errors" | "lookups.rejected" | "lookups.breaker_open" | "lookups.paused" | "lookups.cache_hits" | "lookups.set_hits" | "lookups.cache_misses" | "lookups.evictions" | "lookups.entries" | "lookups.bytes" | "lookups.inflight" | "cold.blocks" | "cold.unchecked" | "cold.page_reads" | "spool.bytes" | "spool.oldest_ts" | "logs.dropped" | "rss" | "bundle_mem" | "mem_available" | "cpu_ms.edge" | "cpu_ms.helper" | "cgroup_mem.unit" | "cgroup_mem.helper_rss" | "disk.data_dir.used" | "disk.data_dir.free" | "disk.ssd_dir.used" | "disk.ssd_dir.free" | "disk.data_dir.size" | "disk.data_dir.reserved" | "disk.ssd_dir.size" | "disk.ssd_dir.reserved" | "host_mem_size" | "host_swap_size" | "host_swap_used" | "host_zram_mem_used" | "host_cpu_busy_ratio" | "host_cpu_count" | "cgroup_mem_limit" | "cgroup_cpu_throttled_ms" | "fw.entries" | "fw.max" | "fw.rejects" | "fw.mon_rejects" | "log_records" | "log_dropped" | "log_answer_missing" | "log_checks" | "queries_by_transport" | "activations_failed" | "fw_repairs" | "tls_refused_unlogged" | "fw_drift" | "convergence_lag_s" | "feed_checks" | "feed_records_added" | "feed_records_deleted" | "feed_records" | "feed_parse_errors" | "feed_held_runs" | "lookup_calls" | "lookup_timeouts" | "lookup_errors" | "lookup_rejected" | "lookup_verdicts" | "lookup_dropped" | "lookup_queue" | "lookup_breaker_open" | "lookup_paused" | "rechecks" | "recheck_blocks" | "lookup_call_ms" | "queue_depth" | "queue_dropped" | "verdict_set_deltas" | "verdict_set_bases" | "verdict_set_records" | "verdict_set_overlay_bytes" | "feed_hits" | "trial_would_block" | "retro_hits" | "wire_mismatch" | "cold_missed_blocks" | "attribution_self_checks" | "evidence_bytes" | "analysis_skipped" | "dnssec_results" | "dnssec_fallback" | "dnssec_answers" | "dnssec_coverage" | "dnssec_dropped" | "crosscheck" | "core_rss" | "core_cpu_ms" | "core_disk_used" | "core_disk_free" | "core_disk_size" | "core_host_mem_size" | "core_host_mem_available" | "core_host_swap_size" | "core_host_swap_used" | "core_host_zram_mem_used" | "core_host_cpu_busy_ratio" | "core_host_cpu_count" | "core_cgroup_mem_limit" | "db_bytes" | "store_bytes" | "core_db_maintenance" | "job_ms";
         MetricsSettings: {
             /**
-             * @description Ranges that may read `GET /metrics`; empty turns the export off.
+             * @description Networks that may read `GET /metrics`; none (the default) turns the export off. Their
+             *     address ranges apply (MAC addresses don't).
              * @default []
              */
-            allow_cidrs?: string[];
+            allow_networks?: components["schemas"]["NetworkRef"][];
         };
         Mode: "replace" | "aggregate" | "drop";
         ModeSpec: {
@@ -6661,6 +6964,39 @@ export interface components {
             /** @description Whether core has seen it active on the edge. */
             state: components["schemas"]["NamedState"];
             target: string;
+        };
+        /**
+         * @description A named set of address ranges and MAC addresses that profiles, edges and settings refer to
+         *     by id. The built-in ones (`everyone`, `private`, `this-machine`) come from code: they are
+         *     listed with `system: true` and can't be edited or deleted.
+         */
+        NetworkDef: {
+            /**
+             * @description Address ranges (CIDR), single addresses and MAC addresses (`aa:bb:cc:dd:ee:ff`): 1 to
+             *     256, each once. A MAC address matches only on an edge that sees the device on its own
+             *     network, and only where a consumer matches devices by MAC (a profile's admitted sources).
+             */
+            entries: string[];
+            /** @description Stable id (`[a-z0-9-_]`); the built-in networks' ids are reserved. */
+            id: string;
+            /** @description How pickers list the network. */
+            name: string;
+            /**
+             * @description Built in (read-only).
+             * @default false
+             */
+            system?: boolean;
+        };
+        /** @description A page of NetworkDef items (cursor pagination). */
+        NetworkDefPage: {
+            items: components["schemas"]["NetworkDef"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor: string | null;
+        };
+        /** @description One entry of a list of networks only, such as an allow list: `{"network": "<id>"}`. */
+        NetworkRef: {
+            /** @description A network's id, built in or the admin's. */
+            network: string;
         };
         /** @description What happens next by itself. */
         Next: {
@@ -7176,13 +7512,16 @@ export interface components {
         /** @description A profile: the edge's fields plus core-only ones. */
         ProfileDef: {
             /**
-             * @description Address ranges, MACs and client names admitted; default everyone.
+             * @description Networks and client entries admitted to this profile; by default everyone
+             *     (`[{"network": "everyone"}]`). A query from elsewhere is refused before any rule is looked
+             *     at. Edges receive the networks' ranges and MAC addresses and the client entries' names.
              * @default [
-             *       "0.0.0.0/0",
-             *       "::/0"
+             *       {
+             *         "network": "everyone"
+             *       }
              *     ]
              */
-            admitted_sources?: string[];
+            admitted_sources?: components["schemas"]["SourceRef"][];
             /**
              * @description Allow bundles, in order (ladder step 2).
              * @default []
@@ -7365,6 +7704,25 @@ export interface components {
             observed: components["schemas"]["Observed"][];
             range: components["schemas"]["RangeUsed"];
         };
+        /** @description One field's provenance. */
+        Provenance: {
+            /**
+             * @description What the field would be without the object's override (layers 1 and 2): the value Reset
+             *     brings back. Left out where nothing is inherited.
+             */
+            inherited?: unknown;
+            /** @description For an override: the layer `inherited` comes from (`default` or `preset`). */
+            inherited_from?: components["schemas"]["Source"] | null;
+            /**
+             * @description Where `inherited` sits, when the override replaced an ancestor of another type (a
+             *     `dns` provider's `servers: {"group": …}` over the preset's server list: the entry for
+             *     `config.servers.group` inherits the list at `config.servers`).
+             */
+            inherited_path?: string | null;
+            /** @description The preset's id, when `source` is `preset`. */
+            preset?: string | null;
+            source: components["schemas"]["Source"];
+        };
         /** @description One provider check. */
         ProviderCheckView: {
             /** @description Why an archive was refused, when `error` reports an archive refusal. */
@@ -7478,6 +7836,12 @@ export interface components {
             protocol?: components["schemas"]["ProxyProtocol"];
             /** @description DNS identity on the HTTPS proxy certificate. Omit to verify the address IP. */
             tls_server_name?: string | null;
+            /**
+             * @description HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own
+             *     certificate; never for a destination inside its tunnel. Omit for the public roots
+             *     (Mozilla's list).
+             */
+            trust_store?: string | null;
         };
         /** @description A page of ProxyDef items (cursor pagination). */
         ProxyDefPage: {
@@ -7996,26 +8360,8 @@ export interface components {
             /** @description The ids resolved by this request (open before it). */
             resolved: number[];
         };
-        Resolver: components["schemas"]["ResolverName"] | components["schemas"]["ResolverUpstream"];
+        Resolver: components["schemas"]["ResolverName"] | components["schemas"]["GroupRef"];
         ResolverName: "system";
-        ResolverUpstream: {
-            /** Format: ip */
-            ip: string;
-            /** @description DoH path, default `/dns-query`. */
-            path?: string | null;
-            /**
-             * Format: uint16
-             * @default 853
-             */
-            port?: number;
-            protocol: components["schemas"]["EncryptedProtocol"];
-            tls_host: string;
-            /**
-             * @description PEM text; null = the Mozilla roots.
-             * @default null
-             */
-            trust_store?: string | null;
-        };
         /**
          * @description How a kind's alerts resolve. Any alert can also be resolved by hand (`POST
          *     alerts/{id}/resolve`); a later raise of the same key reopens it.
@@ -8620,12 +8966,11 @@ export interface components {
             alerts?: components["schemas"]["AlertsSettings"];
             /**
              * @default {
-             *       "block_page_ips": [],
              *       "dedupe_window": "1d",
              *       "enabled": false,
+             *       "group": null,
              *       "max_per_minute": 60,
              *       "negative": true,
-             *       "resolver": null,
              *       "sinkhole": true
              *     }
              */
@@ -8681,9 +9026,10 @@ export interface components {
             lanca?: components["schemas"]["LancaSettings"];
             /**
              * @default {
-             *       "allow_cidrs": [
-             *         "0.0.0.0/0",
-             *         "::/0"
+             *       "allow_networks": [
+             *         {
+             *           "network": "everyone"
+             *         }
              *       ],
              *       "profile_recheck_interval": "30m"
              *     }
@@ -8697,13 +9043,13 @@ export interface components {
             lookups?: components["schemas"]["LookupsSettings"];
             /**
              * @default {
-             *       "allow_cidrs": []
+             *       "allow_networks": []
              *     }
              */
             metrics?: components["schemas"]["MetricsSettings"];
             /**
-             * @description Core's own resolver for feed and provider hostnames: `system`, or an upstream by IP over
-             *     DoT or DoH (README §3).
+             * @description Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or
+             *     `{"group": "<id>"}`, a shared upstream group whose members are all DoT or DoH (README §3).
              * @default system
              */
             resolver?: components["schemas"]["Resolver"];
@@ -8729,9 +9075,10 @@ export interface components {
             /**
              * @default {
              *       "addresses": [],
-             *       "allow_cidrs": [
-             *         "0.0.0.0/0",
-             *         "::/0"
+             *       "allow_networks": [
+             *         {
+             *           "network": "everyone"
+             *         }
              *       ],
              *       "cert_file": null,
              *       "http_port": null,
@@ -8817,8 +9164,11 @@ export interface components {
                 zones?: string[] | null;
             };
             lists?: {
-                /** @description Who may fetch browser lists, the LAN CA root and the extension downloads. */
-                allow_cidrs?: string[] | null;
+                /**
+                 * @description Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their
+                 *     address ranges apply (MAC addresses don't). Default: everyone.
+                 */
+                allow_networks?: components["schemas"]["NetworkRef"][] | null;
                 /** @description A duration such as 30s, 2m, 24h, 7d or 1w */
                 profile_recheck_interval?: components["schemas"]["Duration"] | null;
             };
@@ -8827,8 +9177,11 @@ export interface components {
                 verdict_delta_s?: number | null;
             };
             metrics?: {
-                /** @description Ranges that may read `GET /metrics`; empty turns the export off. */
-                allow_cidrs?: string[] | null;
+                /**
+                 * @description Networks that may read `GET /metrics`; none (the default) turns the export off. Their
+                 *     address ranges apply (MAC addresses don't).
+                 */
+                allow_networks?: components["schemas"]["NetworkRef"][] | null;
             };
             resolver?: components["schemas"]["Resolver"] | null;
             /** @description Retention windows per data class (storage.md §4; default 72 h, feed checks 60 days). */
@@ -8869,8 +9222,11 @@ export interface components {
                  *     for verified HTTPS. This does not change binding or client access.
                  */
                 addresses?: string[] | null;
-                /** @description Who may reach the UI, the UI API and `/healthz`. */
-                allow_cidrs?: string[] | null;
+                /**
+                 * @description Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.
+                 *     Their address ranges apply (MAC addresses don't). Default: everyone.
+                 */
+                allow_networks?: components["schemas"]["NetworkRef"][] | null;
                 /** @description PEM certificate chain for `web.tls = file`. */
                 cert_file?: (string | null) | null;
                 /** @description Optional plain-HTTP port for `/lists/*` and the LAN CA root. */
@@ -9011,6 +9367,17 @@ export interface components {
             /** @description In path order. */
             items: components["schemas"]["SkippedFile"][];
             next_cursor?: string | null;
+        };
+        /** @description Where a field's effective value comes from. */
+        Source: "default" | "preset" | "override" | "managed";
+        /**
+         * @description One entry of a list of networks and client entries, such as a profile's admitted sources:
+         *     `{"network": "<id>"}` or `{"client": "<name>"}`.
+         */
+        SourceRef: {
+            network: string;
+        } | {
+            client: string;
         };
         /** @description A span in which the provider wasn't checking as usual. */
         StateSpan: {
@@ -9338,8 +9705,8 @@ export interface components {
             min_interval?: components["schemas"]["Duration"];
         } | {
             /**
-             * @description `${secret:name}`: an access key id allowed `sqs:ReceiveMessage` and
-             *     `sqs:DeleteMessage` on that queue only.
+             * @description An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue
+             *     only: 16 to 128 letters and digits, or `${secret:name}`.
              */
             access_key_id: string;
             /** @default 1h */
@@ -9383,6 +9750,28 @@ export interface components {
              * @default []
              */
             recent_ids?: string[];
+        };
+        /**
+         * @description A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
+         *     the only roots for whatever names it (an upstream, a feed provider's downloads, a lookup
+         *     provider's HTTPS requests). Trust anchors only: never a key or other secret.
+         */
+        TrustStoreDef: {
+            /** @description Each certificate as parsed: subject, issuer, validity (read-only; ignored on save). */
+            certificates?: components["schemas"]["CertificateSummary"][];
+            id: string;
+            name: string;
+            /**
+             * @description `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,
+             *     at most 64 KiB. The CA flag isn't required.
+             */
+            pem: string;
+        };
+        /** @description A page of TrustStoreDef items (cursor pagination). */
+        TrustStoreDefPage: {
+            items: components["schemas"]["TrustStoreDef"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor: string | null;
         };
         TtlClamp: {
             /**
@@ -9580,7 +9969,20 @@ export interface components {
             /** @default  */
             version?: string;
         };
+        /**
+         * @description One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an
+         *     upstream preset (`preset: {"id", "params"}`, `config::presets`), whose fields apply wherever
+         *     the upstream doesn't set its own, as this release builds them. A group that names a group
+         *     preset owns its members (`owner`): built from their presets, read-only.
+         */
         UpstreamDef: {
+            /**
+             * @description Addresses it answers with when it blocks a name (its block page), at most 16: the
+             *     cross-check treats an answer holding one like a sinkhole answer (core.md §8). Its preset
+             *     says what the service does; empty when it blocks without a block page.
+             * @default []
+             */
+            block_page_ips?: string[];
             /** @default  */
             id?: string;
             /**
@@ -9592,11 +9994,16 @@ export interface components {
             /** @default  */
             name?: string;
             /**
-             * @description Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Core-only:
-             *     keeps the cross-check resolver independent (core.md §8).
+             * @description Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
+             *     cross-check resolver independent (core.md §8); edges log it with the answers it gives.
              * @default null
              */
             operator?: string | null;
+            /**
+             * @description The group that owns it (read-only): a member of a group preset, `<group>--<slot>`.
+             * @default null
+             */
+            owner?: string | null;
             /**
              * @description The DoH path, default `/dns-query`.
              * @default null
@@ -9607,6 +10014,11 @@ export interface components {
              * @default 853
              */
             port?: number;
+            /**
+             * @description The upstream preset it inherits from, `{"id", "params"}`; null for none.
+             * @default null
+             */
+            preset?: unknown;
             /** @default dot */
             protocol?: components["schemas"]["UpstreamProtocol"];
             /**
@@ -9615,7 +10027,8 @@ export interface components {
              */
             tls_host?: string | null;
             /**
-             * @description PEM text; null = the Mozilla roots.
+             * @description DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's
+             *     certificate is checked against; null = the public roots (Mozilla's list).
              * @default null
              */
             trust_store?: string | null;
@@ -9626,17 +10039,38 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
+        /** @description An upstream as a save would send it: its managed fields (id, name, preset) and its overrides only. */
+        UpstreamDraft: {
+            [key: string]: unknown;
+        };
         UpstreamGroupDef: {
+            /**
+             * @description Slots of its preset's members it leaves out (`v6a`, `dot-v6b`, …).
+             * @default []
+             */
+            exclude?: string[];
             /** @default  */
             id?: string;
+            /**
+             * @description The members its preset gives it (read-only), in order.
+             * @default []
+             */
+            members?: string[];
             /** @default  */
             name?: string;
             /** @default true */
             optimistic?: boolean;
+            /**
+             * @description The group preset it inherits from, `{"id", "params"}` (#12, `config::presets`): its
+             *     members (owned upstreams `<group>--<slot>`) and strategy; null for none.
+             * @default null
+             */
+            preset?: unknown;
             /** @default fastest */
             strategy?: components["schemas"]["GroupStrategy"];
             /**
-             * @description Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH).
+             * @description Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH). In the group's JSON:
+             *     every member, its preset's members first; in what it stores: its own upstreams.
              * @default []
              */
             upstreams?: string[];
@@ -9646,6 +10080,17 @@ export interface components {
             items: components["schemas"]["UpstreamGroupDef"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
+        };
+        /** @description An upstream group as a save would send it: its managed fields (id, name, preset), its own upstreams, the slots it excludes and its other overrides only. */
+        UpstreamGroupDraft: {
+            [key: string]: unknown;
+        };
+        /** @description A preset as `GET upstream-presets` and `GET upstream-group-presets` list it. */
+        UpstreamPresetInfo: {
+            id: string;
+            /** @description The JSON schema of its parameters. */
+            params_schema: unknown;
+            title: string;
         };
         /** @enum {string} */
         UpstreamProtocol: "dot" | "doh" | "udp" | "tcp";
@@ -9716,6 +10161,38 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
+        /**
+         * @description `GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (#12, UI need A-11):
+         *     a provider's intent, what it inherits, what it runs with, and where each field comes from.
+         *     Credentials typed into a module config are masked throughout, as in any entity the UI reads.
+         */
+        View: {
+            /** @description The layers, first to last. */
+            chain: components["schemas"]["Layer"][];
+            /** @description The definition it runs with. */
+            effective: unknown;
+            /**
+             * @description What it would run with without its overrides (the code defaults, then its preset): the
+             *     value Reset brings back, field by field.
+             */
+            inherited: unknown;
+            /** @description Why the preset it names isn't applied (no such preset, parameters that don't build), if so. */
+            preset_problem?: string | null;
+            /**
+             * @description Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists
+             *     are leaves. A key's `~` is written `~0` and its `.` `~1` (`config.headers.X~1Api~1Key`).
+             *     Managed fields are left out.
+             */
+            provenance: {
+                [key: string]: components["schemas"]["Provenance"];
+            };
+            /**
+             * @description What the provider stores: its managed fields (`id`, `name`, `module`, `preset`, …) and
+             *     its overrides. A save sends this form: a field it leaves out inherits; a field it holds
+             *     is set here, even when its value equals the inherited one.
+             */
+            stored: unknown;
+        };
         /** @description What waits for a person without being an alert. */
         Waiting: {
             /** @description Core's wall clock is synchronised. */
@@ -9766,13 +10243,15 @@ export interface components {
              */
             addresses?: string[];
             /**
-             * @description Who may reach the UI, the UI API and `/healthz`.
+             * @description Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.
+             *     Their address ranges apply (MAC addresses don't). Default: everyone.
              * @default [
-             *       "0.0.0.0/0",
-             *       "::/0"
+             *       {
+             *         "network": "everyone"
+             *       }
              *     ]
              */
-            allow_cidrs?: string[];
+            allow_networks?: components["schemas"]["NetworkRef"][];
             /**
              * @description PEM certificate chain for `web.tls = file`.
              * @default null
@@ -9994,7 +10473,7 @@ export interface operations {
                  */
                 from?: string;
                 /** @description An alert kind. */
-                kind?: "dnssec_bogus" | "upstream_disagrees" | "category_answered" | "category_blocked" | "broad_allow" | "upstream_invalid_spike" | "edge_key_mismatch" | "feed_rules_dropped" | "feed_redirect_added" | "ui_auth_failures" | "edge_offline" | "edge_update_failed" | "edge_activation_failed" | "recovery_unavailable" | "edge_listener_rejected" | "edge_listener_failed" | "edge_upstream_down" | "edge_spool_evicting" | "edge_memory_low" | "edge_fw_set_full" | "edge_fw_repairs" | "edge_fw_drift" | "edge_helper_unreachable" | "edge_ssd_unavailable" | "edge_cold_unchecked" | "edge_crash_loop" | "edge_panic" | "edge_redirect_missing" | "edge_unifi_conflict" | "edge_fw_layout_unknown" | "edge_fw_catch_all" | "edge_helper_disabled" | "edge_page_file_refetched" | "edge_tls_version_refused" | "edge_firmware_unsupported" | "edge_firmware_check_failed" | "edge_secrets_unavailable" | "edge_oom_killed" | "release_invalid" | "feed_provider_down" | "feed_down" | "feed_stale" | "feed_added" | "feed_provider_trigger_down" | "feed_provider_listing_incomplete" | "feed_limit_reached" | "feed_held" | "feed_rebuilt" | "bundle_build_failed" | "bundle_over_budget" | "bundle_cold_share" | "broad_block" | "allow_override" | "bundle_guardrail" | "safety_finding" | "lookup_provider_down" | "lookup_self_test_failed" | "dnssec_unavailable" | "lanca_listener_other_root" | "attribution_mismatch" | "attribution_unavailable" | "wire_mismatch" | "transition_false_block" | "transition_false_allow" | "core_disk_low" | "alert_evidence_full";
+                kind?: "dnssec_bogus" | "upstream_disagrees" | "category_answered" | "category_blocked" | "broad_allow" | "upstream_invalid_spike" | "edge_key_mismatch" | "feed_rules_dropped" | "feed_redirect_added" | "ui_auth_failures" | "edge_offline" | "edge_update_failed" | "edge_activation_failed" | "recovery_unavailable" | "edge_listener_rejected" | "edge_listener_failed" | "edge_upstream_down" | "edge_spool_evicting" | "edge_memory_low" | "edge_fw_set_full" | "edge_fw_repairs" | "edge_fw_drift" | "edge_helper_unreachable" | "edge_ssd_unavailable" | "edge_cold_unchecked" | "edge_crash_loop" | "edge_panic" | "edge_redirect_missing" | "edge_unifi_conflict" | "edge_fw_layout_unknown" | "edge_fw_catch_all" | "edge_helper_disabled" | "edge_page_file_refetched" | "edge_tls_version_refused" | "edge_firmware_unsupported" | "edge_firmware_check_failed" | "edge_secrets_unavailable" | "edge_oom_killed" | "release_invalid" | "feed_provider_down" | "feed_down" | "feed_stale" | "feed_added" | "feed_provider_trigger_down" | "feed_provider_listing_incomplete" | "feed_limit_reached" | "feed_held" | "feed_rebuilt" | "bundle_build_failed" | "bundle_over_budget" | "bundle_cold_share" | "broad_block" | "allow_override" | "bundle_guardrail" | "safety_finding" | "lookup_provider_down" | "lookup_self_test_failed" | "dnssec_unavailable" | "lanca_listener_other_root" | "trust_store_certificate_expiring" | "trust_store_certificate_expired" | "attribution_mismatch" | "attribution_unavailable" | "wire_mismatch" | "transition_false_block" | "transition_false_allow" | "core_disk_low" | "alert_evidence_full";
                 /** @description Items per page (default 100, 1 to 500; else 400). */
                 limit?: number;
                 /** @description info, warning or critical. */
@@ -14578,6 +15057,44 @@ export interface operations {
             };
         };
     };
+    resolveLookupProviderDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                module: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LookupProviderDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listLookupProviders: {
         parameters: {
             query?: {
@@ -14798,6 +15315,38 @@ export interface operations {
             };
         };
     };
+    getLookupProviderResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     getLookupProviderStatus: {
         parameters: {
             query?: never;
@@ -14904,6 +15453,181 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Chart"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listNetworks: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+                /** @description Items per page (default 100, 1 to 500; else 400). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkDefPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    createNetworks: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NetworkDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getNetworks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkDef"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    putNetworks: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NetworkDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteNetworks: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
                 };
             };
             401: components["responses"]["Unauthenticated"];
@@ -15618,7 +16342,7 @@ export interface operations {
                  * @description The entity kind (`bundle`, `profile`, `lookup_provider`, …; `settings` with id
                  *     `settings`).
                  */
-                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
             };
             header?: never;
             path?: never;
@@ -16197,6 +16921,283 @@ export interface operations {
             };
         };
     };
+    listTrustStores: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+                /** @description Items per page (default 100, 1 to 500; else 400). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustStoreDefPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    createTrustStores: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustStoreDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getTrustStores: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustStoreDef"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    putTrustStores: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustStoreDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteTrustStores: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    resolveUpstreamDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpstreamDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    resolveUpstreamGroupDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpstreamGroupDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listUpstreamGroupPresets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamPresetInfo"][];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listUpstreamGroups: {
         parameters: {
             query?: {
@@ -16372,6 +17373,68 @@ export interface operations {
             };
         };
     };
+    getUpstreamGroupResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listUpstreamPresets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamPresetInfo"][];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listUpstreams: {
         parameters: {
             query?: {
@@ -16533,6 +17596,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getUpstreamResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
                 };
             };
             401: components["responses"]["Unauthenticated"];

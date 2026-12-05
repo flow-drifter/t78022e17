@@ -23,6 +23,8 @@ export function Choice<T extends string>({
   field,
   disabled,
   className,
+  aside,
+  live,
 }: {
   legend: string;
   help?: React.ReactNode;
@@ -32,12 +34,18 @@ export function Choice<T extends string>({
   field: { id: string; error: string | null };
   disabled?: boolean;
   className?: string;
+  /** Beside the legend: where the value comes from, and Reset (#12). */
+  aside?: React.ReactNode;
+  /** A choice with live defaults (#12): whether its value is inherited or set here (`data-live`). */
+  live?: "inherited" | "override";
 }) {
   const helpId = help ? `${field.id}-help` : undefined;
   const errId = field.error ? `${field.id}-error` : undefined;
   return (
-    <fieldset id={field.id} tabIndex={-1} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} disabled={disabled} className={cn("grid min-w-0 max-w-3xl gap-1.5 outline-none", className)} data-slot="choice">
+    <fieldset id={field.id} tabIndex={-1} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} disabled={disabled} className={cn("grid min-w-0 max-w-3xl gap-1.5 outline-none", className)} data-slot="choice" data-live={live}>
       <legend className="mb-1.5 text-body font-medium">{legend}</legend>
+      {/* Out of the legend, so the group's name stays its question. */}
+      {aside && <div className="-mt-1.5">{aside}</div>}
       {help && (
         <p id={helpId} className="text-small text-muted-foreground">
           {help}

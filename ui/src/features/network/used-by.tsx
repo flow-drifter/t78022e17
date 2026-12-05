@@ -14,7 +14,7 @@ function ConsumerLine({ c }: { c: Consumer }) {
     <li className="flex flex-wrap items-baseline gap-x-1.5">
       <span className="text-small text-muted-foreground">{c.kind}</span>
       {c.to ? (
-        <Link to={c.to} params={c.params as never} className="font-medium underline underline-offset-2">
+        <Link to={c.to} params={c.params as never} search={c.search as never} className="font-medium underline underline-offset-2">
           <SafeText>{c.label}</SafeText>
         </Link>
       ) : (

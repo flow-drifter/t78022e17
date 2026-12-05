@@ -96,6 +96,7 @@ fn spec(id: &str, cfg: Value, settings: LookupSettings) -> ProviderSpec {
         config: cfg,
         generation: GEN.into(),
         settings,
+        trust_store: None,
     }
 }
 
@@ -111,7 +112,7 @@ fn fixture_with(
     let clock = ManualClock::new(t0());
     let factory_calls = Arc::new(AtomicU64::new(0));
     let fc = factory_calls.clone();
-    let factory: ConnectionFactory = Arc::new(move |_: &str| {
+    let factory: ConnectionFactory = Arc::new(move |_: &crate::client::ProviderSpec| {
         fc.fetch_add(1, AtomicOrdering::SeqCst);
         Connections::none()
     });
@@ -868,7 +869,11 @@ async fn two_providers_from_one_module() {
         LookupClient::new(
             spec(id, cfg, LookupSettings::default()),
             &BTreeMap::new(),
-            ClientOptions::new(Role::Edge, reg.clone(), Arc::new(|_: &str| Connections::none())),
+            ClientOptions::new(
+                Role::Edge,
+                reg.clone(),
+                Arc::new(|_: &crate::client::ProviderSpec| Connections::none()),
+            ),
         )
     };
     let strict = make("strict", json!({"verdict": "block", "reason": "strict-list"}));
@@ -942,6 +947,42 @@ async fn settings_update_keeps_state_and_connections() {
     assert!(eff.config_changed && !eff.generation_changed);
     assert_eq!(f.factory_calls.load(AtomicOrdering::SeqCst), 2);
     assert_eq!(f.client.metrics().entries, 5);
+}
+
+/// A new trust store gives the provider new connections, built with it (decision record 0220): the
+/// factory sees the store, the cache and breaker stay as for a config change, and the same store
+/// again changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_new_trust_store_replaces_the_connections() {
+    let mut reg = Registry::empty();
+    reg.insert(configurable());
+    let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
+    let s2 = seen.clone();
+    let factory: ConnectionFactory = Arc::new(move |spec: &crate::client::ProviderSpec| {
+        s2.lock().unwrap().push(spec.trust_store.clone());
+        Connections::none()
+    });
+    let opts = ClientOptions::new(Role::Edge, Arc::new(reg), factory);
+    let cfg = json!({"verdict": "clean"});
+    let client = LookupClient::new(
+        spec("p1", cfg.clone(), LookupSettings::default()),
+        &BTreeMap::new(),
+        opts,
+    );
+    let with_store = |pem: Option<&str>| ProviderSpec {
+        trust_store: pem.map(str::to_owned),
+        ..spec("p1", cfg.clone(), LookupSettings::default())
+    };
+    let eff = client.update(with_store(Some("PEM-1")), &BTreeMap::new());
+    assert!(eff.config_changed && !eff.generation_changed);
+    client.update(with_store(Some("PEM-1")), &BTreeMap::new());
+    client.update(with_store(Some("PEM-2")), &BTreeMap::new());
+    client.update(with_store(None), &BTreeMap::new());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [None, Some("PEM-1".into()), Some("PEM-2".into()), None],
+        "one build per store, each with its certificates"
+    );
 }
 
 #[tokio::test]
@@ -1039,7 +1080,7 @@ async fn unknown_module_and_panics_are_other_errors() {
         ClientOptions::new(
             Role::Edge,
             Arc::new(Registry::empty()),
-            Arc::new(|_: &str| Connections::none()),
+            Arc::new(|_: &crate::client::ProviderSpec| Connections::none()),
         ),
     );
     match sync(&c, "x.example").await.result {

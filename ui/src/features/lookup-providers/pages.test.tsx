@@ -11,12 +11,15 @@ import { clearFollows } from "@/features/rollout/follow";
 import { TEST_NOW_RELOADING } from "@/test/contract";
 import { W5, captured } from "@/test/core-w5";
 import { T, entityStore, tab, type Rec } from "@/test/helpers";
+import { lookupCore } from "@/test/lookup-core";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
+import { netCore } from "@/test/net-core";
+import { SYSTEM_GROUP } from "@/test/net-model";
 import { renderApp } from "@/test/render";
 import { formatTime } from "@/lib/format";
 import { bundleUses, lookupProviderUses } from "@/features/lists/delete";
 import { scopeRefusal } from "./settings";
-import { forProvider } from "./data";
+import { forProvider, providerWarnings, type LookupModule } from "./data";
 import { selfTestWords } from "./overview";
 import type { BundleDef, FeedProviderDef, ProfileDef } from "@/api/types";
 
@@ -27,13 +30,27 @@ const STATUS = W5["/lookup-providers/q9/status (after)"] as Rec;
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 const coreError = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
 
-/** Core with the captured provider kept as a list, and the captured profiles. */
-function core(extra: Route[] = []) {
+/** The upstream group the captured q9 names (a `dns` provider's servers are a group: #11, #12): Quad9's, from its preset. */
+const QUAD9_GROUP = { id: "quad9", name: "Quad9", preset: { id: "quad9", params: {} } };
+/** What q9 stores in its module settings: the group, and only that. */
+const GROUP = { config: { servers: { group: "quad9" } } };
+const ROUTER = { id: "router", name: "Router", protocol: "udp", ip: "192.168.1.1", port: 53, tls_host: null, path: null, operator: "lan", trust_store: null };
+const MANY = Array.from({ length: 9 }, (_, i) => ({ id: `many-${i}`, name: `Many ${i}`, protocol: "dot", ip: `9.9.9.${20 + i}`, port: 853, tls_host: "dns.example", path: null, operator: "many", trust_store: null }));
+/** Upstreams and groups kept as intents (test/net-core.ts): the system Cloudflare group, Quad9's, a plain one and one too big for a provider. */
+const net = () =>
+  netCore(
+    [ROUTER, ...MANY],
+    [SYSTEM_GROUP, QUAD9_GROUP, { id: "home", name: "Home router", strategy: "failover", upstreams: ["router"] }, { id: "many", name: "Many", upstreams: MANY.map((u) => u.id) }],
+  );
+
+/** Core with the captured provider kept as its intent (#12: test/lookup-core.ts), the captured profiles, and upstream groups. */
+function core(extra: Route[] = [], intents?: Rec[]) {
   const base = mockApi().fixtures;
-  const providers = entityStore("lookup-providers", [PROVIDER]);
+  const providers = lookupCore(intents);
   const profiles = entityStore("profiles", (base["/profiles"] as { items: Rec[] }).items);
-  const api = mockApi([...extra, ...providers.routes, ...profiles.routes, { method: "GET", path: "/lookup-providers/q9/status", body: STATUS }]);
-  return { ...api, providers, profiles };
+  const groups = net();
+  const api = mockApi([...extra, ...providers.routes, ...profiles.routes, ...groups.routes, { method: "GET", path: "/lookup-providers/q9/status", body: STATUS }]);
+  return { ...api, providers, profiles, net: groups.store };
 }
 /** The provider's own name: the module's connection settings have a field called Name too (the self-test's). */
 const name = (form: HTMLElement) => within(form).getAllByLabelText("Name")[0]!;
@@ -263,6 +280,8 @@ describe("a lookup provider's settings", () => {
     await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.query.get("clear_cached_verdicts")).toBeNull();
+    // What is set here and the managed fields: nothing it inherits (#12).
+    expect(mutations(calls)[0]!.body).toEqual({ id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} }, ...GROUP, before_answer_timeout_ms: 90 });
     expect(providers.get("q9")).toMatchObject({ before_answer_timeout_ms: 90 });
     await waitFor(() => expect(tab(/^Settings/)).not.toHaveTextContent("unsaved"), T);
     await user.click(within(form).getByRole("checkbox", { name: /Clear cached verdicts on save/ }));
@@ -372,7 +391,8 @@ describe("X5: text a control holds that is not in the form's value yet counts as
     expect(name(form)).toHaveValue("Mine");
     await user.click(screen.getByRole("button", { name: "Save mine over it" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    // Mine on top of what core had by then: the other admin's timeout is kept.
+    // Mine on top of what core had by then, as intents: the other admin's timeout stays set there.
+    expect(mutations(calls)[0]!.body).toEqual({ id: "q9", name: "Mine", module: "dns", preset: { id: "quad9", params: {} }, ...GROUP, before_answer_timeout_ms: 200 });
     expect(providers.get("q9")).toMatchObject({ name: "Mine", before_answer_timeout_ms: 200 });
   });
 });
@@ -431,25 +451,102 @@ describe("bundles in a lookup scope, and what names a bundle (unit)", () => {
 describe("a new lookup provider", () => {
   const created = { method: "POST", path: "/lookup-providers", status: 201, body: (c: Call) => ({ id: (c.body as { id: string }).id, entity: c.body, warnings: [] }) };
 
-  it("is created from a name and a module core lists, and takes its id from the name", async () => {
+  /** Chooses an upstream group in the provider's servers picker. */
+  async function chooseGroup(user: ReturnType<typeof userEvent.setup>, form: HTMLElement, group: RegExp) {
+    await user.click(await within(form).findByRole("button", { name: "Upstream group" }, T));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    await waitFor(() => expect(dialog.getByRole("button", { name: group })).toBeEnabled(), T);
+    await user.click(dialog.getByRole("button", { name: group }));
+  }
+
+  it("is created from a name, a module core lists and the upstream group it asks, and takes its id from the name", async () => {
     const user = userEvent.setup();
-    const { calls } = mockApi([created]);
+    const { calls } = mockApi([created, ...net().routes]);
     renderApp("/new/lookup-provider");
     const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
     await user.type(name(form), "Quad9 Threats");
     expect(within(form).getByLabelText("Id")).toHaveValue("quad9-threats");
-    // Core lists its lookup modules (captured from core 826b4d6): the module is picked from them.
+    // Core lists its lookup modules: the module is picked from them.
     await user.click(within(form).getByRole("combobox", { name: "Module" }));
     await user.click(await screen.findByRole("option", { name: "dns" }));
+    // A dns provider asks an upstream group, and only that (#11, #12).
+    await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
+    expect(await screen.findAllByText("Choose the upstream group the provider asks.", undefined, T)).not.toHaveLength(0);
+    expect(mutations(calls)).toHaveLength(0);
+    await chooseGroup(user, form, /^Cloudflare cloudflare/);
     await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
     await waitFor(() => expect(mutations(calls).some((c) => c.path === "/lookup-providers")).toBe(true), T);
-    expect(mutations(calls)[0]!.body).toMatchObject({ id: "quad9-threats", name: "Quad9 Threats", module: "dns" });
+    // Nothing else set here: the module's own defaults and Picket's apply (#12).
+    expect(mutations(calls).find((c) => c.path === "/lookup-providers")!.body).toEqual({ id: "quad9-threats", name: "Quad9 Threats", module: "dns", preset: null, config: { servers: { group: "cloudflare" } } });
   });
 
-  it("builds the connection settings from a preset and saves the preset with it", async () => {
+  it("inherits from a preset: shows what it gives, makes its group from the same service's group preset, and saves only the reference with what is set here (#12)", async () => {
     const user = userEvent.setup();
-    const built = captured("POST /lookup-modules/dns/presets/quad9").body as { config: Rec; category: string | null };
-    const { calls } = mockApi([{ method: "POST", path: "/lookup-modules/dns/presets/quad9", body: built }, created]);
+    const { calls } = mockApi([created, ...net().routes]);
+    renderApp("/new/lookup-provider");
+    const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
+    await user.type(name(form), "Quad9 check");
+    await user.click(within(form).getByRole("combobox", { name: "Module" }));
+    await user.click(await screen.findByRole("option", { name: "dns" }));
+    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
+    await user.click(await screen.findByRole("option", { name: "Quad9" }));
+    // Core says what the draft inherits; what the preset gives shows as the preset's.
+    await waitFor(() => expect(calls.some((c) => c.path === "/lookup-modules/dns/resolve" && (c.body as Rec).preset !== null)).toBe(true), T);
+    expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").at(-1)!.body).toEqual({ preset: { id: "quad9", params: {} } });
+    await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.rules"]')).toHaveTextContent("From preset Quad9"), T);
+    expect(within(form).getByLabelText(/^Category/).closest("[data-slot=field]")).toHaveTextContent("From preset Quad9");
+    // No server list and no transport: the servers are a group.
+    expect(document.getElementById("lcfg-dns-transport")).toBeNull();
+    expect(within(form).queryByRole("group", { name: "Where the questions go" })).toBeNull();
+    // A new group made here starts on Quad9's group preset.
+    await user.click(within(form).getByRole("button", { name: "Upstream group" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T)).getByRole("button", { name: "New upstream group" }));
+    const make = within(within(await screen.findByRole("dialog", { name: "New upstream group" }, T)).getByRole("form", { name: "New upstream group" }));
+    expect(await make.findByRole("radio", { name: "Quad9 (quad9)" }, T)).toBeChecked();
+    await waitFor(() => expect(make.getByLabelText(/^Name/)).toHaveValue("Quad9"), T);
+    await user.clear(make.getByLabelText(/^Name/));
+    await user.type(make.getByLabelText(/^Name/), "Quad9 DoH");
+    await user.click(make.getByRole("radio", { name: "DNS over HTTPS" }));
+    const members = await make.findByRole("list", { name: "Members from the preset" }, T);
+    await waitFor(() => expect(within(members).getAllByRole("listitem")).toHaveLength(4), T);
+    await user.click(make.getByRole("button", { name: "Create and choose" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+    expect(mutations(calls).find((c) => c.path === "/upstream-groups")!.body).toEqual({ id: "quad9-doh", name: "Quad9 DoH", preset: { id: "quad9", params: { transport: "doh" } } });
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveAccessibleDescription(/^Quad9 DoH quad9-doh\s*4 upstreams, encrypted/), T);
+    await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
+    await waitFor(() => expect(mutations(calls).some((c) => c.path === "/lookup-providers")).toBe(true), T);
+    expect(mutations(calls).find((c) => c.path === "/lookup-providers")!.body).toEqual({ id: "quad9-check", name: "Quad9 check", module: "dns", preset: { id: "quad9", params: {} }, config: { servers: { group: "quad9-doh" } } });
+    expect(mutations(calls).some((c) => c.path.startsWith("/lookup-modules/"))).toBe(false);
+  });
+
+  it("keeps a setting set here when the preset changes under it, and says when the preset does not build (#12)", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([created, ...net().routes]);
+    renderApp("/new/lookup-provider");
+    const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
+    await user.type(name(form), "Mine");
+    await user.click(within(form).getByRole("combobox", { name: "Module" }));
+    await user.click(await screen.findByRole("option", { name: "dns" }));
+    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
+    await user.click(await screen.findByRole("option", { name: "Quad9" }));
+    await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.qtype"]')).toHaveTextContent("From preset Quad9"), T);
+    await chooseGroup(user, form, /^Cloudflare cloudflare/);
+    const wait = within(form).getByLabelText(/^Time to wait before answering/);
+    await user.clear(wait);
+    await user.type(wait, "90");
+    // A preset this core does not build: core says why, and the draft keeps its own settings.
+    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
+    await user.click(await screen.findByRole("option", { name: "NextDNS" }));
+    expect(await within(form).findByText(/Core cannot apply this preset/, undefined, T)).toBeInTheDocument();
+    expect(within(form).getByLabelText(/^Time to wait before answering/)).toHaveValue("90");
+    await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
+    await waitFor(() => expect(mutations(calls).some((c) => c.path === "/lookup-providers")).toBe(true), T);
+    expect(mutations(calls).find((c) => c.path === "/lookup-providers")!.body).toEqual({ id: "mine", name: "Mine", module: "dns", preset: { id: "nextdns", params: {} }, before_answer_timeout_ms: 90, config: { servers: { group: "cloudflare" } } });
+  });
+
+  it("puts the module and the preset back on Discard changes, and asks core again without them", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([created, ...net().routes]);
     renderApp("/new/lookup-provider");
     const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
     await user.type(name(form), "Quad9");
@@ -457,12 +554,21 @@ describe("a new lookup provider", () => {
     await user.click(await screen.findByRole("option", { name: "dns" }));
     await user.click(within(form).getByRole("combobox", { name: "Preset" }));
     await user.click(await screen.findByRole("option", { name: "Quad9" }));
-    await user.click(within(form).getByRole("button", { name: "Fill the connection settings from the preset" }));
-    expect(await screen.findByText("The preset filled the connection settings below", undefined, T)).toBeInTheDocument();
-    expect(mutations(calls).find((c) => c.path === "/lookup-modules/dns/presets/quad9")!.body).toEqual({});
-    await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
-    await waitFor(() => expect(mutations(calls).some((c) => c.path === "/lookup-providers")).toBe(true), T);
-    expect(mutations(calls).find((c) => c.path === "/lookup-providers")!.body).toMatchObject({ module: "dns", config: built.config, preset: { id: "quad9", params: {} } });
+    await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.qtype"]')).toHaveTextContent("From preset Quad9"), T);
+    await user.click(screen.getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(within(form).queryByRole("combobox", { name: "Preset" })).toBeNull(), T);
+    expect(within(form).getByRole("combobox", { name: "Module" })).toHaveTextContent("Choose a module");
+    // What it inherits is no longer the preset's either.
+    const category = within(form).getByLabelText(/^Category/).closest("[data-slot=field]") as HTMLElement;
+    await waitFor(() => expect(category).not.toHaveTextContent("From preset Quad9"), T);
+    expect(within(category).getByText("Default")).toBeInTheDocument();
+    // The same module again: no preset is chosen, and nothing is the preset's.
+    await user.click(within(form).getByRole("combobox", { name: "Module" }));
+    await user.click(await screen.findByRole("option", { name: "dns" }));
+    expect(within(form).getByRole("combobox", { name: "Preset" })).toHaveTextContent("No preset");
+    expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").map((c) => c.body)).toContainEqual({ preset: null });
+    // The module's own default (a dns query for A records), as core resolves it.
+    await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.qtype"]')).toHaveTextContent("Default"), T);
   });
 
   it("names what is missing before sending anything", async () => {
@@ -474,5 +580,308 @@ describe("a new lookup provider", () => {
     await waitFor(() => expect(document.querySelector("[data-slot=error-summary]")).not.toBeNull(), T);
     expect(document.querySelector("[data-slot=error-summary]")).toHaveTextContent("Choose the module.");
     expect(mutations(calls)).toHaveLength(0);
+  });
+});
+
+describe("live defaults: a lookup provider stores what is set here (#12)", () => {
+  const STORED = (W5["/lookup-providers/q9/resolved"] as { stored: Rec }).stored;
+  const MANAGED = { id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} }, ...GROUP };
+  const field = (form: HTMLElement, label: RegExp) => within(form).getByLabelText(label).closest("[data-slot=field]") as HTMLElement;
+  const origin = (form: HTMLElement, path: string) => form.querySelector(`[data-slot=origin][data-path="${path}"]`);
+
+  it("says where each setting comes from, sends only what is set here, and Reset brings back what is inherited", async () => {
+    const user = userEvent.setup();
+    const { calls, providers } = core([], [{ ...STORED, cache: { block_ttl_s: 3600 } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    // The category and the connection come from the preset; the rest is Picket's defaults.
+    expect(within(field(form, /^Category/)).getByText("From preset Quad9")).toBeInTheDocument();
+    expect(origin(form, "config.qtype")).toHaveTextContent("From preset Quad9");
+    expect(origin(form, "config.rules")).toHaveTextContent("From preset Quad9");
+    // The servers are the provider's own group: no source to tell, no Reset.
+    expect(origin(form, "config.servers")).toBeNull();
+    expect(within(field(form, /^Time to wait before answering/)).getByText("Default")).toBeInTheDocument();
+    // Inherited values read muted; each section says what is set here at a glance.
+    expect(field(form, /^Time to wait before answering/)).toHaveAttribute("data-live", "inherited");
+    expect(within(form).getByText("1 from preset")).toHaveAttribute("data-slot", "section-tally");
+    // A collapsed section names what is set here in it, with its value.
+    const lifetimes = within(form).getByRole("button", { name: /^Verdict lifetimes and memory/ });
+    expect(lifetimes).toHaveTextContent("Set here: Keep a Block verdict for 3,600 seconds");
+    expect(within(form).getByRole("button", { name: /^Limits/ })).toHaveTextContent("Nothing here is set on this object: everything is inherited.");
+    await user.click(lifetimes);
+    expect(within(field(form, /^Keep a Block verdict for/)).getByText("Set here")).toBeInTheDocument();
+    // Set here, it is marked, and Reset says what it brings back.
+    expect(field(form, /^Keep a Block verdict for/)).toHaveAttribute("data-live", "override");
+    expect(within(field(form, /^Keep a Block verdict for/)).getByRole("button", { name: "Reset Keep a Block verdict for to 86,400 seconds (default)" })).toHaveTextContent("Reset to 86,400 seconds (default)");
+    expect(within(field(form, /^Keep a Clean verdict for/)).getByText("Default")).toBeInTheDocument();
+    // An edit sets that setting here; the save sends it, what was set here already and the managed fields.
+    const wait = within(form).getByLabelText(/^Time to wait before answering/);
+    await user.clear(wait);
+    await user.type(wait, "90");
+    expect(within(field(form, /^Time to wait before answering/)).getByText("Set here")).toBeInTheDocument();
+    await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, before_answer_timeout_ms: 90, cache: { block_ttl_s: 3600 } });
+    await waitFor(() => expect(tab(/^Settings/)).not.toHaveTextContent("unsaved"), T);
+    // Reset puts the inherited value back, and the save leaves the setting out: it inherits again.
+    await user.click(within(form).getByRole("button", { name: /^Reset Keep a Block verdict for/ }));
+    expect(within(form).getByLabelText(/^Keep a Block verdict for/)).toHaveValue("86400");
+    expect(within(field(form, /^Keep a Block verdict for/)).getByText("Default")).toBeInTheDocument();
+    expect(tab(/^Settings/)).toHaveTextContent("unsaved");
+    await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]!.body).toEqual({ ...MANAGED, before_answer_timeout_ms: 90 });
+    expect(providers.get("q9")).not.toHaveProperty("cache");
+  });
+
+  it("sets one module setting here when one is edited, and Reset gives the setting back to the preset", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    // The self-test's name, inside the module's settings: the form hands over all of them, the save sends that one.
+    const testName = within(form).getAllByLabelText("Name")[1]!;
+    expect(testName).toHaveValue("isitblocked.org");
+    await user.clear(testName);
+    await user.type(testName, "blocked.example");
+    expect(origin(form, "config.self_test")).toHaveTextContent(/Set here.*\(name\)/);
+    await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, config: { servers: { group: "quad9" }, self_test: { name: "blocked.example" } } });
+    await waitFor(() => expect(tab(/^Settings/)).not.toHaveTextContent("unsaved"), T);
+    await user.click(within(form).getByRole("button", { name: /^Reset Self test/ }));
+    expect(within(form).getAllByLabelText("Name")[1]).toHaveValue("isitblocked.org");
+    expect(origin(form, "config.self_test")).toHaveTextContent("From preset Quad9");
+    await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]!.body).toEqual(MANAGED);
+  });
+
+  it("turns the preset's self test off with its switch, as a setting of its own with Reset (null over the preset's)", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    const toggle = within(form).getByRole("switch", { name: "Self test" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toHaveAccessibleDescription("On: with the settings below");
+    expect(origin(form, "config.self_test")).toHaveTextContent("From preset Quad9");
+    await user.click(toggle);
+    expect(toggle).toHaveAccessibleDescription("Off");
+    expect(origin(form, "config.self_test")).toHaveTextContent(/Set here/);
+    await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, config: { servers: { group: "quad9" }, self_test: null } });
+    await waitFor(() => expect(tab(/^Settings/)).not.toHaveTextContent("unsaved"), T);
+    await user.click(within(form).getByRole("button", { name: /^Reset Self test/ }));
+    expect(within(form).getByRole("switch", { name: "Self test" })).toBeChecked();
+    expect(origin(form, "config.self_test")).toHaveTextContent("From preset Quad9");
+  });
+
+  it("shows the chain it inherits from, and resets the connection to the preset with a save of its own", async () => {
+    const user = userEvent.setup();
+    const { calls, providers } = core([], [{ ...STORED, category: "privacy", config: { servers: { group: "quad9" }, qtype: "AAAA", self_test: null } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const chain = await screen.findByRole("list", { name: "Where its settings come from" }, T);
+    expect(chain).toHaveTextContent(/Picket's defaults\s*Preset: Quad9 \(quad9\)\s*This provider \(4 set here\)/);
+    expect(within(chain).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/presets?tab=lookup#lookup-dns-quad9");
+    expect(document.querySelector("[data-slot=set-here]")).toHaveTextContent("Set here: Category, Connection: qtype, Connection: self test, Connection: servers group.");
+    const form = screen.getByRole("form", { name: "Edit lookup provider" });
+    // `null` is a value set here: the preset's self-test is off.
+    expect(origin(form, "config.self_test")).toHaveTextContent(/Set here.*The preset Quad9 would be cron 0 \* \* \* \*, expect block, name isitblocked\.org\./);
+    const reset = () => screen.getByRole("button", { name: /Reset the connection to the preset/ });
+    expect(reset()).toBeEnabled();
+    // Not under a draft: it saves the provider itself.
+    await user.clear(name(form));
+    await user.type(name(form), "Draft");
+    expect(reset()).toBeDisabled();
+    expect(screen.getByRole("form", { name: "Edit lookup provider" })).toHaveTextContent("Save or discard your settings changes first: resetting the connection saves this provider too.");
+    await user.click(screen.getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(reset()).toBeEnabled(), T);
+    await user.click(reset());
+    expect(await screen.findByText("The connection follows the preset Quad9 again", undefined, T)).toBeInTheDocument();
+    // The connection goes but for its group, which is the provider's own; the category set here stays set here.
+    expect(mutations(calls).map((c) => [c.method, c.path, c.body])).toEqual([["PUT", "/lookup-providers/q9", { ...MANAGED, category: "privacy" }]]);
+    expect(providers.get("q9")?.config).toEqual({ servers: { group: "quad9" } });
+    await waitFor(() => expect(document.querySelector("[data-slot=set-here]")).toHaveTextContent("Set here: Category, Connection: servers group."), T);
+    expect(reset()).toBeDisabled();
+  });
+
+  it("says why a preset it names is not applied", async () => {
+    core([], [{ ...STORED, preset: { id: "gone", params: {} } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const problem = await screen.findByText("The preset gone is not applied", undefined, T);
+    expect(problem.closest("[data-slot=attention]")).toHaveTextContent("the module has no preset gone");
+  });
+
+  it("asks before saving over intents changed elsewhere, and keeps a setting the other admin reset as reset", async () => {
+    const user = userEvent.setup();
+    const { calls, providers } = core([], [{ ...STORED, limits: { rps: 10 } }]);
+    const { queryClient } = renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    const wait = within(form).getByLabelText(/^Time to wait before answering/);
+    await user.clear(wait);
+    await user.type(wait, "90");
+    // Another admin resets the rate (back to what it inherits) and sets the attempts.
+    providers.elsewhere("q9", (p) => ({ ...MANAGED, cache_generation: p.cache_generation, last_self_test: null, after_answer_max_attempts: 3 }));
+    await act(() => queryClient.invalidateQueries());
+    expect(await screen.findByText("This was changed elsewhere while you were editing.", undefined, T)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, before_answer_timeout_ms: 90, after_answer_max_attempts: 3 });
+  });
+});
+
+describe("live defaults: the preset, null and what a save checks (#12, PR review)", () => {
+  const STORED = (W5["/lookup-providers/q9/resolved"] as { stored: Rec }).stored;
+  const MANAGED = { id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} }, ...GROUP };
+  const origin = (form: HTMLElement, path: string) => form.querySelector(`[data-slot=origin][data-path="${path}"]`);
+  const save = () => screen.getByRole("button", { name: "Save lookup provider" });
+
+  it("takes an explicit null set elsewhere as a change: a save from before it asks first", async () => {
+    const user = userEvent.setup();
+    const { calls, providers } = core([], [{ ...STORED, recheck: { max_per_day: null } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    const wait = within(form).getByLabelText(/^Time to wait before answering/);
+    await user.clear(wait);
+    await user.type(wait, "90");
+    // Another admin resets "no daily cap": it inherits null again, so what it runs with is the same.
+    providers.elsewhere("q9", (p) => {
+      const { recheck: _, ...rest } = p;
+      return rest;
+    });
+    await user.click(save());
+    expect(await screen.findByText("Not saved: this was changed elsewhere after you opened it.", undefined, T)).toBeInTheDocument();
+    expect(mutations(calls)).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    // The reset elsewhere stays: the draft never touched the cap.
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, before_answer_timeout_ms: 90 });
+  });
+
+  it("changes or removes the preset of a saved provider, previewing what changes, and follows what the draft would inherit (#12)", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    expect(origin(form, "config.qtype")).toHaveTextContent("From preset Quad9");
+    // Change preset…: another preset is previewed through core first; one core cannot build is not taken.
+    await user.click(screen.getByRole("button", { name: "Change preset…" }));
+    const change = within(await screen.findByRole("dialog", { name: "Change preset" }, T));
+    await user.click(change.getByRole("radio", { name: "Preset: NextDNS (nextdns)" }));
+    expect(await change.findByText(/Core cannot apply it: the module has no preset nextdns/, undefined, T)).toBeInTheDocument();
+    expect(change.getByRole("button", { name: "Use this preset" })).toBeDisabled();
+    await user.click(change.getByRole("button", { name: "Cancel" }));
+    // Remove preset: what stops being inherited, from core's view of the draft without it.
+    await user.click(screen.getByRole("button", { name: "Remove preset" }));
+    const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
+    const gone = await remove.findByRole("region", { name: "What stops being inherited" }, T);
+    await waitFor(() => expect(gone).toHaveTextContent("Connection: rules: 4 entries → none"), T);
+    expect(gone).toHaveTextContent("Connection: self test:");
+    await user.click(remove.getByRole("button", { name: "Remove preset" }));
+    // Core is asked what the draft inherits without it, and the form follows.
+    await waitFor(() => expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").map((c) => c.body)).toContainEqual({ preset: null }), T);
+    await waitFor(() => expect(origin(form, "config.rules")).toHaveTextContent("Default"), T);
+    expect(document.querySelector("[data-slot=preset-note]")).toHaveTextContent("Without a preset, the settings it gave are no longer inherited");
+    expect(form).toHaveTextContent("It inherits from no preset (Picket's defaults only) from the save on");
+    await user.click(save());
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, preset: null });
+  });
+
+  it("names a preset core cannot apply by its reference, and offers to remove it", async () => {
+    const user = userEvent.setup();
+    const { calls } = core([], [{ ...STORED, preset: { id: "gone", params: {} } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const banner = (await screen.findByText("The preset gone is not applied", undefined, T)).closest("[data-slot=attention]") as HTMLElement;
+    expect(banner).toHaveTextContent("Choose its parameters again, or another preset, with Change preset…, or remove it.");
+    await user.click(screen.getByRole("button", { name: "Remove preset" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T)).getByRole("button", { name: "Remove preset" }));
+    await waitFor(() => expect(banner).toHaveTextContent("Removed in the draft: save to run without a preset."), T);
+    await user.click(save());
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, preset: null });
+  });
+});
+
+describe("a dns provider's servers: an upstream group, and only that (#11, #12)", () => {
+  const PLAIN = "Plain DNS is unencrypted. Every name this provider looks up is sent in clear text, and anyone on the network path can read it or change the answer, letting a blocked name through or blocking any name. Use DoT or DoH unless the resolver offers neither.";
+  const MANAGED = { id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} } };
+  const STORED = (W5["/lookup-providers/q9/resolved"] as { stored: Rec }).stored;
+
+  it("asks for one upstream group, with no server list and no transport, and saves the group by reference", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    // One picker: no choice of where the questions go, no list, no transport, no ${secret:…} words.
+    expect(within(form).queryByRole("group", { name: "Where the questions go" })).toBeNull();
+    expect(document.getElementById("lcfg-dns-transport")).toBeNull();
+    expect(form).not.toHaveTextContent("${secret:");
+    const picker = () => within(form).getByRole("button", { name: "Upstream group" });
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveAccessibleDescription(/^Quad9 quad9\s*4 upstreams, encrypted\s*Preset: Quad9 \(quad9\)/), T);
+    // The chosen group is shown, with Change; never a dropdown.
+    expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveTextContent("Change");
+    expect(within(form).queryByRole("combobox", { name: "Upstream group" })).toBeNull();
+    // The chosen group's preset by title and id, linking to its entry on the Presets page.
+    expect(within(form.querySelector("[data-slot=group-picker]") as HTMLElement).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/presets?tab=groups#group-quad9");
+    await user.click(picker());
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    // Each group by name and id, how many upstreams of which kind, and its preset.
+    await waitFor(() => expect(dialog.getByRole("button", { name: /^Many many 9 upstreams, encrypted · not taken: it has 9 upstreams; at most 8 are taken/ })).toBeDisabled(), T);
+    expect(dialog.getByRole("button", { name: /^Home router home 1 upstream, plain DNS$/ })).toBeEnabled();
+    const cloudflare = dialog.getByRole("button", { name: /^Cloudflare cloudflare 5 upstreams, encrypted/ });
+    expect(within(cloudflare.closest("li") as HTMLElement).getByRole("link", { name: "Preset: Cloudflare (cloudflare)" })).toHaveAttribute("href", "/presets?tab=groups#group-cloudflare");
+    await user.click(cloudflare);
+    expect(within(form).getByRole("list", { name: "Upstreams of Cloudflare" })).toHaveTextContent("Cloudflare DoH 1.1.1.1 · DNS over HTTPS · 1.1.1.1:443");
+    await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, config: { servers: { group: "cloudflare" } } });
+  });
+
+  it("warns with the plain-DNS words when the group is plain, and the provider says it is unencrypted", async () => {
+    core([], [{ ...STORED, config: { servers: { group: "home" } } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    const warning = (await within(form).findByText("This group is plain DNS", undefined, T)).closest("[data-slot=attention]");
+    expect(warning).toHaveTextContent(PLAIN);
+    expect(within(form).getByRole("list", { name: "Upstreams of Home router" })).toHaveTextContent("Router · Plain DNS (UDP) · 192.168.1.1:53");
+    expect(await screen.findByText("Unencrypted", undefined, T)).toBeInTheDocument();
+  });
+
+  it("makes a new group from the NextDNS group preset for a provider from the NextDNS preset, asking for the profile (#12)", async () => {
+    const user = userEvent.setup();
+    const { calls } = core([], [{ ...STORED, preset: { id: "nextdns", params: {} } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    await user.click(await within(form).findByRole("button", { name: "Upstream group" }, T));
+    await user.click(within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T)).getByRole("button", { name: "New upstream group" }));
+    const make = within(within(await screen.findByRole("dialog", { name: "New upstream group" }, T)).getByRole("form", { name: "New upstream group" }));
+    expect(await make.findByRole("radio", { name: "NextDNS (nextdns)" }, T)).toBeChecked();
+    // No members until the profile is typed: core cannot build them without it.
+    await user.click(make.getByRole("button", { name: "Create and choose" }));
+    expect(await make.findByText("NextDNS profile ID is needed.", undefined, T)).toBeInTheDocument();
+    await user.type(make.getByLabelText(/^NextDNS profile ID/), "abc123");
+    await waitFor(() => expect(make.getByLabelText(/^Name/)).toHaveValue("NextDNS abc123"), T);
+    await user.click(make.getByRole("button", { name: "Create and choose" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+    expect(mutations(calls).find((c) => c.path === "/upstream-groups")!.body).toEqual({ id: "nextdns-abc123", name: "NextDNS abc123", preset: { id: "nextdns", params: { profile: "abc123" } } });
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveAccessibleDescription(/^NextDNS abc123 nextdns-abc123\s*4 upstreams, encrypted/), T);
+    await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
+    await waitFor(() => expect(mutations(calls).filter((c) => c.path === "/lookup-providers/q9")).toHaveLength(1), T);
+    expect(mutations(calls).find((c) => c.path === "/lookup-providers/q9")!.body).toEqual({ ...MANAGED, preset: { id: "nextdns", params: {} }, config: { servers: { group: "nextdns-abc123" } } });
+  });
+
+  it("takes a plain group's warning from the module and leaves out a transport that doesn't apply (unit)", () => {
+    const modules = W5["/lookup-modules"] as LookupModule[];
+    const groups = [{ id: "home", upstreams: ["router"] }, { id: "enc", upstreams: ["cloudflare--doh-v4a"] }];
+    const upstreams = [ROUTER, { id: "cloudflare--doh-v4a", protocol: "doh" }] as never[];
+    const p = (config: Rec) => ({ id: "x", module: "dns", config });
+    expect(providerWarnings(p({ transport: "udp", servers: [{ ip: "192.168.1.1" }] }), modules)).toEqual([PLAIN]);
+    expect(providerWarnings(p({ transport: "udp", servers: { group: "enc" } }), modules, { groups, upstreams })).toEqual([]);
+    expect(providerWarnings(p({ servers: { group: "home" } }), modules, { groups, upstreams })).toEqual([PLAIN]);
+    // While the groups are not read, nothing is claimed.
+    expect(providerWarnings(p({ servers: { group: "home" } }), modules)).toEqual([]);
   });
 });

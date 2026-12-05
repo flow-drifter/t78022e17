@@ -757,7 +757,8 @@ async fn stored(state: &SharedState, provider: &str) -> (VecDeque<String>, bool)
         .unwrap_or_default()
 }
 
-/// The credentials, resolved from their `${secret:name}` references.
+/// The credentials: the secret access key resolved from its `${secret:name}` reference, the
+/// access key id as typed or resolved from its reference.
 async fn creds(state: &SharedState, t: &Trigger) -> Result<Credentials, SqsError> {
     let Trigger::Sqs {
         access_key_id,

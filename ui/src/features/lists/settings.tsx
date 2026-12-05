@@ -118,7 +118,15 @@ export function Setting<K extends ListsKind>({ api, spec }: { api: ListsFormApi<
   if (spec.applies && !spec.applies.applies) return null;
   const set = (x: unknown) => api.set(spec.path, x);
   return (
-    <SettingField label={spec.label} help={spec.help} id={f.id} error={f.error} provenance={spec.own ? undefined : api.prov(spec.path, (def) => sayValue(spec, def))} onReset={spec.own ? undefined : () => api.reset(spec.path)}>
+    <SettingField
+      label={spec.label}
+      help={spec.help}
+      id={f.id}
+      error={f.error}
+      provenance={spec.own ? undefined : api.prov(spec.path, (def) => sayValue(spec, def))}
+      onReset={spec.own ? undefined : () => api.reset(spec.path)}
+      live={!!api.inheritance && !spec.own}
+    >
       {(control) => {
         if (c.kind === "text") return <Input {...control} value={(value as string | null) ?? ""} placeholder={c.placeholder} className={cn("max-w-xl", c.mono && "font-mono")} autoComplete="off" onChange={(e) => set(e.target.value)} />;
         if (c.kind === "number") return <NumberText {...control} value={value as number | null} onChange={set} nullable={c.none !== undefined} min={c.min ?? 0} suffix={c.none !== undefined ? `${c.unit}; empty: ${c.none}` : c.unit} />;
@@ -162,6 +170,8 @@ export function SettingsSection<K extends ListsKind>({
       title={title}
       description={description}
       advanced={advanced}
+      inherits={!!api.inheritance}
+      tally={api.tallyIn(live.filter((s) => !s.own).map((s) => s.path))}
       warning={warning}
       errors={api.errorsIn(specs.map((s) => s.path))}
       notes={advanced ? api.notesIn(live.map((s) => ({ path: s.path, label: s.label, say: (v: unknown) => sayValue(s, v) }))) : []}

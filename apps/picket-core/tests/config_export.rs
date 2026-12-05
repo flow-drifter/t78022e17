@@ -363,6 +363,60 @@ async fn an_sqs_provider_is_restored_without_its_keys() {
     );
 }
 
+/// Trust stores export as entities and restore with the references to them; a document whose
+/// store holds a key, or that names a store it lacks, is refused before anything is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
+    let (srv, _) = server().await;
+    let c = core_with(&srv).await;
+    let (_, mut doc) = export(&c).await;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["lan-ca.example".to_string()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let pem = params.self_signed(&key).unwrap().pem();
+    doc["configuration"]["trust_stores"] = json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem}]);
+    doc["configuration"]["upstreams"].as_array_mut().unwrap().push(json!({"id": "lan-dot", "name": "LAN DoT",
+        "protocol": "dot", "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan",
+        "trust_store": "lan-ca"}));
+    doc["configuration"]["feed_providers"] = json!([{"id": "news", "name": "News", "module": "http", "enabled": false,
+        "trust_store": "lan-ca", "config": {"url": "https://lists.example/news.txt"},
+        "files": [{"match": "response", "feed": {"format": "plain"}}]}]);
+    let response = restore(&c, &doc).await;
+    assert_eq!(response.status(), StatusCode::OK, "{}", response.text().await.unwrap());
+    let (_, exported) = export(&c).await;
+    assert_eq!(
+        exported["configuration"]["trust_stores"],
+        json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem}]),
+        "the entity as stored, without the read-only summaries"
+    );
+    let up = exported["configuration"]["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "lan-dot")
+        .unwrap();
+    assert_eq!(up["trust_store"], "lan-ca");
+    assert_eq!(exported["configuration"]["feed_providers"][0]["trust_store"], "lan-ca");
+    let private = key.serialize_pem();
+    for (path, invalid) in [
+        ("/configuration/trust_stores/0/pem", json!(format!("{pem}{private}"))),
+        ("/configuration/feed_providers/0/trust_store", json!("absent")),
+        ("/configuration/trust_stores", json!([])),
+    ] {
+        let mut bad = exported.clone();
+        *bad.pointer_mut(path).unwrap() = invalid;
+        let response = restore(&c, &bad).await;
+        assert!(response.status().is_client_error(), "{path}");
+        let body = response.text().await.unwrap();
+        assert!(!body.contains(private.lines().nth(1).unwrap()), "{path}: the key never comes back");
+    }
+    assert_eq!(
+        export(&c).await.1["configuration"]["trust_stores"],
+        exported["configuration"]["trust_stores"],
+        "nothing was replaced"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
     let (srv, _) = server().await;
@@ -2381,4 +2435,66 @@ async fn legacy_feed_provider_journal_rows_are_masked_in_history_export_and_rest
             "re-export leaked {secret}: {reexported_text}"
         );
     }
+}
+
+/// Decision record 0220, "Networks": the admin's networks travel as entities (the built-in ones
+/// come with the release), the references to them as written, and a document whose references
+/// name nothing, or that redefines a built-in network, is refused before anything is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn networks_roundtrip_and_bad_ones_reject_the_document() {
+    let (srv, _) = server().await;
+    let c = core_with(&srv).await;
+    put_entity(
+        &c,
+        "networks",
+        "home",
+        json!({"id": "home", "name": "Home", "entries": ["192.168.1.0/24", "aa:bb:cc:dd:ee:01"]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "kids",
+        json!({"id": "kids", "name": "Kids", "admitted_sources": [{"network": "home"}, {"network": "private"}]}),
+    )
+    .await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"lists": {"allow_networks": [{"network": "home"}, {"network": "this-machine"}]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let (_, doc) = export(&c).await;
+    let home = json!([{"id": "home", "name": "Home", "entries": ["192.168.1.0/24", "aa:bb:cc:dd:ee:01"], "system": false}]);
+    assert_eq!(doc["configuration"]["networks"], home, "the built-in networks stay out");
+
+    let other = core_with(&srv).await;
+    let r = restore(&other, &doc).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let (_, again) = export(&other).await;
+    assert_eq!(again["configuration"]["networks"], home);
+    let kids = again["configuration"]["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "kids")
+        .unwrap()
+        .clone();
+    assert_eq!(kids["admitted_sources"], json!([{"network": "home"}, {"network": "private"}]));
+    assert_eq!(
+        again["configuration"]["settings"]["lists.allow_networks"],
+        json!([{"network": "home"}, {"network": "this-machine"}])
+    );
+
+    for (path, invalid) in [
+        ("/configuration/networks", json!([])),
+        ("/configuration/networks/0/id", json!("everyone")),
+        ("/configuration/networks/0/entries", json!(["not-an-address"])),
+    ] {
+        let mut bad = doc.clone();
+        *bad.pointer_mut(path).unwrap() = invalid;
+        let r = restore(&other, &bad).await;
+        assert!(r.status().is_client_error(), "{path}: {}", r.status());
+    }
+    assert_eq!(export(&other).await.1["configuration"]["networks"], home, "nothing was replaced");
 }

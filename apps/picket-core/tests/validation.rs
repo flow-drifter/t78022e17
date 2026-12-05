@@ -205,10 +205,14 @@ fn mixed_group_refused() {
         EntityKind::Upstream,
         json!({"id": "dnsmasq", "name": "d", "protocol": "udp", "ip": "127.0.0.1", "port": 53, "operator": "lan"}),
     );
+    c.ok(
+        EntityKind::Upstream,
+        json!({"id": "pub-dot", "name": "p", "protocol": "dot", "ip": "1.1.1.1", "port": 853, "tls_host": "one.one.one.one", "operator": "cloudflare"}),
+    );
     refused(
         c.create(
             EntityKind::UpstreamGroup,
-            json!({"id": "g", "name": "g", "upstreams": ["dnsmasq", "cf-dot-1"]}),
+            json!({"id": "g", "name": "g", "upstreams": ["dnsmasq", "pub-dot"]}),
         ),
         "mixed_group",
     );
@@ -220,7 +224,7 @@ fn mixed_group_refused() {
     refused(
         c.update(
             EntityKind::Upstream,
-            "cf-dot-1",
+            "pub-dot",
             json!({"name": "x", "protocol": "udp", "ip": "1.1.1.1", "port": 53, "operator": "cloudflare"}),
         ),
         "plain_public",
@@ -539,44 +543,62 @@ fn unifi_redirect_rules() {
     );
 }
 
+/// #11: the cross-check names a shared upstream group. Each member is checked against the
+/// upstreams that forward queries (the profiles' groups and their forward zones' groups), in
+/// either order; an upstream that only sits in the registry, the checker's own included, never
+/// conflicts.
 #[test]
-fn crosscheck_resolver_independence_in_either_order() {
+fn crosscheck_group_independence_in_either_order() {
     let mut c = Cfg::new();
-    let resolver = |op: &str, ip: &str, host: &str| json!({"crosscheck": {"enabled": true, "resolver": {"protocol": "dot", "ip": ip, "tls_host": host, "operator": op}}});
+    let up = |id: &str, op: &str, ip: &str, host: &str| {
+        json!({"id": id, "name": id, "protocol": "dot", "ip": ip, "port": 853, "tls_host": host, "operator": op})
+    };
+    let group = |id: &str, members: &[&str]| json!({"id": id, "name": id, "upstreams": members, "strategy": "failover"});
+    let check = |g: &str| json!({"crosscheck": {"enabled": true, "group": g}});
+    refused(c.settings(check("nope")), "unknown_upstream_group");
+    // The default profile forwards through the system `cloudflare` group (1.1.1.1 over DoT).
+    c.ok(EntityKind::Upstream, up("cc-op", "Cloudflare", "9.9.9.10", "dns10.quad9.net"));
+    c.ok(EntityKind::UpstreamGroup, group("g-op", &["cc-op"]));
+    refused(c.settings(check("g-op")), "crosscheck_operator");
+    c.ok(EntityKind::Upstream, up("cc-ip", "quad9", "1.1.1.1", "dns10.quad9.net"));
+    c.ok(EntityKind::UpstreamGroup, group("g-ip", &["cc-ip"]));
+    refused(c.settings(check("g-ip")), "crosscheck_ip");
+    c.ok(EntityKind::Upstream, up("cc-dom", "quad9", "9.9.9.10", "x.cloudflare-dns.com"));
+    c.ok(EntityKind::UpstreamGroup, group("g-dom", &["cc-dom"]));
+    refused(c.settings(check("g-dom")), "crosscheck_domain");
+    refused(c.settings(check("cloudflare")), "crosscheck_forwards");
+    // Plain members and oversized groups can't answer the cross-check.
+    c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
+    c.ok(EntityKind::UpstreamGroup, group("g-lan", &["lan"]));
+    refused(c.settings(check("g-lan")), "group_not_encrypted");
+
+    c.ok(EntityKind::Upstream, up("q9-10", "quad9", "9.9.9.10", "dns10.quad9.net"));
+    c.ok(EntityKind::UpstreamGroup, group("checker", &["q9-10"]));
+    c.settings(check("checker")).unwrap();
+    // Another Quad9 upstream in the registry is fine while nothing forwards through it…
+    c.ok(EntityKind::Upstream, up("q9", "other", "9.9.9.9", "dns.quad9.net"));
+    c.ok(EntityKind::UpstreamGroup, group("fwd", &["q9"]));
+    // …and refused once a profile forwards through it, whichever is saved last.
+    let mut p = json!({"id": "kids", "name": "Kids", "upstream_group": "fwd"});
+    refused(c.create(EntityKind::Profile, p.clone()), "crosscheck_domain");
+    p["upstream_group"] = json!("checker");
+    refused(c.create(EntityKind::Profile, p.clone()), "crosscheck_forwards");
+    // A member added to the checker's group is checked too (1.1.1.1 forwards for the default
+    // profile, as a member of the `cloudflare` group's preset).
     refused(
-        c.settings(resolver("Cloudflare", "9.9.9.10", "dns10.quad9.net")),
-        "crosscheck_operator",
-    );
-    refused(
-        c.settings(resolver("quad9", "1.1.1.1", "dns10.quad9.net")),
+        c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10", "cc-ip"])),
         "crosscheck_ip",
     );
+    // A preset's member is its group's: no other group names it.
     refused(
-        c.settings(resolver("quad9", "9.9.9.10", "x.cloudflare-dns.com")),
-        "crosscheck_domain",
+        c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10", "cloudflare--dot-v4a"])),
+        "owned_member",
     );
-    c.settings(resolver("quad9", "9.9.9.10", "dns10.quad9.net"))
-        .unwrap();
-    // Then an upstream by the same operator, IP or registrable domain is refused.
-    refused(
-        c.create(EntityKind::Upstream, json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.9", "port": 853, "tls_host": "dns.quad9.net", "operator": "other"})),
-        "crosscheck_domain",
-    );
-    refused(
-        c.create(EntityKind::Upstream, json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "149.112.112.112", "port": 853, "tls_host": "dns.example.net", "operator": "QUAD9"})),
-        "crosscheck_operator",
-    );
-    refused(
-        c.create(EntityKind::Upstream, json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.10", "port": 853, "tls_host": "dns.example.net", "operator": "x"})),
-        "crosscheck_ip",
-    );
-    c.ok(EntityKind::Upstream, json!({"id": "g", "name": "g", "protocol": "dot", "ip": "8.8.8.8", "port": 853, "tls_host": "dns.google", "operator": "google"}));
-    // Enabling without a resolver is refused too.
+    // A group the cross-check uses can't be deleted.
+    refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("checker".into())), "unknown_upstream_group");
+    // Enabling without a group is refused too.
     let mut c = Cfg::new();
-    refused(
-        c.settings(json!({"crosscheck": {"enabled": true}})),
-        "bad_setting",
-    );
+    refused(c.settings(json!({"crosscheck": {"enabled": true}})), "bad_setting");
 }
 
 #[test]
@@ -606,17 +628,38 @@ fn references_clients_and_settings() {
         ),
         "duplicate_mac",
     );
-    // admitted_sources may name clients; an unknown name is refused.
-    c.ok(EntityKind::Profile, json!({"id": "adults", "name": "A", "admitted_sources": ["pc", "192.168.1.0/24", "aa:bb:cc:dd:ee:02"]}));
+    // admitted_sources names networks and client entries; a name of nothing is refused.
+    c.ok(
+        EntityKind::Network,
+        json!({"id": "office", "name": "Office", "entries": ["192.168.1.0/24", "AA-BB-CC-DD-EE-02"]}),
+    );
+    c.ok(
+        EntityKind::Profile,
+        json!({"id": "adults", "name": "A", "admitted_sources": [{"client": "pc"}, {"network": "office"}, {"network": "private"}]}),
+    );
     refused(
         c.create(
             EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": ["nobody"]}),
+            json!({"id": "x", "name": "x", "admitted_sources": [{"client": "nobody"}]}),
         ),
-        "bad_source",
+        "unknown_client",
+    );
+    refused(
+        c.create(
+            EntityKind::Profile,
+            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "nowhere"}]}),
+        ),
+        "unknown_network",
+    );
+    refused(
+        c.create(
+            EntityKind::Profile,
+            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "office"}, {"network": "office"}]}),
+        ),
+        "duplicate",
     );
     // Deleting a referenced client or profile is refused.
-    refused(c.apply(EntityKind::Client, Op::Delete("pc".into())), "bad_source");
+    refused(c.apply(EntityKind::Client, Op::Delete("pc".into())), "unknown_client");
     refused(
         c.apply(EntityKind::Profile, Op::Delete("default".into())),
         "unknown_profile",
@@ -842,6 +885,22 @@ fn core_accepts_exactly_what_an_edge_runs() {
 
     fn at_limits() -> Model {
         let mut m = Model::default();
+        // Networks of 256 entries each, as many as the longest list an edge takes needs.
+        let per = picket_core::config::networks::MAX_ENTRIES;
+        assert_eq!(lim::PROFILE_SOURCES, lim::FIREWALL_NETS);
+        let nets: Vec<Value> = (0..lim::PROFILE_SOURCES / per)
+            .map(|n| {
+                let id = format!("n{n:02}");
+                let entries: Vec<String> = (n * per..(n + 1) * per)
+                    .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
+                    .collect();
+                m.networks.insert(
+                    id.clone(),
+                    serde_json::from_value(json!({"id": id, "name": id, "entries": entries})).unwrap(),
+                );
+                json!({"network": id})
+            })
+            .collect();
         let fw: Vec<Value> = (0..lim::FIREWALL_INTERFACES)
             .map(|i| json!({"name": format!("eth{i}"), "mode": "enforce"}))
             .collect();
@@ -854,7 +913,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 "limits": {"client_qps": lim::CLIENT_QPS.end(), "client_inflight": lim::CLIENT_INFLIGHT.end()},
                 "logging": {"spool_after_s": lim::LOG_SPOOL_AFTER_S.end(), "spool_max_mib": lim::LOG_SPOOL_MIB.end(),
                     "batch_max": lim::LOG_BATCH_MAX.end()},
-                "firewall": {"interfaces": fw}}))
+                "firewall": {"interfaces": fw, "always_reachable": nets, "exempt_sources": nets}}))
             .unwrap(),
         );
         for i in 0..lim::LISTENERS {
@@ -916,13 +975,10 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 serde_json::from_value(json!({"id": id, "name": id, "module": "dns", "config": {}})).unwrap(),
             );
         }
-        let allowed: Vec<String> = (0..lim::PROFILE_SOURCES)
-            .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
-            .collect();
         m.profiles.insert(
             "p".into(),
             serde_json::from_value(json!({"id": "p", "name": "p", "upstream_group": "g0",
-                "admitted_sources": allowed, "forward_zones": zones, "lookup_providers": sync,
+                "admitted_sources": nets, "forward_zones": zones, "lookup_providers": sync,
                 "ttl": {"min": 0, "max": lim::TTL_MAX_S},
                 "temporary_allows": {"self_service": true, "max_duration": format!("{}s", lim::BYPASS_MAX_DURATION_S)}}))
             .unwrap(),
@@ -935,6 +991,14 @@ fn core_accepts_exactly_what_an_edge_runs() {
             .unwrap(),
         );
         m
+    }
+    /// One more network, of one address, to name past a bound.
+    fn one_more(m: &mut Model) -> String {
+        m.networks.insert(
+            "n99".into(),
+            serde_json::from_value(json!({"id": "n99", "name": "n99", "entries": ["10.3.0.2/32"]})).unwrap(),
+        );
+        "n99".into()
     }
     /// One more client of its own, the `n`th.
     fn client(n: usize) -> picket_core::config::model::ClientDef {
@@ -960,7 +1024,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     };
 
     type Change = fn(&mut Model);
-    let past: [(&str, Option<&str>, &str, Change); 26] = [
+    let past: [(&str, Option<&str>, &str, Change); 28] = [
         ("edge", None, "too_many_listeners", |m| {
             let mut l = m.listeners["l01"].clone();
             l.id = "l99".into();
@@ -988,7 +1052,19 @@ fn core_accepts_exactly_what_an_edge_runs() {
             m.clients[0].source_ips.push("10.3.0.1/32".into());
         }),
         ("profile", Some("admitted_sources"), "too_many", |m| {
-            m.profiles.get_mut("p").unwrap().edge.admitted_sources.push("10.3.0.2/32".into());
+            let n = one_more(m);
+            let p = m.profiles.get_mut("p").unwrap();
+            p.admitted_sources.push(picket_core::config::model::SourceRef::Network(n));
+        }),
+        ("edge", Some("firewall.always_reachable"), "too_many", |m| {
+            let n = one_more(m);
+            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
+            fw.always_reachable.push(picket_core::config::model::NetworkRef::new(n));
+        }),
+        ("edge", Some("firewall.exempt_sources"), "too_many", |m| {
+            let n = one_more(m);
+            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
+            fw.exempt_sources.push(picket_core::config::model::NetworkRef::new(n));
         }),
         ("profile", Some("ttl"), "range", |m| m.profiles.get_mut("p").unwrap().edge.ttl.max += 1),
         ("profile", Some("forward_zones"), "too_many", |m| {
@@ -1172,16 +1248,47 @@ fn a_certificate() -> String {
 fn trust_stores_must_hold_certificates() {
     let mut c = Cfg::new();
     let garbage = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
+    let store = |pem: &str| json!({"id": "ca", "name": "CA", "pem": pem});
+    refused(c.create(EntityKind::TrustStore, store(garbage)), "bad_trust_store");
+    refused(c.create(EntityKind::TrustStore, store("")), "bad_trust_store");
     let up = |ts: &str| {
         json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.9", "port": 853,
                "tls_host": "dns.quad9.net", "operator": "quad9", "trust_store": ts})
     };
-    refused(c.create(EntityKind::Upstream, up(garbage)), "bad_trust_store");
-    c.ok(EntityKind::Upstream, up(&a_certificate()));
-    // The resolver's trust store too.
-    let resolver = |ts: &str| json!({"resolver": {"protocol": "dot", "ip": "9.9.9.9", "port": 853, "tls_host": "dns.quad9.net", "trust_store": ts}});
-    refused(c.settings(resolver(garbage)), "bad_setting");
-    c.settings(resolver(&a_certificate())).unwrap();
+    // An upstream names a store that exists; a plain one names none.
+    refused(c.create(EntityKind::Upstream, up("ca")), "unknown_trust_store");
+    c.ok(EntityKind::TrustStore, store(&a_certificate()));
+    c.ok(EntityKind::Upstream, up("ca"));
+    refused(
+        c.create(
+            EntityKind::Upstream,
+            json!({"id": "lan9", "name": "lan", "protocol": "udp", "ip": "192.168.1.9", "port": 53,
+                   "operator": "lan", "trust_store": "ca"}),
+        ),
+        "trust_store_plain",
+    );
+    // A store's certificates can't become garbage while it is named, and it can't be deleted.
+    refused(c.update(EntityKind::TrustStore, "ca", store(garbage)), "bad_trust_store");
+    match c.apply(EntityKind::TrustStore, Op::Delete("ca".into())) {
+        Err(CoreError::Conflict(m)) => assert!(m.contains("upstream \"q9\""), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    // Core's resolver names a shared group (#11): it exists and its members are DoT or DoH;
+    // their trust stores are the upstreams' own.
+    refused(c.settings(json!({"resolver": {"group": "nope"}})), "unknown_upstream_group");
+    c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
+    c.ok(EntityKind::UpstreamGroup, json!({"id": "plain", "name": "plain", "upstreams": ["lan"]}));
+    refused(c.settings(json!({"resolver": {"group": "plain"}})), "group_not_encrypted");
+    c.ok(EntityKind::UpstreamGroup, json!({"id": "q9", "name": "q9", "upstreams": ["q9"]}));
+    c.settings(json!({"resolver": {"group": "q9"}})).unwrap();
+    // The inline endpoint form is gone.
+    assert!(c.settings(json!({"resolver": {"protocol": "dot", "ip": "9.9.9.9", "tls_host": "dns.quad9.net"}})).is_err());
+    // A plain member can't join it afterwards, and it can't be deleted while named.
+    refused(
+        c.update(EntityKind::UpstreamGroup, "q9", json!({"id": "q9", "name": "q9", "upstreams": ["lan"]})),
+        "group_not_encrypted",
+    );
+    refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("q9".into())), "unknown_upstream_group");
 }
 
 #[test]
@@ -1656,7 +1763,8 @@ fn feed_provider_rules() {
         "{:?}",
         out.warnings
     );
-    // sqs: the queue URL's form, its keys as secrets, one provider per queue.
+    // sqs: the queue URL's form, its secret key as a secret (its key id typed or a secret), one
+    // provider per queue.
     let sqs = |id: &str, url: &str, key: &str| {
         let mut p = fp(id, "http", json!({"url": "https://sqs-lists.example/l.txt"}));
         p["trigger"] = json!({"kind": "sqs", "queue_url": url, "access_key_id": key, "secret_access_key": "${secret:aws_key}"});
@@ -1679,10 +1787,40 @@ fn feed_provider_rules() {
             sqs(
                 "q1",
                 "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
-                "AKIDLITERAL",
+                "AKID LITERAL",
             ),
         ),
+        "bad_access_key_id",
+    );
+    refused(
+        c.create(
+            EntityKind::FeedProvider,
+            sqs(
+                "q1",
+                "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
+                "Bearer ${secret:aws_id}",
+            ),
+        ),
+        "bad_access_key_id",
+    );
+    let mut literal_key = sqs(
+        "q1",
+        "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
+        "AKIAIOSFODNN7EXAMPLE",
+    );
+    literal_key["trigger"]["secret_access_key"] = json!("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+    refused(
+        c.create(EntityKind::FeedProvider, literal_key),
         "secret_required",
+    );
+    // A typed access key id is taken.
+    c.ok(
+        EntityKind::FeedProvider,
+        sqs(
+            "q0",
+            "https://sqs.eu-west-1.amazonaws.com/123456789012/typed",
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
     );
     c.ok(
         EntityKind::FeedProvider,
@@ -2024,7 +2162,7 @@ fn stored_literal_credentials_are_masked_and_never_saved_again() {
         .unwrap();
     c.conn
         .execute(
-            "UPDATE lookup_providers SET config_json = ?1 WHERE id = 'lp'",
+            "UPDATE lookup_providers SET config_json = ?1, intent_json = json_set(intent_json, '$.config', json(?1)) WHERE id = 'lp'",
             [leaked_lp.to_string()],
         )
         .unwrap();
@@ -2100,8 +2238,11 @@ fn lookup_provider_configs_follow_their_module_schema() {
     // A dns provider's config is checked too.
     let mut d = provider("dq");
     d["module"] = json!("dns");
-    d["config"] = json!({"servers": []});
-    refused(c.create(EntityKind::LookupProvider, d), "bad_config");
+    d["config"] = json!({"servers": {"group": "cloudflare"}, "rules": "nope"});
+    refused(c.create(EntityKind::LookupProvider, d.clone()), "bad_config");
+    // Its servers are a group, never a list of its own (#11).
+    d["config"] = json!({"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]});
+    refused(c.create(EntityKind::LookupProvider, d), "servers_group_only");
     let mut u = provider("um");
     u["module"] = json!("nope");
     refused(c.create(EntityKind::LookupProvider, u), "unknown_module");

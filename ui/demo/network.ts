@@ -3,9 +3,10 @@
 // offline edge), a key waiting for approval, edge conditions and history, and a LAN CA whose
 // zones can be changed. It wraps the rest of the demo's API (`inner`): what it does not answer
 // itself it passes on, and it adds what the edges report to the edge reads.
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
+import { NetStore, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
 
 interface Answer {
   status: number;
@@ -36,7 +37,54 @@ interface Network {
   webNames: string[];
   /** Requests an admin made of an edge (Update, Flush), by edge: the demo's edges never confirm them. */
   requests: Record<string, Rec[]>;
+  /** Upstreams and groups as core keeps them (#12): intents, read back resolved, with each group's members built from its preset. */
+  net: NetStore;
+  /** Trust stores (#11): the certificates each holds, as core reads them. */
+  trustStores: Rec[];
 }
+
+/**
+ * The demo's upstreams and groups, as intents (decision record 0220): the system Cloudflare group;
+ * Quad9 from its preset over DoT with its IPv6 members left out and an upstream of the admin's own
+ * (Quad9's ECS resolver, from the Quad9 preset with its address and TLS name set here), which the
+ * q9 lookup provider asks; and the home router as a plain group of its own.
+ */
+function demoNet(): NetStore {
+  return new NetStore(
+    [
+      { id: "quad9-ecs", name: "Quad9 with ECS", preset: { id: "quad9", params: {} }, ip: "9.9.9.11", tls_host: "dns11.quad9.net" },
+      { id: "router", name: "Home router", protocol: "udp", ip: "192.168.1.1", port: 53, operator: "lan" },
+    ],
+    [SYSTEM_GROUP, { id: "quad9", name: "Quad9", preset: { id: "quad9", params: {} }, exclude: ["v6a", "v6b"], upstreams: ["quad9-ecs"] }, { id: "lan", name: "Home router", upstreams: ["router"], strategy: "failover" }],
+  );
+}
+
+/** Two self-signed home CAs, made once with openssl (their keys thrown away): the demo's trust store. */
+const HOME_CA_PEM = `-----BEGIN CERTIFICATE-----
+MIIBszCCAVmgAwIBAgIUEOFsqTXVet8TrIAxRUzIE69EPEgwCgYIKoZIzj0EAwIw
+LjEaMBgGA1UECgwRRXhhbXBsZSBob3VzZWhvbGQxEDAOBgNVBAMMB0hvbWUgQ0Ew
+IBcNMjYxMjA1MDY1NDMxWhgPMjEyNjExMTEwNjU0MzFaMC4xGjAYBgNVBAoMEUV4
+YW1wbGUgaG91c2Vob2xkMRAwDgYDVQQDDAdIb21lIENBMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEgmraVy1Jo6ALSBG95lxHbMolVwETGtJObhWCzgAPIwyp1tU5
+uhTMSFNkJtjyRNa3gixeu+BsoQFpbWjSQnVqhKNTMFEwHQYDVR0OBBYEFE8ipdNm
+yg7o92y+tLs/88l/rJewMB8GA1UdIwQYMBaAFE8ipdNmyg7o92y+tLs/88l/rJew
+MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAJptwSqSIVxdP7Bu
+zrynpVhQIItQXsYPkJWsJcs57CmoAiAUTVbRXded3sBGD0INN9lIxqDPKON7QVzk
+WWoCB0mZXA==
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBvjCCAWOgAwIBAgIUQQs5lYFCFJMsOj38oqa7yo93pyUwCgYIKoZIzj0EAwIw
+MzEaMBgGA1UECgwRRXhhbXBsZSBob3VzZWhvbGQxFTATBgNVBAMMDEhvbWUgQ0Eg
+MjAyNzAgFw0yNjEyMDUwNjU0MzFaGA8yMTI2MTExMTA2NTQzMVowMzEaMBgGA1UE
+CgwRRXhhbXBsZSBob3VzZWhvbGQxFTATBgNVBAMMDEhvbWUgQ0EgMjAyNzBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABAYxueGhHIZFatdFV/ovWuMQ4OrhEgt2o8IM
+xovrMys2SQNCSOIeSl23IIZnfEO1rwOb2xPG984lbfojAos/mrejUzBRMB0GA1Ud
+DgQWBBR6qC9Y/n4ij/dq3yEs7wzN/xeWMzAfBgNVHSMEGDAWgBR6qC9Y/n4ij/dq
+3yEs7wzN/xeWMzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQC/
+C2XWIJ4nuTZOw5dPe1/pNlJBboDO7gz/Ntty+/733QIhAMeWEPi+bpe78IVsFED8
+S78VhpPZmatLtkzIs3Tb1D18
+-----END CERTIFICATE-----
+`;
 
 const states = new WeakMap<DemoState, Network>();
 
@@ -82,9 +130,71 @@ function network(s: DemoState): Network {
     replaced: null,
     webNames: ["picket.home.arpa"],
     requests: {},
+    net: demoNet(),
+    trustStores: [
+      // Its summary is read from the PEM, as a save reads it.
+      { id: "home-ca", name: "Home CA", pem: HOME_CA_PEM, ...certificatesOf(HOME_CA_PEM) },
+    ],
   };
   states.set(s, n);
   return n;
+}
+
+/** Core's refusal of a line outside a certificate block: null for a blank line or the start of a CERTIFICATE block. */
+function outsideRefusal(line: string): string | null {
+  if (line === "") return null;
+  const label = /^-----BEGIN (.*)-----$/.exec(line)?.[1];
+  if (label === "CERTIFICATE") return null;
+  return label ? `a ${label} block; a trust store holds CERTIFICATE blocks only (never a key)` : "text outside a certificate block";
+}
+
+const certificateBlock = (lines: string[]) => `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n-----END CERTIFICATE-----\n`;
+
+/** The CERTIFICATE blocks of PEM text, as core splits them; core's refusal for anything else. */
+function pemBlocks(pem: string): { blocks: string[] } | { refusal: string } {
+  const blocks: string[] = [];
+  let open: string[] | null = null;
+  for (const raw of pem.split("\n")) {
+    const line = raw.trim();
+    if (open !== null) {
+      if (line === "-----END CERTIFICATE-----") {
+        blocks.push(certificateBlock(open));
+        open = null;
+      } else open.push(line);
+      continue;
+    }
+    const refusal = outsideRefusal(line);
+    if (refusal) return { refusal };
+    if (line !== "") open = [];
+  }
+  if (open !== null || blocks.length === 0) return { refusal: "no complete certificate" };
+  return { blocks };
+}
+
+/**
+ * A trust store's certificates as core reads them (config/trust.rs): CERTIFICATE blocks only,
+ * each one X.509; null with core's refusal otherwise. The demo parses with Node's own reader.
+ */
+function readCertificates(pem: string): { certificates: Rec[] } | { refusal: string } {
+  const read = pemBlocks(pem);
+  if ("refusal" in read) return read;
+  try {
+    return {
+      certificates: read.blocks.map((b) => {
+        const c = new X509Certificate(b);
+        return { subject: c.subject.replace(/\n/g, ", "), issuer: c.issuer.replace(/\n/g, ", "), not_before: new Date(c.validFrom).toISOString(), not_after: new Date(c.validTo).toISOString(), ca: c.ca };
+      }),
+    };
+  } catch {
+    return { refusal: "a block that isn't an X.509 certificate" };
+  }
+}
+
+/** The summaries of the demo's own PEM, which always reads. */
+function certificatesOf(pem: string): { certificates: Rec[] } {
+  const read = readCertificates(pem);
+  if ("refusal" in read) throw new Error(read.refusal);
+  return read;
 }
 
 const underZones = (name: string, zones: string[]) => zones.some((z) => name === z || name.endsWith(`.${z}`));
@@ -340,8 +450,20 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
         return l ? ok(l) : refuse(404, "not_found", "no such listener");
       }
       if (path === "/edges/pending") return ok(page(n.pending));
-      // One upstream, group or forward zone: from the captured collection (core's fixtures hold the lists).
-      if ((seg[0] === "upstreams" || seg[0] === "upstream-groups" || seg[0] === "forward-zones") && seg.length === 2) {
+      // Upstreams and groups with live defaults (#12): the store's, resolved as core resolves them.
+      if (path === "/upstreams") return ok(page(n.net.allUpstreams()));
+      if (path === "/upstream-groups") return ok(page(n.net.allGroups()));
+      if (seg[0] === "upstreams" && seg.length === 2) return n.net.upstream(seg[1]) ? ok(n.net.upstream(seg[1])) : refuse(404, "not_found", "no such upstream");
+      if (seg[0] === "upstream-groups" && seg.length === 2) return n.net.group(seg[1]) ? ok(n.net.group(seg[1])) : refuse(404, "not_found", "no such upstream group");
+      if (seg[0] === "upstreams" && seg[2] === "resolved") return n.net.upstreamView(seg[1]) ? ok(n.net.upstreamView(seg[1])) : refuse(404, "not_found", "no such upstream");
+      if (seg[0] === "upstream-groups" && seg[2] === "resolved") return n.net.groupView(seg[1]) ? ok(n.net.groupView(seg[1])) : refuse(404, "not_found", "no such upstream group");
+      if (path === "/trust-stores") return ok(page(n.trustStores));
+      if (seg[0] === "trust-stores" && seg.length === 2) {
+        const t = n.trustStores.find((x) => x.id === seg[1]);
+        return t ? ok(t) : refuse(404, "not_found", "no such trust store");
+      }
+      // One forward zone: from the captured collection (core's fixtures hold the list).
+      if (seg[0] === "forward-zones" && seg.length === 2) {
         const all = (s.fixtures[`/${seg[0]}`] as { items: { id?: string }[] } | undefined)?.items ?? [];
         const one = all.find((x) => x.id === seg[1]);
         return one ? ok(one) : refuse(404, "not_found", `no such ${seg[0].replace(/s$/, "").replace("-", " ")}`);
@@ -358,6 +480,37 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (path === "/identity") return ok({ ...(a.body as Rec), lanca_fingerprint: n.root.fingerprint, lanca_zones: n.root.zones });
       if (path === "/metrics" && q.get("edge")) return ok(edgeMetrics(a.body as Parameters<typeof edgeMetrics>[0]));
       return a;
+    }
+
+    // A draft upstream's or group's view (#12): its overrides applied over its preset, as core does.
+    if (method === "POST" && path === "/upstream-drafts/resolve") return ok(viewOf("upstream", body));
+    if (method === "POST" && path === "/upstream-group-drafts/resolve") return ok(viewOf("group", body));
+
+    // Trust stores: created, edited and deleted as core does, refused where core refuses.
+    if (seg[0] === "trust-stores") {
+      const def = (body ?? {}) as Rec;
+      // Upstreams from the store (their effective trust store); providers from the captured collections.
+      const users = (id: string) => [
+        ...n.net.allUpstreams().filter((x) => x.trust_store === id),
+        ...["/feed-providers", "/lookup-providers"].flatMap((p) => ((s.fixtures[p] as { items?: Rec[] } | undefined)?.items ?? []).filter((x) => x.trust_store === id)),
+      ];
+      if (method === "DELETE" && seg.length === 2) {
+        const i = n.trustStores.findIndex((x) => x.id === seg[1]);
+        if (i < 0) return refuse(404, "not_found", "no such trust store");
+        if (users(seg[1]).length > 0) return refuse(409, "conflict", `trust store "${seg[1]}" is used: choose another trust store there first`);
+        n.trustStores.splice(i, 1);
+        return ok({ id: seg[1], entity: null, warnings: [] });
+      }
+      if ((method === "POST" && seg.length === 1) || (method === "PUT" && seg.length === 2)) {
+        const id = seg[1] ?? String(def.id ?? "");
+        if (method === "POST" && n.trustStores.some((x) => x.id === id)) return refuse(409, "conflict", `trust store "${id}" already exists`);
+        if (method === "PUT" && !n.trustStores.some((x) => x.id === id)) return refuse(404, "not_found", "no such trust store");
+        const read = readCertificates(String(def.pem ?? ""));
+        if ("refusal" in read) return refuse(422, "validation", "the change was refused", [{ severity: "error", entity: "trust_store", id, field: "pem", code: "bad_trust_store", message: read.refusal }]);
+        const saved = { id, name: String(def.name ?? id), pem: String(def.pem), certificates: read.certificates };
+        n.trustStores = [...n.trustStores.filter((x) => x.id !== id), saved].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        return { status: method === "POST" ? 201 : 200, body: { id, entity: saved, warnings: [] } };
+      }
     }
 
     // A zones change: a new root, as core makes one, refused as core refuses.

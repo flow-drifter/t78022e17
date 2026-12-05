@@ -2,7 +2,7 @@
 // review the UI without a core: three edges (one offline), profiles and clients, devices, a day of
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
-import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
+import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, NetworkRef, ProfileDef, SeenDevice } from "../src/api/types";
 
 /** What core's captured answers give (src/test/fixtures/core.json): the demo starts from them. */
 export type Fixtures = Record<string, unknown>;
@@ -35,6 +35,8 @@ export interface DemoState {
   fixtures: Fixtures;
   edges: DemoEdge[];
   profiles: ProfileDef[];
+  /** The household's own networks; the built-in ones are core's (demo/networks.ts). */
+  networks: NetworkDef[];
   clients: ClientDef[];
   bundles: DemoBundle[];
   feeds: FeedDef[];
@@ -106,9 +108,9 @@ function edge(template: EdgeView, id: string, name: string, platform: "unifi" | 
 }
 
 /** What an edge's own settings cover, by interface name: the destination firewall and, on UniFi, the port-53 redirect. */
-function covers(fw: [string, "enforce" | "monitor" | "off"][], redirect: string[] | null): Partial<EdgeView> {
+function covers(fw: [string, "enforce" | "monitor" | "off"][], redirect: string[] | null, reach: NetworkRef[] = [], exempt: NetworkRef[] = []): Partial<EdgeView> {
   return {
-    firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: fw.map(([name, mode]) => ({ name, mode })) },
+    firewall: { ack_wait_ms: 20, always_reachable: reach, exempt_sources: exempt, interfaces: fw.map(([name, mode]) => ({ name, mode })) },
     unifi: { redirect: redirect ? { interfaces: redirect, ipv6: true } : null },
   } as Partial<EdgeView>;
 }
@@ -130,7 +132,8 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
 
   const edges = [
     // Home's firewall covers a network it no longer reports (br40).
-    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, covers([["br0", "enforce"], ["br20", "monitor"], ["br40", "monitor"]], ["br0", "br20"])),
+    // Its firewall lets everyone reach the NAS and printers, and doesn't check the IoT devices.
+    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, covers([["br0", "enforce"], ["br20", "monitor"], ["br40", "monitor"]], ["br0", "br20"], [{ network: "nas-printers" }], [{ network: "iot" }])),
     edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, covers([["eth0", "monitor"]], null)),
     edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, covers([["br0", "enforce"]], ["br0"])),
   ];
@@ -145,7 +148,16 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       trial_bundles: [],
       temporary_allows: { ...(profileT.temporary_allows ?? {}), self_service: true } as ProfileDef["temporary_allows"],
     }),
-    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems" }),
+    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems", admitted_sources: [{ network: "guest-wifi" }] }),
+  ];
+
+  const net = (id: string, name: string, entries: string[]): NetworkDef => ({ id, name, entries, system: false });
+  const networks = [
+    net("home-lan", "Home LAN", ["192.168.1.0/24", "fd00:1::/64"]),
+    net("guest-wifi", "Guest Wi-Fi", ["192.168.50.0/24"]),
+    net("iot", "IoT devices", ["192.168.40.0/24", "a4:83:e7:01:02:03", "d2:5f:11:aa:bb:cc", "3c:22:fb:99:88:77"]),
+    net("monitoring", "Monitoring hosts", ["192.168.1.20", "192.168.1.21"]),
+    net("nas-printers", "NAS and printers", ["192.168.1.5", "192.168.1.10"]),
   ];
 
   const clients: ClientDef[] = [
@@ -252,7 +264,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       tc: false,
       answer_missing: false,
       do: false,
-      upstream: decision === "allow" ? { cached: rand() < 0.4, group: "cloudflare", ms: Math.floor(rand() * 40), stale: false, upstream: "cloudflare-dot" } : null,
+      upstream: decision === "allow" ? { cached: rand() < 0.4, group: "cloudflare", ms: Math.floor(rand() * 40), stale: false, upstream: "cloudflare--dot-v4a" } : null,
       us: { filter: 4 + Math.floor(rand() * 20), total: 30 + Math.floor(rand() * 400) },
       cold_unchecked: [],
       wire_check: "ok",
@@ -308,5 +320,5 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  return { startedAt: now, fixtures, edges, profiles, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1 };
+  return { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1 };
 }

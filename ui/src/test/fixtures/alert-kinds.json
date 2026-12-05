@@ -1507,6 +1507,56 @@
   "keeps_evidence": false
  },
  {
+  "kind": "trust_store_certificate_expiring",
+  "title": "Trust store certificate expires soon",
+  "description": "A certificate in a trust store that an upstream, a provider or an HTTPS proxy uses expires within 30 days. A trust anchor's own dates aren't checked, so servers it vouches for stay accepted while their certificates are valid; replace it before it expires. The alert names the store, the certificate and what uses the store.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Checked when core starts, after each configuration change and daily; a certificate's expiry date is its own delay."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the certificate leaves the store (replaced), the store is deleted or nothing uses it any more, or the certificate has expired (trust_store_certificate_expired follows)."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "trust_store_certificate_expired",
+  "title": "Trust store certificate expired",
+  "description": "A certificate in a trust store that an upstream, a provider or an HTTPS proxy uses has expired. A trust anchor's own dates aren't checked, so servers it vouches for are still accepted while their certificates are valid: replace it, as an expired authority is no longer maintained. The alert names the store, the certificate and what uses the store.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Checked when core starts, after each configuration change and daily."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the certificate leaves the store (replaced), or the store is deleted or nothing uses it any more."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "attribution_mismatch",
   "title": "Block attribution mismatch",
   "description": "Core attributed a block to other rules than the edge reported.",

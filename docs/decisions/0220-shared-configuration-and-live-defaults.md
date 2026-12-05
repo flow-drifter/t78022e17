@@ -1,0 +1,345 @@
+# 0220. Shared DNS configuration and live defaults
+
+Issues: #11 (shared configuration), #12 (live defaults and provenance). Related: #14 and PR #38
+(outbound proxies, decision record 0210), #5 (UI), #7 (edge interfaces), #9 (protection
+scope).
+
+This record is the first phase of both issues. It settles the contracts they share and delivers
+one focused slice of each:
+
+- **#11:** DNS consumers reference shared upstream groups.
+- **#12:** lookup providers store their intent and inherit live defaults.
+
+It also records adopt, defer or reject decisions for everything else the issues list. Both issues
+stay open for the later phases.
+
+## Upgrading
+
+`core.db` goes from schema 24 to 25: `lookup_providers.intent_json`, `upstreams.preset_json` and
+`intent_json`, `upstream_groups.preset_json`, `exclude_json` and `intent_json`, and the
+`trust_stores` and `networks` tables ("Named trust stores" and "Networks" below). As before
+(README, Existing installs), nothing is migrated: start from a fresh data directory.
+
+The export format version doesn't change (1, or 2 for a configuration with a proxy, decision record
+0210). It gains optional fields, `configuration.lookup_provider_intents`, `upstream_intents`,
+`upstream_group_intents`, `trust_stores` and `networks`, which a release without them ignores.
+Picket is pre-release, so documents written before this change aren't converted: an inline
+resolver, an inline `crosscheck.resolver` or a `dns` provider's own server list is refused like any
+other invalid setting.
+
+Address lists aren't converted either. A profile's `admitted_sources`, an edge's
+`firewall.always_reachable` and `firewall.exempt_sources`, and the settings `*.allow_cidrs` held
+addresses before; they now hold references to networks, and the settings are renamed
+`*.allow_networks`. A document that holds them as addresses is refused, before anything is
+replaced.
+
+## Part 1: references to shared upstream groups (#11)
+
+### The model
+
+Upstreams stay the building blocks: one endpoint by IP, with its TLS name, path, trust store and
+operator. Upstream groups are the shared, named object that consumers reference.
+
+| Consumer | Before | Now |
+| --- | --- | --- |
+| Core's resolver (feed downloads, SQS, HTTP lookup providers on core) | `resolver`: `system` or one inline DoT/DoH server | `resolver`: `"system"` or `{"group": "<id>"}` |
+| `dns` lookup provider verdict queries | `config.servers`: an inline list | `config.servers`: `{"group": "<id>"}` only |
+| Cross-check | `crosscheck.resolver`: one inline server and an operator | `crosscheck.group`: `"<id>"` |
+| Edge forwarding, forward zones | groups | unchanged |
+
+The inline forms of `resolver`, `crosscheck.resolver` and a `dns` provider's `servers` are gone.
+Keeping them would leave two ways to define the same endpoint, and an inline copy has no "Used by"
+entry and no trust or route propagation. The explicit `system` resolver stays. A `dns` provider
+names a group only, so it can no longer ask plain DNS of a public resolver: a group refuses udp and
+tcp members outside private and loopback addresses (`plain_public`).
+
+References are resolved on core, by the pure functions in `config::shared`. Validation, the edge
+renderer, core's lookup clients and the published snapshot all use those same functions.
+Management references never reach an edge. An edge receives the members themselves, with each
+member's protocol, TLS name, path and trust store, so it activates and restarts without core.
+
+`config::refs` reports each reference with its own role:
+
+- `core_resolver` (`settings.resolver`)
+- `crosscheck` (`settings.crosscheck.group`)
+- `verdict_servers` (a lookup provider's `config.servers.group`)
+
+Each appears in "Used by", and deleting a group that is still referenced is refused
+(`unknown_upstream_group`).
+
+### What each consumer takes from a group
+
+A group's membership and order are shared. Its execution behaviour is not shared blindly. Each
+consumer keeps what its job needs:
+
+| | Core's resolver | `dns` verdict queries | Cross-check |
+| --- | --- | --- | --- |
+| Members | DoT/DoH only (`group_not_encrypted`) | all plain or all encrypted, each with its own protocol | DoT/DoH only |
+| Size | 1 to 8 (`group_size`) | 1 to 8 (`lookup_group`) | 1 to 8 |
+| Order | `failover`: the group's order. `fastest`: the lowest smoothed answer time first, unmeasured members before measured ones | the group's order | the group's order |
+| Failure | a member that failed is skipped for 30 s; every member is tried before a lookup fails | the module's own 30 s skip and per-server deadline split | a member that timed out is passed over for 30 s; each query takes one `max_per_minute` token |
+| Not applied | `optimistic`, hedging, breakers | strategy, `optimistic` | strategy, `optimistic` |
+| Trust | one hickory resolver per member with its own roots: one member's private CA never vouches for another member's name | per server | per member (it was always the Mozilla roots before) |
+| Hosts file | never read: the group answers every name | n/a | n/a |
+| Time | 2.5 s per member, one attempt each; a lookup the HTTP client's deadline cancels counts against the member being asked | the module's per-server split of the call's deadline | 3 attempts per item, each starting from the next member in the group's order |
+
+Groups may hold 16 upstreams. The limit of 8 for these consumers bounds the time one name can
+take, because each member is tried in turn (README §2 Bounded). The `dns` module already had that
+bound.
+
+**Verdict queries** keep the module's query construction: A or AAAA, RD set, DO and CD clear, no
+ECS, and RFC 8467 padding when encrypted. They also keep its answer checks and rules.
+
+**A `dns` provider names a group, and only a group** (`servers: {"group": …}`,
+`servers_group_only`). It has no server list and no `transport` of its own
+(`transport_from_group`): the provider's kind follows the members, so an encrypted group stays
+encrypted, and plain and encrypted servers never mix. There is no "servers listed here" choice in
+the UI: the picker offers the groups, and "New upstream group" makes one in place, from a preset
+or of the admin's own upstreams. Plain DNS to a public resolver is therefore not offered at all: a
+group refuses udp and tcp members outside private and loopback addresses (`plain_public`, edge.md
+§6), because their answers cross the internet unencrypted and unauthenticated. A LAN resolver
+(the router, a Pi-hole) stays possible as a plain group. The module's own presets (`quad9`,
+`nextdns`) say what the service's answers mean (rules, query type, self-test) and leave the
+servers to the group; the runtime config core expands still lists the servers, so the module and
+the edges are unchanged.
+
+**Cross-check independence** is checked for each member against the upstreams that forward
+queries: the members of every profile's group and of the groups its forward zones use. A member
+may not be one of those upstreams (`crosscheck_forwards`). It also may not share an operator
+(`crosscheck_operator`), an IP (`crosscheck_ip`) or a registrable TLS domain
+(`crosscheck_domain`) with one of them. Upstreams that only sit in the registry don't count, so
+the checker's own upstreams never conflict with themselves. Every profile counts, the system
+DNSSEC validator profile included. The check is conservative on purpose: what core judges is the
+answers of forwarding groups.
+
+The same rule applies again at query time, against **who actually answered**. An edge logs the
+answering upstream with each answer: its id, IP, TLS name and operator, as the edge's
+configuration held them (core renders `operator` to edges for this; the cache key carries the
+group's generation, so a cached answer's upstream still has those settings). A queue item keeps
+who answered every record that joined it, apart from its 20 example records and carried from the
+DNSSEC queue into the negative check, bounded at 64. The checker must be independent of each of
+them, as the edge logged it and as core holds that upstream now. When who answered isn't known
+in full (a record that doesn't say, such as an answer the edge made itself, or more than the
+bound) the check ends with no answer, never judged by the group's current members, which may not
+be who answered; so does a check with no independent member. The test runs when a member is picked, again in the transaction
+that stores the result (a record that joined while the query was out sends the item back to be
+checked by a member independent of it too), and so the alert, which names each group, stands.
+
+The alert names the group and the member that answered, from the snapshot the query used. An edit
+made while a query is in flight therefore never relabels its answer, and a group edit stops the
+checks that a turn has not started yet.
+
+### Propagation
+
+An edit to an upstream or a group is an edit to every consumer's effective configuration:
+
+- **Core's resolver and the cross-check.** After each commit, whatever entity it touched, the
+  config writer reads the shared references again and publishes a snapshot (`ConfigStore::refs`).
+  The feed HTTP client, the lookup clients' options and the SQS connector are keyed on the
+  *resolved* member list, not the reference, so a membership or endpoint edit rebuilds them. A
+  group that disappears, holds a plain member or exceeds the size resolves to no member: the
+  client refuses to build. Core never silently falls back to the host's resolver.
+- **`dns` providers.** Core's lookup clients compare the expanded config, and edges render it.
+  A group edit is therefore a config change for both. On core the provider's per-provider state
+  starts over (`ServerHealth`, pool), exactly as for a direct edit, and its self-test runs, as on
+  a save. On edges the config id changes and the edge activates the new servers.
+- **Verdict caches** are kept, as for a direct edit of the servers without **Clear cached
+  verdicts on save**. A verdict that the old servers gave is used until it expires. In-flight
+  lookups finish on the servers they started with. A verdict cached before the edit can't be told
+  from one cached after, which is the same as for a direct edit today.
+- Runtime state is never merged across consumers. Each provider keeps its own breaker, token
+  bucket, `ServerHealth` and pool, core's resolver keeps its own member health, and the
+  cross-check keeps its own skip list.
+
+## Part 2: live defaults and provenance (#12)
+
+### The model
+
+An object that adopts live defaults stores its **intent**: the fields the admin set, and an
+optional preset reference with its parameters. Core resolves what it runs with on every read,
+from three layers:
+
+1. **Code defaults**, as this release ships them.
+2. **The preset**, built by this release from the reference and its parameters.
+3. **The object's overrides.**
+
+`config::layers` holds the shared mechanism, with these merge rules:
+
+- Objects merge key by key, at any depth.
+- Strings, numbers, booleans, `null` and arrays are leaves. A leaf is replaced whole, and so is
+  a value of another JSON type. For example, `servers` as a list or as `{"group": …}` is one
+  choice either way, and preset rules never merge item by item with the admin's rules.
+- A missing key inherits. A present key is an override, even when it equals the inherited value.
+  `false`, `0`, `""`, `[]` and `null` are values: `recheck.max_per_day: null` means no daily cap,
+  and `config.self_test: null` turns a preset's self-test off. Resetting a field removes its key.
+  This is the opposite of a settings patch, where `null` resets a key, and the API descriptions
+  say so.
+- Identity, relationships, secret values, runtime state and computed values are **managed** and
+  never come from a layer.
+- Fields that only make sense together move together. A `dns` provider no longer has such a pair:
+  its `servers` name a group, and the group's members say how they are asked (no `transport` of
+  the provider's own). An area that adopts live defaults declares its couplings, and its tagged
+  unions and open maps, before it relies on key-by-key merging. A feed provider's `trigger`, for example, must be a leaf. An open map such
+  as `http_json`'s `headers` merges key by key, so an inherited key can be overridden but not
+  removed; `http_json` has no presets, so nothing is inherited there today.
+
+`resolve` returns three things: the effective value, the inherited value (layers 1 and 2, which
+is what Reset brings back), and each leaf's provenance (`default`, `preset` with the preset's id,
+or `override` with the inherited value beside it).
+
+### Lookup providers (this phase)
+
+- **Managed:** `id`, `name`, `module`, `cache_generation`, `preset` (the reference),
+  `last_self_test`.
+- **Code defaults:** `LookupSettings`' defaults, `category: security`, and the module's own
+  defaults for its config's top-level fields, as its schema states them (`qtype` and `rules` for
+  `dns`; its transport is the group's members', never a default). Core resolves them itself, so the effective config and the edges' copy hold
+  them explicitly and don't depend on which release reads them. Unknown settings are refused at
+  every depth, so nothing is stored that is never read.
+- **Preset:** `preset: {"id", "params"}`. The layer is the module config that preset builds and
+  the category it suggests. Naming a preset is a live reference, not a copy. Installing one has
+  no other side effect, which keeps installation separate from inheritance. A preset id the
+  module doesn't have, or parameters that don't build, are refused on save. If a release drops or
+  changes a preset so that a provider's reference no longer builds, the provider keeps the
+  effective definition it had: its rows aren't refreshed, and it shows as a configuration issue
+  (`bad_preset`) until its preset or parameters are changed or it is detached. It never runs
+  without the preset's settings (for `dns`, its rules, query type and self-test; the servers are
+  always the provider's group).
+- **Storage:** `lookup_providers.intent_json` holds the overrides. The typed columns hold the
+  effective definition and are rewritten with every save and at every start
+  (`config::store::refresh_effective`). SQL readers of those columns, such as verdict retention's
+  `cache_json`, therefore follow a release's new defaults too.
+- **API:** `POST` and `PUT lookup-providers` take the intent. A field left out inherits, and a
+  full object sets every field, which is how an older client behaves. `GET lookup-providers/{id}`
+  returns the effective definition, as before. `GET lookup-providers/{id}/resolved` and
+  `POST lookup-modules/{module}/resolve` (for a draft) return:
+  - `stored`
+  - `inherited`
+  - `effective`
+  - `provenance`, by dotted path
+  - `chain`: the layers, defaults first, with the preset's id and title. It names no release:
+    the defaults and the preset are always the running release's (shown on every page), and the
+    export's `core_version` records which release resolved a document's definitions.
+  - `preset_problem`
+
+  This is UI need A-11's shape. Credentials typed into a module config are masked throughout, as
+  everywhere else.
+- **Runtime:** core's lookup clients and the edges read the effective definition. A release that
+  changes a default or a preset changes every provider that inherits it at its first start, with
+  no save, and never a field a provider set itself. The edges get a new config id. Core's clients
+  are new at start; the change doesn't trigger a self-test of its own, and the next scheduled one
+  runs. Cached verdicts are kept, as for a direct edit without **Clear cached verdicts on save**:
+  a verdict the old preset gave is used until it expires, and **Flush** on the provider's page
+  has every name asked again.
+- **Export:** `lookup_providers` keeps the effective definitions, and `lookup_provider_intents`
+  adds each provider's intent. The document's `core_version` says which release resolved the
+  definitions. A restore stores the intent and resolves it with the restoring release's
+  defaults and presets. An intent that a save would refuse makes the restore refuse the
+  document before anything is replaced.
+- **UI:** the provider form reads `/resolved` and shows each field as "Default", "From preset …"
+  or "Set here", with the inherited value and **Reset**. It sends only the overrides, so saving
+  unrelated edits never turns an inherited value into an override. The page shows the chain
+  (Defaults → preset → this provider). This replaces "The preset changed / Take the preset's
+  settings": a preset's changes now arrive on their own.
+
+### Upstreams and groups (this phase)
+
+Upstreams and upstream groups take the same layering (`config::net_live`): code defaults ←
+preset ← what the entity sets, with `GET upstreams/{id}/resolved`, `GET
+upstream-groups/{id}/resolved` and draft forms (`POST upstream-drafts/resolve`, `POST
+upstream-group-drafts/resolve`) for the UI's provenance. `id`, `name` and `preset` are managed.
+
+- **Upstream presets** (`GET upstream-presets`: `cloudflare`, `quad9`, `nextdns`) set one of the
+  service's resolver addresses by a stable slot (`v4a`, `v4b`, `v6a`, `v6b`) over DoT or DoH:
+  `protocol`, `ip`, `port`, `tls_host`, `path` and `operator`. NextDNS takes the profile ID. A
+  release that changes the service's address in a slot, its TLS name or its path changes every
+  upstream that names it, where the upstream doesn't set the field itself.
+- **Group presets** (`GET upstream-group-presets`: `cloudflare`, `quad9 {transport}`, `nextdns
+  {profile, transport}`) set `strategy` and `optimistic`, and give the group its **members**:
+  each an upstream preset under a stable slot. The group owns them: upstreams `<group>--<slot>`
+  (`owner` names the group), built from their presets on every read and never stored, edited or
+  deleted on their own, nor named by another group (`owned_member`). `--` is kept out of every
+  other id, and a group that names a preset has an id of at most 54 characters, so the members'
+  ids fit. The group leaves members out by slot (`exclude`; a slot a later release drops is a
+  warning) and adds its own upstreams (`upstreams` in what it stores). Its effective `upstreams`
+  are the members first, then its own, so leaving the IPv6 members out still follows the
+  preset's other changes. Members take no overrides of their own: an admin who needs a different
+  trust store or port adds an upstream of their own from the same preset. Removing the preset
+  removes its members; a consumer left without members is refused as before (`empty_group`).
+- **The system `cloudflare` group** names the `cloudflare` group preset: four DoT addresses and DoH
+  to 1.1.1.1, as before, now as owned members `cloudflare--dot-v4a` … `cloudflare--doh-v4a`.
+- **Export** keeps each upstream's and group's intent (`upstream_intents`,
+  `upstream_group_intents`) beside the effective definitions, and leaves owned members out:
+  restore resolves the intents with the restoring release's presets and builds the members again.
+- A named preset that doesn't build is refused on the entity's own save (`bad_preset`); a load keeps
+  the last definition.
+
+### Adoption of earlier data
+
+Matching an old default doesn't prove that a value was inherited. A row with no recorded intent
+(`intent_json` NULL) therefore stores every field it holds as an override, so none of its settings
+is silently replaced. A module config field that a lookup provider's preset sets but the provider
+left out was left out on purpose (rules removed, a self-test turned off), so it is set to what
+leaving it out meant: the module's default, or `null`. A bulk "reset everything to inherited" is
+not offered yet; fields and sections reset one by one. After that, later default and preset
+changes reach whatever it inherits.
+
+## What else the issues list
+
+| Item | Decision |
+| --- | --- |
+| **Named address sets** (survey of values typed where they are used: profile admitted sources, edge firewall addresses, Settings allow lists) | **Adopted, this phase.** See "Networks" below: a profile's admitted sources, an edge's two firewall lists and the three web-port allow lists name networks; a profile's admitted sources may also name client entries. Left typed where they are used: a client entry's own addresses and MACs (they are the entry), listener addresses and binds (they describe the edge), and `dnssec.source_ips` (it describes core itself). |
+| **Named trust stores** (#11 core scope, and the HTTPS-proxy comment) | **Implemented in this change: replace only; augment deferred.** A trust store (`trust_stores`, `/trust-stores`, `config::trust`) is a named object of trust anchors only: `CERTIFICATE` PEM blocks, 1 to 256 of them in at most 64 KiB, each a root rustls accepts (the CA flag isn't required). Validation reads every PEM section and refuses any other block (a private key above all) and any text outside the blocks, so nothing but certificates is stored, exported or sent to an edge. At most 64 stores. A store's certificates are the only roots for what names it; no store means the public roots (Mozilla's list). Augmenting the public roots instead would need an explicit field and is deferred. Consumers name a store by id: upstreams (DoT and DoH only; `trust_store_plain` refuses one on udp or tcp), and so core's resolver, `dns` providers and the cross-check through their groups; feed providers' downloads (SQS keeps the public roots); HTTP lookup providers (`http_json`; a managed field, never inherited from a preset; `trust_store_dns` refuses one on a `dns` provider, whose servers carry their own trust); and HTTPS proxies (#38) for their own certificate (`trust_store_not_https` refuses one on a SOCKS5 or plain HTTP proxy). A proxy's store verifies the proxy's certificate against its TLS name or IP; the provider's store verifies the destination inside the tunnel. reqwest checks both hops with one TLS configuration, so the client's verifier holds two: the proxy's own name is checked against the proxy's roots and every other name against the destination's, and a destination with the proxy's own name is refused, so a proxy's CA never vouches for a destination nor a provider's for the proxy. References resolve to PEM on core (`trust::pem_of`): edge manifests carry an upstream's and a sync lookup provider's certificates inline (edges restart offline, and the rendered config's size bound is checked as for any edit); core's resolver members, cross-check members and `dns` servers carry them in the published `Refs`, compared by value, so a rotation rebuilds those clients; a lookup provider gets new connections when its store's certificates change, and a feed provider's next check builds a new client. A reference to a store that is gone resolves to no certificate, so nothing falls back to the public roots. The store gets references (role `trust`), "Used by", and deletion refused while referenced (409, naming the users). Exports carry the stores; a restore validates them before replacing anything. Core raises `trust_store_certificate_expiring` (warning, within 30 days) and `trust_store_certificate_expired` (critical) for each certificate of a store something uses, keyed by store and certificate fingerprint, checked at start, after each configuration change and daily; each resolves when the certificate leaves the store, or the store is deleted or unused. |
+| **Proxy routes through groups** (#11 and #12 comments, #14, PR #38) | **Contract set here and in 0210's "Remaining integration", to be implemented in #14.** Until #14 adds an HTTP(S) CONNECT stream connector for DNS, a group takes SOCKS5 routes only (0210). Nothing in this change sends DNS through a proxy: #38's proxies route feed downloads and SQS, and a direct provider route now follows the resolved group (its route guard compares the group's members). A group carries a route (direct or a named proxy). Connection identity is (group, member, route, trust). The same endpoint in two groups with different proxies gets two connections, two pools and two health records. Core's resolver already builds one resolver per member, per resolved group, and the expanded `dns` config keeps `group` and each server's `upstream`. Core's resolver's members don't carry their upstream id yet; #14 adds the id and the route to them, so feeds' client cache, which compares the resolved group, keys on the route too. The edge pool, keyed by upstream id today, keys routed members by (group, upstream). UDP members are refused in a proxied group. DoT and DoH dial through the route and keep the destination TLS name and trust. A provider's HTTP route stays independent of its DNS group's route. The API, export and picker distinguish an inherited route, explicit direct, and a named proxy, with provenance (#12). An offline proxy fails its consumer with no direct query. |
+| **DNSSEC audit resolver** (#11 discussion) | **Defer, direction set.** Auditing still goes through an edge's DoH listener, with its listener, NAT and LAN CA dependencies. The direction is to resolve from core through a selected encrypted group, as the cross-check now does. That needs a decision on network perspective (core's view against the answering edge's) and coordination with LAN CA rotation, so it is not changed here. |
+| **Browser-list rebuild pacing** (`lists.profile_recheck_interval`) | **Keep it global.** It bounds aggregate rebuild work for the installation. A per-profile override waits for settings to adopt #12's provenance, and one must never remove the installation-wide bound. |
+| **Feed redirect destinations** | **No change, boundary recorded.** Redirects stay HTTPS-only and bounded, credential headers go with the first request only, and private or loopback destinations are accepted, so deliberately configured LAN feeds keep working. A connect-time destination policy belongs with the trust-store and proxy work, because the resolver path, rebinding and custom trust decide what it can check. Neither those nor this change widens the boundary. |
+| Portable listeners, edge-local assignments (#7) | **Defer** to #7's interface work. |
+| Stable client identity, typed selectors (#9) | **Defer** to #9. |
+| Reusable connection, credential and TLS settings | **Defer.** Trust stores come first, then the secrets-management work. |
+| Reusable schedules, single-consumer SQS fan-out | **Reject for now.** Adaptive scheduling and history are per source, and no repeated configuration justifies it yet. |
+| Shared metadata, flat policies, templates | **Defer.** An upstream's `operator` is already shared through the upstream object. |
+| **Feed providers' live defaults** (#12 phase 2) | **Next.** `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
+| Other areas (#12 phase 3) | Candidates, each to be reviewed before adoption: feed parsing and update gates, profile behaviour, edge cache, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). Upstreams and groups are adopted in this change (Part 2, "Upstreams and groups"). |
+
+### Networks
+
+A network is a named set of 1 to 256 entries: address ranges (CIDR), single addresses and MAC
+addresses (`networks {id, name, entries}`, CRUD at `/networks`). Three are built in, come from
+code, are listed with `system: true` and can't be edited or deleted; their ids are reserved:
+`everyone` (`0.0.0.0/0`, `::/0`), `private` (RFC 1918, carrier-grade NAT's `100.64.0.0/10`,
+`fc00::/7` and both link-local ranges, built from the constants `crate::net`'s LAN and link-local
+checks use) and `this-machine` (`127.0.0.0/8`, `::1/128`).
+
+| Consumer | Stored | What it runs with |
+| --- | --- | --- |
+| A profile's `admitted_sources` | `{"network": "<id>"}` or `{"client": "<name>"}` items, default `[{"network": "everyone"}]` | The edge's `admitted_sources`: each network's entries and each client entry's name, in order, each once, as the edge always read them |
+| An edge's `firewall.always_reachable` and `firewall.exempt_sources` | `{"network": "<id>"}` items | The networks' address ranges. MAC addresses don't apply (a warning, `macs_ignored`). Client entries aren't offered, because the edge matches these lists by address only |
+| `web.allow_networks`, `lists.allow_networks`, `metrics.allow_networks` | `{"network": "<id>"}` items; by default everyone, everyone and none | The networks' address ranges, resolved with the shared references after every commit (`Refs::allow`) and enforced by the web guard |
+
+**References only, expanded on core.** The edge wire format is unchanged. `config::networks`
+expands references for the renderer, the web guard, validation and core's own view of which
+profile admits a device (`logs::protection`). A query preview turns a published config's strings
+back into references to compare the same way. An edit to a network is therefore an edit to every
+consumer: the edges get new configs and activate them, and the allow lists apply from the next
+request. If reading the references fails after a commit, the guard refuses every request (`503`)
+until they are read again: in the background (after 1 s, doubling to a minute, until a read
+succeeds) or by the next commit's publication, whichever comes first, so a transient fault
+doesn't lock the admin out until a restart. It doesn't enforce lists it can't know.
+
+**Validation.** Entries must parse, and each may appear once. A reference must name a network or a
+client entry that exists (`unknown_network`, `unknown_client`), and may appear once. An expansion
+past what its consumer takes is refused against the consumer, naming the networks and their sizes,
+whether the profile's save or the network's brings it there:
+
+- an edge's `PROFILE_SOURCES` (4,096) for admitted sources;
+- the new `FIREWALL_NETS` (4,096) for each firewall list. It names the cut the edge already made,
+  which the edge now also reports in its journal;
+- 1,024 ranges for an allow list, as before.
+
+"Used by" lists each reference with its role (`admits`, `always_reachable`, `firewall_exempt`,
+`allow_list`). A network that something names can't be deleted (`409`, naming what names it).
+
+**Export and restore.** `configuration.networks` holds the admin's networks. The built-in ones come
+with the release. A restore validates the whole document, references included, before it replaces
+anything.

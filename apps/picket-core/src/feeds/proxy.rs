@@ -1,4 +1,8 @@
-//! Resolve the provider's current route for each check and signed SQS operation.
+//! Resolve the provider's current route for each check and signed SQS operation, and the roots
+//! its downloads trust: the provider's trust store alone when it names one (decision record
+//! 0220). SQS keeps the public roots: the store is for the feed's own servers, not AWS. An HTTPS
+//! proxy's own certificate is checked against the proxy's trust store, apart from the
+//! destination's inside its tunnel.
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -9,7 +13,7 @@ use crate::config::ConfigStore;
 use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
 use crate::error::CoreError;
 use crate::modules::download::client::{Http, HttpError, HttpOptions, HttpRoute, RouteGuard, Socks5};
-use crate::settings::{Resolver, ResolverUpstream};
+use crate::settings::ResolverGroup;
 use crate::state::SharedState;
 
 /// A check keeps its selected route. A live queue task may adopt route edits while it
@@ -27,6 +31,11 @@ pub(super) enum Selection {
 struct RouteSnapshot {
     definition: Option<ProxyDef>,
     revision: RouteRevision,
+    /// The provider's trust store as PEM (empty when the store it names is gone: nothing is
+    /// trusted then); `None` for the public roots.
+    trust_store: Option<String>,
+    /// The selected HTTPS proxy's trust store as PEM, likewise.
+    proxy_trust_store: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,10 +61,13 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                     "SQS task no longer owns this provider and trigger"
                 );
             }
-            let (selected, body, creation_gen, proxy_gen) = tx
+            let (selected, body, creation_gen, proxy_gen, store, pem, proxy_pem) = tx
                 .query_row(
-                    "SELECT f.proxy_id, p.body_json, s.creation_gen, coalesce(s.proxy_gen, 0)
+                    "SELECT f.proxy_id, p.body_json, s.creation_gen, coalesce(s.proxy_gen, 0),
+                            f.trust_store_id, t.pem, pt.pem
                      FROM feed_providers f LEFT JOIN proxies p ON p.id = f.proxy_id
+                     LEFT JOIN trust_stores t ON t.id = f.trust_store_id
+                     LEFT JOIN trust_stores pt ON pt.id = json_extract(p.body_json, '$.trust_store')
                      LEFT JOIN feed_provider_state s ON s.provider_id = f.id WHERE f.id = ?1",
                     [id],
                     |row| {
@@ -64,6 +76,9 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                             row.get::<_, Option<String>>(1)?,
                             row.get(2)?,
                             row.get(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
                         ))
                     },
                 )
@@ -80,12 +95,22 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
             {
                 ensure!(proxy == selected && expected == revision, route_changed());
             }
-            let definition = match (selected, body) {
+            let definition: Option<ProxyDef> = match (selected, body) {
                 (None, _) => None,
                 (Some(_), Some(body)) => Some(serde_json::from_str(&body)?),
                 (Some(_), None) => bail!("selected proxy does not exist"),
             };
-            Ok(RouteSnapshot { definition, revision })
+            let trust_store = store.map(|_| pem.unwrap_or_default());
+            let proxy_trust_store = definition
+                .as_ref()
+                .and_then(|d| d.trust_store.as_ref())
+                .map(|_| proxy_pem.unwrap_or_default());
+            Ok(RouteSnapshot {
+                definition,
+                revision,
+                trust_store,
+                proxy_trust_store,
+            })
         })
         .await
 }
@@ -96,15 +121,18 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
 struct ProviderRoute {
     snapshot: RouteSnapshot,
     proxy: Option<HttpRoute>,
-    resolver: Option<ResolverUpstream>,
+    resolver: Option<ResolverGroup>,
     owner: Option<Arc<PollOwner>>,
+    /// The roots its requests trust: the trust store for downloads, the public roots (`None`)
+    /// for SQS.
+    trust_store: Option<String>,
 }
 
-pub(super) fn direct_resolver(resolver: &Resolver) -> Option<&ResolverUpstream> {
-    match resolver {
-        Resolver::Named(_) => None,
-        Resolver::Upstream(upstream) => Some(upstream),
-    }
+/// Core's resolver as a direct route uses it now: the `resolver` setting's group resolved to
+/// its members (#11, `ConfigStore::refs`), so an edit to the group or one of its upstreams is a
+/// route change too.
+pub(super) fn direct_resolver(config: &ConfigStore) -> Option<ResolverGroup> {
+    config.core_resolver()
 }
 
 impl ProviderRoute {
@@ -112,7 +140,7 @@ impl ProviderRoute {
         let stored = snapshot(config, provider, selection.clone()).await?;
         let (proxy, resolver) = match &stored.definition {
             Some(def) => {
-                let route = resolve_proxy(config, def).await?;
+                let route = resolve_proxy(config, def, stored.proxy_trust_store.clone()).await?;
                 if def.authentication.is_some() {
                     // An external source can finish after a route edit has committed.
                     ensure!(
@@ -122,17 +150,18 @@ impl ProviderRoute {
                 }
                 (Some(route), None)
             }
-            None => (None, direct_resolver(&config.settings().resolver).cloned()),
+            None => (None, direct_resolver(config)),
         };
-        let owner = match selection {
-            Selection::Sqs(owner) => Some(owner),
-            Selection::Check { .. } => None,
+        let (owner, trust_store) = match selection {
+            Selection::Sqs(owner) => (Some(owner), None),
+            Selection::Check { .. } => (None, stored.trust_store.clone()),
         };
         Ok(Self {
             snapshot: stored,
             proxy,
             resolver,
             owner,
+            trust_store,
         })
     }
 
@@ -170,7 +199,7 @@ impl ProviderRoute {
                     })
                     .await;
                 let resolver_matches =
-                    !direct || expected_resolver.as_deref() == direct_resolver(&config.settings().resolver);
+                    !direct || expected_resolver.as_deref() == direct_resolver(&config).as_ref();
                 match current {
                     Ok(true) if resolver_matches => Ok(()),
                     Ok(_) => Err(HttpError::RouteChanged),
@@ -181,7 +210,11 @@ impl ProviderRoute {
     }
 }
 
-async fn resolve_proxy(config: &ConfigStore, proxy: &ProxyDef) -> Result<HttpRoute> {
+async fn resolve_proxy(
+    config: &ConfigStore,
+    proxy: &ProxyDef,
+    proxy_trust_store: Option<String>,
+) -> Result<HttpRoute> {
     let credentials = if let Some(auth) = &proxy.authentication {
         let values = config
             .secret_values(auth.secret_fields().map(|(_, name)| name.clone()).collect())
@@ -207,7 +240,9 @@ async fn resolve_proxy(config: &ConfigStore, proxy: &ProxyDef) -> Result<HttpRou
             proxy.protocol == ProxyProtocol::Https,
             proxy.tls_server_name.as_deref(),
             credentials,
-        ),
+        )?
+        // Only the proxy's own certificate: destinations keep the provider's roots.
+        .with_proxy_trust_store(proxy_trust_store),
     }
 }
 
@@ -254,6 +289,7 @@ impl Feeds {
         let opts = HttpOptions {
             proxy: route.proxy.clone(),
             resolver: route.resolver.clone(),
+            trust_store: route.trust_store.clone(),
             route_guard: Some(route.guard(state.config.clone(), provider.to_owned())),
             ..self.http_opts.clone()
         };

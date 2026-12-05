@@ -7,6 +7,8 @@
 //! | `POST lookup-providers/{id}/flush` | flush on every edge and core: a new `cache_generation` |
 //! | `POST lookup-providers/{id}/test` | **Test now**: one self-test on core, in the light lane |
 //! | `GET lookup-providers/{id}/status` | breaker, pause, error rate, latency, queue, verdicts, verdict set, last self-test |
+//! | `GET lookup-providers/{id}/resolved` | its intent, what it inherits, what it runs with, each field's source (#12, A-11) |
+//! | `POST lookup-modules/{module}/resolve` | the same for a draft provider of that module (a new provider, a preset being chosen); changes nothing |
 //! | `GET temp-allows` | active and recent temporary allows across edges, with their revoke state |
 //! | `GET profiles/{id}/lookup-scopes` | each attachment's scope as core and the edge combine it (A-27) |
 
@@ -764,6 +766,66 @@ async fn temp_allows(
     }))
 }
 
+/// `GET lookup-providers/{id}/resolved` (#12, A-11): the definition as core.db holds it.
+async fn resolved(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<crate::config::live::View>> {
+    let m = s
+        .config
+        .model_of(crate::config::EntityKind::LookupProvider)
+        .await?;
+    let p = m
+        .lookup_providers
+        .get(&id)
+        .ok_or_else(|| ApiError::not_found("no such lookup provider"))?;
+    let stored = crate::config::live::stored_of(p);
+    let mut v = crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored);
+    // A preset that no longer builds, or an intent this release can't resolve (a setting it
+    // dropped), leaves core running the last definition it resolved: that is what `effective`
+    // shows.
+    if v.preset_problem.is_some() || crate::config::live::resolve_definition(&m.modules, p).is_err() {
+        let def = crate::config::store::for_ui(
+            crate::config::EntityKind::LookupProvider,
+            serde_json::to_value(p).unwrap_or_default(),
+        );
+        v.effective = def;
+    }
+    Ok(Json(v))
+}
+
+/// `POST lookup-modules/{module}/resolve` (#12, A-11): a draft provider's view, for a form that
+/// is creating a provider or choosing a preset. Outside the providers' ids, so no provider id is
+/// taken by it. Changes nothing.
+async fn resolve_draft(
+    State(s): State<SharedState>,
+    ApiPath(module): ApiPath<String>,
+    ApiJson(body): ApiJson<Value>,
+) -> ApiResult<Json<crate::config::live::View>> {
+    if !body.is_object() || body.to_string().len() > 256 * 1024 {
+        return Err(ApiError::unprocessable(
+            "a lookup provider draft is a JSON object of at most 256 KiB",
+        ));
+    }
+    if !s.config.modules.lookups.contains(&module) {
+        return Err(ApiError::not_found("no such lookup module"));
+    }
+    let (mut managed, stored) = crate::config::live::split(&body);
+    managed.insert("module".into(), Value::String(module));
+    Ok(Json(crate::config::live::view(
+        &s.config.modules,
+        &managed,
+        &stored,
+    )))
+}
+
+/// `LookupProviderDraft`: what [`resolve_draft`] reads.
+fn provider_draft(c: &mut Components) -> Value {
+    c.define("LookupProviderDraft", |_| {
+        serde_json::json!({"type": "object", "additionalProperties": true, "description": "A lookup provider as a save would send it: its managed fields (id, name, preset; the path names the module) and its overrides only."})
+    })
+}
+
 /// The lookup routes beside the generic lookup provider CRUD, with their operations
 /// (`web::openapi`).
 pub fn routes() -> Routes {
@@ -820,6 +882,27 @@ pub fn routes() -> Routes {
             )
             .ok::<LookupProviderStatus>(),
             status,
+        )
+        .route(
+            Op::get(
+                "/lookup-providers/{id}/resolved",
+                "getLookupProviderResolved",
+                "The provider's stored intent (managed fields and overrides), what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers with their revisions (#12)",
+                "lookups",
+            )
+            .ok::<crate::config::live::View>(),
+            resolved,
+        )
+        .route(
+            Op::post(
+                "/lookup-modules/{module}/resolve",
+                "resolveLookupProviderDraft",
+                "The view of a draft provider of the module (its managed fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing",
+                "lookups",
+            )
+            .body_with(provider_draft)
+            .ok::<crate::config::live::View>(),
+            resolve_draft,
         )
         .route(
             Op::get(

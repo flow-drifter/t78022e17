@@ -16,6 +16,7 @@ pub mod error;
 pub mod events;
 pub mod impact;
 pub mod media;
+pub mod net_live;
 pub mod openapi;
 pub mod preview;
 pub mod protect;
@@ -90,7 +91,7 @@ async fn healthz(State(s): State<SharedState>, Query(q): Query<HealthQuery>) -> 
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], "ok\n").into_response()
 }
 
-/// `/metrics` (reached only when `metrics.allow_cidrs` admits the caller): the Prometheus
+/// `/metrics` (reached only when `metrics.allow_networks` admits the caller): the Prometheus
 /// export (api.md §7, core.md §10).
 async fn metrics(State(s): State<SharedState>) -> Response {
     let body = crate::metrics::export::body(&s).await;
@@ -428,7 +429,7 @@ pub fn tls_config(state: &SharedState) -> Result<Option<(Arc<rustls::ServerConfi
 ///
 /// Every core port (web, plain-HTTP, and edge) intentionally listens on all interfaces with no
 /// bind-address setting so container host networking and multi-homed hosts work without extra
-/// configuration; `web.allow_cidrs`, `lists.allow_cidrs`, `metrics.allow_cidrs`, mTLS on the
+/// configuration; `web.allow_networks`, `lists.allow_networks`, `metrics.allow_networks`, mTLS on the
 /// edge port, and the host firewall control who is served.
 pub fn bind(port: u16) -> Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};

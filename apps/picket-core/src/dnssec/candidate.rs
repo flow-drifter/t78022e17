@@ -118,6 +118,41 @@ pub struct UpstreamRef {
     pub group: Option<String>,
     #[serde(default)]
     pub upstream: Option<String>,
+    /// The answering upstream's identity as the edge logged it (`picket_api::logs::UpstreamInfo`).
+    #[serde(default, deserialize_with = "lenient")]
+    pub ip: Option<std::net::IpAddr>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub tls_host: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub operator: Option<String>,
+}
+
+/// Reads a value that doesn't parse as `None` (a record's optional parts never fail it).
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+impl UpstreamRef {
+    /// Who answered, as the edge logged it: `None` without an answering upstream or its IP.
+    pub fn answered(&self) -> Option<crate::config::shared::Identity> {
+        let tls = self
+            .tls_host
+            .as_deref()
+            .filter(|h| h.len() <= picket_api::logs::MAX_TLS_NAME);
+        let op = self
+            .operator
+            .as_deref()
+            .filter(|o| picket_api::logs::is_operator_token(o));
+        Some(crate::config::shared::Identity::logged(
+            self.upstream.as_deref()?,
+            self.ip?,
+            tls,
+            op,
+        ))
+    }
 }
 
 /// The record's upstream, `None` for an answer the edge made itself.
@@ -267,7 +302,8 @@ pub fn negative_candidate(rcode: &str, qtype: &str, nodata: bool) -> bool {
 }
 
 /// True for an address a sinkhole answers with: `0.0.0.0`, `::`, loopback, private or
-/// link-local, or one of `crosscheck.block_page_ips` (core.md §8 "Sinkhole check").
+/// link-local, or an upstream's block page address (`UpstreamDef::block_page_ips`, core.md §8
+/// "Sinkhole check").
 pub fn sinkhole_ip(ip: IpAddr, block_page: &[IpAddr]) -> bool {
     let ip = ip.to_canonical();
     if block_page.iter().any(|b| b.to_canonical() == ip) {

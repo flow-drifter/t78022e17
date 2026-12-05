@@ -2899,7 +2899,8 @@ async fn lookups_wait_for_a_synchronised_clock_before_discarding() {
 }
 
 /// L9 — README §2 "Settings reach their user"; core.md §11: a new `resolver` reaches the
-/// existing lookup clients' connection options.
+/// existing lookup clients' connection options. #11: it names a shared upstream group, and an
+/// edit to one of the group's upstreams reaches them too, with no change to the setting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_resolver_reaches_existing_lookup_clients() {
     let s = Setup::new(
@@ -2909,21 +2910,33 @@ async fn a_new_resolver_reaches_existing_lookup_clients() {
     )
     .await;
     assert!(s.c.state.lookups.http_options().resolver.is_none());
-    let r = common::bundles::ui(&s.c, Method::PUT, "/settings")
-        .json(&json!({"resolver": {"protocol": "dot", "ip": "192.0.2.53", "tls_host": "dns.example"}}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200, "{:?}", r.text().await);
-    wait_for("the new resolver in the lookup clients' options", 10, || async {
-        s.c.state
-            .lookups
-            .http_options()
-            .resolver
-            .as_ref()
-            .is_some_and(|u| u.ip.to_string() == "192.0.2.53")
-    })
-    .await;
+    let send = |method: Method, path: &str, body: Value| {
+        let req = common::bundles::ui(&s.c, method, path).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            assert!(r.status().is_success(), "{:?}", r.text().await);
+        }
+    };
+    let up = |ip: &str| json!({"id": "r1", "name": "r1", "protocol": "dot", "ip": ip, "port": 853, "tls_host": "dns.example", "operator": "example"});
+    send(Method::POST, "/upstreams", up("192.0.2.53")).await;
+    send(Method::POST, "/upstream-groups", json!({"id": "core", "name": "Core", "upstreams": ["r1"]})).await;
+    send(Method::PUT, "/settings", json!({"resolver": {"group": "core"}})).await;
+    let member_ip = |ip: &'static str| {
+        let st = s.c.state.clone();
+        move || {
+            let st = st.clone();
+            async move {
+                st.lookups
+                    .http_options()
+                    .resolver
+                    .as_ref()
+                    .is_some_and(|g| g.id == "core" && g.members.len() == 1 && g.members[0].ip.to_string() == ip)
+            }
+        }
+    };
+    wait_for("the new resolver in the lookup clients' options", 10, member_ip("192.0.2.53")).await;
+    send(Method::PUT, "/upstreams/r1", up("192.0.2.54")).await;
+    wait_for("the edited upstream in the lookup clients' options", 10, member_ip("192.0.2.54")).await;
 }
 
 /// L11 — api.md §7 paging: a state filter fills each page and keeps a cursor while matching rows

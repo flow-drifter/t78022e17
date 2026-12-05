@@ -16,10 +16,16 @@
 //!   or rewrote. Each (qname, qtype) is checked once per `crosscheck.dedupe_window`
 //!   (`crosscheck_seen`), whichever check flags it; a queued item gathers the edges, clients and
 //!   upstream groups of later flagged records.
-//! - **Resolver** (`crosscheck.resolver`): one server by IP over DoT or DoH, queried directly from
-//!   core with the `dns` lookup module's client path (core's `DnsServerClient`, picket-wire's
-//!   query writer and lookup-answer check), never through `resolver`, an edge or an upstream
-//!   group. Its operator independence is checked on save (`config::validate`).
+//! - **Resolver** (`crosscheck.group`): a shared upstream group whose members are all DoT or DoH
+//!   (#11, `config::shared::crosscheck`), queried directly from core with the `dns` lookup
+//!   module's client path (core's `DnsServerClient`, picket-wire's query writer and lookup-answer
+//!   check), never through `resolver` or an edge. Each query goes to one member: the first in the
+//!   group's order that hasn't failed in the last [`SKIP_FAILED`], so a member that times out
+//!   moves the next attempt to the next member, and every query takes one
+//!   `crosscheck.max_per_minute` token. Each member's independence from the upstreams that
+//!   forward queries is checked on save (`config::validate`). The member that answered, and
+//!   the group, go into the alert, from the snapshot the query used: an edit while a query is
+//!   out never relabels its answer.
 //! - **No answer, never a disagreement:** a filtering answer (EDE 15, 16 or 17), SERVFAIL or
 //!   REFUSED, an invalid answer, and a timeout or transport error after 3 attempts (backoff 30 s →
 //!   30 min).
@@ -44,7 +50,6 @@ use std::time::Duration;
 
 use hickory_net::proto::op::Message;
 use hickory_net::proto::rr::{RData, RecordType};
-use picket_api::edge_config::UpstreamProtocol;
 use picket_lookup::{DnsClientError, DnsServer, DnsServerClient};
 use picket_wire::answer::SentQuery;
 use picket_wire::name::QName;
@@ -55,16 +60,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::candidate::{ConfigParts, sinkhole_ip};
-use super::queue::{Context as DnssecContext, Item as DnssecItem, RecRef};
+use super::queue::{Answered, Context as DnssecContext, Item as DnssecItem, RecRef};
 use super::validator::Limiter;
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::Model;
+use crate::config::shared::{CrosscheckGroup, CrosscheckMember};
 use crate::logs::record::Rec;
-use crate::settings::{CrosscheckResolver, EncryptedProtocol};
 use crate::state::SharedState;
 
 /// The queue's cap (README §2 Bounded).
 pub const QUEUE_CAP: i64 = 20_000;
+/// How long a member that failed (a timeout or a transport error) is passed over while another
+/// hasn't.
+pub const SKIP_FAILED: Duration = Duration::from_secs(30);
 /// Attempts of a query that timed out or failed in transport (core.md §8).
 pub const MAX_ATTEMPTS: i64 = 3;
 /// One query's timeout.
@@ -128,6 +136,8 @@ pub fn count(check: &str, result: &str) -> (String, crate::metrics::Labels, i64,
 pub struct Runtime {
     pub limiter: Arc<Limiter>,
     client: Mutex<Option<Arc<dyn DnsServerClient>>>,
+    /// Members that failed recently, by upstream id, until when they are passed over.
+    failed: Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
     turn: tokio::sync::Mutex<()>,
     pub(crate) claims: Arc<Claims<(String, String)>>,
 }
@@ -137,6 +147,7 @@ impl Default for Runtime {
         Self {
             limiter: Arc::new(Limiter::new(60)),
             client: Mutex::new(None),
+            failed: Default::default(),
             turn: Default::default(),
             claims: Default::default(),
         }
@@ -174,6 +185,44 @@ impl Runtime {
     fn client(&self) -> Option<Arc<dyn DnsServerClient>> {
         self.client.lock().ok()?.clone()
     }
+
+    /// The member a query goes to, among those `eligible` allows: from the `attempt`-th in the
+    /// group's order on (an item's retries go to other members in turn), the first not passed
+    /// over since it failed, else the first. `None` when no member is eligible.
+    pub fn pick<'a>(
+        &self,
+        group: &'a CrosscheckGroup,
+        attempt: usize,
+        eligible: impl Fn(&CrosscheckMember) -> bool,
+    ) -> Option<&'a CrosscheckMember> {
+        let now = tokio::time::Instant::now();
+        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        failed.retain(|_, until| *until > now);
+        let ok: Vec<&CrosscheckMember> = group.members.iter().filter(|m| eligible(m)).collect();
+        let n = ok.len();
+        if n == 0 {
+            return None;
+        }
+        let order: Vec<&CrosscheckMember> = (0..n).map(|i| ok[(attempt + i) % n]).collect();
+        order
+            .iter()
+            .find(|m| !failed.contains_key(&m.upstream))
+            .or_else(|| order.first())
+            .copied()
+    }
+
+    /// Records how a member did: a timeout, a transport error or REFUSED (a member that won't
+    /// answer this core, an access list say) passes it over for [`SKIP_FAILED`]; any other answer
+    /// clears that.
+    fn record(&self, member: &CrosscheckMember, asked: &Asked) {
+        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        let refused = matches!(asked, Asked::NoAnswer(_, Some(a)) if a.rcode == "REFUSED");
+        if matches!(asked, Asked::Retry(_)) || refused {
+            failed.insert(member.upstream.clone(), tokio::time::Instant::now() + SKIP_FAILED);
+        } else {
+            failed.remove(&member.upstream);
+        }
+    }
 }
 
 /// What a queued item gathers.
@@ -192,6 +241,9 @@ pub struct Context {
     pub groups: Vec<String>,
     #[serde(default)]
     pub records: Vec<RecRef>,
+    /// Who answered every record that joined, not only the examples.
+    #[serde(default)]
+    pub answered: Answered,
 }
 
 fn push(v: &mut Vec<String>, s: &str) {
@@ -214,9 +266,25 @@ impl Context {
         if let Some(g) = &r.group {
             push(&mut self.groups, g);
         }
+        self.answered.join(r);
         if self.records.len() < super::queue::MAX_RECORDS {
             self.records.push(r.clone());
         }
+    }
+
+    /// Takes in what a DNSSEC item gathered beyond its example records: its edges, clients,
+    /// groups and who answered.
+    fn carry(&mut self, d: &DnssecContext) {
+        for e in &d.edges {
+            push(&mut self.edges, e);
+        }
+        for c in &d.clients {
+            push(&mut self.clients, c);
+        }
+        for g in &d.groups {
+            push(&mut self.groups, g);
+        }
+        self.answered.absorb(&d.answered);
     }
 
     fn parse(s: Option<&str>) -> Self {
@@ -260,6 +328,9 @@ pub struct Flag<'a> {
     pub rcode: &'a str,
     pub addrs: Vec<IpAddr>,
     pub rec: RecRef,
+    /// The DNSSEC item it comes from (the negative check): what that item gathered beyond its
+    /// example records joins too.
+    pub carried: Option<&'a DnssecContext>,
 }
 
 /// Admits one flagged record (module docs: dedupe window, joining, caps). `seen_from` is now
@@ -283,6 +354,9 @@ pub fn admit_in(
     if let Some(ctx) = queued {
         let mut c = Context::parse(ctx.as_deref());
         c.join(&f.rec);
+        if let Some(d) = f.carried {
+            c.carry(d);
+        }
         tx.execute(
             "UPDATE crosscheck_queue SET context_json = ?3 WHERE qname = ?1 AND qtype = ?2",
             params![f.qname, f.qtype, serde_json::to_string(&c).unwrap_or_default()],
@@ -310,6 +384,9 @@ pub fn admit_in(
         ..Context::default()
     };
     c.join(&f.rec);
+    if let Some(d) = f.carried {
+        c.carry(d);
+    }
     tx.execute(
         "INSERT INTO crosscheck_queue(qname, qtype, \"check\", first_seen, attempts, next_at, context_json, edge_id, stamped)
          VALUES (?1, ?2, ?3, ?4, 0, ?4, ?5, ?6, ?7)",
@@ -367,6 +444,7 @@ pub fn admit_negative_in(
         rcode: &ctx.rcode,
         addrs: vec![],
         rec: first.clone(),
+        carried: Some(ctx),
     };
     // Only after a validation, which waits for a synchronised clock.
     let r = admit_in(tx, &flag, now, Some(seen_from), sizes)?;
@@ -375,6 +453,7 @@ pub fn admit_negative_in(
             let f = Flag {
                 rec: rec.clone(),
                 addrs: vec![],
+                carried: None,
                 ..flag_ref(&flag)
             };
             admit_in(tx, &f, now, Some(seen_from), sizes)?;
@@ -391,6 +470,7 @@ fn flag_ref<'a>(f: &Flag<'a>) -> Flag<'a> {
         rcode: f.rcode,
         addrs: f.addrs.clone(),
         rec: f.rec.clone(),
+        carried: f.carried,
     }
 }
 
@@ -417,24 +497,6 @@ pub fn sinkhole_candidate(
         return Ok(None);
     }
     Ok(Some(addrs))
-}
-
-/// The resolver as a `DnsServer`.
-fn server(r: &CrosscheckResolver) -> DnsServer {
-    DnsServer {
-        transport: match r.protocol {
-            EncryptedProtocol::Dot => UpstreamProtocol::Dot,
-            EncryptedProtocol::Doh => UpstreamProtocol::Doh,
-        },
-        ip: r.ip,
-        port: r.port,
-        tls_host: Some(r.tls_host.clone()),
-        trust_store: None,
-        path: r
-            .path
-            .clone()
-            .or_else(|| (r.protocol == EncryptedProtocol::Doh).then(|| "/dns-query".into())),
-    }
 }
 
 /// What the resolver said.
@@ -481,12 +543,12 @@ pub fn has_data(m: &Message, qname: &hickory_net::proto::rr::Name, qtype: Record
     false
 }
 
-/// Asks the resolver about one name (module docs: the `dns` lookup module's client path).
-pub async fn ask(client: &dyn DnsServerClient, r: &CrosscheckResolver, qname: &str, qtype: &str) -> Asked {
+/// Asks one member of the cross-check's group about one name (module docs: the `dns` lookup
+/// module's client path).
+pub async fn ask(client: &dyn DnsServerClient, s: &DnsServer, qname: &str, qtype: &str) -> Asked {
     let (Ok(qn), Some(qt)) = (QName::from_text(qname), super::validator::parse_qtype(qtype)) else {
         return Asked::NoAnswer("the name or type can't be queried".into(), None);
     };
-    let s = server(r);
     let id = random_query_id();
     let params = QueryParams {
         id,
@@ -498,7 +560,7 @@ pub async fn ask(client: &dyn DnsServerClient, r: &CrosscheckResolver, qname: &s
     let Ok(n) = write_query(&mut buf, qn.as_name(), u16::from(qt), class::IN, &params) else {
         return Asked::NoAnswer("cannot write the query".into(), None);
     };
-    let wire = match client.query(&s, &buf[..n], QUERY_TIMEOUT).await {
+    let wire = match client.query(s, &buf[..n], QUERY_TIMEOUT).await {
         Ok(w) => w,
         Err(DnsClientError::TooLarge) => {
             return Asked::NoAnswer("an answer over the size limit".into(), None);
@@ -614,7 +676,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
         .write(move |c| {
             let tx = c.transaction()?;
             let rows: Vec<(String, String, String)> = {
-                let sql = if !(cc.enabled && cc.resolver.is_some()) {
+                let sql = if !(cc.enabled && cc.group.is_some()) {
                     "SELECT qname, qtype, \"check\" FROM crosscheck_queue WHERE ?1 IS NOT NULL LIMIT 1000"
                 } else if synced {
                     "SELECT qname, qtype, \"check\" FROM crosscheck_queue WHERE first_seen < ?1 AND stamped = 1 LIMIT 1000"
@@ -634,7 +696,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
             // The counts commit with the drop (README §2 Restarts).
             let mut counts: Vec<_> = rows.iter().map(|(_, _, c)| count(c, "dropped")).collect();
             if !rows.is_empty() {
-                let reason = if cc.enabled && cc.resolver.is_some() { DropReason::TooOld } else { DropReason::NoLongerApplies };
+                let reason = if cc.enabled && cc.group.is_some() { DropReason::TooOld } else { DropReason::NoLongerApplies };
                 counts.push(reason.metric("crosscheck", now, f64::from(u32::try_from(rows.len())?)));
             }
             crate::metrics::outbox::queue_in(&tx, &counts, &clock)?;
@@ -651,9 +713,15 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
         flush_counts(state).await;
     }
     let cc = settings.crosscheck.clone();
-    let (true, Some(resolver), Some(client)) = (cc.enabled, cc.resolver.clone(), rt.client()) else {
+    let group = state.config.refs().crosscheck.clone();
+    let (true, Some(group), Some(client)) = (cc.enabled, group, rt.client()) else {
         return Ok(0);
     };
+    // A group that is gone, too large or holds a plain member has no member to ask (validation
+    // reports it); the items wait, and age out.
+    if group.members.is_empty() {
+        return Ok(0);
+    }
     if !state.clock.synced() || state.scheduler.light.is_full() {
         return Ok(0);
     }
@@ -699,21 +767,12 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
             _ = state.shutdown.cancelled() => break,
             _ = rt.limiter.acquire() => {}
         }
-        let (st, client, resolver) = (state.clone(), client.clone(), resolver.clone());
+        let (st, client, group) = (state.clone(), client.clone(), group.clone());
         let Ok(claim) = rt.claims.claim((it.qname.clone(), it.qtype.clone()), 1) else {
             break;
         };
-        let job = claim.spawn(&state.scheduler.light, &["crosscheck"], move |_| async move {
-            let settings = st.settings();
-            if !st.clock.synced()
-                || !st.restore.is_current(generation)
-                || !settings.crosscheck.enabled
-                || settings.crosscheck.resolver.as_ref() != Some(&resolver)
-            {
-                return Ok(());
-            }
-            let asked = ask(client.as_ref(), &resolver, &it.qname, &it.qtype).await;
-            apply(&st, vec![(it, asked)], generation).await
+        let job = claim.spawn(&state.scheduler.light, &["crosscheck"], move |_| {
+            check_item(st, client, group, it, generation)
         });
         let Some(h) = job else {
             break;
@@ -723,6 +782,79 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     }
     Ok(done)
 }
+
+/// One check of a turn, in the light lane: asks an independent member of the group and stores
+/// the result. Nothing when the clock, a restore, the setting or the group changed since the turn
+/// began (the next turn uses the new members).
+async fn check_item(
+    st: SharedState,
+    client: Arc<dyn DnsServerClient>,
+    group: CrosscheckGroup,
+    it: Item,
+    generation: u64,
+) -> anyhow::Result<()> {
+    if !st.clock.synced()
+        || !st.restore.is_current(generation)
+        || !st.settings().crosscheck.enabled
+        || st.config.refs().crosscheck.as_ref() != Some(&group)
+    {
+        return Ok(());
+    }
+    let ctx = queued_context(&st, &it).await?;
+    let rt = &st.dnssec.crosscheck;
+    let refs = st.config.refs();
+    // The group, or the references, may have changed while the context was read: the item stays
+    // queued for the next turn, with no attempt spent.
+    if !refs.loaded || refs.crosscheck.as_ref() != Some(&group) {
+        return Ok(());
+    }
+    let attempt = usize::try_from(it.attempts).unwrap_or(0);
+    let picked = ctx.answered.independent_of(&refs).map(|answered| {
+        rt.pick(&group, attempt, |m: &CrosscheckMember| {
+            !answered.iter().any(|f| f.shares(&m.identity))
+        })
+        .cloned()
+    });
+    let (asked, member) = match picked {
+        Some(Some(member)) => {
+            let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
+            rt.record(&member, &asked);
+            (asked, Some(member))
+        }
+        Some(None) => (Asked::NoAnswer(NOT_INDEPENDENT.into(), None), None),
+        None => (Asked::NoAnswer(NOT_KNOWN.into(), None), None),
+    };
+    let by = AskedBy {
+        group: group.id.clone(),
+        member,
+    };
+    apply(&st, vec![(it, asked, by)], generation).await
+}
+
+/// The item's gathered context as queued now (empty when it is no longer queued).
+async fn queued_context(st: &SharedState, it: &Item) -> anyhow::Result<Context> {
+    let (q, t) = (it.qname.clone(), it.qtype.clone());
+    st.db
+        .read(move |c| {
+            Ok::<_, anyhow::Error>(
+                c.query_row(
+                    "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
+                    params![q, t],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .map(|c| Context::parse(c.as_deref()))
+                .unwrap_or_default(),
+            )
+        })
+        .await
+}
+
+/// Why a check has no answer when no member of the group is independent of who answered.
+const NOT_INDEPENDENT: &str =
+    "no member of the cross-check's group is independent of the upstreams that answered";
+/// Why a check has no answer when who answered isn't known in full.
+const NOT_KNOWN: &str = "which upstreams answered isn't known in full (too many, or a group that is gone)";
 
 /// Runs turns until nothing is due (tests).
 pub async fn drain(state: &SharedState) -> anyhow::Result<usize> {
@@ -737,12 +869,23 @@ pub async fn drain(state: &SharedState) -> anyhow::Result<usize> {
     Ok(total)
 }
 
+/// Which member of which group answered a check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskedBy {
+    pub group: String,
+    /// `None` when no member could be asked (none independent of the answering group).
+    pub member: Option<CrosscheckMember>,
+}
+
 /// Applies checks' answers (one check's, as it ends); nothing when a restore committed since the
-/// turn began (core.md §2).
-async fn apply(state: &SharedState, results: Vec<(Item, Asked)>, generation: u64) -> anyhow::Result<()> {
+/// turn began (core.md §2). Each answer names the member that gave it, from the snapshot its
+/// query used.
+async fn apply(
+    state: &SharedState,
+    results: Vec<(Item, Asked, AskedBy)>,
+    generation: u64,
+) -> anyhow::Result<()> {
     let settings = state.settings();
-    let block_page = settings.crosscheck.block_page_ips.clone();
-    let resolver = settings.crosscheck.resolver.clone();
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let now = state.clock.now();
     let alerts = state.alerts.clone();
@@ -754,13 +897,18 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked)>, generation: u64
                 return Ok((Vec::new(), Changes::default()));
             }
             let tx = c.transaction()?;
+            // The references as of this commit (on the writer, after any config commit that
+            // came first): an edit that committed while the result waited is judged too.
+            let refs = st.config.refs();
+            // Who answered and the block pages, judged from that one snapshot.
+            let block_page = refs.block_page_ips.clone();
             let mut ch = Changes::default();
             let mut counts = Vec::new();
             let mut new: Vec<(i64, String)> = Vec::new();
             // Checks retried or ended (the `dnssec_queued` UI event, api.md §7: the queue view
             // changes without a DNSSEC result).
             let mut changed = crate::web::events::DnssecQueuedEvent::default();
-            for (it, asked) in &results {
+            for (it, asked, by) in &results {
                 if let Asked::Retry(_) = asked
                     && let Ok(attempt) = crate::queues::RetryBudget(MAX_ATTEMPTS).after_failure(it.attempts)
                 {
@@ -785,6 +933,19 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked)>, generation: u64
                 else {
                     continue;
                 };
+                let unknown = Asked::NoAnswer(NOT_KNOWN.into(), None);
+                let asked = match next_step(by, &ctx, &refs) {
+                    Next::Retry(after) => {
+                        tx.execute(
+                            "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
+                            params![it.qname, it.qtype, crate::util::ts(&(now + after))],
+                        )?;
+                        changed.crosscheck_retried += 1;
+                        continue;
+                    }
+                    Next::End { unknown: true } => &unknown,
+                    Next::End { unknown: false } => asked,
+                };
                 tx.execute(
                     "DELETE FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
                     params![it.qname, it.qtype],
@@ -796,66 +957,8 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked)>, generation: u64
                 if result == "disagree"
                     && let Asked::Answer(a) = asked
                 {
-                    let groups: Vec<String> = if ctx.groups.is_empty() {
-                        vec![String::new()]
-                    } else {
-                        ctx.groups.clone()
-                    };
-                    let domain = crate::psl::grouping_key(&it.qname);
-                    for g in groups {
-                        let key = format!("upstream_disagrees:{domain}:{g}");
-                        let recs: Vec<&RecRef> = ctx
-                            .records
-                            .iter()
-                            .filter(|r| r.group.as_deref().unwrap_or("") == g)
-                            .collect();
-                        let details = json!({
-                            "check": it.check.as_str(),
-                            "name": it.qname,
-                            "qtype": it.qtype,
-                            "domain": domain,
-                            "upstream_group": g,
-                            "upstream": {"rcode": ctx.rcode, "addresses": ctx.addrs},
-                            "resolver": {
-                                "rcode": a.rcode, "addresses": a.addrs, "ede": a.ede,
-                                "server": resolver.as_ref().map(|r| json!({"ip": r.ip, "port": r.port, "tls_host": r.tls_host, "operator": r.operator})),
-                            },
-                            "edges": ctx.edges,
-                            "clients": recs.iter().map(|r| r.client.clone()).collect::<Vec<_>>(),
-                        });
-                        let title = format!(
-                            "Upstream group {} answered {} {} {} where the cross-check resolver returned {}",
-                            crate::util::sanitize_for_message(&g, 64),
-                            crate::util::sanitize_for_message(&it.qname, 128),
-                            it.qtype,
-                            if it.check == Check::Negative { ctx.rcode.as_str() } else { "a sinkhole address" },
-                            if a.addrs.is_empty() { "data".to_string() } else { a.addrs.join(", ") }
-                        );
-                        // Keyed on (domain, group): the edge is where it was seen (none once
-                        // several edges' records raised it), no per-edge share.
-                        let spec = RaiseSpec::new("upstream_disagrees", Severity::Warning, key.clone(), title, details)
-                            .seen_on_edges(&ctx.edges);
-                        let rule = crate::logs::evidence::EvidenceRule {
-                            domain: domain.clone(),
-                            ..Default::default()
-                        };
-                        if let Some(id) =
-                            crate::logs::evidence::raise_security_with_rule_in(&alerts, &tx, &spec, &rule, &mut ch)?
-                        {
-                            new.push((id, domain.clone()));
-                        }
-                        // The resolver's answer, beside the copied records and their answers,
-                        // charged to the shared evidence budget (core.md §9).
-                        let id: Option<i64> = tx
-                            .query_row("SELECT id FROM alerts WHERE dedupe_key = ?1", [&key], |r| r.get(0))
-                            .optional()?;
-                        if let Some(id) = id {
-                            let aid = format!("crosscheck:{}", &blake3::hash(&a.wire).to_hex()[..16]);
-                            st.analysis
-                                .capture
-                                .add_answer_in(&tx, id, &aid, "crosscheck", &a.wire, total)?;
-                        }
-                    }
+                    let d = Disagreement { it, answer: a, by, ctx: &ctx };
+                    new.extend(raise_disagreement(&st, &alerts, &tx, &d, total, &mut ch)?);
                 }
             }
             // The counts commit with the results (README §2 Restarts).
@@ -882,6 +985,149 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked)>, generation: u64
         });
     }
     Ok(())
+}
+
+/// What becomes of an answered item, judged against the references as committed now.
+enum Next {
+    /// Checked again after this long.
+    Retry(jiff::SignedDuration),
+    /// Ends with its answer, or with no answer when who answered it isn't known (`unknown`).
+    End { unknown: bool },
+}
+
+fn next_step(by: &AskedBy, ctx: &Context, refs: &crate::config::shared::Refs) -> Next {
+    // Unread references (a publication that couldn't read them) can't judge who answered or
+    // what a block page is: the item waits for them, unchanged.
+    if !refs.loaded {
+        return Next::Retry(jiff::SignedDuration::from_secs(30));
+    }
+    let shares = |v: &[crate::config::shared::Identity], m: &crate::config::shared::Identity| {
+        v.iter().any(|f| f.shares(m))
+    };
+    match (&by.member, ctx.answered.independent_of(refs)) {
+        // Nobody was asked (no member was independent then), but the group as committed now has
+        // one: the item is checked again rather than ended with no answer.
+        (None, Some(v))
+            if refs
+                .crosscheck
+                .as_ref()
+                .is_some_and(|g| g.members.iter().any(|m| !shares(&v, &m.identity))) =>
+        {
+            Next::Retry(jiff::SignedDuration::ZERO)
+        }
+        // Once who answered isn't known in full, it ends with none.
+        (Some(_), None) => Next::End { unknown: true },
+        // A record that joined while the query was out may have been answered by an upstream the
+        // asked member isn't independent of: the item is checked again, by a member independent
+        // of every upstream that answered it now (or ends with no answer if none is).
+        (Some(m), Some(v)) if shares(&v, &m.identity) => Next::Retry(jiff::SignedDuration::ZERO),
+        _ => Next::End { unknown: false },
+    }
+}
+
+/// A check whose resolver disagreed with the upstream.
+struct Disagreement<'a> {
+    it: &'a Item,
+    answer: &'a ResolverAnswer,
+    by: &'a AskedBy,
+    ctx: &'a Context,
+}
+
+/// Raises `upstream_disagrees` for a disagreement, one per registrable domain and upstream group,
+/// with the resolver's answer as evidence (charged to the shared budget, `total`). Returns the
+/// new alerts, with the domain their evidence capture follows.
+fn raise_disagreement(
+    st: &SharedState,
+    alerts: &crate::alerts::Alerts,
+    tx: &Transaction<'_>,
+    d: &Disagreement<'_>,
+    total: u64,
+    ch: &mut Changes,
+) -> anyhow::Result<Vec<(i64, String)>> {
+    let (it, a, by, ctx) = (d.it, d.answer, d.by, d.ctx);
+    let groups: Vec<String> = if ctx.groups.is_empty() {
+        vec![String::new()]
+    } else {
+        ctx.groups.clone()
+    };
+    let domain = crate::psl::grouping_key(&it.qname);
+    let server = by.member.as_ref().map(|m| {
+        json!({
+            "group": by.group, "upstream": m.upstream,
+            "ip": m.server.ip, "port": m.server.port,
+            "tls_host": m.server.tls_host, "operator": m.operator,
+        })
+    });
+    // The member that answered is independent of every upstream that answered the item's
+    // records ([`apply`] checks it again as the result is stored), so each group's alert stands.
+    let mut new = Vec::new();
+    for g in groups {
+        let key = format!("upstream_disagrees:{domain}:{g}");
+        let clients: Vec<String> = ctx
+            .records
+            .iter()
+            .filter(|r| r.group.as_deref().unwrap_or("") == g)
+            .map(|r| r.client.clone())
+            .collect();
+        let details = json!({
+            "check": it.check.as_str(),
+            "name": it.qname,
+            "qtype": it.qtype,
+            "domain": domain,
+            "upstream_group": g,
+            "upstream": {"rcode": ctx.rcode, "addresses": ctx.addrs},
+            "resolver": {"rcode": a.rcode, "addresses": a.addrs, "ede": a.ede, "server": server},
+            "edges": ctx.edges,
+            "clients": clients,
+        });
+        let title = format!(
+            "Upstream group {} answered {} {} {} where the cross-check resolver returned {}",
+            crate::util::sanitize_for_message(&g, 64),
+            crate::util::sanitize_for_message(&it.qname, 128),
+            it.qtype,
+            if it.check == Check::Negative {
+                ctx.rcode.as_str()
+            } else {
+                "a sinkhole address"
+            },
+            if a.addrs.is_empty() {
+                "data".to_string()
+            } else {
+                a.addrs.join(", ")
+            }
+        );
+        // Keyed on (domain, group): the edge is where it was seen (none once several edges'
+        // records raised it), no per-edge share.
+        let spec = RaiseSpec::new(
+            "upstream_disagrees",
+            Severity::Warning,
+            key.clone(),
+            title,
+            details,
+        )
+        .seen_on_edges(&ctx.edges);
+        let rule = crate::logs::evidence::EvidenceRule {
+            domain: domain.clone(),
+            ..Default::default()
+        };
+        if let Some(id) = crate::logs::evidence::raise_security_with_rule_in(alerts, tx, &spec, &rule, ch)? {
+            new.push((id, domain.clone()));
+        }
+        // The resolver's answer, beside the copied records and their answers, charged to the
+        // shared evidence budget (core.md §9).
+        let id: Option<i64> = tx
+            .query_row("SELECT id FROM alerts WHERE dedupe_key = ?1", [&key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(id) = id {
+            let aid = format!("crosscheck:{}", &blake3::hash(&a.wire).to_hex()[..16]);
+            st.analysis
+                .capture
+                .add_answer_in(tx, id, &aid, "crosscheck", &a.wire, total)?;
+        }
+    }
+    Ok(new)
 }
 
 /// One queued cross-check of an unsigned answer (core.md §8 Cross-check; the DNSSEC page's
@@ -943,6 +1189,80 @@ async fn flush_counts(state: &SharedState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #11: a member that timed out is passed over for the next query while another hasn't
+    /// failed; an answer clears it; with every member failed, the group's order applies again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_member_moves_the_next_query_on() {
+        let member = |id: &str| CrosscheckMember {
+            upstream: id.into(),
+            operator: "quad9".into(),
+            server: DnsServer {
+                transport: picket_api::edge_config::UpstreamProtocol::Dot,
+                ip: "192.0.2.1".parse().unwrap(),
+                port: 853,
+                tls_host: Some("dns.example".into()),
+                trust_store: None,
+                path: None,
+            },
+            identity: crate::config::shared::Identity {
+                upstream: id.into(),
+                ip: "192.0.2.1".parse().unwrap(),
+                operator: Some("quad9".into()),
+                domain: None,
+            },
+        };
+        let group = CrosscheckGroup {
+            id: "checker".into(),
+            members: vec![member("a"), member("b")],
+        };
+        let rt = Runtime::default();
+        let pick = |rt: &Runtime| rt.pick(&group, 0, |_| true).map(|m| m.upstream.clone());
+        assert_eq!(pick(&rt).as_deref(), Some("a"));
+        rt.record(&group.members[0], &Asked::Retry("timeout".into()));
+        assert_eq!(pick(&rt).as_deref(), Some("b"), "a is passed over");
+        rt.record(&group.members[1], &Asked::Retry("timeout".into()));
+        assert_eq!(
+            pick(&rt).as_deref(),
+            Some("a"),
+            "every member failed: the group's order"
+        );
+        rt.record(&group.members[0], &Asked::NoAnswer("SERVFAIL".into(), None));
+        assert_eq!(pick(&rt).as_deref(), Some("a"), "an answer clears it");
+        tokio::time::advance(SKIP_FAILED + Duration::from_secs(1)).await;
+        assert_eq!(pick(&rt).as_deref(), Some("a"));
+        assert!(
+            rt.pick(
+                &CrosscheckGroup {
+                    id: "empty".into(),
+                    members: vec![]
+                },
+                0,
+                |_| true
+            )
+            .is_none()
+        );
+        // An item's retries go to the other members in turn, the failed marker long gone.
+        let rt = Runtime::default();
+        let by_attempt: Vec<String> = (0..3)
+            .map(|a| rt.pick(&group, a, |_| true).unwrap().upstream.clone())
+            .collect();
+        assert_eq!(by_attempt, ["a", "b", "a"]);
+        // A member that isn't independent of the answering group is never picked.
+        assert_eq!(rt.pick(&group, 0, |m| m.upstream != "a").unwrap().upstream, "b");
+        assert!(rt.pick(&group, 0, |_| false).is_none());
+        // A member that answers REFUSED is passed over too.
+        let rt = Runtime::default();
+        let refused = ResolverAnswer {
+            rcode: "REFUSED".into(),
+            ..Default::default()
+        };
+        rt.record(
+            &group.members[0],
+            &Asked::NoAnswer("REFUSED".into(), Some(refused)),
+        );
+        assert_eq!(rt.pick(&group, 0, |_| true).unwrap().upstream, "b");
+    }
 
     #[test]
     fn judging() {

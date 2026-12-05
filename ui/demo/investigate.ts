@@ -107,7 +107,7 @@ function addRecords(s: DemoState, now: number, like: { device: string; qname: st
       decision: like.decision,
       reason: like.decision === "block" ? { step: 3, bundle: like.bundle, key: like.qname, kind: "subs", stage: "query" } : null,
       answers: like.decision === "block" ? ["0.0.0.0"] : ["203.0.113.44"],
-      upstream: like.decision === "block" ? null : { cached: false, group: "cloudflare", ms: 18, stale: false, upstream: "cloudflare-dot" },
+      upstream: like.decision === "block" ? null : { cached: false, group: "cloudflare", ms: 18, stale: false, upstream: "cloudflare--dot-v4a" },
     } as LogRecord;
   });
   s.logs.push(...added);

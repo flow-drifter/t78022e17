@@ -71,8 +71,12 @@ pub const CLIENT_QPS: RangeInclusive<u32> = 1..=100_000;
 pub const CLIENT_INFLIGHT: RangeInclusive<u32> = 1..=4_096;
 /// Firewall interfaces, and a UniFi redirect's interfaces (the helper refuses more).
 pub const FIREWALL_INTERFACES: usize = 64;
-/// Certificates one upstream's `trust_store` holds.
+/// Address ranges in each of the firewall's lists (`always_reachable`, `exempt_sources`).
+pub const FIREWALL_NETS: usize = 4_096;
+/// Certificates one trust store holds (an upstream's or a lookup provider's `trust_store`).
 pub const TRUST_STORE_CERTS: usize = 256;
+/// The largest trust store, as PEM text.
+pub const TRUST_STORE_BYTES: usize = 64 * 1024;
 
 // --- Query logs ---------------------------------------------------------------------------------
 

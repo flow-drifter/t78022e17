@@ -5,12 +5,19 @@ pub mod applies;
 pub mod credentials;
 pub mod export;
 pub mod journal;
+pub mod layers;
+pub mod live;
 pub mod model;
+pub mod net_live;
+pub mod networks;
+pub mod presets;
 pub mod refs;
 pub mod secrets;
+pub mod shared;
 pub mod sources;
 pub mod store;
 pub mod system;
+pub mod trust;
 pub mod validate;
 
 use std::sync::Arc;
@@ -90,7 +97,106 @@ pub struct ConfigStore {
     /// Where secret values come from, core's own store first (#122).
     sources: Arc<sources::Sources>,
     settings: Arc<ArcSwap<Settings>>,
+    /// The shared references as they run (core's resolver, the cross-check's group, the web
+    /// port's allow lists), published with the settings after each commit (#11, [`shared`]).
+    refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
+    /// Reads the shared references again after a publication failed to ([`Publisher`]).
+    refs_retry: Arc<RefsRetry>,
+}
+
+/// Reading the shared references again, in the background, after a commit's publication failed
+/// to read them: until a read succeeds, core's resolver and the cross-check stay stopped and the
+/// web port answers `503` to every request, its allow lists unknown (fail closed). A transient
+/// fault mustn't outlast itself until the next commit or a restart: the web port can't be used to
+/// make that commit, so a fault would otherwise lock the admin out.
+struct RefsRetry {
+    /// The runtime the store was made on (the writer thread has none of its own).
+    rt: Option<tokio::runtime::Handle>,
+    running: std::sync::atomic::AtomicBool,
+    /// The running settings: a successful read stores them with the references, so the runtime
+    /// never combines a commit's references with an older policy.
+    settings: Arc<ArcSwap<Settings>>,
+}
+
+impl RefsRetry {
+    /// Starts the retry unless one runs: 1 s, doubling to a minute, until a read succeeds. Each
+    /// read and its store run on the writer, serialized with every commit's publication, then the
+    /// generation moves on, so the runtime follows.
+    fn start(
+        self: &Arc<Self>,
+        db: Db,
+        refs: Arc<ArcSwap<shared::Refs>>,
+        generation: Arc<watch::Sender<u64>>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let Some(rt) = self.rt.clone() else {
+            return;
+        };
+        // The caller stored unread references just before: this fence pairs with the retry's
+        // below, so either this sees the retry finished or the retry sees the new references
+        // (a store-load pattern that weaker orderings let both sides miss).
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        rt.spawn(async move {
+            loop {
+                Self::read_until_loaded(&db, &refs, &me.settings, &generation).await;
+                me.running.store(false, Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                // A publication that failed while this retry was finishing saw it running and
+                // left the references to it: carry on unless they are read or another retry
+                // has started.
+                if refs.load().loaded || me.running.swap(true, Ordering::SeqCst) {
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn read_until_loaded(
+        db: &Db,
+        refs: &Arc<ArcSwap<shared::Refs>>,
+        settings: &Arc<ArcSwap<Settings>>,
+        generation: &Arc<watch::Sender<u64>>,
+    ) {
+        let mut wait = std::time::Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(wait).await;
+            if refs.load().loaded {
+                return;
+            }
+            // On the writer, like a commit's publication: the read is the latest commit's and
+            // nothing publishes between it and the store, so a commit's newer settings or
+            // references are never replaced by an older read.
+            let (r_, s_, g_) = (refs.clone(), settings.clone(), generation.clone());
+            let read = db
+                .write(move |c| {
+                    if r_.load().loaded {
+                        return Ok(());
+                    }
+                    let r = shared::load_refs(c).map_err(CoreError::Other)?;
+                    let s = crate::settings::load(c).map_err(CoreError::Other)?;
+                    s_.store(Arc::new(s));
+                    r_.store(Arc::new(r));
+                    g_.send_modify(|g| *g = g.wrapping_add(1));
+                    tracing::info!(
+                        "the shared references were read again; core's resolver, the cross-check and the web port's allow lists resume"
+                    );
+                    Ok::<_, CoreError>(())
+                })
+                .await;
+            match read {
+                Ok(()) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading the shared references again failed; retrying");
+                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
+                }
+            }
+        }
+    }
 }
 
 impl ConfigStore {
@@ -109,14 +215,52 @@ impl ConfigStore {
             db.clone(),
             secrets_key.clone(),
         )));
+        let settings = Arc::new(ArcSwap::from_pointee(settings));
         Self {
             modules,
             db,
             secrets_key,
             sources,
-            settings: Arc::new(ArcSwap::from_pointee(settings)),
+            settings: settings.clone(),
+            refs: Default::default(),
             generation: Arc::new(tx),
+            refs_retry: Arc::new(RefsRetry {
+                rt: tokio::runtime::Handle::try_current().ok(),
+                running: Default::default(),
+                settings,
+            }),
         }
+    }
+
+    /// Reads the shared references from core.db (at start; commits publish them afterwards).
+    pub async fn load_refs(&self) -> CoreResult<()> {
+        let refs = self
+            .db
+            .read(|c| shared::load_refs(c).map_err(CoreError::Other))
+            .await?;
+        self.refs.store(Arc::new(refs));
+        Ok(())
+    }
+
+    /// The shared references as they run now (cheap): core's resolver and the cross-check's
+    /// group, resolved from the upstreams and groups they name.
+    pub fn refs(&self) -> Arc<shared::Refs> {
+        self.refs.load_full()
+    }
+
+    /// Core's resolver as it runs now: `None` for the host's. Before the references are read
+    /// (`load_refs`), a group with no member, which builds no client: nothing falls back to the
+    /// host's resolver because the setting wasn't read yet.
+    pub fn core_resolver(&self) -> Option<crate::settings::ResolverGroup> {
+        let r = self.refs();
+        if !r.loaded {
+            return Some(crate::settings::ResolverGroup {
+                id: "(not read yet)".into(),
+                order: picket_download::client::resolver::MemberOrder::Failover,
+                members: vec![],
+            });
+        }
+        r.core_resolver.clone()
     }
 
     pub fn db(&self) -> &Db {
@@ -138,7 +282,10 @@ impl ConfigStore {
     fn publisher(&self) -> Publisher {
         Publisher {
             settings: self.settings.clone(),
+            refs: self.refs.clone(),
             generation: self.generation.clone(),
+            db: self.db.clone(),
+            retry: self.refs_retry.clone(),
         }
     }
 
@@ -244,7 +391,7 @@ impl ConfigStore {
                 let mut out = store::apply_selected(&tx, kind, op, &actor, opts, &modules)?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 out.models = Some(std::sync::Arc::new((before, after)));
                 Ok::<_, CoreError>(out)
             })
@@ -300,7 +447,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 let out = f(&tx)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 Ok::<_, CoreError>(out)
             })
             .await
@@ -320,7 +467,7 @@ impl ConfigStore {
                 let out = f(&tx)?;
                 tx.commit()?;
                 if changed(&out) {
-                    p.publish(None);
+                    p.publish(c, None);
                 }
                 Ok::<_, CoreError>(out)
             })
@@ -343,8 +490,16 @@ impl ConfigStore {
                 let out = f(&tx, key.as_deref())?;
                 tx.commit()?;
                 after(&out);
-                let settings = crate::settings::load(c).map_err(CoreError::Other)?;
-                p.publish(Some(settings));
+                // The commit stands whatever happens next: it is published (the shared
+                // references read again, or failing closed) even when the settings can't be read.
+                let settings = crate::settings::load(c);
+                let failed = settings.as_ref().err().map(|e| format!("{e:#}"));
+                p.publish_read(c, Some(settings));
+                if let Some(e) = failed {
+                    return Err(CoreError::Other(anyhow::anyhow!(
+                        "the change was committed, but its settings couldn't be read back ({e}); core stops what depends on them until they are"
+                    )));
+                }
                 Ok::<_, CoreError>(out)
             })
             .await
@@ -369,8 +524,14 @@ impl ConfigStore {
                 if !after(&out) {
                     return Ok::<_, CoreError>((out, false));
                 }
-                let settings = crate::settings::load(c).map_err(CoreError::Other)?;
-                p.publish(Some(settings));
+                let settings = crate::settings::load(c);
+                let failed = settings.as_ref().err().map(|e| format!("{e:#}"));
+                p.publish_read(c, Some(settings));
+                if let Some(e) = failed {
+                    return Err(CoreError::Other(anyhow::anyhow!(
+                        "the change was committed, but its settings couldn't be read back ({e}); core stops what depends on them until they are"
+                    )));
+                }
                 Ok((out, true))
             })
             .await
@@ -396,7 +557,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 let s = store::apply_settings_from(&tx, &patch, &actor, false, base.as_deref(), &modules)?;
                 tx.commit()?;
-                p.publish(Some(s.clone()));
+                p.publish(c, Some(s.clone()));
                 Ok::<_, CoreError>(s)
             })
             .await
@@ -409,7 +570,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 store::reorder_clients(&tx, &names, &actor)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 Ok::<_, CoreError>(())
             })
             .await
@@ -443,7 +604,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 store::set_secret(&tx, key.as_deref(), &name, &value, &actor)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 Ok::<_, CoreError>(())
             })
             .await
@@ -457,7 +618,7 @@ impl ConfigStore {
                 let tx = c.transaction()?;
                 store::delete_secret(&tx, &name, &actor)?;
                 tx.commit()?;
-                p.publish(None);
+                p.publish(c, None);
                 Ok::<_, CoreError>(())
             })
             .await
@@ -486,13 +647,54 @@ impl ConfigStore {
 /// and a generation bump. Called on the writer thread, right after the commit.
 struct Publisher {
     settings: Arc<ArcSwap<Settings>>,
+    refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
+    db: Db,
+    retry: Arc<RefsRetry>,
 }
 
 impl Publisher {
-    fn publish(&self, settings: Option<Settings>) {
-        if let Some(s) = settings {
-            self.settings.store(Arc::new(s));
+    /// Publishes a commit: the new settings (when they changed), the shared references read
+    /// again from `c` (an edit to an upstream or a group changes what a reference resolves to,
+    /// whatever entity the commit touched), then the next generation.
+    fn publish(&self, c: &rusqlite::Connection, settings: Option<Settings>) {
+        self.publish_read(c, settings.map(Ok));
+    }
+
+    /// [`Publisher::publish`] with the settings as read after the commit: one that can't be read
+    /// fails closed with the references, so the runtime never pairs the commit's references with
+    /// the settings from before it; both are read again in the background ([`RefsRetry`]).
+    fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+        // Unread references mean an earlier publication failed to read them or its settings: the
+        // settings running may be older than what is committed, so this one reads them too
+        // rather than pairing the committed references with them.
+        let settings = settings.or_else(|| (!self.refs.load().loaded).then(|| crate::settings::load(c)));
+        let loaded = match settings {
+            None => shared::load_refs(c),
+            Some(Ok(s)) => {
+                self.settings.store(Arc::new(s));
+                shared::load_refs(c)
+            }
+            Some(Err(e)) => Err(e.context("reading the settings after a commit")),
+        };
+        match loaded {
+            Ok(r) => {
+                if **self.refs.load() != r {
+                    self.refs.store(Arc::new(r));
+                }
+            }
+            // The commit stands, but what it resolves to is unknown: fail closed. Not-loaded
+            // references build no resolver client (`core_resolver`), give the cross-check no
+            // member and leave the web port's allow lists unknown (it answers `503`), so nothing
+            // keeps using the route or the access the commit may have replaced. They are read
+            // again in the background until a read succeeds ([`RefsRetry`]), and by the next
+            // commit's publication.
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed; core's resolver, the cross-check and the web port stop until they are read again");
+                self.refs.store(Arc::new(shared::Refs::default()));
+                self.retry
+                    .start(self.db.clone(), self.refs.clone(), self.generation.clone());
+            }
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }
@@ -533,14 +735,105 @@ mod tests {
         let gen_rx = c.subscribe();
         let resume = c.db().pause_writer();
         poll_once_then_drop(c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["10.0.0.0/8"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "private"}]}}),
             Actor::cli(),
         ));
         resume.send(()).unwrap();
         assert!(c.db().ping(std::time::Duration::from_secs(5)).await);
-        assert_eq!(stored(&c).await.web.allow_cidrs, vec!["10.0.0.0/8"]);
-        assert_eq!(c.settings().web.allow_cidrs, vec!["10.0.0.0/8"]);
+        let private = vec![model::NetworkRef::new("private")];
+        assert_eq!(stored(&c).await.web.allow_networks, private);
+        assert_eq!(c.settings().web.allow_networks, private);
+        assert!(c.refs().allow.web.contains(&"10.0.0.0/8".parse().unwrap()));
         assert!(gen_rx.has_changed().unwrap(), "subscribers are told");
+    }
+
+    /// A publication that can't read the shared references fails closed, and they are read
+    /// again in the background once they can be: a transient fault doesn't outlast itself.
+    #[tokio::test]
+    async fn a_failed_reference_read_fails_closed_and_is_read_again() {
+        let (_d, c) = store();
+        c.load_refs().await.unwrap();
+        assert!(c.refs().loaded);
+        let rename = |from: &'static str, to: &'static str| {
+            c.db().write(move |db| {
+                db.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+                Ok::<_, anyhow::Error>(())
+            })
+        };
+        rename("upstream_groups", "saved_groups").await.unwrap();
+        let p = c.publisher();
+        c.db()
+            .write(move |db| {
+                p.publish(db, None);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            !c.refs().loaded,
+            "unread: core's resolver and the cross-check stop"
+        );
+        assert!(
+            c.refs().allow.web.is_empty(),
+            "and the web port's allow list is unknown"
+        );
+        let generation = *c.subscribe().borrow();
+        rename("saved_groups", "upstream_groups").await.unwrap();
+        for _ in 0..50 {
+            if c.refs().loaded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(c.refs().loaded, "read again without another commit");
+        assert!(
+            crate::net::nets_contain(&c.refs().allow.web, "192.0.2.1".parse().unwrap()),
+            "the web port admits again: the default allow list names everyone"
+        );
+        assert!(*c.subscribe().borrow() > generation, "the runtime is told");
+    }
+
+    /// A commit whose settings couldn't be read back leaves the references unread; the next
+    /// publication, even one that changes no setting, reads the committed settings with them, so
+    /// the runtime never keeps the older settings beside loaded references.
+    #[tokio::test]
+    async fn a_later_publication_reads_settings_an_earlier_one_could_not() {
+        let (_d, c) = store();
+        c.load_refs().await.unwrap();
+        let before = c.settings().alerts.evidence_total_mib;
+        let p = c.publisher();
+        c.db()
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO settings(key, value_json) VALUES ('alerts.evidence_total_mib', ?1)",
+                    [(before + 1).to_string()],
+                )?;
+                p.publish_read(db, Some(Err(anyhow::anyhow!("unreadable"))));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(!c.refs().loaded, "fails closed");
+        assert_eq!(
+            c.settings().alerts.evidence_total_mib,
+            before,
+            "the older settings still run"
+        );
+        let p = c.publisher();
+        c.db()
+            .write(move |db| {
+                p.publish(db, None);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(c.refs().loaded);
+        assert_eq!(
+            c.settings().alerts.evidence_total_mib,
+            before + 1,
+            "the committed settings run with the references"
+        );
+        assert_eq!(*c.settings(), stored(&c).await);
     }
 
     #[tokio::test]
@@ -550,21 +843,22 @@ mod tests {
         let resume = c.db().pause_writer();
         let waker = futures_util::task::noop_waker();
         let mut first = pin!(c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["0.0.0.0/0"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "everyone"}]}}),
             Actor::cli()
         ));
         assert!(first.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         resume.send(()).unwrap();
         // The second save commits after the first and restricts access.
         c.patch_settings(
-            serde_json::json!({"web": {"allow_cidrs": ["127.0.0.1/32"]}}),
+            serde_json::json!({"web": {"allow_networks": [{"network": "this-machine"}]}}),
             Actor::cli(),
         )
         .await
         .unwrap();
         // The first caller resumes last.
         first.await.unwrap();
-        assert_eq!(stored(&c).await.web.allow_cidrs, vec!["127.0.0.1/32"]);
-        assert_eq!(c.settings().web.allow_cidrs, vec!["127.0.0.1/32"]);
+        let local = vec![model::NetworkRef::new("this-machine")];
+        assert_eq!(stored(&c).await.web.allow_networks, local);
+        assert_eq!(c.settings().web.allow_networks, local);
     }
 }

@@ -534,11 +534,19 @@ await capture("/query-summary?profile=p1&window=24h", "/query-summary?profile=p1
 await capture("/query-summary?device=tablet&window=24h", "/query-summary?device=tablet (revoked)");
 
 
-// Lookup provider: create, status, Test now, flush.
-const lp = await ui("POST", "/lookup-providers", { id: "q9", name: "q9", module: dns.id, category: "security", config: (out[`POST /lookup-modules/${dns.id}/presets/${preset?.id}`]?.body?.config) ?? {} });
+// Lookup provider: what a draft inherits, create, its resolved view, status, Test now, flush.
+// It names its preset and sets nothing itself (#12): the preset is a live reference, so its
+// config is the preset's as this release builds it, not a copy.
+for (const [name, draft] of [["dns", { module: dns.id, preset: null }], [preset?.id, { module: dns.id, preset: preset ? { id: preset.id, params: {} } : null }]]) {
+  const { module, ...rest } = draft;
+  const r = await ui("POST", `/lookup-modules/${module}/resolve`, rest);
+  keep(`POST /lookup-providers/resolve (${name})`, { status: r.status, body: r.json });
+}
+const lp = await ui("POST", "/lookup-providers", { id: "q9", name: "q9", module: dns.id, preset: preset ? { id: preset.id, params: {} } : null });
 keep("POST /lookup-providers", { status: lp.status, body: lp.json });
 if (lp.status < 300) {
   await capture("/lookup-providers/q9");
+  await capture("/lookup-providers/q9/resolved");
   const first = await ui("GET", "/lookup-providers/q9/status");
   keep("/lookup-providers/q9/status (right after the create)", { status: first.status, body: first.json });
   // After its first self-test (it runs at the create; its calls fail here), when it ends in time.

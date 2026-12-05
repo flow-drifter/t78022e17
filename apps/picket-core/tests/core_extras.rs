@@ -67,15 +67,15 @@ async fn extension_builds_are_served_open_with_their_sums() {
         let r = reqwest::get(format!("{}{bad}", c.base("http"))).await.unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
     }
-    // lists.allow_cidrs decides who may download.
+    // lists.allow_networks decides who may download.
     let r = ui(&c, Method::PUT, "/settings")
-        .json(&json!({"lists": {"allow_cidrs": ["10.0.0.0/8"]}}))
+        .json(&json!({"lists": {"allow_networks": [{"network": "private"}]}}))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let r = reqwest::get(format!("{}{path}", c.base("http"))).await.unwrap();
-    assert_ne!(r.status(), StatusCode::OK, "outside lists.allow_cidrs");
+    assert_ne!(r.status(), StatusCode::OK, "outside lists.allow_networks");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -257,10 +257,10 @@ async fn binds_an_edge_does_not_allow_are_flagged() {
     let _ = common::edge::closed(&mut ws).await;
 }
 
-/// edge.md §6, providers.md §5: a DoH path an older release stored that today's rule refuses (a
-/// query, a dot segment) is listed in the config issues, upstream and lookup provider by id with
-/// the rule, so the owner sees it after the upgrade (the edge drops such an upstream, and such a
-/// lookup config no longer parses there).
+/// edge.md §6: a DoH path an older release stored that today's rule refuses (a query, a dot
+/// segment) is listed in the config issues, by upstream id with the rule, so the owner sees it
+/// after the upgrade (the edge drops such an upstream). A `dns` lookup provider names a group
+/// (#11), so its servers' paths are the group's upstreams'.
 #[tokio::test(flavor = "multi_thread")]
 async fn doh_paths_stored_before_the_path_rule_are_config_issues() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
@@ -272,34 +272,21 @@ async fn doh_paths_stored_before_the_path_rule_are_config_issues() {
                "tls_host": "dns.example", "path": "/dns-query", "operator": "me"}),
     )
     .await;
-    put_entity(
-        &c,
-        "lookup-providers",
-        "old-dns",
-        json!({"id": "old-dns", "name": "old-dns", "module": "dns", "category": "security",
-               "config": {"transport": "doh", "servers": [{"ip": "192.0.2.1", "tls_host": "r.example", "path": "/dns-query"}]},
-               "recheck": {"enabled": false}}),
-    )
-    .await;
     let issues = || async {
         let (_, v) = get(&c, "/config/issues").await;
         v["items"].as_array().unwrap().clone()
     };
     assert!(
-        !issues()
-            .await
-            .iter()
-            .any(|i| i["id"] == "old-doh" || i["id"] == "old-dns"),
-        "valid paths: no issue"
+        !issues().await.iter().any(|i| i["id"] == "old-doh"),
+        "a valid path: no issue"
     );
-    // As an older release saved them (its rule took these).
+    // As an older release saved it (its rule took this): the row and the intent it resolves from.
     c.state
         .db
         .write(|db| {
-            db.execute("UPDATE upstreams SET path = '/dns-query?x=1' WHERE id = 'old-doh'", [])?;
             db.execute(
-                "UPDATE lookup_providers SET config_json = replace(config_json, '/dns-query', '/a/../dns-query')
-                 WHERE id = 'old-dns'",
+                "UPDATE upstreams SET path = '/dns-query?x=1', intent_json = replace(intent_json, '/dns-query', '/dns-query?x=1')
+                 WHERE id = 'old-doh'",
                 [],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -320,17 +307,6 @@ async fn doh_paths_stored_before_the_path_rule_are_config_issues() {
         up["message"].as_str().unwrap().contains("query or fragment"),
         "{up}"
     );
-    let lp = now
-        .iter()
-        .find(|i| i["id"] == "old-dns")
-        .unwrap_or_else(|| panic!("the lookup provider is listed: {now:?}"));
-    assert_eq!(
-        (lp["severity"].as_str(), lp["code"].as_str()),
-        (Some("error"), Some("bad_config")),
-        "{lp}"
-    );
-    let m = lp["message"].as_str().unwrap();
-    assert!(m.contains("path") && m.contains("segments"), "{lp}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

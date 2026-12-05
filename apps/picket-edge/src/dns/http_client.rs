@@ -91,7 +91,9 @@ struct Pool {
 
 pub struct EdgeHttpClient {
     names: Arc<UpstreamNames>,
-    /// Extra roots for HTTPS APIs (tests; production uses the Mozilla roots only).
+    /// The provider's trust store (PEM): its only roots. `None`: the Mozilla roots.
+    trust_store: Option<Arc<str>>,
+    /// Extra roots beside the Mozilla roots (tests), never beside a trust store.
     extra_roots: Option<Arc<str>>,
     /// The TLS configuration (its root store and session cache), built for the first connection
     /// (#44): a provider that never makes an HTTP request, or is answered from its caches, never
@@ -103,8 +105,19 @@ pub struct EdgeHttpClient {
 
 impl EdgeHttpClient {
     pub fn new(names: Arc<UpstreamNames>, extra_roots: Option<Arc<str>>) -> Self {
+        Self::with_trust_store(names, None, extra_roots)
+    }
+
+    /// A client whose HTTPS requests trust `trust_store` (PEM) alone, when set. The provider gets a
+    /// new client when its store changes (`ProviderSpec::trust_store`).
+    pub fn with_trust_store(
+        names: Arc<UpstreamNames>,
+        trust_store: Option<Arc<str>>,
+        extra_roots: Option<Arc<str>>,
+    ) -> Self {
         Self {
             names,
+            trust_store,
             extra_roots,
             tls: OnceLock::new(),
             tls_builds: AtomicU32::new(0),
@@ -118,9 +131,13 @@ impl EdgeHttpClient {
         self.tls
             .get_or_init(|| {
                 self.tls_builds.fetch_add(1, Ordering::Relaxed);
-                super::upstream::tls::web_client_config(self.extra_roots.as_deref(), &[b"h2", b"http/1.1"])
-                    .inspect_err(|e| tracing::warn!("lookup HTTP client: no TLS configuration: {e:#}"))
-                    .ok()
+                super::upstream::tls::web_client_config(
+                    self.trust_store.as_deref(),
+                    self.extra_roots.as_deref(),
+                    &[b"h2", b"http/1.1"],
+                )
+                .inspect_err(|e| tracing::warn!("lookup HTTP client: no TLS configuration: {e:#}"))
+                .ok()
             })
             .as_ref()
     }
@@ -491,5 +508,72 @@ mod tests {
             assert_eq!(c.tls_builds(), 1, "{host}");
             server.abort();
         }
+    }
+
+    /// A provider's trust store replaces the roots (decision record 0220): the server's own
+    /// certificate as the store is trusted; another store is refused even though the test hook's
+    /// extra roots hold the server's certificate, since nothing but the store is trusted.
+    #[tokio::test]
+    async fn a_trust_store_is_the_only_roots() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        let other_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let other = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .self_signed(&other_kp)
+            .unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::try_from(kp.serialize_der()).unwrap();
+        let mut sc = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+        sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((c, _)) = l.accept().await else { return };
+                let Ok(tls) = acceptor.accept(c).await else {
+                    continue;
+                };
+                let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from_static(
+                        b"ok",
+                    ))))
+                });
+                tokio::spawn(async move {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "test mock server/client I/O where peer may disconnect"
+                    )]
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        let url = format!("https://127.0.0.1:{port}/v1/x");
+        let names = || Arc::new(UpstreamNames::detached());
+        let trusted = EdgeHttpClient::with_trust_store(names(), Some(cert.pem().into()), None);
+        let r = trusted.send(request(&url)).await.unwrap();
+        assert_eq!(r.status, 200);
+        let elsewhere =
+            EdgeHttpClient::with_trust_store(names(), Some(other.pem().into()), Some(cert.pem().into()));
+        assert!(
+            elsewhere.send(request(&url)).await.is_err(),
+            "only the store is trusted"
+        );
+        // Without a store the test hook's extra root applies beside the Mozilla roots.
+        let public = EdgeHttpClient::new(names(), Some(cert.pem().into()));
+        assert_eq!(public.send(request(&url)).await.unwrap().status, 200);
+        server.abort();
     }
 }

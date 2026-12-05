@@ -75,12 +75,15 @@ function passedWords(x: PassedOver): React.ReactNode {
 export function WhyProfile({ r }: { r: LogDetail }) {
   const clients = useEntities("clients");
   const profiles = useEntities("profiles");
+  const networks = useEntities("networks");
   const settings = useSettings();
   if (!r.profile) return null;
-  const ready = clients.data && profiles.data && settings.data;
+  const ready = clients.data && profiles.data && networks.data && settings.data;
+  const failed = clients.error || profiles.error || networks.error || settings.error;
+  const notReadyText = failed ? "could not be read" : "reading…";
   const entryByName: ClientDef | undefined = r.device ? clients.data?.find((c) => c.name === r.device) : undefined;
   // From the record's own source address and the name the edge logged, in the edge's order.
-  const now = ready ? chooseProfile({ device: r.device, address: r.source_addr }, clients.data, profiles.data, settings.data.settings.default_profile ?? null) : null;
+  const now = ready ? chooseProfile({ device: r.device, address: r.source_addr }, clients.data, profiles.data, settings.data.settings.default_profile ?? null, networks.data) : null;
   const same = now?.profileId === r.profile;
   const encrypted = r.proto === "doh" || r.proto === "dot";
   return (
@@ -107,11 +110,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
           [
             "By the client list now",
             !ready ? (
-              clients.error || profiles.error || settings.error ? (
-                "could not be read"
-              ) : (
-                "reading…"
-              )
+              notReadyText
             ) : now?.dependsOnMac ? (
               <span>
                 Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}
