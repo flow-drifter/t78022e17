@@ -1109,11 +1109,10 @@ pub fn write_export_checked<W: std::io::Write>(
             .feed_providers
             .iter()
             .map(|(id, p)| {
-                let mut intent = super::feed_live::stored_of_provider(p);
-                if let Some(c) = intent.get_mut("config") {
-                    *c = super::credentials::mask(c);
-                }
-                (id.clone(), intent)
+                (
+                    id.clone(),
+                    super::feed_live::masked_provider(&super::feed_live::stored_of_provider(p)),
+                )
             })
             .collect(),
         feeds: m.feeds.values().cloned().collect(),
@@ -1654,8 +1653,12 @@ fn check_head_with(
     // Restore validates their syntax. The first local check reconstructs its listing.
     m.listed_providers.extend(m.feed_providers.keys().cloned());
     for p in m.feed_providers.values_mut() {
-        if let Ok(normalized) = modules.downloads.normalize(&p.module, &p.config) {
-            p.config = normalized.config;
+        if let Ok(normalized) = modules.downloads.normalize(&p.module, &p.config)
+            && normalized.config != p.config
+        {
+            // As a save stores it (#70): a key the module changes is set here, so the intent
+            // resolves to the normalized config on every later read.
+            super::feed_live::with_normalized_config(p, normalized.config);
         }
     }
     // Every reference and rule a save checks (one bad reference rejects the whole document).

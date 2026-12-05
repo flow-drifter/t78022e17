@@ -315,11 +315,18 @@ provenance entry. An override therefore never keeps a field of another variant (
     the same source.
 - **Effects:** an inherited source or trigger change seen at start (`store::refresh_feeds_effective`)
   is persisted as an edit is:
-  - new source generations for the provider and its feeds, and its scheduling state starts over.
-    For another source, its listing and its feeds' model epochs start over too;
+  - new source generations for the provider and its feeds, and its scheduling state starts over,
+    its last check included, so it is checked at once as after a live edit. For another source,
+    its listing, its feeds' model epochs and the old list's `! Expires:` floor go too;
   - a changed trigger's schedule is derived again (`trigger_gen`, `schedule_dirty`);
-  - then its selection is applied again. That stops a waiting `preset_pending` intent whose source
-    changed (`source_changed`), as for an edit.
+  - a waiting `preset_pending` intent whose source changed stops (`source_changed`), as for an
+    edit. Nothing else of the selection is applied again: `files` and `exclude` never change at
+    start, so no feed is created or deleted then.
+
+  A row adopted without a recorded intent gets one written and is no change of its own. A stored
+  intent this release can't take (a module setting it dropped, a value of the wrong type) leaves
+  the provider or feed with the last definition it ran with, as a dropped preset does, so core
+  still starts.
 
   No bundled preset or default sets an `sqs` trigger, so an inherited trigger change never starts
   or stops an SQS task.
@@ -354,7 +361,10 @@ provenance entry. An override therefore never keeps a field of another variant (
 - `GET feed-providers/{id}/resolved`, `POST download-modules/{module}/resolve`,
   `GET feeds/{id}/resolved` and `POST feed-drafts/resolve` answer the view lookup providers have.
   A feed draft's `format` and `provider` decide its defaults.
-- Unknown settings are refused at every depth.
+- Unknown settings are refused at every depth, a trigger's fields of another kind included, and
+  a rule type's `modes` entry needs its `mode`.
+- The views and the export mask a provider's `config`, `trigger` and `preset` as `GET
+  feed-providers/{id}` masks the entity.
 
 **UI:** the feed provider and feed forms read `/resolved` and mark each setting "Default", "From
 preset …" or "Set here", with Reset. A provider's page shows the chain, with Change preset… and

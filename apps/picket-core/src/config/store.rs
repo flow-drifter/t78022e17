@@ -182,21 +182,48 @@ pub fn refresh_feeds_effective(
     let mut after = before.clone();
     refresh_feeds(&mut after, modules);
     let mut out = FeedsRefreshed::default();
+    // What a definition runs with, without its intent: a row adopted with no recorded intent
+    // gets one written, and is no change of its own.
+    let feed_of = |f: &FeedDef| FeedDef {
+        stored: None,
+        ..f.clone()
+    };
+    let provider_of = |p: &FeedProviderDef| FeedProviderDef {
+        stored: None,
+        ..p.clone()
+    };
     for (id, f) in &after.feeds {
-        if before.feeds.get(id) != Some(f) {
-            write_feed(tx, f)?;
+        let Some(old) = before.feeds.get(id) else { continue };
+        if feed_of(old) != feed_of(f) {
             out.feeds.push(id.clone());
         }
-    }
-    for (id, p) in &after.feed_providers {
-        if before.feed_providers.get(id) != Some(p) {
-            // Its row, a new source generation, the scheduling state, as an edit's.
-            persist_provider(tx, &before, &after, id)?;
-            out.providers.push(id.clone());
+        if old != f {
+            write_feed(tx, f)?;
         }
     }
-    for id in &out.providers {
-        crate::feeds::select::apply_in(tx, &mut after, id, None)?;
+    let mut sources = Vec::new();
+    for (id, p) in &after.feed_providers {
+        let Some(old) = before.feed_providers.get(id) else {
+            continue;
+        };
+        if provider_of(old) == provider_of(p) {
+            if old != p {
+                write_feed_provider(tx, p)?;
+            }
+            continue;
+        }
+        // Its row, a new source generation, the scheduling state, as an edit's.
+        persist_provider(tx, &before, &after, id)?;
+        out.providers.push(id.clone());
+        if old.module != p.module || old.config != p.config {
+            sources.push(id.clone());
+        }
+    }
+    // A waiting preset install whose source changed stops, as an edit's save stops it. Nothing
+    // else of the selection moves: `files` and `exclude` are the provider's own and never change
+    // here, so no feed is created or deleted at start.
+    for id in &sources {
+        crate::feeds::presets::complete_in(tx, id, modules)?;
     }
     Ok(out)
 }
@@ -1826,8 +1853,9 @@ fn insert(
                 // A manual feed's defaults depend on the stored provider (none), not the body's.
                 if let Some(old) = m.feeds.get(p) {
                     for (k, v) in [("provider", &old.provider), ("file", &old.file)] {
-                        let sent = managed.get(k).filter(|x| !x.is_null()).cloned();
-                        if sent.is_none() || sent.as_ref().and_then(Value::as_str) == v.as_deref() {
+                        // Left out (or null): the stored one. Anything else stays for the checks
+                        // below (another value, a value of the wrong type).
+                        if managed.get(k).is_none_or(Value::is_null) {
                             managed.insert(k.into(), serde_json::to_value(v).unwrap_or(Value::Null));
                         }
                     }
@@ -2056,8 +2084,11 @@ fn invalidate_trust_store_consumers(tx: &Transaction<'_>, after: &Model, store: 
 
 fn invalidate_provider_source(tx: &Transaction<'_>, id: &str, created: bool) -> Result<()> {
     crate::feeds::store::new_provider_source_gen(tx, id)?;
+    // The check of the old source no longer holds the new one back: a restart before the next
+    // check starts the provider as a live edit does (no last check, so no `min_interval` wait).
     tx.execute(
-        "UPDATE feed_provider_state SET state_json = NULL, next_check_at = NULL, due_cause = ?2 WHERE provider_id = ?1",
+        "UPDATE feed_provider_state SET state_json = NULL, next_check_at = NULL, due_cause = ?2, last_check_at = NULL
+         WHERE provider_id = ?1",
         params![id, if created { "first" } else { "edit" }],
     )?;
     Ok(())
@@ -2120,9 +2151,11 @@ fn persist_provider(tx: &Transaction<'_>, before: &Model, after: &Model, id: &st
             if elsewhere {
                 // A new model epoch (feed-scheduling.md §4): a fresh model, warm start and
                 // seen_blake3; the staleness reference is dropped (§8).
+                // The old source's `! Expires:` floor goes too: a new source's list says its own.
                 tx.execute(
                     "UPDATE feed_state SET epoch_at = ?2, seen_blake3 = NULL, stale_ref_json = NULL,
-                        warm_started_at = NULL, warm_span_at = NULL, learner_json = NULL, next_ask_at = NULL
+                        warm_started_at = NULL, warm_span_at = NULL, learner_json = NULL, next_ask_at = NULL,
+                        expires_s = NULL
                      WHERE feed_id = ?1",
                     params![f.id, now],
                 )?;

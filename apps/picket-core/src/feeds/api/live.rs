@@ -38,10 +38,17 @@ async fn provider_resolved(
     );
     // A preset that no longer builds, or an intent this release can't resolve, leaves core
     // running the last definition it resolved: that is what `effective` shows.
+    // Its `trigger` as the definition holds it (a kind's defaults filled in), as `GET
+    // feed-providers/{id}` shows it.
     if v.preset_problem.is_some() || feed_live::resolve_provider_definition(&m.modules, p).is_err() {
         v.effective = crate::config::store::for_ui(
             EntityKind::FeedProvider,
             serde_json::to_value(p).unwrap_or_default(),
+        );
+    } else if let Some(o) = v.effective.as_object_mut() {
+        o.insert(
+            "trigger".into(),
+            feed_live::masked_provider(&serde_json::json!({"trigger": p.trigger}))["trigger"].clone(),
         );
     }
     Ok(Json(v))
@@ -81,6 +88,9 @@ async fn feed_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
     let mut v = feed_live::feed_view(&feed_live::managed_of_feed(f), &feed_live::stored_of_feed(f));
     if feed_live::resolve_feed_definition(f).is_err() {
         v.effective = serde_json::to_value(f).unwrap_or_default();
+    } else if let Some(o) = v.effective.as_object_mut() {
+        // Each rule type's handling as the definition holds it, as `GET feeds/{id}` shows it.
+        o.insert("modes".into(), serde_json::to_value(&f.modes).unwrap_or_default());
     }
     Ok(Json(v))
 }

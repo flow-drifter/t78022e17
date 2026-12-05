@@ -18670,9 +18670,10 @@
         "type": "object"
       },
       "Trigger": {
-        "description": "When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of\nthe provider.",
+        "description": "When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of\nthe provider.\nA field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).",
         "oneOf": [
           {
+            "additionalProperties": false,
             "description": "When a change to one of its feeds is likely, learned from every successful check, never\nmore often than `min_interval`.",
             "properties": {
               "kind": {
@@ -18690,6 +18691,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "description": "A cron expression (UTC) with random jitter, never more often than `min_interval`.",
             "properties": {
               "cron": {
@@ -18715,6 +18717,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "description": "When a message arrives on an AWS SQS queue, and at least every `backstop`\n(feed-scheduling.md §7). The secret access key takes only a `${secret:name}` reference;\nthe access key id, an identifier rather than a credential, is typed or a reference.",
             "properties": {
               "access_key_id": {

@@ -1212,8 +1212,10 @@ fn new_manual_def(
     };
     // The import chose how the file is read (#70, `feed_live`): those settings are the new
     // feed's own; its update gates follow the release's defaults.
-    let mut fo = serde_json::json!({"strict_hostnames": format_options.strict_hostnames});
-    if let Some(d) = format_options.domains_as {
+    // Every read-time setting, as the format reads the file (a plain list's `domains_as` too).
+    let read = format_options.effective(format);
+    let mut fo = serde_json::json!({"strict_hostnames": read.strict_hostnames});
+    if let Some(d) = read.domains_as {
         fo["domains_as"] = serde_json::to_value(d).map_err(anyhow::Error::from)?;
     }
     let stored = serde_json::json!({

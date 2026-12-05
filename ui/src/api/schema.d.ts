@@ -9803,6 +9803,7 @@ export interface components {
         /**
          * @description When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of
          *     the provider.
+         *     A field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).
          */
         Trigger: {
             /** @constant */

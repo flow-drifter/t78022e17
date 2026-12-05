@@ -395,11 +395,19 @@ async fn review_one(
             mark(s, feed, "keep").await?;
         }
         ReviewAction::Plain(PlainAction::Disable) => {
-            // Its intent (#70) with `enabled` off: what it inherits stays inherited.
-            let mut body = crate::config::feed_live::feed_body(f);
-            body["enabled"] = Value::Bool(false);
+            // Its intent (#70) with `enabled` off, read in the save's own transaction, so what it
+            // inherits stays inherited and a change made meanwhile isn't written over.
+            let id = feed.to_string();
             s.config
-                .apply(EntityKind::Feed, Op::Update(feed.to_string(), body), actor, None)
+                .apply_from(EntityKind::Feed, actor, Default::default(), move |m| {
+                    let f = m
+                        .feeds
+                        .get(&id)
+                        .ok_or_else(|| crate::error::CoreError::NotFound(format!("no feed {id:?}")))?;
+                    let mut body = crate::config::feed_live::feed_body(f);
+                    body["enabled"] = Value::Bool(false);
+                    Ok(Op::Update(id, body))
+                })
                 .await?;
             mark(s, feed, "disable").await?;
         }

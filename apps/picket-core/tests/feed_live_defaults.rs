@@ -307,3 +307,49 @@ async fn export_and_restore_keep_the_intent() {
     let (_, v) = get(&c, "/feeds/m/resolved").await;
     assert_eq!(v["stored"]["update_gates"], json!({"max_change_ratio": 0.2}), "unchanged");
 }
+
+/// At start, an inherited change of a provider's source stops a waiting preset install as an edit
+/// does, takes the old source's `! Expires:` floor and last check out of its way, and creates no
+/// feed; a stored intent this release can't take keeps the provider's last definition instead of
+/// stopping core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_time_source_change_has_an_edits_effects_and_bad_intents_keep_the_last_definition() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::POST, "/feed-presets/hagezi", json!({})).await;
+    assert_eq!(text(&c, "SELECT state FROM preset_pending WHERE provider_id = 'hagezi'").await.as_deref(), Some("waiting"));
+    ok(&c, Method::POST, "/feed-presets/firehol-level1", json!({})).await;
+    let feeds = number(&c, "SELECT count(*) FROM feeds").await;
+    // What an earlier release resolved and wrote: the preset's older repository, the intent it
+    // recorded for it, a list that said when it expires, and a recent check.
+    sql(&c, "UPDATE feed_providers SET config_json = '{\"owner\": \"hagezi\", \"repo\": \"old-lists\"}' WHERE id = 'hagezi'").await;
+    sql(&c, "UPDATE preset_pending SET source = 'github\nold' WHERE provider_id = 'hagezi'").await;
+    sql(&c, "UPDATE feed_providers SET config_json = '{\"url\": \"https://iplists.firehol.org/files/old.netset\"}' WHERE id = 'firehol'").await;
+    sql(&c, "UPDATE feed_state SET expires_s = 864000, last_download_at = '2026-01-01T00:00:00.000000Z' WHERE feed_id = 'firehol'").await;
+    sql(&c, "UPDATE feed_provider_state SET last_check_at = '2020-01-01T00:00:00.000000Z' WHERE provider_id = 'firehol'").await;
+    let c = restarted(c).await;
+    let (_, p) = get(&c, "/feed-providers/hagezi").await;
+    assert_eq!(p["config"]["repo"], "dns-blocklists", "{p}");
+    assert_eq!(
+        text(&c, "SELECT state FROM preset_pending WHERE provider_id = 'hagezi'").await.as_deref(),
+        Some("source_changed"),
+        "as an edit of its source stops it"
+    );
+    assert_eq!(number(&c, "SELECT count(*) FROM feed_state WHERE feed_id = 'firehol' AND expires_s IS NOT NULL").await, 0);
+    assert_eq!(
+        number(&c, "SELECT count(*) FROM feed_provider_state WHERE provider_id = 'firehol' AND last_check_at = '2020-01-01T00:00:00.000000Z'").await,
+        0,
+        "the old source's check no longer holds the new one back"
+    );
+    assert_eq!(number(&c, "SELECT count(*) FROM feeds").await, feeds, "no feed is created or deleted at start");
+
+    // Intents this release can't take: the provider keeps its last definition, and core starts.
+    sql(&c, "UPDATE feed_providers SET intent_json = '{\"config\": {\"url\": \"https://iplists.firehol.org/files/firehol_level1.netset\", \"gone_option\": true}}' WHERE id = 'firehol'").await;
+    sql(&c, "UPDATE feeds SET intent_json = '{\"update_gates\": 7}' WHERE id = 'firehol'").await;
+    let c = restarted(c).await;
+    let (st, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["config"]["url"], "https://iplists.firehol.org/files/firehol_level1.netset");
+    assert!(p["config"].get("gone_option").is_none(), "{p}");
+    let (_, f) = get(&c, "/feeds/firehol").await;
+    assert_eq!(f["update_gates"]["max_change_ratio"], 0.5, "{f}");
+}

@@ -34,7 +34,7 @@
 //! The effective definitions are what every consumer reads (`Model::feed_providers`,
 //! `Model::feeds`); the intents are kept beside them (`stored`) for saving, the UI's
 //! provenance and the config export. A release that changes a default or a preset changes the
-//! providers and feeds that inherit it at its first start ([`super::store::refresh_effective`]),
+//! providers and feeds that inherit it at its first start ([`super::store::refresh_feeds_effective`]),
 //! with the effects of an edit.
 
 use serde_json::{Map, Value, json};
@@ -163,7 +163,12 @@ fn module_defaults(modules: &crate::modules::Catalogues, module: &str) -> Value 
         && let Some(props) = schema.get("properties").and_then(Value::as_object)
     {
         for (k, p) in props {
-            if let Some(d) = p.get("default").filter(|d| !d.is_null()) {
+            // A `null` or empty default (an open map such as `headers`) means what a missing key
+            // does.
+            if let Some(d) = p
+                .get("default")
+                .filter(|d| !d.is_null() && d.as_object().is_none_or(|o| !o.is_empty()))
+            {
                 out.insert(k.clone(), d.clone());
             }
         }
@@ -233,10 +238,14 @@ pub fn resolve_provider(
     stored: &Value,
 ) -> Result<(FeedProviderDef, Resolved, Option<PresetLayer>), String> {
     let module = managed.get("module").and_then(Value::as_str).unwrap_or_default();
-    if let Some(o) = stored.as_object()
-        && let Some(k) = o.keys().find(|k| *k != "config" && *k != "trigger")
-    {
+    let Some(o) = stored.as_object() else {
+        return Err("feed provider: what it sets must be a JSON object".into());
+    };
+    if let Some(k) = o.keys().find(|k| *k != "config" && *k != "trigger") {
         return Err(format!("feed provider: unknown field {k:?}"));
+    }
+    if o.get("config").is_some_and(|c| !c.is_object()) {
+        return Err("feed provider: config must be a JSON object".into());
     }
     let preset = preset_layer(module, managed.get("preset")).ok().flatten();
     let r = layers::resolve_with(
@@ -266,8 +275,18 @@ pub fn stored_of_provider(p: &FeedProviderDef) -> Value {
     if let Some(s) = &p.stored {
         return s.clone();
     }
+    // A `config` key its preset sets but the definition leaves out was left out on purpose (a
+    // GitHub branch: the default branch), so it is set to what leaving it out meant: `null`.
+    let mut config = p.config.clone();
+    if let (Ok(Some(preset)), Some(c)) = (preset_layer(&p.module, p.preset.as_ref()), config.as_object_mut())
+        && let Some(given) = preset.layer.get("config").and_then(Value::as_object)
+    {
+        for k in given.keys() {
+            c.entry(k.clone()).or_insert(Value::Null);
+        }
+    }
     json!({
-        "config": p.config,
+        "config": config,
         "trigger": serde_json::to_value(&p.trigger).unwrap_or(Value::Null),
     })
 }
@@ -296,7 +315,18 @@ pub fn resolve_provider_definition(
 
 /// [`resolve_provider_definition`] for a load: kept as it is when it can't be resolved.
 pub fn refreshed_provider(modules: &crate::modules::Catalogues, p: FeedProviderDef) -> FeedProviderDef {
-    match resolve_provider_definition(modules, &p) {
+    // A release whose module or preset no longer takes what the provider sets (a setting it
+    // dropped) leaves it with the last definition it ran with, as a preset it dropped does.
+    let resolved = resolve_provider_definition(modules, &p).and_then(|def| {
+        match (
+            modules.downloads.normalize(&def.module, &def.config),
+            modules.downloads.normalize(&p.module, &p.config),
+        ) {
+            (Err(e), Ok(_)) => Err(format!("its config: {e}")),
+            _ => Ok(def),
+        }
+    });
+    match resolved {
         Ok(def) => def,
         Err(e) => {
             tracing::warn!(provider = %p.id, error = %e, "a feed provider's stored intent doesn't resolve; keeping its last definition");
@@ -306,24 +336,52 @@ pub fn refreshed_provider(modules: &crate::modules::Catalogues, p: FeedProviderD
 }
 
 /// `config` set to `config` (a module's normalized form): each top-level key whose value it
-/// changes becomes an override.
+/// changes is set here whole, and a key it drops leaves what the provider sets.
 pub fn with_normalized_config(p: &mut FeedProviderDef, config: Value) {
     let mut stored = stored_of_provider(p);
     if let (Some(now), Some(next)) = (p.config.as_object(), config.as_object()) {
+        let mut own = stored
+            .get("config")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         for (k, v) in next {
             if now.get(k) != Some(v) {
-                stored = layers::overlay(&stored, &json!({"config": {k.clone(): v.clone()}}));
+                own.insert(k.clone(), v.clone());
             }
+        }
+        for k in now.keys() {
+            if !next.contains_key(k) {
+                own.remove(k);
+            }
+        }
+        if let Some(o) = stored.as_object_mut() {
+            o.insert("config".into(), Value::Object(own));
         }
     }
     p.config = config;
     p.stored = Some(stored);
 }
 
-fn masked_provider(v: &Value) -> Value {
+/// A provider's intent or view with every field that may hold a credential masked (the entity's
+/// `credential_masked_fields`: its `config` and its `trigger`, whose SQS keys are credentials),
+/// and its preset reference, as the UI API and the export show an entity (README §2 Secrets).
+pub fn masked_provider(v: &Value) -> Value {
+    // An intent that can't be read (kept as its text) is never shown as it is.
+    if v.is_string() {
+        return Value::String("<redacted>".into());
+    }
     let mut v = v.clone();
-    if let Some(c) = v.get_mut("config") {
-        *c = super::credentials::mask(c);
+    if let Some(o) = v.as_object_mut() {
+        for k in super::model::EntityKind::FeedProvider
+            .credential_masked_fields()
+            .iter()
+            .chain(["preset"].iter())
+        {
+            if let Some(x) = o.get_mut(*k) {
+                *x = super::credentials::mask(x);
+            }
+        }
     }
     v
 }
@@ -369,10 +427,14 @@ pub fn provider_view(
         id: managed.get("id").and_then(Value::as_str).map(str::to_string),
         title: None,
     });
+    let managed_masked = masked_provider(&Value::Object(managed.clone()))
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     View {
-        stored: with_managed(&stored_masked, managed),
+        stored: with_managed(&stored_masked, &managed_masked),
         inherited: r.inherited.clone(),
-        effective: with_managed(&r.effective, managed),
+        effective: masked_provider(&with_managed(&r.effective, &managed_masked)),
         provenance: r.provenance,
         chain,
         preset_problem,
@@ -393,7 +455,10 @@ fn feed_kind(managed: &Map<String, Value>) -> (FeedFormat, bool) {
         .get("format")
         .and_then(|f| serde_json::from_value(f.clone()).ok())
         .unwrap_or(FeedFormat::Adblock);
-    let manual = managed.get("provider").is_none_or(Value::is_null);
+    let manual = managed
+        .get("provider")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
     (format, manual)
 }
 
@@ -437,6 +502,9 @@ fn null_where_a_value_is_needed(stored: &Value) -> Option<String> {
 /// Resolves a feed from its own fields and stored overrides; an error when they don't resolve
 /// (an unknown setting, a value of the wrong type).
 pub fn resolve_feed(managed: &Map<String, Value>, stored: &Value) -> Result<(FeedDef, Resolved), String> {
+    if !stored.is_object() {
+        return Err("feed: what it sets must be a JSON object".into());
+    }
     let leaves: Vec<(&str, &[&str])> = FEED_LEAVES.iter().map(|p| (*p, MODE_KEYS)).collect();
     if let Some(k) = unknown_field(stored, &feed_known(), &leaves, "") {
         return Err(format!("feed: unknown field {k:?}"));
@@ -445,6 +513,16 @@ pub fn resolve_feed(managed: &Map<String, Value>, stored: &Value) -> Result<(Fee
         return Err(format!(
             "feed: {k} takes a value; leave it out to inherit the default"
         ));
+    }
+    // A rule type's handling set here is whole: its mode, with its expiry where it keeps adding.
+    if let Some(modes) = stored.get("modes").and_then(Value::as_object) {
+        for (t, spec) in modes {
+            if spec.get("mode").is_none_or(Value::is_null) {
+                return Err(format!(
+                    "feed: modes.{t} needs its mode (it is set or inherited whole); leave it out to inherit the default"
+                ));
+            }
+        }
     }
     let (format, manual) = feed_kind(managed);
     let r = layers::resolve_with(&feed_defaults(format, manual), None, stored, FEED_LEAVES);
@@ -469,7 +547,13 @@ pub fn stored_of_feed(f: &FeedDef) -> Value {
         return s.clone();
     }
     let mut format_options = json!({"strict_hostnames": f.format_options.strict_hostnames});
-    if let Some(d) = f.format_options.domains_as {
+    // What a plain list's missing `domains_as` meant (`exact`), set here too; another format's
+    // stays as held, for validation to refuse.
+    let domains_as = f
+        .format_options
+        .domains_as
+        .or_else(|| (f.format == FeedFormat::Plain).then_some(super::model::DomainsAs::Exact));
+    if let Some(d) = domains_as {
         format_options["domains_as"] = serde_json::to_value(d).unwrap_or(Value::Null);
     }
     json!({
@@ -710,6 +794,11 @@ mod tests {
             (json!({"rule_policy": {"redirects": null}}), "takes a value"),
             (json!({"format_options": {"domains_as": null}}), "takes a value"),
             (json!({"update_gates": {"max_change_ratio": "x"}}), "feed:"),
+            (json!({"modes": {"browser": {}}}), "needs its mode"),
+            (
+                json!({"modes": {"dns": {"expire_after": "7d"}}}),
+                "needs its mode",
+            ),
         ] {
             let e = resolve_feed(&m, &bad).unwrap_err();
             assert!(e.contains(what), "{bad}: {e}");
@@ -717,6 +806,107 @@ mod tests {
         // `null` is a value where it means one: no lower limit.
         let (f, _) = resolve_feed(&m, &json!({"update_gates": {"min_entries": null}})).unwrap();
         assert_eq!(f.update_gates.min_entries, None);
+    }
+
+    #[test]
+    fn a_providers_view_and_intent_never_show_a_credential() {
+        let modules = crate::modules::Catalogues::default();
+        let mut managed = managed(
+            json!({"id": "q", "module": "http", "preset": {"id": "x", "params": {"api_key": "hunter2"}}}),
+        );
+        managed.insert("module".into(), json!("http"));
+        let stored = json!({
+            "config": {"url": "https://example.com/l", "headers": {"Authorization": "Bearer hunter2"}},
+            "trigger": {"kind": "sqs", "queue_url": "https://sqs.eu-west-1.amazonaws.com/123456789012/q",
+                        "access_key_id": "AKIAEXAMPLEEXAMPLE", "secret_access_key": "hunter2"}
+        });
+        let v = provider_view(&modules, &managed, &stored);
+        for shown in [&v.stored, &v.effective] {
+            let text = shown.to_string();
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        assert!(!masked_provider(&stored).to_string().contains("hunter2"));
+        assert!(
+            !masked_provider(&json!("{\"secret\": \"hunter2\"}"))
+                .to_string()
+                .contains("hunter2")
+        );
+    }
+
+    #[test]
+    fn a_triggers_unknown_or_other_kinds_fields_are_refused() {
+        let modules = crate::modules::Catalogues::default();
+        let m = managed(json!({"id": "x", "module": "github"}));
+        for bad in [
+            json!({"trigger": {"kind": "dynamic", "min_intervl": "5m"}}),
+            json!({"trigger": {"kind": "dynamic", "cron": "0 * * * *"}}),
+            json!({"config": 1}),
+        ] {
+            assert!(resolve_provider(&modules, &m, &bad).is_err(), "{bad}");
+        }
+        assert!(resolve_provider(&modules, &m, &json!("text")).is_err());
+    }
+
+    #[test]
+    fn a_normalized_config_is_set_here_whole_and_a_dropped_key_goes() {
+        let mut p = FeedProviderDef {
+            module: "http".into(),
+            config: json!({"url": "https://a.example/x", "headers": {"A": "1"}, "old": true}),
+            stored: Some(
+                json!({"config": {"url": "https://a.example/x", "headers": {"A": "1"}, "old": true}}),
+            ),
+            ..Default::default()
+        };
+        with_normalized_config(
+            &mut p,
+            json!({"url": "https://a.example/x", "headers": {"B": "2"}}),
+        );
+        assert_eq!(
+            p.stored,
+            Some(json!({"config": {"url": "https://a.example/x", "headers": {"B": "2"}}}))
+        );
+    }
+
+    /// An older document's provider without an intent: a key its preset sets but the definition
+    /// left out was left out on purpose (the default branch), so it stays left out.
+    #[test]
+    fn an_adopted_providers_left_out_preset_keys_stay_left_out() {
+        let p = FeedProviderDef {
+            id: "oisd-big".into(),
+            module: "github".into(),
+            config: json!({"owner": "sjhgvr", "repo": "oisd"}),
+            preset: Some(json!({"id": "oisd-big"})),
+            ..Default::default()
+        };
+        let s = stored_of_provider(&p);
+        assert_eq!(s["config"]["branch"], Value::Null);
+        let def = resolve_provider_definition(&crate::modules::Catalogues::default(), &p).unwrap();
+        assert_eq!(def.config["branch"], Value::Null, "not the preset's main");
+    }
+
+    /// A release whose module no longer takes what a provider sets keeps the provider on its last
+    /// definition, rather than one that would stop core from starting.
+    #[test]
+    fn an_override_the_module_no_longer_takes_keeps_the_last_definition() {
+        let modules = crate::modules::Catalogues::default();
+        let p = FeedProviderDef {
+            id: "x".into(),
+            module: "http".into(),
+            config: json!({"url": "https://a.example/x"}),
+            stored: Some(json!({"config": {"url": "https://a.example/x", "gone_option": true}})),
+            ..Default::default()
+        };
+        assert_eq!(refreshed_provider(&modules, p.clone()), p);
+    }
+
+    #[test]
+    fn an_adopted_plain_feed_keeps_its_names_matching_exactly() {
+        let f = FeedDef {
+            id: "f".into(),
+            format: FeedFormat::Plain,
+            ..Default::default()
+        };
+        assert_eq!(stored_of_feed(&f)["format_options"]["domains_as"], "exact");
     }
 
     #[test]

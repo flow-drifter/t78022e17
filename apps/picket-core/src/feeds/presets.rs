@@ -625,17 +625,19 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
                 .and_then(Value::as_str);
             let default = f.file.as_deref() == Some(f.name.as_str()) || f.name == pname;
             if let Some(name) = preset_name.filter(|n| default && *n != f.name) {
-                let mut next = f.clone();
-                next.name = name.to_string();
-                let body = crate::config::feed_live::feed_body(&next);
+                // Its intent with the preset's name, read in the save's own transaction (#70).
+                let (id, name) = (f.id.clone(), name.to_string());
                 state
                     .config
-                    .apply(
-                        EntityKind::Feed,
-                        Op::Update(f.id.clone(), body),
-                        actor.clone(),
-                        None,
-                    )
+                    .apply_from(EntityKind::Feed, actor.clone(), Default::default(), move |m| {
+                        let cur = m
+                            .feeds
+                            .get(&id)
+                            .ok_or_else(|| CoreError::NotFound(format!("no feed {id:?}")))?;
+                        let mut next = cur.clone();
+                        next.name = name;
+                        Ok(Op::Update(id, crate::config::feed_live::feed_body(&next)))
+                    })
                     .await?;
             }
         }
@@ -827,6 +829,10 @@ mod tests {
             assert_eq!(x.bundle.as_deref(), Some("block-common"));
             match (&x.provider, &x.feed) {
                 (Some(pv), None) => {
+                    // A provider inherits its preset's trigger (#70): never an SQS one, so an
+                    // inherited trigger change never starts or stops an SQS task (decision
+                    // record 0220).
+                    assert!(pv.get("trigger").is_none_or(|t| t["kind"] != "sqs"), "{}", x.id);
                     let d: FeedProviderDef = serde_json::from_value(pv.clone()).unwrap();
                     let n = reg.normalize(&d.module, &d.config);
                     assert!(n.is_ok(), "{}: {n:?}", x.id);

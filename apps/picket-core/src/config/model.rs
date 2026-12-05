@@ -760,8 +760,9 @@ impl RulePolicy {
 
 /// When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of
 /// the provider.
+/// A field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Trigger {
     /// When a change to one of its feeds is likely, learned from every successful check, never
     /// more often than `min_interval`.

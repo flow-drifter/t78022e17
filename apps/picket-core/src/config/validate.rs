@@ -318,7 +318,11 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
             id,
             Some("preset"),
             "bad_preset",
-            format!("{why}; change its parameters, pick another preset or detach it"),
+            if kind == EntityKind::FeedProvider {
+                format!("{why}; pick another preset or remove it")
+            } else {
+                format!("{why}; change its parameters, pick another preset or detach it")
+            },
         );
     }
     o.0
