@@ -7,17 +7,11 @@ import { mockApi } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { jobFrame } from "@/test/events";
 import { renderApp } from "@/test/render";
+import { socket, openSocket, sleep } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 /** Opens the page's event socket: call once the page shows (the app creates it as it mounts). */
-const openSocket = () => act(() => socket().open());
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const runEvent = (core: ReturnType<typeof manualCore>, run: number) => act(() => socket().emit({ type: "feed_run", data: core.event(run) }));
 
 function editorView(): EditorView {

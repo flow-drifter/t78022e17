@@ -320,7 +320,7 @@ impl Decision {
                 r.total, r.budget, r.overlay, r.overlay_budget
             )),
             (None, Some(b)) => Some(format!(
-                "Restore-held bundle {b} exceeds the edge's budgets. The first configuration is waiting. The bundles need {} of {} available bytes and the overlays need {} of {}.",
+                "Bundle {b} doesn't fit the edge's memory budgets. The first configuration is waiting. The bundles need {} of {} available bytes and the overlays need {} of {}.",
                 r.total, r.budget, r.overlay, r.overlay_budget
             )),
             _ => None,

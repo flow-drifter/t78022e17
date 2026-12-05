@@ -2,23 +2,14 @@
 //! allow's edge, the `revoked` state and the coalesced `temp_allow` events.
 
 use crate::common;
+use common::logs::ts;
+use common::views::{core, next_event, post, q_rec};
 use std::time::Duration;
-use common::Core;
 use common::bundles::get;
 use common::edge::{FakeEdge, heartbeat, hello, send};
 use jiff::Timestamp;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-
-async fn core() -> Core {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    c.state.clock.pin(true);
-    c
-}
-
-fn ts(t: Timestamp) -> String {
-    t.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
-}
 
 /// Polls `f` until it holds, generously (CI is slow and the host can stall for seconds).
 async fn until<F, Fut>(what: &str, mut f: F)
@@ -34,38 +25,6 @@ where
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(f().await, "timed out waiting for {what}");
-}
-
-/// The next UI event of `kind` within 60 s.
-async fn next_event(
-    rx: &mut tokio::sync::broadcast::Receiver<picket_core::state::UiEvent>,
-    kind: &str,
-) -> Value {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            match rx.recv().await {
-                Ok(ev) if ev.kind == kind => return ev.data,
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(e) => panic!("events: {e}"),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("no {kind} event"))
-}
-
-/// Posts `lines` from `edge`, asserting the ack.
-async fn post(edge: &FakeEdge, lines: &[Value]) {
-    let r = edge.post_logs(lines).await;
-    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
-}
-
-fn q_rec(seq: u64, qname: &str, client: &str, device: Option<&str>, profile: &str) -> Value {
-    let mut v = common::edge::query("b1", seq, &ts(Timestamp::now()), qname, None);
-    v["source_addr"] = json!(client);
-    v["device"] = json!(device);
-    v["profile"] = json!(profile);
-    v
 }
 
 fn allow_rec(seq: u64, id: &str, device: &str, client: &str, action: &str, expires: Timestamp) -> Value {

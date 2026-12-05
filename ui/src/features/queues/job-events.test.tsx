@@ -9,17 +9,11 @@ import { renderApp } from "@/test/render";
 import { applyEvent, useEventStream, useJobReports } from "@/api/events";
 import { qk } from "@/api/queries";
 import { jobState } from "@/components/common/job-progress";
+import { socket, openSocket, sleep } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 /** Opens the page's event socket: call once the page shows (the app creates it as it mounts). */
-const openSocket = () => act(() => socket().open());
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** A job event as core sends it (test/events.ts `jobFrame`: JobEvent with its `run` and `dropped`). */
 const job = jobFrame;

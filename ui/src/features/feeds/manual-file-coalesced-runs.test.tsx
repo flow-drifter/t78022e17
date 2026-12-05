@@ -7,16 +7,12 @@ import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { manualCore } from "@/test/manual-core";
 import { feedRunFrame, truncatedRunFrame } from "@/test/events";
+import { socket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 
 describe("the open editor takes each of its feed's runs from a coalesced event", () => {
   const runsReads = (calls: Call[]) => gets(calls, "/feeds/manual-block/runs").length;

@@ -8,16 +8,12 @@ import { W5, capturedEvent, capturedTruncated } from "@/test/core-w5";
 import { alertFrame, feedRunFrame, truncatedRunFrame } from "@/test/events";
 import { alertsOf, applyEvent, feedRunsOf } from "@/api/events";
 import { qk } from "@/api/queries";
+import { socket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 /** The keys of `keys` a query client marks stale. */
 const staleOf = (qc: QueryClient, keys: (readonly unknown[])[]) => keys.filter((k) => qc.getQueryCache().find({ queryKey: k, exact: true })?.state.isInvalidated).map((k) => k.join("/"));
 

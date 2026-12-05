@@ -3,37 +3,12 @@
 //! deleted edge resolved.
 
 use crate::common;
-use std::time::Duration;
-use common::Core;
+use common::views::{core, next_event};
 use common::bundles::{get, ui};
 use common::edge::FakeEdge;
 use picket_core::config::{Actor, EntityKind, Op};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-
-async fn core() -> Core {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    c.state.clock.pin(true);
-    c
-}
-
-/// The next UI event of `kind` within 60 s.
-async fn next_event(
-    rx: &mut tokio::sync::broadcast::Receiver<picket_core::state::UiEvent>,
-    kind: &str,
-) -> Value {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            match rx.recv().await {
-                Ok(ev) if ev.kind == kind => return ev.data,
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(e) => panic!("events: {e}"),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("no {kind} event"))
-}
 
 /// C7 and review Q4 (api.md §7 cursor pagination; core.md §9 Evidence): `GET
 /// alerts/{id}/evidence` pages its copies newest stored first, whatever their event times (a

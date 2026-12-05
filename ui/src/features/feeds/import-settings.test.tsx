@@ -7,14 +7,10 @@ import { mockApi, mutations, type Call } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
 import { TopLevelKeys, importBody, inspectFile } from "@/lib/import-file";
+import { socket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 /** The `feed_run` event core sends for a stored run of the mock (its version and save time). */
 const runEvent = (core: ReturnType<typeof manualCore>, run: number) => act(() => socket().emit({ type: "feed_run", data: core.event(run) }));
 

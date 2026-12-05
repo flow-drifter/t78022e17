@@ -7,18 +7,12 @@ import { renderApp } from "@/test/render";
 import { alertFrame, feedRunFrame, jobFrame, truncatedAlertFrame, truncatedRunFrame } from "@/test/events";
 import { applyEvent, keptByEvents, type UiEvent } from "@/api/events";
 import { qk } from "@/api/queries";
+import { socket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const gets = (calls: Call[], path: string, limit?: string) => calls.filter((c) => c.method === "GET" && c.path === path && (limit === undefined || c.query.get("limit") === limit));
 
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-  onclose: (() => void) | null;
-}
-const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
-const socket = () => sockets().at(-1)!;
 
 describe("views kept fresh only by events read once more when the event socket first opens", () => {
   /** Opens the socket once the page's reads have landed; each count's reads from then, once they settle. */

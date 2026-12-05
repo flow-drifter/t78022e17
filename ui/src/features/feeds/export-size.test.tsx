@@ -7,6 +7,7 @@ import { mockApi, type Call, type Route } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
 import { feedRunFrame } from "@/test/events";
+import { socket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -17,13 +18,6 @@ beforeAll(async () => {
   await import("@/features/feeds/feed-page");
 }, 30_000);
 
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-  onclose: (() => void) | null;
-}
-const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
-const socket = () => sockets().at(-1)!;
 
 type Core = ReturnType<typeof manualCore>;
 

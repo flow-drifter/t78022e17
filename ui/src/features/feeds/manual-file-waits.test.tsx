@@ -13,14 +13,10 @@ import { renderApp } from "@/test/render";
 import { applyEvent, invalidateAll } from "@/api/events";
 import { qk } from "@/api/queries";
 import { createLine, learn, movedPast, recordSave, timeOrder } from "@/features/feeds/manual-line";
+import { socket, sleep } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 /** The `feed_run` event core sends for a stored run of the mock (its version and save time). */
 const runEvent = (core: ReturnType<typeof manualCore>, run: number) => act(() => socket().emit({ type: "feed_run", data: core.event(run) }));
 
@@ -37,7 +33,6 @@ function replaceText(text: string) {
   const view = editorView();
   act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } }));
 }
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Holds the first request `match` takes until `release()`; the rest go through. */
 function holdFirst(fetchMock: (req: Request) => Promise<Response>, match: (req: Request) => boolean) {

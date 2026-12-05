@@ -9,17 +9,12 @@ import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
 import { qk } from "@/api/queries";
 import { QueryView } from "@/components/common/states";
+import { socket, sleep } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 /** The `feed_run` event core sends for a stored run of the mock (its version and save time). */
 const runEvent = (core: ReturnType<typeof manualCore>, run: number) => act(() => socket().emit({ type: "feed_run", data: core.event(run) }));
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function editorView(): EditorView {
   const host = screen.getByTestId("code-editor");

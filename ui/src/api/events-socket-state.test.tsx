@@ -1,19 +1,14 @@
 // The event socket's state, for views that poll only while it is down.
 import { describe, expect, it } from "vitest";
-import { act, renderHook, screen } from "@testing-library/react";
+import { renderHook, screen } from "@testing-library/react";
 import { mockApi } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { useConnection } from "@/api/events";
+import { openSocket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 /** Opens the page's event socket: call once the page shows (the app creates it as it mounts). */
-const openSocket = () => act(() => socket().open());
 
 // ---------------------------------------------------------------------------------------------
 

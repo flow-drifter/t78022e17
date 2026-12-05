@@ -8,14 +8,10 @@ import { EditorView } from "@codemirror/view";
 import { mockApi, mutations } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
+import { socket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 
 function editorView(): EditorView {
   const host = screen.getByTestId("code-editor");

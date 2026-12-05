@@ -2,9 +2,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { mockApi, type Route } from "@/test/mock-api";
+import { mockApi } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { jobFrame } from "@/test/events";
+import { socket, openSocket, sleep } from "@/test/sockets";
+import { buildCore } from "@/test/build-core";
 // The pages these tests open (routes load them lazily), loaded with the file: vitest transforms a
 // page's module on its first use, which took most of a first test's 8 s step (T, J1's "Build now")
 // on a loaded machine. T then bounds the page's own rendering and reads, not that.
@@ -16,45 +18,9 @@ import "@/features/feeds/new-feed";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-  onclose: (() => void) | null;
-}
-const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
-const socket = () => sockets().at(-1)!;
-const openSocket = () => act(() => socket().open());
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** A job event as core sends it (test/events.ts `jobFrame`: JobEvent with its `run` and `dropped`). */
 const job = jobFrame;
-
-/**
- * core's bundle build (compiler/mod.rs): `building` from the request until the build ends (a
- * running or waiting build, `busy`), then the status and time of the build that ended.
- */
-function buildCore(fixtures: Record<string, unknown>, opts: { endsAtOnce?: boolean } = {}) {
-  const st = { building: false, built_at: "2026-11-23T10:40:34.925464Z", status: "ok" };
-  const finish = () => {
-    st.building = false;
-    st.built_at = "2026-11-24T09:00:00.000000Z";
-  };
-  const routes: Route[] = [
-    {
-      method: "POST",
-      path: "/bundles/block-common/build",
-      status: 202,
-      body: () => {
-        st.building = true;
-        // A build that ends before the answer reaches the page.
-        if (opts.endsAtOnce) finish();
-        return { queued: true };
-      },
-    },
-    { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...(fixtures["/bundles/block-common/status"] as object), ...st }) },
-  ];
-  return { st, finish, routes };
-}
 
 describe("Build now follows a build whose events come before its request's answer", () => {
   it("takes a start and end that arrive while the answer is delayed", async () => {

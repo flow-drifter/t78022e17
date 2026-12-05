@@ -11,15 +11,11 @@ import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
 import { feedRunFrame, truncatedRunFrame } from "@/test/events";
 import { resync } from "@/api/events";
+import { socket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 
 /** The backup's save time: older than every save the page saw (core keeps a recovered file's own). */
 const BACKED_UP_AT = "2026-11-20T08:00:00.000000Z";

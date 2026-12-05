@@ -353,228 +353,52 @@ impl Ingest {
         pin_clamped_hours(state, edge, &mut batch).await?;
 
         // 4. Query records into their partitions, with their answers.
-        let mut answers: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut by_hour: BTreeMap<Timestamp, Vec<EventRow>> = BTreeMap::new();
-        let mut deliveries: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        let mut transports: BTreeMap<(String, i64), u64> = BTreeMap::new();
-        let mut others: Vec<Record> = Vec::new();
-        let mut lookups: Vec<(String, LookupRecord)> = Vec::new();
-        // Async lookups' view of each q record, per hour in row order (core.md §7).
-        let mut lookup_q: BTreeMap<Timestamp, Vec<crate::lookups::ingest::QueryInfo>> = BTreeMap::new();
-        // And of each `check` record (stored nowhere else, so not in the hours' row order).
-        let mut checks: Vec<crate::lookups::ingest::QueryInfo> = Vec::new();
-        let mut q_meta: BTreeMap<Timestamp, Vec<(String, i64)>> = BTreeMap::new();
-        let mut q_attempts: BTreeMap<Timestamp, Vec<Option<(String, String)>>> = BTreeMap::new();
-        // Records only the transition replay takes (decision record 0043), per hour, with their
-        // attempt and time: none feeds lookups, transports or the analysis.
-        let mut t_by_hour: BTreeMap<Timestamp, Vec<EventRow>> = BTreeMap::new();
-        // Per boot seen in this batch (excluding answer records), the latest record timestamp.
-        let mut batch_boots: BTreeMap<String, String> = BTreeMap::new();
-        let note_boot = |m: &mut BTreeMap<String, String>, h: &picket_api::logs::RecordHeader| {
-            let ts = crate::util::ts(&h.ts);
-            let e = m.entry(h.boot.clone()).or_insert_with(|| ts.clone());
-            if ts > *e {
-                *e = ts;
-            }
-        };
-        for r in std::mem::take(&mut batch.records) {
-            match r {
-                Record::Answer(a) => {
-                    answers.insert(a.id, a.wire);
-                }
-                Record::Query(q) if q.transition_only => {
-                    note_boot(&mut batch_boots, &q.q.h);
-                    let hour = super::partition::hour_start(&q.q.h.ts);
-                    t_by_hour.entry(hour).or_default().push(event_row(edge, q));
-                }
-                Record::Query(q) => {
-                    note_boot(&mut batch_boots, &q.q.h);
-                    let hour = super::partition::hour_start(&q.q.h.ts);
-                    let transport = match q.q.proto {
-                        picket_api::logs::Proto::Udp | picket_api::logs::Proto::Tcp => "dns",
-                        picket_api::logs::Proto::Dot => "dot",
-                        picket_api::logs::Proto::Doh => "doh",
-                    };
-                    q_meta
-                        .entry(hour)
-                        .or_default()
-                        .push((transport.to_string(), q.q.h.ts.as_millisecond()));
-                    let q_ts = crate::util::ts(&q.q.h.ts);
-                    q_attempts
-                        .entry(hour)
-                        .or_default()
-                        .push(q.q.attempt_id.clone().map(|aid| (aid, q_ts)));
-                    lookup_q
-                        .entry(hour)
-                        .or_default()
-                        .push(crate::lookups::ingest::QueryInfo::of(&q.q, q.response.is_some()));
-                    by_hour.entry(hour).or_default().push(event_row(edge, q));
-                }
-                Record::Delivery(d) => {
-                    deliveries
-                        .entry(super::partition::hour_start(&d.h.ts))
-                        .or_default()
-                        .push(d);
-                }
-                Record::Lookup(l) => {
-                    note_boot(&mut batch_boots, &l.h);
-                    if lookups.len() < MAX_LOOKUPS_PER_BATCH {
-                        lookups.push((edge.to_string(), l));
-                    }
-                }
-                Record::Check(c) => {
-                    note_boot(&mut batch_boots, &c.h);
-                    checks.push(crate::lookups::ingest::QueryInfo::of_check(&c));
-                }
-                other @ (Record::Allow(_) | Record::Condition(_) | Record::Event(_)) => {
-                    note_boot(&mut batch_boots, other.header());
-                    others.push(other);
-                }
-            }
-        }
+        let Sorted {
+            answers,
+            by_hour,
+            deliveries,
+            others,
+            lookups,
+            mut lookup_q,
+            checks,
+            q_meta,
+            q_attempts,
+            t_by_hour,
+            batch_boots,
+        } = Sorted::of(edge, std::mem::take(&mut batch.records));
         let answers = Arc::new(answers);
-        let mut stored_hours = Vec::new();
-        let mut stored_attempts: BTreeMap<String, super::transition_check::AttemptQueries> = BTreeMap::new();
-        for (hour, rows) in by_hour {
-            let n = rows.len();
-            let out = self
-                .writer
-                .write(StoreJob {
-                    hour,
-                    rows,
-                    answers: answers.clone(),
-                    room: HashMap::new(),
-                })
-                .await
-                .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
-            report.stored += out.stored.len();
-            report.duplicates += out.duplicates;
-            report.answer_missing += out.answer_missing;
-            if out.failed > 0 {
-                *batch.dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
-            }
-            if !out.stored.is_empty() {
-                stored_hours.push(hour);
-            }
-            if let Some(aids) = q_attempts.get(&hour) {
-                // Include already-persisted duplicates so a retry after a crash or failed core.db
-                // write still re-dirties the window; transition replay is cursor-idempotent and
-                // skips rows already evaluated.
-                for i in out.stored.iter().chain(out.duplicate_indices.iter()) {
-                    if let Some(Some((aid, q_ts))) = aids.get(*i) {
-                        stored_attempts.entry(aid.clone()).or_default().note(q_ts);
-                    }
-                }
-            }
-            if let Some(qs) = lookup_q.get_mut(&hour) {
-                for &i in &out.retained_traces {
-                    qs[i].waterfall = true;
-                }
-                for i in &out.stored {
-                    if let Some(q) = qs.get_mut(*i) {
-                        q.stored = true;
-                    }
-                }
-            }
-            if let Some(meta) = q_meta.get(&hour) {
-                for i in &out.stored {
-                    if let Some((t, ms)) = meta.get(*i).filter(|_| *i < n) {
-                        *transports.entry((t.clone(), *ms)).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
+        let queries = QueryMeta {
+            attempts: &q_attempts,
+            meta: &q_meta,
+            lookup_q: &mut lookup_q,
+        };
+        let QueriesStored {
+            hours: stored_hours,
+            mut attempts,
+            transports,
+        } = self
+            .store_queries(by_hour, &answers, queries, &mut report, &mut batch.dropped)
+            .await?;
 
         // 4b. Records only the transition replay takes (decision record 0043), up to the bound
-        // per window: the writer keeps each new one while its window has room, recognising a
-        // duplicate first (so a batch sent again takes none), and keeps only the key of one past
-        // it (so it is counted once).
+        // per window.
         if !t_by_hour.is_empty() {
-            let cap = self.transition_only_cap();
-            let wanted: BTreeSet<String> = t_by_hour
-                .values()
-                .flatten()
-                .filter_map(|r| r.attempt_id.clone())
-                .collect();
-            let edge_s = edge.to_string();
-            let kept = state
-                .db
-                .read(move |c| {
-                    Ok::<_, anyhow::Error>(super::transition_check::transition_only_counts(
-                        c,
-                        &edge_s,
-                        wanted.iter().map(String::as_str),
-                    )?)
-                })
-                .await
-                .map_err(|e| unavailable(&e))?;
-            let mut room: HashMap<String, i64> = kept
-                .into_iter()
-                .map(|(aid, n)| (aid, cap.saturating_sub(n).max(0)))
-                .collect();
-            for (hour, rows) in t_by_hour {
-                let of_row: Vec<(Option<String>, String)> = rows
-                    .iter()
-                    .map(|r| (r.attempt_id.clone(), r.ts.clone()))
-                    .collect();
-                let out = self
-                    .writer
-                    .write(StoreJob {
-                        hour,
-                        rows,
-                        answers: answers.clone(),
-                        room: room.clone(),
-                    })
-                    .await
-                    .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
-                report.transition_only += out.stored.len();
-                report.duplicates += out.duplicates;
-                if out.failed > 0 {
-                    *batch.dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
-                }
-                // Each row dirties its window, a duplicate too (a retry after a failed core.db
-                // write); only the rows kept now take room. The window's counts are the
-                // partition's exact totals for the hour, so a batch sent again counts once.
-                let hour_key = super::partition::hour_key(&hour);
-                for &i in out
-                    .stored
-                    .iter()
-                    .chain(&out.not_kept)
-                    .chain(&out.duplicate_indices)
-                {
-                    if let Some((Some(aid), ts)) = of_row.get(i) {
-                        stored_attempts.entry(aid.clone()).or_default().note(ts);
-                    }
-                }
-                for &i in &out.stored {
-                    if let Some((Some(aid), _)) = of_row.get(i)
-                        && let Some(n) = room.get_mut(aid)
-                    {
-                        *n = n.saturating_sub(1);
-                    }
-                }
-                for (aid, counts) in out.totals {
-                    stored_attempts
-                        .entry(aid)
-                        .or_default()
-                        .hours
-                        .insert(hour_key.clone(), counts);
-                }
-                if !out.not_kept.is_empty() {
-                    tracing::warn!(
-                        edge,
-                        hour = %hour_key,
-                        not_kept = out.not_kept.len(),
-                        "transition replay: records of an activation window not kept (past its bound, or an older partition); counted on the window"
-                    );
-                }
-            }
+            self.store_transition_only(
+                state,
+                edge,
+                t_by_hour,
+                &answers,
+                &mut report,
+                &mut batch.dropped,
+                &mut attempts,
+            )
+            .await?;
         }
 
         self.paused_at(IngestPoint::AfterPartitions).await;
 
         // 5. Events, conditions and allows into core.db, with their alert effects.
-        let ctx = OthersCtx::new(state, edge, key, &others, stored_attempts, batch_boots).await;
+        let ctx = OthersCtx::new(state, edge, key, &others, attempts, batch_boots).await;
         let mut effects = state
             .db
             .write(move |c| store_others(c, &ctx, others))
@@ -613,73 +437,7 @@ impl Ingest {
         }
 
         // Metrics (core.md §10): at each record's event time.
-        let now_ms = Timestamp::now().as_millisecond();
-        let mut items = Vec::new();
-        let total_records = report.stored + effects.stored;
-        if total_records > 0 {
-            items.push((
-                "log_records".to_string(),
-                crate::metrics::labels(edge, &[]),
-                now_ms,
-                total_records as f64,
-            ));
-        }
-        if check_count > 0 {
-            items.push((
-                "log_checks".to_string(),
-                crate::metrics::labels(edge, &[]),
-                now_ms,
-                check_count as f64,
-            ));
-        }
-        for (reason, n) in &batch.dropped {
-            items.push((
-                "log_dropped".to_string(),
-                crate::metrics::labels(edge, &[("reason", reason.as_str())]),
-                now_ms,
-                *n as f64,
-            ));
-        }
-        if report.answer_missing > 0 {
-            items.push((
-                "log_answer_missing".to_string(),
-                crate::metrics::labels(edge, &[]),
-                now_ms,
-                report.answer_missing as f64,
-            ));
-        }
-        for ((t, ms), n) in transports {
-            items.push((
-                "queries_by_transport".to_string(),
-                crate::metrics::labels(edge, &[("transport", &t)]),
-                ms,
-                n as f64,
-            ));
-        }
-        for (kind, ms) in &effects.activation_failures {
-            items.push((
-                "activations_failed".to_string(),
-                crate::metrics::labels(edge, &[("kind", kind)]),
-                *ms,
-                1.0,
-            ));
-        }
-        if effects.repairs > 0 {
-            items.push((
-                "fw_repairs".to_string(),
-                crate::metrics::labels(edge, &[]),
-                now_ms,
-                effects.repairs as f64,
-            ));
-        }
-        if effects.tls_unlogged > 0 {
-            items.push((
-                "tls_refused_unlogged".to_string(),
-                crate::metrics::labels(edge, &[]),
-                now_ms,
-                effects.tls_unlogged as f64,
-            ));
-        }
+        let items = batch_metrics(edge, &report, &effects, check_count, &batch.dropped, transports);
         state.metrics.count(&state.metrics_db, items).await;
         report.dropped = batch
             .dropped
@@ -698,6 +456,134 @@ impl Ingest {
             self.seams.lookups.send_replace(lookups);
         }
         Ok(report)
+    }
+
+    /// Stores the query records, hour by hour, and notes what each stored record means for the
+    /// async lookups, the transports' counts and the transition replay's windows.
+    async fn store_queries(
+        &self,
+        by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
+        answers: &Arc<HashMap<String, Vec<u8>>>,
+        q: QueryMeta<'_>,
+        report: &mut IngestReport,
+        dropped: &mut BTreeMap<DropReason, u64>,
+    ) -> Result<QueriesStored, IngestError> {
+        let mut stored = QueriesStored::default();
+        for (hour, rows) in by_hour {
+            let n = rows.len();
+            let out = self
+                .writer
+                .write(StoreJob {
+                    hour,
+                    rows,
+                    answers: answers.clone(),
+                    room: HashMap::new(),
+                })
+                .await
+                .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
+            report.stored += out.stored.len();
+            report.duplicates += out.duplicates;
+            report.answer_missing += out.answer_missing;
+            if out.failed > 0 {
+                *dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
+            }
+            if !out.stored.is_empty() {
+                stored.hours.push(hour);
+            }
+            if let Some(aids) = q.attempts.get(&hour) {
+                // Include already-persisted duplicates so a retry after a crash or failed core.db
+                // write still re-dirties the window; transition replay is cursor-idempotent and
+                // skips rows already evaluated.
+                for i in out.stored.iter().chain(out.duplicate_indices.iter()) {
+                    if let Some(Some((aid, q_ts))) = aids.get(*i) {
+                        stored.attempts.entry(aid.clone()).or_default().note(q_ts);
+                    }
+                }
+            }
+            if let Some(qs) = q.lookup_q.get_mut(&hour) {
+                for &i in &out.retained_traces {
+                    qs[i].waterfall = true;
+                }
+                for i in &out.stored {
+                    if let Some(q) = qs.get_mut(*i) {
+                        q.stored = true;
+                    }
+                }
+            }
+            if let Some(meta) = q.meta.get(&hour) {
+                for i in &out.stored {
+                    if let Some((t, ms)) = meta.get(*i).filter(|_| *i < n) {
+                        *stored.transports.entry((t.clone(), *ms)).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Stores the records only the transition replay takes (decision record 0043), up to the
+    /// bound per window: the writer keeps each new one while its window has room, recognising a
+    /// duplicate first (so a batch sent again takes none), and keeps only the key of one past it
+    /// (so it is counted once).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the batch's parts, each changed in place"
+    )]
+    async fn store_transition_only(
+        &self,
+        state: &AppState,
+        edge: &str,
+        t_by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
+        answers: &Arc<HashMap<String, Vec<u8>>>,
+        report: &mut IngestReport,
+        dropped: &mut BTreeMap<DropReason, u64>,
+        stored_attempts: &mut BTreeMap<String, super::transition_check::AttemptQueries>,
+    ) -> Result<(), IngestError> {
+        let cap = self.transition_only_cap();
+        let wanted: BTreeSet<String> = t_by_hour
+            .values()
+            .flatten()
+            .filter_map(|r| r.attempt_id.clone())
+            .collect();
+        let edge_s = edge.to_string();
+        let kept = state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(super::transition_check::transition_only_counts(
+                    c,
+                    &edge_s,
+                    wanted.iter().map(String::as_str),
+                )?)
+            })
+            .await
+            .map_err(|e| unavailable(&e))?;
+        let mut room: HashMap<String, i64> = kept
+            .into_iter()
+            .map(|(aid, n)| (aid, cap.saturating_sub(n).max(0)))
+            .collect();
+        for (hour, rows) in t_by_hour {
+            let of_row: Vec<(Option<String>, String)> = rows
+                .iter()
+                .map(|r| (r.attempt_id.clone(), r.ts.clone()))
+                .collect();
+            let out = self
+                .writer
+                .write(StoreJob {
+                    hour,
+                    rows,
+                    answers: answers.clone(),
+                    room: room.clone(),
+                })
+                .await
+                .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
+            report.transition_only += out.stored.len();
+            report.duplicates += out.duplicates;
+            if out.failed > 0 {
+                *dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
+            }
+            note_transition_only(edge, &hour, out, &of_row, &mut room, stored_attempts);
+        }
+        Ok(())
     }
 }
 
@@ -1020,6 +906,232 @@ fn enum_str<T: serde::Serialize>(v: &T) -> String {
         Ok(serde_json::Value::String(s)) => s,
         _ => String::new(),
     }
+}
+
+/// A batch's records, sorted for their stores (`Ingest::store_batch_inner`, step 4).
+#[derive(Default)]
+struct Sorted {
+    /// Answer records, by id.
+    answers: HashMap<String, Vec<u8>>,
+    /// Query records, per hour.
+    by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
+    deliveries: BTreeMap<Timestamp, Vec<picket_api::logs::DeliveryRecord>>,
+    /// Allows, conditions and events (step 5).
+    others: Vec<Record>,
+    lookups: Vec<(String, LookupRecord)>,
+    /// Async lookups' view of each q record, per hour in row order (core.md §7).
+    lookup_q: BTreeMap<Timestamp, Vec<crate::lookups::ingest::QueryInfo>>,
+    /// And of each `check` record (stored nowhere else, so not in the hours' row order).
+    checks: Vec<crate::lookups::ingest::QueryInfo>,
+    /// Each q record's transport and time, per hour in row order.
+    q_meta: BTreeMap<Timestamp, Vec<(String, i64)>>,
+    /// Each q record's attempt and time, per hour in row order.
+    q_attempts: BTreeMap<Timestamp, Vec<Option<(String, String)>>>,
+    /// Records only the transition replay takes (decision record 0043), per hour, with their
+    /// attempt and time: none feeds lookups, transports or the analysis.
+    t_by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
+    /// Per boot seen in this batch (excluding answer records), the latest record timestamp.
+    batch_boots: BTreeMap<String, String>,
+}
+
+impl Sorted {
+    fn of(edge: &str, records: Vec<Record>) -> Self {
+        let mut s = Self::default();
+        for r in records {
+            match r {
+                Record::Answer(a) => {
+                    s.answers.insert(a.id, a.wire);
+                }
+                Record::Query(q) if q.transition_only => {
+                    s.note_boot(&q.q.h);
+                    let hour = super::partition::hour_start(&q.q.h.ts);
+                    s.t_by_hour.entry(hour).or_default().push(event_row(edge, q));
+                }
+                Record::Query(q) => s.query(edge, q),
+                Record::Delivery(d) => {
+                    s.deliveries
+                        .entry(super::partition::hour_start(&d.h.ts))
+                        .or_default()
+                        .push(d);
+                }
+                Record::Lookup(l) => {
+                    s.note_boot(&l.h);
+                    if s.lookups.len() < MAX_LOOKUPS_PER_BATCH {
+                        s.lookups.push((edge.to_string(), l));
+                    }
+                }
+                Record::Check(c) => {
+                    s.note_boot(&c.h);
+                    s.checks.push(crate::lookups::ingest::QueryInfo::of_check(&c));
+                }
+                other @ (Record::Allow(_) | Record::Condition(_) | Record::Event(_)) => {
+                    s.note_boot(other.header());
+                    s.others.push(other);
+                }
+            }
+        }
+        s
+    }
+
+    fn note_boot(&mut self, h: &picket_api::logs::RecordHeader) {
+        let ts = crate::util::ts(&h.ts);
+        let e = self
+            .batch_boots
+            .entry(h.boot.clone())
+            .or_insert_with(|| ts.clone());
+        if ts > *e {
+            *e = ts;
+        }
+    }
+
+    fn query(&mut self, edge: &str, q: decode::Query) {
+        self.note_boot(&q.q.h);
+        let hour = super::partition::hour_start(&q.q.h.ts);
+        let transport = match q.q.proto {
+            picket_api::logs::Proto::Udp | picket_api::logs::Proto::Tcp => "dns",
+            picket_api::logs::Proto::Dot => "dot",
+            picket_api::logs::Proto::Doh => "doh",
+        };
+        self.q_meta
+            .entry(hour)
+            .or_default()
+            .push((transport.to_string(), q.q.h.ts.as_millisecond()));
+        let q_ts = crate::util::ts(&q.q.h.ts);
+        self.q_attempts
+            .entry(hour)
+            .or_default()
+            .push(q.q.attempt_id.clone().map(|aid| (aid, q_ts)));
+        self.lookup_q
+            .entry(hour)
+            .or_default()
+            .push(crate::lookups::ingest::QueryInfo::of(&q.q, q.response.is_some()));
+        self.by_hour.entry(hour).or_default().push(event_row(edge, q));
+    }
+}
+
+/// What the stored query records change beside their partitions ([`Sorted`]'s per-hour lists).
+struct QueryMeta<'a> {
+    attempts: &'a BTreeMap<Timestamp, Vec<Option<(String, String)>>>,
+    meta: &'a BTreeMap<Timestamp, Vec<(String, i64)>>,
+    lookup_q: &'a mut BTreeMap<Timestamp, Vec<crate::lookups::ingest::QueryInfo>>,
+}
+
+/// What storing a batch's query records found (`Ingest::store_queries`).
+#[derive(Default)]
+struct QueriesStored {
+    /// The hours a record was stored in (the analysis' wake).
+    hours: Vec<Timestamp>,
+    /// The activation windows' attempts the stored records dirty.
+    attempts: BTreeMap<String, super::transition_check::AttemptQueries>,
+    /// Stored queries by transport and time (`queries_by_transport`).
+    transports: BTreeMap<(String, i64), u64>,
+}
+
+/// Notes what one hour's transition-only records did: each row dirties its window, a duplicate
+/// too (a retry after a failed core.db write); only the rows kept now take room. The window's
+/// counts are the partition's exact totals for the hour, so a batch sent again counts once.
+fn note_transition_only(
+    edge: &str,
+    hour: &Timestamp,
+    out: super::writer::StoreOutcome,
+    of_row: &[(Option<String>, String)],
+    room: &mut HashMap<String, i64>,
+    stored_attempts: &mut BTreeMap<String, super::transition_check::AttemptQueries>,
+) {
+    let hour_key = super::partition::hour_key(hour);
+    for &i in out
+        .stored
+        .iter()
+        .chain(&out.not_kept)
+        .chain(&out.duplicate_indices)
+    {
+        if let Some((Some(aid), ts)) = of_row.get(i) {
+            stored_attempts.entry(aid.clone()).or_default().note(ts);
+        }
+    }
+    for &i in &out.stored {
+        if let Some((Some(aid), _)) = of_row.get(i)
+            && let Some(n) = room.get_mut(aid)
+        {
+            *n = n.saturating_sub(1);
+        }
+    }
+    for (aid, counts) in out.totals {
+        stored_attempts
+            .entry(aid)
+            .or_default()
+            .hours
+            .insert(hour_key.clone(), counts);
+    }
+    if !out.not_kept.is_empty() {
+        tracing::warn!(
+            edge,
+            hour = %hour_key,
+            not_kept = out.not_kept.len(),
+            "transition replay: records of an activation window not kept (past its bound, or an older partition); counted on the window"
+        );
+    }
+}
+
+/// A batch's metrics (core.md §10).
+fn batch_metrics(
+    edge: &str,
+    report: &IngestReport,
+    effects: &Effects,
+    check_count: usize,
+    dropped: &BTreeMap<DropReason, u64>,
+    transports: BTreeMap<(String, i64), u64>,
+) -> Vec<(String, crate::metrics::Labels, i64, f64)> {
+    let now_ms = Timestamp::now().as_millisecond();
+    // A count at the batch's time, when there is one.
+    let now = |name: &str, n: usize| {
+        (n > 0).then(|| {
+            (
+                name.to_string(),
+                crate::metrics::labels(edge, &[]),
+                now_ms,
+                n as f64,
+            )
+        })
+    };
+    let mut items: Vec<_> = [
+        now("log_records", report.stored + effects.stored),
+        now("log_checks", check_count),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for (reason, n) in dropped {
+        items.push((
+            "log_dropped".to_string(),
+            crate::metrics::labels(edge, &[("reason", reason.as_str())]),
+            now_ms,
+            *n as f64,
+        ));
+    }
+    items.extend(now("log_answer_missing", report.answer_missing));
+    for ((t, ms), n) in transports {
+        items.push((
+            "queries_by_transport".to_string(),
+            crate::metrics::labels(edge, &[("transport", &t)]),
+            ms,
+            n as f64,
+        ));
+    }
+    for (kind, ms) in &effects.activation_failures {
+        items.push((
+            "activations_failed".to_string(),
+            crate::metrics::labels(edge, &[("kind", kind)]),
+            *ms,
+            1.0,
+        ));
+    }
+    items.extend(now("fw_repairs", effects.repairs));
+    items.extend(now(
+        "tls_refused_unlogged",
+        usize::try_from(effects.tls_unlogged).unwrap_or(usize::MAX),
+    ));
+    items
 }
 
 /// The `events` row of a checked `q` record.

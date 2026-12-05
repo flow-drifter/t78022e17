@@ -4,25 +4,11 @@ import { act, screen, waitFor } from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
+import { socket, reconnect } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-  onclose: (() => void) | null;
-}
-const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
-const socket = () => sockets().at(-1)!;
-/** Core restarts: the socket closes, and the page opens a new one (after the 1 s backoff). */
-async function reconnect() {
-  const n = sockets().length;
-  act(() => socket().onclose?.());
-  await waitFor(() => expect(sockets().length).toBe(n + 1), T);
-  act(() => socket().open());
-}
 
 describe("a view that polls only while the event socket is down reads once more when it first opens", () => {
   /** Opens the socket once the page's reads have landed, and counts each path's reads from then. */

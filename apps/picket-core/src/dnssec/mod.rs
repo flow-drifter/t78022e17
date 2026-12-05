@@ -369,156 +369,39 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let mut sizes = queue::Sizes::load(&tx, cap)?;
-            let mut cc_sizes = crosscheck::Sizes::load(&tx)?;
-            let mut counts: Vec<Count> = Vec::new();
-            let mut queued = false;
-            // Items newly queued for validation and for the cross-check, and records joining a
-            // queued validation (the `dnssec_queued` UI event, api.md §7).
-            let mut newly = QueueChanges::default();
+            let cx = AdmitCtx {
+                alerts: &alerts,
+                group: group.as_deref(),
+                now,
+                now_s: &now_s,
+                dedupe_from: dedupe_from.as_deref(),
+                cc_from: cc_from.as_deref(),
+            };
+            let mut acc = Admitting {
+                sizes: queue::Sizes::load(&tx, cap)?,
+                cc_sizes: crosscheck::Sizes::load(&tx)?,
+                counts: Vec::new(),
+                queued: false,
+                newly: QueueChanges::default(),
+                ch: Changes::default(),
+                new_alerts: Vec::new(),
+            };
             let mut keys: Vec<(String, String, i64)> = Vec::with_capacity(rows.len());
-            let mut ch = Changes::default();
-            let mut new_alerts: Vec<(i64, String)> = Vec::new();
             for (r, class, sink) in &rows {
                 // Once per record (see [`Admission`]); a key found from an earlier run is
                 // released with this batch too.
                 keys.push((r.edge.clone(), r.boot.clone(), r.seq));
-                let new = tx
-                    .prepare_cached(
-                        "INSERT OR IGNORE INTO dnssec_admitted(edge_id, boot, seq, ts) VALUES (?1, ?2, ?3, ?4)",
-                    )?
-                    .execute(params![r.edge, r.boot, r.seq, r.ts])?;
-                if new == 0 {
-                    continue;
-                }
-                let ts_ms = r.time().map(|t| t.as_millisecond()).unwrap_or(0);
-                counts.push((
-                    "dnssec_answers".into(),
-                    crate::metrics::labels(&r.edge, &[]),
-                    ts_ms,
-                    1.0,
-                ));
-                let up = candidate::upstream_of(r);
-                let rec = RecRef {
-                    edge: r.edge.clone(),
-                    boot: r.boot.clone(),
-                    seq: r.seq,
-                    ts: r.ts.clone(),
-                    client: client_of(r),
-                    group: up.as_ref().and_then(|u| u.group.clone()),
-                    profile: r.profile.clone(),
-                    answered: up.as_ref().and_then(candidate::UpstreamRef::answered),
-                };
-                let kind = match class {
-                    Class::NotAnswer => continue,
-                    Class::Unchecked(cls) => {
-                        counts.push(coverage(&r.edge, cls, "", ts_ms, 1.0));
-                        None
-                    }
-                    Class::Answer => Some(Kind::Answer),
-                    Class::Fallback => Some(Kind::Fallback),
-                    Class::Servfail => Some(Kind::Servfail),
-                };
-                if let Some(kind) = kind {
-                    let a = Admit {
-                        kind,
-                        answer_id: if kind == Kind::Answer {
-                            r.answer_id.as_deref()
-                        } else {
-                            None
-                        },
-                        received_at: if kind == Kind::Answer {
-                            r.received_at.as_deref()
-                        } else {
-                            None
-                        },
-                        wire: if kind == Kind::Answer {
-                            r.answer_wire.as_deref()
-                        } else {
-                            None
-                        },
-                        qname: &r.qname,
-                        qtype: &r.qtype,
-                        rcode: &r.rcode,
-                        nodata: candidate::nodata(r),
-                        rec: rec.clone(),
-                        ts_ms,
-                    };
-                    match queue::admit_in(&tx, &a, &now_s, dedupe_from.as_deref(), &mut sizes)? {
-                        Admitted::Queued => {
-                            queued = true;
-                            newly.validation += 1;
-                        }
-                        Admitted::Joined => newly.joined += 1,
-                        Admitted::Known(o, fallback, id) => {
-                            if fallback {
-                                counts.push(coverage(&r.edge, "fallback", o.as_str(), ts_ms, 1.0));
-                            } else {
-                                counts.push(coverage(&r.edge, o.as_str(), "", ts_ms, 1.0));
-                            }
-                            if o == Outcome::Bogus
-                                && let Some(n) = join_bogus_in(
-                                    &alerts,
-                                    &tx,
-                                    id,
-                                    &r.qname,
-                                    &r.qtype,
-                                    kind,
-                                    &rec,
-                                    group.as_deref(),
-                                    &mut ch,
-                                )?
-                            {
-                                new_alerts.push(n);
-                            }
-                        }
-                        Admitted::Dropped => {
-                            counts.push(coverage(&r.edge, "dropped", "", ts_ms, 1.0));
-                            counts.push(crate::queues::DropReason::Full.metric("dnssec", now, 1.0));
-                            counts.push((
-                                "dnssec_dropped".into(),
-                                crate::metrics::labels("", &[("reason", "full")]),
-                                now.as_millisecond(),
-                                1.0,
-                            ));
-                        }
-                    }
-                }
-                if let Some(addrs) = sink {
-                    let res = crosscheck::admit_in(
-                        &tx,
-                        &crosscheck::Flag {
-                            check: crosscheck::Check::Sinkhole,
-                            qname: &r.qname,
-                            qtype: &r.qtype,
-                            rcode: &r.rcode,
-                            addrs: addrs.clone(),
-                            rec: rec.clone(),
-                            carried: None,
-                        },
-                        &now_s,
-                        cc_from.as_deref(),
-                        &mut cc_sizes,
-                    )?;
-                    if res == crosscheck::Admitted::Queued {
-                        queued = true;
-                        newly.crosscheck += 1;
-                    }
-                    if res == crosscheck::Admitted::Dropped {
-                        counts.push(crosscheck::count("sinkhole", "dropped"));
-                        counts.push(crate::queues::DropReason::Full.metric("crosscheck", now, 1.0));
-                    }
-                }
+                admit_record(&tx, &cx, r, class, sink.as_deref(), &mut acc)?;
             }
             // The counts commit with the admission markers (README §2 Restarts: a stop or a
             // failed metrics write loses none, and a batch admitted again adds none); the
             // analysis moves them to metrics.db after its own commit.
-            crate::metrics::outbox::queue_in(&tx, &counts, &clock)?;
+            crate::metrics::outbox::queue_in(&tx, &acc.counts, &clock)?;
             tx.commit()?;
-            alerts.committed(&ch);
+            alerts.committed(&acc.ch);
             // On the writer, right after the commit (`web::events` module docs).
-            coalesced.dnssec_queued(&newly);
-            Ok::<_, anyhow::Error>((queued, keys, ch, new_alerts))
+            coalesced.dnssec_queued(&acc.newly);
+            Ok::<_, anyhow::Error>((acc.queued, keys, acc.ch, acc.new_alerts))
         })
         .await?;
     if !synced {
@@ -532,6 +415,188 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
         state.dnssec.crosscheck.wake();
     }
     Ok(Admission { keys })
+}
+
+/// What every record of an admitted batch shares ([`admit`]).
+struct AdmitCtx<'a> {
+    alerts: &'a crate::alerts::Alerts,
+    group: Option<&'a str>,
+    now: Timestamp,
+    now_s: &'a str,
+    dedupe_from: Option<&'a str>,
+    cc_from: Option<&'a str>,
+}
+
+/// What admitting a batch gathers in its transaction ([`admit`]).
+struct Admitting {
+    sizes: queue::Sizes,
+    cc_sizes: crosscheck::Sizes,
+    counts: Vec<Count>,
+    /// Whether an item was queued (the validators and the cross-check wake).
+    queued: bool,
+    /// Items newly queued for validation and for the cross-check, and records joining a queued
+    /// validation (the `dnssec_queued` UI event, api.md §7).
+    newly: QueueChanges,
+    ch: Changes,
+    new_alerts: Vec<(i64, String)>,
+}
+
+/// Admits one record of a batch, once: its count, then its validation and cross-check items.
+fn admit_record(
+    tx: &rusqlite::Transaction<'_>,
+    cx: &AdmitCtx<'_>,
+    r: &Rec,
+    class: &Class,
+    sink: Option<&[std::net::IpAddr]>,
+    acc: &mut Admitting,
+) -> anyhow::Result<()> {
+    let new = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO dnssec_admitted(edge_id, boot, seq, ts) VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![r.edge, r.boot, r.seq, r.ts])?;
+    if new == 0 {
+        return Ok(());
+    }
+    let ts_ms = r.time().map(|t| t.as_millisecond()).unwrap_or(0);
+    acc.counts.push((
+        "dnssec_answers".into(),
+        crate::metrics::labels(&r.edge, &[]),
+        ts_ms,
+        1.0,
+    ));
+    let up = candidate::upstream_of(r);
+    let rec = RecRef {
+        edge: r.edge.clone(),
+        boot: r.boot.clone(),
+        seq: r.seq,
+        ts: r.ts.clone(),
+        client: client_of(r),
+        group: up.as_ref().and_then(|u| u.group.clone()),
+        profile: r.profile.clone(),
+        answered: up.as_ref().and_then(candidate::UpstreamRef::answered),
+    };
+    let kind = match class {
+        Class::NotAnswer => return Ok(()),
+        Class::Unchecked(cls) => {
+            acc.counts.push(coverage(&r.edge, cls, "", ts_ms, 1.0));
+            None
+        }
+        Class::Answer => Some(Kind::Answer),
+        Class::Fallback => Some(Kind::Fallback),
+        Class::Servfail => Some(Kind::Servfail),
+    };
+    if let Some(kind) = kind {
+        admit_validation(tx, cx, r, kind, &rec, ts_ms, acc)?;
+    }
+    if let Some(addrs) = sink {
+        admit_sinkhole(tx, cx, r, addrs, &rec, acc)?;
+    }
+    Ok(())
+}
+
+/// Queues a record's validation, joins a queued one, or counts a known result (a Bogus one joins
+/// its alert).
+fn admit_validation(
+    tx: &rusqlite::Transaction<'_>,
+    cx: &AdmitCtx<'_>,
+    r: &Rec,
+    kind: Kind,
+    rec: &RecRef,
+    ts_ms: i64,
+    acc: &mut Admitting,
+) -> anyhow::Result<()> {
+    let answer = kind == Kind::Answer;
+    let a = Admit {
+        kind,
+        answer_id: r.answer_id.as_deref().filter(|_| answer),
+        received_at: r.received_at.as_deref().filter(|_| answer),
+        wire: r.answer_wire.as_deref().filter(|_| answer),
+        qname: &r.qname,
+        qtype: &r.qtype,
+        rcode: &r.rcode,
+        nodata: candidate::nodata(r),
+        rec: rec.clone(),
+        ts_ms,
+    };
+    match queue::admit_in(tx, &a, cx.now_s, cx.dedupe_from, &mut acc.sizes)? {
+        Admitted::Queued => {
+            acc.queued = true;
+            acc.newly.validation += 1;
+        }
+        Admitted::Joined => acc.newly.joined += 1,
+        Admitted::Known(o, fallback, id) => {
+            if fallback {
+                acc.counts
+                    .push(coverage(&r.edge, "fallback", o.as_str(), ts_ms, 1.0));
+            } else {
+                acc.counts.push(coverage(&r.edge, o.as_str(), "", ts_ms, 1.0));
+            }
+            if o == Outcome::Bogus
+                && let Some(n) = join_bogus_in(
+                    cx.alerts,
+                    tx,
+                    id,
+                    &r.qname,
+                    &r.qtype,
+                    kind,
+                    rec,
+                    cx.group,
+                    &mut acc.ch,
+                )?
+            {
+                acc.new_alerts.push(n);
+            }
+        }
+        Admitted::Dropped => {
+            acc.counts.push(coverage(&r.edge, "dropped", "", ts_ms, 1.0));
+            acc.counts
+                .push(crate::queues::DropReason::Full.metric("dnssec", cx.now, 1.0));
+            acc.counts.push((
+                "dnssec_dropped".into(),
+                crate::metrics::labels("", &[("reason", "full")]),
+                cx.now.as_millisecond(),
+                1.0,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Queues a record's sinkhole cross-check.
+fn admit_sinkhole(
+    tx: &rusqlite::Transaction<'_>,
+    cx: &AdmitCtx<'_>,
+    r: &Rec,
+    addrs: &[std::net::IpAddr],
+    rec: &RecRef,
+    acc: &mut Admitting,
+) -> anyhow::Result<()> {
+    let res = crosscheck::admit_in(
+        tx,
+        &crosscheck::Flag {
+            check: crosscheck::Check::Sinkhole,
+            qname: &r.qname,
+            qtype: &r.qtype,
+            rcode: &r.rcode,
+            addrs: addrs.to_vec(),
+            rec: rec.clone(),
+            carried: None,
+        },
+        cx.now_s,
+        cx.cc_from,
+        &mut acc.cc_sizes,
+    )?;
+    if res == crosscheck::Admitted::Queued {
+        acc.queued = true;
+        acc.newly.crosscheck += 1;
+    }
+    if res == crosscheck::Admitted::Dropped {
+        acc.counts.push(crosscheck::count("sinkhole", "dropped"));
+        acc.counts
+            .push(crate::queues::DropReason::Full.metric("crosscheck", cx.now, 1.0));
+    }
+    Ok(())
 }
 
 /// Starts (or resumes) the evidence capture of `dnssec_bogus` alerts just raised: their rules
@@ -778,8 +843,6 @@ async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>) -> anyhow::Re
     let model = state.analysis.model(state).await?;
     let group = validator_group(&model);
     let now = state.clock.now();
-    let now_s = crate::util::ts(&now);
-    let now_ms = now.as_millisecond();
     let settings = state.settings();
     let cc = settings.crosscheck.clone();
     let cc_from = crate::util::ts(&crate::util::window_start(now, cc.dedupe_window.as_duration()));
@@ -790,125 +853,185 @@ async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>) -> anyhow::Re
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let mut ch = Changes::default();
-            let mut counts: Vec<Count> = Vec::new();
-            // Results stored, by outcome (the `dnssec` UI event, api.md §7).
-            let mut stored: BTreeMap<String, u64> = BTreeMap::new();
-            let mut new_alerts: Vec<(i64, String)> = Vec::new();
-            let mut cc_sizes = crosscheck::Sizes::load(&tx)?;
-            // Items rescheduled, and negative cross-checks newly queued (the `dnssec_queued` UI
-            // event, api.md §7: the queue view changes without a result).
-            let mut changed = QueueChanges::default();
+            let cx = ApplyCtx {
+                alerts: &alerts,
+                capture: &st.analysis.capture,
+                group: group.as_deref(),
+                now,
+                now_s: crate::util::ts(&now),
+                cc: &cc,
+                cc_from: &cc_from,
+                total_bytes,
+            };
+            let mut acc = Applying {
+                cc_sizes: crosscheck::Sizes::load(&tx)?,
+                ch: Changes::default(),
+                counts: Vec::new(),
+                stored: BTreeMap::new(),
+                new_alerts: Vec::new(),
+                changed: QueueChanges::default(),
+            };
             for (it, v) in &results {
-                let fallback = it.kind != Kind::Answer;
-                if fallback && !v.unreachable {
-                    counts.push((
-                        "dnssec_fallback".into(),
-                        crate::metrics::Labels::new(),
-                        now_ms,
-                        1.0,
-                    ));
-                }
-                if v.unreachable {
-                    let next = crate::util::ts(
-                        &(now + jiff::SignedDuration::try_from(WAIT_UNREACHABLE).unwrap_or_default()),
-                    );
-                    // Its `next_at` moves on, which `GET dnssec/queue` shows and orders by: a
-                    // change of the queue view (counted only when the item is still queued).
-                    if queue::reschedule_in(&tx, it.id, it.attempts, &next, true)? {
-                        changed.waiting += 1;
-                    }
-                    continue;
-                }
-                let attempts = it.attempts + i64::from(v.retry());
-                if v.retry()
-                    && it.kind != Kind::Servfail
-                    && crate::queues::RetryBudget(MAX_ATTEMPTS)
-                        .after_failure(it.attempts)
-                        .is_ok()
-                {
-                    let next = crate::util::ts(
-                        &(now + jiff::SignedDuration::try_from(backoff(attempts)).unwrap_or_default()),
-                    );
-                    if queue::reschedule_in(&tx, it.id, attempts, &next, false)? {
-                        changed.retried += 1;
-                    }
-                    continue;
-                }
-                let outcome = if v.stale || v.failed.is_some() {
-                    Outcome::Indeterminate
-                } else {
-                    v.outcome.unwrap_or(Outcome::Indeterminate)
-                };
-                let detail = json!({
-                    "kind": it.kind.as_str(),
-                    "ede": v.ede,
-                    "proof": v.proof.as_deref().or(v.failed.as_deref()),
-                    "zone": v.zone,
-                    "group": group,
-                    "rcode": v.rcode,
-                    "attempts": attempts,
-                    "requests": v.requests,
-                    "reused": v.reused,
-                    "edges": it.ctx.edges,
-                    "clients": it.ctx.clients,
-                    "groups": it.ctx.groups,
-                });
-                let Some(ctx) = queue::finish_in(&tx, it, outcome, &detail, &now_s)? else {
-                    continue;
-                };
-                *stored.entry(outcome.as_str().to_string()).or_insert(0) += 1;
-                counts.push((
-                    "dnssec_results".into(),
-                    crate::metrics::labels("", &[("outcome", outcome.as_str())]),
-                    now_ms,
-                    1.0,
-                ));
-                if fallback {
-                    counts.extend(coverage_of(&ctx, "fallback", outcome.as_str()));
-                } else {
-                    counts.extend(coverage_of(&ctx, outcome.as_str(), ""));
-                }
-                if outcome == Outcome::Bogus {
-                    if let Some(id) = raise_bogus_in(&alerts, &tx, it, v, &ctx, group.as_deref(), &mut ch)? {
-                        new_alerts.push(id);
-                    }
-                    if let Some(key) = bogus_key(it, v) {
-                        add_chain_evidence_in(&st.analysis.capture, &tx, &key, v, total_bytes)?;
-                    }
-                }
-                // The negative cross-check takes Insecure answers that look like an upstream
-                // blocking the name (core.md §8).
-                if outcome == Outcome::Insecure
-                    && cc.enabled
-                    && cc.negative
-                    && cc.group.is_some()
-                    && candidate::negative_candidate(&ctx.rcode, &it.qtype, ctx.nodata)
-                {
-                    let res = crosscheck::admit_negative_in(&tx, it, &ctx, &now_s, &cc_from, &mut cc_sizes)?;
-                    if res == crosscheck::Admitted::Dropped {
-                        counts.push(crosscheck::count("negative", "dropped"));
-                        counts.push(crate::queues::DropReason::Full.metric("crosscheck", now, 1.0));
-                    }
-                    if res == crosscheck::Admitted::Queued {
-                        changed.crosscheck += 1;
-                    }
-                }
+                apply_one(&tx, &cx, it, v, &mut acc)?;
             }
             // The counts commit with the results (README §2 Restarts).
-            crate::metrics::outbox::queue_in(&tx, &counts, &st.clock)?;
+            crate::metrics::outbox::queue_in(&tx, &acc.counts, &st.clock)?;
             tx.commit()?;
-            alerts.committed(&ch);
+            alerts.committed(&acc.ch);
             // On the writer, right after the commit (`web::events` module docs).
-            st.events.coalesced().dnssec(&stored);
-            st.events.coalesced().dnssec_queued(&changed);
-            Ok::<_, anyhow::Error>((new_alerts, ch))
+            st.events.coalesced().dnssec(&acc.stored);
+            st.events.coalesced().dnssec_queued(&acc.changed);
+            Ok::<_, anyhow::Error>((acc.new_alerts, acc.ch))
         })
         .await?;
     state.alerts.announce(ch);
     flush_counts(state).await;
     start_evidence(state, new_alerts);
     state.dnssec.crosscheck.wake();
+    Ok(())
+}
+
+/// What every verdict of a batch is applied with ([`apply`]).
+struct ApplyCtx<'a> {
+    alerts: &'a crate::alerts::Alerts,
+    capture: &'a crate::logs::evidence::Capture,
+    group: Option<&'a str>,
+    now: Timestamp,
+    now_s: String,
+    cc: &'a crate::settings::Crosscheck,
+    cc_from: &'a str,
+    total_bytes: u64,
+}
+
+/// What applying a batch gathers in its transaction ([`apply`]).
+struct Applying {
+    cc_sizes: crosscheck::Sizes,
+    ch: Changes,
+    counts: Vec<Count>,
+    /// Results stored, by outcome (the `dnssec` UI event, api.md §7).
+    stored: BTreeMap<String, u64>,
+    new_alerts: Vec<(i64, String)>,
+    /// Items rescheduled, and negative cross-checks newly queued (the `dnssec_queued` UI event,
+    /// api.md §7: the queue view changes without a result).
+    changed: QueueChanges,
+}
+
+/// Applies one verdict: its item waits for an unreachable resolver, is retried, or its result is
+/// stored.
+fn apply_one(
+    tx: &rusqlite::Transaction<'_>,
+    cx: &ApplyCtx<'_>,
+    it: &Item,
+    v: &Verdict,
+    acc: &mut Applying,
+) -> anyhow::Result<()> {
+    let fallback = it.kind != Kind::Answer;
+    if fallback && !v.unreachable {
+        acc.counts.push((
+            "dnssec_fallback".into(),
+            crate::metrics::Labels::new(),
+            cx.now.as_millisecond(),
+            1.0,
+        ));
+    }
+    if v.unreachable {
+        let next =
+            crate::util::ts(&(cx.now + jiff::SignedDuration::try_from(WAIT_UNREACHABLE).unwrap_or_default()));
+        // Its `next_at` moves on, which `GET dnssec/queue` shows and orders by: a change of the
+        // queue view (counted only when the item is still queued).
+        if queue::reschedule_in(tx, it.id, it.attempts, &next, true)? {
+            acc.changed.waiting += 1;
+        }
+        return Ok(());
+    }
+    let attempts = it.attempts + i64::from(v.retry());
+    if v.retry()
+        && it.kind != Kind::Servfail
+        && crate::queues::RetryBudget(MAX_ATTEMPTS)
+            .after_failure(it.attempts)
+            .is_ok()
+    {
+        let next = crate::util::ts(
+            &(cx.now + jiff::SignedDuration::try_from(backoff(attempts)).unwrap_or_default()),
+        );
+        if queue::reschedule_in(tx, it.id, attempts, &next, false)? {
+            acc.changed.retried += 1;
+        }
+        return Ok(());
+    }
+    store_result(tx, cx, it, v, attempts, acc)
+}
+
+/// Stores a verdict's result: its counts, a Bogus one's alert and evidence, and an Insecure one's
+/// negative cross-check.
+fn store_result(
+    tx: &rusqlite::Transaction<'_>,
+    cx: &ApplyCtx<'_>,
+    it: &Item,
+    v: &Verdict,
+    attempts: i64,
+    acc: &mut Applying,
+) -> anyhow::Result<()> {
+    let outcome = if v.stale || v.failed.is_some() {
+        Outcome::Indeterminate
+    } else {
+        v.outcome.unwrap_or(Outcome::Indeterminate)
+    };
+    let detail = json!({
+        "kind": it.kind.as_str(),
+        "ede": v.ede,
+        "proof": v.proof.as_deref().or(v.failed.as_deref()),
+        "zone": v.zone,
+        "group": cx.group,
+        "rcode": v.rcode,
+        "attempts": attempts,
+        "requests": v.requests,
+        "reused": v.reused,
+        "edges": it.ctx.edges,
+        "clients": it.ctx.clients,
+        "groups": it.ctx.groups,
+    });
+    let Some(ctx) = queue::finish_in(tx, it, outcome, &detail, &cx.now_s)? else {
+        return Ok(());
+    };
+    *acc.stored.entry(outcome.as_str().to_string()).or_insert(0) += 1;
+    acc.counts.push((
+        "dnssec_results".into(),
+        crate::metrics::labels("", &[("outcome", outcome.as_str())]),
+        cx.now.as_millisecond(),
+        1.0,
+    ));
+    if it.kind != Kind::Answer {
+        acc.counts.extend(coverage_of(&ctx, "fallback", outcome.as_str()));
+    } else {
+        acc.counts.extend(coverage_of(&ctx, outcome.as_str(), ""));
+    }
+    if outcome == Outcome::Bogus {
+        if let Some(id) = raise_bogus_in(cx.alerts, tx, it, v, &ctx, cx.group, &mut acc.ch)? {
+            acc.new_alerts.push(id);
+        }
+        if let Some(key) = bogus_key(it, v) {
+            add_chain_evidence_in(cx.capture, tx, &key, v, cx.total_bytes)?;
+        }
+    }
+    // The negative cross-check takes Insecure answers that look like an upstream blocking the
+    // name (core.md §8).
+    if outcome == Outcome::Insecure
+        && cx.cc.enabled
+        && cx.cc.negative
+        && cx.cc.group.is_some()
+        && candidate::negative_candidate(&ctx.rcode, &it.qtype, ctx.nodata)
+    {
+        let res = crosscheck::admit_negative_in(tx, it, &ctx, &cx.now_s, cx.cc_from, &mut acc.cc_sizes)?;
+        if res == crosscheck::Admitted::Dropped {
+            acc.counts.push(crosscheck::count("negative", "dropped"));
+            acc.counts
+                .push(crate::queues::DropReason::Full.metric("crosscheck", cx.now, 1.0));
+        }
+        if res == crosscheck::Admitted::Queued {
+            acc.changed.crosscheck += 1;
+        }
+    }
     Ok(())
 }
 

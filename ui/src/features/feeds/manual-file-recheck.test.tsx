@@ -7,6 +7,7 @@ import { mockApi } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
 import { createLine, pageWrite, recordSave } from "@/features/feeds/manual-line";
+import { socket, openSocket, sleep } from "@/test/sockets";
 // The pages these tests open (routes load them lazily), loaded with the file: vitest transforms a
 // page's module on its first use, which took most of a first test's 8 s step (T, J1's "Build now")
 // on a loaded machine. T then bounds the page's own rendering and reads, not that.
@@ -18,15 +19,6 @@ import "@/features/feeds/new-feed";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-  onclose: (() => void) | null;
-}
-const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
-const socket = () => sockets().at(-1)!;
-const openSocket = () => act(() => socket().open());
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("an editor re-reads the runs after a page write that starts no wait", () => {
   const editorText = () => EditorView.findFromDOM(screen.getByTestId("code-editor").querySelector(".cm-editor") as HTMLElement)!.state.doc.toString();

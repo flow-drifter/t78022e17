@@ -12,17 +12,11 @@ import { feedRunFrame, jobFrame } from "@/test/events";
 import { renderApp } from "@/test/render";
 import { applyEvent } from "@/api/events";
 import { qk } from "@/api/queries";
+import { socket, openSocket, sleep } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 
-interface FakeSocket {
-  open: () => void;
-  emit: (d: unknown) => void;
-}
-const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
 /** Opens the page's event socket: call once the page shows (the app creates it as it mounts). */
-const openSocket = () => act(() => socket().open());
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const runEvent = (core: ReturnType<typeof manualCore>, run: number) => act(() => socket().emit({ type: "feed_run", data: core.event(run) }));
 const runsReads = (calls: Call[]) => calls.filter((c) => c.method === "GET" && c.path === "/feeds/manual-block/runs").length;
 

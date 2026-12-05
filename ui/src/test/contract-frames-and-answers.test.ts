@@ -6,11 +6,8 @@ import { W5, captured, capturedSettings } from "@/test/core-w5";
 import { alertFrame, feedRunFrame, truncatedAlertFrame, truncatedRunFrame } from "@/test/events";
 import { answerViolations, contractViolations, eventViolations, refusalViolations } from "@/test/contract";
 import type { SettingsView, UiEventFrame } from "@/api/types";
+import { type FakeSocket } from "@/test/sockets";
 
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-}
 
 const FRESH = capturedSettings("/settings (fresh)");
 const ROTATING = capturedSettings("/settings (rotating)");

@@ -158,7 +158,7 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
 export function resync(qc: QueryClient, replaced = false) {
   invalidateAll(qc);
   if (replaced) qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
-  for (const l of [...listeners]) l({ type: "resync", data: replaced ? { replaced: true } : null });
+  for (const l of listeners) l({ type: "resync", data: replaced ? { replaced: true } : null });
 }
 
 /** Whether a listener's `resync` is a replacement's (`resync(qc, true)`). */

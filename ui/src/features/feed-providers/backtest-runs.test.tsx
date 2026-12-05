@@ -8,17 +8,12 @@ import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { capturedEvent } from "@/test/core-w5";
 import { qk } from "@/api/queries";
+import { socket } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-}
-const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
-const socket = () => sockets().at(-1)!;
 
 /** Emits `frame()` every `ms` until the returned stop is called. */
 function stream(frame: () => unknown, ms: number): () => void {

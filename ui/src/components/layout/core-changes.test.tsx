@@ -11,26 +11,12 @@ import { feedRunFrame } from "@/test/events";
 import { notePageDataset } from "@/api/dataset";
 import { protectRequest } from "@/api/http";
 import { page } from "@/lib/page";
+import { socket, reconnect } from "@/test/sockets";
 
 const T = { timeout: 8000 };
 type Rec = Record<string, unknown>;
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-interface FakeSocket {
-  open(): void;
-  emit(data: unknown): void;
-  onclose: (() => void) | null;
-}
-const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
-const socket = () => sockets().at(-1)!;
-/** Core restarts: the socket closes, and the page opens a new one (after the 1 s backoff). */
-async function reconnect() {
-  const n = sockets().length;
-  act(() => socket().onclose?.());
-  await waitFor(() => expect(sockets().length).toBe(n + 1), T);
-  act(() => socket().open());
-}
 
 describe("a banner when core's version isn't the one the page loaded with", () => {
   const BANNER = /^Picket was updated \(0\.1\.0 → 0\.2\.0\)\. Reload to use the new version\.$/;

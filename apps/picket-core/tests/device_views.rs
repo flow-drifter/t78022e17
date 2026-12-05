@@ -2,37 +2,14 @@
 //! currently knows, and the logs' device filter taking the device key.
 
 use crate::common;
-use common::Core;
+use common::logs::ts;
+use common::views::{core, post, q_rec};
 use common::bundles::get;
 use common::edge::FakeEdge;
 use jiff::Timestamp;
 use picket_core::config::{Actor, EntityKind, Op};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-
-async fn core() -> Core {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    c.state.clock.pin(true);
-    c
-}
-
-fn ts(t: Timestamp) -> String {
-    t.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
-}
-
-/// Posts `lines` from `edge`, asserting the ack.
-async fn post(edge: &FakeEdge, lines: &[Value]) {
-    let r = edge.post_logs(lines).await;
-    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
-}
-
-fn q_rec(seq: u64, qname: &str, client: &str, device: Option<&str>, profile: &str) -> Value {
-    let mut v = common::edge::query("b1", seq, &ts(Timestamp::now()), qname, None);
-    v["source_addr"] = json!(client);
-    v["device"] = json!(device);
-    v["profile"] = json!(profile);
-    v
-}
 
 /// C4 (core.md §12 Clients; api.md §5 `device`): a device the edges key by its client name gets
 /// the MACs core knows for it: its client entry's, which are authoritative (not a MAC logged at
