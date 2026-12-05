@@ -147,6 +147,21 @@ pub fn is_idle(s: &SharedState) -> bool {
         && s.edges.config_seen.get() >= generation
 }
 
+/// Pauses the log analysis loop and waits until it has parked. `set_paused` alone leaves a turn
+/// that already passed its pause check running to its end, and that turn submits the tiering dry
+/// runs due (`logs::analysis`, every `DRY_RUN_EVERY`, and at its first turn): one the test hasn't
+/// accounted for. The wake makes the loop take a turn that sees the pause, so once it goes idle
+/// after that, any earlier turn is over.
+pub async fn park_analysis(c: &Core) {
+    let analysis = &c.state.analysis;
+    let before = analysis.turns();
+    analysis.set_paused(true);
+    analysis.wake([]);
+    tokio::time::timeout(LIMIT, analysis.idle_after(before))
+        .await
+        .expect("the paused analysis loop parks");
+}
+
 /// Waits for [`is_idle`].
 pub async fn idle(c: &Core) {
     let s = c.state.clone();

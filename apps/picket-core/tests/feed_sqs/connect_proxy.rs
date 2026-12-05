@@ -135,6 +135,35 @@ async fn serve(
     let _result = tokio::io::copy_bidirectional(&mut stream, &mut destination).await;
 }
 
+/// Waits until provider `id` has no check running or owed and its feed no ingest: the point to
+/// change its route or secrets at. While a nudge waits for its check the poller makes no
+/// receives (feed-scheduling.md §7 Pacing), and a check that found the feed still ingesting
+/// leaves the feed out and owes it another, which the provider's `min_interval` then holds back
+/// for a minute: a step that needs the next receive would wait that out. Moving on only from
+/// here keeps every such step on its own events, so a route change that failed to let the next
+/// check run at once would fail the test rather than be waited out.
+async fn quiet(c: &Core, id: &'static str, what: &str) {
+    wait_until(what, || async move {
+        let pending: i64 = c
+            .state
+            .db
+            .read(move |db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT count(*) FROM feed_provider_state WHERE provider_id = ?1 AND nudged_at IS NOT NULL",
+                    [id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        pending == 0
+            && c.state.feeds.owed(id).is_none()
+            && !c.state.feeds.is_checking(id)
+            && !c.state.feeds.is_busy(id)
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn http_and_https_proxies_tunnel_downloads_and_signed_queue_operations() {
     for protocol in ["http", "https"] {
@@ -171,16 +200,21 @@ async fn http_and_https_proxies_tunnel_downloads_and_signed_queue_operations() {
         feed["proxy"] = json!("relay");
         save_config(&c, Method::POST, "/feed-providers", &feed).await;
         wait_receives(&queue, 1).await;
-        wait_until("initial download finished", || async {
-            server.seen().iter().any(|r| r.host == LISTS) && !c.state.feeds.is_checking("q")
+        wait_until("initial download", || async {
+            server.seen().iter().any(|r| r.host == LISTS)
         })
         .await;
+        quiet(&c, "q", "the initial check and its ingest").await;
+        let checks = sqs_checks(&c).await;
         c.state.feeds.clear_last_check("q");
         queue.lock().unwrap().push("connect");
-        wait_until("download and signed delete through CONNECT", || async {
-            !queue.lock().unwrap().deleted.is_empty() && server.seen().iter().any(|r| r.host == LISTS)
+        wait_until("signed delete through CONNECT", || async {
+            !queue.lock().unwrap().deleted.is_empty()
         })
         .await;
+        // The nudge's own check downloads through CONNECT too.
+        wait_until("the nudge's check", || async { sqs_checks(&c).await > checks }).await;
+        quiet(&c, "q", "the nudge's check and its ingest").await;
         let tunnels = proxy.tunnels.lock().unwrap().clone();
         for host in [LISTS, SQS] {
             assert!(tunnels.contains(&format!("{host}:443")));
@@ -429,7 +463,22 @@ async fn changing_one_providers_protocol_or_tls_identity_preserves_the_other_que
     }
     wait_receives(&red_queue, 1).await;
     wait_receives(&blue_queue, 1).await;
+    for id in ["q", "b"] {
+        let core = &c;
+        wait_until("the provider's first check", || async move {
+            q_i64(
+                core,
+                &format!("SELECT count(*) FROM feed_provider_checks WHERE provider_id = '{id}'"),
+            )
+            .await
+                >= 1
+        })
+        .await;
+        quiet(&c, id, "the first check and its ingest").await;
+    }
+    let red_checks = || q_i64(&c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'q'");
     for (protocol, proxy) in [("http", &http), ("https", &https)] {
+        let checked = red_checks().await;
         route["protocol"] = json!(protocol);
         route["address"] = json!(proxy.addr);
         if protocol == "https" {
@@ -440,6 +489,11 @@ async fn changing_one_providers_protocol_or_tls_identity_preserves_the_other_que
             proxy.tunnels.lock().unwrap().contains(&format!("{SQS}:443"))
         })
         .await;
+        // The route change starts a check of its own over the new route. It has to be over
+        // before the gate is cleared for the nudge below: ending after that, it would set the
+        // provider's last check again and hold the nudge's check for `min_interval`.
+        wait_until("the route change's check", || async { red_checks().await > checked }).await;
+        quiet(&c, "q", "the route change's check and its ingest").await;
         c.state.feeds.clear_last_check("q");
         let receipt = {
             let mut queue = red_queue.lock().unwrap();
@@ -450,6 +504,7 @@ async fn changing_one_providers_protocol_or_tls_identity_preserves_the_other_que
             red_queue.lock().unwrap().deleted.contains(&receipt)
         })
         .await;
+        quiet(&c, "q", "the red nudge's check and its ingest").await;
     }
     route["tls_server_name"] = json!("wrong.example");
     save_config(&c, Method::PUT, "/proxies/red", &route).await;
