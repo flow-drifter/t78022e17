@@ -45,7 +45,7 @@ export function rotationSteps(web: WebTls): string[] {
       `Core's web certificate is re-issued from the new root at once: this browser loses this page on its next connection to core. The new root can't be installed beforehand, since core makes it with this change: this page fetches it the moment core answers and keeps it for you to save and install${web?.http_port ? `; it is also served over the plain-HTTP port ${web.http_port}` : ""}.`,
     );
   steps.push(
-    "Core stops trusting the old root at once, for its own connections to the edges too: until an edge has re-issued, core cannot reach that edge's DoH listeners, and DNSSEC checks that go through them wait. Edge certificates on this page shows what each listener serves. Nothing waits for the edges: the zones can change again at any time.",
+    "Core stops trusting the old root at once. Until an edge has re-issued, devices that trust only the new root reject its listeners. Edge certificates on this page shows what each listener serves. Nothing waits for the edges: the zones can change again at any time.",
   );
   return steps;
 }

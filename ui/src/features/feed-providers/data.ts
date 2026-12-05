@@ -2,12 +2,13 @@
 // feed-scheduling.md): a provider's state in words, which of its feeds wait for a review, the
 // files it could not make feeds of, and the one provider save that deletes several feeds.
 import { ApiError } from "@/api/errors";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { Tone } from "@/components/patterns/status";
 import { client, unwrap } from "@/api/http";
 import { qk } from "@/api/queries";
-import type { Alert, BundleDef, ChartLine, FeedDef, FeedProviderDef, ModuleInfo, PresetPending, ProviderStatus } from "@/api/types";
+import type { Alert, BundleDef, ChartLine, FeedDef, FeedProviderDef, ModuleInfo, PresetPending, ProviderStatus, ResolvedView } from "@/api/types";
 import { queryRange } from "@/lib/openapi";
+import { defaultValue, type SchemaRoot } from "@/lib/schema";
 import { escapeControl } from "@/lib/text";
 
 export const providerFollowKey = (id: string) => `feed-provider:${id}`;
@@ -283,4 +284,50 @@ export function checksPerHour(checks: { t: string; ok: boolean }[]): ChartLine[]
     { name: "worked", edge: null, labels: {}, points: points(ok) },
     { name: "failed", edge: null, labels: {}, points: points(failed) },
   ];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live defaults (#70, decision record 0220 "Feed providers"; core's `config::feed_live`)
+
+/** The key of a provider's resolved view: under its entity's, so whatever reads the entity again reads it too. */
+export const providerResolvedKey = (id: string) => [...qk.entity("feed-providers", id), "resolved"] as const;
+
+/** `GET feed-providers/{id}/resolved`: its intent, what it inherits, what it runs with, and where each field comes from. */
+export function getProviderResolved(id: string, signal?: AbortSignal): Promise<ResolvedView> {
+  return unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } }, signal }));
+}
+
+export function useResolvedFeedProvider(id: string) {
+  return useQuery({ queryKey: providerResolvedKey(id), queryFn: ({ signal }) => getProviderResolved(id, signal) });
+}
+
+/** `POST download-modules/{module}/resolve`: the same view for a draft of that module (its own fields and overrides); changes nothing. */
+export function resolveProviderDraft(draft: Record<string, unknown>): Promise<ResolvedView> {
+  const { module, ...rest } = draft;
+  return unwrap(client.POST("/api/ui/v1/download-modules/{module}/resolve", { params: { path: { module: typeof module === "string" ? module : "" } }, body: rest as Record<string, never> }));
+}
+
+/** What a provider of `module` naming `preset` inherits, as core resolves it (a new provider, a preset being chosen). */
+export function useProviderDraftResolved(module: string | undefined, preset: unknown) {
+  return useQuery({
+    queryKey: ["feed-provider-resolve", module ?? "", preset ?? null],
+    queryFn: () => resolveProviderDraft({ module, preset: preset ?? null }),
+    enabled: !!module,
+    placeholderData: keepPreviousData,
+    retry: false,
+  });
+}
+
+/** The bundled feed presets a provider of `module` can inherit from: those whose provider is of that module. */
+export function useModulePresets(module: string | undefined) {
+  const presets = useQuery({ queryKey: qk.presets, queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feed-presets", { signal })) });
+  return (presets.data ?? [])
+    .filter((p) => (p.provider as { module?: unknown } | null | undefined)?.module === module)
+    .map((p) => ({ id: p.id, title: p.title, params_schema: {}, help: p.description }));
+}
+
+/** What the module's form shows where nothing is inherited: the module's own defaults (it applies them to what it isn't given). */
+export function moduleDisplay(module: ModuleInfo | undefined): unknown {
+  const schema = module?.config_schema as SchemaRoot | undefined;
+  return schema ? { config: defaultValue(schema, schema) ?? {} } : undefined;
 }

@@ -226,7 +226,8 @@ pub struct Item {
     pub qname: String,
     pub qtype: String,
     pub first_seen: String,
-    pub waiting_edge: bool,
+    /// It waits for a reachable member of the audit's group (no attempt used).
+    pub waiting_upstream: bool,
     pub attempts: i64,
     pub next_at: String,
     pub edge: String,
@@ -247,11 +248,11 @@ fn item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         ctx: Context::parse(r.get::<_, Option<String>>(9)?.as_deref()),
         kind: Kind::parse(&r.get::<_, String>(10)?),
         edge: r.get(11)?,
-        waiting_edge: r.get(12)?,
+        waiting_upstream: r.get(12)?,
     })
 }
 
-const ITEM_COLS: &str = "id, answer_id, received_at, wire, qname, qtype, first_seen, attempts, next_at, context_json, kind, edge_id, waiting_edge";
+const ITEM_COLS: &str = "id, answer_id, received_at, wire, qname, qtype, first_seen, attempts, next_at, context_json, kind, edge_id, waiting_upstream";
 
 /// What admitting a record did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -499,11 +500,11 @@ pub fn reschedule_in(
     id: i64,
     attempts: i64,
     next_at: &str,
-    waiting_edge: bool,
+    waiting_upstream: bool,
 ) -> rusqlite::Result<bool> {
     Ok(tx.execute(
-        "UPDATE dnssec_queue SET attempts = ?2, next_at = ?3, waiting_edge = ?4 WHERE id = ?1",
-        params![id, attempts, next_at, waiting_edge],
+        "UPDATE dnssec_queue SET attempts = ?2, next_at = ?3, waiting_upstream = ?4 WHERE id = ?1",
+        params![id, attempts, next_at, waiting_upstream],
     )? > 0)
 }
 

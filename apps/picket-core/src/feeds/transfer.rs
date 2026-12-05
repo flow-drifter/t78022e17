@@ -1205,6 +1205,26 @@ fn new_manual_def(
         mode: Mode::Replace,
         expire_after: None,
     };
+    let modes = Modes {
+        dns: replace.clone(),
+        ip: replace.clone(),
+        browser: replace,
+    };
+    // The import chose how the file is read (#70, `feed_live`): those settings are the new
+    // feed's own; its update gates follow the release's defaults.
+    // Every read-time setting, as the format reads the file (a plain list's `domains_as` too).
+    let read = format_options.effective(format);
+    let mut fo = serde_json::json!({"strict_hostnames": read.strict_hostnames});
+    // One the format doesn't read (a `domains_as` on an adblock list) is kept, for the save to
+    // refuse.
+    if let Some(d) = read.domains_as.or(format_options.domains_as) {
+        fo["domains_as"] = serde_json::to_value(d).map_err(anyhow::Error::from)?;
+    }
+    let stored = serde_json::json!({
+        "format_options": fo,
+        "rule_policy": serde_json::to_value(&rule_policy).map_err(anyhow::Error::from)?,
+        "modes": serde_json::to_value(&modes).map_err(anyhow::Error::from)?,
+    });
     Ok(FeedDef {
         id: id.to_string(),
         name: name
@@ -1218,13 +1238,10 @@ fn new_manual_def(
         format,
         format_options,
         rule_policy,
-        modes: Modes {
-            dns: replace.clone(),
-            ip: replace.clone(),
-            browser: replace,
-        },
+        modes,
         update_gates: Default::default(),
         system: false,
+        stored: Some(stored),
     })
 }
 
@@ -1322,7 +1339,7 @@ pub async fn import(
                 .or_else(|| (!s.id.is_empty()).then(|| s.id.clone()))
                 .ok_or_else(|| invalid("a new manual feed needs an id (?id=)"))?;
             let def = new_manual_def(&id, name, &s, made.declared.as_ref(), made.settings.is_some(), &q)?;
-            let body = serde_json::to_value(&def).map_err(anyhow::Error::from)?;
+            let body = crate::config::feed_live::feed_body(&def);
             state
                 .config
                 .apply(EntityKind::Feed, Op::Create(body), actor.clone(), None)

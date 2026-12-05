@@ -75,11 +75,25 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   the fresh answer as of now: it says what the name resolves to now, not what the client got.
 - **An upstream SERVFAIL**: core's own query, never retried, tells a bogus name from an
   upstream failure.
-- **Vantage point.** Chain and fallback queries go over DoH to an edge listener on the
-  `dnssec-validator` profile, so they see what that edge's upstream group returns, with DO=1 and
-  CD=1 (the upstream returns data it judges bogus, for core to judge). Moving the resolver path
-  into core would change that vantage point; this contract holds whichever path it takes, and the
-  path must stay named in the alert (`details.validator_group`).
+- **Vantage point** (#72). Chain and fallback queries go from core to the members of
+  `dnssec.group`, a shared upstream group whose members are all DoT or DoH (by default the system
+  `cloudflare` group), with DO=1 and CD=1 (the upstream returns data it judges bogus, for core to
+  judge). No edge, listener or LAN CA is involved: core and edge are separate devices, so core's
+  queries pass the gateway's forward path like any other host's, and only ever to the group's
+  members (by IP, with each member's TLS name and trust). They see what that group returns, not
+  what the group that answered the record returned: the data's source can't change a verdict,
+  since core validates against the root trust anchor, so there is no independence rule and the
+  audit's group may be the cross-check's. Members are asked in the group's order, through the
+  client the cross-check shares (`dnssec::group`); one that failed is passed over for 30 s. With no
+  member reachable the item waits without using an attempt; a request that fails after connecting
+  is retried with backoff; nothing ever connects directly or through another path. The group
+  sees every audited name unfiltered, so a resolver the operator runs keeps those queries on the
+  operator's own infrastructure. Audit answers produce verdicts only: they never enter a cache
+  core's resolver uses, and nothing connects because of them. The alert names the path:
+  `details.validator_group`, and the members that answered the chain and fallback queries the
+  verdict used, each with its route (`details.validator_answered_by`; `direct` until #66 gives
+  groups a route, which the audit then follows; a proxied group's proxy must be reachable from
+  core).
 
 ## Consequences
 

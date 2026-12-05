@@ -642,6 +642,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/download-modules/{module}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft provider of the module (its own fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing */
+        post: operations["resolveFeedProviderDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/edges": {
         parameters: {
             query?: never;
@@ -860,6 +877,23 @@ export interface paths {
         get: operations["uiEvents"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/feed-drafts/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft feed (its own fields and the settings it sets only): what it stores, inherits and runs with; changes nothing */
+        post: operations["resolveFeedDraft"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1141,6 +1175,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/feed-providers/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The provider's stored intent (its own fields and overrides), what it inherits from the code defaults and its feed preset, the definition it runs with, each field's source, and the layers (#70) */
+        get: operations["getFeedProviderResolved"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/feed-providers/{id}/skipped": {
         parameters: {
             query?: never;
@@ -1375,6 +1426,23 @@ export interface paths {
         };
         /** Rules the feed's rule_policy dropped */
         get: operations["listFeedPolicyDrops"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/feeds/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The feed's stored intent (its own fields and the parsing settings and update gates it sets), what it inherits from the code defaults, the definition it runs with, and each setting's source (#70) */
+        get: operations["getFeedResolved"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1951,23 +2019,6 @@ export interface paths {
         };
         /** Each lookup provider the profile attaches, with the scope core and the edge combine from the provider's and the attachment's */
         get: operations["getProfileLookupScopes"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/ui/v1/profiles/{id}/managed": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** The profile's fields Picket manages, each with why (the DNSSEC validator's), so a form renders them read-only (A-10) */
-        get: operations["getProfileManaged"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3602,6 +3653,21 @@ export interface components {
             clients?: components["schemas"]["ClientDef"][];
             /** @default [] */
             edges?: components["schemas"]["EdgeDef"][];
+            /**
+             * @description Each feed's stored intent, by id: the parsing settings and update gates it sets. `feeds`
+             *     keeps the effective definitions. A feed left out stores every setting it holds.
+             */
+            feed_intents?: {
+                [key: string]: unknown;
+            };
+            /**
+             * @description Each feed provider's stored intent, by id (#70, `config::feed_live`): the `config` keys
+             *     and `trigger` it sets. `feed_providers` keeps the effective definitions, with the feed
+             *     preset each names. A provider left out stores every field its definition holds.
+             */
+            feed_provider_intents?: {
+                [key: string]: unknown;
+            };
             /** @default [] */
             feed_providers?: components["schemas"]["FeedProviderDef"][];
             /** @default [] */
@@ -3979,7 +4045,8 @@ export interface components {
         DnssecQueueItem: {
             /**
              * Format: int64
-             * @description Failed requests so far (an item waiting for a reachable edge uses none).
+             * @description Failed requests so far (an item waiting for a reachable member of the audit's group uses
+             *     none).
              */
             attempts: number;
             clients: string[];
@@ -4108,22 +4175,18 @@ export interface components {
             /** @default 1d */
             dedupe_window?: components["schemas"]["Duration"];
             /**
-             * @description The edge DoH listener chains are fetched through; null = the first DoH listener on a
-             *     connected edge.
-             * @default null
+             * @description The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH
+             *     members, asked in the group's order (#72). It sees every audited name unfiltered. By
+             *     default the system `cloudflare` group.
+             * @default cloudflare
              */
-            listener?: string | null;
+            group?: string;
             /**
              * Format: uint32
              * @description Network requests per minute (chain lookups and fallback queries).
              * @default 120
              */
             max_per_minute?: number;
-            /**
-             * @description The addresses edges see core's traffic come from; null = core's own addresses (README §3).
-             * @default null
-             */
-            source_ips?: string[] | null;
         };
         DomainsAs: "exact" | "subdomains";
         Dropped: {
@@ -4990,6 +5053,14 @@ export interface components {
         /**
          * @description A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the
          *     feeds module's.
+         *
+         *     Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,
+         *     `config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,
+         *     `enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and
+         *     update gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by
+         *     key; each rule type's `modes` entry is replaced whole). What it leaves out inherits the
+         *     release's code defaults; what it sends is set here, even when it equals the default. `GET
+         *     feeds/{id}/resolved` shows what it stores, inherits and runs with.
          */
         FeedDef: {
             /** @default mixed */
@@ -5068,6 +5139,10 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
+        /** @description A feed as a save would send it: its own fields (id, name, format, …) and the parsing settings and update gates it sets only. `provider` only picks the defaults (null or left out: a manual list's; any id: a downloaded feed's) and is not looked up. */
+        FeedDraft: {
+            [key: string]: unknown;
+        };
         /** @description A feed's JSON export (feeds.md §4): its settings, then each open entry as stored, entries last. */
         FeedExport: {
             entries?: {
@@ -5124,6 +5199,14 @@ export interface components {
          * @description A feed provider (providers.md §2): a configured instance of a download module, which says
          *     where files come from and when to check them. Each file its `files` selects (minus
          *     `exclude`) is one feed.
+         *
+         *     Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#12,
+         *     #70, `config::feed_live`): its own fields (`id`, `name`, `enabled`, `module`, `preset`,
+         *     `proxy`, `trust_store`, `files`, `exclude`) and only the `config` keys and `trigger` set on
+         *     it. What it leaves out inherits from the code defaults and the feed preset it names; what it
+         *     sends is set here, even when it equals the inherited value, and `null` is a value, not a
+         *     reset. `trigger` is replaced whole. `GET feed-providers/{id}/resolved` shows what it stores,
+         *     inherits and runs with.
          */
         FeedProviderDef: {
             /**
@@ -5152,6 +5235,13 @@ export interface components {
             module?: string;
             /** @default  */
             name?: string;
+            /**
+             * @description The feed preset it inherits from, `{"id"}` (#70; feed presets take no parameters): the
+             *     preset's `config` and `trigger` apply wherever the provider doesn't set its own, as this
+             *     release ships them. Its `files` are copied once, when the preset is installed. Null for
+             *     none.
+             */
+            preset?: unknown;
             /** @description Shared proxy route for downloads and SQS operations. Omit for direct HTTPS. */
             proxy?: string | null;
             /**
@@ -5167,10 +5257,10 @@ export interface components {
              */
             trigger?: components["schemas"]["Trigger"];
             /**
-             * @description The trust store whose certificates are the only roots for this provider's downloads, through
-             *     its proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own
-             *     certificate is checked against the proxy's trust store). Omit for the public roots
-             *     (Mozilla's list).
+             * @description The trust store this provider's downloads are checked against (its certificates, beside
+             *     Mozilla's roots unless the store turns those off), through its proxy's tunnel when it has
+             *     one (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the
+             *     proxy's trust store). Omit for the public roots (Mozilla's list).
              */
             trust_store?: string | null;
         };
@@ -5179,6 +5269,10 @@ export interface components {
             items: components["schemas"]["FeedProviderDef"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
+        };
+        /** @description A feed provider as a save would send it: its own fields (id, name, preset, files, …; the path names the module) and its overrides only (config keys, trigger). */
+        FeedProviderDraft: {
+            [key: string]: unknown;
         };
         /**
          * @description A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event
@@ -6639,9 +6733,10 @@ export interface components {
              */
             scope?: components["schemas"]["LookupScope"];
             /**
-             * @description HTTP modules (`http_json`): the trust store whose certificates are the only roots for the
-             *     provider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's
-             *     list). Managed: it never inherits from a preset.
+             * @description HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked
+             *     against, on core and on edges (its certificates, beside Mozilla's roots unless the store
+             *     turns those off); omit for the public roots (Mozilla's list). Managed: it never inherits
+             *     from a preset.
              */
             trust_store?: string | null;
         };
@@ -6795,11 +6890,6 @@ export interface components {
         };
         /** @enum {string} */
         MacFrom: "device_key" | "client_first_mac" | "unknown";
-        /** @description A field Picket manages on a profile. */
-        Managed: {
-            path: string;
-            reason: string;
-        };
         /** @description One manual feed's file. */
         ManualFileExport: {
             /**
@@ -7671,15 +7761,6 @@ export interface components {
             items: components["schemas"]["LookupScopeItem"][];
             profile: string;
         };
-        /** @description `GET profiles/{id}/managed` (A-10). */
-        ProfileManaged: {
-            /**
-             * @description The fields Picket manages, each with why: render them read-only. Empty for an ordinary
-             *     profile.
-             */
-            managed: components["schemas"]["Managed"][];
-            profile: string;
-        };
         /** @description How the edge chose the record's profile (A-4's `selected`). */
         ProfileSelection: {
             /** @description The client entry that names the device, when one did (the record's device is its name). */
@@ -7837,9 +7918,9 @@ export interface components {
             /** @description DNS identity on the HTTPS proxy certificate. Omit to verify the address IP. */
             tls_server_name?: string | null;
             /**
-             * @description HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own
-             *     certificate; never for a destination inside its tunnel. Omit for the public roots
-             *     (Mozilla's list).
+             * @description HTTPS proxies: the trust store that vouches for the proxy's own certificate (its
+             *     certificates, beside Mozilla's roots unless the store turns those off); never for a
+             *     destination inside its tunnel. Omit for the public roots (Mozilla's list).
              */
             trust_store?: string | null;
         };
@@ -8986,9 +9067,8 @@ export interface components {
              *         "enabled": true
              *       },
              *       "dedupe_window": "1d",
-             *       "listener": null,
-             *       "max_per_minute": 120,
-             *       "source_ips": null
+             *       "group": "cloudflare",
+             *       "max_per_minute": 120
              *     }
              */
             dnssec?: components["schemas"]["DnssecSettings"];
@@ -9128,14 +9208,13 @@ export interface components {
                 /** @description A duration such as 30s, 2m, 24h, 7d or 1w */
                 dedupe_window?: components["schemas"]["Duration"] | null;
                 /**
-                 * @description The edge DoH listener chains are fetched through; null = the first DoH listener on a
-                 *     connected edge.
+                 * @description The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH
+                 *     members, asked in the group's order (#72). It sees every audited name unfiltered. By
+                 *     default the system `cloudflare` group.
                  */
-                listener?: (string | null) | null;
+                group?: string | null;
                 /** @description Network requests per minute (chain lookups and fallback queries). */
                 max_per_minute?: number | null;
-                /** @description The addresses edges see core's traffic come from; null = core's own addresses (README §3). */
-                source_ips?: (string[] | null) | null;
             };
             edge_api?: {
                 /** @description The edge API port (mTLS). */
@@ -9689,6 +9768,7 @@ export interface components {
         /**
          * @description When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of
          *     the provider.
+         *     A field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).
          */
         Trigger: {
             /** @constant */
@@ -9753,19 +9833,29 @@ export interface components {
         };
         /**
          * @description A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
-         *     the only roots for whatever names it (an upstream, a feed provider's downloads, a lookup
-         *     provider's HTTPS requests). Trust anchors only: never a key or other secret.
+         *     roots for whatever names it (an upstream, a feed provider's downloads, a lookup provider's
+         *     HTTPS requests, an HTTPS proxy's own certificate), beside Mozilla's roots unless
+         *     `mozilla_roots` is off (#73). Trust anchors only: never a key or other secret.
          */
         TrustStoreDef: {
             /** @description Each certificate as parsed: subject, issuer, validity (read-only; ignored on save). */
             certificates?: components["schemas"]["CertificateSummary"][];
             id: string;
+            /**
+             * @description Mozilla's roots are trusted too (on by default): what names the store trusts Mozilla's
+             *     roots plus its certificates. Off: its certificates only. It applies to every consumer of
+             *     the store; one that needs the other policy names a second store.
+             * @default true
+             */
+            mozilla_roots?: boolean;
             name: string;
             /**
-             * @description `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,
-             *     at most 64 KiB. The CA flag isn't required.
+             * @description `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): up to 256
+             *     certificates, at most 64 KiB; at least one unless `mozilla_roots` is on. The CA flag isn't
+             *     required.
+             * @default
              */
-            pem: string;
+            pem?: string;
         };
         /** @description A page of TrustStoreDef items (cursor pagination). */
         TrustStoreDefPage: {
@@ -10027,8 +10117,9 @@ export interface components {
              */
             tls_host?: string | null;
             /**
-             * @description DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's
-             *     certificate is checked against; null = the public roots (Mozilla's list).
+             * @description DoT and DoH: the id of the trust store this upstream's certificate is checked against (its
+             *     certificates, beside Mozilla's roots unless the store turns those off); null = the public
+             *     roots (Mozilla's list).
              * @default null
              */
             trust_store?: string | null;
@@ -10213,8 +10304,7 @@ export interface components {
              */
             secrets_empty: number;
         };
-        /** @enum {string} */
-        WaitingReason: "rate_limited" | "provider_busy" | "circuit_open" | "edge_offline" | "clock_unsynchronised" | "scheduled" | "retry_backoff" | "lane_full" | "disabled" | "not_configured";
+        WaitingReason: ("rate_limited" | "provider_busy" | "circuit_open" | "clock_unsynchronised" | "scheduled" | "retry_backoff" | "lane_full" | "disabled" | "not_configured") | "upstream_unreachable";
         /** @description A condition on its way to an alert. */
         WatchedCondition: {
             /**
@@ -12074,6 +12164,44 @@ export interface operations {
             };
         };
     };
+    resolveFeedProviderDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                module: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FeedProviderDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listEdges: {
         parameters: {
             query?: {
@@ -12691,6 +12819,42 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    resolveFeedDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FeedDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
             /** @description Error */
             default: {
                 headers: {
@@ -13391,6 +13555,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListingPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getFeedProviderResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
                 };
             };
             401: components["responses"]["Unauthenticated"];
@@ -14131,6 +14327,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PolicyDropPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getFeedResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
                 };
             };
             401: components["responses"]["Unauthenticated"];
@@ -15946,38 +16174,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProfileLookupScopes"];
-                };
-            };
-            401: components["responses"]["Unauthenticated"];
-            /** @description Error */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-        };
-    };
-    getProfileManaged: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProfileManaged"];
                 };
             };
             401: components["responses"]["Unauthenticated"];

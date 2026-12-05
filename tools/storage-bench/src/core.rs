@@ -32,7 +32,7 @@ use picket_core::db::{self, DbOptions};
 use picket_core::entries::{self, Entries, Entry, EntrySource, Special};
 use picket_core::feeds::browse::{self, Exported, Filter};
 use picket_core::feeds::retention::{self, Recorded};
-use picket_core::instance::{self, DataDirLock};
+use picket_core::instance::DataDirLock;
 use picket_core::settings::Settings;
 use picket_core::store::control::{self, Head as FeedHead, SegKind, SegRow, Temp};
 use picket_core::store::feed::{FeedView, Registry as FeedRegistry};
@@ -409,55 +409,6 @@ fn empty_dir(dir: &Path) -> Result<(u64, u64)> {
     Ok((removed, bytes))
 }
 
-// A zero-byte regular file identifies scratch created by this layout.
-const BENCH_MARKER: &str = ".storage-bench-core";
-
-fn prepare_directory(root: &Path, mode: StoreMode) -> Result<DataDirLock> {
-    if mode == StoreMode::Fresh {
-        std::fs::create_dir_all(root)?;
-    }
-    if !root.symlink_metadata()?.is_dir() {
-        bail!("expected a benchmark directory at {}", root.display());
-    }
-    let lock = instance::lock_data_dir(root)?;
-    let entries = std::fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
-    if entries
-        .iter()
-        .any(|e| e.file_name() == instance::MARKER || e.file_name() == instance::INIT_FILE)
-    {
-        bail!(
-            "{} holds a Core instance; choose a benchmark scratch directory",
-            root.display()
-        );
-    }
-    if mode == StoreMode::Fresh && entries.is_empty() {
-        std::fs::File::create_new(root.join(BENCH_MARKER))?;
-    } else {
-        let owned = entries.iter().find(|e| e.file_name() == BENCH_MARKER);
-        if !owned
-            .map(|e| e.metadata())
-            .transpose()?
-            .is_some_and(|m| m.is_file() && m.len() == 0)
-        {
-            bail!("{} is not a core benchmark scratch directory", root.display());
-        }
-    }
-    if mode == StoreMode::Fresh {
-        // Keep the locked directory inode and its ownership marker throughout the reset.
-        for entry in entries {
-            if entry.file_name() == BENCH_MARKER {
-                continue;
-            }
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
-    }
-    Ok(lock)
-}
-
 /// Inspect directory entries under the store lock before opening any paths from an existing
 /// benchmark. The shipped storage only uses directories and regular files.
 fn validate_store_tree(root: &Path) -> Result<()> {
@@ -496,7 +447,7 @@ pub struct CoreStore {
 
 impl CoreStore {
     pub fn open(root: &Path, mode: StoreMode) -> Result<CoreStore> {
-        let lock = prepare_directory(root, mode)?;
+        let lock = crate::scratch::prepare(root, mode.scratch())?;
         if mode != StoreMode::Fresh {
             validate_store_tree(root)?;
         }
@@ -1992,6 +1943,8 @@ impl Store for CoreStore {
 
 #[cfg(test)]
 mod tests {
+    use picket_core::instance;
+
     use super::*;
 
     #[test]

@@ -3,6 +3,7 @@
 // files that got no feed, a held update with its history, and the writes the review makes
 // (a feed turned off or deleted, a provider save that deletes several feeds), answered the way
 // core answers them.
+import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 
@@ -25,6 +26,23 @@ interface Lists {
   checkAt: Record<string, number>;
   /** How an admin ended a feed's held update (API-NEEDS A-7): accepted or discarded, and when. */
   ended: Record<string, { how: "accepted" | "discarded"; at: number }>;
+  /**
+   * What a save stored (#70), by `feeds/<id>` and `feed-providers/<id>`: a value set here equal to
+   * what is inherited stays set here, beside the definition it runs with.
+   */
+  intents: Record<string, Record<string, unknown>>;
+}
+
+/** A provider's own `files` and `exclude`, changed by an action, in the intent a save stored for it too (its overrides unchanged). */
+function keepSelection(l: Lists, p: FeedProviderDef) {
+  const key = `feed-providers/${p.id ?? ""}`;
+  const intent = l.intents[key];
+  if (intent) l.intents[key] = { ...intent, files: p.files ?? [], exclude: p.exclude ?? [] };
+}
+
+/** The intent a save stored for `kind`/`id` in the demo, if any (#70). */
+export function savedIntent(s: DemoState, kind: "feeds" | "feed-providers", id: string): Record<string, unknown> | undefined {
+  return listsOf(s).intents[`${kind}/${id}`];
 }
 
 const state = new WeakMap<DemoState, Lists>();
@@ -56,6 +74,7 @@ function listsOf(s: DemoState): Lists {
     },
     checkAt: {},
     ended: {},
+    intents: {},
   };
   state.set(s, l);
   return l;
@@ -245,6 +264,9 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
   // A bundle save may have taken a new feed in: its alert is resolved by then.
   reconcile(s);
   const provider = seg[0] === "feed-providers" && seg.length >= 2 ? l.providers.find((p) => p.id === seg[1]) : undefined;
+  // A draft's view (#70): what a new provider of the module, or a feed of the format, inherits.
+  if (method === "POST" && path === "/feed-drafts/resolve") return ok(feedIntentView((body ?? {}) as Record<string, unknown>));
+  if (method === "POST" && seg[0] === "download-modules" && seg[2] === "resolve") return ok(providerIntentView({ ...((body ?? {}) as Record<string, unknown>), module: seg[1] }));
   if (method === "GET") {
     if (path === "/safety-findings") {
       // A feed is checked against the bundles its `safety_check_against` names; unset, a security feed's category gives warn-common.
@@ -258,6 +280,12 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
       const counts = { warn: rows.filter((r) => r.kind === "warn").length, allow: rows.filter((r) => r.kind === "allow").length, complete: true };
       return ok({ alerts: [], counts, findings: page(kind ? rows.filter((r) => r.kind === kind) : rows) });
     }
+    if (seg[0] === "feeds" && seg[2] === "resolved") {
+      const f = s.feeds.find((x) => x.id === seg[1]);
+      if (!f) return notFound("feed");
+      const intent = l.intents[`feeds/${f.id}`];
+      return ok(intent ? feedIntentView(intent) : feedView(f as Record<string, unknown>));
+    }
     if (path === "/feed-providers") return ok(page(l.providers));
     if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
     if (path === "/feed-providers-review") {
@@ -267,6 +295,11 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     if (seg[0] === "feed-providers" && seg.length >= 2) {
       if (!provider) return notFound("feed provider");
       if (seg.length === 2) return ok(provider);
+      // Live defaults (#70): core's view, as the mock core resolves it (src/test/feed-core.ts).
+      if (seg[2] === "resolved") {
+        const intent = l.intents[`feed-providers/${provider.id}`];
+        return ok(intent ? providerIntentView(intent) : providerView(provider as Record<string, unknown>));
+      }
       if (seg[2] === "status") return ok(providerStatus(s, l, provider, now));
       if (seg[2] === "checks") return ok(page(provider.id === "hagezi" ? checks(now) : checks(now).slice(0, 12).map((c) => ({ ...c, ok: true, error: null, duration_ms: 610 }))));
       if (seg[2] === "listing") return ok(listing(s, l, provider, q));
@@ -288,29 +321,40 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     if (i < 0) return notFound("feed");
     const f = s.feeds[i];
     if (method === "PUT") {
-      s.feeds[i] = { ...(body as FeedDef), id: f.id };
+      // The body is the feed's intent (#70): what it runs with is resolved as core resolves it;
+      // its provider and file are core's to keep.
+      const intent = { ...(body as Record<string, unknown>), id: f.id, provider: f.provider ?? null, file: f.file ?? null, system: f.system ?? false };
+      l.intents[`feeds/${f.id}`] = intent;
+      s.feeds[i] = feedIntentView(intent).effective as FeedDef;
       reconcile(s);
       publish();
       return ok({ id: f.id, entity: s.feeds[i], warnings: [] });
     }
     if (f.system) return { status: 403, body: { error: { code: "forbidden", message: `feed "${f.id}" is a system feed` } } };
     s.feeds.splice(i, 1);
+    // A feed created again with its id starts from its defaults, not from what this one set.
+    Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
     for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => x.feed !== f.id) };
     const p = l.providers.find((x) => x.id === f.provider);
     if (p && f.file) p.exclude = [...(p.exclude ?? []), f.file.includes("*") ? f.file.replace(/[\\*]/g, "\\$&") : f.file];
+    if (p) keepSelection(l, p);
     reconcile(s);
     publish();
     return ok({ id: f.id, entity: null, warnings: [] });
   }
   if (provider && method === "PUT" && seg.length === 2) {
-    const next = { ...(body as FeedProviderDef), id: provider.id };
+    // The body is the provider's intent (#70): what it runs with is resolved as core resolves it.
+    const intent = { ...(body as Record<string, unknown>), id: provider.id, system: provider.system ?? false };
+    const next = providerIntentView(intent).effective as FeedProviderDef;
     const gone = s.feeds.filter((f) => f.provider === provider.id && f.file && !selects(next, f.file));
     if (gone.length > 0 && q.get("delete_unselected") !== "true")
       return { status: 409, body: { error: { code: "conflict", message: `this edit stops selecting feeds ${gone.map((f) => f.id).join(", ")}; they will be deleted: save again with delete_unselected=true to confirm` } } };
     const ids = new Set(gone.map((f) => f.id));
     s.feeds = s.feeds.filter((f) => !ids.has(f.id));
+    for (const id of ids) Reflect.deleteProperty(l.intents, `feeds/${id}`);
     for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };
     l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
+    l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
     reconcile(s);
     publish();
     return ok({ id: provider.id, entity: next, warnings: [], feeds_deleted: [...ids] });
@@ -342,6 +386,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     s.feeds.push({ ...template, id, name: file, file, provider: provider.id, enabled: true, system: false } as FeedDef);
     provider.files = [...(provider.files ?? []), { match: file, feed: (body as { feed: Record<string, unknown> }).feed }];
     provider.exclude = (provider.exclude ?? []).filter((x) => x !== file);
+    keepSelection(l, provider);
     publish();
     return ok({ id: provider.id, entity: provider, warnings: [], feeds_added: [id] });
   }

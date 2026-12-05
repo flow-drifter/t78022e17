@@ -31,7 +31,7 @@ path = "tests/main.rs"
 [dependencies]
 picket-download-alphamountain.workspace = true
 picket-download.workspace = true
-picket-api = { workspace = true, features = ["envelope"] }
+picket-api = { workspace = true, features = ["envelope", "roots"] }
 # feed parsing, classification, rule_policy (feeds.md §3–§8), the compiler's rule semantics
 picket-rules.workspace = true
 # the bundle file format the compiler writes (bundles.md §4–§5)
@@ -100,7 +100,6 @@ hickory-resolver.workspace = true
 hickory-net.workspace = true
 hickory-proto.workspace = true
 # the Mozilla roots for feed downloads and core's resolver (core.md §11 `resolver`)
-webpki-roots.workspace = true
 # `date_line_regex` (providers.md §3 `http`)
 regex.workspace = true
 rustix = { workspace = true, features = ["termios", "param"] }

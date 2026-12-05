@@ -346,6 +346,7 @@ impl Lookups {
         if let Ok(mut clients) = self.clients.lock() {
             clients.retain(|id, _| model.lookup_providers.contains_key(id));
             for (id, p) in &model.lookup_providers {
+                let trust = crate::config::trust::roots_of(&model, p.trust_store.as_deref());
                 let spec = ProviderSpec {
                     id: id.clone(),
                     module: p.module.clone(),
@@ -355,8 +356,10 @@ impl Lookups {
                         .unwrap_or_else(|_| p.config.clone()),
                     generation: p.cache_generation.clone(),
                     settings: p.settings.clone(),
-                    // Its trust store as its certificates: a rotation gives it new connections.
-                    trust_store: crate::config::trust::pem_of(&model, p.trust_store.as_deref()),
+                    // Its trust store as its certificates and flag (#73): a rotation gives it new
+                    // connections.
+                    trust_store: trust.pem,
+                    mozilla_roots: trust.mozilla_roots,
                 };
                 let mine: BTreeMap<String, String> = p
                     .secret_refs()
@@ -458,11 +461,10 @@ pub fn sync_providers(model: &Model) -> Vec<String> {
 /// later of the types in their providers' `scope.qtypes`, alerting on Blocks of providers the
 /// profile attaches or names takes real answers ([`unrecorded_alert_providers`]), sync attachments
 /// with `retries` take failed sync lookups. Only providers that exist count. Nothing for a
-/// profile whose `query_log` is `all` (every record is sent and kept) or for the `dnssec-validator` profile
-/// (core's own validation queries, core.md §8).
+/// profile whose `query_log` is `all` (every record is sent and kept).
 pub fn profile_checks(model: &Model, profile: &crate::config::model::ProfileDef) -> ProfileChecks {
     use picket_api::edge_config::{LookupTiming, QueryLog};
-    if profile.edge.query_log == QueryLog::All || profile.id == crate::config::system::DNSSEC_PROFILE {
+    if profile.edge.query_log == QueryLog::All {
         return ProfileChecks::default();
     }
     let mut c = ProfileChecks::default();

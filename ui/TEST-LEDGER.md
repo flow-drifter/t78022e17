@@ -6,6 +6,51 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Feed providers' and feeds' live defaults — #70 (decision record 0220)
+
+Feed providers and feeds store their intent: their forms read `/resolved` and send only what is
+set here. Mock cores resolve them as core's `config::feed_live` does (`test/feed-core.ts`, with
+declared leaves in `test/layers.ts`): a feed's defaults for its format and kind, a provider's module
+defaults, its trigger's default and the feed preset it names. `mockApi` answers the views of the
+feeds and providers a test serves, taking as their intent what differs from what they inherit (what
+a form of this UI saved), and the draft endpoints.
+
+| Where the test is | What changed |
+| --- | --- |
+| `pages/feed-rename.test.tsx` › saves a manual feed's new name alone… / › renames a provider feed… | The body is the feed's intent with the new name (its own fields and what it sets), not the whole feed |
+| `features/feeds/pages.test.tsx` › offers each kind of rule beyond a plain block with its default… | The inherited option shows its value ("Drop"), marked Default, instead of "(the default for …)" |
+| `features/feeds/pages.test.tsx` › calls a rule option that states its default the default… | Reset is named with what it brings back (`/^Reset Rules for single devices/`) |
+
+Added: `features/lists/inherit.test.ts` › declared leaves (paths, what is set here, a save, Save mine
+over it); `features/feed-providers/pages.test.tsx` › a provider's live defaults (the chain, origins,
+Remove preset keeping the preset's source, the trigger as one value);
+`features/feeds/pages.test.tsx` › a feed's live defaults (gate origins, Reset, a sparse save).
+
+## DNSSEC audits from core, and trust stores that add to Mozilla's roots — #72, #73
+
+The `dnssec-validator` system profile, `dnssec.listener` and `dnssec.source_ips` are gone: the
+audit asks `dnssec.group`, an encrypted upstream group, from core. A trust store trusts Mozilla's
+roots beside its certificates unless `mozilla_roots` is off, and pages say what it trusts.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/profiles/model.test.ts` › says what Picket holds fixed on the DNSSEC validator, over any derived provenance | Deleted: no profile has fields Picket holds fixed |
+| `features/profiles/model.test.ts` › checks the lifetimes of the DNSSEC validator's profile too | Deleted: the lifetimes of every profile are checked by › checks every limit of a field the form shows |
+| `features/profiles/protection.test.tsx` › shows the DNSSEC validator's profile as filtering nothing by design | Deleted: no profile is unfiltered by design |
+| `features/profiles/settings.test.tsx` › shows what Picket holds fixed on the DNSSEC validator's profile read-only | Deleted, as above |
+| `features/profiles/settings.test.tsx` › checks the DNSSEC validator's lifetimes before sending | Now on an ordinary profile (`kids`): › checks the lifetimes before sending |
+| `features/profiles/profiles.test.tsx` › lists each profile with who gets it, what it blocks with and what is on trial | No longer checks the validator's row ("Nothing, by design") |
+| `features/upstreams/upstreams.test.tsx` › a listener is needed by the DNSSEC audit that names it and by a redirect only it serves | Only the redirect: › a listener is needed by a redirect only it serves |
+| `features/upstreams/upstreams.test.tsx` › lists core's resolver, the cross-check and the dns lookup providers that name it | Also the DNSSEC audit, with the users joined as a list ("A, B and C") |
+| `features/trust-stores/trust-stores.test.tsx` › lists each store with its certificates, first expiry and what uses it | Checks what each store trusts ("2 certificates only", "Mozilla's roots + 1 certificate") |
+| `features/trust-stores/trust-stores.test.tsx` › creates a store from pasted certificates | A new store sends `mozilla_roots: true`, and says what it trusts |
+| `features/trust-stores/trust-stores.test.tsx` › on an upstream: the public authorities by default, a saved store, or one made in place | The picker says what the chosen store trusts |
+
+Added: in `features/settings/settings.test.tsx` › Audits names the DNSSEC audit's upstream group;
+in `features/trust-stores/trust-stores.test.tsx` › makes a store of its certificates only, or of
+Mozilla's roots alone, and the helpers' `effectiveRoots` and `pemProblem` with the flag; the group
+users test's audit that is off.
+
 ## Sonar major code smells in the UI
 
 The network picker's three sections (Built-in networks, Your networks, Clients) are named lists

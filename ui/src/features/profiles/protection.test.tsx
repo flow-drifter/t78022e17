@@ -169,11 +169,4 @@ describe("protection lists", () => {
     // Core's current fields, none of the names an older UI wrote.
     for (const legacy of ["lookups", "lookup_budget_ms", "alert_providers"]) expect(body).not.toHaveProperty(legacy);
   });
-
-  it("shows the DNSSEC validator's profile as filtering nothing by design, with nothing to add", async () => {
-    core();
-    renderApp("/profiles/dnssec-validator?tab=protection");
-    expect(await screen.findByText(/It has to see answers as the upstream gives them/, undefined, T)).toBeInTheDocument();
-    expect(screen.queryByRole("combobox", { name: /Add a block bundle/ })).toBeNull();
-  });
 });

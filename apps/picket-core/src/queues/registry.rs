@@ -154,7 +154,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
     let group = if lookup { "provider_id" } else { "''" };
     let stamped = if lookup { "1" } else { "stamped" };
     let offline = if table == "dnssec_queue" {
-        "waiting_edge"
+        "waiting_upstream"
     } else {
         "0"
     };
@@ -244,7 +244,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
             out.next_retry = Some(t);
         }
         if offline {
-            out.waiting = Some(WaitingReason::EdgeOffline);
+            out.waiting = Some(WaitingReason::UpstreamUnreachable);
         }
     }
     if out.waiting.is_none() && out.retries > 0 {

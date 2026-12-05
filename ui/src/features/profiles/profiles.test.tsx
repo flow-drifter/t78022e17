@@ -28,10 +28,6 @@ describe("the profiles collection", () => {
     const def = within(table).getByRole("link", { name: "Default" }).closest("tr")!;
     expect(def).toHaveTextContent("Default profile");
     expect(def).toHaveTextContent(/The default profile: \d+ seen device/);
-    // The system profile says it filters nothing on purpose, rather than warning that it blocks nothing.
-    const validator = within(table).getByText("dnssec-validator").closest("tr")!;
-    expect(validator).toHaveTextContent("System");
-    expect(validator).toHaveTextContent("Nothing, by design");
     expect(screen.getByRole("link", { name: "New profile" })).toHaveAttribute("href", "/new/profile");
     expect(within(kids).getByRole("link", { name: "Duplicate Kids" })).toHaveAttribute("href", "/new/profile?from=kids");
   });

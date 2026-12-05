@@ -418,9 +418,9 @@ pub struct ProxyDef {
     /// Omit for an unauthenticated proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<ProxyAuth>,
-    /// HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own
-    /// certificate; never for a destination inside its tunnel. Omit for the public roots
-    /// (Mozilla's list).
+    /// HTTPS proxies: the trust store that vouches for the proxy's own certificate (its
+    /// certificates, beside Mozilla's roots unless the store turns those off); never for a
+    /// destination inside its tunnel. Omit for the public roots (Mozilla's list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
 }
@@ -505,19 +505,31 @@ mod proxy_secret {
 }
 
 /// A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
-/// the only roots for whatever names it (an upstream, a feed provider's downloads, a lookup
-/// provider's HTTPS requests). Trust anchors only: never a key or other secret.
+/// roots for whatever names it (an upstream, a feed provider's downloads, a lookup provider's
+/// HTTPS requests, an HTTPS proxy's own certificate), beside Mozilla's roots unless
+/// `mozilla_roots` is off (#73). Trust anchors only: never a key or other secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrustStoreDef {
     pub id: String,
     pub name: String,
-    /// `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,
-    /// at most 64 KiB. The CA flag isn't required.
+    /// `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): up to 256
+    /// certificates, at most 64 KiB; at least one unless `mozilla_roots` is on. The CA flag isn't
+    /// required.
+    #[serde(default)]
     pub pem: String,
+    /// Mozilla's roots are trusted too (on by default): what names the store trusts Mozilla's
+    /// roots plus its certificates. Off: its certificates only. It applies to every consumer of
+    /// the store; one that needs the other policy names a second store.
+    #[serde(default = "mozilla_roots_default")]
+    pub mozilla_roots: bool,
     /// Each certificate as parsed: subject, issuer, validity (read-only; ignored on save).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<super::trust::CertificateSummary>,
+}
+
+fn mozilla_roots_default() -> bool {
+    true
 }
 
 /// One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an
@@ -540,8 +552,9 @@ pub struct UpstreamDef {
     pub tls_host: Option<String>,
     /// The DoH path, default `/dns-query`.
     pub path: Option<String>,
-    /// DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's
-    /// certificate is checked against; null = the public roots (Mozilla's list).
+    /// DoT and DoH: the id of the trust store this upstream's certificate is checked against (its
+    /// certificates, beside Mozilla's roots unless the store turns those off); null = the public
+    /// roots (Mozilla's list).
     pub trust_store: Option<String>,
     /// Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
     /// cross-check resolver independent (core.md §8); edges log it with the answers it gives.
@@ -760,8 +773,9 @@ impl RulePolicy {
 
 /// When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of
 /// the provider.
+/// A field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Trigger {
     /// When a change to one of its feeds is likely, learned from every successful check, never
     /// more often than `min_interval`.
@@ -867,16 +881,24 @@ impl FileSelect {
 /// A feed provider (providers.md §2): a configured instance of a download module, which says
 /// where files come from and when to check them. Each file its `files` selects (minus
 /// `exclude`) is one feed.
+///
+/// Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#12,
+/// #70, `config::feed_live`): its own fields (`id`, `name`, `enabled`, `module`, `preset`,
+/// `proxy`, `trust_store`, `files`, `exclude`) and only the `config` keys and `trigger` set on
+/// it. What it leaves out inherits from the code defaults and the feed preset it names; what it
+/// sends is set here, even when it equals the inherited value, and `null` is a value, not a
+/// reset. `trigger` is replaced whole. `GET feed-providers/{id}/resolved` shows what it stores,
+/// inherits and runs with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FeedProviderDef {
     /// Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
-    /// The trust store whose certificates are the only roots for this provider's downloads, through
-    /// its proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own
-    /// certificate is checked against the proxy's trust store). Omit for the public roots
-    /// (Mozilla's list).
+    /// The trust store this provider's downloads are checked against (its certificates, beside
+    /// Mozilla's roots unless the store turns those off), through its proxy's tunnel when it has
+    /// one (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the
+    /// proxy's trust store). Omit for the public roots (Mozilla's list).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
     pub id: String,
@@ -893,6 +915,18 @@ pub struct FeedProviderDef {
     pub files: Vec<FileSelect>,
     /// Globs of files never to make feeds of (a deleted provider feed's file goes here).
     pub exclude: Vec<String>,
+    /// The feed preset it inherits from, `{"id"}` (#70; feed presets take no parameters): the
+    /// preset's `config` and `trigger` apply wherever the provider doesn't set its own, as this
+    /// release ships them. Its `files` are copied once, when the preset is installed. Null for
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Value>,
+    /// What the provider stores (#70, `config::feed_live`): the `config` keys and `trigger` the
+    /// admin set, without what it inherits. Not part of the entity's JSON (`GET
+    /// feed-providers/{id}/resolved` serves it).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<Value>,
 }
 
 impl Default for FeedProviderDef {
@@ -909,6 +943,8 @@ impl Default for FeedProviderDef {
             trigger: Trigger::default(),
             files: vec![],
             exclude: vec![],
+            preset: None,
+            stored: None,
         }
     }
 }
@@ -1018,6 +1054,14 @@ impl Default for UpdateGates {
 
 /// A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the
 /// feeds module's.
+///
+/// Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,
+/// `config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,
+/// `enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and
+/// update gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by
+/// key; each rule type's `modes` entry is replaced whole). What it leaves out inherits the
+/// release's code defaults; what it sends is set here, even when it equals the default. `GET
+/// feeds/{id}/resolved` shows what it stores, inherits and runs with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FeedDef {
@@ -1040,6 +1084,12 @@ pub struct FeedDef {
     pub update_gates: UpdateGates,
     /// System feeds can be edited but not deleted (read-only).
     pub system: bool,
+    /// What the feed stores (#70, `config::feed_live`): the parsing settings and update gates the
+    /// admin set, without what it inherits. Not part of the entity's JSON (`GET
+    /// feeds/{id}/resolved` serves it).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<Value>,
 }
 
 impl Default for FeedDef {
@@ -1058,6 +1108,7 @@ impl Default for FeedDef {
             modes: Modes::default(),
             update_gates: UpdateGates::default(),
             system: false,
+            stored: None,
         }
     }
 }
@@ -1200,9 +1251,10 @@ pub struct LookupProviderDef {
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     pub proxy: DirectConnection,
-    /// HTTP modules (`http_json`): the trust store whose certificates are the only roots for the
-    /// provider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's
-    /// list). Managed: it never inherits from a preset.
+    /// HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked
+    /// against, on core and on edges (its certificates, beside Mozilla's roots unless the store
+    /// turns those off); omit for the public roots (Mozilla's list). Managed: it never inherits
+    /// from a preset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
     pub id: String,

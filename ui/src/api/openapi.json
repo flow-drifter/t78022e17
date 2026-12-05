@@ -2784,6 +2784,16 @@
             },
             "type": "array"
           },
+          "feed_intents": {
+            "additionalProperties": true,
+            "description": "Each feed's stored intent, by id: the parsing settings and update gates it sets. `feeds`\nkeeps the effective definitions. A feed left out stores every setting it holds.",
+            "type": "object"
+          },
+          "feed_provider_intents": {
+            "additionalProperties": true,
+            "description": "Each feed provider's stored intent, by id (#70, `config::feed_live`): the `config` keys\nand `trigger` it sets. `feed_providers` keeps the effective definitions, with the feed\npreset each names. A provider left out stores every field its definition holds.",
+            "type": "object"
+          },
           "feed_providers": {
             "default": [],
             "items": {
@@ -3593,7 +3603,7 @@
         "description": "One queued check.",
         "properties": {
           "attempts": {
-            "description": "Failed requests so far (an item waiting for a reachable edge uses none).",
+            "description": "Failed requests so far (an item waiting for a reachable member of the audit's group uses\nnone).",
             "format": "int64",
             "type": "integer"
           },
@@ -3886,13 +3896,11 @@
             "$ref": "#/components/schemas/Duration",
             "default": "1d"
           },
-          "listener": {
-            "default": null,
-            "description": "The edge DoH listener chains are fetched through; null = the first DoH listener on a\nconnected edge.",
-            "type": [
-              "string",
-              "null"
-            ]
+          "group": {
+            "default": "cloudflare",
+            "description": "The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH\nmembers, asked in the group's order (#72). It sees every audited name unfiltered. By\ndefault the system `cloudflare` group.",
+            "type": "string",
+            "x-picket-ref": "upstream_group"
           },
           "max_per_minute": {
             "default": 120,
@@ -3900,17 +3908,6 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
-          },
-          "source_ips": {
-            "default": null,
-            "description": "The addresses edges see core's traffic come from; null = core's own addresses (README §3).",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
           }
         },
         "type": "object"
@@ -5749,7 +5746,7 @@
         "type": "string"
       },
       "FeedDef": {
-        "description": "A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the\nfeeds module's.",
+        "description": "A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the\nfeeds module's.\n\nRead, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,\n`config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,\n`enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and\nupdate gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by\nkey; each rule type's `modes` entry is replaced whole). What it leaves out inherits the\nrelease's code defaults; what it sends is set here, even when it equals the default. `GET\nfeeds/{id}/resolved` shows what it stores, inherits and runs with.",
         "properties": {
           "category": {
             "$ref": "#/components/schemas/Category",
@@ -5866,6 +5863,11 @@
           "items",
           "next_cursor"
         ],
+        "type": "object"
+      },
+      "FeedDraft": {
+        "additionalProperties": true,
+        "description": "A feed as a save would send it: its own fields (id, name, format, …) and the parsing settings and update gates it sets only. `provider` only picks the defaults (null or left out: a manual list's; any id: a downloaded feed's) and is not looked up.",
         "type": "object"
       },
       "FeedExport": {
@@ -5986,7 +5988,7 @@
         "type": "object"
       },
       "FeedProviderDef": {
-        "description": "A feed provider (providers.md §2): a configured instance of a download module, which says\nwhere files come from and when to check them. Each file its `files` selects (minus\n`exclude`) is one feed.",
+        "description": "A feed provider (providers.md §2): a configured instance of a download module, which says\nwhere files come from and when to check them. Each file its `files` selects (minus\n`exclude`) is one feed.\n\nRead, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#12,\n#70, `config::feed_live`): its own fields (`id`, `name`, `enabled`, `module`, `preset`,\n`proxy`, `trust_store`, `files`, `exclude`) and only the `config` keys and `trigger` set on\nit. What it leaves out inherits from the code defaults and the feed preset it names; what it\nsends is set here, even when it equals the inherited value, and `null` is a value, not a\nreset. `trigger` is replaced whole. `GET feed-providers/{id}/resolved` shows what it stores,\ninherits and runs with.",
         "properties": {
           "config": {
             "default": {},
@@ -6025,6 +6027,9 @@
             "default": "",
             "type": "string"
           },
+          "preset": {
+            "description": "The feed preset it inherits from, `{\"id\"}` (#70; feed presets take no parameters): the\npreset's `config` and `trigger` apply wherever the provider doesn't set its own, as this\nrelease ships them. Its `files` are copied once, when the preset is installed. Null for\nnone."
+          },
           "proxy": {
             "description": "Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.",
             "type": [
@@ -6045,7 +6050,7 @@
             }
           },
           "trust_store": {
-            "description": "The trust store whose certificates are the only roots for this provider's downloads, through\nits proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own\ncertificate is checked against the proxy's trust store). Omit for the public roots\n(Mozilla's list).",
+            "description": "The trust store this provider's downloads are checked against (its certificates, beside\nMozilla's roots unless the store turns those off), through its proxy's tunnel when it has\none (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the\nproxy's trust store). Omit for the public roots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -6075,6 +6080,11 @@
           "items",
           "next_cursor"
         ],
+        "type": "object"
+      },
+      "FeedProviderDraft": {
+        "additionalProperties": true,
+        "description": "A feed provider as a save would send it: its own fields (id, name, preset, files, …; the path names the module) and its overrides only (config keys, trigger).",
         "type": "object"
       },
       "FeedRunEvent": {
@@ -9381,7 +9391,7 @@
             }
           },
           "trust_store": {
-            "description": "HTTP modules (`http_json`): the trust store whose certificates are the only roots for the\nprovider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's\nlist). Managed: it never inherits from a preset.",
+            "description": "HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked\nagainst, on core and on edges (its certificates, beside Mozilla's roots unless the store\nturns those off); omit for the public roots (Mozilla's list). Managed: it never inherits\nfrom a preset.",
             "type": [
               "string",
               "null"
@@ -9721,22 +9731,6 @@
           "unknown"
         ],
         "type": "string"
-      },
-      "Managed": {
-        "description": "A field Picket manages on a profile.",
-        "properties": {
-          "path": {
-            "type": "string"
-          },
-          "reason": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "path",
-          "reason"
-        ],
-        "type": "object"
       },
       "ManualFileExport": {
         "description": "One manual feed's file.",
@@ -13300,26 +13294,6 @@
         ],
         "type": "object"
       },
-      "ProfileManaged": {
-        "description": "`GET profiles/{id}/managed` (A-10).",
-        "properties": {
-          "managed": {
-            "description": "The fields Picket manages, each with why: render them read-only. Empty for an ordinary\nprofile.",
-            "items": {
-              "$ref": "#/components/schemas/Managed"
-            },
-            "type": "array"
-          },
-          "profile": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "profile",
-          "managed"
-        ],
-        "type": "object"
-      },
       "ProfileSelection": {
         "description": "How the edge chose the record's profile (A-4's `selected`).",
         "properties": {
@@ -13752,7 +13726,7 @@
             ]
           },
           "trust_store": {
-            "description": "HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own\ncertificate; never for a destination inside its tunnel. Omit for the public roots\n(Mozilla's list).",
+            "description": "HTTPS proxies: the trust store that vouches for the proxy's own certificate (its\ncertificates, beside Mozilla's roots unless the store turns those off); never for a\ndestination inside its tunnel. Omit for the public roots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -16745,9 +16719,8 @@
                 "enabled": true
               },
               "dedupe_window": "1d",
-              "listener": null,
-              "max_per_minute": 120,
-              "source_ips": null
+              "group": "cloudflare",
+              "max_per_minute": 120
             }
           },
           "edge_api": {
@@ -16981,21 +16954,19 @@
                 ],
                 "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
               },
-              "listener": {
+              "group": {
                 "anyOf": [
                   {
-                    "default": null,
-                    "description": "The edge DoH listener chains are fetched through; null = the first DoH listener on a\nconnected edge.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
+                    "default": "cloudflare",
+                    "description": "The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH\nmembers, asked in the group's order (#72). It sees every audited name unfiltered. By\ndefault the system `cloudflare` group.",
+                    "type": "string",
+                    "x-picket-ref": "upstream_group"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "The edge DoH listener chains are fetched through; null = the first DoH listener on a\nconnected edge."
+                "description": "The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH\nmembers, asked in the group's order (#72). It sees every audited name unfiltered. By\ndefault the system `cloudflare` group."
               },
               "max_per_minute": {
                 "anyOf": [
@@ -17011,25 +16982,6 @@
                   }
                 ],
                 "description": "Network requests per minute (chain lookups and fallback queries)."
-              },
-              "source_ips": {
-                "anyOf": [
-                  {
-                    "default": null,
-                    "description": "The addresses edges see core's traffic come from; null = core's own addresses (README §3).",
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": [
-                      "array",
-                      "null"
-                    ]
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The addresses edges see core's traffic come from; null = core's own addresses (README §3)."
               }
             },
             "type": "object"
@@ -18647,9 +18599,10 @@
         "type": "object"
       },
       "Trigger": {
-        "description": "When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of\nthe provider.",
+        "description": "When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of\nthe provider.\nA field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).",
         "oneOf": [
           {
+            "additionalProperties": false,
             "description": "When a change to one of its feeds is likely, learned from every successful check, never\nmore often than `min_interval`.",
             "properties": {
               "kind": {
@@ -18667,6 +18620,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "description": "A cron expression (UTC) with random jitter, never more often than `min_interval`.",
             "properties": {
               "cron": {
@@ -18692,6 +18646,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "description": "When a message arrives on an AWS SQS queue, and at least every `backstop`\n(feed-scheduling.md §7). The secret access key takes only a `${secret:name}` reference;\nthe access key id, an identifier rather than a credential, is typed or a reference.",
             "properties": {
               "access_key_id": {
@@ -18802,7 +18757,7 @@
       },
       "TrustStoreDef": {
         "additionalProperties": false,
-        "description": "A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are\nthe only roots for whatever names it (an upstream, a feed provider's downloads, a lookup\nprovider's HTTPS requests). Trust anchors only: never a key or other secret.",
+        "description": "A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are\nroots for whatever names it (an upstream, a feed provider's downloads, a lookup provider's\nHTTPS requests, an HTTPS proxy's own certificate), beside Mozilla's roots unless\n`mozilla_roots` is off (#73). Trust anchors only: never a key or other secret.",
         "properties": {
           "certificates": {
             "description": "Each certificate as parsed: subject, issuer, validity (read-only; ignored on save).",
@@ -18814,18 +18769,23 @@
           "id": {
             "type": "string"
           },
+          "mozilla_roots": {
+            "default": true,
+            "description": "Mozilla's roots are trusted too (on by default): what names the store trusts Mozilla's\nroots plus its certificates. Off: its certificates only. It applies to every consumer of\nthe store; one that needs the other policy names a second store.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
           "pem": {
-            "description": "`-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,\nat most 64 KiB. The CA flag isn't required.",
+            "default": "",
+            "description": "`-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): up to 256\ncertificates, at most 64 KiB; at least one unless `mozilla_roots` is on. The CA flag isn't\nrequired.",
             "type": "string"
           }
         },
         "required": [
           "id",
-          "name",
-          "pem"
+          "name"
         ],
         "type": "object"
       },
@@ -19380,7 +19340,7 @@
           },
           "trust_store": {
             "default": null,
-            "description": "DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's\ncertificate is checked against; null = the public roots (Mozilla's list).",
+            "description": "DoT and DoH: the id of the trust store this upstream's certificate is checked against (its\ncertificates, beside Mozilla's roots unless the store turns those off); null = the public\nroots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -19757,19 +19717,27 @@
         "type": "object"
       },
       "WaitingReason": {
-        "enum": [
-          "rate_limited",
-          "provider_busy",
-          "circuit_open",
-          "edge_offline",
-          "clock_unsynchronised",
-          "scheduled",
-          "retry_backoff",
-          "lane_full",
-          "disabled",
-          "not_configured"
-        ],
-        "type": "string"
+        "oneOf": [
+          {
+            "enum": [
+              "rate_limited",
+              "provider_busy",
+              "circuit_open",
+              "clock_unsynchronised",
+              "scheduled",
+              "retry_backoff",
+              "lane_full",
+              "disabled",
+              "not_configured"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "upstream_unreachable",
+            "description": "DNSSEC checks that need a request wait for a reachable member of `dnssec.group` (#72).",
+            "type": "string"
+          }
+        ]
       },
       "WatchedCondition": {
         "description": "A condition on its way to an alert.",
@@ -22900,6 +22868,73 @@
         ]
       }
     },
+    "/api/ui/v1/download-modules/{module}/resolve": {
+      "post": {
+        "operationId": "resolveFeedProviderDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedProviderDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft provider of the module (its own fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
     "/api/ui/v1/edges": {
       "get": {
         "operationId": "listEdges",
@@ -23882,6 +23917,65 @@
         "summary": "The UI WebSocket (api.md §7): a GET with the WebSocket upgrade headers and the page's own Origin; each text frame is one UiEventFrame",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/ui/v1/feed-drafts/resolve": {
+      "post": {
+        "operationId": "resolveFeedDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft feed (its own fields and the settings it sets only): what it stores, inherits and runs with; changes nothing",
+        "tags": [
+          "feeds"
         ]
       }
     },
@@ -24990,6 +25084,50 @@
           }
         },
         "summary": "The provider's stored listing (or declared paths), S3 ListObjectsV2-style: the files whose path starts with prefix and, with delimiter=/, the common prefixes (folders, with their file and feed counts) of the rest; both in key order, together at most limit; or with q the files under prefix whose path holds it. Each file with whether files selects it and its feed",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feed-providers/{id}/resolved": {
+      "get": {
+        "operationId": "getFeedProviderResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The provider's stored intent (its own fields and overrides), what it inherits from the code defaults and its feed preset, the definition it runs with, each field's source, and the layers (#70)",
         "tags": [
           "feeds"
         ]
@@ -26321,6 +26459,50 @@
           }
         },
         "summary": "Rules the feed's rule_policy dropped",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feeds/{id}/resolved": {
+      "get": {
+        "operationId": "getFeedResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The feed's stored intent (its own fields and the parsing settings and update gates it sets), what it inherits from the code defaults, the definition it runs with, and each setting's source (#70)",
         "tags": [
           "feeds"
         ]
@@ -29265,50 +29447,6 @@
           }
         },
         "summary": "Each lookup provider the profile attaches, with the scope core and the edge combine from the provider's and the attachment's",
-        "tags": [
-          "profiles"
-        ]
-      }
-    },
-    "/api/ui/v1/profiles/{id}/managed": {
-      "get": {
-        "operationId": "getProfileManaged",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProfileManaged"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "The profile's fields Picket manages, each with why (the DNSSEC validator's), so a form renders them read-only (A-10)",
         "tags": [
           "profiles"
         ]

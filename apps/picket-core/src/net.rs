@@ -197,8 +197,8 @@ pub fn nets_contain(nets: &[IpNet], ip: IpAddr) -> bool {
     nets.iter().any(|n| n.contains(&ip))
 }
 
-/// Core's own addresses: the default for `dnssec.source_ips` and the IPs of the `Host` allowlist
-/// and the web certificate (README §3, core.md §11). Read from `/proc/net/fib_trie` (local IPv4
+/// Core's own addresses: the IPs of the `Host` allowlist and the web certificate (README §3,
+/// core.md §11). Read from `/proc/net/fib_trie` (local IPv4
 /// routes) and `/proc/net/if_inet6`, without root, `unsafe` or another crate; when neither gives
 /// an address, the one the kernel would use to reach the Internet. Loopback is included (it is
 /// one of core's addresses and local tools reach the UI through it).

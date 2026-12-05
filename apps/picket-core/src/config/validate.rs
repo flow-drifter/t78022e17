@@ -201,7 +201,23 @@ fn size_rules(m: &Model, o: &mut Out) {
                 .map(|g| (format!("g:{}", g.id), super::net_live::stored_of_group(g))),
         )
         .collect();
-    let parts: [&dyn erased::Json; 18] = [
+    // And each feed provider's and feed's intent (#70), as the export writes them.
+    let feed_provider_intents: BTreeMap<&String, serde_json::Value> = m
+        .feed_providers
+        .iter()
+        .map(|(id, p)| {
+            (
+                id,
+                super::feed_live::masked_provider(&super::feed_live::stored_of_provider(p)),
+            )
+        })
+        .collect();
+    let feed_intents: BTreeMap<&String, serde_json::Value> = m
+        .feeds
+        .iter()
+        .map(|(id, f)| (id, super::feed_live::stored_of_feed(f)))
+        .collect();
+    let parts: [&dyn erased::Json; 20] = [
         &m.settings,
         &m.edges,
         &m.listeners,
@@ -214,7 +230,9 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.upstream_groups,
         &m.forward_zones,
         &m.feed_providers,
+        &feed_provider_intents,
         &m.feeds,
+        &feed_intents,
         &m.bundles,
         &m.lookup_providers,
         &intents,
@@ -276,8 +294,8 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
 /// refused while it has any, even if an older release stored them (README §2 Secrets): a save
 /// can't keep a credential in clear or swap it for another.
 #[deny(clippy::wildcard_enum_match_arm)]
-/// A saved lookup provider naming a preset this release can't build (#12): refused on its own
-/// save even when it was already so (a save would store a definition without the preset's
+/// A saved lookup provider, upstream, group or feed provider naming a preset this release can't
+/// build (#12, #70): refused on its own save even when it was already so (a save would store a definition without the preset's
 /// servers and rules, which a later start would keep). Other saves aren't held up by it.
 pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
     use super::net_live::{Kind, preset_layer};
@@ -295,6 +313,10 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
             .upstream_groups
             .get(id)
             .and_then(|g| preset_layer(Kind::Group, g.preset.as_ref()).err()),
+        EntityKind::FeedProvider => m
+            .feed_providers
+            .get(id)
+            .and_then(|p| super::feed_live::preset_layer(&p.module, p.preset.as_ref()).err()),
         EntityKind::Edge
         | EntityKind::Listener
         | EntityKind::Client
@@ -303,7 +325,6 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::TrustStore
         | EntityKind::Network
         | EntityKind::ForwardZone
-        | EntityKind::FeedProvider
         | EntityKind::Feed
         | EntityKind::Bundle
         | EntityKind::Secret
@@ -315,7 +336,11 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
             id,
             Some("preset"),
             "bad_preset",
-            format!("{why}; change its parameters, pick another preset or detach it"),
+            if kind == EntityKind::FeedProvider {
+                format!("{why}; pick another preset or remove it")
+            } else {
+                format!("{why}; change its parameters, pick another preset or detach it")
+            },
         );
     }
     o.0
@@ -384,7 +409,6 @@ pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
         || before.lookup_providers != after.lookup_providers
         || before.bundles != after.bundles
         || before.settings.default_profile != after.settings.default_profile
-        || before.settings.dnssec.source_ips != after.settings.dnssec.source_ips
         || before.settings.retention.query_logs != after.settings.retention.query_logs;
     let listeners_changed = before.listeners != after.listeners;
     let affected = after.edges.iter().filter_map(|(id, edge)| {
@@ -666,26 +690,9 @@ fn settings_rules(m: &Model, o: &mut Out) {
             format!("default_profile names no profile {p:?}"),
         );
     }
-    if let Some(l) = &s.dnssec.listener {
-        match m.listeners.get(l) {
-            Some(def) if def.proto == ListenerProto::Doh => {}
-            Some(_) => o.err(
-                "settings",
-                "dnssec.listener",
-                None,
-                "not_doh",
-                format!("dnssec.listener {l:?} is not a DoH listener"),
-            ),
-            None => o.err(
-                "settings",
-                "dnssec.listener",
-                None,
-                "unknown_listener",
-                format!("dnssec.listener names no listener {l:?}"),
-            ),
-        }
-    }
-    // #11: core's resolver and the cross-check name shared upstream groups, all DoT or DoH.
+    // #11, #72: core's resolver, the cross-check and the DNSSEC audit name shared upstream groups,
+    // all DoT or DoH. The audit has no independence rule: its queries carry DO=1 and CD=1 and
+    // core validates against the root trust anchor, so who returns the data can't change a verdict.
     if let Some(g) = s.resolver.group() {
         core_group_rules(m, o, "resolver", g, "core's resolver");
     }
@@ -693,9 +700,12 @@ fn settings_rules(m: &Model, o: &mut Out) {
         core_group_rules(m, o, "crosscheck", g, "the cross-check");
         crosscheck_independence(m, o, g);
     }
+    if !s.dnssec.group.trim().is_empty() {
+        core_group_rules(m, o, "dnssec", &s.dnssec.group, "the DNSSEC audit");
+    }
 }
 
-/// A group core itself asks (its resolver, the cross-check): it exists, has 1 to
+/// A group core itself asks (its resolver, the cross-check, the DNSSEC audit): it exists, has 1 to
 /// [`MAX_CORE_GROUP_MEMBERS`](super::shared::MAX_CORE_GROUP_MEMBERS) members, and every member
 /// is DoT or DoH (core never sends these names in clear).
 fn core_group_rules(m: &Model, o: &mut Out, key: &str, group: &str, what: &str) {
@@ -1769,7 +1779,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
-        if p.admitted_sources.is_empty() && id != system::DNSSEC_PROFILE {
+        if p.admitted_sources.is_empty() {
             o.warn(
                 e,
                 id,
@@ -1782,32 +1792,6 @@ fn profile_rules(m: &Model, o: &mut Out) {
             // core.md §12: block answers open no firewall entries.
             o.warn(e, id, Some("block_response"), "custom_ip_firewall",
                 "under firewall enforce, clients reach the block-page host only if it is on their own subnet or in the edge's always_reachable".into());
-        }
-        // core.md §8: the dnssec-validator profile sees unfiltered data and costs the edge nothing.
-        if id == system::DNSSEC_PROFILE {
-            if !ep.allow.is_empty()
-                || !ep.block.is_empty()
-                || !ep.lookup_providers.is_empty()
-                || !ep.forward_zones.is_empty()
-                || !p.trial_bundles.is_empty()
-            {
-                o.err(
-                    e,
-                    id,
-                    None,
-                    "validator_filtered",
-                    "the dnssec-validator profile has no bundles, lookup providers or forward zones".into(),
-                );
-            }
-            if ep.firewall.add_entries || ep.query_log != picket_api::edge_config::QueryLog::None {
-                o.err(
-                    e,
-                    id,
-                    None,
-                    "validator_settings",
-                    "the dnssec-validator profile keeps firewall.add_entries false and query_log none".into(),
-                );
-            }
         }
     }
 }
@@ -2072,7 +2056,7 @@ fn trust_store_rules(m: &Model, o: &mut Out) {
     for (id, t) in &m.trust_stores {
         check_id(o, e, id);
         check_name(o, e, id, &t.name);
-        match super::trust::parse(&t.pem) {
+        match super::trust::check(&t.pem, t.mozilla_roots) {
             Err(why) => o.err(e, id, Some("pem"), "bad_trust_store", why),
             Ok(certs) => {
                 let soon = now.saturating_add(super::trust::EXPIRY_WARNING_DAYS * 86_400);
@@ -2497,6 +2481,12 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             );
         }
         literal_credential_rule(o, e, id, "config", &p.config);
+        // The feed preset it inherits from (#70): one this release ships, of its module.
+        if module.is_some()
+            && let Err(why) = super::feed_live::preset_layer(&p.module, p.preset.as_ref())
+        {
+            o.err(e, id, Some("preset"), "bad_preset", why);
+        }
         if let Some(ts) = &p.trust_store {
             trust_store_ref(m, o, e, id, ts);
         }
@@ -2796,6 +2786,90 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
     }
 }
 
+/// The rules on a feed's parsing settings and update gates alone (#70: what a release's new
+/// defaults could break in a feed that sets some of them itself).
+fn feed_setting_rules(o: &mut Out, id: &str, f: &FeedDef) {
+    let e = "feed";
+    if f.format_options.domains_as.is_some() && f.format != FeedFormat::Plain {
+        o.err(
+            e,
+            id,
+            Some("format_options.domains_as"),
+            "plain_only",
+            "domains_as applies to the plain format only".into(),
+        );
+    }
+    for (field, spec) in [
+        ("modes.dns", &f.modes.dns),
+        ("modes.ip", &f.modes.ip),
+        ("modes.browser", &f.modes.browser),
+    ] {
+        if let Some(x) = spec.expire_after {
+            if spec.mode != Mode::Aggregate {
+                o.err(
+                    e,
+                    id,
+                    Some(field),
+                    "expire_needs_aggregate",
+                    "expire_after applies to aggregate mode only".into(),
+                );
+            }
+            if x.as_secs() < 3600 || x.as_secs() > 366 * 86_400 {
+                o.err(e, id, Some(field), "range", "expire_after must be 1h–366d".into());
+            }
+        }
+    }
+    let s = &f.update_gates;
+    let ratio_ok = |r: f64| r.is_finite() && (0.0..=1.0).contains(&r);
+    if !ratio_ok(s.max_change_ratio) || !ratio_ok(s.max_parse_error_ratio) {
+        o.err(
+            e,
+            id,
+            Some("update_gates"),
+            "range",
+            "ratios must be between 0 and 1".into(),
+        );
+    }
+    if s.reject_drop_ratio.is_some_and(|r| !ratio_ok(r) || r <= 0.0) {
+        o.err(
+            e,
+            id,
+            Some("update_gates.reject_drop_ratio"),
+            "range",
+            "reject_drop_ratio must be above 0 and at most 1".into(),
+        );
+    }
+    if let (Some(a), Some(b)) = (s.min_entries, s.max_entries)
+        && a > b
+    {
+        o.err(
+            e,
+            id,
+            Some("update_gates"),
+            "range",
+            "min_entries must be ≤ max_entries".into(),
+        );
+    }
+    if s.confirm_after.as_secs() > 7 * 86_400 {
+        o.err(
+            e,
+            id,
+            Some("update_gates.confirm_after"),
+            "range",
+            "confirm_after must be ≤ 7d".into(),
+        );
+    }
+}
+
+/// The errors of a feed's parsing settings and update gates alone (see [`feed_setting_rules`]).
+pub fn feed_setting_issues(f: &FeedDef) -> Vec<Issue> {
+    let mut o = Out(Vec::new());
+    feed_setting_rules(&mut o, &f.id, f);
+    o.0.into_iter()
+        .filter(|i| i.severity == Severity::Error)
+        .collect()
+}
+
 fn feed_rules(m: &Model, o: &mut Out) {
     let e = "feed";
     let reg = &m.modules.downloads;
@@ -2862,75 +2936,7 @@ fn feed_rules(m: &Model, o: &mut Out) {
                 "system feeds stay manual feeds".into(),
             );
         }
-        if f.format_options.domains_as.is_some() && f.format != FeedFormat::Plain {
-            o.err(
-                e,
-                id,
-                Some("format_options.domains_as"),
-                "plain_only",
-                "domains_as applies to the plain format only".into(),
-            );
-        }
-        for (field, spec) in [
-            ("modes.dns", &f.modes.dns),
-            ("modes.ip", &f.modes.ip),
-            ("modes.browser", &f.modes.browser),
-        ] {
-            if let Some(x) = spec.expire_after {
-                if spec.mode != Mode::Aggregate {
-                    o.err(
-                        e,
-                        id,
-                        Some(field),
-                        "expire_needs_aggregate",
-                        "expire_after applies to aggregate mode only".into(),
-                    );
-                }
-                if x.as_secs() < 3600 || x.as_secs() > 366 * 86_400 {
-                    o.err(e, id, Some(field), "range", "expire_after must be 1h–366d".into());
-                }
-            }
-        }
-        let s = &f.update_gates;
-        let ratio_ok = |r: f64| r.is_finite() && (0.0..=1.0).contains(&r);
-        if !ratio_ok(s.max_change_ratio) || !ratio_ok(s.max_parse_error_ratio) {
-            o.err(
-                e,
-                id,
-                Some("update_gates"),
-                "range",
-                "ratios must be between 0 and 1".into(),
-            );
-        }
-        if s.reject_drop_ratio.is_some_and(|r| !ratio_ok(r) || r <= 0.0) {
-            o.err(
-                e,
-                id,
-                Some("update_gates.reject_drop_ratio"),
-                "range",
-                "reject_drop_ratio must be above 0 and at most 1".into(),
-            );
-        }
-        if let (Some(a), Some(b)) = (s.min_entries, s.max_entries)
-            && a > b
-        {
-            o.err(
-                e,
-                id,
-                Some("update_gates"),
-                "range",
-                "min_entries must be ≤ max_entries".into(),
-            );
-        }
-        if s.confirm_after.as_secs() > 7 * 86_400 {
-            o.err(
-                e,
-                id,
-                Some("update_gates.confirm_after"),
-                "range",
-                "confirm_after must be ≤ 7d".into(),
-            );
-        }
+        feed_setting_rules(o, id, f);
         // feeds.md §1: safety_check_against names only warn bundles.
         for w in f.effective_safety_check_against() {
             match m.bundles.get(&w) {
@@ -3352,6 +3358,32 @@ pub use crate::psl::registrable_domain;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The export writes a feed provider's config twice, in its definition and in its intent
+    /// (#70): a configuration whose export would pass the cap that way is refused.
+    #[test]
+    fn the_size_cap_counts_feed_intents() {
+        let big = "x".repeat(usize::try_from(MAX_CONFIG_BYTES).unwrap() / 20 * 11);
+        let mut m = Model::default();
+        let config = serde_json::json!({"note": big});
+        m.feed_providers.insert(
+            "p".into(),
+            FeedProviderDef {
+                id: "p".into(),
+                config: config.clone(),
+                stored: Some(serde_json::json!({"config": config})),
+                ..Default::default()
+            },
+        );
+        let refused = |m: &Model| {
+            let mut o = Out(Vec::new());
+            size_rules(m, &mut o);
+            o.0.iter().any(|i| i.code == "too_large")
+        };
+        assert!(refused(&m), "counted once it fits; twice it does not");
+        m.feed_providers.get_mut("p").unwrap().stored = Some(serde_json::json!({}));
+        assert!(!refused(&m));
+    }
 
     #[test]
     fn registrable_domains_follow_the_full_list() {

@@ -2,6 +2,7 @@ import { vi } from "vitest";
 import fixtures from "./fixtures/core.json";
 import alertKinds from "./fixtures/alert-kinds.json";
 import { resolveIntent } from "./lookup-core";
+import { feedIntentView, feedView, providerIntentView, providerView } from "./feed-core";
 import { NetStore, viewOf } from "./net-model";
 import { answerViolations, contractViolations, isJsonType, refusalViolations } from "./contract";
 import { protectionAnswer, reachAnswer, withConfigured } from "./devices";
@@ -181,6 +182,22 @@ export function mockApi(routes: Route[] = []) {
       const v = netView[1] === "upstreams" ? store.upstreamView(id) : store.groupView(id);
       if (v) return respond(200, v);
     }
+    // Feed providers and feeds with live defaults (#70) by a core with this release's layers
+    // (test/feed-core.ts): a draft's view, and the view of one a test serves.
+    if (req.method === "POST" && path === "/feed-drafts/resolve") return respond(200, feedIntentView((body as Record<string, unknown> | undefined) ?? {}));
+    const providerDraft = req.method === "POST" ? /^\/download-modules\/([^/]+)\/resolve$/.exec(path) : null;
+    if (providerDraft) return respond(200, providerIntentView({ ...(body as Record<string, unknown> | undefined), module: decodeURIComponent(providerDraft[1]!) }));
+    const feedViewOf = req.method === "GET" ? /^\/(feeds|feed-providers)\/([^/]+)\/resolved$/.exec(path) : null;
+    if (feedViewOf) {
+      // The entity as a GET of it answers now (a route's, else the fixture's): its refusal is the view's too.
+      const at = `/${feedViewOf[1]}/${feedViewOf[2]}`;
+      const route = routes.find((r) => (r.method ?? "GET") === "GET" && (typeof r.path === "string" ? r.path === at : r.path.test(at)));
+      let got: unknown = fx[at];
+      if (route) got = typeof route.body === "function" ? await (route.body as (c: Call) => unknown)({ ...call, path: at }) : route.body;
+      if (isReply(got)) return respond(got.status, got.body ?? {});
+      if (route && (route.status ?? 200) >= 400) return respond(route.status ?? 200, got ?? {});
+      if (got && typeof got === "object") return respond(200, feedViewOf[1] === "feeds" ? feedView(got as Record<string, unknown>) : providerView(got as Record<string, unknown>));
+    }
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
     if (w5 !== undefined) return respond(200, withConfigured(path, w5, lookup));
     if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
@@ -211,9 +228,9 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
   };
 }
 
-/** The calls that change something: exclude GETs, the read-only listener and interface checks, and a draft's view (#12: a lookup provider's, an upstream's, a group's). */
+/** The calls that change something: exclude GETs, the read-only listener and interface checks, and a draft's view (#12, #70: a lookup provider's, an upstream's, a group's, a feed provider's, a feed's). */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || /^\/lookup-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path) || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || c.path === "/feed-drafts/resolve" || /^\/(lookup|download)-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path) || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
 }
 
 /**

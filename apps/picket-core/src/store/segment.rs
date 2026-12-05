@@ -1706,6 +1706,38 @@ impl Cursor {
         Ok(true)
     }
 
+    /// Lets go of the decoded block the cursor reads from, keeping its place in it: what it
+    /// still holds is its current record and the key it decodes the next one against. The next
+    /// [`Self::advance`] or [`Self::seek`] reads the block again (through the shared block cache,
+    /// when the cursor caches blocks). A reader with many cursors standing idle parks them so
+    /// they pin no blocks outside that cache.
+    pub fn park(&mut self) {
+        self.block = None;
+    }
+
+    /// True while the cursor holds a decoded block (tests).
+    #[cfg(test)]
+    pub(crate) fn holds_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// Bytes of the decoded block the cursor holds (0 when parked or at its end).
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.block.as_ref().map_or(0, |b| b.bytes.len())
+    }
+
+    /// Reads the block a parked cursor stands in again ([`Self::park`]); does nothing when the
+    /// cursor holds its block or has no record left in it.
+    fn unpark(&mut self) -> Result<()> {
+        if self.block.is_none()
+            && self.left > 0
+            && let Some(idx) = self.next_block.checked_sub(1)
+        {
+            self.block = Some(self.seg.read_block(self.sect, idx, self.cache_blocks)?);
+        }
+        Ok(())
+    }
+
     /// Moves to the next record; false at the end.
     pub fn advance(&mut self) -> Result<bool> {
         while self.left == 0 {
@@ -1713,6 +1745,7 @@ impl Cursor {
                 return Ok(false);
             }
         }
+        self.unpark()?;
         let Some(blk) = self.block.as_ref() else {
             return corrupt("cursor missing active block");
         };
@@ -1771,6 +1804,7 @@ impl Cursor {
                     return Ok(false);
                 }
             }
+            self.unpark()?;
             let Some(blk) = self.block.as_ref() else {
                 return corrupt("cursor missing active block");
             };
@@ -2109,6 +2143,49 @@ pub(crate) mod tests {
             w.add(r).unwrap();
         }
         w.finish().unwrap()
+    }
+
+    /// #64: a parked cursor lets its decoded block go and reads it again when it moves:
+    /// advancing mid-block or across a block's end, and seeking within reach (no index search),
+    /// it yields what a cursor that never parked yields.
+    #[test]
+    fn a_parked_cursor_resumes_where_it_stood() {
+        let (fs, _m) = mem();
+        write(&fs, "/d/staging/park.seg", sample(3000));
+        let seg = Segment::open(&fs, Path::new("/d/staging/park.seg"), None).unwrap();
+        assert!(seg.index[Sect::Plain.index()].len() > 3, "several blocks");
+        let mut all = Vec::new();
+        let mut c = seg.cursor(Sect::Plain);
+        while c.advance().unwrap() {
+            all.push(c.rec().unwrap().clone());
+        }
+
+        // Parked after every record: the same records, in the same order.
+        let mut got = Vec::new();
+        let mut c = seg.cursor(Sect::Plain);
+        while c.advance().unwrap() {
+            got.push(c.rec().unwrap().clone());
+            c.park();
+            assert!(!c.holds_block());
+        }
+        assert_eq!(got, all);
+
+        // A seek within reach of a parked cursor, and one it already stands past.
+        let mut c = seg.cursor(Sect::Plain);
+        c.seek(all[100].key.as_bytes()).unwrap();
+        c.park();
+        assert!(c.seek(all[103].key.as_bytes()).unwrap());
+        assert_eq!(c.rec(), Some(&all[103]));
+        c.park();
+        assert!(c.seek_forward(all[50].key.as_bytes()).unwrap());
+        assert!(!c.holds_block(), "a seek it stands past moves nothing");
+        assert_eq!(c.rec(), Some(&all[103]));
+        assert!(c.advance().unwrap());
+        assert_eq!(c.rec(), Some(&all[104]));
+        // And one far ahead: an index search, as for any cursor.
+        c.park();
+        assert!(c.seek(all[2500].key.as_bytes()).unwrap());
+        assert_eq!(c.rec(), Some(&all[2500]));
     }
 
     fn sample(n: u64) -> Vec<Rec> {

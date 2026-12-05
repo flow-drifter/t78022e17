@@ -152,12 +152,18 @@ pub fn wal_bytes(db: &Path) -> u64 {
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send>;
 
+/// Told how long each [`Db::write`] held the writer, on the writer's thread before the write
+/// answers; it must not block. [`Db::write_untimed`] is not timed.
+pub type WriteTimer = Arc<dyn Fn(Duration) + Send + Sync>;
+
 struct Inner {
     path: PathBuf,
     opts: DbOptions,
     writer: mpsc::Sender<WriteJob>,
     readers: Mutex<Vec<Connection>>,
     reader_permits: Arc<Semaphore>,
+    /// [`Db::time_writes`]' timer: read without a lock by every write.
+    timer: arc_swap::ArcSwapOption<WriteTimer>,
 }
 
 /// A database handle: cheap to clone, shared by every module.
@@ -213,12 +219,20 @@ impl Db {
                 writer: tx,
                 readers: Mutex::new(readers),
                 reader_permits: Arc::new(Semaphore::new(n)),
+                timer: arc_swap::ArcSwapOption::empty(),
             }),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// Times every later write job ([`WriteTimer`]): how long each held the writer, which is
+    /// how long its transaction kept every other writer waiting. `None` stops the timing.
+    /// Benchmarks use it; core itself does not.
+    pub fn time_writes(&self, timer: Option<WriteTimer>) {
+        self.inner.timer.store(timer.map(Arc::new));
     }
 
     /// Writes queued for the writer and not yet started (tests use it to order their steps).
@@ -245,13 +259,39 @@ impl Db {
         T: Send + 'static,
         E: From<anyhow::Error> + Send + 'static,
     {
+        self.write_timed(self.inner.timer.load_full(), f).await
+    }
+
+    /// [`Self::write`], left out of [`Self::time_writes`]' timing: a benchmark's own probe of
+    /// the writer is not one of the writes it measures.
+    pub async fn write_untimed<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<anyhow::Error> + Send + 'static,
+    {
+        self.write_timed(None, f).await
+    }
+
+    async fn write_timed<T, E, F>(&self, timer: Option<Arc<WriteTimer>>, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<anyhow::Error> + Send + 'static,
+    {
         let (tx, rx) = oneshot::channel();
         let job: WriteJob = Box::new(move |c| {
+            // Timed before the answer goes out: the caller sees its write timed once it returns.
+            let started = timer.as_ref().map(|_| std::time::Instant::now());
+            let r = f(c);
+            if let (Some(timer), Some(started)) = (timer, started) {
+                timer(started.elapsed());
+            }
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort channel send; receiver may have dropped"
             )]
-            let _ = tx.send(f(c));
+            let _ = tx.send(r);
         });
         self.inner
             .writer
@@ -417,6 +457,32 @@ mod tests {
             })
             .await;
         assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn timed_writes_are_told_before_they_answer() {
+        let (_d, db) = db();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        db.write(|c| Ok::<_, anyhow::Error>(c.execute_batch("CREATE TABLE t(x INTEGER)")?))
+            .await
+            .unwrap();
+        db.time_writes(Some(Arc::new(move |d| log.lock().unwrap().push(d))));
+        for i in 0..3 {
+            db.write(move |c| Ok::<_, anyhow::Error>(c.execute("INSERT INTO t VALUES (?1)", [i])?))
+                .await
+                .unwrap();
+            assert_eq!(seen.lock().unwrap().len(), i + 1, "timed before it answered");
+        }
+        db.write_untimed(|c| Ok::<_, anyhow::Error>(c.execute("INSERT INTO t VALUES (8)", [])?))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3, "an untimed write is left out");
+        db.time_writes(None);
+        db.write(|c| Ok::<_, anyhow::Error>(c.execute("INSERT INTO t VALUES (9)", [])?))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

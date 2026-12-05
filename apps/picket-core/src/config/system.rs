@@ -4,19 +4,18 @@
 //!   `||local^`, `||lan^`, `||arpa^`, `||home.arpa^`) and `canaries` (the three NXDOMAIN rewrites);
 //! - the scope bundle `lookup-exclude`; bundles `allow-common`, `block-common` and the warn bundle
 //!   `warn-common`;
-//! - the profile `dnssec-validator` (core.md §8) and the upstream group `cloudflare` with its
-//!   upstreams (edge.md §6).
+//! - the upstream group `cloudflare` with its upstreams (edge.md §6), the DNSSEC audit's group by
+//!   default (`dnssec.group`, #72).
 
 use std::path::Path;
 
 use anyhow::Result;
-use picket_api::edge_config::{Profile, QueryLog};
+use picket_api::edge_config::Profile;
 use rusqlite::Transaction;
 
 use super::model::*;
 use super::store;
 
-pub const DNSSEC_PROFILE: &str = "dnssec-validator";
 pub const CLOUDFLARE_GROUP: &str = "cloudflare";
 /// The starter profile `init` creates (not a system object: it may be deleted).
 pub const DEFAULT_PROFILE: &str = "default";
@@ -56,7 +55,6 @@ pub fn is_system(kind: EntityKind, id: &str) -> bool {
     match kind {
         EntityKind::Feed => SYSTEM_FEEDS.contains(&id),
         EntityKind::Bundle => system_bundle_action(id).is_some(),
-        EntityKind::Profile => id == DNSSEC_PROFILE,
         EntityKind::UpstreamGroup => id == CLOUDFLARE_GROUP,
         _ => false,
     }
@@ -68,6 +66,9 @@ fn manual_feed(id: &str, name: &str) -> FeedDef {
         name: name.into(),
         rule_policy: RulePolicy::default().resolved(true),
         system: true,
+        // It sets none of its parsing settings or gates: each follows the release's defaults
+        // (#70, `feed_live`).
+        stored: Some(serde_json::json!({})),
         ..FeedDef::default()
     }
 }
@@ -107,32 +108,6 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
             .collect(),
         system: true,
         ..BundleDef::default()
-    }
-}
-
-/// The `dnssec-validator` profile (core.md §8): no bundles, lookup providers or forward zones,
-/// `firewall.add_entries = false`, `query_log = none`. Its `admitted_sources` are rendered from
-/// `dnssec.source_ips`, so the stored list is left empty.
-pub fn dnssec_profile() -> ProfileDef {
-    let mut edge = Profile {
-        admitted_sources: vec![],
-        upstream_group: CLOUDFLARE_GROUP.into(),
-        query_log: QueryLog::None,
-        ..Profile::default()
-    };
-    edge.firewall.add_entries = false;
-    edge.temporary_allows.self_service = false;
-    ProfileDef {
-        id: DNSSEC_PROFILE.into(),
-        name: "DNSSEC validator".into(),
-        system: true,
-        admitted_sources: vec![],
-        edge,
-        traffic_alerts: super::model::TrafficAlerts {
-            feed_categories: vec![],
-            lookup_providers: Some(vec![]),
-        },
-        ..ProfileDef::default()
     }
 }
 
@@ -189,9 +164,6 @@ pub fn fill_missing(m: &mut super::model::Model) {
             .insert(CLOUDFLARE_GROUP.into(), cloudflare_group());
         super::net_live::add_owned(m);
     }
-    m.profiles
-        .entry(DNSSEC_PROFILE.into())
-        .or_insert_with(dnssec_profile);
 }
 
 pub fn ensure(tx: &Transaction<'_>, data_dir: &Path) -> Result<Vec<(EntityKind, String)>> {
@@ -225,10 +197,6 @@ pub fn ensure(tx: &Transaction<'_>, data_dir: &Path) -> Result<Vec<(EntityKind, 
         store::write_group(tx, &cloudflare_group())?;
         created.push((EntityKind::UpstreamGroup, CLOUDFLARE_GROUP.into()));
     }
-    if !model.profiles.contains_key(DNSSEC_PROFILE) {
-        store::write_profile(tx, &dnssec_profile())?;
-        created.push((EntityKind::Profile, DNSSEC_PROFILE.into()));
-    }
     for (kind, id) in &created {
         super::journal::record(
             tx,
@@ -255,7 +223,7 @@ mod tests {
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
         let created = ensure(&tx, d.path()).unwrap();
-        assert!(created.len() > 5 + 4 + 1);
+        assert!(created.len() > 5 + 4);
         // Idempotent.
         assert!(ensure(&tx, d.path()).unwrap().is_empty());
         let m = store::load_model(&tx).unwrap();

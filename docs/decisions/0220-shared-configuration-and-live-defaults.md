@@ -11,7 +11,8 @@ one focused slice of each:
 - **#12:** lookup providers store their intent and inherit live defaults.
 
 It also records adopt, defer or reject decisions for everything else the issues list. Both issues
-stay open for the later phases.
+stay open for the later phases. Phase 2 of #12 (#70) is in "Feed providers and feeds (phase 2, #70)"
+below.
 
 ## Upgrading
 
@@ -26,6 +27,10 @@ The export format version doesn't change (1, or 2 for a configuration with a pro
 Picket is pre-release, so documents written before this change aren't converted: an inline
 resolver, an inline `crosscheck.resolver` or a `dns` provider's own server list is refused like any
 other invalid setting.
+
+Phase 2 (#70) takes `core.db` from schema 26 to 27: `feed_providers.preset_json` and
+`intent_json`, and `feeds.intent_json`. Nothing is migrated, as above. The export gains
+`configuration.feed_provider_intents` and `feed_intents`, optional like the others.
 
 Address lists aren't converted either. A profile's `admitted_sources`, an edge's
 `firewall.always_reachable` and `firewall.exempt_sources`, and the settings `*.allow_cidrs` held
@@ -72,16 +77,16 @@ Each appears in "Used by", and deleting a group that is still referenced is refu
 A group's membership and order are shared. Its execution behaviour is not shared blindly. Each
 consumer keeps what its job needs:
 
-| | Core's resolver | `dns` verdict queries | Cross-check |
-| --- | --- | --- | --- |
-| Members | DoT/DoH only (`group_not_encrypted`) | all plain or all encrypted, each with its own protocol | DoT/DoH only |
-| Size | 1 to 8 (`group_size`) | 1 to 8 (`lookup_group`) | 1 to 8 |
-| Order | `failover`: the group's order. `fastest`: the lowest smoothed answer time first, unmeasured members before measured ones | the group's order | the group's order |
-| Failure | a member that failed is skipped for 30 s; every member is tried before a lookup fails | the module's own 30 s skip and per-server deadline split | a member that timed out is passed over for 30 s; each query takes one `max_per_minute` token |
-| Not applied | `optimistic`, hedging, breakers | strategy, `optimistic` | strategy, `optimistic` |
-| Trust | one hickory resolver per member with its own roots: one member's private CA never vouches for another member's name | per server | per member (it was always the Mozilla roots before) |
-| Hosts file | never read: the group answers every name | n/a | n/a |
-| Time | 2.5 s per member, one attempt each; a lookup the HTTP client's deadline cancels counts against the member being asked | the module's per-server split of the call's deadline | 3 attempts per item, each starting from the next member in the group's order |
+| | Core's resolver | `dns` verdict queries | Cross-check | DNSSEC audit (#72) |
+| --- | --- | --- | --- | --- |
+| Members | DoT/DoH only (`group_not_encrypted`) | all plain or all encrypted, each with its own protocol | DoT/DoH only | DoT/DoH only |
+| Size | 1 to 8 (`group_size`) | 1 to 8 (`lookup_group`) | 1 to 8 | 1 to 8 |
+| Order | `failover`: the group's order. `fastest`: the lowest smoothed answer time first, unmeasured members before measured ones | the group's order | the group's order | the group's order |
+| Failure | a member that failed is skipped for 30 s; every member is tried before a lookup fails | the module's own 30 s skip and per-server deadline split | a member that timed out is passed over for 30 s; each query takes one `max_per_minute` token | as the cross-check, through the same client (`dnssec::group`): a member that failed is passed over for 30 s. No member reachable: the item waits; a failure after connecting: retried with backoff |
+| Not applied | `optimistic`, hedging, breakers | strategy, `optimistic` | strategy, `optimistic` | strategy, `optimistic`; no independence rule |
+| Trust | one hickory resolver per member with its own roots: one member's private CA never vouches for another member's name | per server | per member (it was always the Mozilla roots before) | per member |
+| Hosts file | never read: the group answers every name | n/a | n/a | n/a |
+| Time | 2.5 s per member, one attempt each; a lookup the HTTP client's deadline cancels counts against the member being asked | the module's per-server split of the call's deadline | 3 attempts per item, each starting from the next member in the group's order | 10 s per request; an item's backoff and attempts as before (decision record 0040) |
 
 Groups may hold 16 upstreams. The limit of 8 for these consumers bounds the time one name can
 take, because each member is tried in turn (README §2 Bounded). The `dns` module already had that
@@ -108,9 +113,8 @@ queries: the members of every profile's group and of the groups its forward zone
 may not be one of those upstreams (`crosscheck_forwards`). It also may not share an operator
 (`crosscheck_operator`), an IP (`crosscheck_ip`) or a registrable TLS domain
 (`crosscheck_domain`) with one of them. Upstreams that only sit in the registry don't count, so
-the checker's own upstreams never conflict with themselves. Every profile counts, the system
-DNSSEC validator profile included. The check is conservative on purpose: what core judges is the
-answers of forwarding groups.
+the checker's own upstreams never conflict with themselves. Every profile counts. The check is
+conservative on purpose: what core judges is the answers of forwarding groups.
 
 The same rule applies again at query time, against **who actually answered**. An edge logs the
 answering upstream with each answer: its id, IP, TLS name and operator, as the edge's
@@ -274,13 +278,123 @@ upstream-group-drafts/resolve`) for the UI's provenance. `id`, `name` and `prese
 - A named preset that doesn't build is refused on the entity's own save (`bad_preset`); a load keeps
   the last definition.
 
+### Feed providers and feeds (phase 2, #70)
+
+Feed providers and feeds take the same layering (`config::feed_live`) and the same surface: the
+stored intent, `GET …/resolved`, draft views, the export's intents, and the UI's marking. A feed
+provider's `trigger` and each of a feed's `modes.dns`, `modes.ip` and `modes.browser` are declared
+leaves (`layers::resolve_with`): an override replaces the inherited value whole and has one
+provenance entry. An override therefore never keeps a field of another variant (a cron trigger's
+`cron` under a `dynamic` one), nor a mode's expiry without its mode.
+
+**Feed providers.**
+
+- **Own fields** (never inherited): `id`, `name`, `enabled`, `system`, `module`, `preset` (the
+  reference), `proxy`, `trust_store`, `files` and `exclude`.
+- **Code defaults:** the module's defaults for its config's top-level fields, as its schema states
+  them (a `null` default is left out: a missing key means the same), and the trigger's default
+  (`dynamic`, at most every 2 minutes).
+- **Preset:** `preset: {"id"}` names a bundled feed preset of the provider's module. Feed presets
+  take no parameters. The layer is the preset provider's `config` and `trigger`.
+  - Installing a preset creates its provider with the reference and its `files`, and nothing of its
+    source. The provider inherits the preset's source and schedule as each release ships them.
+  - The preset's `files`, and each entry's `feed` settings, are installation side effects, copied
+    once. A new feed's settings from a `files` entry become that feed's overrides, and a later
+    change to the entry or the preset never reaches the feed. A provider's discovery defaults never
+    become ongoing inheritance.
+  - Another module's preset, an unknown one, or parameters are refused on save (`bad_preset`). A
+    release that drops a preset leaves the provider with the last definition it resolved, as for
+    lookup providers. A restore refuses a document whose provider names a preset the restoring
+    release doesn't ship, as a save would; the refusal says how to restore it anyway. Take its
+    `preset` and its intent out of the document, and its exported definition is restored as set
+    here.
+  - Installing a preset again leaves an existing provider's reference as it is.
+- **Overrides:** the `config` keys and the `trigger` the provider sets.
+  - `config` merges key by key. An `http` provider's `headers` is an open map: an inherited header
+    can be overridden, not removed.
+  - GitHub's `branch: null` is a value: the repository's default branch, over a preset's branch.
+  - Remove preset in the UI keeps what the preset gave, set here, so the provider goes on reading
+    the same source.
+- **Effects:** an inherited source or trigger change seen at start (`store::refresh_feeds_effective`)
+  is persisted as an edit is:
+  - new source generations for the provider and its feeds, and its scheduling state starts over,
+    its last check included, so it is checked at once as after a live edit. For another source,
+    its listing, its feeds' model epochs and the old list's `! Expires:` floor go too;
+  - a changed trigger's schedule is derived again (`trigger_gen`, `schedule_dirty`);
+  - a waiting `preset_pending` intent whose source changed stops (`source_changed`), as for an
+    edit. Nothing else of the selection is applied again: `files` and `exclude` never change at
+    start, so no feed is created or deleted then.
+
+  A row adopted without a recorded intent gets one written and is no change of its own. A stored
+  intent this release can't take leaves the provider or feed with the last definition it ran
+  with, as a dropped preset does, so core still starts:
+  - a module setting the release dropped, or a value of the wrong type;
+  - a feed's settings that would be invalid together, such as a new default `min_entries` above a
+    `max_entries` the feed sets;
+  - a provider whose preset now reads from another host while it sends credentials set here
+    (`${secret:…}` in its own `config`): those were approved for the old host, so it keeps its
+    last source. Its view says why (`preset_problem`). Only a save that sets an address of its own
+    that leaves the old host, or changes its preset, takes it elsewhere. Any other save (a rename,
+    Add as feed, a feed deleted, another `config` setting such as a header) keeps the old source,
+    with what it sets applied on top and what it no longer sets inherited (except an address it
+    takes out: that stays, as taking one out sets none), and so does a restore of a document
+    whose definition ran on it. A save that takes out the last credential set here
+    has nothing left to protect: the provider then follows its preset to the new host.
+
+  The `/resolved` views decide alike and show the definition core runs.
+
+  No bundled preset or default sets an `sqs` trigger, so an inherited trigger change never starts
+  or stops an SQS task.
+
+**Feeds** (parsing and update gates; no preset layer).
+
+- **Own fields:** `id`, `name`, `category`, `safety_check_against`, `enabled`, `provider`, `file`,
+  `system`, and `format`, which says how the file is read and never inherits.
+- **Code defaults:** they follow the format and the kind, so a format change brings its own.
+  - `update_gates` and `modes`: the code's defaults.
+  - `format_options`: strict hostnames off, and `domains_as: exact` for a `plain` feed only.
+  - `rule_policy`: a manual list keeps all three kinds of rule; a downloaded feed drops redirects
+    and client rules.
+- **Overrides:** `update_gates`, `format_options` and `rule_policy` key by key, and each of
+  `modes.dns`, `modes.ip` and `modes.browser` whole.
+  - `null` is a value where it means one: `min_entries: null` is no lower limit.
+  - `format_options.*` and `rule_policy.*` take a value. `null` there is refused, since it would
+    only mean "the default": leave the key out instead.
+  - A `domains_as` set on a feed that isn't `plain` is refused (`plain_only`), as before.
+- **Effects:** an inherited gate change applies from the feed's next run, and a held or rejected
+  run is judged again, as after a gate edit. An inherited parsing change (`format_options`,
+  `rule_policy`, `modes`) re-ingests the feed's latest applied file. Both are derived from durable
+  state when the feeds runtime loads the refreshed rows (the parameters stored on the latest applied
+  run and on the waiting one), so a start-time change is handled the way an edit is.
+
+**API:**
+
+- `POST` and `PUT feed-providers` and `feeds` take the intent. A field left out inherits; a full
+  object sets every field.
+- Code that changes a provider's or a feed's own fields (Add as feed, a preset install bringing
+  files back, a review's Disable) saves its intent, so nothing it inherits becomes an override.
+- `GET feed-providers/{id}/resolved`, `POST download-modules/{module}/resolve`,
+  `GET feeds/{id}/resolved` and `POST feed-drafts/resolve` answer the view lookup providers have.
+  A feed draft's `format` and `provider` decide its defaults.
+- Unknown settings are refused at every depth, a trigger's fields of another kind included, and
+  a rule type's `modes` entry needs its `mode`.
+- The views and the export mask a provider's `config`, `trigger` and `preset` as `GET
+  feed-providers/{id}` masks the entity.
+
+**UI:** the feed provider and feed forms read `/resolved` and mark each setting "Default", "From
+preset …" or "Set here", with Reset. A provider's page shows the chain, with Change preset… and
+Remove preset. For feeds, this replaces the comparisons with defaults (rule handling's, for
+example).
+
 ### Adoption of earlier data
 
 Matching an old default doesn't prove that a value was inherited. A row with no recorded intent
 (`intent_json` NULL) therefore stores every field it holds as an override, so none of its settings
 is silently replaced. A module config field that a lookup provider's preset sets but the provider
 left out was left out on purpose (rules removed, a self-test turned off), so it is set to what
-leaving it out meant: the module's default, or `null`. A bulk "reset everything to inherited" is
+leaving it out meant: the module's default, or `null`. A feed provider or a feed without an
+intent (an export from before #70) stores its `config` and `trigger`, or every parsing setting and
+gate, as set here, the same way. A bulk "reset everything to inherited" is
 not offered yet; fields and sections reset one by one. After that, later default and preset
 changes reach whatever it inherits.
 
@@ -288,10 +402,11 @@ changes reach whatever it inherits.
 
 | Item | Decision |
 | --- | --- |
-| **Named address sets** (survey of values typed where they are used: profile admitted sources, edge firewall addresses, Settings allow lists) | **Adopted, this phase.** See "Networks" below: a profile's admitted sources, an edge's two firewall lists and the three web-port allow lists name networks; a profile's admitted sources may also name client entries. Left typed where they are used: a client entry's own addresses and MACs (they are the entry), listener addresses and binds (they describe the edge), and `dnssec.source_ips` (it describes core itself). |
-| **Named trust stores** (#11 core scope, and the HTTPS-proxy comment) | **Implemented in this change: replace only; augment deferred.** A trust store (`trust_stores`, `/trust-stores`, `config::trust`) is a named object of trust anchors only: `CERTIFICATE` PEM blocks, 1 to 256 of them in at most 64 KiB, each a root rustls accepts (the CA flag isn't required). Validation reads every PEM section and refuses any other block (a private key above all) and any text outside the blocks, so nothing but certificates is stored, exported or sent to an edge. At most 64 stores. A store's certificates are the only roots for what names it; no store means the public roots (Mozilla's list). Augmenting the public roots instead would need an explicit field and is deferred. Consumers name a store by id: upstreams (DoT and DoH only; `trust_store_plain` refuses one on udp or tcp), and so core's resolver, `dns` providers and the cross-check through their groups; feed providers' downloads (SQS keeps the public roots); HTTP lookup providers (`http_json`; a managed field, never inherited from a preset; `trust_store_dns` refuses one on a `dns` provider, whose servers carry their own trust); and HTTPS proxies (#38) for their own certificate (`trust_store_not_https` refuses one on a SOCKS5 or plain HTTP proxy). A proxy's store verifies the proxy's certificate against its TLS name or IP; the provider's store verifies the destination inside the tunnel. reqwest checks both hops with one TLS configuration, so the client's verifier holds two: the proxy's own name is checked against the proxy's roots and every other name against the destination's, and a destination with the proxy's own name is refused, so a proxy's CA never vouches for a destination nor a provider's for the proxy. References resolve to PEM on core (`trust::pem_of`): edge manifests carry an upstream's and a sync lookup provider's certificates inline (edges restart offline, and the rendered config's size bound is checked as for any edit); core's resolver members, cross-check members and `dns` servers carry them in the published `Refs`, compared by value, so a rotation rebuilds those clients; a lookup provider gets new connections when its store's certificates change, and a feed provider's next check builds a new client. A reference to a store that is gone resolves to no certificate, so nothing falls back to the public roots. The store gets references (role `trust`), "Used by", and deletion refused while referenced (409, naming the users). Exports carry the stores; a restore validates them before replacing anything. Core raises `trust_store_certificate_expiring` (warning, within 30 days) and `trust_store_certificate_expired` (critical) for each certificate of a store something uses, keyed by store and certificate fingerprint, checked at start, after each configuration change and daily; each resolves when the certificate leaves the store, or the store is deleted or unused. |
+| **Named address sets** (survey of values typed where they are used: profile admitted sources, edge firewall addresses, Settings allow lists) | **Adopted, this phase.** See "Networks" below: a profile's admitted sources, an edge's two firewall lists and the three web-port allow lists name networks; a profile's admitted sources may also name client entries. Left typed where they are used: a client entry's own addresses and MACs (they are the entry), listener addresses and binds (they describe the edge), and `dnssec.source_ips` (it describes core itself; removed by #72, since the DNSSEC audit no longer goes through an edge). |
+| **Named trust stores** (#11 core scope, and the HTTPS-proxy comment) | **Implemented in this change; augment implemented by #73 (below).** A trust store (`trust_stores`, `/trust-stores`, `config::trust`) is a named object of trust anchors only: `CERTIFICATE` PEM blocks, 1 to 256 of them in at most 64 KiB, each a root rustls accepts (the CA flag isn't required). Validation reads every PEM section and refuses any other block (a private key above all) and any text outside the blocks, so nothing but certificates is stored, exported or sent to an edge. At most 64 stores. A store's certificates are the only roots for what names it; no store means the public roots (Mozilla's list). (#73 changed this: see "Trust stores that add to the public roots" below.) Consumers name a store by id: upstreams (DoT and DoH only; `trust_store_plain` refuses one on udp or tcp), and so core's resolver, `dns` providers and the cross-check through their groups; feed providers' downloads (SQS keeps the public roots); HTTP lookup providers (`http_json`; a managed field, never inherited from a preset; `trust_store_dns` refuses one on a `dns` provider, whose servers carry their own trust); and HTTPS proxies (#38) for their own certificate (`trust_store_not_https` refuses one on a SOCKS5 or plain HTTP proxy). A proxy's store verifies the proxy's certificate against its TLS name or IP; the provider's store verifies the destination inside the tunnel. reqwest checks both hops with one TLS configuration, so the client's verifier holds two: the proxy's own name is checked against the proxy's roots and every other name against the destination's, and a destination with the proxy's own name is refused, so a proxy's CA never vouches for a destination nor a provider's for the proxy. References resolve to PEM on core (`trust::pem_of`): edge manifests carry an upstream's and a sync lookup provider's certificates inline (edges restart offline, and the rendered config's size bound is checked as for any edit); core's resolver members, cross-check members and `dns` servers carry them in the published `Refs`, compared by value, so a rotation rebuilds those clients; a lookup provider gets new connections when its store's certificates change, and a feed provider's next check builds a new client. A reference to a store that is gone resolves to no certificate, so nothing falls back to the public roots. The store gets references (role `trust`), "Used by", and deletion refused while referenced (409, naming the users). Exports carry the stores; a restore validates them before replacing anything. Core raises `trust_store_certificate_expiring` (warning, within 30 days) and `trust_store_certificate_expired` (critical) for each certificate of a store something uses, keyed by store and certificate fingerprint, checked at start, after each configuration change and daily; each resolves when the certificate leaves the store, or the store is deleted or unused. |
 | **Proxy routes through groups** (#11 and #12 comments, #14, PR #38) | **Contract set here and in 0210's "Remaining integration", to be implemented in #14.** Until #14 adds an HTTP(S) CONNECT stream connector for DNS, a group takes SOCKS5 routes only (0210). Nothing in this change sends DNS through a proxy: #38's proxies route feed downloads and SQS, and a direct provider route now follows the resolved group (its route guard compares the group's members). A group carries a route (direct or a named proxy). Connection identity is (group, member, route, trust). The same endpoint in two groups with different proxies gets two connections, two pools and two health records. Core's resolver already builds one resolver per member, per resolved group, and the expanded `dns` config keeps `group` and each server's `upstream`. Core's resolver's members don't carry their upstream id yet; #14 adds the id and the route to them, so feeds' client cache, which compares the resolved group, keys on the route too. The edge pool, keyed by upstream id today, keys routed members by (group, upstream). UDP members are refused in a proxied group. DoT and DoH dial through the route and keep the destination TLS name and trust. A provider's HTTP route stays independent of its DNS group's route. The API, export and picker distinguish an inherited route, explicit direct, and a named proxy, with provenance (#12). An offline proxy fails its consumer with no direct query. |
-| **DNSSEC audit resolver** (#11 discussion) | **Defer, direction set.** Auditing still goes through an edge's DoH listener, with its listener, NAT and LAN CA dependencies. The direction is to resolve from core through a selected encrypted group, as the cross-check now does. That needs a decision on network perspective (core's view against the answering edge's) and coordination with LAN CA rotation, so it is not changed here. |
+| **Trust stores that add to the public roots** (#73) | **Implemented.** A store's `mozilla_roots`, on by default, makes what names it trust Mozilla's roots plus the store's certificates; off, the certificates alone (the earlier behaviour). Picket is pre-release, so the default flipped with no migration (`core.db` schema 26 adds `trust_stores.mozilla_roots`). The setting is the store's, not each reference's: a consumer that needs the other policy names a second store. It applies to every consumer: upstreams (DoT, DoH), feed providers' downloads, HTTP lookup providers and an HTTPS proxy's own certificate (the proxy hop and the destination keep separate roots). A store with the setting on may hold no certificate (it then runs as the public roots alone); one with it off and no certificate is refused (`bad_trust_store`). `TRUST_STORE_CERTS` counts the store's own certificates only. Edge config carries the setting as `mozilla_roots` beside the store's PEM (an upstream's, a lookup provider's, a `dns` server's), never the Mozilla bundle as PEM: it would exceed `TRUST_STORE_CERTS`, and edges have the roots compiled in. Missing (an older core), it means the certificates alone. Expiry alerts, rotation and "Used by" are unchanged; expiry alerts cover the store's own certificates, not Mozilla's. The UI states the effective roots ("Mozilla's roots + 2 certificates", "1 certificate only"). **Mozilla's roots, as Picket trusts them** (`picket_api::roots`, one list for core and edges, with or without a store): `webpki-roots` less the roots CCADB gives a "Distrust for TLS After Date", matched on the SHA-256 of their public key (Izenpe.com, 2026-04-15; Autoridad de Certificacion Firmaprofesional CIF A62634068, 2026-08-06; emSign Root CA - G1, 2026-11-16). webpki can't express a cutoff, so `webpki-roots` keeps such a root until 398 days after the date (rustls/webpki-roots#84) and would accept certificates Firefox rejects. Dropping them is stricter than Firefox (certificates issued before the date are refused too); an admin who still needs one adds it to a trust store. Entries are added by hand when Mozilla sets a date, and a test fails once `webpki-roots` no longer holds a listed root, so the entry goes in the bump that drops it. **Out of scope:** the OS trust store (edge upstreams verify on the edge host and other consumers on core's, so one store would mean different roots on different machines; core's container has no `ca-certificates` through its package; firmware stores are vendor-managed; it would need a reload policy). A CA pushed by IT is imported into a store instead. |
+| **DNSSEC audit resolver** (#11 discussion) | **Implemented by #72.** Audits resolve from core through `dnssec.group` (default: the system `cloudflare` group), a shared group of DoT or DoH members, as the cross-check does and through the same client; the edge listener path, `dnssec.listener`, `dnssec.source_ips` and the `dnssec-validator` profile are gone (a restore carrying them is refused, never silently pointed at the default group: to restore such an export, remove the two settings and that profile from it, and set `dnssec.group` to the encrypted group the audit should ask; a trust store in it that must keep trusting its certificates alone also needs `"mozilla_roots": false`, since a store that doesn't say restores with Mozilla's roots added, #73). Network perspective: core's (core and edge are separate devices, so core's queries pass the gateway's forward path like any other host's, and only ever to the group's members). LAN CA rotation: nothing to coordinate, since audits no longer trust the LAN CA. The contract is decision record 0040's "Vantage point". |
 | **Browser-list rebuild pacing** (`lists.profile_recheck_interval`) | **Keep it global.** It bounds aggregate rebuild work for the installation. A per-profile override waits for settings to adopt #12's provenance, and one must never remove the installation-wide bound. |
 | **Feed redirect destinations** | **No change, boundary recorded.** Redirects stay HTTPS-only and bounded, credential headers go with the first request only, and private or loopback destinations are accepted, so deliberately configured LAN feeds keep working. A connect-time destination policy belongs with the trust-store and proxy work, because the resolver path, rebinding and custom trust decide what it can check. Neither those nor this change widens the boundary. |
 | Portable listeners, edge-local assignments (#7) | **Defer** to #7's interface work. |
@@ -301,8 +416,9 @@ changes reach whatever it inherits.
 | Upstream operator and provider metadata (#75) | **Reject.** An upstream's `operator` is a validated name (1 to 64 letters, digits, `.`, `_` and `-`) that its preset fills in, and consumers reach it through the upstream. The cross-check compares operators ignoring case and also refuses a shared IP or registrable TLS domain, so a mistyped operator doesn't make two upstreams of one service look independent. An operator object would add an entity, references and export without changing behaviour. No other repeated provider metadata has been found; one that is gets its own issue. |
 | Alert settings on profile attachments (#75) | **Reject a shared alert policy.** A profile's `traffic_alerts` defaults already follow the installation: they alert on `security` feed categories and on every lookup provider whose category is `security` (`lookup_providers: null`). Profiles repeat these settings only where an admin customised them. If an installation-wide default for every profile is needed, it belongs to #12 phase 3 ("profile behaviour" below), resolved through `config::layers`, not to a new policy object. |
 | Templates for feed processing, lookups, profiles or edge settings (#75) | **Reject.** Presets are the live layer and ship with the release. A linked template made by an admin would be a second preset layer, the inheritance chain this record avoids. A copy is already covered: Duplicate starts a profile as a copy of another, separate from then on, and a feed preset's `files` entries seed each new feed once ("Feed providers' live defaults" below). Layers replace arrays whole, so a profile, which is mostly lists, would stop inheriting a list at its first edit anyway. Machine-local values stay out of anything shared (#7). |
-| **Feed providers' live defaults** (#12 phase 2) | **Next.** `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
-| Other areas (#12 phase 3) | Candidates, each to be reviewed before adoption: feed parsing and update gates, profile behaviour, edge cache, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). Upstreams and groups are adopted in this change (Part 2, "Upstreams and groups"). |
+| **Feed providers' live defaults** (#12 phase 2) | **Adopted in #70** ("Feed providers and feeds (phase 2, #70)"). `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
+| **Feed parsing and update gates** (moved from #71 to #70) | **Adopted in #70**, with feed providers: code defaults ← the feed's overrides, no preset layer; `format` is the feed's own; each rule type's mode and expiry move together. An inherited parsing change at start re-ingests the feed, and a gate change applies from its next run. |
+| Other areas (#12 phase 3, #71) | Candidates, each to be reviewed before adoption: profile behaviour, edge settings, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). Upstreams and groups are adopted in this change (Part 2, "Upstreams and groups"). |
 
 ### Networks
 

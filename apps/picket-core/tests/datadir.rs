@@ -651,6 +651,47 @@ async fn a_cancelled_core_releases_its_directory() {
     again.cancel();
 }
 
+/// #64: a headless state (benchmarks, tools) runs no heavy-lane worker to close the lane when
+/// it stops. Dropping it with a queued job that holds the state, as the stores' maintenance
+/// after a publish does, still releases the state and the directory's lock: the same process
+/// opens the directory again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_headless_state_releases_its_directory() {
+    use picket_core::scheduler::Priority;
+    let (d, _, _, _) = init_dir();
+    let opts = || picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        clock_synced: Some(true),
+        disk_watch: false,
+        ..Default::default()
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let headless = picket_core::run::open_headless(d.path(), stop.clone(), opts())
+        .await
+        .unwrap();
+    let held = headless.state().clone();
+    let queued = headless
+        .scheduler
+        .heavy
+        .submit_fn("test_holds_state", "a", Priority::P3, move || async move {
+            drop(held);
+            Ok(())
+        });
+    assert!(matches!(queued, picket_core::scheduler::Submitted::Queued), "{queued:?}");
+    let weak = std::sync::Arc::downgrade(headless.state());
+    stop.cancel();
+    drop(headless);
+    assert_eq!(weak.strong_count(), 0, "the queued job no longer holds the state");
+    let again = picket_core::run::open_headless(
+        d.path(),
+        tokio_util::sync::CancellationToken::new(),
+        opts(),
+    )
+    .await
+    .expect("the directory is free again");
+    assert!(!again.scheduler.heavy.is_closed());
+}
+
 #[test]
 fn init_accepts_and_persists_reachable_addresses() {
     let d = tempfile::tempdir().unwrap();

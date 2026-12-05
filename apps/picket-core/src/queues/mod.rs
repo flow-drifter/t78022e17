@@ -44,7 +44,8 @@ pub enum WaitingReason {
     RateLimited,
     ProviderBusy,
     CircuitOpen,
-    EdgeOffline,
+    /// DNSSEC checks that need a request wait for a reachable member of `dnssec.group` (#72).
+    UpstreamUnreachable,
     ClockUnsynchronised,
     Scheduled,
     RetryBackoff,

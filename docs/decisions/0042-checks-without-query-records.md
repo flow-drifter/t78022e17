@@ -41,7 +41,7 @@ record of their own that carries only what the checks use.
   `security` providers it attaches; never every security provider there is, which would send
   every real answer of a profile as soon as one security provider exists); `retries` when it
   attaches a provider `before_answer` with `retries` on. Nothing for `query_log: all` (every record goes
-  anyway) or the `dnssec-validator` profile.
+  anyway).
   A separate map rather than a field of `EdgeConfig.Profile`, because that struct is also the
   operator's profile entity (flattened into `ProfileDef`): a field there would show in the profile
   API as if it were a setting.

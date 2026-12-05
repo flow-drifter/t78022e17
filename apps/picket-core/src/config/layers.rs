@@ -23,6 +23,10 @@
 //!   removes its key.
 //! - Identity, relationships, secret values, runtime state and computed values never come from
 //!   a layer: each object adopting this names them as managed fields.
+//! - An object can be declared a leaf at its path ([`resolve_with`]): a tagged union whose
+//!   variants hold different fields (a feed provider's `trigger`), or fields that only make
+//!   sense together (a feed's `modes.dns`: its `mode` and `expire_after`). It is replaced whole
+//!   and has one provenance entry, so an override never mixes its fields with inherited ones.
 //!
 //! [`resolve`] gives the effective value, the inherited value (layers 1 and 2 only, what Reset
 //! brings back) and each leaf's provenance; the UI shows it as "Default", "From preset …" or
@@ -71,12 +75,20 @@ pub struct Provenance {
 
 /// `over` on top of `under` (module docs: objects key by key, anything else whole).
 pub fn overlay(under: &Value, over: &Value) -> Value {
+    overlay_at(under, over, "", &[])
+}
+
+/// [`overlay`] where each path of `leaves` is replaced whole.
+fn overlay_at(under: &Value, over: &Value, prefix: &str, leaves: &[&str]) -> Value {
+    if !prefix.is_empty() && leaves.contains(&prefix) {
+        return over.clone();
+    }
     match (under, over) {
         (Value::Object(u), Value::Object(o)) => {
             let mut out = u.clone();
             for (k, v) in o {
                 let merged = match out.get(k) {
-                    Some(below) => overlay(below, v),
+                    Some(below) => overlay_at(below, v, &join(prefix, k), leaves),
                     None => v.clone(),
                 };
                 out.insert(k.clone(), merged);
@@ -84,6 +96,15 @@ pub fn overlay(under: &Value, over: &Value) -> Value {
             Value::Object(out)
         }
         (_, v) => v.clone(),
+    }
+}
+
+fn join(prefix: &str, key: &str) -> String {
+    let k = segment(key);
+    if prefix.is_empty() {
+        k
+    } else {
+        format!("{prefix}.{k}")
     }
 }
 
@@ -104,9 +125,57 @@ pub fn at<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     keys(path).try_fold(v, |cur, k| cur.as_object()?.get(&k))
 }
 
+/// The leaf paths of `v`, dotted (objects walked, anything else a leaf).
+pub fn leaf_paths(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    leaves(v, "", &[], &mut out);
+    out
+}
+
+/// `v` with the value at a dotted path set to `to`, or taken out when `to` is `None` (objects
+/// along the path are made where `to` is set).
+pub fn put(v: &mut Value, path: &str, to: Option<Value>) {
+    let keys: Vec<String> = keys(path).collect();
+    let Some((last, parents)) = keys.split_last() else {
+        return;
+    };
+    let mut cur = v;
+    for k in parents {
+        if !cur.is_object() {
+            if to.is_none() {
+                return;
+            }
+            *cur = Value::Object(serde_json::Map::new());
+        }
+        let Some(o) = cur.as_object_mut() else { return };
+        if to.is_none() && !o.contains_key(k) {
+            return;
+        }
+        cur = o
+            .entry(k.clone())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    }
+    if !cur.is_object() {
+        if to.is_none() {
+            return;
+        }
+        *cur = Value::Object(serde_json::Map::new());
+    }
+    if let Some(o) = cur.as_object_mut() {
+        match to {
+            Some(x) => {
+                o.insert(last.clone(), x);
+            }
+            None => {
+                o.remove(last);
+            }
+        }
+    }
+}
+
 /// True when `path` or one of its ancestors is set in `layer` (a leaf there covers everything
 /// below it).
-fn covers(layer: &Value, path: &str) -> bool {
+pub fn covers(layer: &Value, path: &str) -> bool {
     let mut cur = layer;
     for k in keys(path) {
         match cur {
@@ -121,18 +190,13 @@ fn covers(layer: &Value, path: &str) -> bool {
     true
 }
 
-/// The leaf paths of `v` (objects walked, anything else a leaf), dotted, under `prefix`.
-fn leaves(v: &Value, prefix: &str, out: &mut Vec<String>) {
+/// The leaf paths of `v` (objects walked, anything else a leaf, and so is each path of
+/// `declared`), dotted, under `prefix`.
+fn leaves(v: &Value, prefix: &str, declared: &[&str], out: &mut Vec<String>) {
     match v {
-        Value::Object(o) if !o.is_empty() => {
+        Value::Object(o) if !o.is_empty() && !declared.contains(&prefix) => {
             for (k, x) in o {
-                let k = segment(k);
-                let p = if prefix.is_empty() {
-                    k
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                leaves(x, &p, out);
+                leaves(x, &join(prefix, k), declared, out);
             }
         }
         _ if !prefix.is_empty() => out.push(prefix.to_string()),
@@ -153,12 +217,23 @@ pub struct Resolved {
 /// Resolves `defaults` ← `preset` (its id and its layer) ← `stored` (module docs). Every layer
 /// is a JSON object of the inheritable fields only.
 pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value) -> Resolved {
+    resolve_with(defaults, preset, stored, &[])
+}
+
+/// [`resolve`] with the objects at the dotted paths `leaves` declared leaves (module docs): each
+/// is replaced whole, in the merge and in the provenance.
+pub fn resolve_with(
+    defaults: &Value,
+    preset: Option<(&str, &Value)>,
+    stored: &Value,
+    leaf_paths: &[&str],
+) -> Resolved {
     let empty = Value::Object(Map::new());
     let preset_layer = preset.map(|(_, v)| v).unwrap_or(&empty);
-    let inherited = overlay(defaults, preset_layer);
-    let effective = overlay(&inherited, stored);
+    let inherited = overlay_at(defaults, preset_layer, "", leaf_paths);
+    let effective = overlay_at(&inherited, stored, "", leaf_paths);
     let mut paths = Vec::new();
-    leaves(&effective, "", &mut paths);
+    leaves(&effective, "", leaf_paths, &mut paths);
     let provenance = paths
         .into_iter()
         .map(|p| {
@@ -251,6 +326,17 @@ pub fn difference(inherited: &Value, full: &Value) -> Option<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn put_sets_and_takes_out_by_path() {
+        let mut v = json!({"headers": {"A": "1", "X.Y": "2"}});
+        put(&mut v, "headers.X~1Y", None);
+        put(&mut v, "headers.B", Some(json!("3")));
+        put(&mut v, "missing.C", None);
+        put(&mut v, "new.D", Some(json!(4)));
+        assert_eq!(v, json!({"headers": {"A": "1", "B": "3"}, "new": {"D": 4}}));
+        assert_eq!(leaf_paths(&v), ["headers.A", "headers.B", "new.D"]);
+    }
 
     #[test]
     fn nested_overrides_keep_their_siblings_inherited() {
@@ -358,6 +444,37 @@ mod tests {
         );
         assert_eq!(v2.effective["x"], 2, "the new release's preset");
         assert_eq!(v2.effective["cache"]["clean_ttl_s"], 60, "the override stays");
+    }
+
+    /// A declared leaf (a tagged union, coupled fields) is replaced whole and has one provenance
+    /// entry: an override never keeps an inherited field of another variant.
+    #[test]
+    fn declared_leaves_are_replaced_whole() {
+        let defaults = json!({
+            "trigger": {"kind": "dynamic", "min_interval": "2m"},
+            "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}}
+        });
+        let preset = json!({"trigger": {"kind": "cron", "cron": "0 * * * *", "min_interval": "5m"}});
+        let stored = json!({"trigger": {"kind": "dynamic"}, "modes": {"dns": {"mode": "aggregate", "expire_after": "7d"}}});
+        let leaves = ["trigger", "modes.dns", "modes.ip"];
+        let r = resolve_with(&defaults, Some(("p", &preset)), &stored, &leaves);
+        assert_eq!(
+            r.effective["trigger"],
+            json!({"kind": "dynamic"}),
+            "no cron left over"
+        );
+        assert_eq!(r.inherited["trigger"]["kind"], "cron");
+        assert_eq!(r.effective["modes"]["ip"], json!({"mode": "replace"}));
+        assert_eq!(r.provenance["trigger"].source, Source::Override);
+        assert_eq!(r.provenance["trigger"].inherited_from, Some(Source::Preset));
+        assert_eq!(r.provenance["trigger"].inherited, Some(preset["trigger"].clone()));
+        assert!(!r.provenance.contains_key("trigger.kind"));
+        assert_eq!(r.provenance["modes.dns"].source, Source::Override);
+        assert_eq!(r.provenance["modes.ip"].source, Source::Default);
+        assert!(!r.provenance.contains_key("modes.dns.mode"));
+        // Without the declaration the same layers merge key by key.
+        let merged = resolve(&defaults, Some(("p", &preset)), &stored);
+        assert_eq!(merged.effective["trigger"]["cron"], "0 * * * *");
     }
 
     #[test]
