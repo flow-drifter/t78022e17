@@ -299,7 +299,36 @@ async fn export_and_restore_keep_the_intent() {
     assert_eq!(v["provenance"]["update_gates.reject_drop_ratio"]["source"], "default");
     let (_, v) = get(&c, "/feed-providers/firehol/resolved").await;
     assert_eq!(v["provenance"]["config.url"]["source"], "preset", "{v}");
+    // A preset this release doesn't ship is refused as a save refuses it, saying how to restore
+    // the provider anyway: without the reference and its intent, its exported definition is
+    // restored as set here.
+    let providers = |d: &mut Value| -> Vec<Value> { d["configuration"]["feed_providers"].as_array().unwrap().clone() };
+    let mut gone = doc.clone();
+    let mut list = providers(&mut gone);
+    for p in &mut list {
+        if p["id"] == "firehol" {
+            p["preset"] = json!({"id": "retired-preset"});
+        }
+    }
+    gone["configuration"]["feed_providers"] = Value::Array(list.clone());
+    let r = ui(&c, Method::PUT, "/config/export").json(&gone).send().await.unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
+    assert!(r.text().await.unwrap().contains("feed_provider_intents"));
+    for p in &mut list {
+        if p["id"] == "firehol" {
+            p.as_object_mut().unwrap().remove("preset");
+        }
+    }
+    gone["configuration"]["feed_providers"] = Value::Array(list);
+    gone["configuration"]["feed_provider_intents"].as_object_mut().unwrap().remove("firehol");
+    let r = ui(&c, Method::PUT, "/config/export").json(&gone).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let (_, v) = get(&c, "/feed-providers/firehol/resolved").await;
+    assert_eq!(v["provenance"]["config.url"]["source"], "override", "{v}");
+    assert_eq!(v["effective"]["config"]["url"], "https://iplists.firehol.org/files/firehol_level1.netset");
     // An intent a save would refuse is refused before anything is replaced.
+    let r = ui(&c, Method::PUT, "/config/export").json(&doc).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     let mut bad = doc;
     bad["configuration"]["feed_intents"]["m"] = json!({"update_gates": {"max_change_ratio": "much"}});
     let r = ui(&c, Method::PUT, "/config/export").json(&bad).send().await.unwrap();

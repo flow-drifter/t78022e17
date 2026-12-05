@@ -1484,7 +1484,17 @@ fn resolve_intents(
             ..p.clone()
         };
         let mut next = super::feed_live::resolve_provider_definition(modules, &def)
-            .map_err(|e| Refused::Invalid(format!("the export's feed provider {id:?}: {e}")))?;
+            .map_err(|e| {
+                // As a save refuses it (decision record 0220): a preset this release doesn't
+                // ship. The document's definition is restored as set here once the reference
+                // and the intent are taken out of it.
+                let fix = if super::feed_live::preset_layer(&def.module, def.preset.as_ref()).is_err() {
+                    "; restore with a release that ships the preset, or take its \"preset\" and its entry in \"feed_provider_intents\" out of the document: its exported definition is then restored as set here"
+                } else {
+                    ""
+                };
+                Refused::Invalid(format!("the export's feed provider {id:?}: {e}{fix}"))
+            })?;
         // The document's definition ran on its source: a restore never takes the credentials
         // it sets to another host its preset moved to in this release (#70).
         if super::feed_live::moves_credentials(modules, &def, &next) {

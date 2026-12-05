@@ -305,7 +305,10 @@ provenance entry. An override therefore never keeps a field of another variant (
     become ongoing inheritance.
   - Another module's preset, an unknown one, or parameters are refused on save (`bad_preset`). A
     release that drops a preset leaves the provider with the last definition it resolved, as for
-    lookup providers.
+    lookup providers. A restore refuses a document whose provider names a preset the restoring
+    release doesn't ship, as a save would; the refusal says how to restore it anyway. Take its
+    `preset` and its intent out of the document, and its exported definition is restored as set
+    here.
   - Installing a preset again leaves an existing provider's reference as it is.
 - **Overrides:** the `config` keys and the `trigger` the provider sets.
   - `config` merges key by key. An `http` provider's `headers` is an open map: an inherited header
