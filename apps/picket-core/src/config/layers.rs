@@ -59,6 +59,9 @@ pub struct Provenance {
     /// brings back. Left out where nothing is inherited.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inherited: Option<Value>,
+    /// For an override: the layer `inherited` comes from (`default` or `preset`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<Source>,
 }
 
 /// `over` on top of `under` (module docs: objects key by key, anything else whole).
@@ -139,9 +142,13 @@ pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value)
         .map(|p| {
             let inherited_value = at(&inherited, &p).cloned();
             let prov = if covers(stored, &p) {
+                let from_preset = preset.is_some() && covers(preset_layer, &p);
                 Provenance {
                     source: Source::Override,
-                    preset: None,
+                    preset: from_preset.then(|| preset.map(|(id, _)| id.to_string())).flatten(),
+                    inherited_from: inherited_value
+                        .is_some()
+                        .then_some(if from_preset { Source::Preset } else { Source::Default }),
                     inherited: inherited_value,
                 }
             } else if preset.is_some() && covers(preset_layer, &p) {
@@ -149,12 +156,14 @@ pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value)
                     source: Source::Preset,
                     preset: preset.map(|(id, _)| id.to_string()),
                     inherited: None,
+                    inherited_from: None,
                 }
             } else {
                 Provenance {
                     source: Source::Default,
                     preset: None,
                     inherited: None,
+                    inherited_from: None,
                 }
             };
             (p, prov)
@@ -210,6 +219,9 @@ mod tests {
         assert_eq!(p("cache.block_ttl_s").source, Source::Default);
         assert_eq!(p("cache.clean_ttl_s").source, Source::Override);
         assert_eq!(p("cache.clean_ttl_s").inherited, Some(json!(21600)));
+        assert_eq!(p("cache.clean_ttl_s").inherited_from, Some(Source::Default));
+        assert_eq!(p("config.self_test.name").inherited_from, Some(Source::Preset));
+        assert_eq!(p("config.self_test.name").preset.as_deref(), Some("quad9"));
         assert_eq!(p("config.servers").source, Source::Preset);
         assert_eq!(p("config.servers").preset.as_deref(), Some("quad9"));
         assert_eq!(p("config.self_test.cron").source, Source::Preset);

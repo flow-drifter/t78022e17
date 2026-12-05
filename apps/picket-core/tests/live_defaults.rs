@@ -68,7 +68,7 @@ async fn providers_inherit_from_defaults_and_presets() {
     assert_eq!(prov["config.servers"]["source"], "preset");
     assert_eq!(prov["config.servers"]["preset"], "quad9");
     assert_eq!(prov["cache.block_ttl_s"]["source"], "default");
-    assert_eq!(prov["cache.clean_ttl_s"], json!({"source": "override", "inherited": 21_600}));
+    assert_eq!(prov["cache.clean_ttl_s"], json!({"source": "override", "inherited": 21_600, "inherited_from": "default"}));
     let layers: Vec<&str> = v["chain"].as_array().unwrap().iter().map(|l| l["layer"].as_str().unwrap()).collect();
     assert_eq!(layers, ["defaults", "preset", "provider"]);
     assert_eq!(v["chain"][1]["title"], "Quad9");
@@ -128,6 +128,13 @@ async fn providers_inherit_from_defaults_and_presets() {
     .await;
     assert!(st.is_client_error(), "{v}");
     assert!(v.to_string().contains("bad_preset"), "{v}");
+    // Only inheritable fields are stored: an unknown one is refused, never kept unread.
+    let mut extra = quad9("dot");
+    extra["$overrides"] = json!(["cache"]);
+    let (st, v) = send(&c, Method::PUT, "/lookup-providers/q9", extra).await;
+    assert!(st.is_client_error() && v.to_string().contains("unknown field"), "{st} {v}");
+    let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
+    assert_eq!(v["provenance"]["cache.block_ttl_s"]["inherited_from"], "default", "{v}");
 }
 
 /// A release that ships other defaults or presets changes inherited values at its first start,

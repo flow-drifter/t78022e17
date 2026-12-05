@@ -109,8 +109,15 @@ pub fn resolve(
     stored: &Value,
 ) -> Result<(LookupProviderDef, Resolved, Option<PresetLayer>), String> {
     let module = managed.get("module").and_then(Value::as_str).unwrap_or_default();
+    let defaults = defaults();
+    // Only inheritable fields are stored: an unknown one would be kept and never read.
+    if let (Some(s), Some(d)) = (stored.as_object(), defaults.as_object())
+        && let Some(k) = s.keys().find(|k| !d.contains_key(k.as_str()))
+    {
+        return Err(format!("lookup provider: unknown field {k:?}"));
+    }
     let preset = preset_layer(modules, module, managed.get("preset")).ok().flatten();
-    let r = layers::resolve(&defaults(), preset.as_ref().map(|p| (p.id.as_str(), &p.layer)), stored);
+    let r = layers::resolve(&defaults, preset.as_ref().map(|p| (p.id.as_str(), &p.layer)), stored);
     let mut full = r.effective.clone();
     if let Some(o) = full.as_object_mut() {
         for (k, v) in managed {
