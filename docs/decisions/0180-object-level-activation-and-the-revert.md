@@ -1251,9 +1251,59 @@ violations. Forward and back, a client's query is blocked, or answered by a rewr
 gives, while the bundles swap ahead of the config that moves the client or reorders its lists;
 and each failed attempt stays part-way instead of reverting to O.
 
-Not yet in the gate, and to add as the executor grows: verdict sets and provider scopes (a
-tainted profile with an attached provider), the skipped object's two other forms (above: T
-superseded before its attempt starts, T2 while T's revert is pending), a restart mid-attempt
-and mid-revert, CNAME chains for the response stage, and `$client` / `$ctag` contexts. Nor are
-union mode and the transitional runtime under the degraded variant: it drops every query whose
-profile lists a split bundle, union-mode ones included (the joint review's optional item 24).
+### What #54 added
+
+Five of the cases the paragraph above left out are in the gate now, each with a coverage counter
+the gate asserts, so a draw that stops reaching one fails the run rather than quietly weakening
+it. A revision now also draws:
+
+- **A lookup provider and its verdict set** (`objects::ProviderSpec`), with the provider's own
+  `scope` lists, an attachment's lists per profile and the verdict each of `VERDICT_NAMES` gets.
+  So a tainted profile stages the units of the providers it attaches, a staged unit stages its
+  changing scope bundles, and a verdict-set head change stages the unit (§3.3). The set holds the
+  same names in every revision: only a name the set lacks reaches the module, and the Clean that
+  caches in the edge's RAM tier would outlive a set change and differ from what a fresh edge
+  answers. Counters: `verdict_sets`, `provider_scoped`.
+- **CNAME chains for the response stage.** The gate's upstream answers each of `CNAMED` with a
+  chain through its alias (`VIA`), rules are written for the aliases as for any other name, and
+  each profile draws `response_checks`. A block on the alias then replaces the answer at step 5.
+  Counter: `cname_blocked`, which counts only a revision that blocks such a query although no
+  bundle its profile reads writes a rule for the queried name itself.
+- **`$client` and `$ctag` contexts**, as rule forms of the block bundles, over client entries that
+  now carry tags. Counter: `client_differs`, one name answering two ways to two clients of one
+  profile — with the same profile and the same bundles, only these rules can do that.
+- **T superseded before its attempt starts.** The mock core's config-fetch hold point (record
+  0004) makes it deterministic: the gate shuts the hold, offers T, sets T2 while the fetch waits,
+  then releases it, so the edge's one fetch is answered with T2 and it never sees T. The change is
+  then an ordinary transition to T2, held to O's and T2's answers. The gate proves the edge never
+  began T from the event order: once T2's `activation_started` is at core, T's would be too had it
+  happened. Counter: `superseded`.
+- **Union mode and the transitional runtime under the degraded variant** (item 24). The variant
+  dropped every query whose profile listed a split bundle, so neither was ever held to the
+  assertion. `objects::untouched` now drops a query only where a split bundle can decide it: a
+  profile serving it reads that bundle — in its ladder, in its attachment's lists or, for an
+  attached provider, in the provider's own scope — and the bundle writes a rule for the query's
+  name, a parent of it, or the alias its answer goes through. A bundle with no such rule matches
+  nothing of the query in any state of a split, since a split moves keys between shards and can't
+  invent one. Counters: `union_publications`, `union_held`, `transitional_held`.
+
+Still not in the gate, and to add as the executor grows:
+
+- **T2 arriving while T's revert is pending.** The gate offers T2 once the revert has ended;
+  reaching the other order needs the revert to stop first, which takes O's files for the shards
+  the attempt swapped away from both the store and core — the crafted setup
+  `unrecoverable_revert` has, not something the random draw arranges.
+  `core_going_back_to_o_finishes_a_pending_revert` still covers O's own object arriving then.
+- **A restart mid-attempt and mid-revert**, held to the gate's assertion.
+  `restart_mid_activation_then_an_offline_start_from_disk` covers a restart as a focused test
+  outside the gate.
+- **A whole-step undo over a mixed version** (item 11): reaching it needs a hash-seed change,
+  which this format never produces for a running bundle, or the undo of an evicted mixed version
+  that neither config names.
+
+### The gates on a schedule
+
+`scripts/activation-gates-live.sh` now runs weekly (`.github/workflows/activation-gates.yml`,
+Sunday 01:47 UTC, and on demand), not on pull requests: a 48-seed run of each variant takes the
+better part of an hour, while every pull request runs the same gates at 8 seeds. A scheduled
+failure opens an issue, or comments on the open one, as the nightly fuzzing campaign does.

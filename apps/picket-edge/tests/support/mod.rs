@@ -386,6 +386,12 @@ impl MockCore {
         rx
     }
 
+    /// Stops handing config GETs to the test: later ones are answered at once. A GET already
+    /// held waits for its permit (or for the receiver to go).
+    pub fn resume_config_fetches(&self) {
+        self.with(|s| s.config_steps = None);
+    }
+
     /// Sends `changed` on every open session.
     pub fn changed(&self, etag: &str) {
         #[expect(

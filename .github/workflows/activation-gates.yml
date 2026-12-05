@@ -1,0 +1,74 @@
+name: activation-gates
+# The edge's activation parity gates at their long seed counts (#54; decision records 0160 and
+# 0180, "The gate"): `scripts/activation-gates-live.sh` runs 48 seeds of each object gate variant
+# and the within-bundle gates' long runs, where the test suite runs 8. Weekly, because a run takes
+# the better part of an hour and the gates' short runs guard every pull request already; a failure
+# opens an issue (or comments on the open one), as the nightly fuzzing campaign does.
+on:
+  schedule:
+    - cron: '47 1 * * 0'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: activation-gates
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUST_BACKTRACE: '1'
+jobs:
+  gates:
+    name: Activation gates (48 seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      issues: write  # reports a scheduled failure as an issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo downloads cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: true
+          save-if: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Run the gates at their long seed counts
+        run: scripts/activation-gates-live.sh
+
+      - name: Open or update the gate issue
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="The weekly activation gates failed"
+          body="An activation parity gate failed at its long seed count: $RUN_URL (the failure names every violating seed and phase, and the coverage the run reached)"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

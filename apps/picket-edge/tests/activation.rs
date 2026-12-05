@@ -7848,6 +7848,61 @@ struct ObjectCoverage {
     skipped: usize,
     /// Failed attempts whose target went live after all (the retry, the rollback first or not).
     retried: usize,
+    /// Objects core superseded before the edge began them: it fetched once and saw T2 alone, so
+    /// it never saw T (#54, the skipped object's second form).
+    superseded: usize,
+    /// Seeds whose revisions run a lookup provider with a verdict set of its own.
+    verdict_sets: usize,
+    /// Seeds where a provider's own scope, or an attachment's lists, name a bundle.
+    provider_scoped: usize,
+    /// Seeds where a revision blocks a CNAMED query although nothing blocks the name itself: the
+    /// response stage decided it, on the alias its answer goes through.
+    cname_blocked: usize,
+    /// Seeds where one name answers two ways to two clients of one profile: a `$client` or
+    /// `$ctag` rule decided it.
+    client_differs: usize,
+    /// Publications with a bundle in union mode, and the queries the assertion held at them.
+    union_publications: usize,
+    union_held: usize,
+    /// Queries the assertion held at a publication of the transitional runtime.
+    transitional_held: usize,
+}
+
+/// One publication as the gate counts it: what the queries saw, and the state it served under.
+struct SeenAt {
+    seen: Vec<objects::Seen>,
+    unions: usize,
+    transitional: bool,
+}
+
+impl SeenAt {
+    fn of(p: &objects::ObjectPublication) -> Self {
+        Self {
+            seen: p.seen.clone(),
+            unions: p.unions,
+            transitional: p
+                .executed
+                .ran
+                .last()
+                .is_some_and(|b| b.iter().any(|s| s == "transitional")),
+        }
+    }
+}
+
+impl ObjectCoverage {
+    /// The union-mode and transitional-runtime publications the assertion held queries at. The
+    /// degraded variant used to drop every query of a profile listing a split bundle, so neither
+    /// was ever held there (#54, the joint review's item 24).
+    fn note(&mut self, at: &SeenAt, held: &[bool]) {
+        let n = held.iter().filter(|h| **h).count();
+        if at.unions > 0 {
+            self.union_publications += 1;
+            self.union_held += n;
+        }
+        if at.transitional {
+            self.transitional_held += n;
+        }
+    }
 }
 
 /// The object gate's variants.
@@ -7942,6 +7997,19 @@ async fn object_gate(gate: Gate) {
         coverage.failed > 0 && coverage.skipped > 0 && coverage.retried > 0,
         "{coverage:?}"
     );
+    // The cases #54 added: the provider and its verdict set, the response stage's own name, rules
+    // that decide by client, and an object superseded before its attempt started.
+    assert!(
+        coverage.verdict_sets > 0 && coverage.provider_scoped > 0,
+        "{coverage:?}"
+    );
+    assert!(
+        coverage.cname_blocked > 0 && coverage.client_differs > 0,
+        "{coverage:?}"
+    );
+    // A superseded T never runs, so only a seed that doesn't fail can supersede one: under random
+    // headroom every seed fails, for the batched reverts that variant is for.
+    assert!(coverage.superseded > 0 || gate == Gate::Headroom, "{coverage:?}");
     match gate {
         // States published before the swap, and failures after them reverted.
         Gate::StepByStep | Gate::Degraded => {
@@ -7969,6 +8037,13 @@ async fn object_gate(gate: Gate) {
             coverage.degraded > 0 && coverage.transitional > 0 && coverage.untouched > 0,
             "{coverage:?}"
         );
+        // Item 24: the split no longer drops every query of a profile that lists a split bundle,
+        // so union mode and the transitional runtime are held to the assertion here.
+        assert!(
+            coverage.union_publications > 0 && coverage.union_held > 0,
+            "{coverage:?}"
+        );
+        assert!(coverage.transitional_held > 0, "{coverage:?}");
     }
 }
 
@@ -8092,6 +8167,21 @@ fn publish_heads(
         .collect()
 }
 
+/// Collects one publication of an attempt: what its queries saw, the state it served under, and
+/// the attempt's record as the publication went out.
+fn collect<'a>(
+    cov: &'a mut ObjectCoverage,
+    seen: &'a mut Vec<SeenAt>,
+    xs: &'a mut Vec<Executed>,
+) -> impl FnMut(&objects::ObjectPublication) + 'a {
+    move |p| {
+        cov.intermediate += 1;
+        cov.layered += usize::from(p.layered > 0);
+        seen.push(SeenAt::of(p));
+        xs.push(p.executed.clone());
+    }
+}
+
 /// The publications up to `id`'s config swap, each given to `each`; the swap's own comes back.
 async fn until_object(
     recv: &mut tokio::sync::mpsc::UnboundedReceiver<objects::ObjectPublication>,
@@ -8111,6 +8201,28 @@ async fn until_object(
     .ok()
 }
 
+/// The verdict set of `rev`'s provider, published at `core`: the config's `verdict_sets` (empty
+/// when the revision runs no provider).
+fn publish_sets(
+    core: &MockCore,
+    rev: &objects::ObjectRevision,
+) -> std::collections::BTreeMap<String, String> {
+    let Some(p) = rev.provider.as_ref() else {
+        return std::collections::BTreeMap::new();
+    };
+    let (head, store) = p.verdict_set();
+    let id = publish_set(core, &head, &store);
+    std::collections::BTreeMap::from([(objects::PROVIDER.to_owned(), id)])
+}
+
+/// The gate's tuning: the scripted lookup module the revisions' provider runs, so its unit is
+/// available and its verdict set decides the names it holds.
+fn object_tuning(d: &Dirs) -> Tuning {
+    let mut t = tuning(d, true);
+    t.lookup_registry = Some(scripted().1);
+    t
+}
+
 /// What an edge started fresh on `rev` answers, and the bundle memory it holds.
 async fn object_reference(
     up: &FakeUpstream,
@@ -8120,10 +8232,11 @@ async fn object_reference(
 ) -> (Vec<objects::Seen>, u64) {
     let core = MockCore::start().await;
     let ids = publish_heads(&core, heads);
-    let id = core.set_config(&rev.config(up, &ids));
+    let sets = publish_sets(&core, rev);
+    let id = core.set_config(&rev.config(up, &ids, &sets));
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let r = start(&d, tuning(&d, true)).await;
+    let r = start(&d, object_tuning(&d)).await;
     wait_live(&r, &id).await;
     let seen = objects::evaluate(&r.edge, queries).await;
     let resident = r.edge.bundles.accounted(&r.edge).0 as u64;
@@ -8302,9 +8415,21 @@ async fn check_object_transition(
         };
         let (mut o, mut n) = (old.clone(), new.clone());
         for r in [&mut o, &mut n] {
-            if let Some((allow, block)) = r.profiles.get_mut("kids") {
-                allow.retain(whole);
-                block.retain(whole);
+            if let Some(s) = r.profiles.get_mut("kids") {
+                s.allow.retain(whole);
+                s.block.retain(whole);
+                // Its lookup attachment too: a split scope bundle decides whether the provider
+                // runs for a name (#153 §3.3).
+                if let Some((include, exclude)) = s.attach.as_mut() {
+                    include.retain(whole);
+                    exclude.retain(whole);
+                }
+            }
+            // The provider's own scope is a global field: a split bundle there would decide
+            // whether the provider runs for `kids`' names too.
+            if let Some(p) = r.provider.as_mut() {
+                p.include.retain(whole);
+                p.exclude.retain(whole);
             }
             r.clients[0] = Some("kids".to_owned());
         }
@@ -8320,7 +8445,12 @@ async fn check_object_transition(
         let _ = skip_rng.below(2);
     }
     let skip = fail && seed.is_multiple_of(if headroom { 2 } else { 4 });
-    let t2 = skip.then(|| {
+    // A third of the seeds that don't fail supersede T before its attempt starts (#54): core
+    // offers T and then T2 while the mock holds the edge's config fetch, so the edge fetches
+    // once, sees T2 alone and never begins T. T2 is drawn as a skip's is, from the same stream
+    // (a failing seed consumes none of it).
+    let supersede = !fail && seed.is_multiple_of(3);
+    let t2 = (skip || supersede).then(|| {
         let mut t2 = ObjectRevision::random(&mut skip_rng, Some(&new));
         while t2 == new || t2 == old {
             t2 = ObjectRevision::random(&mut skip_rng, Some(&new));
@@ -8347,7 +8477,8 @@ async fn check_object_transition(
     cov.clients_changed += usize::from(old.clients != new.clients);
 
     let queries = Arc::new(objects::corpus());
-    let up = FakeUpstream::plain(ok_upstream()).await;
+    // A CNAMED name's answer goes through its alias, so the response stage has a name of its own.
+    let up = FakeUpstream::plain(objects::upstream()).await;
     let upstream = Seen::Answer(vec!["93.184.216.34".parse().unwrap()]);
     let old_heads = object_heads(&old, None);
     let new_heads = object_heads(&new, Some((&old, &old_heads)));
@@ -8365,10 +8496,14 @@ async fn check_object_transition(
     let core = MockCore::start().await;
     let old_ids = publish_heads(&core, &old_heads);
     let new_ids = publish_heads(&core, &new_heads);
-    let old_cfg = old.config(&up, &old_ids);
-    let mut new_cfg = new.config(&up, &new_ids);
+    let old_cfg = old.config(&up, &old_ids, &publish_sets(&core, &old));
+    let mut new_cfg = new.config(&up, &new_ids, &publish_sets(&core, &new));
+    // T's own config: a seed that supersedes T offers this one and then T2's, and the match
+    // below leaves `new_cfg` holding T2's.
+    let t_cfg = new_cfg.clone();
     let mut t2 = t2.map(|(rev, heads, reference, resident)| {
-        let cfg = rev.config(&up, &publish_heads(&core, &heads));
+        let ids = publish_heads(&core, &heads);
+        let cfg = rev.config(&up, &ids, &publish_sets(&core, &rev));
         (rev, reference, resident, cfg)
     });
     // The way back: O again, under its own budget with random headroom.
@@ -8377,7 +8512,7 @@ async fn check_object_transition(
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
     let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
-    let mut t = tuning(&d, true);
+    let mut t = object_tuning(&d);
     // The batches as planned, or each step its own.
     t.bundles.step_by_step = step_by_step;
     // Every staged group split, as when it doesn't fit (§3.9).
@@ -8439,6 +8574,18 @@ async fn check_object_transition(
     if ref_old != ref_new {
         cov.differs += 1;
     }
+    // What this seed's revisions exercise beyond their bundles: the provider and its verdict set,
+    // the response stage's own name, and rules that decide by client (#54).
+    cov.verdict_sets += usize::from(old.provider.is_some() || new.provider.is_some());
+    cov.provider_scoped += usize::from(old.scoped() || new.scoped());
+    cov.cname_blocked += usize::from(
+        objects::cname_stage_block(&old, &ref_old, &queries)
+            || objects::cname_stage_block(&new, &ref_new, &queries),
+    );
+    cov.client_differs += usize::from(
+        objects::client_differs(&old, &ref_old, &queries)
+            || objects::client_differs(&new, &ref_new, &queries),
+    );
     let revisions: [&[Seen]; 2] = [&ref_old, &ref_new];
 
     let mut t_failed = false;
@@ -8539,6 +8686,7 @@ async fn check_object_transition(
                     } else {
                         "forward, failing"
                     };
+                    cov.note(&SeenAt::of(p), &held);
                     v.intermediate(&phase(what), &queries, &revisions, &p.seen, &upstream, &held);
                 }
                 let chain: Vec<&objects::ObjectPublication> = attempt.iter().chain(back).collect();
@@ -8558,29 +8706,73 @@ async fn check_object_transition(
         }
     }
 
-    // Core skipped T, which never went live: T2 is the target from here on, the way there and
-    // back held to O's and T2's answers.
+    // Core skipped T, which never went live, or superseded it before its attempt started: T2 is
+    // the target from here on, the way there and back held to O's and T2's answers.
     let (new, ref_new, new_cfg, (to, from)) = match t2 {
         Some((rev, reference, _, cfg)) if t_failed => {
             cov.skipped += 1;
             (rev, reference, cfg, (" to T2", " from T2"))
         }
+        Some((rev, reference, _, cfg)) if supersede => (rev, reference, cfg, (" to T2", " from T2")),
         _ => {
             cov.retried += usize::from(t_failed);
             (new, ref_new, new_cfg, ("", ""))
         }
     };
     let revisions: [&[Seen]; 2] = [&ref_old, &ref_new];
-    let mut seen = Vec::new();
+    let mut seen: Vec<SeenAt> = Vec::new();
     let mut xs = Vec::new();
     let mut refused = 0;
-    let fwd = offer_until_live(&core, &r, &mut recv, new_cfg, headroom, &mut refused, |p| {
-        cov.intermediate += 1;
-        cov.layered += usize::from(p.layered > 0);
-        seen.push(p.seen.clone());
-        xs.push(p.executed.clone());
-    })
-    .await;
+    let fwd = if supersede {
+        // T offered and superseded while the mock holds the edge's config fetch (the hold point
+        // record 0004 asks for): the fetch is answered with T2, which core set while it was
+        // held, so the edge fetches once and never sees T. The edge has one config fetch in
+        // flight at a time, and the hold is shut before T is offered, so no answer can carry T.
+        let mut steps = core.step_config_fetches();
+        let t_id = core.set_config(&t_cfg);
+        core.changed(&t_id);
+        let held_fetch = tokio::time::timeout(T, steps.recv()).await.ok().flatten();
+        let t2_id = core.set_config(&new_cfg);
+        core.resume_config_fetches();
+        match held_fetch {
+            Some((_, permit)) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the mock's held fetch may already have gone"
+                )]
+                let _ = permit.send(());
+            }
+            None => v.0.push(phase("supersede: the edge never fetched a config")),
+        }
+        core.changed(&t2_id);
+        let out = until_object(&mut recv, &t2_id, collect(cov, &mut seen, &mut xs)).await;
+        // Events ship in order, so once T2's start is at core, T's would be there too had the
+        // edge ever begun T.
+        let started = |id: &str| {
+            events(&core, "activation_started")
+                .iter()
+                .any(|e| e["target_object"] == id)
+        };
+        if !wait_until(T, || started(&t2_id)).await {
+            v.0.push(phase("supersede: T2's activation never started"));
+        } else if started(&t_id) {
+            v.0.push(phase("supersede: the edge began T all the same"));
+        } else {
+            cov.superseded += 1;
+        }
+        out
+    } else {
+        offer_until_live(
+            &core,
+            &r,
+            &mut recv,
+            new_cfg,
+            headroom,
+            &mut refused,
+            collect(cov, &mut seen, &mut xs),
+        )
+        .await
+    };
     let forward = phase(&format!("forward{to}"));
     // The attempt's record as its swap saw it.
     let x = fwd
@@ -8590,7 +8782,8 @@ async fn check_object_transition(
     records(&forward, &xs.iter().collect::<Vec<_>>(), v);
     let held = held_queries(&x, &old, &new, &queries, cov);
     for s in &seen {
-        v.intermediate(&forward, &queries, &revisions, s, &upstream, &held);
+        cov.note(s, &held);
+        v.intermediate(&forward, &queries, &revisions, &s.seen, &upstream, &held);
     }
     match fwd {
         Some(p) => v.complete(&forward, &queries, &ref_new, &p.seen),
@@ -8598,14 +8791,17 @@ async fn check_object_transition(
     }
 
     let back_revisions: [&[Seen]; 2] = [&ref_new, &ref_old];
-    let mut seen = Vec::new();
+    let mut seen: Vec<SeenAt> = Vec::new();
     let mut xs = Vec::new();
-    let back = offer_until_live(&core, &r, &mut recv, back_cfg, headroom, &mut refused, |p| {
-        cov.intermediate += 1;
-        cov.layered += usize::from(p.layered > 0);
-        seen.push(p.seen.clone());
-        xs.push(p.executed.clone());
-    })
+    let back = offer_until_live(
+        &core,
+        &r,
+        &mut recv,
+        back_cfg,
+        headroom,
+        &mut refused,
+        collect(cov, &mut seen, &mut xs),
+    )
     .await;
     cov.refused += refused;
     let back_phase = phase(&format!("back{from}"));
@@ -8616,7 +8812,8 @@ async fn check_object_transition(
     records(&back_phase, &xs.iter().collect::<Vec<_>>(), v);
     let held = held_queries(&x, &new, &old, &queries, cov);
     for s in &seen {
-        v.intermediate(&back_phase, &queries, &back_revisions, s, &upstream, &held);
+        cov.note(s, &held);
+        v.intermediate(&back_phase, &queries, &back_revisions, &s.seen, &upstream, &held);
     }
     match back {
         Some(p) => v.complete(&back_phase, &queries, &ref_old, &p.seen),
