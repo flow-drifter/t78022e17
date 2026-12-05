@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Standalone ARM64 gateway runner for #29 / Plan 153 §7 measurements.
-# Expects cross-compiled aarch64 binaries and verified feeds already staged in <work_dir>, and
-# PLAN153_EDGE_SHA256_VERIFIED: the SHA-256 of the production picket-edge as the build host
-# verified it free of testkit (run_campaign.sh's checks). A staged binary that doesn't match is
-# refused, so the run never labels or executes an unverified one.
+# Expects cross-compiled aarch64 binaries and verified feeds already staged in <work_dir>, and the
+# SHA-256 of each binary as the build host produced it: PLAN153_EDGE_SHA256_VERIFIED for the
+# production picket-edge it verified free of testkit (run_campaign.sh's checks), and
+# PLAN153_BUNDLE_MEASURE_SHA256 and PLAN153_EDGE_LIVE_SHA256 for the two harnesses. Each is copied
+# into the run's own scratch, checked there and run from there; a copy that doesn't match is
+# refused, so the run never executes, or labels, bytes the build host didn't produce.
 #
 # Not yet fit to settle item 3: it predates run_campaign.sh's fixes. It skips the companion variants
 # and the in-process checks (heap_verify, revert_verify), names its outputs apart from what
@@ -12,6 +14,10 @@
 set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
+# One run at a time in a work directory: its cargo targets, feeds and their temporary files are
+# shared by whatever runs there, so a second run waits for none of it and fails at once.
+exec 9>"$work_dir/.plan153.lock"
+flock -n 9 || { echo "ERROR: another run holds $work_dir" >&2; exit 1; }
 # A run's results stand alone, apart from every other run's, the hosted campaign's included
 # (summarise.py reads only directories holding a machine.txt): the output directory must not
 # exist yet, and the run claims it with a plain mkdir, which only one run can win.
@@ -30,17 +36,23 @@ export PLAN153_SSD_DIR="$scratch/edge_ssd"
 export PLAN153_REPEATS="${PLAN153_REPEATS:-3}"
 export PLAN153_SKIP_COMPANIONS=1
 
-verified=${PLAN153_EDGE_SHA256_VERIFIED:?the SHA-256 of the picket-edge the build host verified}
-# The run's own copy is the one checked and the one launched: the staged file can change after
-# the check, this one can't.
+# Copies `name` from staging into the run's scratch and checks it against `digest`: the copy is
+# the one run, since the staged file can change after the check and this one can't.
+private_copy() {
+  local name=$1 digest=$2 got
+  cp "$work_dir/bin/$name" "$scratch/$name"
+  chmod 700 "$scratch/$name"
+  got=$(sha256sum "$scratch/$name" | awk '{print $1}')
+  if [[ $got != "$digest" ]]; then
+    echo "ERROR: the staged $name ($got) isn't the build host's ($digest)" >&2
+    exit 1
+  fi
+}
+private_copy picket-edge-prod "${PLAN153_EDGE_SHA256_VERIFIED:?the SHA-256 of the picket-edge the build host verified}"
+private_copy plan153_bundle_measure "${PLAN153_BUNDLE_MEASURE_SHA256:?the SHA-256 of plan153_bundle_measure}"
+private_copy plan153_edge_live "${PLAN153_EDGE_LIVE_SHA256:?the SHA-256 of plan153_edge_live}"
 export PLAN153_EDGE_BIN="$scratch/picket-edge-prod"
-cp "$work_dir/bin/picket-edge-prod" "$PLAN153_EDGE_BIN"
-chmod 700 "$PLAN153_EDGE_BIN"
-EDGE_PROD_SHA256=$(sha256sum "$PLAN153_EDGE_BIN" | awk '{print $1}')
-if [[ $EDGE_PROD_SHA256 != "$verified" ]]; then
-  echo "ERROR: the staged picket-edge ($EDGE_PROD_SHA256) isn't the verified build ($verified)" >&2
-  exit 1
-fi
+EDGE_PROD_SHA256=$PLAN153_EDGE_SHA256_VERIFIED
 # A second check on that copy where the gateway has nm (see run_campaign.sh).
 if command -v nm >/dev/null; then
   nm -C "$PLAN153_EDGE_BIN" > "$scratch/edge.syms"
@@ -85,7 +97,7 @@ nvme_logical_bs=$(cat "/sys/block/$block_dev/queue/logical_block_size" 2>/dev/nu
 } | tee "$out_dir/machine_arm.txt"
 
 echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
-"$work_dir/bin/plan153_bundle_measure" arm-cold-probe \
+"$scratch/plan153_bundle_measure" arm-cold-probe \
   "$work_dir/feeds/keys_scale1.txt" \
   "$work_dir/feeds/keys_old.txt" \
   "$scratch/probe_ssd" \
@@ -94,7 +106,7 @@ echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
 rm -rf "$scratch/probe_ssd"
 
 echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
-"$work_dir/bin/plan153_bundle_measure" compaction-ssd \
+"$scratch/plan153_bundle_measure" compaction-ssd \
   "$work_dir/hagezi_nov_history.json" \
   "$work_dir/feeds" \
   "$scratch/compaction_ssd" \
@@ -104,10 +116,10 @@ echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
 rm -rf "$scratch/compaction_ssd"
 
 echo "=== [ARM] Step 3: Item 4 & 5 ARM cross-checks (IP deltas & rich rules) ==="
-"$work_dir/bin/plan153_bundle_measure" ip-deltas \
+"$scratch/plan153_bundle_measure" ip-deltas \
   "$work_dir/feeds/ip" --rounds 15 \
   > "$out_dir/arm_ip_deltas.json"
-"$work_dir/bin/plan153_bundle_measure" rich-rules \
+"$scratch/plan153_bundle_measure" rich-rules \
   "$work_dir/feeds/adguard_filter.txt" \
   "$PLAN153_PSL" \
   "$work_dir/feeds/old.txt" \
@@ -115,19 +127,19 @@ echo "=== [ARM] Step 3: Item 4 & 5 ARM cross-checks (IP deltas & rich rules) ===
   > "$out_dir/arm_rich_and_overrides.json"
 
 echo "=== [ARM] Step 4: Item 5b ARM rich activation CPU ==="
-"$work_dir/bin/plan153_edge_live" rich_activation_cpu --exact --nocapture --test-threads=1 \
+"$scratch/plan153_edge_live" rich_activation_cpu --exact --nocapture --test-threads=1 \
   | tee "$out_dir/arm_rich_activation_cpu.log"
 
 echo "=== [ARM] Step 5: Item 6 ARM/NVMe overrides, batches, and revert time ==="
-"$work_dir/bin/plan153_edge_live" overrides_batches_and_revert --exact --nocapture --test-threads=1 \
+"$scratch/plan153_edge_live" overrides_batches_and_revert --exact --nocapture --test-threads=1 \
   | tee "$out_dir/arm_overrides_revert.log"
 
 echo "=== [ARM] Step 6: Item 1 ARM/NVMe live update window ==="
-"$work_dir/bin/plan153_edge_live" live_window --exact --nocapture --test-threads=1 \
+"$scratch/plan153_edge_live" live_window --exact --nocapture --test-threads=1 \
   | tee "$out_dir/arm_live_window.log"
 
 echo "=== [ARM] Step 7: Item 7 ARM/NVMe status.activations counts ==="
-"$work_dir/bin/plan153_edge_live" activations_counts_campaign --exact --nocapture --test-threads=1 \
+"$scratch/plan153_edge_live" activations_counts_campaign --exact --nocapture --test-threads=1 \
   | tee "$out_dir/arm_activations_counts.log"
 
 echo "=== ARM campaign complete! ==="

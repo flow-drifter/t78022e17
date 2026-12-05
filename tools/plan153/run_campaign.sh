@@ -12,6 +12,10 @@ mkdir -p "$(dirname "$out_arg")"
 mkdir "$out_arg" || { echo "ERROR: $out_arg exists; give each run a directory of its own" >&2; exit 1; }
 out_dir=$(cd "$out_arg" && pwd)
 work_dir=$(mkdir -p "${2:?scratch directory}" && cd "$2" && pwd)
+# One run at a time in a work directory: its cargo targets, feeds and their temporary files are
+# shared by whatever runs there, so a second run waits for none of it and fails at once.
+exec 9>"$work_dir/.plan153.lock"
+flock -n 9 || { echo "ERROR: another run holds $work_dir" >&2; exit 1; }
 repo=$(git rev-parse --show-toplevel)
 scripts="$repo/tools/plan153"
 
