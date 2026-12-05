@@ -8826,6 +8826,10 @@ async fn the_fast_path_executes_what_the_preflight_approved() {
     assert_eq!(x.outcome, "at once", "{x:#?}");
     assert_eq!(x.approved.len(), 1, "one batch: {x:#?}");
     assert_ran_as_approved(&x, "at once");
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.by_mode.get("one_batch"), Some(&2), "{counts:?}");
+    assert_eq!(counts.by_mode.get("several"), None, "{counts:?}");
+    assert_eq!(counts.by_mode.get("staged"), None, "{counts:?}");
     case.r.shutdown().await;
 
     let case = PlanCase::start(&[("b", &o)], &cfg, step_by_step).await;
@@ -8833,6 +8837,9 @@ async fn the_fast_path_executes_what_the_preflight_approved() {
     assert_eq!(x.modes.get("b").map(String::as_str), Some("FastPath"), "{x:#?}");
     assert!(x.approved.len() > 3, "a batch per step: {x:#?}");
     assert_ran_as_approved(&x, "fast path");
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.by_mode.get("several"), Some(&2), "{counts:?}");
+    assert_eq!(counts.by_mode.get("staged"), None, "{counts:?}");
     case.r.shutdown().await;
 }
 
@@ -8875,6 +8882,9 @@ async fn a_layered_head_step_executes_what_the_preflight_approved() {
         Some(&(o_id.clone(), vec![o_id, t_id])),
         "phase 1 attaches both files while O's head serves: {seen:#?}"
     );
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.by_mode.get("several"), Some(&2), "{counts:?}");
+    assert_eq!(counts.by_mode.get("staged"), None, "{counts:?}");
     case.r.shutdown().await;
 }
 
@@ -8943,6 +8953,9 @@ async fn a_staged_bundle_executes_what_the_preflight_approved() {
         "the staged step goes out last, with the config: {x:#?}"
     );
     assert_ran_as_approved(&x, "staged");
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.by_mode.get("several"), Some(&1), "{counts:?}");
+    assert_eq!(counts.by_mode.get("staged"), Some(&1), "{counts:?}");
     case.r.shutdown().await;
 }
 

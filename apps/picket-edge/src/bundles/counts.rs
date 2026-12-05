@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::plan::object::{ObjectPlan, Outcome, Phase};
+use super::plan::object::{ObjectPlan, Outcome};
 use super::plan::taint::Taint;
 
 /// The activations' counts (`status.activations`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
     /// Attempts by how their plan runs: `one_batch` (everything at once), `several` (batches
-    /// before the config swap), `staged` (batches, and a staged group built for the swap),
-    /// `degraded` (§3.9) or `refused`. An attempt whose plan waits isn't counted.
+    /// before the config swap, with no staged bundle or verdict-directory build), `staged`
+    /// (batches, and a staged group or verdict directory built for the swap), `degraded` (§3.9)
+    /// or `refused`. An attempt whose plan waits isn't counted.
     pub by_mode: BTreeMap<&'static str, u64>,
     /// Completed activations by the publications they made: `1`, `2`, `3-4`, `5-8`, `9-16`,
     /// `17+`.
@@ -52,7 +53,7 @@ impl Counts {
             Outcome::Refused(_) => "refused",
             Outcome::Degraded(_) => "degraded",
             Outcome::Normal if plan.all_at_once => "one_batch",
-            Outcome::Normal if plan.steps.iter().any(|s| s.phase == Phase::Staged) => "staged",
+            Outcome::Normal if plan.has_staged_work() => "staged",
             Outcome::Normal => "several",
         };
         bump(self.by_mode.entry(mode).or_default());
@@ -158,5 +159,120 @@ mod tests {
         c.reverted_for(Duration::from_millis(1500));
         c.reverted_for(Duration::from_millis(500));
         assert_eq!(c.reverts.reverting_ms, 2000);
+    }
+
+    #[test]
+    fn planned_distinguishes_several_from_staged() {
+        use super::super::plan::object::{
+            At, Degraded, DegradedReason, Mode, ObjectStep, Phase, Refusal, Undo,
+        };
+        use super::super::plan::taint::{StageReason, Tainted};
+
+        let commit_step = |builds: u64, frees: u64| ObjectStep {
+            phase: Phase::Staged,
+            bundle: None,
+            kind: None,
+            builds,
+            scratch: 0,
+            margin: 0,
+            frees,
+            retains: 0,
+            undo: Undo::default(),
+            replaced: Vec::new(),
+            built: Vec::new(),
+            attaches: Vec::new(),
+            drops: Vec::new(),
+        };
+        let base_plan = |outcome: Outcome, all_at_once: bool| ObjectPlan {
+            modes: BTreeMap::new(),
+            tainted: Tainted::default(),
+            steps: vec![commit_step(0, 4096)],
+            batches: Vec::new(),
+            outcome,
+            start: 0,
+            budget: 0,
+            reserve: 0,
+            steady: 0,
+            overlays: 0,
+            overlay_budget: 0,
+            detach: Vec::new(),
+            staged_sets: false,
+            all_at_once,
+            step_by_step: false,
+        };
+
+        let mut c = Counts::default();
+
+        // Waiting plans are not counted.
+        c.planned(&base_plan(
+            Outcome::Wait {
+                reason: "readers".into(),
+                at: At::Config,
+            },
+            false,
+        ));
+        assert!(c.by_mode.is_empty());
+
+        // Multi-batch activation whose Phase::Staged step only drops layers/dropped parts -> several.
+        let mut several = base_plan(Outcome::Normal, false);
+        several.modes.insert("b".into(), Mode::FastPath);
+        c.planned(&several);
+
+        // One-batch activation -> one_batch, even when a staged bundle is present.
+        let mut one_batch = base_plan(Outcome::Normal, true);
+        one_batch
+            .modes
+            .insert("s".into(), Mode::Staged(vec![StageReason::NotLoaded]));
+        c.planned(&one_batch);
+
+        // Multi-batch with a Mode::Staged bundle (even with 0 built bytes) -> staged.
+        let mut staged_bundle = base_plan(Outcome::Normal, false);
+        staged_bundle
+            .modes
+            .insert("s".into(), Mode::Staged(vec![StageReason::NotLoaded]));
+        c.planned(&staged_bundle);
+
+        // Multi-batch with a non-empty verdict directory built at phase 3 -> staged.
+        let mut staged_verdict = base_plan(Outcome::Normal, false);
+        staged_verdict.modes.insert("b".into(), Mode::FastPath);
+        staged_verdict.staged_sets = true;
+        staged_verdict.steps = vec![commit_step(1024, 512)];
+        c.planned(&staged_verdict);
+
+        // Multi-batch installing an empty (0-byte) verdict directory at phase 3 -> staged.
+        let mut staged_empty_verdict = base_plan(Outcome::Normal, false);
+        staged_empty_verdict.modes.insert("b".into(), Mode::FastPath);
+        staged_empty_verdict.staged_sets = true;
+        staged_empty_verdict.steps = vec![commit_step(0, 512)];
+        c.planned(&staged_empty_verdict);
+
+        // Degraded and refused plans keep their own modes.
+        c.planned(&base_plan(
+            Outcome::Degraded(Degraded {
+                reason: DegradedReason::Headroom,
+                split: Vec::new(),
+                taint: BTreeMap::new(),
+                dropped: Vec::new(),
+                peak: 0,
+                headroom: 0,
+            }),
+            false,
+        ));
+        c.planned(&base_plan(
+            Outcome::Refused(Refusal {
+                step: None,
+                peak: 0,
+                budget: 0,
+                reason: "over".into(),
+                at: At::Config,
+            }),
+            false,
+        ));
+
+        assert_eq!(c.by_mode.get("one_batch"), Some(&1));
+        assert_eq!(c.by_mode.get("several"), Some(&1));
+        assert_eq!(c.by_mode.get("staged"), Some(&3));
+        assert_eq!(c.by_mode.get("degraded"), Some(&1));
+        assert_eq!(c.by_mode.get("refused"), Some(&1));
     }
 }
