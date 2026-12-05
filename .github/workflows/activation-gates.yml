@@ -41,20 +41,21 @@ jobs:
           command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
           rustup show active-toolchain || rustup toolchain install --no-self-update
 
-      - name: Cargo downloads cache
+      # The test build `ci.yml` saves under this key, `target/ci` included, so the run below
+      # reuses it instead of compiling the workspace again. This job only reads it.
+      - name: Cargo cache (dependencies and their build output)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust
-          cache-targets: false
-          cache-bin: false
-          cache-on-failure: true
           save-if: false
 
       - name: Install cargo-nextest (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-nextest
 
+      # The same cargo profile the cached build used: the gates are the edge's own logic, so one
+      # architecture is enough here, and every pull request runs them at 8 seeds on arm64.
       - name: Run the gates at their long seed counts
-        run: scripts/activation-gates-live.sh
+        run: scripts/activation-gates-live.sh --cargo-profile ci
 
       - name: Open or update the gate issue
         if: failure() && github.event_name == 'schedule'

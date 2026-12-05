@@ -7851,56 +7851,70 @@ struct ObjectCoverage {
     /// Objects core superseded before the edge began them: it fetched once and saw T2 alone, so
     /// it never saw T (#54, the skipped object's second form).
     superseded: usize,
-    /// Seeds whose revisions run a lookup provider with a verdict set of its own.
+    /// Revisions the gate served that run a lookup provider with a verdict set of its own.
     verdict_sets: usize,
-    /// Seeds where a provider's own scope, or an attachment's lists, name a bundle.
+    /// Those whose provider scope, or an attachment's lists, name a bundle.
     provider_scoped: usize,
-    /// Seeds where a revision blocks a CNAMED query although nothing blocks the name itself: the
-    /// response stage decided it, on the alias its answer goes through.
+    /// Those where the verdict set blocked a query the profile's ladder writes no rule for: the
+    /// lookup decided it at step 4, so the set was read and not shadowed.
+    verdict_blocked: usize,
+    /// Those blocking a CNAMED query although no bundle of the profile's ladder writes a rule for
+    /// the queried name: the response stage decided it, on the alias the answer goes through.
     cname_blocked: usize,
-    /// Seeds where one name answers two ways to two clients of one profile: a `$client` or
-    /// `$ctag` rule decided it.
-    client_differs: usize,
-    /// Publications with a bundle in union mode, and the queries the assertion held at them.
+    /// Those where one name answers two ways to two clients of one profile that differ only in
+    /// which one `$client=laptop` names, and those where they differ only in the `kids` tag: with
+    /// the same profile and bundles, only a `$client` or a `$ctag` rule can do that.
+    client_named: usize,
+    client_tagged: usize,
+    /// Publications with a bundle in union mode.
     union_publications: usize,
-    union_held: usize,
+    /// The queries a split bundle in union mode decides at those publications: what holding union
+    /// mode to the assertion would hold (#86).
+    union_decided: usize,
     /// Queries the assertion held at a publication of the transitional runtime.
     transitional_held: usize,
 }
 
-/// One publication as the gate counts it: what the queries saw, and the state it served under.
-struct SeenAt {
-    seen: Vec<objects::Seen>,
-    unions: usize,
-    transitional: bool,
-}
-
-impl SeenAt {
-    fn of(p: &objects::ObjectPublication) -> Self {
-        Self {
-            seen: p.seen.clone(),
-            unions: p.unions,
-            transitional: p
-                .executed
-                .ran
-                .last()
-                .is_some_and(|b| b.iter().any(|s| s == "transitional")),
-        }
-    }
+/// True when `p` served a profile's allow list as the transitional runtime left it: old ∪ new,
+/// not O's own (#153 §3.9). The phase that publishes those lists is followed by the tier
+/// publications that still serve them, so a record's own step names answer only for the first.
+fn served_transitional(p: &objects::ObjectPublication, o: &objects::ObjectPublication, held: &Held) -> bool {
+    held.degraded && p.allow != o.allow
 }
 
 impl ObjectCoverage {
-    /// The union-mode and transitional-runtime publications the assertion held queries at. The
-    /// degraded variant used to drop every query of a profile listing a split bundle, so neither
-    /// was ever held there (#54, the joint review's item 24).
-    fn note(&mut self, at: &SeenAt, held: &[bool]) {
-        let n = held.iter().filter(|h| **h).count();
-        if at.unions > 0 {
+    /// What one revision the gate served exercises beyond its bundles: the provider and its
+    /// verdict set, the response stage's own name, and rules that decide by client (#54).
+    /// `reference` is what an edge started fresh on it answered.
+    fn revision(
+        &mut self,
+        rev: &objects::ObjectRevision,
+        reference: &[objects::Seen],
+        queries: &[objects::ObjectQuery],
+    ) {
+        // A provider no profile attaches is stripped from the config before a plan is made, so
+        // only an attached one counts.
+        self.verdict_sets += usize::from(rev.attaches());
+        self.provider_scoped += usize::from(rev.attaches() && rev.scoped());
+        self.cname_blocked += usize::from(objects::cname_stage_block(rev, reference, queries));
+        self.verdict_blocked += usize::from(objects::verdict_set_blocked(rev, reference, queries));
+        let (by_name, by_tag) = objects::client_differs(rev, reference, queries);
+        self.client_named += usize::from(by_name);
+        self.client_tagged += usize::from(by_tag);
+    }
+
+    /// A publication the assertion held queries at. `union_decided` counts the queries a split
+    /// bundle in union mode decides at a publication of one: the queries that would hold union
+    /// mode itself, which the gate drops for now (#86). `transitional_held` counts what a
+    /// publication serving the transitional allow lists held, which shows the assertion reached
+    /// those publications, not that the lists are what keeps those queries unblocked.
+    fn note(&mut self, p: &objects::ObjectPublication, held: &Held, transitional: bool) {
+        if p.unions > 0 {
             self.union_publications += 1;
-            self.union_held += n;
+            self.union_decided += held.unions.iter().filter(|u| **u).count();
         }
-        if at.transitional {
-            self.transitional_held += n;
+        if transitional {
+            self.transitional_held += held.all.iter().filter(|h| **h).count();
         }
     }
 }
@@ -7946,10 +7960,11 @@ async fn object_transitions_step_by_step_never_block_what_every_revision_allows(
 
 /// The object gate through degraded transitions (#153 §3.9): every staged group split part by
 /// part (`split_staged`), each step its own batch. The split can block a name both revisions
-/// allow (accepted, alerted), so the intermediate assertion holds the queries it leaves alone,
-/// those served under both revisions by profiles holding no split bundle
-/// ([`objects::untouched`]; half the seeds keep one profile so), through the layers, unions and
-/// transitional runtime of the bundles around them. The swap equals T's reference, and a failed
+/// allow (accepted, alerted), so the intermediate assertion holds the queries it leaves alone:
+/// those no split bundle can decide, because no profile serving them reads it or it writes no
+/// rule bearing on the name ([`objects::untouched`]; half the seeds keep one profile's lists out
+/// of the split entirely), through the layers, unions and transitional runtime of the bundles
+/// around them. The swap equals T's reference, and a failed
 /// attempt's revert ends on O exactly: its versions, its answers and each profile's allow list
 /// (the transitional runtime undone).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8003,10 +8018,16 @@ async fn object_gate(gate: Gate) {
         coverage.verdict_sets > 0 && coverage.provider_scoped > 0,
         "{coverage:?}"
     );
-    assert!(
-        coverage.cname_blocked > 0 && coverage.client_differs > 0,
-        "{coverage:?}"
-    );
+    assert!(coverage.verdict_blocked > 0, "{coverage:?}");
+    assert!(coverage.cname_blocked > 0, "{coverage:?}");
+    if gate == Gate::Headroom {
+        assert!(coverage.client_named + coverage.client_tagged > 0, "{coverage:?}");
+    } else {
+        assert!(
+            coverage.client_named > 0 && coverage.client_tagged > 0,
+            "{coverage:?}"
+        );
+    }
     // A superseded T never runs, so only a seed that doesn't fail can supersede one: under random
     // headroom every seed fails, for the batched reverts that variant is for.
     assert!(coverage.superseded > 0 || gate == Gate::Headroom, "{coverage:?}");
@@ -8037,10 +8058,11 @@ async fn object_gate(gate: Gate) {
             coverage.degraded > 0 && coverage.transitional > 0 && coverage.untouched > 0,
             "{coverage:?}"
         );
-        // Item 24: the split no longer drops every query of a profile that lists a split bundle,
-        // so union mode and the transitional runtime are held to the assertion here.
+        // The split no longer drops every query of a profile that lists one, so the assertion
+        // reaches the publications of a union and of the transitional runtime. What it would take
+        // to hold those mechanisms themselves is #86 and 0180's "still not in the gate".
         assert!(
-            coverage.union_publications > 0 && coverage.union_held > 0,
+            coverage.union_publications > 0 && coverage.union_decided > 0,
             "{coverage:?}"
         );
         assert!(coverage.transitional_held > 0, "{coverage:?}");
@@ -8049,25 +8071,43 @@ async fn object_gate(gate: Gate) {
 
 /// The queries the gate's intermediate assertion holds for the attempt `x` recorded: all of
 /// them, or, in a degraded transition, those its split leaves alone ([`objects::untouched`]).
+/// `Held.unions` marks those a split bundle in union mode decides, the ones that hold union mode
+/// itself to the assertion.
+struct Held {
+    all: Vec<bool>,
+    unions: Vec<bool>,
+    /// The attempt ran as a degraded transition, so a publication whose allow lists differ from
+    /// O's is serving the transitional runtime's and not just a changed config's.
+    degraded: bool,
+}
+
 fn held_queries(
     x: &Executed,
     old: &objects::ObjectRevision,
     new: &objects::ObjectRevision,
     queries: &[objects::ObjectQuery],
     cov: &mut ObjectCoverage,
-) -> Vec<bool> {
+) -> Held {
     cov.at_once += usize::from(x.outcome == "at once");
     let several = x.approved.len() > 1;
     if !x.outcome.starts_with("degraded") {
         cov.several += usize::from(several);
-        return vec![true; queries.len()];
+        return Held {
+            all: vec![true; queries.len()],
+            unions: vec![false; queries.len()],
+            degraded: false,
+        };
     }
     cov.several_degraded += usize::from(several);
     cov.degraded += 1;
     cov.transitional += usize::from(x.ran.iter().flatten().any(|s| s == "transitional"));
-    let held = objects::untouched(old, new, &x.split, queries);
-    cov.untouched += held.iter().filter(|h| **h).count();
-    held
+    let (all, unions) = objects::untouched(old, new, &x.split, &x.modes, queries);
+    cov.untouched += all.iter().filter(|h| **h).count();
+    Held {
+        all,
+        unions,
+        degraded: true,
+    }
 }
 
 /// The heads of every bundle of `rev`, built as core would, and their blobs. A bundle `prev`'s
@@ -8119,7 +8159,7 @@ async fn offer_until_live(
     mut cfg: Value,
     bump: bool,
     refused: &mut usize,
-    mut each: impl FnMut(&objects::ObjectPublication),
+    mut each: impl FnMut(objects::ObjectPublication),
 ) -> Option<objects::ObjectPublication> {
     let deadline = tokio::time::Instant::now() + T;
     loop {
@@ -8133,7 +8173,7 @@ async fn offer_until_live(
                         if p.object.as_deref() == Some(id.as_str()) {
                             return Some(p);
                         }
-                        each(&p);
+                        each(p);
                     }
                     _ = tokio::time::sleep(Duration::from_millis(20)) => {
                         let x = r.edge.bundles.executed();
@@ -8167,26 +8207,11 @@ fn publish_heads(
         .collect()
 }
 
-/// Collects one publication of an attempt: what its queries saw, the state it served under, and
-/// the attempt's record as the publication went out.
-fn collect<'a>(
-    cov: &'a mut ObjectCoverage,
-    seen: &'a mut Vec<SeenAt>,
-    xs: &'a mut Vec<Executed>,
-) -> impl FnMut(&objects::ObjectPublication) + 'a {
-    move |p| {
-        cov.intermediate += 1;
-        cov.layered += usize::from(p.layered > 0);
-        seen.push(SeenAt::of(p));
-        xs.push(p.executed.clone());
-    }
-}
-
 /// The publications up to `id`'s config swap, each given to `each`; the swap's own comes back.
 async fn until_object(
     recv: &mut tokio::sync::mpsc::UnboundedReceiver<objects::ObjectPublication>,
     id: &str,
-    mut each: impl FnMut(&objects::ObjectPublication),
+    mut each: impl FnMut(objects::ObjectPublication),
 ) -> Option<objects::ObjectPublication> {
     tokio::time::timeout(T, async {
         loop {
@@ -8194,7 +8219,7 @@ async fn until_object(
             if p.object.as_deref() == Some(id) {
                 return p;
             }
-            each(&p);
+            each(p);
         }
     })
     .await
@@ -8207,11 +8232,28 @@ fn publish_sets(
     core: &MockCore,
     rev: &objects::ObjectRevision,
 ) -> std::collections::BTreeMap<String, String> {
+    type Built = (picket_bundle::verdict::VerdictHead, Store);
+    // One build per set of verdicts, as `object_heads` builds one head per bundle spec: a second
+    // build stamps a second `obtained_at`, which the head id covers, so two revisions holding the
+    // same verdicts would still swap the set. That would stage the provider unit for its set at
+    // every transition and hide the staging a tainted profile causes on its own (§3.3).
+    static SETS: std::sync::Mutex<Vec<(Vec<picket_bundle::verdict::VerdictKind>, Built)>> =
+        std::sync::Mutex::new(Vec::new());
     let Some(p) = rev.provider.as_ref() else {
         return std::collections::BTreeMap::new();
     };
-    let (head, store) = p.verdict_set();
-    let id = publish_set(core, &head, &store);
+    let verdicts = p.verdicts.to_vec();
+    let mut sets = SETS.lock().unwrap();
+    let built = match sets.iter().find(|(v, _)| *v == verdicts) {
+        Some((_, built)) => built.clone(),
+        None => {
+            let built = p.verdict_set();
+            sets.push((verdicts, built.clone()));
+            built
+        }
+    };
+    drop(sets);
+    let id = publish_set(core, &built.0, &built.1);
     std::collections::BTreeMap::from([(objects::PROVIDER.to_owned(), id)])
 }
 
@@ -8220,6 +8262,9 @@ fn publish_sets(
 fn object_tuning(d: &Dirs) -> Tuning {
     let mut t = tuning(d, true);
     t.lookup_registry = Some(scripted().1);
+    // A cold read that gives up on its budget fails open, and the gate holds two edges to the
+    // same answers: on a loaded runner the budget, not the rules, would decide.
+    t.dns.cold_budget = Duration::from_secs(5);
     t
 }
 
@@ -8425,9 +8470,13 @@ async fn check_object_transition(
                     exclude.retain(whole);
                 }
             }
-            // The provider's own scope is a global field: a split bundle there would decide
-            // whether the provider runs for `kids`' names too.
-            if let Some(p) = r.provider.as_mut() {
+            // The provider's own scope is a global field, so it shields `kids` only where
+            // `kids` attaches the provider: a split bundle there would decide whether the
+            // provider runs for its names too. Where it doesn't attach, the other profiles keep
+            // their scope churn.
+            if r.profiles.get("kids").is_some_and(|s| s.attach.is_some())
+                && let Some(p) = r.provider.as_mut()
+            {
                 p.include.retain(whole);
                 p.exclude.retain(whole);
             }
@@ -8444,12 +8493,19 @@ async fn check_object_transition(
     if fail {
         let _ = skip_rng.below(2);
     }
+    // A quarter of the seeds run no lookup provider at all, T2 included: a verdict set to install
+    // is a step of its own, and an object holding one never goes live in the config's own
+    // publication, which is what the plain variant holds (`at once`).
+    if seed.is_multiple_of(4) {
+        old.without_provider();
+        new.without_provider();
+    }
     let skip = fail && seed.is_multiple_of(if headroom { 2 } else { 4 });
-    // A third of the seeds that don't fail supersede T before its attempt starts (#54): core
+    // Two of the eight seeds that don't fail supersede T before its attempt starts (#54): core
     // offers T and then T2 while the mock holds the edge's config fetch, so the edge fetches
-    // once, sees T2 alone and never begins T. T2 is drawn as a skip's is, from the same stream
-    // (a failing seed consumes none of it).
-    let supersede = !fail && seed.is_multiple_of(3);
+    // once, sees T2 alone and never begins T. T2 is drawn as a skip's is, from the same stream:
+    // only a failing seed takes the draw above it, so this case leaves their draws unchanged.
+    let supersede = !fail && seed % 4 == 1;
     let t2 = (skip || supersede).then(|| {
         let mut t2 = ObjectRevision::random(&mut skip_rng, Some(&new));
         while t2 == new || t2 == old {
@@ -8460,6 +8516,9 @@ async fn check_object_transition(
         }
         if headroom {
             t2.pad(&mut skip_rng, &[&old, &new]);
+        }
+        if seed.is_multiple_of(4) {
+            t2.without_provider();
         }
         t2
     });
@@ -8482,7 +8541,13 @@ async fn check_object_transition(
     let upstream = Seen::Answer(vec!["93.184.216.34".parse().unwrap()]);
     let old_heads = object_heads(&old, None);
     let new_heads = object_heads(&new, Some((&old, &old_heads)));
-    let (ref_new, new_resident) = object_reference(&up, &new, &new_heads, &queries).await;
+    // T's reference: the publications of its attempt are held to it. A seed that supersedes T
+    // never runs it, so it needs none, and `revisions` below is built where it is used.
+    let (ref_new, new_resident) = if supersede {
+        (Vec::new(), 0)
+    } else {
+        object_reference(&up, &new, &new_heads, &queries).await
+    };
     // T2 ready before T is offered: its heads at core, its reference and its config.
     let t2 = match t2 {
         Some(rev) => {
@@ -8498,9 +8563,9 @@ async fn check_object_transition(
     let new_ids = publish_heads(&core, &new_heads);
     let old_cfg = old.config(&up, &old_ids, &publish_sets(&core, &old));
     let mut new_cfg = new.config(&up, &new_ids, &publish_sets(&core, &new));
-    // T's own config: a seed that supersedes T offers this one and then T2's, and the match
-    // below leaves `new_cfg` holding T2's.
-    let t_cfg = new_cfg.clone();
+    // T's own config, for the seeds that offer it and then T2's: the match below leaves
+    // `new_cfg` holding T2's.
+    let t_cfg = supersede.then(|| new_cfg.clone());
     let mut t2 = t2.map(|(rev, heads, reference, resident)| {
         let ids = publish_heads(&core, &heads);
         let cfg = rev.config(&up, &ids, &publish_sets(&core, &rev));
@@ -8521,7 +8586,7 @@ async fn check_object_transition(
     // random headroom, where every seed fails, a second: the gate reads the failed attempt's
     // record as soon as its revert ends. Past the seed's end on a seed that skips T: T is never
     // offered again, and its retry must not race T2 (a new object converges at once).
-    let retry = Duration::from_secs(if t2.is_some() {
+    let retry = Duration::from_secs(if skip {
         30
     } else if headroom {
         1
@@ -8571,25 +8636,11 @@ async fn check_object_transition(
             && p.layered == at_old.layered
             && p.allow == at_old.allow
     };
-    if ref_old != ref_new {
-        cov.differs += 1;
-    }
-    // What this seed's revisions exercise beyond their bundles: the provider and its verdict set,
-    // the response stage's own name, and rules that decide by client (#54).
-    cov.verdict_sets += usize::from(old.provider.is_some() || new.provider.is_some());
-    cov.provider_scoped += usize::from(old.scoped() || new.scoped());
-    cov.cname_blocked += usize::from(
-        objects::cname_stage_block(&old, &ref_old, &queries)
-            || objects::cname_stage_block(&new, &ref_new, &queries),
-    );
-    cov.client_differs += usize::from(
-        objects::client_differs(&old, &ref_old, &queries)
-            || objects::client_differs(&new, &ref_new, &queries),
-    );
-    let revisions: [&[Seen]; 2] = [&ref_old, &ref_new];
+    cov.revision(&old, &ref_old, &queries);
 
     let mut t_failed = false;
     if fail {
+        let revisions: [&[Seen]; 2] = [&ref_old, &ref_new];
         // A blob only the target holds answers 503: the attempt fails at that part. Page files
         // are read when a query needs them, not by the activation, and an `overrides.bin` the
         // activation can do without (it keeps a layer it can't attach off): neither is drawn
@@ -8608,11 +8659,14 @@ async fn check_object_transition(
             .filter(|k| !old_blobs.contains(k) && !pages.contains(*k) && !overrides.contains(k))
             .collect();
         if !fresh.is_empty() {
-            // Under random headroom, a late one: the last shard of a padded bundle, so the
-            // failure comes after batches went out, and their revert is batched.
+            // A late one: a shard base of the last changed bundle, so the failure comes after the
+            // batches before it went out, and their revert is batched. Under random headroom that
+            // means a padded bundle, whose shards are the ones that fill the batches. A verdict
+            // set of its own makes an object's first steps the provider's, so a failure drawn
+            // anywhere would often land before a bundle published at all.
             let late: Vec<&String> = new_heads
                 .iter()
-                .filter(|(h, _)| headroom && ["a", "b", "p"].contains(&h.bundle.as_str()))
+                .filter(|(h, _)| !headroom || ["a", "b", "p"].contains(&h.bundle.as_str()))
                 .flat_map(|(h, _)| h.shards.iter().map(|s| &s.base))
                 .filter(|k| fresh.contains(k))
                 .collect();
@@ -8625,10 +8679,7 @@ async fn check_object_transition(
             core.with(|s| s.unavailable.insert(blob.clone()));
             let cfg_new = core.set_config(&new_cfg);
             core.changed(&cfg_new);
-            let failed = wait_until(Duration::from_secs(10), || {
-                events(&core, "activation_failed").len() > failed_before
-            })
-            .await;
+            let failed = wait_until(T, || events(&core, "activation_failed").len() > failed_before).await;
             cov.failed += usize::from(failed);
             if !failed {
                 v.0.push(phase(&format!("forward: the attempt didn't fail at {blob}")));
@@ -8650,10 +8701,7 @@ async fn check_object_transition(
                 // Every publication up to O exactly, the revert's last, whether it came before
                 // the failure was seen or after: once `activation_reverted` is out, all are in the
                 // channel (the observer sends each as it is published).
-                wait_until(Duration::from_secs(10), || {
-                    events(&core, "activation_reverted").len() > reverted_before
-                })
-                .await;
+                wait_until(T, || events(&core, "activation_reverted").len() > reverted_before).await;
                 let mut all = published;
                 let start = all.iter().position(|p| !is_o(p)).unwrap_or(0);
                 if !all[start..].iter().any(&is_o) {
@@ -8676,6 +8724,7 @@ async fn check_object_transition(
                     .unwrap_or_default();
                 cov.merged += usize::from(merged_undo(&x));
                 let held = held_queries(&x, &old, &new, &queries, cov);
+
                 // Another publisher's under O before the attempt's first.
                 for p in &all[..start] {
                     v.complete(&phase("forward, failing"), &queries, &ref_old, &p.seen);
@@ -8686,8 +8735,8 @@ async fn check_object_transition(
                     } else {
                         "forward, failing"
                     };
-                    cov.note(&SeenAt::of(p), &held);
-                    v.intermediate(&phase(what), &queries, &revisions, &p.seen, &upstream, &held);
+                    cov.note(p, &held, served_transitional(p, &at_old, &held));
+                    v.intermediate(&phase(what), &queries, &revisions, &p.seen, &upstream, &held.all);
                 }
                 let chain: Vec<&objects::ObjectPublication> = attempt.iter().chain(back).collect();
                 let xs: Vec<&Executed> = chain.iter().map(|p| &p.executed).collect();
@@ -8719,33 +8768,56 @@ async fn check_object_transition(
             (new, ref_new, new_cfg, ("", ""))
         }
     };
+    // The target the transition runs to, drawn or substituted: what it exercises counts here,
+    // where a superseded T's properties would describe a revision that never ran.
+    cov.revision(&new, &ref_new, &queries);
+    if ref_old != ref_new {
+        cov.differs += 1;
+    }
     let revisions: [&[Seen]; 2] = [&ref_old, &ref_new];
-    let mut seen: Vec<SeenAt> = Vec::new();
+    let mut seen: Vec<objects::ObjectPublication> = Vec::new();
     let mut xs = Vec::new();
     let mut refused = 0;
     let fwd = if supersede {
-        // T offered and superseded while the mock holds the edge's config fetch (the hold point
-        // record 0004 asks for): the fetch is answered with T2, which core set while it was
+        // T offered and superseded while the mock holds the edge's config fetch (a deterministic
+        // hold point, in the spirit of record 0004, which is what #54 asks for): the fetch is
+        // answered with T2, which core set while it was
         // held, so the edge fetches once and never sees T. The edge has one config fetch in
         // flight at a time, and the hold is shut before T is offered, so no answer can carry T.
+        // The session's welcome wakes a fetch of its own, which can pass the mock's gate before
+        // the gate is shut and then be answered with T. So the hold waits for the edge to have
+        // settled on O: its activation over, and that second fetch behind it.
+        activation_ended(&r).await;
+        if !wait_until(T, || core.with(|st| st.fetches.len() >= 2)).await {
+            v.0.push(phase("supersede: the edge settled on O without a second fetch"));
+        }
         let mut steps = core.step_config_fetches();
-        let t_id = core.set_config(&t_cfg);
+        let t_id = core.set_config(t_cfg.as_ref().expect("T's config on a superseding seed"));
         core.changed(&t_id);
         let held_fetch = tokio::time::timeout(T, steps.recv()).await.ok().flatten();
         let t2_id = core.set_config(&new_cfg);
         core.resume_config_fetches();
-        match held_fetch {
-            Some((_, permit)) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the mock's held fetch may already have gone"
-                )]
-                let _ = permit.send(());
-            }
-            None => v.0.push(phase("supersede: the edge never fetched a config")),
-        }
+        let Some((_, permit)) = held_fetch else {
+            v.0.push(phase("supersede: the edge never fetched a config"));
+            r.shutdown().await;
+            return;
+        };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the mock's held fetch may already have gone"
+        )]
+        let _ = permit.send(());
+        // Nothing else waits on this gate: a GET that arrived while it was shut gets its permit
+        // dropped here rather than when the receiver falls out of scope, well into the phase.
+        drop(steps);
         core.changed(&t2_id);
-        let out = until_object(&mut recv, &t2_id, collect(cov, &mut seen, &mut xs)).await;
+        let out = until_object(&mut recv, &t2_id, |p| {
+            cov.intermediate += 1;
+            cov.layered += usize::from(p.layered > 0);
+            xs.push(p.executed.clone());
+            seen.push(p);
+        })
+        .await;
         // Events ship in order, so once T2's start is at core, T's would be there too had the
         // edge ever begun T.
         let started = |id: &str| {
@@ -8762,15 +8834,12 @@ async fn check_object_transition(
         }
         out
     } else {
-        offer_until_live(
-            &core,
-            &r,
-            &mut recv,
-            new_cfg,
-            headroom,
-            &mut refused,
-            collect(cov, &mut seen, &mut xs),
-        )
+        offer_until_live(&core, &r, &mut recv, new_cfg, headroom, &mut refused, |p| {
+            cov.intermediate += 1;
+            cov.layered += usize::from(p.layered > 0);
+            xs.push(p.executed.clone());
+            seen.push(p);
+        })
         .await
     };
     let forward = phase(&format!("forward{to}"));
@@ -8781,9 +8850,9 @@ async fn check_object_transition(
     xs.extend(fwd.as_ref().map(|p| p.executed.clone()));
     records(&forward, &xs.iter().collect::<Vec<_>>(), v);
     let held = held_queries(&x, &old, &new, &queries, cov);
-    for s in &seen {
-        cov.note(s, &held);
-        v.intermediate(&forward, &queries, &revisions, &s.seen, &upstream, &held);
+    for p in &seen {
+        cov.note(p, &held, served_transitional(p, &at_old, &held));
+        v.intermediate(&forward, &queries, &revisions, &p.seen, &upstream, &held.all);
     }
     match fwd {
         Some(p) => v.complete(&forward, &queries, &ref_new, &p.seen),
@@ -8791,17 +8860,14 @@ async fn check_object_transition(
     }
 
     let back_revisions: [&[Seen]; 2] = [&ref_new, &ref_old];
-    let mut seen: Vec<SeenAt> = Vec::new();
+    let mut seen: Vec<objects::ObjectPublication> = Vec::new();
     let mut xs = Vec::new();
-    let back = offer_until_live(
-        &core,
-        &r,
-        &mut recv,
-        back_cfg,
-        headroom,
-        &mut refused,
-        collect(cov, &mut seen, &mut xs),
-    )
+    let back = offer_until_live(&core, &r, &mut recv, back_cfg, headroom, &mut refused, |p| {
+        cov.intermediate += 1;
+        cov.layered += usize::from(p.layered > 0);
+        xs.push(p.executed.clone());
+        seen.push(p);
+    })
     .await;
     cov.refused += refused;
     let back_phase = phase(&format!("back{from}"));
@@ -8811,9 +8877,16 @@ async fn check_object_transition(
     xs.extend(back.as_ref().map(|p| p.executed.clone()));
     records(&back_phase, &xs.iter().collect::<Vec<_>>(), v);
     let held = held_queries(&x, &new, &old, &queries, cov);
-    for s in &seen {
-        cov.note(s, &held);
-        v.intermediate(&back_phase, &queries, &back_revisions, &s.seen, &upstream, &held);
+    for p in &seen {
+        cov.note(p, &held, served_transitional(p, &at_old, &held));
+        v.intermediate(
+            &back_phase,
+            &queries,
+            &back_revisions,
+            &p.seen,
+            &upstream,
+            &held.all,
+        );
     }
     match back {
         Some(p) => v.complete(&back_phase, &queries, &ref_old, &p.seen),
