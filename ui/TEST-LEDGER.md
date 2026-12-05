@@ -6,6 +6,23 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## A forward zone's and a profile's upstream group in the group picker
+
+A forward zone's group and a profile's upstream group are chosen with the group picker
+(`features/upstreams/group-picker.tsx`) instead of a select: the chosen group read-only with
+Change, the searchable dialog with "New upstream group". Both take any group core takes, plain or
+encrypted (`forwardingGroupProblem`); a group with no upstreams, a mix of plain and encrypted, or
+an upstream that does not exist is listed, not offered.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/upstreams/upstreams.test.tsx` › says it routes nothing until a profile lists it, and is created with the id its zone gives | Picks Cloudflare in the dialog (after a search) instead of the combobox; checks a plain group is offered, a mixed one is not with why, and the chosen group is shown with Change |
+
+Added: in `features/upstreams/upstreams.test.tsx` › a forward zone asks for a group before it is
+created, and the error summary lands on the picker, and the unit test of the group rules covers
+`forwardingGroupProblem`; in `features/profiles/settings.test.tsx` › chooses its upstream group in
+the searchable dialog, plain or encrypted, never a dropdown.
+
 ## Block page addresses belong to upstreams — #11 (decision record 0220)
 
 Core dropped the setting `crosscheck.block_page_ips`: each upstream states its own

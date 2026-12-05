@@ -1,5 +1,5 @@
-// Choosing a shared upstream group where something other than a profile asks one (#11, decision
-// record 0220): core's own resolver, the cross-check, a `dns` lookup provider. As the proxy
+// Choosing a shared upstream group (#11, decision record 0220): a profile's, a forward zone's,
+// core's own resolver, the cross-check, a `dns` lookup provider. As the proxy
 // picker (features/proxies/proxy-picker.tsx): a searchable dialog, and a new group made at the
 // point of use. Each use takes only some groups (all encrypted, at most 8 upstreams, …): the
 // others are listed, not offered, with why, and the chosen group's upstreams are shown in order
@@ -285,6 +285,7 @@ function ChosenGroup({ group, upstreams, why, operators, children }: { group: Up
 export function GroupPicker({
   label: name,
   help,
+  required,
   purpose,
   field,
   value,
@@ -297,6 +298,8 @@ export function GroupPicker({
 }: {
   label: string;
   help?: React.ReactNode;
+  /** The use needs a group (a profile, a forward zone): the field is marked required. */
+  required?: boolean;
   /** What the group is for here, said in the dialog. */
   purpose: React.ReactNode;
   field: { id: string; error: string | null };
@@ -321,7 +324,7 @@ export function GroupPicker({
   const unread = groups.error ?? upstreams.error;
   return (
     <div className="space-y-2 rounded-md border p-3" data-slot="group-picker">
-      <Field label={name} help={help} id={field.id} error={field.error} after={reading && <ReadingNote failed={!!unread} />}>
+      <Field label={name} help={help} required={required} id={field.id} error={field.error} after={reading && <ReadingNote failed={!!unread} />}>
         {(control) =>
           chosen && !reading ? (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">

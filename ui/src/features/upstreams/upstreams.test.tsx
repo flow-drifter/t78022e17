@@ -11,7 +11,7 @@ import { netCore } from "@/test/net-core";
 import { SYSTEM_GROUP } from "@/test/net-model";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
-import { crosscheckConflicts, encryptedGroupProblem, forwardingUpstreams, groupTransport, groupUsers, listenerUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
+import { crosscheckConflicts, encryptedGroupProblem, forwardingGroupProblem, forwardingUpstreams, groupTransport, groupUsers, listenerUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
 import { isIpAddress, isUnspecified, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
 import type { EdgeView, ListenerDef, ProfileDef, UpstreamDef } from "@/api/types";
 
@@ -573,7 +573,8 @@ describe("an upstream group", () => {
 describe("a forward zone", () => {
   it("says it routes nothing until a profile lists it, and is created with the id its zone gives", async () => {
     const user = userEvent.setup();
-    const { calls } = core();
+    // A plain group of the router beside the encrypted ones, and a group that mixes the two.
+    const { calls } = core([], { groups: [{ id: "lan-dns", name: "LAN DNS", upstreams: ["router"] }, { id: "mixed", name: "Mixed", upstreams: ["router", "q9-ecs"] }] });
     renderApp("/new/forward-zone");
     const form = await screen.findByRole("form", { name: "New forward zone" }, T);
     expect(within(form).getByText(/routes nothing until a profile lists it/)).toBeInTheDocument();
@@ -583,12 +584,42 @@ describe("a forward zone", () => {
     await user.clear(within(form).getByLabelText("Zone"));
     await user.type(within(form).getByLabelText("Zone"), "home.lan");
     expect(within(form).getByLabelText("Id")).toHaveValue("home-lan");
-    await user.click(within(form).getByRole("combobox", { name: "Upstream group" }));
-    await user.click(await screen.findByRole("option", { name: "Cloudflare (cloudflare)" }, T));
+    // The group is chosen in the searchable dialog, never a dropdown: plain and encrypted groups
+    // are offered, a mixed one is listed with why it is not.
+    expect(within(form).queryByRole("combobox", { name: "Upstream group" })).toBeNull();
+    await user.click(within(form).getByRole("button", { name: "Upstream group" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    expect(dialog.getByRole("button", { name: "New upstream group" })).toBeEnabled();
+    await waitFor(() => expect(dialog.getByRole("button", { name: /^LAN DNS lan-dns\s*1 upstream, plain DNS/ })).toBeEnabled(), T);
+    expect(dialog.getByRole("button", { name: /^Quad9 quad9\s*3 upstreams, encrypted/ })).toBeEnabled();
+    expect(dialog.getByRole("button", { name: /^Mixed mixed/ })).toBeDisabled();
+    expect(dialog.getByRole("button", { name: /^Mixed mixed/ })).toHaveTextContent("not taken: it mixes plain and encrypted upstreams");
+    await user.type(dialog.getByRole("textbox", { name: "Search upstream groups" }), "cloud");
+    expect(dialog.queryByRole("button", { name: /^Quad9/ })).toBeNull();
+    await user.click(dialog.getByRole("button", { name: /^Cloudflare cloudflare/ }));
+    expect(screen.queryByRole("dialog", { name: "Choose an upstream group" })).toBeNull();
+    // Chosen, the group is shown read-only with Change.
+    const picker = within(form).getByRole("button", { name: "Upstream group" });
+    expect(picker).toHaveTextContent("Change");
+    expect(picker).toHaveAccessibleDescription(/^Cloudflare cloudflare\s*\d+ upstreams, encrypted/);
     await user.click(within(form).getByRole("radio", { name: "Use the profile's upstream group" }));
     await user.click(within(form).getByRole("button", { name: "Create forward zone" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]).toMatchObject({ method: "POST", path: "/forward-zones", body: { id: "home-lan", zone: "home.lan", group: "cloudflare", fallback: "default" } });
+  });
+
+  it("asks for a group before it is created, and the error summary lands on the picker", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/new/forward-zone");
+    const form = await screen.findByRole("form", { name: "New forward zone" }, T);
+    expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveTextContent("Choose an upstream group…");
+    await user.type(within(form).getByLabelText("Zone"), "home.lan");
+    await user.click(within(form).getByRole("button", { name: "Create forward zone" }));
+    await waitFor(() => expect(document.querySelector("[data-slot=error-summary]")).not.toBeNull(), T);
+    expect(within(document.querySelector("[data-slot=error-summary]") as HTMLElement).getByRole("link", { name: /Upstream group/ })).toHaveAttribute("href", `#${within(form).getByRole("button", { name: "Upstream group" }).id}`);
+    expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveAttribute("aria-invalid", "true");
+    expect(mutations(calls)).toHaveLength(0);
   });
 
   it("one no profile lists says so on its page and can be deleted", async () => {
@@ -699,7 +730,7 @@ describe("what uses a Network object", () => {
     expect(groupTransport([], all)).toBe("empty");
   });
 
-  it("says why core's resolver, the cross-check or a dns lookup provider cannot ask a group (#11)", () => {
+  it("says why core's resolver, the cross-check, a dns lookup provider, a profile or a forward zone cannot use a group (#11)", () => {
     const all = [ups("t", "dot"), ups("h", "doh"), ups("u", "udp"), ups("v", "tcp"), ...Array.from({ length: 9 }, (_, i) => ups(`m${i}`, "dot"))];
     const nine = Array.from({ length: 9 }, (_, i) => `m${i}`);
     expect(encryptedGroupProblem(["t", "h"], all)).toBeNull();
@@ -712,6 +743,13 @@ describe("what uses a Network object", () => {
     expect(lookupGroupProblem(["t", "u"], all)).toBe("it mixes plain and encrypted upstreams");
     expect(lookupGroupProblem(nine, all)).toBe("it has 9 upstreams; at most 8 are taken");
     expect(lookupGroupProblem(["gone"], all)).toBe("it lists an upstream that does not exist");
+    // A profile or a forward zone takes any group core takes: plain or encrypted, of any size.
+    expect(forwardingGroupProblem(["u", "v"], all)).toBeNull();
+    expect(forwardingGroupProblem(["t", "h"], all)).toBeNull();
+    expect(forwardingGroupProblem(nine, all)).toBeNull();
+    expect(forwardingGroupProblem(["t", "u"], all)).toBe("it mixes plain and encrypted upstreams");
+    expect(forwardingGroupProblem(["gone"], all)).toBe("it lists an upstream that does not exist");
+    expect(forwardingGroupProblem([], all)).toBe("it has no upstreams");
   });
 
   it("finds cross-check upstreams that are not independent of the forwarding ones (#11)", () => {

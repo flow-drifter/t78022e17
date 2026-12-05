@@ -96,14 +96,26 @@ export function encryptedGroupProblem(ids: string[], upstreams: UpstreamDef[]): 
 }
 
 /**
- * Why a `dns` lookup provider cannot ask a group, or null: 1 to 8 members, all plain or all
- * encrypted (core's `lookup_group`). A plain group is taken, with the plain-DNS warning.
+ * Why a profile or a forward zone cannot resolve through a group, or null: any group core takes,
+ * plain or encrypted, of any size. Core refuses a group with no upstreams, one that mixes plain
+ * and encrypted upstreams, or one that lists an upstream that does not exist (config/validate.rs
+ * `group_rules`).
  */
-export function lookupGroupProblem(ids: string[], upstreams: UpstreamDef[]): string | null {
+export function forwardingGroupProblem(ids: string[], upstreams: UpstreamDef[]): string | null {
   if (ids.length === 0) return "it has no upstreams";
   const kind = groupTransport(ids, upstreams);
   if (kind === "mixed") return "it mixes plain and encrypted upstreams";
   if (kind === "unknown") return "it lists an upstream that does not exist";
+  return null;
+}
+
+/**
+ * Why a `dns` lookup provider cannot ask a group, or null: 1 to 8 members, all plain or all
+ * encrypted (core's `lookup_group`). A plain group is taken, with the plain-DNS warning.
+ */
+export function lookupGroupProblem(ids: string[], upstreams: UpstreamDef[]): string | null {
+  const problem = forwardingGroupProblem(ids, upstreams);
+  if (problem) return problem;
   if (ids.length > MAX_ASKED_MEMBERS) return `it has ${members(ids.length)}; at most ${MAX_ASKED_MEMBERS} are taken`;
   return null;
 }

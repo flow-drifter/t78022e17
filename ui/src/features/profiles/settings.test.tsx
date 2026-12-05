@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import fixtures from "@/test/fixtures/core.json";
 import { mutations, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
@@ -75,6 +76,35 @@ describe("a profile's settings", () => {
     expect(screen.queryByLabelText("Active allows per device")).toBeNull();
     await user.click(screen.getByRole("switch", { name: "Temporary allows" }));
     expect(screen.getByLabelText("Active allows per device")).toHaveValue(50);
+  });
+
+  it("chooses its upstream group in the searchable dialog, plain or encrypted, never a dropdown", async () => {
+    const user = userEvent.setup();
+    const fx = fixtures as unknown as Record<string, { items: Rec[] }>;
+    const router = { id: "router", name: "Router", protocol: "udp", ip: "192.168.1.1", port: 53, tls_host: null, path: null, operator: "lan", trust_store: null };
+    const groups = [...fx["/upstream-groups"]!.items, { id: "lan-dns", name: "LAN DNS", strategy: "fastest", upstreams: ["router"] }, { id: "empty", name: "Empty", strategy: "fastest", upstreams: [] }];
+    const { calls } = core(undefined, [
+      { method: "GET", path: "/upstream-groups", body: page(groups) },
+      { method: "GET", path: "/upstreams", body: page([...fx["/upstreams"]!.items, router]) },
+    ]);
+    renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    expect(screen.queryByRole("combobox", { name: "Upstream group" })).toBeNull();
+    // The chosen group is shown read-only, with Change.
+    const picker = () => screen.getByRole("button", { name: "Upstream group" });
+    await waitFor(() => expect(picker()).toHaveAccessibleDescription(/^Cloudflare cloudflare\s*5 upstreams, encrypted/), T);
+    expect(picker()).toHaveTextContent("Change");
+    expect(picker()).toHaveAttribute("aria-required", "true");
+    await user.click(picker());
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    expect(dialog.getByRole("button", { name: "New upstream group" })).toBeEnabled();
+    expect(dialog.getByRole("button", { name: /^Empty empty/ })).toBeDisabled();
+    expect(dialog.getByRole("button", { name: /^Empty empty/ })).toHaveTextContent("not taken: it has no upstreams");
+    await user.click(dialog.getByRole("button", { name: /^LAN DNS lan-dns\s*1 upstream, plain DNS/ }));
+    await waitFor(() => expect(picker()).toHaveAccessibleDescription(/^LAN DNS lan-dns\s*1 upstream, plain DNS/), T);
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect((puts(calls)[0]!.body as Rec).upstream_group).toBe("lan-dns");
   });
 
   it("offers confirming the firewall before answering as an enforcing setting, says what it does not cover, and warns about a short grace (#133)", async () => {
