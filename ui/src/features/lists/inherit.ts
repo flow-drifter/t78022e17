@@ -206,7 +206,10 @@ export const GROUP_LAYERS: Layers = {
 export const FEED_PROVIDER_LAYERS: Layers = {
   managed: ["id", "name", "enabled", "system", "module", "preset", "proxy", "trust_store", "files", "exclude"],
   sent: ["id", "name", "enabled", "module", "preset", "proxy", "trust_store", "files", "exclude"],
-  presetGives: (path, inherited) => (under(path, "config") || path === "trigger") && inherited !== undefined,
+  // Core's provenance tells for every leaf it reports. Unlike a lookup provider's, a feed provider's
+  // module settings and trigger have code defaults too, so an unreported path is not taken for the
+  // preset's.
+  presetGives: () => false,
   leaves: ["trigger"],
 };
 
@@ -251,8 +254,11 @@ export function storedIntent(stored: unknown, layers: Layers): Record<string, un
   const out: Record<string, unknown> = {};
   for (const [k, x] of Object.entries(isPlain(stored) ? stored : {})) {
     if (layers.managed.includes(k) && !layers.sent.includes(k)) continue;
+    // As `intentOf` sends them: a managed field left empty is no key, and no preset is `null`.
+    if (layers.managed.includes(k) && k !== "preset" && (x === null || x === undefined)) continue;
     out[k] = copy(x);
   }
+  if (layers.sent.includes("preset") && out.preset === undefined) out.preset = null;
   return out;
 }
 

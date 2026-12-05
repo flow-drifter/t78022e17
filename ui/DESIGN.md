@@ -351,13 +351,15 @@ feeds a `files` entry adds take its settings as their own. A new provider asks c
 the chosen module inherits, and choosing another module puts its defaults in place of the old
 module's settings.
 
-Feeds (`features/feeds/settings.tsx`, `rule-handling.tsx`; #70): the parsing settings and update
+Feeds (`features/feeds/feed-page.tsx`, `new-feed.tsx`, `settings.tsx`, `rule-handling.tsx`; #70): the parsing settings and update
 gates show "Default" or "Set here" by core's view (`GET feeds/{id}/resolved`), with Reset; the
 three keep-or-drop choices are no longer compared with their defaults. The format is the feed's own;
 a format chosen in the draft is resolved through `POST feed-drafts/resolve` (a plain list's names
 match exactly unless set otherwise), and a `domains_as` set here goes when the format is no longer
-`plain`. A rule type's mode and its expiry are one value. A new manual list sends only what is set
-on it.
+`plain`. A rule type's mode and its expiry are one setting with one source and one Reset; a mode
+that does not keep adding drops the expiry. A new manual list sends only what is set on it, and a
+`files` entry's feed settings leave an option "not set" out rather than sending `null`. The Review
+tab's Turn off and Delete change a feed's or a provider's own fields from its stored intent.
 
 Upstreams (`features/upstreams/upstream-page.tsx`): a standalone upstream may name an upstream
 preset (a service's address by slot, over DoT or DoH); protocol, address, port, TLS name, path,

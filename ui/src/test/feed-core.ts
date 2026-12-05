@@ -36,7 +36,15 @@ function split(v: Rec, managed: string[]): [Rec, Rec] {
   return [own, rest];
 }
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/** The same JSON value, key order aside. */
+function same(a: unknown, b: unknown): boolean {
+  if (isPlain(a) && isPlain(b)) {
+    const ka = Object.keys(a);
+    return ka.length === Object.keys(b).length && ka.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]));
+  }
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => same(x, b[i]));
+  return a === b;
+}
 
 /** What `full` sets beyond `inherited`: objects key by key, a declared leaf or anything else whole. */
 function difference(inherited: unknown, full: unknown, leaves: readonly string[], prefix = ""): unknown {
@@ -87,6 +95,7 @@ function providerDefaults(module: unknown): Rec {
 
 function providerPreset(module: unknown, ref: unknown): { layer: { id: string; title: string; layer: Rec } | null; problem?: string } {
   if (!isPlain(ref) || typeof ref.id !== "string") return { layer: null };
+  if (ref.params !== undefined && ref.params !== null && !(isPlain(ref.params) && Object.keys(ref.params).length === 0)) return { layer: null, problem: `feed preset "${ref.id}" takes no parameters` };
   const p = presets.find((x) => x.id === ref.id);
   if (!p?.provider) return { layer: null, problem: `there is no feed preset "${ref.id}"` };
   if (p.provider.module !== module) return { layer: null, problem: `feed preset "${ref.id}" is for the ${p.provider.module ?? ""} module, not ${String(module)}` };

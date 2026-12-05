@@ -84,7 +84,11 @@ function FilesTab({
 
 function ProviderImpact({ api, feeds, inherits }: { api: ProviderForm; feeds: number | null; /** The draft names another preset (or none): what that means, in words. */ inherits?: string | null }) {
   const saved = api.saved;
-  const sourceChanged = saved !== undefined && (api.v.module !== saved.module || JSON.stringify(api.v.config ?? {}) !== JSON.stringify(saved.config ?? {}));
+  // The source changes with the module, the preset it inherits from, or what is set here of the
+  // module's settings (#70): never with what a control merely shows.
+  const now = api.inheritance?.intent;
+  const before = api.inheritance?.savedIntent;
+  const sourceChanged = saved !== undefined && (api.v.module !== saved.module || (now && before ? !sameJson(now.config, before.config) || !sameJson(now.preset ?? null, before.preset ?? null) : JSON.stringify(api.v.config ?? {}) !== JSON.stringify(saved.config ?? {})));
   const selectionChanged = saved !== undefined && (JSON.stringify(api.v.files ?? []) !== JSON.stringify(saved.files ?? []) || JSON.stringify(api.v.exclude ?? []) !== JSON.stringify(saved.exclude ?? []));
   return (
     <ImpactNote
@@ -152,7 +156,11 @@ function ProviderBody({ provider, view, modules, search, asked, hasListing }: { 
   const asked2 = useProviderDraftResolved(changed ? ref.module || undefined : undefined, ref.preset);
   const draft = changed && asked2.data && sameJson(presetRefOf(asked2.data.stored), ref.preset) && (asked2.data.stored as { module?: unknown } | null)?.module === ref.module ? asked2.data : undefined;
   const module = modules?.find((m) => m.id === ref.module);
-  const display = React.useMemo(() => moduleDisplay(module), [module]);
+  // What controls show where nothing is inherited: the saved module's defaults. They are part of
+  // the form's starting values, so they follow the saved provider, not the draft's module (a
+  // module chosen in the draft is not a change made elsewhere).
+  const savedModule = modules?.find((m) => m.id === provider.module);
+  const display = React.useMemo(() => moduleDisplay(savedModule), [savedModule]);
   const inherit = React.useMemo<Inherit>(() => ({ view, draft, layers: FEED_PROVIDER_LAYERS, display, read: (x) => getProviderResolved(x) }), [view, draft, display]);
   const api: ProviderForm = useListsForm({
     kind: "feed-providers",

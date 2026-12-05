@@ -584,6 +584,23 @@ describe("a feed's live defaults (#70)", () => {
   });
 });
 
+describe("a rule type's mode and expiry, one setting (#70)", () => {
+  it("drops the expiry with a mode that does not keep adding, and sends the mode whole", async () => {
+    const user = userEvent.setup();
+    const { calls, feeds } = core();
+    feeds.elsewhere("pro", (f) => ({ ...f, modes: { ...(f.modes as Rec), dns: { mode: "aggregate", expire_after: "7d" } } }));
+    renderApp("/feeds/pro?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit feed" }, T);
+    expect(await within(form).findByText("DNS entries are removed after", undefined, T)).toBeInTheDocument();
+    await user.click(within(form).getByRole("combobox", { name: /^DNS rules/ }));
+    await user.click(await screen.findByRole("option", { name: "Replace" }));
+    expect(within(form).queryByText("DNS entries are removed after")).toBeNull();
+    await user.click(within(form).getByRole("button", { name: "Save feed" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect((mutations(calls)[0]!.body as Rec).modes).toEqual({ dns: { mode: "replace" } });
+  });
+});
+
 describe("rule handling defaults (feeds.md §8)", () => {
   it("knows each option's default: a downloaded feed drops redirects and client rules, a manual list keeps them (unit)", () => {
     expect(policyDefault("redirects", false)).toBe("drop");

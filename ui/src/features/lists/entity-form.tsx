@@ -22,7 +22,7 @@ import { deepEqual, mergeKeepingMine } from "@/lib/merge";
 import { schemaDefault, schemaProvenance } from "@/lib/provenance";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { OVERRIDES, at, byPath, changedLeaves, intentOf, leafRoot, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, tallyOf, tallyWords, under as inside, type Layers, type Origin } from "./inherit";
+import { OVERRIDES, at, byPath, changedLeaves, intentOf, leafPaths, leafRoot, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, tallyOf, tallyWords, under as inside, type Layers, type Origin } from "./inherit";
 
 export type ListsKind = "bundles" | "feeds" | "feed-providers" | "lookup-providers";
 
@@ -468,7 +468,8 @@ export function useListsForm<K extends ListsKind>({
           const now = own === undefined ? inheritedAt(path) : own;
           if (now === undefined || managed(path)) return;
           const next = put(cur, path, structuredClone(now));
-          write({ ...next, [OVERRIDES]: normalize([...overridesIn(cur), path], next, layers.leaves) }, path.split(".")[0]);
+          // An object that is no declared leaf is set here leaf by leaf.
+          write({ ...next, [OVERRIDES]: normalize([...overridesIn(cur), ...leafPaths(now, path, layers.leaves)], next, layers.leaves) }, path.split(".")[0]);
         },
         intent: intentOf(v, overrides, layers),
         savedIntent: saved ? intentOf(initial, overridesIn(initial), layers) : null,

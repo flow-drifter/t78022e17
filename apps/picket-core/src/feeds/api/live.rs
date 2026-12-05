@@ -105,7 +105,7 @@ fn provider_draft_schema(c: &mut Components) -> Value {
 
 fn feed_draft_schema(c: &mut Components) -> Value {
     c.define("FeedDraft", |_| {
-        serde_json::json!({"type": "object", "additionalProperties": true, "description": "A feed as a save would send it: its own fields (id, name, format, provider: null for a manual feed, …) and the parsing settings and update gates it sets only."})
+        serde_json::json!({"type": "object", "additionalProperties": true, "description": "A feed as a save would send it: its own fields (id, name, format, …) and the parsing settings and update gates it sets only. `provider` only picks the defaults (null or left out: a manual list's; any id: a downloaded feed's) and is not looked up."})
     })
 }
 

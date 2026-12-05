@@ -298,7 +298,10 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     if (i < 0) return notFound("feed");
     const f = s.feeds[i];
     if (method === "PUT") {
-      s.feeds[i] = { ...(body as FeedDef), id: f.id };
+      // The body is the feed's intent (#70): what it runs with is resolved as core resolves it;
+      // its provider and file are core's to keep.
+      const intent = { ...(body as Record<string, unknown>), id: f.id, provider: f.provider ?? null, file: f.file ?? null, system: f.system ?? false };
+      s.feeds[i] = feedIntentView(intent).effective as FeedDef;
       reconcile(s);
       publish();
       return ok({ id: f.id, entity: s.feeds[i], warnings: [] });
@@ -313,7 +316,8 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     return ok({ id: f.id, entity: null, warnings: [] });
   }
   if (provider && method === "PUT" && seg.length === 2) {
-    const next = { ...(body as FeedProviderDef), id: provider.id };
+    // The body is the provider's intent (#70): what it runs with is resolved as core resolves it.
+    const next = providerIntentView({ ...(body as Record<string, unknown>), id: provider.id, system: provider.system ?? false }).effective as FeedProviderDef;
     const gone = s.feeds.filter((f) => f.provider === provider.id && f.file && !selects(next, f.file));
     if (gone.length > 0 && q.get("delete_unselected") !== "true")
       return { status: 409, body: { error: { code: "conflict", message: `this edit stops selecting feeds ${gone.map((f) => f.id).join(", ")}; they will be deleted: save again with delete_unselected=true to confirm` } } };

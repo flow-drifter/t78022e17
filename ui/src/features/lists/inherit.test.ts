@@ -253,3 +253,14 @@ describe("declared leaves (#70: a feed provider's trigger, a feed's modes)", () 
     expect(intentOf(values, ["modes.dns", "update_gates.max_change_ratio"], FEED_LAYERS)).toEqual({ id: "f", name: "F", format: "plain", category: "security", enabled: true, update_gates: { max_change_ratio: 0.2 }, modes: { dns: { mode: "aggregate", expire_after: "7d" } } });
   });
 });
+
+describe("a stored intent compared with what a save sends (#70)", () => {
+  it("normalises empty managed fields as intentOf sends them, so an untouched one is no change", () => {
+    const stored = { id: "f", name: "F", safety_check_against: null, format: "plain" };
+    const sent = intentOf(stored, [], FEED_LAYERS);
+    expect(storedIntent(stored, FEED_LAYERS)).toEqual(sent);
+    const provider = { id: "p", name: "P", module: "http", files: [], exclude: [] };
+    expect(storedIntent(provider, FEED_PROVIDER_LAYERS)).toEqual(intentOf(provider, [], FEED_PROVIDER_LAYERS));
+    expect(storedIntent(provider, FEED_PROVIDER_LAYERS).preset).toBeNull();
+  });
+});

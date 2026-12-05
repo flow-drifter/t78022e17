@@ -194,6 +194,7 @@ export function mockApi(routes: Route[] = []) {
       const route = routes.find((r) => (r.method ?? "GET") === "GET" && (typeof r.path === "string" ? r.path === at : r.path.test(at)));
       const got = route ? (typeof route.body === "function" ? await (route.body as (c: Call) => unknown)({ ...call, path: at }) : route.body) : fx[at];
       if (isReply(got)) return respond(got.status, got.body ?? {});
+      if (route && (route.status ?? 200) >= 400) return respond(route.status ?? 200, got ?? {});
       if (got && typeof got === "object") return respond(200, feedViewOf[1] === "feeds" ? feedView(got as Record<string, unknown>) : providerView(got as Record<string, unknown>));
     }
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;

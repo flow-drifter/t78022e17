@@ -48,6 +48,23 @@ export const PROVIDER_LABELS: Record<string, string> = {
 /** Feed settings a `files` entry gives the feeds it adds: any feed setting but its identity. */
 const FEED_SETTINGS_HIDDEN = ["id", "name", "provider", "file", "system"];
 const FEED_SCHEMA = { $ref: "#/components/schemas/FeedDef" };
+
+/**
+ * A `files` entry's feed settings as core takes them (#70): an option of the rule policy or the
+ * format options "not set" is left out (the feed inherits the default), never sent as `null`,
+ * which core refuses there; a section left empty goes too.
+ */
+export function withoutUnset(v: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...v };
+  for (const k of ["rule_policy", "format_options"]) {
+    const section = out[k];
+    if (!isPlain(section)) continue;
+    const kept = Object.fromEntries(Object.entries(section).filter(([, x]) => x !== null && x !== undefined));
+    if (Object.keys(kept).length > 0) out[k] = kept;
+    else Reflect.deleteProperty(out, k);
+  }
+  return out;
+}
 const TRIGGER_SCHEMA = { $ref: "#/components/schemas/Trigger" };
 
 /**
@@ -107,7 +124,7 @@ export function FeedTemplateForm({
       schema={FEED_SCHEMA}
       root={openapiRoot}
       value={value ?? defaultFeed(module)}
-      onChange={(v) => onChange((v ?? {}) as Record<string, unknown>)}
+      onChange={(v) => onChange(withoutUnset((v ?? {}) as Record<string, unknown>))}
       hidden={FEED_SETTINGS_HIDDEN}
       overrides={overrides}
       errors={errors}
@@ -279,6 +296,8 @@ export function ProviderSource({ api, modules }: { api: ProviderForm; modules: M
       title="Where its files come from"
       description={api.creating ? undefined : "Changing the module or its settings makes the next check a first check: every file is downloaded again."}
       errors={api.errorsIn(["module", "config"])}
+      inherits={!!api.inheritance}
+      tally={api.inheritance ? api.tallyIn(Object.keys(((module?.config_schema as SchemaObject | undefined)?.properties ?? {})).map((k) => `config.${k}`)) : undefined}
     >
       <Field id={f.id} label={PROVIDER_LABELS.module} required error={f.error} help="The kind of source: github reads repository files. http reads a file or archive at a URL.">
         {(control) =>
@@ -340,6 +359,8 @@ export function ProviderTrigger({ api }: { api: ProviderForm }) {
       title="When it is checked"
       description="One check covers every feed of the provider that is on. Whatever is chosen, two checks are never closer together than the shortest time between checks."
       errors={api.errorsIn(["trigger"])}
+      inherits={!!api.inheritance}
+      tally={api.tallyIn(["trigger"])}
     >
       <OriginNote api={api} path="trigger" name="When it is checked">
         <WithSecretFields>

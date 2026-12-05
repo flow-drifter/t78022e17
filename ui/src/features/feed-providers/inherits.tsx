@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import type { ModuleInfo, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import type { SchemaRoot } from "@/lib/schema";
-import { keysOf, presetRefOf, presetTitle, sameJson, under } from "@/features/lists/inherit";
+import { keysOf, leafPaths, presetRefOf, presetTitle, sameJson, under } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
 import { presetLayerLink } from "@/features/presets/preset-link";
 import { resolveProviderDraft, useModulePresets } from "./data";
@@ -28,6 +28,21 @@ function presetFields(module: ModuleInfo | undefined): PresetField[] {
   const schema = module?.config_schema as SchemaRoot | undefined;
   const keys = Object.keys((schema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {});
   return [...keys.map((k) => ({ path: `config.${k}`, label: providerSettingLabel(`config.${k}`), say: valueWords })), { path: "trigger", label: PROVIDER_LABELS.trigger ?? "Trigger", say: valueWords }];
+}
+
+/**
+ * The paths Remove preset sets here: those core says the preset gives, or, while the preset does
+ * not build (`broken`: the view of the last definition core runs), every setting of that
+ * definition not set here.
+ */
+export function keptOnRemove(source: ResolvedView, broken: ResolvedView | null, isSet: (path: string) => boolean): string[] {
+  if (broken) {
+    const effective = (broken.effective ?? {}) as { config?: unknown; trigger?: unknown };
+    return [...leafPaths(effective.config ?? {}, "config"), ...(effective.trigger !== undefined ? ["trigger"] : [])].filter((p) => !isSet(p));
+  }
+  return Object.entries(source.provenance)
+    .filter(([p, prov]) => prov.source === "preset" && !isSet(p))
+    .map(([p]) => p);
 }
 
 /** What a draft's preset choice makes the provider inherit from, in words. */
@@ -49,8 +64,11 @@ export function ProviderInherits({ view, source, api, module }: { view: Resolved
   const current = presetOfView(source);
   const fields = presetFields(module);
   const isSet = (p: string) => api.inheritance?.isSet(p) ?? false;
-  const fromPreset = (p: string) => !isSet(p) && api.inheritance?.origin(p).source === "preset";
   const intent = api.inheritance?.intent ?? {};
+  // What Remove preset keeps, set here: each leaf core says comes from the preset, whatever the
+  // module's schema lists (read or not yet); for a preset core cannot build, each setting of the
+  // last definition core keeps running that is not set here.
+  const kept = keptOnRemove(source, view.preset_problem ? view : null, isSet);
   return (
     <InheritsPanel view={source} own="This provider" what="provider" setLabels={(api.inheritance?.overrides ?? []).map(providerSettingLabel)} preset={presetLayerLink("feed")}>
       {view.preset_problem && (
@@ -87,7 +105,7 @@ export function ProviderInherits({ view, source, api, module }: { view: Resolved
           current={draftPreset}
           view={source}
           resolve={(preset) => resolveProviderDraft({ ...intent, module: api.v.module, preset })}
-          queryKey={["feed-provider-resolve", "change", id]}
+          queryKey={["feed-provider-resolve", "change", id, api.v.module]}
           fields={fields}
           isSet={isSet}
           onApply={(p) => {
@@ -102,14 +120,15 @@ export function ProviderInherits({ view, source, api, module }: { view: Resolved
           title={current ? `Preset ${current.title} (${current.id})` : "The preset"}
           view={source}
           resolve={() => resolveProviderDraft({ ...intent, module: api.v.module, preset: null })}
-          queryKey={["feed-provider-resolve", "remove", id]}
+          queryKey={["feed-provider-resolve", "remove", id, api.v.module]}
           fields={fields}
-          isSet={(p) => isSet(p) || fromPreset(p)}
-          extra={<p className="text-small text-muted-foreground">What the preset gives is kept, set here, so the provider goes on reading the same files on the same schedule. A later release&apos;s change to the preset no longer reaches it.</p>}
+          isSet={(p) => isSet(p) || kept.some((k) => under(k, p) || under(p, k))}
+          description={`${current ? `Preset ${current.title} (${current.id})` : "The preset"} stops being inherited from the save on. What it gives is kept, set here, so the provider goes on reading the same files on the same schedule; a later release's change to the preset no longer reaches it.`}
           onApply={() => {
             // Detached, it keeps the source and schedule it ran with: each value the preset gave
-            // is set here first.
-            for (const f of fields) if (fromPreset(f.path)) api.inheritance?.pin(f.path);
+            // (or, for a preset core can no longer build, each one the provider ran with) is set
+            // here first.
+            for (const p of kept) api.inheritance?.pin(p);
             api.set("preset", null);
             setOpen(null);
           }}

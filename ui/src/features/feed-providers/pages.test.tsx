@@ -15,7 +15,10 @@ import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-ap
 import { areaOfKind } from "@/test/alerts";
 import { renderApp } from "@/test/render";
 import type { Alert, BundleDef, FeedDef, FeedProviderDef, ProviderStatus } from "@/api/types";
+import type { ResolvedView } from "@/api/types";
 import { EXCLUDE_CAP, checksPerHour, excludeFiles, globEscape, pendingByProvider, pendingReview, providerState, skippedFiles } from "./data";
+import { keptOnRemove } from "./inherits";
+import { withoutUnset } from "./settings";
 
 afterEach(() => clearFollows());
 
@@ -388,7 +391,7 @@ describe("a provider's live defaults (#70)", () => {
     // Removed, the preset's values stay as they were, set here: the provider reads the same files.
     await user.click(within(panel).getByRole("button", { name: "Remove preset" }));
     const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
-    await remove.findByText(/What the preset gives is kept, set here/, undefined, T);
+    await remove.findByText(/What it gives is kept, set here/, undefined, T);
     await user.click(remove.getByRole("button", { name: "Remove preset" }));
     await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
@@ -411,6 +414,14 @@ describe("a provider's live defaults (#70)", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     // The whole trigger is sent: its kind with the interval, never one field of it.
     expect((mutations(calls)[0]!.body as Rec).trigger).toEqual({ kind: "dynamic", min_interval: "10m" });
+    // Reset gives the whole trigger back: the next save sends none.
+    const origin = () => form.querySelector(`[data-slot=origin][data-path="trigger"]`) as HTMLElement;
+    await waitFor(() => expect(origin()).toHaveTextContent("Set here"), T);
+    await user.click(within(origin()).getByRole("button", { name: /^Reset When it is checked/ }));
+    await waitFor(() => expect(origin()).toHaveTextContent("Default"), T);
+    await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]!.body as Rec).not.toHaveProperty("trigger");
   });
 });
 
@@ -577,6 +588,24 @@ describe("a provider's activity", () => {
 });
 
 describe("what the pages work out", () => {
+  it("keeps, on Remove preset, every leaf the preset gives, nested ones too, or a broken preset's last definition (#70, unit)", () => {
+    const view = {
+      stored: {},
+      inherited: {},
+      effective: { config: { url: "https://x.example/l", headers: { A: "1", B: "2" }, archive: "auto" }, trigger: { kind: "dynamic" } },
+      provenance: { "config.url": { source: "preset", preset: "p" }, "config.headers.A": { source: "preset", preset: "p" }, "config.headers.B": { source: "override" }, "config.archive": { source: "default" }, trigger: { source: "default" } },
+      chain: [],
+    } as unknown as ResolvedView;
+    const set = (p: string) => p === "config.headers.B";
+    expect(keptOnRemove(view, null, set)).toEqual(["config.url", "config.headers.A"]);
+    // A preset core cannot build: the definition core keeps running, whatever it says of sources.
+    expect(keptOnRemove(view, { ...view, preset_problem: "gone" }, set)).toEqual(["config.url", "config.headers.A", "config.archive", "trigger"]);
+  });
+
+  it("leaves a files entry's unset rule options and format options out instead of sending null (#70, unit)", () => {
+    expect(withoutUnset({ format: "plain", rule_policy: { redirects: null, client_rules: "keep" }, format_options: { domains_as: null } })).toEqual({ format: "plain", rule_policy: { client_rules: "keep" } });
+  });
+
   const feed = (id: string, over: Partial<FeedDef> = {}): FeedDef => ({ id, provider: "p", enabled: true, ...over });
   const bundle = (feeds: string[]): BundleDef => ({ id: "b", feeds: feeds.map((f) => ({ feed: f })) });
 

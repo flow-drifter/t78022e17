@@ -4,10 +4,11 @@
 // (DESIGN §6.8).
 import { FormSection } from "@/components/patterns/form";
 import { IdSelect } from "@/components/patterns/select";
+import { DurationInput } from "@/components/patterns/inputs";
 import { SettingField } from "@/components/patterns/setting-field";
 import type { FeedDef } from "@/api/types";
+import { formatSeconds, parseDuration } from "@/lib/format";
 import { FEED_MODE, POLICY_OPTION, RULE_TYPE, label, term } from "@/lib/terms";
-import { Setting, type SettingSpec } from "@/features/lists/settings";
 import type { ListsFormApi } from "@/features/lists/entity-form";
 import { POLICY_OPTIONS, RULE_TYPES, policyDefault, type PolicyOptionName } from "./data";
 
@@ -28,42 +29,71 @@ const POLICY_HELP: Record<PolicyOptionName, string> = {
 
 const MODE_OPTIONS = ["replace", "aggregate", "drop"].map((value) => ({ value, label: label(FEED_MODE, value) }));
 
-/** One of the three keep-or-drop choices. Its default differs for a manual list. */
+/** One of the three keep-or-drop choices: set here, or the default (which differs for a manual list), with core's source and Reset (#70). */
 function PolicySetting({ api, option, manual }: { api: FeedForm; option: PolicyOptionName; manual: boolean }) {
   const path = `rule_policy.${option}`;
-  const value = (api.get(path) as string | null | undefined) ?? null;
-  const def = policyDefault(option, manual);
+  const value = (api.get(path) as string | null | undefined) ?? policyDefault(option, manual);
   const f = api.field(path);
-  // Live defaults (#70): core says whether the feed sets the option or inherits the default, and
-  // Reset takes the option out, so the feed follows the release's default again.
-  const live = !!api.inheritance;
   return (
     <SettingField
       label={POLICY_OPTION_NAME[option] ?? option}
       help={POLICY_HELP[option]}
       id={f.id}
       error={f.error}
-      provenance={
-        live
-          ? api.prov(path, (v) => label(POLICY_OPTION, typeof v === "string" ? v : def))
-          : // Without core's provenance: "Set here" is a value that differs from the default.
-            value === null || value === def
-            ? { source: "default" }
-            : { source: "override", inherited: label(POLICY_OPTION, def) }
+      provenance={api.prov(path, (v) => label(POLICY_OPTION, typeof v === "string" ? v : policyDefault(option, manual)))}
+      onReset={() => api.reset(path)}
+      live={!!api.inheritance}
+    >
+      {(control) => <IdSelect {...control} value={value} onChange={(v) => (v === null ? api.reset(path) : api.set(path, v))} options={["keep", "drop"].map((v) => ({ value: v, label: label(POLICY_OPTION, v) }))} className="w-full sm:w-80" />}
+    </SettingField>
+  );
+}
+
+/** A rule type's handling in words: its mode, and an aggregate's expiry. */
+function modeWords(v: unknown): string {
+  const spec = (v ?? {}) as { mode?: string; expire_after?: string | null };
+  const mode = label(FEED_MODE, spec.mode ?? "replace");
+  return spec.mode === "aggregate" && spec.expire_after ? `${mode}, removed after ${formatSeconds(parseDuration(spec.expire_after))}` : mode;
+}
+
+/**
+ * How one rule type's entries are kept, and for one that keeps adding, how long an entry stays:
+ * one setting (#70: `modes.<type>` is set here or inherited as a whole, the mode with its
+ * expiry), with one source and one Reset. Leaving `aggregate` drops the expiry, which applies to
+ * it alone.
+ */
+function ModeSetting({ api, type }: { api: FeedForm; type: (typeof RULE_TYPES)[number] }) {
+  const path = `modes.${type}`;
+  const spec = (api.get(path) ?? {}) as { mode?: string; expire_after?: string | null };
+  const mode = spec.mode ?? (type === "browser" ? "drop" : "replace");
+  const expiry = spec.expire_after ?? null;
+  const f = api.field(path);
+  const set = (next: { mode: string; expire_after?: string | null }) => api.set(path, next.mode === "aggregate" && next.expire_after ? { mode: next.mode, expire_after: next.expire_after } : { mode: next.mode });
+  return (
+    <SettingField
+      label={`${label(RULE_TYPE, type)} rules`}
+      help={
+        <>
+          {term(RULE_TYPE, type).help} {term(FEED_MODE, mode).help}
+        </>
       }
-      onReset={() => (live ? api.reset(path) : api.set(path, (api.saved?.rule_policy as Record<string, unknown> | null | undefined)?.[option] === def ? def : null))}
-      live={live}
+      id={f.id}
+      error={f.error}
+      provenance={api.prov(path, modeWords)}
+      onReset={() => api.reset(path)}
+      live={!!api.inheritance}
     >
       {(control) => (
-        <IdSelect
-          {...control}
-          value={value}
-          onChange={(v) => (v === null && live ? api.reset(path) : api.set(path, v))}
-          nullable={!live}
-          noneLabel={`${label(POLICY_OPTION, def)} (the default for ${manual ? "a manual list" : "a provider's feed"})`}
-          options={["keep", "drop"].map((v) => ({ value: v, label: label(POLICY_OPTION, v) }))}
-          className="w-full sm:w-80"
-        />
+        <div className="space-y-2">
+          <IdSelect {...control} value={mode} onChange={(m) => set({ mode: m ?? mode, expire_after: expiry })} options={MODE_OPTIONS} className="w-full sm:w-80" />
+          {mode === "aggregate" && (
+            <label className="flex flex-wrap items-center gap-2 text-body">
+              <span>{`${label(RULE_TYPE, type)} entries are removed after`}</span>
+              <DurationInput value={expiry} units={["h", "d"]} onChange={(d) => set({ mode, expire_after: d || null })} unitLabel={`${label(RULE_TYPE, type)} entries are removed after: unit`} />
+              <span className="w-full text-small text-muted-foreground">How long an entry stays after the first accepted update that no longer has it. Empty: it stays until a full replacement.</span>
+            </label>
+          )}
+        </div>
       )}
     </SettingField>
   );
@@ -74,36 +104,20 @@ export function RuleHandling({ api }: { api: FeedForm }) {
   const v = api.v;
   const manual = !v.provider;
   const mode = (t: (typeof RULE_TYPES)[number]) => v.modes?.[t]?.mode ?? (t === "browser" ? "drop" : "replace");
-  const specs: SettingSpec[] = RULE_TYPES.flatMap((t) => [
-    {
-      path: `modes.${t}.mode`,
-      label: `${label(RULE_TYPE, t)} rules`,
-      help: (
-        <>
-          {term(RULE_TYPE, t).help} {term(FEED_MODE, mode(t)).help}
-        </>
-      ),
-      control: { kind: "select" as const, options: MODE_OPTIONS },
-    },
-    {
-      path: `modes.${t}.expire_after`,
-      label: `${label(RULE_TYPE, t)} entries are removed after`,
-      help: "How long an entry stays after the first accepted update that no longer has it.",
-      control: { kind: "duration" as const, units: ["h", "d"] as const },
-      applies: mode(t) === "aggregate" ? { applies: true as const } : { applies: false as const, reason: "Only for a rule type that keeps adding." },
-    },
-  ]);
-  const paths = [...specs.map((s) => s.path), ...POLICY_OPTIONS.map((o) => `rule_policy.${o}`)];
+  const policies = POLICY_OPTIONS.filter((o) => o !== "browser_changes" || mode("browser") !== "drop");
+  const paths = [...RULE_TYPES.map((t) => `modes.${t}`), ...policies.map((o) => `rule_policy.${o}`)];
   return (
     <FormSection
       title="Which rules it keeps"
       description="A change here makes core read the feed's current file again as a new update. It does not download anything."
       errors={api.errorsIn(paths)}
+      inherits={!!api.inheritance}
+      tally={api.tallyIn(paths)}
     >
-      {specs.map((s) => (
-        <Setting key={s.path} api={api} spec={s} />
+      {RULE_TYPES.map((t) => (
+        <ModeSetting key={t} api={api} type={t} />
       ))}
-      {POLICY_OPTIONS.filter((o) => o !== "browser_changes" || mode("browser") !== "drop").map((o) => (
+      {policies.map((o) => (
         <PolicySetting key={o} api={api} option={o} manual={manual} />
       ))}
     </FormSection>
