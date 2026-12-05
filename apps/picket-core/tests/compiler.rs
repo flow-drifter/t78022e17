@@ -1267,6 +1267,51 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
     assert_eq!(heads[0], heads[1], "one after the other, then interleaved");
 }
 
+/// Builds `bundle` and drives its tiering to a fixed point ([`settle_tiered`]).
+async fn build_tiered(c: &Core, bundle: &str) -> Option<String> {
+    c.state.compiler.request(
+        &c.state,
+        bundle,
+        picket_core::compiler::Request {
+            reasons: ["test".to_string()].into(),
+            ..Default::default()
+        },
+        picket_core::scheduler::Priority::P0,
+    );
+    settle_tiered(c, bundle).await
+}
+
+/// Waits for `bundle`'s build and then for the tiering around it to come to rest: the dry run a
+/// proposed split needs is submitted and reported, and the build that applies the released split
+/// has committed, so no later turn of core's own loops asks for another one.
+///
+/// A test that compares heads across runs needs this. A build applies the split its bundle's
+/// builds last applied until the dry run of the proposal reports (bundles.md §2 Tiering), and the
+/// release then asks for one more build. Whether that build lands before the test's next step or
+/// between two of them decides how many deltas the head chains, and so the head id: both are
+/// correct, but they differ, which made the forced-spill comparison below fail under load.
+async fn settle_tiered(c: &Core, bundle: &str) -> Option<String> {
+    assert!(
+        !c.state.compiler.dry_runs_paused(),
+        "with dry runs paused the tiering can't come to rest"
+    );
+    let mut head = None;
+    for pass in 0..8 {
+        // Rather than waiting for the analysis loop's minute: registers the dry runs due,
+        // releases a reported one, and asks for the build that applies it. First, so `settle`
+        // never waits for a split whose dry run nobody has submitted yet.
+        picket_core::compiler::tier::submit_dry_runs(&c.state).await;
+        // The dry run itself runs on the heavy lane, and the build it releases on the compiler.
+        common::idle(c).await;
+        let next = settle(c, bundle).await;
+        if pass > 0 && next == head {
+            return head;
+        }
+        head = next;
+    }
+    panic!("bundle {bundle}: its tiering never came to rest");
+}
+
 fn staging_scratch_flags(staging: &std::path::Path) -> (bool, bool) {
     let mut saw_spill = false;
     let mut saw_ip_spill = false;
@@ -1329,6 +1374,14 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
             c.state.keys.set_test_limits(512, 512);
             c.state.keys.set_ip_runs_limit(4);
         }
+        // Both passes have to make the same builds of m-edge in the same order: its head
+        // records the chain of deltas that led to it, so a build more in one pass gives another
+        // (equally correct) head. So every build here is one the test asks for. The feeds' dirty
+        // set doesn't hand bundles to the compiler while this guard lives (its timers would
+        // otherwise build m-edge 10 s after a save, wherever the test then is), and the analysis
+        // loop doesn't submit dry runs (it would release a split at a time of its own).
+        common::wait::park_analysis(&c).await;
+        let _test_builds_only = c.state.feeds.dirty().suppress_dispatch();
         manual_feed(&c, "m-ads", json!({"format": "adblock"})).await;
         manual_feed(&c, "m-aux", json!({"format": "adblock"})).await;
         manual_feed(&c, "m-ips", json!({"format": "plain"})).await;
@@ -1364,6 +1417,9 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
             }),
         )
         .await;
+        // The new definition builds m-edge and dry runs its first split on its own: both end
+        // here, while the feeds are still empty, rather than in the middle of the saves below.
+        settle_tiered(&c, "m-edge").await;
 
         let mut ads1 = String::from(
             "||a.example^\n\
@@ -1400,7 +1456,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         save(&c, "m-cold", &cold1).await;
 
         // 1. Fresh builds (edge + reference/non-edge).
-        let h1 = build(&c, "m-edge").await.unwrap();
+        let h1 = build_tiered(&c, "m-edge").await.unwrap();
         // Verify the plain CIDR feed folded into > 4 disjoint runs in v4/10 (exceeding the
         // forced `ip_runs_limit = 4` spill threshold).
         let folded_ip_runs = c
@@ -1449,7 +1505,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         }
         save(&c, "m-ads", &ads2).await;
         save(&c, "m-cold", "").await;
-        let h2 = build(&c, "m-edge").await.unwrap();
+        let h2 = build_tiered(&c, "m-edge").await.unwrap();
         assert!(build(&c, "m-warn").await.is_none());
 
         // 3. Full rebuild after definition change (removing cold feed).
@@ -1469,7 +1525,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
             }),
         )
         .await;
-        let h3 = build(&c, "m-edge").await.unwrap();
+        let h3 = build_tiered(&c, "m-edge").await.unwrap();
 
         // 4. Interrupted mid-build recovery: suppress debounced auto-dispatch via `save_only` so
         //    the manual BuildJob owns the bundle guard, drive it until BuildWork (and spilled key,
@@ -1490,7 +1546,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         step_manual_build_until_spill(&c, "m-edge", force_spills).await;
         let recovered = picket_core::compiler::recover(&c.state).await.unwrap();
         assert!(recovered >= 1, "expected recover to schedule interrupted bundle");
-        let h4 = settle(&c, "m-edge").await.unwrap();
+        let h4 = settle_tiered(&c, "m-edge").await.unwrap();
         assert_eq!(c.state.keys.work_files(), 0);
         let staging_after: Vec<_> = std::fs::read_dir(c.dir.path().join("staging"))
             .unwrap()

@@ -768,8 +768,10 @@ fn the_trial_retry_never_scans_the_waiting_rows() {
 async fn a_restore_keeps_the_split_last_applied() {
     let s = Setup::new(None).await;
     // b1's own first build (and any dry run it waits for) must be done before the row below is
-    // written, or its finishing job overwrites released_json (seen in a parallel root run).
+    // written, or its finishing job overwrites released_json (seen in a parallel root run). And
+    // core's own reaction to the setup's configuration changes (as in the test below).
     common::bundles::settle(&s.c, "b1").await;
+    common::idle(&s.c).await;
     // The row below proposes another split than b1's definition, so a dry run is due once it is
     // restored; when that reports, b1's next build applies the definition's split. Held until
     // the restored value is read (seen under load in the 5d53a3f gate).
@@ -821,6 +823,12 @@ async fn a_restore_keeps_the_split_last_applied() {
 async fn a_dry_run_pause_set_mid_submission_holds() {
     let s = Setup::new(None).await;
     common::bundles::settle(&s.c, "b1").await;
+    // Core's own reaction to the setup's configuration changes has to be over before the row
+    // below exists: a `derive_pending` still in flight submits the dry runs the row makes due
+    // and can register one before the pause below is set, and that dry run then reports into
+    // the row (seen once in CI). Nothing changes the configuration after this, so no later turn
+    // of the watch starts.
+    common::idle(&s.c).await;
     // b1's last dry run proposed another split than its definition: a dry run is due.
     let proposed = json!({"hot_max_mib": null, "tiers": {"f-sec": "cold", "f-priv": "hot"}}).to_string();
     let p2 = proposed.clone();
@@ -842,7 +850,10 @@ async fn a_dry_run_pause_set_mid_submission_holds() {
         .pause_next_dry_run_register(Box::pin(async move { st.compiler.set_dry_runs_paused(true) }));
     picket_core::compiler::tier::submit_dry_runs(&s.c.state).await;
     assert!(s.c.state.compiler.dry_runs_paused(), "the hook ran");
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // The point to read the row at: a dry run the pause had let through would be queued on the
+    // heavy lane, and a build it released on the compiler, so both being idle says the pause
+    // held — where a second's sleep only said nothing had happened yet.
+    common::idle(&s.c).await;
     let row =
         s.c.state
             .db

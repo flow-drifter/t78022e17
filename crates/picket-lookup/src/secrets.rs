@@ -188,8 +188,29 @@ fn resolve_values(
 /// How many resolved `(name, value)` pairs [`redact_resolved`] remembers (the newest).
 pub const MAX_REMEMBERED: usize = 256;
 
-/// The remembered pairs and their redactor.
-type Remembered = (Vec<(String, String)>, Arc<Redactor>);
+/// The remembered pairs (the newest [`MAX_REMEMBERED`]) and their redactor.
+#[derive(Default)]
+struct Remembered {
+    pairs: Vec<(String, String)>,
+    redactor: Arc<Redactor>,
+}
+
+impl Remembered {
+    /// Adds `used` to the pairs (bounded: the oldest go first).
+    fn add(&mut self, used: &[(String, String)]) {
+        let fresh: Vec<&(String, String)> = used
+            .iter()
+            .filter(|u| !u.1.is_empty() && !self.pairs.contains(u))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        self.pairs.extend(fresh.into_iter().cloned());
+        let over = self.pairs.len().saturating_sub(MAX_REMEMBERED);
+        self.pairs.drain(..over);
+        self.redactor = Arc::new(Redactor::new(self.pairs.clone()));
+    }
+}
 
 static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
@@ -203,20 +224,12 @@ pub fn remember_values(values: &BTreeMap<String, String>) {
     );
 }
 
-/// Adds `used` to the remembered pairs (bounded: the oldest go first).
+/// Adds `used` to the process-wide remembered pairs.
 fn remember(used: &[(String, String)]) {
-    let mut g = REMEMBERED.lock().unwrap_or_else(|p| p.into_inner());
-    let fresh: Vec<&(String, String)> = used
-        .iter()
-        .filter(|u| !u.1.is_empty() && !g.0.contains(u))
-        .collect();
-    if fresh.is_empty() {
-        return;
-    }
-    g.0.extend(fresh.into_iter().cloned());
-    let over = g.0.len().saturating_sub(MAX_REMEMBERED);
-    g.0.drain(..over);
-    g.1 = Arc::new(Redactor::new(g.0.clone()));
+    REMEMBERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .add(used);
 }
 
 /// Writes what `write` writes as `Debug` output with every resolved secret value redacted
@@ -243,7 +256,12 @@ pub fn debug_redacted(
 /// `text` with every secret value [`resolve`] filled in (the newest [`MAX_REMEMBERED`]) replaced
 /// by its reference: for `Debug` output of resolved configs and requests (README §2 Secrets).
 pub fn redact_resolved(text: &str) -> String {
-    let r = Arc::clone(&REMEMBERED.lock().unwrap_or_else(|p| p.into_inner()).1);
+    let r = Arc::clone(
+        &REMEMBERED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .redactor,
+    );
     r.redact(text)
 }
 
@@ -440,39 +458,69 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// README §2 Bounded: the process-wide record of resolved values keeps the newest
-    /// MAX_REMEMBERED; placeholders (the save path's check) aren't recorded.
+    /// README §2 Bounded: the record of resolved values keeps the newest MAX_REMEMBERED, and its
+    /// redactor covers exactly those. Checked on a record of its own: overflowing the
+    /// process-wide one would evict values other tests have just resolved and expect redacted.
     #[test]
-    fn remembered_values_are_bounded_and_skip_placeholders() {
-        let names: Vec<String> = (0..MAX_REMEMBERED + 20).map(|i| format!("n{i}")).collect();
-        let secrets: BTreeMap<String, String> = names
-            .iter()
-            .map(|n| (n.clone(), format!("bound-test-value-{n}")))
+    fn remembered_values_are_bounded() {
+        let pairs: Vec<(String, String)> = (0..MAX_REMEMBERED + 20)
+            .map(|i| (format!("n{i}"), format!("bound-test-value-n{i:04}")))
             .collect();
-        let cfg = Value::Array(names.iter().map(|n| json!(format!("${{secret:{n}}}"))).collect());
-        resolve(&cfg, &secrets).unwrap();
-        let g = REMEMBERED.lock().unwrap();
-        assert!(g.0.len() <= MAX_REMEMBERED, "{}", g.0.len());
-        assert!(
-            g.0.iter().any(|(n, _)| *n == format!("n{}", MAX_REMEMBERED + 19)),
-            "the newest kept"
+        let mut r = Remembered::default();
+        r.add(&pairs);
+        assert_eq!(r.pairs.len(), MAX_REMEMBERED);
+        assert_eq!(r.pairs, pairs[20..], "the newest kept, in order");
+        let (newest, oldest) = (&pairs[MAX_REMEMBERED + 19].1, &pairs[0].1);
+        assert_eq!(
+            r.redactor.redact(newest),
+            format!("${{secret:n{}}}", MAX_REMEMBERED + 19)
         );
-        drop(g);
+        assert_eq!(
+            r.redactor.redact(oldest),
+            *oldest,
+            "the evicted value is forgotten"
+        );
+        r.add(&[("late".into(), "bound-test-late-value".into())]);
+        assert_eq!(r.pairs.len(), MAX_REMEMBERED);
+        assert_eq!(r.pairs[0], pairs[21], "one more evicts the next oldest");
+        assert_eq!(r.redactor.redact("bound-test-late-value"), "${secret:late}");
+        assert_eq!(
+            r.redactor.redact(&pairs[20].1),
+            pairs[20].1,
+            "the redactor follows the eviction"
+        );
+    }
+
+    /// Resolved values reach the process-wide record (and [`redact_resolved`]); placeholders (the
+    /// save path's check) aren't recorded.
+    #[test]
+    fn resolve_remembers_values_and_placeholders_are_skipped() {
+        let secrets = BTreeMap::from([("remember_me".to_owned(), "remembered-value-31".to_owned())]);
+        resolve(&json!({"h": "Bearer ${secret:remember_me}"}), &secrets).unwrap();
+        assert_eq!(
+            redact_resolved("got remembered-value-31 back"),
+            "got ${secret:remember_me} back"
+        );
         with_placeholders(&json!({"h": "Bearer ${secret:placeholder_only}"})).unwrap();
         assert!(
             !REMEMBERED
                 .lock()
-                .unwrap()
-                .0
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pairs
                 .iter()
                 .any(|(n, _)| n == "placeholder_only")
         );
     }
 
+    // `resolve` adds every value it fills in to the process-wide record, which redacts the
+    // `Debug` output of every test in this binary (`redact_resolved`). Values resolved here are
+    // distinctive, so they can't redact another test's text (a short value such as "x" would
+    // turn its "x.example" into a reference), and the redactor's own tests build theirs directly.
+
     fn secrets() -> BTreeMap<String, String> {
         BTreeMap::from([
             ("key".to_owned(), "s3cr3t/value".to_owned()),
-            ("other".to_owned(), "x".to_owned()),
+            ("other".to_owned(), "sec0nd-v4lue".to_owned()),
         ])
     }
 
@@ -483,7 +531,7 @@ mod tests {
         let r = resolve(&cfg, &secrets()).unwrap();
         assert_eq!(r.config["headers"]["Authorization"], "Bearer s3cr3t/value");
         assert_eq!(r.config["headers"]["${secret:key}"], "k");
-        assert_eq!(r.config["list"][0], "axbx");
+        assert_eq!(r.config["list"][0], "asec0nd-v4luebsec0nd-v4lue");
         assert_eq!(r.config["n"], 1);
         assert_eq!(referenced_names(&cfg).unwrap(), vec!["key", "other"]);
     }
@@ -516,8 +564,7 @@ mod tests {
     }
 
     fn redactor(value: &str) -> Redactor {
-        let secrets = BTreeMap::from([("k".to_owned(), value.to_owned())]);
-        resolve(&json!("${secret:k}"), &secrets).unwrap().redactor
+        Redactor::new(vec![("k".to_owned(), value.to_owned())])
     }
 
     /// README §2 Secrets: every encoding the code can produce is redacted: JSON escaping, Rust

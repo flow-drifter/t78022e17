@@ -49,7 +49,7 @@ impl Setup {
             Some(t) => crate::common::start_core_at(Some(patch), t).await,
             None => crate::common::start_core(Some(patch)).await,
         };
-        c.state.analysis.set_paused(true);
+        crate::common::wait::park_analysis(&c).await;
         manual_feed(&c, "f-sec", json!({"category": "security"})).await;
         manual_feed(&c, "f-priv", json!({"category": "privacy"})).await;
         manual_feed(&c, "f-trial", json!({"category": "security"})).await;
