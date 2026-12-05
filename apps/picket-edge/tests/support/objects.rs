@@ -807,24 +807,55 @@ fn read_by(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSet<String
     out
 }
 
-/// The queries a degraded transition leaves alone (#153 §3.9), and, of those, the ones a split
-/// bundle in union mode decides. `split` is the staged group the transition splits part by part
-/// and `modes` each bundle's mode in the plan, both from the attempt's record.
+/// The bundles `profiles` read under `rev` in a role union mode doesn't cover (#86): a block list
+/// (ladder step 3, which the response stage also runs on an alias) or an include scope, the
+/// attachment's or the provider's own. A bundle in union mode keeps every part it replaces until
+/// phase 3, and the edge reads the retained parts in two places only: an allow list (step 2) and
+/// an exclude scope (`filter::excluded_by`). A degraded split gives union mode to an
+/// exclude-role bundle and to an allow bundle in an include scope (`split_mode`), so if a profile
+/// also reads such a bundle in one of these roles, its parts swap there with no protection, as
+/// §3.9 allows a bundle with two role kinds to.
+fn read_unshielded(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for p in profiles {
+        let Some(s) = rev.profiles.get(p) else { continue };
+        out.extend(s.block.iter().cloned());
+        if let Some((include, _)) = &s.attach {
+            out.extend(include.iter().cloned());
+            if let Some(pr) = &rev.provider {
+                out.extend(pr.include.iter().cloned());
+            }
+        }
+    }
+    out
+}
+
+/// The queries a degraded transition leaves alone (#153 §3.9), and, of those, the ones held only
+/// because union mode keeps them unblocked. `split` is the staged group the transition splits
+/// part by part and `modes` each bundle's mode in the plan, both from the attempt's record.
 ///
 /// A split bundle can decide a query when a profile serving it ([`profile_of`] each revision)
 /// reads that bundle — in its ladder, in its attachment's scope lists or, for an attached
 /// provider, in the provider's own — and the bundle writes a rule bearing on the query's name
 /// ([`decides`]). A bundle with no such rule matches nothing of the query in any state of a
-/// split, which moves keys between shards and can't invent one.
+/// split, which moves keys between shards and can't invent one. The split leaves a query alone
+/// unless such a bundle swaps unprotected for it: one in union mode protects it, because the
+/// edge reads the parts it replaced beside the new ones, unless a serving profile also reads it
+/// in a role union mode doesn't cover ([`read_unshielded`]). Those queries are held, and they
+/// hold union mode itself to the assertion; the second return value marks them.
 ///
-/// The second return value marks the queries a split bundle in union mode decides: the ones that
-/// would hold union mode itself, since a union keeps every part it replaces until phase 3 and the
-/// filter reads both. Holding them is not sound as it stands — a run that did drew false blocks in
-/// the degraded variant, and whether the product or the rule is wrong is open in #86 — so they are
-/// counted, not held.
+/// That union mode protects an allow list relies on what this generator writes. A step-2 allow
+/// isn't monotone in general: under `response_checks: all` it takes a query past a step-3 answer
+/// to the response stage, where a block on the alias or an address can block it, and a union's
+/// retained parts or the transitional allow lists can grow step 2 in a state neither revision
+/// has. Here no bundle writes a rule for a [`CNAMED`] name or an address, and the provider fails
+/// open, so that can't happen. A generator that writes such rules needs this to drop a query
+/// whose serving profile checks every response beside a block bundle with an answer, wherever
+/// step 2 can grow.
 ///
 /// Before #54 a query was dropped as soon as a serving profile listed any split bundle, which
-/// dropped every query of a profile whose ladder held one.
+/// dropped every query of a profile whose ladder held one. Until #86, every query a split bundle
+/// in union mode decided was dropped too.
 pub fn untouched(
     old: &ObjectRevision,
     new: &ObjectRevision,
@@ -832,11 +863,12 @@ pub fn untouched(
     modes: &BTreeMap<String, String>,
     queries: &[ObjectQuery],
 ) -> (Vec<bool>, Vec<bool>) {
-    // Which split bundles run in union mode (#86: not yet a reason to hold their queries).
+    // Which split bundles run in union mode.
     let union = |b: &String| modes.get(b).is_some_and(|m| m.starts_with("Union"));
     // The corpus asks every name from each of five addresses, so the profiles serving an address
     // and the split bundles they read are settled once per address.
-    let mut read: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
+    // Each split bundle they read, and whether union mode protects every role they read it in.
+    let mut read: BTreeMap<IpAddr, Vec<(&String, bool)>> = BTreeMap::new();
     for q in queries {
         if read.contains_key(&q.client) {
             continue;
@@ -846,7 +878,18 @@ pub fn untouched(
             .union(&read_by(new, &profiles))
             .cloned()
             .collect();
-        read.insert(q.client, split.iter().filter(|b| reach.contains(*b)).collect());
+        let unshielded: BTreeSet<String> = read_unshielded(old, &profiles)
+            .union(&read_unshielded(new, &profiles))
+            .cloned()
+            .collect();
+        read.insert(
+            q.client,
+            split
+                .iter()
+                .filter(|b| reach.contains(*b))
+                .map(|b| (b, union(b) && !unshielded.contains(b)))
+                .collect(),
+        );
     }
     let decided = |b: &String, name: &str| {
         [old, new]
@@ -856,11 +899,13 @@ pub fn untouched(
     queries
         .iter()
         .map(|q| {
-            let bundles = &read[&q.client];
-            (
-                !bundles.iter().any(|b| decided(b, &q.name)),
-                bundles.iter().any(|b| union(b) && decided(b, &q.name)),
-            )
+            let deciding: Vec<bool> = read[&q.client]
+                .iter()
+                .filter(|(b, _)| decided(b, &q.name))
+                .map(|(_, shielded)| *shielded)
+                .collect();
+            let held = deciding.iter().all(|s| *s);
+            (held, held && !deciding.is_empty())
         })
         .collect()
 }

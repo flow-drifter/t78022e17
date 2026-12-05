@@ -7868,9 +7868,8 @@ struct ObjectCoverage {
     client_tagged: usize,
     /// Publications with a bundle in union mode.
     union_publications: usize,
-    /// The queries a split bundle in union mode decides at those publications: what holding union
-    /// mode to the assertion would hold (#86).
-    union_decided: usize,
+    /// The queries held at those publications that a split bundle in union mode decides (#86).
+    union_held: usize,
     /// Queries the assertion held at a publication of the transitional runtime.
     transitional_held: usize,
 }
@@ -7908,15 +7907,29 @@ impl ObjectCoverage {
         self.client_tagged += usize::from(by_tag);
     }
 
-    /// A publication the assertion held queries at. `union_decided` counts the queries a split
-    /// bundle in union mode decides at a publication of one: the queries that would hold union
-    /// mode itself, which the gate drops for now (#86). `transitional_held` counts what a
-    /// publication serving the transitional allow lists held, which shows the assertion reached
-    /// those publications, not that the lists are what keeps those queries unblocked.
-    fn note(&mut self, p: &objects::ObjectPublication, held: &Held, transitional: bool) {
+    /// A publication the assertion held queries at, against `revisions`. `union_held` counts the
+    /// queries it compared that a split bundle in union mode decides, at a publication with a
+    /// bundle in union mode (#86): held, and unblocked in every revision, as the assertion takes
+    /// them. Like `transitional_held`, that shows the assertion reached them, not that the
+    /// retained parts are what keeps each one unblocked: some were published before the bundle
+    /// swapped a part. `transitional_held` counts what a publication serving the transitional
+    /// allow lists held, which shows the assertion reached those publications, not that the lists
+    /// are what keeps those queries unblocked.
+    fn note(
+        &mut self,
+        p: &objects::ObjectPublication,
+        held: &Held,
+        transitional: bool,
+        revisions: &[&[objects::Seen]],
+    ) {
         if p.unions > 0 {
             self.union_publications += 1;
-            self.union_decided += held.unions.iter().filter(|u| **u).count();
+            self.union_held += held
+                .unions
+                .iter()
+                .enumerate()
+                .filter(|(i, u)| **u && revisions.iter().all(|r| r[*i] != objects::Seen::Blocked))
+                .count();
         }
         if transitional {
             self.transitional_held += held.all.iter().filter(|h| **h).count();
@@ -7967,9 +7980,10 @@ async fn object_transitions_step_by_step_never_block_what_every_revision_allows(
 /// part (`split_staged`), each step its own batch. The split can block a name both revisions
 /// allow (accepted, alerted), so the intermediate assertion holds the queries it leaves alone:
 /// those no split bundle can decide, because no profile serving them reads it or it writes no
-/// rule bearing on the name ([`objects::untouched`]; half the seeds keep one profile's lists out
-/// of the split entirely), through the layers, unions and transitional runtime of the bundles
-/// around them. The swap equals T's reference, and a failed
+/// rule bearing on the name, and those only split bundles in union mode decide, in a role that
+/// mode protects ([`objects::untouched`]; half the seeds keep one profile's lists out of the
+/// split entirely), through the layers, unions and transitional runtime of the bundles around
+/// them. The swap equals T's reference, and a failed
 /// attempt's revert ends on O exactly: its versions, its answers and each profile's allow list
 /// (the transitional runtime undone).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8064,10 +8078,10 @@ async fn object_gate(gate: Gate) {
             "{coverage:?}"
         );
         // The split no longer drops every query of a profile that lists one, so the assertion
-        // reaches the publications of a union and of the transitional runtime. What it would take
-        // to hold those mechanisms themselves is #86 and 0180's "still not in the gate".
+        // reaches the publications of a union and of the transitional runtime, and it holds the
+        // queries a union decides: union mode itself is held, not just the bundles around it.
         assert!(
-            coverage.union_publications > 0 && coverage.union_decided > 0,
+            coverage.union_publications > 0 && coverage.union_held > 0,
             "{coverage:?}"
         );
         assert!(coverage.transitional_held > 0, "{coverage:?}");
@@ -8076,8 +8090,8 @@ async fn object_gate(gate: Gate) {
 
 /// The queries the gate's intermediate assertion holds for the attempt `x` recorded: all of
 /// them, or, in a degraded transition, those its split leaves alone ([`objects::untouched`]).
-/// `Held.unions` marks those a split bundle in union mode decides, the ones that hold union mode
-/// itself to the assertion.
+/// `Held.unions` marks those held only because a split bundle in union mode protects them, the
+/// ones that hold union mode itself to the assertion.
 struct Held {
     all: Vec<bool>,
     unions: Vec<bool>,
@@ -8491,6 +8505,25 @@ async fn check_object_transition(
             (old, new) = (o, n);
         }
     }
+    // A quarter of the degraded seeds, by index, keep every block bundle both revisions hold as O
+    // has it, so what the split swaps is allow bundles, in union mode. Elsewhere a split block
+    // bundle writes a rule for most of the names an allow bundle decides and drops them: left to
+    // the draw, the queries that hold union mode itself (#86) came up in 12 of 48 seeds and none
+    // of the first eight, which are all the test suite runs. Seeds 6 and 7 of every eight: one
+    // that fails and reverts, one that doesn't (seed 2 would do, but its target holds the suite's
+    // only `$client` rule a client sees differently). A block bundle only one revision holds stays
+    // as drawn, added or dropped whole, so no list names a bundle its revision lacks.
+    if degraded && matches!(seed % 8, 6 | 7) {
+        let mut n = new.clone();
+        for b in objects::BLOCK {
+            if let (Some(spec), true) = (old.bundles.get(b), n.bundles.contains_key(b)) {
+                n.bundles.insert(b.to_owned(), spec.clone());
+            }
+        }
+        if n != old {
+            new = n;
+        }
+    }
     // Half the failing seeds skip T (O, T never activated, T2), by index: once T's attempt
     // fails, core moves on to T2, drawn from T, and the edge goes from O to T2 and back. Drawn
     // apart, so the other draws stay as they were.
@@ -8740,7 +8773,7 @@ async fn check_object_transition(
                     } else {
                         "forward, failing"
                     };
-                    cov.note(p, &held, served_transitional(p, &at_old, &held));
+                    cov.note(p, &held, served_transitional(p, &at_old, &held), &revisions);
                     v.intermediate(&phase(what), &queries, &revisions, &p.seen, &upstream, &held.all);
                 }
                 let chain: Vec<&objects::ObjectPublication> = attempt.iter().chain(back).collect();
@@ -8856,7 +8889,7 @@ async fn check_object_transition(
     records(&forward, &xs.iter().collect::<Vec<_>>(), v);
     let held = held_queries(&x, &old, &new, &queries, cov);
     for p in &seen {
-        cov.note(p, &held, served_transitional(p, &at_old, &held));
+        cov.note(p, &held, served_transitional(p, &at_old, &held), &revisions);
         v.intermediate(&forward, &queries, &revisions, &p.seen, &upstream, &held.all);
     }
     // The way back starts from the state the target went live in: its publications are compared
@@ -8893,7 +8926,7 @@ async fn check_object_transition(
     let held = held_queries(&x, &new, &old, &queries, cov);
     let start = at_target.as_ref().unwrap_or(&at_old);
     for p in &seen {
-        cov.note(p, &held, served_transitional(p, start, &held));
+        cov.note(p, &held, served_transitional(p, start, &held), &back_revisions);
         v.intermediate(
             &back_phase,
             &queries,
