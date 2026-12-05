@@ -233,8 +233,9 @@ function useDatasetReplaced(dataset: string | undefined): boolean {
   const loadedWith = notePageDataset(dataset);
   const replaced = loadedWith !== null && dataset !== undefined && dataset !== loadedWith;
   React.useEffect(() => {
+    // Each dataset that replaced the page's: a second recovery while it stays open reads again.
     if (replaced) resync(qc, true);
-  }, [replaced, qc]);
+  }, [replaced, dataset, qc]);
   return replaced;
 }
 

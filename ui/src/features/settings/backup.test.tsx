@@ -117,7 +117,7 @@ describe("a recovery", () => {
   it("shows a refused backup and that nothing changed", async () => {
     const user = userEvent.setup();
     let state = view(null);
-    mockApi([
+    const { calls } = mockApi([
       { method: "GET", path: "/instance/recovery", body: () => state },
       {
         method: "POST",
@@ -133,6 +133,11 @@ describe("a recovery", () => {
     await chooseAndConfirm(user, backupFile());
     expect(await screen.findByText("The backup was refused. Nothing changed.", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/schema version 25/)).toBeInTheDocument();
+    // Its end is the last thing read: nothing is read again every second once it ended.
+    const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/instance/recovery").length;
+    const n = reads();
+    await new Promise((r) => setTimeout(r, 2500));
+    expect(reads()).toBe(n);
   });
 
   it("says core didn't take the file when it refuses the upload, and offers nothing while one runs", async () => {

@@ -256,6 +256,18 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
     assert_eq!(r.status(), StatusCode::CONFLICT);
     let e: Value = r.json().await.unwrap();
     assert_eq!(e["error"]["code"], "dataset_replaced", "{e}");
+    // A page whose session the recovery ended is asked to sign in first: a request without a
+    // session isn't told about the dataset.
+    let r = common::client()
+        .put(format!("{}/api/ui/v1/secrets/s2", b.base("http")))
+        .header("X-Picket-UI", "1")
+        .header("cookie", common::cookie_for(&old_session))
+        .header("x-picket-dataset", &dataset_before)
+        .json(&json!({"value": "stale"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     // Signing in is no change to the data: a page of the replaced dataset signs in, then reloads.
     let r = common::client()
         .post(format!("{}/api/ui/v1/session", b.base("http")))

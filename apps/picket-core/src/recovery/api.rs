@@ -44,7 +44,13 @@ pub async fn get_backup(
         .recovery
         .begin_backup()
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "busy", BACKUP_BUSY))?;
-    let db_bytes = std::fs::metadata(s.data_dir.join("core.db")).map_or(0, |m| m.len());
+    // The snapshot holds what the database and its write-ahead log hold together.
+    let mut db_bytes = 0u64;
+    for f in ["core.db", "core.db-wal"] {
+        db_bytes += tokio::fs::metadata(s.data_dir.join(f))
+            .await
+            .map_or(0, |m| m.len());
+    }
     let margin = super::margin_for(db_bytes, s.recovery.margins());
     if !super::has_room(&s.data_dir, db_bytes, margin) {
         return Err(no_room("backup's snapshot", margin));
@@ -186,6 +192,20 @@ pub async fn get_recovery(
     }))
 }
 
+/// An upload not recorded yet: removed when its request ends ([`post_recovery`]).
+struct UploadGuard(Option<std::path::PathBuf>);
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take()
+            && let Err(e) = std::fs::remove_file(&p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %p.display(), error = %e, "cannot remove an unrecorded upload; the next start does");
+        }
+    }
+}
+
 /// `POST instance/recovery`: receives a backup to recover the instance from (decision record
 /// 0240). The body streams into `recovery/uploads/` (`413` past the archive bound, `408` when it
 /// stalls, `507` without room); the operation is recorded before the answer (`202`), and its
@@ -245,6 +265,9 @@ pub async fn post_recovery(
         .unwrap_or_default();
     super::ensure_private_dir(&dir).map_err(other)?;
     let idle = s.recovery.stream_idle();
+    // Until the operation is recorded, the upload goes with the request: a refusal, an error, or
+    // a client that goes away (axum then drops this handler) leaves nothing behind.
+    let mut guard = UploadGuard(Some(path.clone()));
     let received = async {
         let f = tokio::fs::OpenOptions::new()
             .write(true)
@@ -285,37 +308,41 @@ pub async fn post_recovery(
         }
         w.flush().await.map_err(|e| other(e.into()))?;
         w.into_inner().sync_all().await.map_err(|e| other(e.into()))?;
+        let d = dir.clone();
+        tokio::task::spawn_blocking(move || crate::util::fsync_dir(&d))
+            .await
+            .map_err(|e| other(anyhow::anyhow!("{e}")))?
+            .map_err(other)?;
         Ok(n)
     }
     .await;
-    let n = match received {
-        Ok(n) => n,
-        Err(e) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort removal of a partial upload"
-            )]
-            let _ = tokio::fs::remove_file(&path).await;
-            return Err(e);
-        }
-    };
+    let n = received?;
     let op = Operation::new(id.clone(), "upload", n);
     {
         let _g = s.recovery.state_lock.lock().await;
         let dir = s.data_dir.clone();
         let rec = op.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             let mut st = super::read_state(&dir)?;
             if st.current.as_ref().is_some_and(|c| !c.phase.is_final()) {
-                anyhow::bail!("a recovery started meanwhile");
+                return Ok(false);
             }
             st.settle();
             st.current = Some(rec);
-            super::write_state(&dir, &st)
+            super::write_state(&dir, &st)?;
+            Ok(true)
         })
         .await
         .map_err(|e| other(anyhow::anyhow!("{e}")))?
-        .map_err(|e| ApiError::new(StatusCode::CONFLICT, "recovery_running", format!("{e:#}")))?;
+        .map_err(other)?;
+        if !recorded {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "recovery_running",
+                "a recovery started meanwhile; wait for it to end",
+            ));
+        }
+        guard.0 = None;
     }
     tracing::info!(operation = %id, bytes = n, "received a backup to recover from; validating it");
     spawn_validation(s.clone(), id);
@@ -408,12 +435,18 @@ async fn finish_validation(
                 false
             }
         };
+        // A refused candidate goes before the refusal is recorded, and the upload after the
+        // outcome is: a stop in between validates the upload again. What a failed removal leaves
+        // goes at the next start (`expire`).
         if !accepted {
             super::remove_any(&super::candidate_dir(&dir, &id2))?;
         }
-        super::remove_any(&super::upload_path(&dir, &id2))?;
         st.settle();
         super::write_state(&dir, &st)?;
+        let upload = super::upload_path(&dir, &id2);
+        if let Err(e) = super::remove_any(&upload) {
+            tracing::warn!(path = %upload.display(), error = %format!("{e:#}"), "cannot remove a validated upload");
+        }
         Ok(accepted)
     })
     .await??;

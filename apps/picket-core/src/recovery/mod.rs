@@ -602,23 +602,35 @@ impl Runtime {
     }
 
     pub fn limits(&self) -> archive::Limits {
-        *self.limits.lock().unwrap_or_else(|p| p.into_inner())
+        *self
+            .limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Tests: lower bounds.
     #[doc(hidden)]
     pub fn set_limits(&self, l: archive::Limits) {
-        *self.limits.lock().unwrap_or_else(|p| p.into_inner()) = l;
+        *self
+            .limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = l;
     }
 
     pub fn margins(&self) -> (u64, u64) {
-        *self.margins.lock().unwrap_or_else(|p| p.into_inner())
+        *self
+            .margins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Tests: a disk without room, or with little.
     #[doc(hidden)]
     pub fn set_margins(&self, floor: u64, cap: u64) {
-        *self.margins.lock().unwrap_or_else(|p| p.into_inner()) = (floor, cap);
+        *self
+            .margins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (floor, cap);
     }
 
     pub fn stream_idle(&self) -> Duration {
@@ -870,6 +882,24 @@ mod tests {
         assert_eq!(file(d.path(), "feeds/x"), "old");
         let st = read_state(d.path()).unwrap();
         assert_eq!(st.recent[0].phase, Phase::Failed);
+    }
+
+    /// A current core.db that can't be read past its first page (here: a table the carry reads is
+    /// gone) carries nothing, and the recovery goes on; one without an admin account keeps the
+    /// backup's.
+    #[test]
+    fn a_damaged_current_database_carries_nothing() {
+        for damage in ["DROP TABLE edge_grants", "DELETE FROM ui_account"] {
+            let d = tempfile::tempdir().unwrap();
+            let id = accepted(d.path());
+            let c = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
+            c.execute_batch(damage).unwrap();
+            drop(c);
+            let at = at_start(d.path()).unwrap();
+            assert_eq!(at.unconfirmed.as_deref(), Some(id.as_str()), "{damage}");
+            assert_eq!(tag_of(d.path()), "new", "{damage}: the backup's password stays");
+            assert_eq!(file(d.path(), "feeds/x"), "new");
+        }
     }
 
     #[test]

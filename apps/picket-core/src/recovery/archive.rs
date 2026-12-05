@@ -484,13 +484,23 @@ pub struct Unpacked {
     pub blake3: [u8; 32],
 }
 
-/// A `Write` that hashes and counts what goes through it.
-struct HashCount(blake3::Hasher, u64);
+/// A `Write` that hashes and counts what goes through it, and fails before it passes `cap` (a
+/// feed file's gzip form unpacks to at most an entry's bound and what is left of the backup's).
+struct HashCount {
+    hasher: blake3::Hasher,
+    n: u64,
+    cap: u64,
+}
+
+const GZ_CAP_PASSED: &str = "the gzip form unpacks larger than its bound";
 
 impl Write for HashCount {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.update(buf);
-        self.1 += buf.len() as u64;
+        if self.n.saturating_add(buf.len() as u64) > self.cap {
+            return Err(io::Error::other(GZ_CAP_PASSED));
+        }
+        self.hasher.update(buf);
+        self.n += buf.len() as u64;
         Ok(buf.len())
     }
 
@@ -537,11 +547,14 @@ pub fn unpack(
     let data = out.join(DATA);
     fs::create_dir(&data)?;
     let manifest = {
-        let mut ar = tar::Archive::new(&mut capped);
+        let mut ar = Ustar {
+            inner: &mut capped,
+            left: 0,
+        };
         read_entries(&mut ar, &data, limits, room, each)?
     };
-    // After the end-of-archive blocks: nothing but zeros up to the end of the frame, and nothing
-    // after the frame.
+    // After the first end-of-archive block: nothing but zeros up to the end of the frame, and
+    // nothing after the frame.
     let mut rest = [0u8; 4096];
     let mut zeros = 0u64;
     loop {
@@ -560,7 +573,24 @@ pub fn unpack(
     if !src.fill_buf()?.is_empty() {
         return Err(invalid("the backup has data after its compressed frame"));
     }
+    // Each file was synced as it was written; its directory entries are too, before the caller
+    // records the unpacked files as there.
+    sync_dirs(out)?;
+    if let Some(p) = out.parent() {
+        crate::util::fsync_dir(p)?;
+    }
     Ok(manifest)
+}
+
+/// Syncs `dir` and every directory under it.
+fn sync_dirs(dir: &Path) -> Result<()> {
+    for e in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            sync_dirs(&e.path())?;
+        }
+    }
+    crate::util::fsync_dir(dir)
 }
 
 /// A read of the archive failed: past a bound, or not a well-formed frame or tar stream (a
@@ -574,64 +604,38 @@ fn io_refusal(e: io::Error) -> Refusal {
     }
 }
 
-fn read_entries<R: Read>(
-    ar: &mut tar::Archive<R>,
+fn read_entries<D: Read>(
+    ar: &mut Ustar<&mut Capped<D>>,
     data: &Path,
     limits: &Limits,
     room: Room<'_>,
     each: &mut dyn FnMut(&Unpacked) -> Result<(), Refusal>,
 ) -> Result<Manifest, Refusal> {
-    let entries = ar.entries().map_err(io_refusal)?;
     let mut manifest: Option<Manifest> = None;
     let mut count = 0u64;
     let mut bytes = 0u64;
+    // What the feed files' gzip forms unpack to, together.
+    let mut inflated = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
-    for entry in entries {
-        let mut entry = entry.map_err(io_refusal)?;
+    while let Some(UstarEntry { name, size }) = ar.next_entry()? {
         count += 1;
-        let kind = entry.header().entry_type();
-        let path = entry
-            .path()
-            .map_err(|e| invalid(format!("an entry's name is unreadable: {e}")))?
-            .into_owned();
-        let name = path
-            .to_str()
-            .ok_or_else(|| invalid("an entry's name isn't UTF-8"))?
-            .to_string();
-        if !matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous) {
-            return Err(invalid(format!(
-                "{name}: only regular files belong in a backup (links, directories and special files are refused)"
-            )));
-        }
-        let size = entry.size();
         let Some(m) = manifest.as_ref() else {
-            if name != MANIFEST {
-                return Err(invalid(format!(
-                    "not a backup: its first entry is {name}, not {MANIFEST}"
-                )));
-            }
-            if size > MAX_MANIFEST {
-                return Err(invalid("the backup's manifest is too large"));
-            }
-            let mut body = Vec::new();
-            (&mut entry)
-                .take(MAX_MANIFEST)
-                .read_to_end(&mut body)
-                .map_err(io_refusal)?;
-            let m = check_manifest(&body, limits)?;
+            let m = read_manifest(ar, &name, size, limits)?;
             // Room for everything it says it holds, before any of it is written.
             room(m.bytes)?;
+            // Past the manifest, the stream unpacks to what it says, with tar's own blocks.
+            let c = &mut *ar.inner;
+            c.cap = c.cap.min(
+                c.n.saturating_add(m.bytes)
+                    .saturating_add(tar_overhead(m.entries)),
+            );
             manifest = Some(m);
             continue;
         };
         if count > m.entries.saturating_add(1) || count > limits.entries {
             return Err(invalid("the backup holds more entries than its manifest says"));
         }
-        let rel = name
-            .strip_prefix(DATA)
-            .and_then(|r| r.strip_prefix('/'))
-            .ok_or_else(|| invalid(format!("{name}: not a path a backup holds")))?;
-        let kind = classify(rel).ok_or_else(|| invalid(format!("{name}: not a path a backup holds")))?;
+        let (rel, kind) = data_path(&name)?;
         if size > limits.entry {
             return Err(invalid(format!(
                 "{name} is larger than {} MiB",
@@ -642,86 +646,17 @@ fn read_entries<R: Read>(
         if bytes > m.bytes {
             return Err(invalid("the backup's files are larger than its manifest says"));
         }
-        let dest = data.join(rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-            .open(&dest)
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    invalid(format!("{name} is in the backup twice"))
-                } else {
-                    Refusal::Other(anyhow::Error::new(e).context(format!("create {}", dest.display())))
-                }
-            })?;
-        let mut hasher = blake3::Hasher::new();
-        // A feed file's gzip form is checked by its text (bounded like any entry).
-        let mut text = matches!(kind, Kind::BlobGz(_))
-            .then(|| flate2::write::GzDecoder::new(HashCount(blake3::Hasher::new(), 0)));
-        // A store file ends with the hash of its body: hashed up to there, the rest kept.
-        let self_hashed = matches!(kind, Kind::Segment(..) | Kind::KeySetFile(..));
-        if self_hashed && size < 32 {
-            return Err(invalid(format!("{name} is too short to be a store file")));
-        }
-        let body = if self_hashed { size - 32 } else { size };
-        let mut trailer = Vec::with_capacity(32);
-        let mut at = 0u64;
-        let mut left = size;
-        while left > 0 {
-            let want = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
-            let n = entry.read(&mut buf[..want]).map_err(io_refusal)?;
-            if n == 0 {
-                return Err(invalid(format!("{name} is cut off")));
-            }
-            let in_body = usize::try_from(body.saturating_sub(at))
-                .unwrap_or(usize::MAX)
-                .min(n);
-            hasher.update(&buf[..in_body]);
-            trailer.extend_from_slice(&buf[in_body..n]);
-            at += n as u64;
-            if let Some(t) = text.as_mut() {
-                t.write_all(&buf[..n])
-                    .map_err(|e| invalid(format!("{name} isn't gzip: {e}")))?;
-                if t.get_ref().1 > limits.entry {
-                    return Err(invalid(format!(
-                        "{name} is larger than {} MiB unpacked",
-                        limits.entry >> 20
-                    )));
-                }
-            }
-            f.write_all(&buf[..n])?;
-            left -= n as u64;
-        }
-        f.sync_all()?;
-        let (size, blake3) = match text {
-            Some(t) => {
-                let HashCount(h, n) = t
-                    .finish()
-                    .map_err(|e| invalid(format!("{name} isn't gzip: {e}")))?;
-                (n, *h.finalize().as_bytes())
-            }
-            None => (size, *hasher.finalize().as_bytes()),
-        };
-        if self_hashed && trailer.as_slice() != blake3.as_slice() {
-            return Err(invalid(format!(
-                "{name} is damaged: it doesn't match its own hash"
-            )));
-        }
-        let u = Unpacked {
-            rel: rel.to_string(),
+        let f = create_file(&data.join(rel), &name)?;
+        let text_cap = limits.entry.min(limits.unpacked.saturating_sub(inflated));
+        let e = DataEntry {
+            name: &name,
+            rel,
             kind,
             size,
-            blake3,
         };
-        if let Kind::Blob(b3) | Kind::BlobGz(b3) = &u.kind
-            && hex::encode(u.blake3) != *b3
-        {
-            return Err(invalid(format!("{name} doesn't match its hash")));
+        let u = copy_entry(ar, f, e, text_cap, &mut buf)?;
+        if matches!(u.kind, Kind::BlobGz(_)) {
+            inflated = inflated.saturating_add(u.size);
         }
         each(&u)?;
     }
@@ -735,6 +670,239 @@ fn read_entries<R: Read>(
         )));
     }
     Ok(m)
+}
+
+/// Tar's own blocks around `entries` files and the manifest: a header and at most a block of
+/// padding each, and the end of the archive.
+fn tar_overhead(entries: u64) -> u64 {
+    entries
+        .saturating_add(1)
+        .saturating_mul(1024)
+        .saturating_add(64 * 1024)
+}
+
+/// A tar stream as core writes it ([`header`]): ustar headers of regular files, nothing else.
+/// Any other entry (a link, a directory, a PAX or GNU extension, a GNU or old-style header) is
+/// refused from its header, before any of its payload is read: nothing in an archive makes this
+/// reader hold more than a header in memory.
+struct Ustar<R> {
+    inner: R,
+    /// The current entry's bytes not read yet, its padding included.
+    left: u64,
+}
+
+/// An entry's header ([`Ustar`]).
+struct UstarEntry {
+    name: String,
+    size: u64,
+}
+
+impl<R: Read> Ustar<R> {
+    /// The next entry, its payload readable through `self`; `None` at the end of the archive.
+    fn next_entry(&mut self) -> Result<Option<UstarEntry>, Refusal> {
+        // What the caller left of the last entry (none in a valid archive), and its padding.
+        io::copy(&mut (&mut self.inner).take(self.left), &mut io::sink()).map_err(io_refusal)?;
+        self.left = 0;
+        let mut raw = [0u8; 512];
+        self.inner.read_exact(&mut raw).map_err(io_refusal)?;
+        if raw.iter().all(|b| *b == 0) {
+            return Ok(None);
+        }
+        let h = tar::Header::from_byte_slice(&raw);
+        let sum: u64 = raw
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if (148..156).contains(&i) {
+                    u64::from(b' ')
+                } else {
+                    u64::from(*b)
+                }
+            })
+            .sum();
+        if h.cksum().ok().map(u64::from) != Some(sum) {
+            return Err(invalid(
+                "the backup is damaged or cut off: a tar header's checksum doesn't match",
+            ));
+        }
+        if h.as_ustar().is_none() {
+            return Err(invalid("not a backup: an entry isn't a ustar header"));
+        }
+        let name = String::from_utf8(h.path_bytes().into_owned())
+            .map_err(|_| invalid("an entry's name isn't UTF-8"))?;
+        if !matches!(
+            h.entry_type(),
+            tar::EntryType::Regular | tar::EntryType::Continuous
+        ) {
+            return Err(invalid(format!(
+                "{name}: only regular files belong in a backup (links, directories, extensions and special files are refused)"
+            )));
+        }
+        let size = h
+            .entry_size()
+            .map_err(|e| invalid(format!("{name}: its size is unreadable: {e}")))?;
+        self.left = size.saturating_add((512 - size % 512) % 512);
+        Ok(Some(UstarEntry { name, size }))
+    }
+}
+
+impl<R: Read> Read for Ustar<R> {
+    /// The current entry's payload (then its padding, which the caller doesn't read).
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let want = usize::try_from(self.left).unwrap_or(usize::MAX).min(buf.len());
+        let n = self.inner.read(&mut buf[..want])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+/// The first entry: the manifest, bounded and checked.
+fn read_manifest<R: Read>(
+    ar: &mut Ustar<R>,
+    name: &str,
+    size: u64,
+    limits: &Limits,
+) -> Result<Manifest, Refusal> {
+    if name != MANIFEST {
+        return Err(invalid(format!(
+            "not a backup: its first entry is {name}, not {MANIFEST}"
+        )));
+    }
+    if size > MAX_MANIFEST {
+        return Err(invalid("the backup's manifest is too large"));
+    }
+    let mut body = Vec::new();
+    ar.take(size).read_to_end(&mut body).map_err(io_refusal)?;
+    if body.len() as u64 != size {
+        return Err(invalid("the backup's manifest is cut off"));
+    }
+    check_manifest(&body, limits)
+}
+
+/// An entry's path under `data/` and what it holds, when a backup holds that path.
+fn data_path(name: &str) -> Result<(&str, Kind), Refusal> {
+    let not_held = || invalid(format!("{name}: not a path a backup holds"));
+    let rel = name
+        .strip_prefix(DATA)
+        .and_then(|r| r.strip_prefix('/'))
+        .ok_or_else(not_held)?;
+    let kind = classify(rel).ok_or_else(not_held)?;
+    Ok((rel, kind))
+}
+
+/// Creates the file an entry unpacks to: never one that exists (a name twice in the backup), and
+/// never through a link.
+fn create_file(dest: &Path, name: &str) -> Result<fs::File, Refusal> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(dest);
+    if let Err(e) = &f
+        && e.kind() == io::ErrorKind::AlreadyExists
+    {
+        return Err(invalid(format!("{name} is in the backup twice")));
+    }
+    f.with_context(|| format!("create {}", dest.display()))
+        .map_err(Refusal::Other)
+}
+
+/// An entry of `data/` about to be unpacked ([`copy_entry`]).
+struct DataEntry<'a> {
+    name: &'a str,
+    rel: &'a str,
+    kind: Kind,
+    size: u64,
+}
+
+/// Copies an entry's bytes to `f`, hashing them as they go: its size and BLAKE3 (a feed file's
+/// gzip form's of its text, which unpacks to at most `text_cap`), checked against what its name
+/// or its own trailing hash says.
+fn copy_entry<R: Read>(
+    src: &mut R,
+    mut f: fs::File,
+    e: DataEntry<'_>,
+    text_cap: u64,
+    buf: &mut [u8],
+) -> Result<Unpacked, Refusal> {
+    let DataEntry {
+        name,
+        rel,
+        kind,
+        size,
+    } = e;
+    let mut hasher = blake3::Hasher::new();
+    // A feed file's gzip form is checked by its text (bounded like any entry).
+    let mut text = matches!(kind, Kind::BlobGz(_)).then(|| {
+        flate2::write::GzDecoder::new(HashCount {
+            hasher: blake3::Hasher::new(),
+            n: 0,
+            cap: text_cap,
+        })
+    });
+    // A store file ends with the hash of its body: hashed up to there, the rest kept.
+    let self_hashed = matches!(kind, Kind::Segment(..) | Kind::KeySetFile(..));
+    if self_hashed && size < 32 {
+        return Err(invalid(format!("{name} is too short to be a store file")));
+    }
+    let body = if self_hashed { size - 32 } else { size };
+    let mut trailer = Vec::with_capacity(32);
+    let mut at = 0u64;
+    while at < size {
+        let want = usize::try_from(size - at).unwrap_or(usize::MAX).min(buf.len());
+        let n = src.read(&mut buf[..want]).map_err(io_refusal)?;
+        if n == 0 {
+            return Err(invalid(format!("{name} is cut off")));
+        }
+        let in_body = usize::try_from(body.saturating_sub(at))
+            .unwrap_or(usize::MAX)
+            .min(n);
+        hasher.update(&buf[..in_body]);
+        trailer.extend_from_slice(&buf[in_body..n]);
+        at += n as u64;
+        if let Some(t) = text.as_mut() {
+            t.write_all(&buf[..n])
+                .map_err(|e| gz_refusal(name, &e, text_cap))?;
+        }
+        f.write_all(&buf[..n])?;
+    }
+    f.sync_all()?;
+    let (size, blake3) = match text {
+        Some(t) => {
+            let h = t.finish().map_err(|e| gz_refusal(name, &e, text_cap))?;
+            (h.n, *h.hasher.finalize().as_bytes())
+        }
+        None => (size, *hasher.finalize().as_bytes()),
+    };
+    if self_hashed && trailer.as_slice() != blake3.as_slice() {
+        return Err(invalid(format!(
+            "{name} is damaged: it doesn't match its own hash"
+        )));
+    }
+    if let Kind::Blob(b3) | Kind::BlobGz(b3) = &kind
+        && hex::encode(blake3) != *b3
+    {
+        return Err(invalid(format!("{name} doesn't match its hash")));
+    }
+    Ok(Unpacked {
+        rel: rel.to_string(),
+        kind,
+        size,
+        blake3,
+    })
+}
+
+/// A gzip form that doesn't unpack, or unpacks past its bound.
+fn gz_refusal(name: &str, e: &io::Error, cap: u64) -> Refusal {
+    if e.to_string().contains(GZ_CAP_PASSED) {
+        invalid(format!("{name} is larger than {} MiB unpacked", cap >> 20))
+    } else {
+        invalid(format!("{name} isn't gzip: {e}"))
+    }
 }
 
 fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
@@ -773,12 +941,16 @@ fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
             limits.unpacked >> 20
         )));
     }
+    let mut seen = std::collections::BTreeSet::new();
     for f in &m.files {
         if classify(&f.path) != Some(Kind::Listed) {
             return Err(invalid(format!(
                 "the manifest lists {}, which a backup doesn't hold",
                 f.path
             )));
+        }
+        if !seen.insert(f.path.as_str()) {
+            return Err(invalid(format!("the manifest lists {} twice", f.path)));
         }
     }
     for r in REQUIRED {
@@ -906,7 +1078,7 @@ mod tests {
     fn archive_of(src: &Path, entries: &[(&str, &[u8], tar::EntryType)]) -> PathBuf {
         let mut tar = tar::Builder::new(Vec::new());
         for (name, bytes, kind) in entries {
-            let mut h = tar::Header::new_gnu();
+            let mut h = tar::Header::new_ustar();
             h.set_size(bytes.len() as u64);
             h.set_entry_type(*kind);
             h.set_mode(0o600);
@@ -1020,6 +1192,62 @@ mod tests {
         assert!(refusal(src.path(), &[(MANIFEST, &sj, reg)], &l).contains("schema version 1"));
         // Cut off: fewer files than the manifest says.
         assert!(refusal(src.path(), &[(MANIFEST, &mj, reg)], &l).contains("incomplete"));
+        // Extensions are refused from their header, before their payload is read (one could
+        // declare any size): PAX ones, GNU long names, and GNU headers.
+        assert!(
+            refusal(
+                src.path(),
+                &[
+                    (MANIFEST, &mj, reg),
+                    ("data/core.db", b"9 a=b\n", tar::EntryType::XHeader)
+                ],
+                &l
+            )
+            .contains("only regular files")
+        );
+        assert!(
+            refusal(
+                src.path(),
+                &[("././@LongLink", b"x", tar::EntryType::GNULongName)],
+                &l
+            )
+            .contains("only regular files")
+        );
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_path(MANIFEST).unwrap();
+        h.set_size(mj.len() as u64);
+        h.set_cksum();
+        tar.append(&h, &mj[..]).unwrap();
+        let raw = tar.into_inner().unwrap();
+        let z = ruzstd::encoding::compress_to_vec(&raw[..], ruzstd::encoding::CompressionLevel::Fastest);
+        let p = src.path().join("gnu.tar.zst");
+        fs::write(&p, z).unwrap();
+        assert!(matches!(
+            unpack(&p, &src.path().join("og"), &l, &mut no_room(), &mut |_| Ok(())),
+            Err(Refusal::Invalid(m)) if m.contains("ustar")
+        ));
+    }
+
+    /// A feed file's gzip form unpacks to at most an entry's bound: a small file that unpacks
+    /// to much more stops there.
+    #[test]
+    fn a_gzip_bomb_is_refused() {
+        let src = tempfile::tempdir().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&vec![0u8; 4 << 20]).unwrap();
+        let gz = gz.finish().unwrap();
+        let mut m = manifest(&[]);
+        m.entries = 1;
+        m.bytes = gz.len() as u64;
+        let mj = serde_json::to_vec(&m).unwrap();
+        let name = format!("data/blobs/ab/{}.gz", "ab".repeat(32));
+        let small = Limits {
+            entry: 1 << 20,
+            ..Limits::default()
+        };
+        let reg = tar::EntryType::Regular;
+        assert!(refusal(src.path(), &[(MANIFEST, &mj, reg), (&name, &gz, reg)], &small).contains("unpacked"));
     }
 
     #[test]

@@ -99,7 +99,9 @@ fn validate_in(
         Ok(())
     };
     let manifest = archive::unpack(archive_path, out, limits, room, &mut add)?;
-    index.execute_batch("COMMIT").context("index the candidate")?;
+    index
+        .execute_batch("COMMIT; CREATE INDEX files_by_name ON files(kind, name, dir);")
+        .context("index the candidate")?;
     let data = out.join(archive::DATA);
 
     // 2. The listed files.
@@ -172,6 +174,9 @@ fn validate_in(
         let mut st = c.prepare("SELECT fingerprint FROM lanca_roots")?;
         st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
+    if lanca.fingerprint() != manifest.lanca_fingerprint {
+        return Err(invalid("the backup's LAN CA isn't the one its manifest names"));
+    }
     if !roots.is_empty() && roots != [lanca.fingerprint()] {
         return Err(invalid(
             "the backup's LAN CA files aren't the root its database holds",
@@ -261,6 +266,17 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
          LIMIT 1",
     )? {
         return Err(invalid(format!("the backup lacks blob {b}, or holds it at another size")));
+    }
+    // A blob of any kind but a feed file's is kept as its plain file, which edges are served.
+    if let Some(b) = first(
+        "SELECT b.blake3 FROM blobs b
+         WHERE b.kind NOT IN ('download', 'manual_file')
+           AND NOT EXISTS (SELECT 1 FROM idx.files f WHERE f.kind = 'blob' AND f.name = b.blake3)
+         LIMIT 1",
+    )? {
+        return Err(invalid(format!(
+            "the backup holds blob {b} only in its gzip form"
+        )));
     }
     if let Some(f) = first(
         "SELECT f.rel FROM idx.files f LEFT JOIN blobs b ON b.blake3 = f.name

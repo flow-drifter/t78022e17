@@ -40,6 +40,14 @@ pub const CLEARED: &[&str] = &[
     "browser_lists",
 ];
 
+/// Positions in the left-out logs that rows the snapshot keeps hold, reset in the snapshot: an
+/// alert's evidence backfill (the partitions' rowids it still copies) and a running tier dry
+/// run's place in the partitions it replays, which starts again.
+const RESET: &[&str] = &[
+    "UPDATE alert_evidence_rules SET backfill_json = NULL",
+    "UPDATE tier_dry_runs SET progress_json = NULL WHERE status = 'running'",
+];
+
 /// What a backup leaves out, as the manifest says it.
 pub const EXCLUDED: &[&str] = &[
     "query logs (logs/) and the progress of the work that reads them",
@@ -137,77 +145,11 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
         c.execute("VACUUM INTO ?1", [db.to_string_lossy()])
             .context("snapshot core.db")?;
     }
-    let mut links = Vec::new();
-    let mut blob_files = Vec::new();
-    {
-        let c = rusqlite::Connection::open(&db)?;
-        for t in CLEARED {
-            c.execute(&format!("DELETE FROM \"{t}\""), [])
-                .with_context(|| format!("clear {t} in the snapshot"))?;
-        }
-        // One file, no journal beside it.
-        c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
-        let mut st = c.prepare("SELECT blake3 FROM blobs")?;
-        let mut rows = st.query([])?;
-        while let Some(r) = rows.next()? {
-            let b3: String = r.get(0)?;
-            blob_files.push(b3);
-        }
-        drop(rows);
-        drop(st);
-        // A damaged store's files may be missing: its row makes the recovered instance rebuild
-        // it, as this one does.
-        let mut st = c.prepare(
-            "SELECT s.dir, s.file, s.bytes FROM feed_segments s JOIN feed_store f ON f.dir = s.dir
-             WHERE f.damaged IS NULL",
-        )?;
-        let mut rows = st.query([])?;
-        while let Some(r) = rows.next()? {
-            let dir: i64 = r.get(0)?;
-            let file: String = r.get(1)?;
-            let rel = format!("feeds/{dir}/{file}");
-            links.push((
-                rel.clone(),
-                from.store_root.join(&rel),
-                crate::util::nonneg(r.get(2)?),
-            ));
-        }
-        drop(rows);
-        drop(st);
-        let mut st = c.prepare("SELECT dir, files_json FROM bundle_store WHERE damaged IS NULL")?;
-        let mut rows = st.query([])?;
-        while let Some(r) = rows.next()? {
-            let dir: i64 = r.get(0)?;
-            let files: Vec<crate::store::keys::FileRow> =
-                serde_json::from_str(&r.get::<_, String>(1)?).context("a bundle_store row's files")?;
-            for f in files {
-                let rel = format!("bundles/{dir}/{}", f.file);
-                links.push((rel.clone(), from.store_root.join(&rel), f.bytes));
-            }
-        }
-    }
+    let (blob_files, mut links) = named_files(&db, &from.store_root)?;
     // A blob is in the store as its plain file, a feed file's gzip form, or both (`blobs`
     // module docs): each form that is there goes, and one must be.
     for b3 in blob_files {
-        let rel = format!("{}/{}/{b3}", crate::blobs::BLOBS_DIR, b3.get(..2).unwrap_or("xx"));
-        let mut found = false;
-        for (rel, p) in [
-            (rel.clone(), crate::blobs::path(&from.data_dir, &b3)?),
-            (format!("{rel}.gz"), crate::blobs::gz_path(&from.data_dir, &b3)?),
-        ] {
-            match fs::symlink_metadata(&p) {
-                Ok(m) if m.is_file() => {
-                    links.push((rel, p, m.len()));
-                    found = true;
-                }
-                Ok(_) => return Err(anyhow!("{} isn't a file", p.display())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
-            }
-        }
-        if !found {
-            return Err(Gone(rel).into());
-        }
+        links.extend(blob_forms(&from.data_dir, &b3)?);
     }
     let (mut blobs, mut segments, mut key_files) = (0u64, 0u64, 0u64);
     for (rel, src, size) in links {
@@ -215,16 +157,7 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
         if let Some(p) = dst.parent() {
             ensure_private_dir(p)?;
         }
-        match fs::hard_link(&src, &dst) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Gone(rel).into()),
-            // Another file system (tests' stores) or no links allowed: a copy.
-            Err(_) => match fs::copy(&src, &dst) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Gone(rel).into()),
-                Err(e) => return Err(e).with_context(|| format!("copy {}", src.display())),
-            },
-        }
+        link_or_copy(&src, &dst, &rel)?;
         let got = fs::metadata(&dst)?.len();
         if got != size {
             return Err(anyhow!("{rel} is {got} bytes; its row says {size}"));
@@ -274,6 +207,7 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             .context("the marker is unreadable")?;
     let fingerprint = crate::identity::fingerprint_from_cert_file(&data.join(crate::identity::IDENTITY_DIR))?;
     let lanca = crate::lanca::LanCa::load(&data.join(crate::lanca::LANCA_DIR))?;
+    same_lanca_root(&data.join("core.db"), &lanca.fingerprint())?;
     snap.manifest = Manifest {
         format: archive::FORMAT.into(),
         format_version: archive::FORMAT_VERSION,
@@ -292,6 +226,107 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
         excluded: EXCLUDED.iter().map(|s| (*s).to_string()).collect(),
     };
     Ok(snap)
+}
+
+/// The LAN CA files are the root the snapshot's database holds (none before core's first start).
+/// Online, the rotation lock keeps them together; offline, a core stopped during a rotation left
+/// them apart until its next start finishes it.
+fn same_lanca_root(db: &Path, fingerprint: &str) -> Result<()> {
+    let c = rusqlite::Connection::open(db)?;
+    let roots = c
+        .prepare("SELECT fingerprint FROM lanca_roots")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !roots.is_empty() && roots != [fingerprint] {
+        return Err(anyhow!(
+            "the LAN CA files aren't the root core.db holds, as after a stop during a LAN CA \
+             rotation: start core once, so it finishes the rotation, then back up again"
+        ));
+    }
+    Ok(())
+}
+
+/// A file the snapshot names: its path in the backup, where it is, and the size its row records.
+type Link = (String, PathBuf, u64);
+
+/// Clears the snapshot's progress tables ([`CLEARED`], [`RESET`]) and reads what it names: its blobs, and
+/// the files of its feed and key-set stores that aren't damaged.
+fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<String>, Vec<Link>)> {
+    let c = rusqlite::Connection::open(db)?;
+    for t in CLEARED {
+        c.execute(&format!("DELETE FROM \"{t}\""), [])
+            .with_context(|| format!("clear {t} in the snapshot"))?;
+    }
+    for sql in RESET {
+        c.execute(sql, [])
+            .with_context(|| format!("reset in the snapshot: {sql}"))?;
+    }
+    // One file, no journal beside it.
+    c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+    let blobs = c
+        .prepare("SELECT blake3 FROM blobs")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    // A damaged store's files may be missing: its row makes the recovered instance rebuild
+    // it, as this one does.
+    let mut links = c
+        .prepare(
+            "SELECT s.dir, s.file, s.bytes FROM feed_segments s JOIN feed_store f ON f.dir = s.dir
+             WHERE f.damaged IS NULL",
+        )?
+        .query_map([], |r| {
+            let rel = format!("feeds/{}/{}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
+            Ok((rel.clone(), store_root.join(&rel), crate::util::nonneg(r.get(2)?)))
+        })?
+        .collect::<rusqlite::Result<Vec<Link>>>()?;
+    let mut st = c.prepare("SELECT dir, files_json FROM bundle_store WHERE damaged IS NULL")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let dir: i64 = r.get(0)?;
+        let files: Vec<crate::store::keys::FileRow> =
+            serde_json::from_str(&r.get::<_, String>(1)?).context("a bundle_store row's files")?;
+        for f in files {
+            let rel = format!("bundles/{dir}/{}", f.file);
+            links.push((rel.clone(), store_root.join(&rel), f.bytes));
+        }
+    }
+    Ok((blobs, links))
+}
+
+/// The forms of blob `b3` in the store: its plain file, its gzip form, or both; at least one.
+fn blob_forms(data_dir: &Path, b3: &str) -> Result<Vec<Link>> {
+    let rel = format!("{}/{}/{b3}", crate::blobs::BLOBS_DIR, b3.get(..2).unwrap_or("xx"));
+    let mut found = Vec::new();
+    for (rel, p) in [
+        (rel.clone(), crate::blobs::path(data_dir, b3)?),
+        (format!("{rel}.gz"), crate::blobs::gz_path(data_dir, b3)?),
+    ] {
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.is_file() => found.push((rel, p, m.len())),
+            Ok(_) => return Err(anyhow!("{} isn't a file", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
+        }
+    }
+    if found.is_empty() {
+        return Err(Gone(rel).into());
+    }
+    Ok(found)
+}
+
+/// Links `src` into the snapshot (a copy on another file system, or where links aren't
+/// allowed); a file that has gone is [`Gone`].
+fn link_or_copy(src: &Path, dst: &Path, rel: &str) -> Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Gone(rel.to_string()).into()),
+        // Another file system (tests' stores) or no links allowed: a copy.
+        Err(_) => match fs::copy(src, dst) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Gone(rel.to_string()).into()),
+            Err(e) => Err(e).with_context(|| format!("copy {}", src.display())),
+        },
+    }
 }
 
 fn copy_file(from: &Path, to: &Path, rel: &str) -> Result<()> {

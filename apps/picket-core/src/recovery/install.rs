@@ -84,7 +84,7 @@ fn put_marker(from: &Path, data_dir: &Path) -> Result<()> {
     let bytes =
         fs::read(from.join(MARKER)).with_context(|| format!("read {}", from.join(MARKER).display()))?;
     serde_json::from_slice::<crate::instance::Marker>(&bytes).context("the marker is unreadable")?;
-    crate::util::write_atomic(&data_dir.join(MARKER), &bytes, 0o600)
+    crate::util::write_atomic(&data_dir.join(MARKER), &bytes, 0o640)
 }
 
 fn keep_marker(data_dir: &Path, to: &Path) -> Result<()> {
@@ -172,6 +172,27 @@ pub fn roll_back(
     Ok(())
 }
 
+/// Copies what stays local from the attached current database (`cur`): its admin account, when it
+/// has one, and the edges' own state for edges whose id and key match (module docs).
+fn carry_local(c: &rusqlite::Connection) -> Result<()> {
+    c.execute_batch(
+        "DELETE FROM main.ui_account WHERE EXISTS (SELECT 1 FROM cur.ui_account);
+         INSERT INTO main.ui_account SELECT * FROM cur.ui_account;
+         DROP TABLE IF EXISTS temp.carried_edges;
+         CREATE TEMP TABLE carried_edges AS
+             SELECT m.id AS id FROM main.edges m JOIN cur.edges c ON c.id = m.id AND c.key_sha256 = m.key_sha256;",
+    )
+    .context("carry the admin account")?;
+    for t in EDGE_TABLES {
+        c.execute_batch(&format!(
+            "DELETE FROM main.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);
+             INSERT INTO main.\"{t}\" SELECT * FROM cur.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);"
+        ))
+        .with_context(|| format!("carry {t}"))?;
+    }
+    Ok(())
+}
+
 /// Writes into the candidate's `core.db` at `cand_db` what stays with the instance being
 /// replaced (decision record 0240, What stays local), from the data directory's `core.db` when
 /// there is one, and a new dataset id; returns that id. Run again after an interruption, it
@@ -211,21 +232,17 @@ pub fn carry(data_dir: &Path, cand_db: &Path) -> Result<String> {
         };
     let now = crate::util::now_ts();
     let dataset = super::new_dataset_id();
-    let tx = c.transaction()?;
+    let mut tx = c.transaction()?;
     if attached {
-        tx.execute_batch(
-            "DELETE FROM main.ui_account;
-             INSERT INTO main.ui_account SELECT * FROM cur.ui_account;
-             DROP TABLE IF EXISTS temp.carried_edges;
-             CREATE TEMP TABLE carried_edges AS
-                 SELECT m.id AS id FROM main.edges m JOIN cur.edges c ON c.id = m.id AND c.key_sha256 = m.key_sha256;",
-        )?;
-        for t in EDGE_TABLES {
-            tx.execute_batch(&format!(
-                "DELETE FROM main.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);
-                 INSERT INTO main.\"{t}\" SELECT * FROM cur.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);"
-            ))
-            .with_context(|| format!("carry {t}"))?;
+        // All or nothing: a current core.db that can't be read past its first page (the damage a
+        // recovery may be the remedy for) carries nothing, and the recovery goes on.
+        let sp = tx.savepoint()?;
+        match carry_local(&sp) {
+            Ok(()) => sp.commit()?,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "the current core.db can't be read; nothing is carried into the recovered instance");
+                drop(sp);
+            }
         }
     }
     tx.execute("UPDATE edge_named SET active_at = NULL, named_at = ?1", [&now])?;

@@ -46,8 +46,10 @@ A backup leaves out the query logs, `metrics.db`, the browser lists (rebuilt at 
 `staging/`, `recovery/` and `initial-password`. The snapshot holds empty the tables that follow
 the logs or `metrics.db` (`recovery::backup::CLEARED`): progress through partitions by row id,
 analysis waiting on records, transition windows, metric increments, `edge_events` and
-`browser_lists`. Kept, they would point into partitions that a recovered instance doesn't have,
-or into a new partition with the same hour's name. A recovered instance starts with empty logs and
+`browser_lists`. The positions in the logs that kept rows hold are reset too
+(`recovery::backup::RESET`): an alert's evidence backfill, and a running tier dry run, which starts
+again. Kept, they would point into partitions that a recovered instance doesn't have, or into a
+new partition with the same hour's name. A recovered instance starts with empty logs and
 metrics, as a new instance does.
 
 **Sensitive.** A backup holds `secrets.key` beside the secrets it opens, core's identity key and
@@ -73,17 +75,25 @@ streamed from them, and they go when the download ends. The LAN CA's files are c
 rotation lock is held, and the web certificate's while its own lock is held.
 
 So a backup doesn't stop core. Only one runs at a time, and it needs free space for its copy of
-`core.db` plus a margin (`507` otherwise). A download that takes no data for 60 s is ended. The
-offline `picket-core backup --output FILE` writes the same archive while core is stopped.
+`core.db` and its write-ahead log plus a margin (`507` otherwise). A download that takes no data
+for 60 s is ended. The offline `picket-core backup --output FILE` writes the same archive while
+core is stopped. It refuses a data directory whose LAN CA files aren't the root `core.db` holds (a
+core stopped during a LAN CA rotation, which its next start finishes).
 
 ### Recovery
 
 1. **Receive.** `POST instance/recovery` (or `picket-core recover --archive FILE`, offline)
    streams the file into `recovery/uploads/`. The operation is written to `recovery/state.json`
-   before the `202`, so a client that goes away abandons nothing.
+   before the `202`, so a client that goes away afterwards abandons nothing; one that goes away
+   before it leaves no upload behind. The offline command validates the file where it is and
+   records the operation once it is accepted or refused, so a stop halfway leaves nothing to
+   resume.
 2. **Validate** in the background, before anything changes:
    - the archive's bounds;
-   - each entry: a regular file under a known path, not seen before;
+   - each entry: a ustar header of a regular file under a known path, not seen before. Any other
+     header (a link, a directory, a PAX or GNU extension) is refused from the header, before any
+     of its payload is read, and a feed file's gzip form unpacks to at most an entry's bound and
+     what is left of the archive's;
    - the manifest's format and schema version;
    - free space for what it unpacks to;
    - every listed file against the manifest;
@@ -93,20 +103,24 @@ offline `picket-core backup --output FILE` writes the same archive while core is
      file's gzip form by its text), with none missing and none extra;
    - the marker against the manifest;
    - the identity key against its certificate, and the fingerprint against the manifest;
-   - the LAN CA key against its root, and that root against `lanca_roots`;
+   - the LAN CA key against its root, that root against the manifest and against `lanca_roots`
+     (empty before an instance's first start);
+   - each blob of a kind edges are served as its plain file;
    - every secret against `secrets.key`;
    - the configuration as this release loads it: every module a provider names in this build,
      and no dangling reference.
 
    A refused backup is `rejected` with the reason, and its files go. A stop during validation
    leaves the operation `validating`, and the next start validates it again.
-3. **Restart.** An accepted backup makes core stop and execute itself again in place (`execve` of
-   the same binary and arguments). No thread, task or open file of the old process survives, and
+3. **Restart.** An accepted backup makes core stop and, once its runtime has shut down (its tasks
+   and blocking jobs end, for at most 10 s), execute itself again in place (`execve` of the same
+   binary and arguments). No thread, task or open file of the old process survives, and
    the supervisor never sees core stop, so `Restart=on-failure` and Docker's `on-failure` policy
    need no change. If the exec fails, core exits 1 and the supervisor starts it.
 4. **Install** at the next start, under the data directory's lock and before any database is
    opened (`recovery::at_start`). First, what stays local is written into the candidate's
-   `core.db` (below), with a new dataset id. Then the current instance is parked under
+   `core.db` (below), with a new dataset id. A current `core.db` that can't be read carries
+   nothing: the recovery may be the remedy for it. Then the current instance is parked under
    `recovery/previous/<op>`, and the candidate is moved into its place. Each move is a rename on
    the same file system, and each step is recorded in `state.json` before it starts, so an
    interrupted install finishes at the next start. Moving `core.db-wal` and `core.db-shm` with
@@ -136,7 +150,8 @@ schema versions is #82's portable configuration.
 What the instance being replaced knows better than the backup:
 
 - **The admin password** (`ui_account`). Whoever recovers is signed in with it. Recovering onto a
-  new instance (`init`, then recover) keeps the new instance's password.
+  new instance (`init`, then recover) keeps the new instance's password; a `core.db` without an
+  account keeps the backup's.
 - **Browser sessions** live in memory only (decision record 0009), so none survives the restart.
 - **The edges' own state**, for every edge that both have with the same id and key:
   - `edge_status`, `edge_keys` and `edge_boots`: what the edge last reported;
@@ -179,7 +194,9 @@ replayed, so a rejected save never becomes active.
 
 `GET identity` carries the dataset id (`dataset`, a new one at every recovery). A page sends it
 with each change (`X-Picket-Dataset`). A change made from another dataset is refused with
-`409 dataset_replaced`, so a stale tab can never overwrite the recovered state. Pages also compare
+`409 dataset_replaced`, so a stale tab can never overwrite the recovered state. The check comes
+after the session's: a recovery ends every session, so such a tab is asked to sign in first, and
+a request without a session learns nothing about the dataset. Pages also compare
 the id each time their event socket opens. A tab that was offline during the recovery notices on
 reconnect, and discards what it read. Drafts stay in their forms: saving one is refused until it is
 made again.

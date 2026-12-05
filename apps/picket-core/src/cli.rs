@@ -200,7 +200,15 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
         }
         Cmd::Run { dir, any_port } => {
             reexec_with_env(&dir.data_dir)?;
-            runtime()?.block_on(crate::run::run_with_modules(dir.data_dir, any_port, modules))
+            let rt = runtime()?;
+            let stopped = rt.block_on(crate::run::run_with_modules(dir.data_dir, any_port, modules))?;
+            // Every task and blocking job of this run ends (or is given up on) before a restart
+            // replaces the process.
+            rt.shutdown_timeout(RUNTIME_SHUTDOWN);
+            match stopped {
+                crate::run::Stopped::Signal => Ok(()),
+                crate::run::Stopped::Restart => Err(crate::run::reexec()),
+            }
         }
         Cmd::Identity { dir } => {
             let fp =
@@ -296,6 +304,9 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
         }
     }
 }
+
+/// How long a stopping run waits for its tasks and blocking jobs.
+const RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn runtime() -> Result<tokio::runtime::Runtime, ExitError> {
     tokio::runtime::Builder::new_multi_thread()
@@ -424,7 +435,7 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
     let written = (|| -> anyhow::Result<u64> {
         let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);
         let n = snap.write(&mut w)?;
-        let f = w.into_inner().map_err(|e| e.into_error())?;
+        let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
         f.sync_all()?;
         Ok(n)
     })();
@@ -467,10 +478,9 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
     let size = std::fs::metadata(archive)
         .map_err(|e| ExitError::failed(format!("cannot read {}: {e}", archive.display())))?
         .len();
+    // Recorded once its validation ends: a recover that stops midway leaves only its candidate,
+    // which the next start removes, and nothing for that start to resume.
     let mut op = crate::recovery::Operation::new(crate::recovery::new_id(), "cli", size);
-    st.settle();
-    st.current = Some(op.clone());
-    crate::recovery::write_state(data_dir, &st).map_err(fail)?;
     let out = crate::recovery::candidate_dir(data_dir, &op.id);
     let margins = (crate::recovery::DISK_MARGIN_FLOOR, crate::recovery::DISK_MARGIN);
     let mut room = |more: u64| -> Result<(), crate::recovery::archive::Refusal> {
@@ -509,8 +519,8 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
         }
     };
     op.updated_at = crate::util::now_ts();
-    crate::recovery::write_op(data_dir, &op).map_err(fail)?;
-    let mut st = crate::recovery::read_state(data_dir).map_err(fail)?;
+    st.settle();
+    st.current = Some(op.clone());
     st.settle();
     crate::recovery::write_state(data_dir, &st).map_err(fail)?;
     if accepted {

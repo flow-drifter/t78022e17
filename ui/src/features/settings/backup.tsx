@@ -33,14 +33,16 @@ const backupListeners = new Set<() => void>();
 
 function setBackupJob(patch: Partial<BackupJob>) {
   backupJob = { ...backupJob, ...patch };
-  for (const l of [...backupListeners]) l();
+  for (const l of backupListeners) l();
 }
 
 function useBackupJob(): BackupJob {
   return React.useSyncExternalStore(
     (cb) => {
       backupListeners.add(cb);
-      return () => void backupListeners.delete(cb);
+      return () => {
+        backupListeners.delete(cb);
+      };
     },
     () => backupJob,
   );
@@ -113,23 +115,19 @@ function BackupPanel() {
               {formatBytes(job.received)} so far
             </span>
           )}
-          <span role="status" className="sr-only">
-            {job.downloading ? "The backup is downloading." : ""}
-          </span>
+          <output className="sr-only">{job.downloading ? "The backup is downloading." : ""}</output>
         </div>
         <p className="text-small text-muted-foreground">
           Core keeps serving while it writes the backup. The page holds the file until the browser saves it; for a very large instance, use{" "}
           <code>picket-core backup</code> on the server instead.
         </p>
         {!job.downloading && job.doneAt !== null && job.error === null && !job.cancelled && (
-          <p role="status" className="text-body text-ok-foreground" data-slot="backup-done">
+          <output className="block text-body text-ok-foreground" data-slot="backup-done">
             Backed up at {formatTime(job.doneAt)}. The file is in this browser's downloads.
-          </p>
+          </output>
         )}
         {!job.downloading && job.cancelled && (
-          <p role="status" className="text-body text-muted-foreground">
-            The backup was cancelled. No file was saved.
-          </p>
+          <output className="block text-body text-muted-foreground">The backup was cancelled. No file was saved.</output>
         )}
         {job.error !== null && (
           <p role="alert" className="text-body text-attention-foreground" data-slot="backup-error">
@@ -164,21 +162,43 @@ export function phaseText(op: RecoveryOperation, restarting: boolean): string {
   }
 }
 
-function useRecovery(polling: boolean) {
+/** Whether `v` shows an operation under way, or not yet the end of the one this page sent. */
+function following(v: RecoveryView | undefined, sentId: string | null): boolean {
+  const current = v?.current ?? null;
+  if (current !== null && UNDER_WAY.has(current.phase)) return true;
+  if (sentId === null) return false;
+  const ops = [...(current ? [current] : []), ...(v?.recent ?? [])];
+  return !ops.some((o) => o.id === sentId && !UNDER_WAY.has(o.phase));
+}
+
+/** A read that failed on its way (core restarting): worth asking again; a refusal isn't. */
+const transient = (e: unknown) => e instanceof ApiError && (e.status === 0 || e.status >= 500);
+
+/**
+ * Core's recovery operations. While one runs, or until the one this page sent (`sentId`) ends,
+ * they are read every second: nothing else says when it moves on, and through core's restart a
+ * read fails, so a failure on its way is asked again until core answers.
+ */
+function useRecovery(sentId: string | null) {
+  const qc = useQueryClient();
   return useQuery({
     queryKey: qk.recovery,
     queryFn: ({ signal }) => request<RecoveryView>("GET", "/instance/recovery", { signal }),
-    // While an operation runs, nothing else says when it moves on. Through core's restart a read
-    // fails: it is asked again until core answers.
-    refetchInterval: polling ? 1000 : false,
-    retry: polling ? Infinity : 1,
+    refetchInterval: (q) => (following(q.state.data, sentId) ? 1000 : false),
+    retry: (n, e) => (following(qc.getQueryData<RecoveryView>(qk.recovery), sentId) ? transient(e) : n < 1),
     retryDelay: 2000,
   });
 }
 
-function OperationLine({ op, restarting }: { op: RecoveryOperation; restarting: boolean }) {
-  const tone =
-    op.phase === "completed" ? "text-ok-foreground" : op.phase === "rejected" || op.phase === "failed" ? "text-attention-foreground" : "text-foreground";
+/** The colour of an operation's phase: done, refused or failed, or under way. */
+function phaseTone(phase: RecoveryOperation["phase"]): string {
+  if (phase === "completed") return "text-ok-foreground";
+  if (phase === "rejected" || phase === "failed") return "text-attention-foreground";
+  return "text-foreground";
+}
+
+function OperationLine({ op, restarting }: Readonly<{ op: RecoveryOperation; restarting: boolean }>) {
+  const tone = phaseTone(op.phase);
   return (
     <li className="space-y-0.5" data-slot="recovery-operation" data-phase={op.phase}>
       <p className={tone}>{phaseText(op, restarting)}</p>
@@ -200,26 +220,23 @@ function OperationLine({ op, restarting }: { op: RecoveryOperation; restarting: 
   );
 }
 
-function RecoverPanel({ draftDirty }: { draftDirty: boolean }) {
+function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
   const qc = useQueryClient();
   const connection = useConnection();
   const [file, setFile] = React.useState<File | null>(null);
   const [confirming, setConfirming] = React.useState(false);
-  const [sent, setSent] = React.useState(false);
+  const [sentId, setSentId] = React.useState<string | null>(null);
   const input = React.useRef<HTMLInputElement>(null);
-  const first = useRecovery(sent);
-  const current = first.data?.current ?? null;
-  const polling = sent || (current !== null && UNDER_WAY.has(current.phase));
-  const view = useRecovery(polling);
-  const data = view.data ?? first.data;
+  const { data } = useRecovery(sentId);
+  const current = data?.current ?? null;
   const recover = useMutation({
     mutationFn: (f: File) =>
       request<RecoveryOperation>("POST", "/instance/recovery", {
         body: f,
         headers: { "Content-Type": "application/octet-stream" },
       }),
-    onSuccess: () => {
-      setSent(true);
+    onSuccess: (op) => {
+      setSentId(op.id);
       setFile(null);
       if (input.current) input.current.value = "";
       void qc.invalidateQueries({ queryKey: qk.recovery });
@@ -255,9 +272,9 @@ function RecoverPanel({ draftDirty }: { draftDirty: boolean }) {
           </p>
         </div>
         {draftDirty && (
-          <p role="status" className="text-body text-attention-foreground">
+          <output className="block text-body text-attention-foreground">
             The settings form has unsaved changes. A recovery replaces the settings they were made from.
-          </p>
+          </output>
         )}
         <div className="flex flex-wrap items-center gap-2">
           <input

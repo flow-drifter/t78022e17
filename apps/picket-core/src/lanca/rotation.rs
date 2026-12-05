@@ -143,13 +143,13 @@ impl Runtime {
         self.fail.lock().is_ok_and(|g| *g == Some(step))
     }
 
-    /// The managed web certificate's lock (above). Blocking: taken on blocking threads only.
     /// Holds the rotation lock: no rotation commits or moves its files meanwhile (an instance
     /// backup's snapshot, decision record 0240).
     pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.lock.lock().await
     }
 
+    /// The managed web certificate's lock (above). Blocking: taken on blocking threads only.
     pub fn web_cert_lock(&self) -> MutexGuard<'_, ()> {
         self.web_cert.lock().unwrap_or_else(|p| p.into_inner())
     }

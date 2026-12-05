@@ -433,6 +433,9 @@ async fn start_opened(
     crate::feeds::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the feeds runtime: {e:#}")))?;
+    state
+        .compiler
+        .set_publication(Arc::new(CorePublication(Arc::downgrade(&state))));
     crate::compiler::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the bundle compiler: {e:#}")))?;
@@ -585,8 +588,18 @@ fn raise_open_files_limit() {
     }
 }
 
+/// How a run ended ([`run_with_modules`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// SIGTERM or SIGINT.
+    Signal,
+    /// A planned restart (an instance recovery, decision record 0240): once the runtime has shut
+    /// down, the process re-executes itself in place ([`reexec`]).
+    Restart,
+}
+
 /// Runs until SIGTERM or SIGINT. `any_port`: see [`StartOptions::any_port`].
-pub async fn run(data_dir: PathBuf, any_port: bool) -> Result<(), ExitError> {
+pub async fn run(data_dir: PathBuf, any_port: bool) -> Result<Stopped, ExitError> {
     run_with_modules(data_dir, any_port, Default::default()).await
 }
 
@@ -594,7 +607,7 @@ pub async fn run_with_modules(
     data_dir: PathBuf,
     any_port: bool,
     modules: crate::modules::Catalogues,
-) -> Result<(), ExitError> {
+) -> Result<Stopped, ExitError> {
     raise_open_files_limit();
     let shutdown = CancellationToken::new();
     let opts = StartOptions {
@@ -610,18 +623,18 @@ pub async fn run_with_modules(
     tracing::info!(restart, "stopping");
     shutdown.cancel();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    if restart {
-        // A planned restart (an instance recovery, decision record 0240): the process re-executes
-        // itself in place, so no thread, task or open file of this one outlives it and the
-        // supervisor never sees core stop. If that fails, exit 1: the unit's `Restart=on-failure`
-        // (and the container's restart policy) start it again.
-        return Err(reexec());
-    }
-    Ok(())
+    Ok(if restart {
+        Stopped::Restart
+    } else {
+        Stopped::Signal
+    })
 }
 
-/// Replaces this process with a new run of the same command line; returns only on failure.
-fn reexec() -> ExitError {
+/// A planned restart, once the runtime has shut down: the process re-executes itself in place,
+/// so no thread, task or open file of this one outlives it and the supervisor never sees core
+/// stop. Returns only when that fails, with the error to exit 1 with: the unit's
+/// `Restart=on-failure` (and the container's restart policy) start core again.
+pub fn reexec() -> ExitError {
     use std::os::unix::process::CommandExt;
     let exe = match std::env::current_exe() {
         Ok(e) => e,
@@ -653,5 +666,42 @@ async fn wait_for_signal() {
             )]
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+/// Core's publication of a committed build (`compiler::publication`, #18): the UI event, the
+/// edges, the browser lists, the warnings.
+struct CorePublication(std::sync::Weak<AppState>);
+
+impl crate::compiler::publication::Publication for CorePublication {
+    fn committed<'a>(
+        &'a self,
+        c: &'a crate::compiler::publication::Committed,
+    ) -> crate::scheduler::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else { return };
+            if let Ok(data) = serde_json::to_value(crate::web::events::BundleVersionEvent {
+                bundle: c.bundle.clone(),
+                head: c.head.clone(),
+                published: c.published,
+                stats: c.stats.clone(),
+            }) {
+                state.events.send("bundle_version", data);
+            }
+            if c.published {
+                state.edges.publisher.trigger(None);
+            }
+            state
+                .lists
+                .bundle_built(
+                    &state,
+                    &c.bundle,
+                    c.browser_changed,
+                    c.changed_keys.as_deref(),
+                    c.segments_changed,
+                )
+                .await;
+            crate::compiler::warn::bundle_built(&state, &c.bundle, c.recheck_warnings).await;
+        })
     }
 }

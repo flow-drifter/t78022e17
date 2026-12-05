@@ -205,20 +205,6 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
                 return ApiError::forbidden("the request's Origin isn't this page's").into_response();
             }
         }
-        // A page that read another dataset (decision record 0240): an instance recovery replaced
-        // what its change was made from. Signing in and out change no data: a page of the
-        // replaced dataset signs in again (a recovery ends every session), then reloads.
-        if let Some(d) = req.headers().get(DATASET_HEADER)
-            && d.as_bytes() != state.recovery.dataset.as_bytes()
-            && !signs_in_or_out(req.method(), req.uri().path())
-        {
-            return ApiError::new(
-                StatusCode::CONFLICT,
-                "dataset_replaced",
-                "an instance recovery replaced the data this page read; reload it and make the change again",
-            )
-            .into_response();
-        }
     }
 
     // 5. A session on the UI API, then authorization.
@@ -235,6 +221,23 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
             Auth::Missing => return session::unauthenticated(tls, false),
             Auth::Ended => return session::unauthenticated(tls, true),
         }
+    }
+
+    // 6. A change from a page that read another dataset (decision record 0240): an instance
+    // recovery replaced what it was made from. Checked once the session is: a recovery ends every
+    // session, so a page of the replaced dataset is asked to sign in first, and the dataset is
+    // never told to a request without one. Signing in and out change no data.
+    if is_mutating(req.method())
+        && let Some(d) = req.headers().get(DATASET_HEADER)
+        && d.as_bytes() != state.recovery.dataset.as_bytes()
+        && !signs_in_or_out(req.method(), req.uri().path())
+    {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "dataset_replaced",
+            "an instance recovery replaced the data this page read; reload it and make the change again",
+        )
+        .into_response();
     }
     next.run(req).await
 }
