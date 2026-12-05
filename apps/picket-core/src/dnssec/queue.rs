@@ -84,23 +84,20 @@ pub struct Answered {
     /// The answering upstreams, as their edges logged them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by: Vec<Identity>,
-    /// The groups of records that didn't say which upstream answered: judged by the groups'
-    /// members as they are now.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<String>,
-    /// More answering upstreams or groups than an item keeps ([`MAX_NAMED`]): who answered isn't
-    /// known in full, so the cross-check gives no answer.
+    /// Who answered isn't known in full: a record that doesn't say which upstream answered (an
+    /// answer the edge made itself), or more answering upstreams than an item keeps
+    /// ([`MAX_NAMED`]). The cross-check then gives no answer: the group's members now may not be
+    /// who answered then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
 }
 
 impl Answered {
-    /// Adds one record's answering upstream (or, without one, its group).
+    /// Adds one record's answering upstream; a record that doesn't say makes it incomplete.
     pub fn join(&mut self, r: &RecRef) {
-        match (&r.answered, &r.group) {
-            (Some(a), _) => self.add(a),
-            (None, Some(g)) => self.add_group(g),
-            (None, None) => {}
+        match &r.answered {
+            Some(a) => self.add(a),
+            None => self.incomplete = true,
         }
     }
 
@@ -108,9 +105,6 @@ impl Answered {
     pub fn absorb(&mut self, other: &Answered) {
         for a in &other.by {
             self.add(a);
-        }
-        for g in &other.groups {
-            self.add_group(g);
         }
         self.incomplete |= other.incomplete;
     }
@@ -126,20 +120,8 @@ impl Answered {
         }
     }
 
-    fn add_group(&mut self, g: &str) {
-        if g.is_empty() || self.groups.iter().any(|x| x == g) {
-            return;
-        }
-        if self.groups.len() < MAX_NAMED {
-            self.groups.push(g.to_string());
-        } else {
-            self.incomplete = true;
-        }
-    }
-
     /// Everyone a checker must be independent of: each answering upstream as its edge logged it
-    /// and as core holds it now, and the current members of each group whose records didn't
-    /// say. `None` when that isn't known in full (too many to keep, or a group that is gone).
+    /// and as core holds it now. `None` when who answered isn't known in full.
     pub fn independent_of(&self, refs: &Refs) -> Option<Vec<Identity>> {
         if self.incomplete {
             return None;
@@ -151,9 +133,6 @@ impl Answered {
                 .filter_map(|a| refs.upstreams.get(&a.upstream))
                 .cloned(),
         );
-        for g in &self.groups {
-            v.extend(refs.groups.get(g)?.iter().cloned());
-        }
         Some(v)
     }
 }
@@ -556,34 +535,29 @@ mod tests {
         };
         a.join(&by("u1", "10.0.0.1"));
         a.join(&by("u1", "10.0.0.1"));
-        // A record that doesn't say who answered counts its group.
-        a.join(&rec("e1", 2));
         assert_eq!(a.by.len(), 1);
-        assert_eq!(a.groups, vec!["cloudflare"]);
         let mut refs = Refs::default();
-        refs.groups
-            .insert("cloudflare".into(), vec![ident("cf", "1.1.1.1", "cloudflare")]);
         // Each answering upstream also counts as core holds it now (an edit since moved it).
         refs.upstreams
             .insert("u1".into(), ident("u1", "10.0.0.9", "other"));
         let v = a.independent_of(&refs).unwrap();
         assert!(v.contains(&ident("u1", "10.0.0.1", "lan")));
         assert!(v.contains(&ident("u1", "10.0.0.9", "other")));
-        assert!(v.contains(&ident("cf", "1.1.1.1", "cloudflare")));
-        // A group that is gone can't be judged.
-        refs.groups.clear();
+        // It carries over whole.
+        let mut c = Answered::default();
+        c.absorb(&a);
+        assert_eq!(c, a);
+        // A record that doesn't say who answered: its group's members now may not be who
+        // answered then, so nobody can be judged independent.
+        a.join(&rec("e1", 2));
         assert_eq!(a.independent_of(&refs), None);
-        // Past the cap, who answered isn't known in full.
+        // Past the cap, who answered isn't known in full either.
         let mut full = Answered::default();
         for i in 0..=MAX_NAMED {
             full.join(&by(&format!("u{i}"), &format!("10.1.{}.{}", i / 250, i % 250)));
         }
         assert!(full.incomplete);
         assert_eq!(full.independent_of(&Refs::default()), None);
-        // It carries over whole.
-        let mut c = Answered::default();
-        c.absorb(&a);
-        assert_eq!(c, a);
     }
 
     #[test]

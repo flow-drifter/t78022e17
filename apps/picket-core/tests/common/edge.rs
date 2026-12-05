@@ -417,7 +417,7 @@ pub fn query(boot: &str, seq: u64, ts: &str, qname: &str, answer_id: Option<&str
     let mut v = json!({"t": "q", "ts": ts, "boot": boot, "seq": seq, "listener": "lan-dns", "proto": "udp",
         "source_addr": "192.168.1.140", "device": "emma-tablet", "profile": "kids", "qname": qname, "qtype": "A",
         "do": false, "rcode": "NOERROR", "decision": "allow", "answers": ["192.0.2.1"], "targets": [],
-        "truncated": false, "cname": [], "lookups": [], "upstream": {"group": "cloudflare", "upstream": "cf-dot", "ms": 3, "cached": false, "stale": false},
+        "truncated": false, "cname": [], "lookups": [], "upstream": {"group": "cloudflare", "upstream": "cf-dot", "ms": 3, "cached": false, "stale": false, "ip": "1.1.1.1", "tls_host": "one.one.one.one", "operator": "cloudflare"},
         "fw": null, "us": {"total": 41, "filter": 6},
         "versions": {"config": "9f3a91c27d0e4b6a", "bundles": {"allow-common": "4be1d2a07c9e3f15"}}});
     if let Some(a) = answer_id {

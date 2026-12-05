@@ -119,10 +119,10 @@ configuration held them (core renders `operator` to edges for this; the cache ke
 group's generation, so a cached answer's upstream still has those settings). A queue item keeps
 who answered every record that joined it, apart from its 20 example records and carried from the
 DNSSEC queue into the negative check, bounded at 64. The checker must be independent of each of
-them, as the edge logged it and as core holds that upstream now. A record that doesn't say (an
-answer the edge made itself) counts its group's current members. When who answered isn't known in
-full (more than the bound, or a group that is gone) the check ends with no answer, and so does a
-check with no independent member. The test runs when a member is picked, again in the transaction
+them, as the edge logged it and as core holds that upstream now. When who answered isn't known
+in full (a record that doesn't say, such as an answer the edge made itself, or more than the
+bound) the check ends with no answer, never judged by the group's current members, which may not
+be who answered; so does a check with no independent member. The test runs when a member is picked, again in the transaction
 that stores the result (a record that joined while the query was out sends the item back to be
 checked by a member independent of it too), and so the alert, which names each group, stands.
 

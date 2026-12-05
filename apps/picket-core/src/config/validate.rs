@@ -1886,126 +1886,11 @@ fn upstream_rules(m: &Model, o: &mut Out) {
             check_id(o, e, id);
             reserved_sep(o, e, id);
         }
-        if u.block_page_ips.len() > 16 {
-            o.err(
-                e,
-                id,
-                Some("block_page_ips"),
-                "too_many",
-                "an upstream has at most 16 block page addresses".into(),
-            );
-        }
-        let canon: Vec<String> = u
-            .block_page_ips
-            .iter()
-            .map(|ip| ip.to_canonical().to_string())
-            .collect();
-        for d in dupes(&canon) {
-            o.err(
-                e,
-                id,
-                Some("block_page_ips"),
-                "duplicate",
-                format!("block page address {d} is listed twice"),
-            );
-        }
         check_name(o, e, id, &u.name);
-        if picket_api::is_unspecified(u.ip) {
-            o.err(
-                e,
-                id,
-                Some("ip"),
-                "bad_ip",
-                "an upstream needs an IP (it is never resolved)".into(),
-            );
-        }
-        if u.port == 0 {
-            o.err(e, id, Some("port"), "range", "the port can't be 0".into());
-        }
-        // An IPv6 link-local address is reachable only through the interface it is scoped to,
-        // which an upstream (an IP and a port) can't say: the edge's socket would carry no scope
-        // and every query would fail (EINVAL), whatever the protocol.
-        if is_link_local(u.ip) {
-            o.err(
-                e,
-                id,
-                Some("ip"),
-                "link_local",
-                "an IPv6 link-local address (fe80::/10) needs an interface scope, which an upstream can't carry; use the resolver's ULA, private or global address, or 127.0.0.1/::1 for one beside the edge".into(),
-            );
-        }
-        // edge.md §6: presets fill `operator`, and a custom endpoint must set it.
-        match u.operator.as_deref().map(str::trim) {
-            None | Some("") => o.err(
-                e,
-                id,
-                Some("operator"),
-                "operator_missing",
-                "set the operator who runs this upstream (cloudflare, quad9, lan, …)".into(),
-            ),
-            Some(op) if !is_operator(op) => o.err(
-                e,
-                id,
-                Some("operator"),
-                "bad_operator",
-                "the operator is 1–64 of letters, digits, '.', '_' and '-'".into(),
-            ),
-            Some(_) => {}
-        }
-        if u.protocol.is_encrypted() {
-            match &u.tls_host {
-                Some(h) if is_dns_name(&h.to_ascii_lowercase()) => {}
-                _ => o.err(
-                    e,
-                    id,
-                    Some("tls_host"),
-                    "tls_host_missing",
-                    "DoT and DoH upstreams need a TLS host name".into(),
-                ),
-            }
-        } else {
-            // edge.md §6: plain upstreams only to private or loopback IPs.
-            let ip = crate::net::canonical_ip(u.ip);
-            let local = ip.is_loopback() || crate::net::is_lan_ip(&ip) || is_link_local(ip);
-            if !local {
-                o.err(
-                    e,
-                    id,
-                    Some("ip"),
-                    "plain_public",
-                    "udp and tcp upstreams only go to private or loopback IPs".into(),
-                );
-            }
-            if u.path.is_some() {
-                o.err(
-                    e,
-                    id,
-                    Some("path"),
-                    "path_not_doh",
-                    "only DoH upstreams have a path".into(),
-                );
-            }
-        }
-        match (&u.protocol, &u.path) {
-            (UpstreamProtocol::Doh, Some(p)) if !picket_api::edge_config::is_doh_path(p) => o.err(
-                e,
-                id,
-                Some("path"),
-                "bad_path",
-                format!(
-                    "the DoH path must be {} (default /dns-query)",
-                    picket_api::edge_config::DOH_PATH_RULE
-                ),
-            ),
-            (UpstreamProtocol::Dot, Some(_)) => o.err(
-                e,
-                id,
-                Some("path"),
-                "path_not_doh",
-                "only DoH upstreams have a path".into(),
-            ),
-            _ => {}
-        }
+        block_page_rules(o, id, u);
+        address_rules(o, id, u);
+        operator_rule(o, id, u);
+        transport_rules(o, id, u);
         if let Some(ts) = &u.trust_store {
             if !u.protocol.is_encrypted() {
                 o.err(
@@ -2018,6 +1903,138 @@ fn upstream_rules(m: &Model, o: &mut Out) {
             }
             trust_store_ref(m, o, e, id, ts);
         }
+    }
+}
+
+/// An upstream's block page addresses: at most 16, each once.
+fn block_page_rules(o: &mut Out, id: &str, u: &UpstreamDef) {
+    let e = "upstream";
+    if u.block_page_ips.len() > 16 {
+        o.err(
+            e,
+            id,
+            Some("block_page_ips"),
+            "too_many",
+            "an upstream has at most 16 block page addresses".into(),
+        );
+    }
+    let canon: Vec<String> = u
+        .block_page_ips
+        .iter()
+        .map(|ip| ip.to_canonical().to_string())
+        .collect();
+    for d in dupes(&canon) {
+        o.err(
+            e,
+            id,
+            Some("block_page_ips"),
+            "duplicate",
+            format!("block page address {d} is listed twice"),
+        );
+    }
+}
+
+/// An upstream's IP and port: an address it can be reached at, never resolved.
+fn address_rules(o: &mut Out, id: &str, u: &UpstreamDef) {
+    let e = "upstream";
+    if picket_api::is_unspecified(u.ip) {
+        o.err(
+            e,
+            id,
+            Some("ip"),
+            "bad_ip",
+            "an upstream needs an IP (it is never resolved)".into(),
+        );
+    }
+    if u.port == 0 {
+        o.err(e, id, Some("port"), "range", "the port can't be 0".into());
+    }
+    // An IPv6 link-local address is reachable only through the interface it is scoped to,
+    // which an upstream (an IP and a port) can't say: the edge's socket would carry no scope
+    // and every query would fail (EINVAL), whatever the protocol.
+    if is_link_local(u.ip) {
+        o.err(
+            e,
+            id,
+            Some("ip"),
+            "link_local",
+            "an IPv6 link-local address (fe80::/10) needs an interface scope, which an upstream can't carry; use the resolver's ULA, private or global address, or 127.0.0.1/::1 for one beside the edge".into(),
+        );
+    }
+}
+
+/// edge.md §6: presets fill `operator`, and a custom endpoint must set it.
+fn operator_rule(o: &mut Out, id: &str, u: &UpstreamDef) {
+    let e = "upstream";
+    match u.operator.as_deref().map(str::trim) {
+        None | Some("") => o.err(
+            e,
+            id,
+            Some("operator"),
+            "operator_missing",
+            "set the operator who runs this upstream (cloudflare, quad9, lan, …)".into(),
+        ),
+        Some(op) if !is_operator(op) => o.err(
+            e,
+            id,
+            Some("operator"),
+            "bad_operator",
+            "the operator is 1–64 of letters, digits, '.', '_' and '-'".into(),
+        ),
+        Some(_) => {}
+    }
+}
+
+/// What an upstream's protocol needs: a TLS name for DoT and DoH, a private or loopback IP for
+/// udp and tcp (edge.md §6), and a path for DoH only.
+fn transport_rules(o: &mut Out, id: &str, u: &UpstreamDef) {
+    let e = "upstream";
+    if u.protocol.is_encrypted() {
+        if !u
+            .tls_host
+            .as_deref()
+            .is_some_and(|h| is_dns_name(&h.to_ascii_lowercase()))
+        {
+            o.err(
+                e,
+                id,
+                Some("tls_host"),
+                "tls_host_missing",
+                "DoT and DoH upstreams need a TLS host name".into(),
+            );
+        }
+    } else {
+        let ip = crate::net::canonical_ip(u.ip);
+        let local = ip.is_loopback() || crate::net::is_lan_ip(&ip) || is_link_local(ip);
+        if !local {
+            o.err(
+                e,
+                id,
+                Some("ip"),
+                "plain_public",
+                "udp and tcp upstreams only go to private or loopback IPs".into(),
+            );
+        }
+    }
+    match (&u.protocol, &u.path) {
+        (UpstreamProtocol::Doh, Some(p)) if !picket_api::edge_config::is_doh_path(p) => o.err(
+            e,
+            id,
+            Some("path"),
+            "bad_path",
+            format!(
+                "the DoH path must be {} (default /dns-query)",
+                picket_api::edge_config::DOH_PATH_RULE
+            ),
+        ),
+        (UpstreamProtocol::Doh, _) | (_, None) => {}
+        (_, Some(_)) => o.err(
+            e,
+            id,
+            Some("path"),
+            "path_not_doh",
+            "only DoH upstreams have a path".into(),
+        ),
     }
 }
 

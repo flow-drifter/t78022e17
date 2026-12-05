@@ -31,7 +31,7 @@ fn ts(t: Timestamp) -> String {
 
 const BOOT: &str = "b0";
 const UPSTREAM: &str =
-    r#"{"group": "cloudflare", "upstream": "cf-dot-1", "ms": 3, "cached": false, "stale": false}"#;
+    r#"{"group": "cloudflare", "upstream": "cf-dot-1", "ms": 3, "cached": false, "stale": false, "ip": "1.1.1.1", "tls_host": "one.one.one.one", "operator": "cloudflare"}"#;
 
 struct Setup {
     c: common::Core,
@@ -971,7 +971,7 @@ async fn the_cross_check_stays_independent_of_the_upstream_that_answered() {
     );
     {
         let mut a = f.answers.lock().unwrap();
-        for n in ["same.example.com", "other.example.com"] {
+        for n in ["same.example.com", "other.example.com", "unsaid.example.com"] {
             a.insert(n.into(), (0, vec![Ipv4Addr::new(93, 184, 216, 34)], None, None));
         }
     }
@@ -980,18 +980,26 @@ async fn the_cross_check_stays_independent_of_the_upstream_that_answered() {
         "stale": false, "ip": "9.9.9.10", "tls_host": "dns10.quad9.net", "operator": "quad9"}});
     let other = json!({"upstream": {"group": "cloudflare", "upstream": "cf-dot-1", "ms": 3, "cached": true,
         "stale": false, "ip": "1.1.1.1", "tls_host": "one.one.one.one", "operator": "cloudflare"}});
+    // A record that doesn't say who answered: the group's members now may not be who answered
+    // then (an edit since moved the group to the checker's operator), so it gets no answer.
+    let unsaid = json!({"upstream": {"group": "checker", "upstream": "cf-dot-1", "ms": 3, "cached": false, "stale": false}});
     s.post(vec![
         s.q("same.example.com", "A", "NOERROR", "allow", None, &["0.0.0.0"], same),
         s.q("other.example.com", "A", "NOERROR", "allow", None, &["0.0.0.0"], other),
+        s.q("unsaid.example.com", "A", "NOERROR", "allow", None, &["0.0.0.0"], unsaid),
     ])
     .await;
     run_all(&s).await;
     let asked = f.asked.lock().unwrap().clone();
-    assert_eq!(asked, ["other.example.com"], "the checker's own operator answered the first");
+    assert_eq!(
+        asked,
+        ["other.example.com"],
+        "the checker's own operator answered the first; the third doesn't say who answered"
+    );
     assert_eq!(
         s.metric("crosscheck", &[("check", "sinkhole"), ("result", "no_answer")])
             .await,
-        1.0
+        2.0
     );
     // The answering upstream's identity is kept with the queued item, not only its group.
     let ctx: String = s

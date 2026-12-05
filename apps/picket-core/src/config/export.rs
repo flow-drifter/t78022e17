@@ -1343,6 +1343,69 @@ pub fn check_head(doc: &stream::Head, zones: &[String], stored: &BTreeSet<String
     check_head_with(doc, zones, stored, &Default::default())
 }
 
+/// The document's live-defaults intents (#12), resolved with this release's defaults and presets:
+/// each lookup provider's, upstream's and group's, then the groups' preset members built again.
+/// An intent a save would refuse is refused here too, before anything is replaced.
+fn resolve_intents(
+    cfg: &Configuration,
+    modules: &crate::modules::Catalogues,
+    m: &mut Model,
+) -> Result<(), Refused> {
+    // Live defaults (#12): a provider's intent, where the document keeps one, is what it stores,
+    // resolved with this release's defaults and presets; one without (a document from before
+    // #12) is adopted with every field it holds set, so nothing it set is replaced by a default.
+    // An intent a save would refuse is refused here too, before anything is replaced.
+    for (id, p) in m.lookup_providers.iter_mut() {
+        let stored = cfg.lookup_provider_intents.get(id).cloned();
+        // Before #12 a provider's preset was only a note of what filled its config, and nothing
+        // checked that it still built. An adopted provider (no intent) whose preset doesn't
+        // build keeps the definition it holds and drops the note; an intent's preset must build.
+        let preset = match (
+            &stored,
+            super::live::preset_layer(modules, &p.module, p.preset.as_ref()),
+        ) {
+            (None, Err(why)) => {
+                tracing::info!(provider = %id, why = %why, "config restore: an older provider's preset doesn't build; it keeps its definition without it");
+                None
+            }
+            _ => p.preset.clone(),
+        };
+        let def = LookupProviderDef {
+            stored,
+            preset,
+            ..p.clone()
+        };
+        *p = super::live::resolve_definition(modules, &def)
+            .map_err(|e| Refused::Invalid(format!("the export's lookup provider {id:?}: {e}")))?;
+    }
+    // Upstreams and groups (#12, `net_live`): each intent resolved with this release's presets;
+    // a group preset's members are built again from their group.
+    for (id, u) in m.upstreams.iter_mut() {
+        if u.owner.is_some() {
+            return Err(Refused::Invalid(format!(
+                "the export's upstream {id:?} names an owner: a group preset's members come from their group"
+            )));
+        }
+        let def = UpstreamDef {
+            stored: cfg.upstream_intents.get(id).cloned(),
+            ..u.clone()
+        };
+        *u = super::net_live::resolve_upstream_definition(&def)
+            .map_err(|e| Refused::Invalid(format!("the export's upstream {id:?}: {e}")))?;
+    }
+    for (id, g) in m.upstream_groups.iter_mut() {
+        let def = UpstreamGroupDef {
+            stored: cfg.upstream_group_intents.get(id).cloned(),
+            members: vec![],
+            ..g.clone()
+        };
+        *g = super::net_live::resolve_group_definition(&def)
+            .map_err(|e| Refused::Invalid(format!("the export's upstream group {id:?}: {e}")))?;
+    }
+    super::net_live::add_owned(m);
+    Ok(())
+}
+
 fn check_head_with(
     doc: &stream::Head,
     zones: &[String],
@@ -1437,58 +1500,7 @@ fn check_head_with(
         |e| e.id.clone(),
         &mut m.lookup_providers,
     )?;
-    // Live defaults (#12): a provider's intent, where the document keeps one, is what it stores,
-    // resolved with this release's defaults and presets; one without (a document from before
-    // #12) is adopted with every field it holds set, so nothing it set is replaced by a default.
-    // An intent a save would refuse is refused here too, before anything is replaced.
-    for (id, p) in m.lookup_providers.iter_mut() {
-        let stored = cfg.lookup_provider_intents.get(id).cloned();
-        // Before #12 a provider's preset was only a note of what filled its config, and nothing
-        // checked that it still built. An adopted provider (no intent) whose preset doesn't
-        // build keeps the definition it holds and drops the note; an intent's preset must build.
-        let preset = match (
-            &stored,
-            super::live::preset_layer(modules, &p.module, p.preset.as_ref()),
-        ) {
-            (None, Err(why)) => {
-                tracing::info!(provider = %id, why = %why, "config restore: an older provider's preset doesn't build; it keeps its definition without it");
-                None
-            }
-            _ => p.preset.clone(),
-        };
-        let def = LookupProviderDef {
-            stored,
-            preset,
-            ..p.clone()
-        };
-        *p = super::live::resolve_definition(modules, &def)
-            .map_err(|e| Refused::Invalid(format!("the export's lookup provider {id:?}: {e}")))?;
-    }
-    // Upstreams and groups (#12, `net_live`): each intent resolved with this release's presets;
-    // a group preset's members are built again from their group.
-    for (id, u) in m.upstreams.iter_mut() {
-        if u.owner.is_some() {
-            return Err(Refused::Invalid(format!(
-                "the export's upstream {id:?} names an owner: a group preset's members come from their group"
-            )));
-        }
-        let def = UpstreamDef {
-            stored: cfg.upstream_intents.get(id).cloned(),
-            ..u.clone()
-        };
-        *u = super::net_live::resolve_upstream_definition(&def)
-            .map_err(|e| Refused::Invalid(format!("the export's upstream {id:?}: {e}")))?;
-    }
-    for (id, g) in m.upstream_groups.iter_mut() {
-        let def = UpstreamGroupDef {
-            stored: cfg.upstream_group_intents.get(id).cloned(),
-            members: vec![],
-            ..g.clone()
-        };
-        *g = super::net_live::resolve_group_definition(&def)
-            .map_err(|e| Refused::Invalid(format!("the export's upstream group {id:?}: {e}")))?;
-    }
-    super::net_live::add_owned(&mut m);
+    resolve_intents(cfg, modules, &mut m)?;
     let mut clients = BTreeMap::new();
     unique("client", &cfg.clients, |c| c.name.clone(), &mut clients)?;
     m.clients = cfg.clients.clone();
