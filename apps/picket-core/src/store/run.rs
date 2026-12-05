@@ -1361,7 +1361,7 @@ impl Join {
         while let Some(sect) = Sect::ALL.get(self.sect).copied() {
             let mut merge = match self.merge.take() {
                 Some(m) => m,
-                None => Merge::new(&self.view.segs, sect),
+                None => Merge::streaming(&self.view.segs, sect),
             };
             loop {
                 if left == 0 {
@@ -2970,6 +2970,105 @@ mod tests {
         assert_eq!(seen, vec![2_000_000, 2_000_000]);
     }
 
+    fn shuffled_z_staged(unique: u64, reps: u64, at: i64) -> Vec<Staged> {
+        let mut rng = Rng(0x5eed_cafe);
+        let mut out = Vec::with_capacity(usize::try_from(unique * reps).unwrap_or(0));
+        for rep in 0..reps {
+            for i in 0..unique {
+                let mut s = host(&format!("z{i:05}.example"), at - i64::try_from(rep).unwrap());
+                s.line_no = Some(rep * unique + i + 1);
+                out.push(s);
+            }
+        }
+        for i in (1..out.len()).rev() {
+            let j = usize::try_from(rng.below(i as u64 + 1)).unwrap_or(0);
+            out.swap(i, j);
+        }
+        out
+    }
+
+    fn drain_collapse(mut collapse: Collapse) -> StagedSet {
+        loop {
+            if let Some(set) = collapse.step(usize::MAX).unwrap() {
+                return set;
+            }
+        }
+    }
+
+    fn drain_join(mut join: Join) -> Joined {
+        loop {
+            if let Some(joined) = join.step(usize::MAX).unwrap() {
+                return joined;
+            }
+        }
+    }
+
+    fn full_replace_plan(run: RunRef) -> Plan {
+        Plan {
+            run,
+            modes: [Mode::Replace; 3],
+            listing: Listing::Full { replace_all: false },
+            replayed_replacement: None,
+            replayed_listing: None,
+            policy_drops: Box::new(|_| false),
+        }
+    }
+
+    fn run_replacement_ingest(
+        seed_a: &[Staged],
+        z_lines: &[Staged],
+        r1: RunRef,
+        r2: RunRef,
+        allow_stream: bool,
+    ) -> (u64, Vec<Rec>) {
+        let mut store = Store::new();
+        let mut rng = Rng(99);
+        let staging = Path::new("/d/staging");
+
+        // 1. Seed initial `a*.example` head.
+        let mut s1 = Stage::with_budget(&store.fs, staging, 128 * 1024);
+        for s in seed_a {
+            s1.push(s).unwrap();
+        }
+        let set1 = drain_collapse(s1.finish().unwrap());
+        let j1 = Join::start(
+            &store.fs,
+            staging,
+            store.view.clone(),
+            Some(&set1),
+            full_replace_plan(r1),
+        )
+        .unwrap();
+        let d1 = drain_join(j1);
+        drop(set1);
+        store.publish(d1, r1, &mut rng);
+
+        // 2. Measure peak allocated bytes across full replacement ingest (Stage + Collapse/Stream + Join + publish).
+        let baseline = store.mem.used_bytes();
+        store.mem.reset_peak();
+        let mut s2 = Stage::with_budget(&store.fs, staging, 128 * 1024);
+        for s in z_lines {
+            s2.push(s).unwrap();
+        }
+        let head_bytes: u64 = store.view.segs.iter().map(|s| s.meta().bytes).sum();
+        let collapse = s2.finish().unwrap();
+        let plan = full_replace_plan(r2);
+        let (staged_set, j2) = if allow_stream && collapse.should_stream_for_head(head_bytes) {
+            let stream = collapse.try_into_stream().ok().unwrap();
+            let join = Join::start_streaming(&store.fs, staging, store.view.clone(), stream, plan).unwrap();
+            (None, join)
+        } else {
+            let set = drain_collapse(collapse);
+            let join = Join::start(&store.fs, staging, store.view.clone(), Some(&set), plan).unwrap();
+            (Some(set), join)
+        };
+        let d2 = drain_join(j2);
+        drop(staged_set);
+        store.publish(d2, r2, &mut rng);
+        let peak_delta = store.mem.peak_bytes().saturating_sub(baseline);
+        (peak_delta, store.records())
+    }
+
     #[test]
     fn replacement_ingest_peak_scratch_never_exceeds_materialized_path() {
         // Large `a*.example` listing replaced by a shuffled `z*.example` listing across multiple
@@ -2987,121 +3086,13 @@ mod tests {
         let seed_a: Vec<Staged> = (0..6_000u64)
             .map(|i| host(&format!("a{i:05}.example"), r1.at))
             .collect();
-        let make_z = |unique: u64, reps: u64| -> Vec<Staged> {
-            let mut rng = Rng(0x5eed_cafe);
-            let mut out = Vec::with_capacity(usize::try_from(unique * reps).unwrap_or(0));
-            for rep in 0..reps {
-                for i in 0..unique {
-                    let mut s = host(&format!("z{i:05}.example"), r2.at - i64::try_from(rep).unwrap());
-                    s.line_no = Some(rep * unique + i + 1);
-                    out.push(s);
-                }
-            }
-            for i in (1..out.len()).rev() {
-                let j = usize::try_from(rng.below(i as u64 + 1)).unwrap_or(0);
-                out.swap(i, j);
-            }
-            out
-        };
 
-        let run_replace = |z_lines: &[Staged], allow_stream: bool| -> (u64, Vec<Rec>) {
-            let mut store = Store::new();
-            let mut rng = Rng(99);
-            // 1. Seed initial `a*.example` head.
-            let mut s1 = Stage::with_budget(&store.fs, Path::new("/d/staging"), 128 * 1024);
-            for s in &seed_a {
-                s1.push(s).unwrap();
-            }
-            let mut c1 = s1.finish().unwrap();
-            let set1 = loop {
-                if let Some(s) = c1.step(usize::MAX).unwrap() {
-                    break s;
-                }
-            };
-            let mut j1 = Join::start(
-                &store.fs,
-                Path::new("/d/staging"),
-                store.view.clone(),
-                Some(&set1),
-                Plan {
-                    run: r1,
-                    modes: [Mode::Replace; 3],
-                    listing: Listing::Full { replace_all: false },
-                    replayed_replacement: None,
-                    replayed_listing: None,
-                    policy_drops: Box::new(|_| false),
-                },
-            )
-            .unwrap();
-            let d1 = loop {
-                if let Some(d) = j1.step(usize::MAX).unwrap() {
-                    break d;
-                }
-            };
-            drop(set1);
-            store.publish(d1, r1, &mut rng);
-
-            // 2. Measure peak bytes across full replacement ingest (Stage + Collapse/Stream + Join + publish).
-            let baseline = store.mem.used_bytes();
-            store.mem.reset_peak();
-            let mut s2 = Stage::with_budget(&store.fs, Path::new("/d/staging"), 128 * 1024);
-            for s in z_lines {
-                s2.push(s).unwrap();
-            }
-            let head_bytes: u64 = store.view.segs.iter().map(|s| s.meta().bytes).sum();
-            let collapse = s2.finish().unwrap();
-            let plan = Plan {
-                run: r2,
-                modes: [Mode::Replace; 3],
-                listing: Listing::Full { replace_all: false },
-                replayed_replacement: None,
-                replayed_listing: None,
-                policy_drops: Box::new(|_| false),
-            };
-            let (staged_set, mut j2) = if allow_stream && collapse.should_stream_for_head(head_bytes) {
-                let stream = collapse.try_into_stream().ok().unwrap();
-                (
-                    None,
-                    Join::start_streaming(
-                        &store.fs,
-                        Path::new("/d/staging"),
-                        store.view.clone(),
-                        stream,
-                        plan,
-                    )
-                    .unwrap(),
-                )
-            } else {
-                let mut c = collapse;
-                let set = loop {
-                    if let Some(s) = c.step(usize::MAX).unwrap() {
-                        break s;
-                    }
-                };
-                let j = Join::start(
-                    &store.fs,
-                    Path::new("/d/staging"),
-                    store.view.clone(),
-                    Some(&set),
-                    plan,
-                )
-                .unwrap();
-                (Some(set), j)
-            };
-            let d2 = loop {
-                if let Some(d) = j2.step(usize::MAX).unwrap() {
-                    break d;
-                }
-            };
-            drop(staged_set);
-            store.publish(d2, r2, &mut rng);
-            let peak_delta = store.mem.peak_bytes().saturating_sub(baseline);
-            (peak_delta, store.records())
-        };
-
-        for (label, z_lines) in [("zero-dup", make_z(6_000, 1)), ("dup-heavy-5x", make_z(1_200, 5))] {
-            let (mat_peak, mat_recs) = run_replace(&z_lines, false);
-            let (gated_peak, gated_recs) = run_replace(&z_lines, true);
+        for (label, z_lines) in [
+            ("zero-dup", shuffled_z_staged(6_000, 1, r2.at)),
+            ("dup-heavy-5x", shuffled_z_staged(1_200, 5, r2.at)),
+        ] {
+            let (mat_peak, mat_recs) = run_replacement_ingest(&seed_a, &z_lines, r1, r2, false);
+            let (gated_peak, gated_recs) = run_replacement_ingest(&seed_a, &z_lines, r1, r2, true);
             assert_eq!(mat_recs, gated_recs, "{label}: committed records must match");
             assert!(
                 gated_peak <= mat_peak,

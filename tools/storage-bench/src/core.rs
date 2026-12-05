@@ -729,7 +729,13 @@ impl CoreStore {
 
         {
             let build_keys = keyset.build(&self.c, &bundle.id, true);
+            let mut seen = 0u64;
             while let Some(k) = src.peek() {
+                seen += 1;
+                if seen.is_multiple_of(2048) {
+                    crate::progress::add_units(2048);
+                    crate::progress::checkpoint()?;
+                }
                 key.clear();
                 key.push_str(k);
                 rows.clear();
@@ -933,19 +939,26 @@ impl CoreStore {
         let mut n_ops = 0u64;
 
         {
-            let src_at = self.entries.open(&self.c);
-            let src_range = self.entries.open(&self.c);
+            let mut ordered = self.entries.open_ordered(&pairs)?;
+            let dns_mask = vec![true; pairs.len()];
+            let no_ip_mask = vec![false; pairs.len()];
             let head_keys = keyset.head(&self.c, &bundle.id);
             let build_keys = keyset.build(&self.c, &bundle.id, false);
+
+            struct PendingRange {
+                start: String,
+                end: String,
+                cursor: String,
+                exhausted: bool,
+                buf: VecDeque<String>,
+            }
 
             let mut changed = VecDeque::new();
             let mut changed_cursor = String::new();
             let mut more_changed = true;
-            let mut ranges: Vec<(String, String)> = Vec::new();
-            let mut range_buf: VecDeque<String> = VecDeque::new();
-            let mut range_cursor = String::new();
-            let mut range_exhausted = false;
+            let mut ranges: Vec<PendingRange> = Vec::new();
             let mut last_key = String::new();
+            let mut processed = 0u64;
 
             loop {
                 if changed.is_empty() && more_changed {
@@ -956,72 +969,111 @@ impl CoreStore {
                     }
                     changed.extend(page);
                 }
-                // Refill the front subtree range's buffer if needed.
-                while range_buf.is_empty() && !ranges.is_empty() {
-                    let (start, end) = &ranges[0];
-                    if range_exhausted {
-                        ranges.remove(0);
-                        range_cursor.clear();
-                        range_exhausted = false;
-                        continue;
-                    }
-                    let after = if range_cursor.is_empty() || range_cursor.as_str() < start.as_str() {
-                        start.as_str()
-                    } else {
-                        range_cursor.as_str()
-                    };
-                    let mut batch = src_range.keys_between(&pairs, after, end, SUBTREE_PAGE)?;
-                    let full = batch.len() >= SUBTREE_PAGE;
-                    // Include any DNS IP-literal keys in (after, hi) from Sect::Addr.
-                    let hi_owned = if full { batch.last().cloned() } else { None };
-                    let hi = hi_owned.as_deref().unwrap_or(end.as_str());
-                    let lo_idx = addr_dns.partition_point(|k| k.as_str() <= after);
-                    for k in &addr_dns[lo_idx..] {
-                        if k.as_str() >= hi {
+                // Drop ranges already behind `last_key`, and defer refilling `ranges[0]` while
+                // `changed.front()` sorts at or before `ranges[0].start` (e.g. hyphenated siblings
+                // like `com.ads-click` before `com.ads.`): every key in `ranges[0]` is strictly
+                // greater than `ranges[0].start`, so refilling it early would only waste probes
+                // and risk out-of-order range scans.
+                let key = loop {
+                    while let Some(front) = ranges.first() {
+                        if !last_key.is_empty() && last_key.as_str() >= front.end.as_str() {
+                            ranges.remove(0);
+                        } else {
                             break;
                         }
-                        batch.push(k.clone());
                     }
-                    batch.sort();
-                    batch.dedup();
-                    if let Some(last) = batch.last() {
-                        range_cursor = last.clone();
+                    // Defer refilling `ranges[0]` whenever `changed.front()` sorts at or before
+                    // `ranges[0].start` (including after dropping an empty front range).
+                    if ranges
+                        .first()
+                        .is_some_and(|r| changed.front().is_some_and(|c| c.as_str() <= r.start.as_str()))
+                    {
+                        break changed.pop_front().unwrap_or_default();
                     }
-                    if !full {
-                        range_exhausted = true;
-                    }
-                    if batch.is_empty() {
-                        ranges.remove(0);
-                        range_cursor.clear();
-                        range_exhausted = false;
-                    } else {
-                        range_buf.extend(batch);
-                    }
-                }
-
-                // Pick the smaller of the next changed key and the next buffered subtree key.
-                let key = match (changed.front(), range_buf.front()) {
-                    (None, None) => break,
-                    (Some(_), None) => changed.pop_front().unwrap_or_default(),
-                    (None, Some(_)) => range_buf.pop_front().unwrap_or_default(),
-                    (Some(c), Some(r)) => match c.cmp(r) {
-                        std::cmp::Ordering::Less => changed.pop_front().unwrap_or_default(),
-                        std::cmp::Ordering::Greater => range_buf.pop_front().unwrap_or_default(),
-                        std::cmp::Ordering::Equal => {
-                            let _ = range_buf.pop_front();
-                            changed.pop_front().unwrap_or_default()
+                    if let Some(front) = ranges.first_mut()
+                        && front.buf.is_empty()
+                    {
+                        if front.exhausted {
+                            ranges.remove(0);
+                            continue;
                         }
-                    },
+                        let mut after = front.start.as_str();
+                        if front.cursor.as_str() > after {
+                            after = front.cursor.as_str();
+                        }
+                        if last_key.as_str() > after {
+                            after = last_key.as_str();
+                        }
+                        if after >= front.end.as_str() {
+                            ranges.remove(0);
+                            continue;
+                        }
+                        let mut batch = ordered.keys_between_filtered(
+                            &dns_mask,
+                            Some(&no_ip_mask),
+                            after,
+                            &front.end,
+                            SUBTREE_PAGE,
+                        )?;
+                        let full = batch.len() >= SUBTREE_PAGE;
+                        // Include any DNS IP-literal keys in (after, hi) from Sect::Addr.
+                        let hi_owned = if full { batch.last().cloned() } else { None };
+                        let hi = hi_owned.as_deref().unwrap_or(front.end.as_str());
+                        let lo_idx = addr_dns.partition_point(|k| k.as_str() <= after);
+                        for k in &addr_dns[lo_idx..] {
+                            if k.as_str() >= hi {
+                                break;
+                            }
+                            batch.push(k.clone());
+                        }
+                        batch.sort();
+                        batch.dedup();
+                        if let Some(last) = batch.last() {
+                            front.cursor = last.clone();
+                        }
+                        if !full {
+                            front.exhausted = true;
+                        }
+                        if batch.is_empty() {
+                            ranges.remove(0);
+                            continue;
+                        }
+                        front.buf.extend(batch);
+                    }
+
+                    // Pick the smaller of the next changed key and the next buffered subtree key.
+                    let range_front = ranges.first().and_then(|r| r.buf.front());
+                    break match (changed.front(), range_front) {
+                        (None, None) => String::new(),
+                        (Some(_), None) => changed.pop_front().unwrap_or_default(),
+                        (None, Some(_)) => ranges[0].buf.pop_front().unwrap_or_default(),
+                        (Some(c), Some(r)) => match c.cmp(r) {
+                            std::cmp::Ordering::Less => changed.pop_front().unwrap_or_default(),
+                            std::cmp::Ordering::Greater => ranges[0].buf.pop_front().unwrap_or_default(),
+                            std::cmp::Ordering::Equal => {
+                                let _ = ranges[0].buf.pop_front();
+                                changed.pop_front().unwrap_or_default()
+                            }
+                        },
+                    };
                 };
-                if key.is_empty() || (!last_key.is_empty() && key <= last_key) {
+                if key.is_empty() {
+                    break;
+                }
+                if !last_key.is_empty() && key <= last_key {
                     continue;
                 }
                 last_key.clone_from(&key);
+                processed += 1;
+                if processed.is_multiple_of(1024) {
+                    crate::progress::add_units(1024);
+                    crate::progress::checkpoint()?;
+                }
 
                 rows.clear();
                 let alt = ip_literal_text(&key);
                 for lookup_key in std::iter::once(key.as_str()).chain(alt.as_deref()) {
-                    src_at.at_key(&pairs, lookup_key, false, &mut |idx, e| {
+                    ordered.at_key(lookup_key, false, &mut |idx, e| {
                         if e.rule_type == RuleType::Dns
                             && let Some(row) = entry_to_key_row(members[idx].pos, &e)
                             && domain_key(&row.rule).as_deref() == Some(key.as_str())
@@ -1063,15 +1115,19 @@ impl CoreStore {
                     let end = format!("{key}/");
                     if !ranges
                         .iter()
-                        .any(|(s, e)| s.as_str() <= start.as_str() && end.as_str() <= e.as_str())
+                        .any(|r| r.start.as_str() <= start.as_str() && end.as_str() <= r.end.as_str())
                     {
-                        let at = ranges.partition_point(|(s, _)| s.as_str() < start.as_str());
-                        ranges.insert(at, (start, end));
-                        if at == 0 {
-                            range_buf.clear();
-                            range_cursor.clear();
-                            range_exhausted = false;
-                        }
+                        let at = ranges.partition_point(|r| r.start.as_str() < start.as_str());
+                        ranges.insert(
+                            at,
+                            PendingRange {
+                                start,
+                                end,
+                                cursor: String::new(),
+                                exhausted: false,
+                                buf: VecDeque::new(),
+                            },
+                        );
                     }
                 }
             }
@@ -1342,6 +1398,7 @@ impl Store for CoreStore {
             return Err(err);
         }
         let collapse = stage.finish()?;
+        // Join against the feed's current view.
         let cur_view = self
             .feeds
             .live(&feed.id)
@@ -1378,7 +1435,8 @@ impl Store for CoreStore {
             ),
             Err(mut collapse) => {
                 let set = loop {
-                    if let Some(s) = collapse.step(usize::MAX)? {
+                    crate::progress::checkpoint()?;
+                    if let Some(s) = collapse.step(200_000)? {
                         break s;
                     }
                 };
@@ -1393,7 +1451,8 @@ impl Store for CoreStore {
             }
         };
         let joined = loop {
-            if let Some(j) = join.step(usize::MAX)? {
+            crate::progress::checkpoint()?;
+            if let Some(j) = join.step(200_000)? {
                 break j;
             }
         };
@@ -1680,9 +1739,14 @@ impl Store for CoreStore {
         let mut acc = DigestAcc::default();
         let mut closed = 0u64;
         if let Some(view) = self.feeds.live(feed) {
+            let mut pulled = 0u64;
             for sect in Sect::ALL {
                 let mut m = Merge::new(&view.segs, sect);
                 while let Some(r) = m.pull()? {
+                    pulled += 1;
+                    if pulled.is_multiple_of(4096) {
+                        crate::progress::checkpoint()?;
+                    }
                     if !r.is_open() {
                         closed += 1;
                         continue;
@@ -1773,6 +1837,7 @@ impl Store for CoreStore {
         let dirs: Vec<u64> = self.feeds.views().into_iter().map(|v| v.dir).collect();
         let mut folded = Vec::new();
         for dir in dirs {
+            crate::progress::checkpoint()?;
             if let Some(v) = self.compact_feed(dir, true)? {
                 folded.push(v);
             }
@@ -1789,6 +1854,7 @@ impl Store for CoreStore {
         let (mut scrubbed_segs, mut scrubbed_kv, mut scrub_bytes) = (0u64, 0u64, 0u64);
         let t_scrub = Instant::now();
         for view in self.feeds.views() {
+            crate::progress::checkpoint()?;
             let seg_rows = control::segments(&self.c, view.dir)?;
             for row in &seg_rows {
                 let Some(seg) = view.segs.iter().find(|s| {
@@ -1806,6 +1872,7 @@ impl Store for CoreStore {
             }
         }
         for row in key_store::rows(&self.c)? {
+            crate::progress::checkpoint()?;
             let kv_view = self.key_reg.view(&row.bundle);
             for f_row in &row.files {
                 let Some(kv) = kv_view.files().find(|f| {
@@ -1929,6 +1996,7 @@ mod tests {
 
     #[test]
     fn only_owned_unlocked_directories_can_be_reused() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-ownership"));
         std::fs::create_dir(&root)?;
         let data = root.join("core.db");
@@ -1961,6 +2029,7 @@ mod tests {
 
     #[test]
     fn maintenance_reports_a_busy_wal_checkpoint() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-checkpoint"));
         let mut store = CoreStore::open(&root, StoreMode::Fresh)?;
         store.c.busy_timeout(Duration::ZERO)?;
@@ -1980,6 +2049,7 @@ mod tests {
 
     #[test]
     fn recovery_checks_paths_and_reports_a_missing_committed_segment() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-damage"));
         let mut store = CoreStore::open(&root, StoreMode::Fresh)?;
         let source = root.join("source.txt");
@@ -2017,6 +2087,7 @@ mod tests {
 
     #[test]
     fn state_reads_leave_build_scratch_for_recovery() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
         let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-recovery"));
         std::fs::create_dir(&root)?;
         drop(CoreStore::open(&root, StoreMode::Fresh)?);
@@ -2035,6 +2106,119 @@ mod tests {
         assert!(!file.exists());
         drop(store);
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn build_incr_handles_hyphenated_siblings_parity() -> Result<()> {
+        let _serial = crate::progress::test_serial_lock();
+        let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-hyphen"));
+        let mut store = CoreStore::open(&root, StoreMode::Fresh)?;
+        let f1 = FeedSpec {
+            id: "f1".to_string(),
+            format: crate::model::FeedFormat::Adblock,
+            aggregate: false,
+        };
+        let f2 = FeedSpec {
+            id: "f2".to_string(),
+            format: crate::model::FeedFormat::Adblock,
+            aggregate: false,
+        };
+        let bundle = BundleSpec {
+            id: "b".to_string(),
+            feeds: vec!["f1".to_string(), "f2".to_string()],
+            max_shard_keys: 100_000,
+        };
+
+        // Include `ads.com` plus 24 hyphenated siblings (`ads-a.com`..`ads-x.com`, which sort
+        // between `com.ads` and `com.ads.` because `'-' < '.'`) and > DESC_PAGE descendants under
+        // `ads.com` so an unguarded range refill would fire on every hyphenated sibling!
+        let mut s1_r0_text = String::from("||ads.com^\n||ads-keep.com^\n");
+        let mut s2_r0_text = String::from("||sub.ads-keep.com^\n");
+        for i in 0..24u8 {
+            let ch = (b'a' + i) as char;
+            s1_r0_text.push_str(&format!("||ads-{ch}.com^\n"));
+            s2_r0_text.push_str(&format!("||sub.ads-{ch}.com^\n"));
+        }
+        for i in 0..(SUBTREE_PAGE + 50) {
+            s2_r0_text.push_str(&format!("||sub{i:04}.ads.com^\n"));
+        }
+
+        let s1_r0 = root.join("f1-r0.txt");
+        let s2_r0 = root.join("f2-r0.txt");
+        std::fs::write(&s1_r0, &s1_r0_text)?;
+        std::fs::write(&s2_r0, &s2_r0_text)?;
+        store.ingest(&f1, &s1_r0)?;
+        store.ingest(&f2, &s2_r0)?;
+        let _ = store.build(&bundle, BuildMode::Fresh)?;
+
+        // Drop `ads.com` and all 24 hyphenated siblings together so `com.ads-a`..`com.ads-x` are
+        // popped from `changed` BEFORE `com.ads.` begins draining.
+        let s1_r1 = root.join("f1-r1.txt");
+        std::fs::write(&s1_r1, "||ads-keep.com^\n||extra.com^\n")?;
+        store.ingest(&f1, &s1_r1)?;
+
+        let dump_rows = |st: &CoreStore, bid: &str| -> Result<Vec<(String, u64)>> {
+            let mut w = st.key_reg.view(bid).walk("")?;
+            let mut out = Vec::new();
+            while let Some((k, rec)) = w.pull()? {
+                out.push((k, rec.value));
+            }
+            Ok(out)
+        };
+        let answers_digest = |dir: &Path, head_id: &str| -> Result<String> {
+            let bytes = std::fs::read(picket_core::blobs::path(dir, head_id)?)?;
+            Ok(Head::from_bytes(&bytes)?.answers_digest)
+        };
+
+        let stats_before = picket_core::store::stats::StoreStats::snapshot();
+        let incr = store.build(&bundle, BuildMode::Incremental)?;
+        let stats_delta = picket_core::store::stats::StoreStats::snapshot().since(stats_before);
+        let incr_rows = dump_rows(&store, &bundle.id)?;
+        let incr_digest = answers_digest(&root, &incr.head_id)?;
+
+        let full = store.build(&bundle, BuildMode::Full)?;
+        let full_rows = dump_rows(&store, &bundle.id)?;
+        let full_digest = answers_digest(&root, &full.head_id)?;
+        assert_eq!(incr.keys, full.keys);
+        assert_eq!(full.changed, full.keys);
+        assert_eq!(
+            incr_rows, full_rows,
+            "every compiled (key, value) must match full"
+        );
+        assert_eq!(incr_digest, full_digest, "answers_digest must match full");
+        // Without deferred range refill, each of the 24 hyphenated siblings refilled the active
+        // `com.ads.` range prematurely (48+ calls instead of 1 per sibling + 2 pages for `com.ads.`).
+        // With deferral: 1 `com.ads.` initial + 1 `com.ads.` second page + 24 hyphen siblings + 1
+        // `extra.com` = ~27 calls (definitely <= 35, never > 45).
+        assert!(
+            stats_delta.keys_between_calls <= 35,
+            "deferred range refill must not repeatedly refill `com.ads.` for each hyphenated sibling (got {} calls)",
+            stats_delta.keys_between_calls
+        );
+
+        // Verify incremental head agrees identically with a completely fresh bundle over the same feeds.
+        let fresh_bundle = BundleSpec {
+            id: "b".to_string(),
+            feeds: vec!["f1".to_string(), "f2".to_string()],
+            max_shard_keys: 100_000,
+        };
+        let fresh_root =
+            std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-core-hyphen-fresh"));
+        let mut fresh_store = CoreStore::open(&fresh_root, StoreMode::Fresh)?;
+        fresh_store.ingest(&f1, &s1_r1)?;
+        fresh_store.ingest(&f2, &s2_r0)?;
+        let fresh = fresh_store.build(&fresh_bundle, BuildMode::Fresh)?;
+        let fresh_rows = dump_rows(&fresh_store, &fresh_bundle.id)?;
+        let fresh_digest = answers_digest(&fresh_root, &fresh.head_id)?;
+        assert_eq!(incr.keys, fresh.keys);
+        assert_eq!(incr_rows, fresh_rows);
+        assert_eq!(incr_digest, fresh_digest);
+
+        drop(fresh_store);
+        drop(store);
+        std::fs::remove_dir_all(&fresh_root)?;
+        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

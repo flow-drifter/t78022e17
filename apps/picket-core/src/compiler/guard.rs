@@ -38,7 +38,7 @@
 //! when its name is listed in the PSL (or under one of its wildcards).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use picket_rules::badfilter::{
@@ -57,6 +57,7 @@ use super::source::{KeyCursor, OrderKey, Row, View};
 use super::spec::{Member, Runs};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::BundlePurpose;
+use crate::entries::seg::OrderedEntries;
 use crate::entries::{Entries, EntrySource, HEAD, Ident};
 use crate::state::SharedState;
 
@@ -375,6 +376,14 @@ pub struct CancelScan {
     covers_all: bool,
     /// What the scan couldn't check ([`gap`]).
     gaps: BTreeSet<&'static str>,
+    /// Persistent ordered reader reused across chunk scans and `SweepAt::Changed` steps.
+    ordered: Option<OrderedEntries>,
+    /// Bundle patterns loaded once per scan (`None` = not loaded yet; `Some(None)` = over
+    /// `MAX_PATTERN_RULES` cap; `Some(Some(pats))` = loaded).
+    patterns: Option<Option<Arc<Vec<Row>>>>,
+    /// Bundle IP rules loaded once per scan when an IP canceller is encountered (`None` = not
+    /// loaded yet; `Some(None)` = over `MAX_RELATED` cap; `Some(Some(ips))` = loaded).
+    ip_rules: Option<Option<Arc<Vec<Row>>>>,
 }
 
 /// An exception pattern while the scan runs.
@@ -519,6 +528,21 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
                 // met by its exception patterns): the keys they may cancel needn't have changed.
                 let all_keys = incremental && (ctx.touched.pattern_exception || was_skipped);
                 let any_pattern = cancellers.iter().any(|r| is_pattern_exception(&r.rule));
+                // Sort cancellers deterministically by their primary lookup key (tie-broken by
+                // bundle order) so chunks walk feed segments in ascending key order. When the scan
+                // runs to completion every canceller is checked regardless of order; this ordering
+                // only determines which subset runs before `cancel_scan_incomplete` (`gap::WORK` /
+                // `gap::RELATED`) fires.
+                let mut keyed_cancellers: Vec<(Option<String>, Row)> = cancellers
+                    .into_iter()
+                    .map(|r| {
+                        let k = super::source::domain_key(&r.rule)
+                            .or_else(|| keyed_equivalent_key(&r.rule).map(|(k, _)| k));
+                        (k, r)
+                    })
+                    .collect();
+                keyed_cancellers.sort_by(|(ka, a), (kb, b)| ka.cmp(kb).then_with(|| a.order.cmp(&b.order)));
+                let cancellers: Vec<Row> = keyed_cancellers.into_iter().map(|(_, r)| r).collect();
                 ctx.cancel = Some(CancelScan {
                     cancellers,
                     next: 0,
@@ -529,6 +553,9 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
                     all_keys,
                     covers_all: !incremental || all_keys || !any_pattern,
                     gaps: BTreeSet::new(),
+                    ordered: None,
+                    patterns: None,
+                    ip_rules: None,
                 });
                 return Ok(false);
             }
@@ -559,10 +586,20 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
             let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
             let entries = state.entries.clone();
             let work = scan.work_left.min(SCAN_WORK_PER_STEP);
-            let out = state
+            let mut ordered = scan.ordered.take();
+            let mut patterns = scan.patterns.take();
+            let mut ip_rules = scan.ip_rules.take();
+            let (out, ordered_back, patterns_back, ip_rules_back) = state
                 .db
-                .read(move |c| scan_chunk(c, &View::new(&entries, &spec, &runs), chunk, work))
+                .read(move |c| {
+                    let view = View::new(&entries, &spec, &runs);
+                    let out = scan_chunk(c, &view, &mut ordered, &mut patterns, &mut ip_rules, chunk, work)?;
+                    Ok::<_, anyhow::Error>((out, ordered, patterns, ip_rules))
+                })
                 .await?;
+            scan.ordered = ordered_back;
+            scan.patterns = patterns_back;
+            scan.ip_rules = ip_rules_back;
             scan.work_left = scan.work_left.saturating_sub(out.spent);
             scan.gaps.extend(out.gaps);
             scan.unscanned.extend(out.unscanned);
@@ -591,10 +628,16 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
             let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
             let entries = state.entries.clone();
             let work = scan.work_left.min(SCAN_WORK_PER_STEP);
-            let out = state
+            let mut patterns = scan.patterns.take();
+            let (out, patterns_back) = state
                 .db
-                .read(move |c| scan_patterns(c, &View::new(&entries, &spec, &runs), chunk, work))
+                .read(move |c| {
+                    let out =
+                        scan_patterns(c, &View::new(&entries, &spec, &runs), &mut patterns, chunk, work)?;
+                    Ok::<_, anyhow::Error>((out, patterns))
+                })
                 .await?;
+            scan.patterns = patterns_back;
             scan.work_left = scan.work_left.saturating_sub(out.spent);
             scan.gaps.extend(out.gaps);
             scan.pending.extend(out.pending);
@@ -632,13 +675,24 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
             let entries = state.entries.clone();
             let keyset = state.keys.clone();
             let fresh = ctx.mode == super::build::Mode::Fresh;
-            let out = state
+            let mut ordered = scan.ordered.take();
+            let (out, ordered_back) = state
                 .db
                 .read(move |c| {
                     let view = View::new(&entries, &spec, &runs);
-                    sweep_step(c, &view, &keyset.build(c, &b2, fresh), &pats, &input, work)
+                    let out = sweep_step(
+                        c,
+                        &view,
+                        &mut ordered,
+                        &keyset.build(c, &b2, fresh),
+                        &pats,
+                        &input,
+                        work,
+                    )?;
+                    Ok::<_, anyhow::Error>((out, ordered))
                 })
                 .await?;
+            scan.ordered = ordered_back;
             scan.work_left = scan.work_left.saturating_sub(out.spent);
             let retry_from = match &out.outcome {
                 SweepOutcome::Retry { fetched, .. } => *fetched,
@@ -806,23 +860,41 @@ fn cancel_kind(r: &Rule) -> CancelKind {
     }
 }
 
-/// The rules a report names, as alert samples: `raw (feed)`.
-fn render_sample(c: &rusqlite::Connection, view: &View<'_>, rows: &[&Row]) -> Result<Vec<String>> {
-    rows.iter()
-        .map(|r| {
-            let raw = view.raw_of(c, r)?.map(|x| x.0).unwrap_or_default();
-            Ok(format!("{raw} ({})", r.feed))
-        })
-        .collect()
+/// Resolves unique `(feed, entry_id)` raw lines in ascending `(feed, id)` order for better
+/// `IdChunkCache` and `BlockCache` locality, returning a lookup table for callers to populate
+/// findings and samples in their original order.
+fn resolve_raw_batch(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    rows: &[&Row],
+) -> Result<std::collections::HashMap<(String, i64), Option<crate::entries::RawLine>>> {
+    let mut todo: Vec<(&str, i64, &Row)> = Vec::with_capacity(rows.len());
+    for &r in rows {
+        todo.push((r.feed.as_str(), r.entry_id, r));
+    }
+    todo.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    todo.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    let mut out = std::collections::HashMap::with_capacity(todo.len());
+    for (feed, id, row) in todo {
+        out.insert((feed.to_string(), id), view.raw_of(c, row)?);
+    }
+    Ok(out)
 }
 
-/// What one chunk's scan found: the findings of its keyed and `$badfilter` cancellers, its
-/// exception patterns (left for their own steps), what it couldn't check, and the work spent.
-struct ChunkOut {
-    found: Vec<Found>,
-    unscanned: Vec<Row>,
-    gaps: BTreeSet<&'static str>,
-    spent: u64,
+/// The rules a report names, as alert samples: `raw (feed)`.
+fn render_sample(c: &rusqlite::Connection, view: &View<'_>, rows: &[&Row]) -> Result<Vec<String>> {
+    let resolved = resolve_raw_batch(c, view, rows)?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let raw = resolved
+                .get(&(r.feed.clone(), r.entry_id))
+                .and_then(Option::as_ref)
+                .map(|x| x.0.as_str())
+                .unwrap_or("");
+            format!("{raw} ({})", r.feed)
+        })
+        .collect())
 }
 
 /// Adds rows to the related set, up to [`MAX_RELATED`]; false when some didn't fit.
@@ -836,6 +908,26 @@ fn add_related(rows: &mut BTreeMap<OrderKey, Row>, v: Vec<Row>) -> bool {
     true
 }
 
+/// Like [`add_related`], borrowing `slice` and cloning only rows that actually get inserted.
+fn add_related_slice(rows: &mut BTreeMap<OrderKey, Row>, slice: &[Row]) -> bool {
+    for r in slice {
+        if rows.len() >= MAX_RELATED && !rows.contains_key(&r.order) {
+            return false;
+        }
+        rows.entry(r.order.clone()).or_insert_with(|| r.clone());
+    }
+    true
+}
+
+/// What one chunk's scan found: the findings of its keyed and `$badfilter` cancellers, its
+/// exception patterns (left for their own steps), what it couldn't check, and the work spent.
+struct ChunkOut {
+    found: Vec<Found>,
+    unscanned: Vec<Row>,
+    gaps: BTreeSet<&'static str>,
+    spent: u64,
+}
+
 /// Scans one chunk of cancellers within `work`. Keyed and `$badfilter` cancellers meet the rules
 /// they can cancel (their keys, the keys above and, with a subdomain flag, below them, every
 /// pattern, the IP rules when one is an IP rule); exception patterns are left for
@@ -843,6 +935,9 @@ fn add_related(rows: &mut BTreeMap<OrderKey, Row>, v: Vec<Row>) -> bool {
 fn scan_chunk(
     c: &rusqlite::Connection,
     view: &View<'_>,
+    ordered: &mut Option<OrderedEntries>,
+    cached_patterns: &mut Option<Option<Arc<Vec<Row>>>>,
+    cached_ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
     cancellers: Vec<Row>,
     work: u64,
 ) -> Result<ChunkOut> {
@@ -857,7 +952,14 @@ fn scan_chunk(
         spent: 0,
     };
     if !keyed.is_empty() {
-        let patterns = view.patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)?.ok();
+        if cached_patterns.is_none() {
+            let loaded = view
+                .patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)?
+                .ok()
+                .map(Arc::new);
+            *cached_patterns = Some(loaded);
+        }
+        let patterns = cached_patterns.as_ref().and_then(Option::as_ref);
         if patterns.is_none() {
             out.gaps.insert(gap::PATTERNS);
         }
@@ -866,6 +968,8 @@ fn scan_chunk(
         // Cancellers whose candidates were cut.
         let mut cut: HashSet<OrderKey> = HashSet::new();
         let mut ip_cancellers: Vec<OrderKey> = Vec::new();
+        let mut lookup_keys: BTreeSet<String> = BTreeSet::new();
+        let mut below_keys: BTreeMap<String, Vec<OrderKey>> = BTreeMap::new();
         for r in &keyed {
             let key = super::source::domain_key(&r.rule)
                 .map(|k| (k, r.rule.flags))
@@ -873,29 +977,41 @@ fn scan_chunk(
             // A `$badfilter` rule or an `@@…$dnsrewrite` meets only the rules at its own key.
             let at_key_only = r.rule.is_badfilter() || r.rule.is_rewrite();
             if let Some((k, flags)) = key {
-                fits &= add_related(&mut rows, view.key_rules(c, &k, &mut bad)?);
                 let mut s: &str = &k;
                 while let Some(i) = s.rfind('.').filter(|_| !at_key_only) {
                     s = &s[..i];
-                    fits &= add_related(&mut rows, view.key_rules(c, s, &mut bad)?);
+                    lookup_keys.insert(s.to_string());
                 }
                 if !at_key_only && flags.intersects(Flags::ALL_SUBS) {
-                    // One more than it keeps tells a full page from an omission.
-                    let mut below = view.below(c, &k, BELOW_PER_CANCELLER + 1, &mut bad)?;
-                    if below.len() > BELOW_PER_CANCELLER {
-                        below.truncate(BELOW_PER_CANCELLER);
-                        out.gaps.insert(gap::BELOW);
-                        cut.insert(r.order.clone());
-                    }
-                    fits &= add_related(&mut rows, below);
+                    below_keys.entry(k.clone()).or_default().push(r.order.clone());
                 }
+                lookup_keys.insert(k);
             }
             if matches!(r.rule.key_kind(), Kind::IpLiteral | Kind::IpRange) {
                 ip_cancellers.push(r.order.clone());
             }
         }
-        match &patterns {
-            Some(p) => fits &= add_related(&mut rows, p.clone()),
+        if !lookup_keys.is_empty() || !below_keys.is_empty() {
+            let ord = match ordered {
+                Some(o) => o,
+                None => ordered.insert(view.open_ordered()?),
+            };
+            for k in &lookup_keys {
+                fits &= add_related(&mut rows, view.key_rules_ordered(ord, k, &mut bad)?);
+            }
+            for (k, orders) in &below_keys {
+                // One more than it keeps tells a full page from an omission.
+                let mut below = view.below_ordered(c, ord, k, BELOW_PER_CANCELLER + 1, &mut bad)?;
+                if below.len() > BELOW_PER_CANCELLER {
+                    below.truncate(BELOW_PER_CANCELLER);
+                    out.gaps.insert(gap::BELOW);
+                    cut.extend(orders.iter().cloned());
+                }
+                fits &= add_related(&mut rows, below);
+            }
+        }
+        match patterns {
+            Some(p) => fits &= add_related_slice(&mut rows, p.as_ref()),
             // Without the patterns, those that can cancel one weren't fully checked: an
             // exception, or a `$badfilter` rule or `@@…$dnsrewrite` written as a pattern.
             None => cut.extend(
@@ -909,9 +1025,13 @@ fn scan_chunk(
             ),
         }
         if !ip_cancellers.is_empty() {
-            match view.ip_rules(c, MAX_RELATED, &mut bad)? {
-                Ok(ips) => fits &= add_related(&mut rows, ips),
-                Err(_) => {
+            if cached_ip_rules.is_none() {
+                let loaded = view.ip_rules(c, MAX_RELATED, &mut bad)?.ok().map(Arc::new);
+                *cached_ip_rules = Some(loaded);
+            }
+            match cached_ip_rules.as_ref().and_then(Option::as_ref) {
+                Some(ips) => fits &= add_related_slice(&mut rows, ips.as_ref()),
+                None => {
                     out.gaps.insert(gap::IPS);
                     cut.extend(ip_cancellers);
                 }
@@ -941,6 +1061,29 @@ fn scan_chunk(
             out.gaps.insert(gap::WORK);
         }
         let mut reported: HashSet<&OrderKey> = HashSet::new();
+        let mut need_raw: Vec<&Row> = Vec::new();
+        for rep in &report.cancellers {
+            let Some(row) = rows.get(rep.canceller) else {
+                continue;
+            };
+            if !mine.contains(&row.order) {
+                continue;
+            }
+            reported.insert(&row.order);
+            need_raw.push(row);
+            for i in &rep.sample {
+                if let Some(s) = rows.get(*i) {
+                    need_raw.push(s);
+                }
+            }
+        }
+        for row in rows.iter().filter(|r| mine.contains(&r.order)) {
+            if cut.contains(&row.order) && !reported.contains(&row.order) {
+                need_raw.push(row);
+            }
+        }
+        let raw_map = resolve_raw_batch(c, view, &need_raw)?;
+
         for rep in &report.cancellers {
             let Some(row) = rows.get(rep.canceller) else {
                 continue;
@@ -949,23 +1092,34 @@ fn scan_chunk(
             if !mine.contains(&row.order) {
                 continue;
             }
-            reported.insert(&row.order);
-            let sample: Vec<&Row> = rep.sample.iter().filter_map(|i| rows.get(*i)).collect();
+            let sample: Vec<String> = rep
+                .sample
+                .iter()
+                .filter_map(|i| rows.get(*i))
+                .map(|r| {
+                    let raw = raw_map
+                        .get(&(r.feed.clone(), r.entry_id))
+                        .and_then(Option::as_ref)
+                        .map(|x| x.0.as_str())
+                        .unwrap_or("");
+                    format!("{raw} ({})", r.feed)
+                })
+                .collect();
             out.found.push(Found {
                 ident: Identity::from_row(row),
                 kind: rep.kind,
                 count: rep.count,
                 proven: rep.proven,
                 exhaustive: rep.proven && !report.capped && !cut.contains(&row.order),
-                raw: view.raw_of(c, row)?,
-                sample: render_sample(c, view, &sample)?,
+                raw: raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten(),
+                sample,
             });
         }
         // Found cancelling nothing among candidates that were cut: it may still.
         for row in rows.iter().filter(|r| mine.contains(&r.order)) {
             if cut.contains(&row.order) && !reported.contains(&row.order) {
                 let mut f = Found::unchecked(row);
-                f.raw = view.raw_of(c, row)?;
+                f.raw = raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten();
                 out.found.push(f);
             }
         }
@@ -985,6 +1139,7 @@ struct PatternsOut {
 fn scan_patterns(
     c: &rusqlite::Connection,
     view: &View<'_>,
+    cached_patterns: &mut Option<Option<Arc<Vec<Row>>>>,
     pats: Vec<Row>,
     work: u64,
 ) -> Result<PatternsOut> {
@@ -994,24 +1149,30 @@ fn scan_patterns(
         gaps: BTreeSet::new(),
         spent: 0,
     };
-    let blocks: Option<Vec<Row>> = view
-        .patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)?
-        .ok()
-        .map(|p| {
-            p.into_iter()
-                .filter(|r| !r.rule.is_exception() && !r.rule.is_badfilter())
-                .collect()
-        });
+    if cached_patterns.is_none() {
+        let loaded = view
+            .patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)?
+            .ok()
+            .map(Arc::new);
+        *cached_patterns = Some(loaded);
+    }
+    let blocks: Option<Vec<Row>> = cached_patterns.as_ref().and_then(Option::as_ref).map(|p| {
+        p.iter()
+            .filter(|r| !r.rule.is_exception() && !r.rule.is_badfilter())
+            .cloned()
+            .collect()
+    });
     if blocks.is_none() {
         out.gaps.insert(gap::PATTERNS);
     }
     let blocks = blocks.unwrap_or_default();
+    let no_blocks = blocks.is_empty();
     let mut rows: Vec<Row> = pats.clone();
-    rows.extend(blocks.iter().cloned());
+    rows.extend(blocks);
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
     // No block pattern: nothing for the scanner to find.
-    let report = if blocks.is_empty() {
+    let report = if no_blocks {
         CrossFeedReport::default()
     } else {
         cross_feed_cancellations_within(
@@ -1028,19 +1189,38 @@ fn scan_patterns(
         out.gaps.insert(gap::WORK);
     }
     let complete = out.gaps.is_empty();
+    let mut need_raw: Vec<&Row> = Vec::with_capacity(pats.len());
+    for (i, row) in pats.iter().enumerate() {
+        need_raw.push(row);
+        if let Some(rep) = report.get(i) {
+            for j in &rep.sample {
+                if let Some(s) = rows.get(*j) {
+                    need_raw.push(s);
+                }
+            }
+        }
+    }
+    let raw_map = resolve_raw_batch(c, view, &need_raw)?;
     for (i, row) in pats.into_iter().enumerate() {
         let (count, sample) = match report.get(i) {
             Some(rep) => (
                 rep.count,
-                render_sample(
-                    c,
-                    view,
-                    &rep.sample.iter().filter_map(|j| rows.get(*j)).collect::<Vec<_>>(),
-                )?,
+                rep.sample
+                    .iter()
+                    .filter_map(|j| rows.get(*j))
+                    .map(|r| {
+                        let raw = raw_map
+                            .get(&(r.feed.clone(), r.entry_id))
+                            .and_then(Option::as_ref)
+                            .map(|x| x.0.as_str())
+                            .unwrap_or("");
+                        format!("{raw} ({})", r.feed)
+                    })
+                    .collect(),
             ),
             None => (0, Vec::new()),
         };
-        let raw = view.raw_of(c, &row)?;
+        let raw = raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten();
         out.pending.push(Pending {
             row,
             count,
@@ -1081,6 +1261,7 @@ struct SweepOut {
 fn sweep_step(
     c: &rusqlite::Connection,
     view: &View<'_>,
+    ordered: &mut Option<OrderedEntries>,
     build: &impl BuildKeys,
     pats: &[(Rule, String)],
     sweep: &Sweep,
@@ -1096,8 +1277,18 @@ fn sweep_step(
         SweepAt::Changed(after) => {
             let keys = build.changed_after(after, sweep.page)?;
             let mut blocks = Vec::new();
-            for k in &keys {
-                blocks.extend(view.key_rules(c, k, &mut bad)?.into_iter().filter(is_block));
+            if !keys.is_empty() {
+                let ord = match ordered {
+                    Some(o) => o,
+                    None => ordered.insert(view.open_ordered()?),
+                };
+                for k in &keys {
+                    blocks.extend(
+                        view.key_rules_ordered(ord, k, &mut bad)?
+                            .into_iter()
+                            .filter(is_block),
+                    );
+                }
             }
             let next = (keys.len() >= sweep.page)
                 .then(|| keys.last().cloned().map(SweepAt::Changed))

@@ -215,6 +215,10 @@ mod mem {
         data: Vec<u8>,
         /// The bytes a power cut keeps: the content as of the last sync.
         synced: Vec<u8>,
+        /// Live directory entries pointing at this node (`0` once unlinked/replaced).
+        links: usize,
+        /// Open [`MemWrite`] / [`MemRead`] handles keeping this node allocated.
+        open_handles: usize,
     }
 
     #[derive(Default)]
@@ -264,7 +268,17 @@ mod mem {
         }
 
         fn used(&self) -> u64 {
-            self.nodes.values().map(|n| n.data.len() as u64).sum()
+            self.nodes
+                .values()
+                .filter(|n| n.links > 0 || n.open_handles > 0)
+                .map(|n| n.data.len() as u64)
+                .sum()
+        }
+
+        fn release_link(&mut self, id: u64) {
+            if let Some(n) = self.nodes.get_mut(&id) {
+                n.links = n.links.saturating_sub(1);
+            }
         }
     }
 
@@ -330,8 +344,8 @@ mod mem {
             lock(&self.mem).log.clone()
         }
 
-        /// Total bytes currently held across all nodes (including unlinked open nodes), matching
-        /// quota accounting.
+        /// Total bytes currently allocated across files reachable by live paths or open handles
+        /// (excluding nodes retained solely for crash simulation), matching quota accounting.
         pub fn used_bytes(&self) -> u64 {
             lock(&self.mem).used()
         }
@@ -378,6 +392,8 @@ mod mem {
                     Node {
                         data: n.synced.clone(),
                         synced: n.synced.clone(),
+                        links: 1,
+                        open_handles: 0,
                     },
                 );
                 out.live.insert(path.clone(), id);
@@ -405,14 +421,15 @@ mod mem {
         /// Replaces a file's bytes, synced (a test damaging a file in place).
         pub fn overwrite(&self, path: &Path, data: &[u8]) {
             let mut m = lock(&self.mem);
-            if let Some(id) = m.live.get(path).copied() {
-                m.nodes.insert(
-                    id,
-                    Node {
-                        data: data.to_vec(),
-                        synced: data.to_vec(),
-                    },
-                );
+            if let Some(id) = m.live.get(path).copied()
+                && let Some(n) = m.nodes.get_mut(&id)
+            {
+                n.data = data.to_vec();
+                n.synced = data.to_vec();
+                let cur = m.used();
+                if cur > m.peak_used {
+                    m.peak_used = cur;
+                }
             }
         }
     }
@@ -459,10 +476,28 @@ mod mem {
         }
     }
 
+    impl Drop for MemWrite {
+        fn drop(&mut self) {
+            let mut m = lock(&self.mem);
+            if let Some(n) = m.nodes.get_mut(&self.node) {
+                n.open_handles = n.open_handles.saturating_sub(1);
+            }
+        }
+    }
+
     struct MemRead {
         mem: Arc<Mutex<Mem>>,
         node: u64,
         path: PathBuf,
+    }
+
+    impl Drop for MemRead {
+        fn drop(&mut self) {
+            let mut m = lock(&self.mem);
+            if let Some(n) = m.nodes.get_mut(&self.node) {
+                n.open_handles = n.open_handles.saturating_sub(1);
+            }
+        }
     }
 
     impl FileRead for MemRead {
@@ -500,8 +535,18 @@ mod mem {
             // unlinked inode.
             let id = m.next_node;
             m.next_node += 1;
-            m.nodes.insert(id, Node::default());
-            m.live.insert(path.to_path_buf(), id);
+            m.nodes.insert(
+                id,
+                Node {
+                    data: Vec::new(),
+                    synced: Vec::new(),
+                    links: 1,
+                    open_handles: 1,
+                },
+            );
+            if let Some(old_id) = m.live.insert(path.to_path_buf(), id) {
+                m.release_link(old_id);
+            }
             Ok(Box::new(MemWrite {
                 mem: self.mem.clone(),
                 node: id,
@@ -510,16 +555,21 @@ mod mem {
         }
 
         fn open(&self, path: &Path) -> io::Result<Arc<dyn FileRead>> {
-            let m = lock(&self.mem);
+            let mut m = lock(&self.mem);
             if m.crashed {
                 return Err(io::Error::other("injected: the power is cut"));
             }
-            match m.live.get(path) {
-                Some(id) => Ok(Arc::new(MemRead {
-                    mem: self.mem.clone(),
-                    node: *id,
-                    path: path.to_path_buf(),
-                })),
+            match m.live.get(path).copied() {
+                Some(id) => {
+                    if let Some(n) = m.nodes.get_mut(&id) {
+                        n.open_handles += 1;
+                    }
+                    Ok(Arc::new(MemRead {
+                        mem: self.mem.clone(),
+                        node: id,
+                        path: path.to_path_buf(),
+                    }))
+                }
                 None => Err(io::Error::from(io::ErrorKind::NotFound)),
             }
         }
@@ -534,7 +584,9 @@ mod mem {
             }
             match m.live.remove(from) {
                 Some(id) => {
-                    m.live.insert(to.to_path_buf(), id);
+                    if let Some(old_id) = m.live.insert(to.to_path_buf(), id) {
+                        m.release_link(old_id);
+                    }
                     Ok(())
                 }
                 None => Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -571,7 +623,9 @@ mod mem {
         fn unlink(&self, path: &Path) -> io::Result<()> {
             let mut m = lock(&self.mem);
             m.step(Op::Unlink, path)?;
-            m.live.remove(path);
+            if let Some(old_id) = m.live.remove(path) {
+                m.release_link(old_id);
+            }
             Ok(())
         }
 
@@ -730,6 +784,42 @@ mod mem {
             let e = f.write_all(b"5678").unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::StorageFull);
             fs.unlink(&p("/d/x")).unwrap();
+        }
+
+        #[test]
+        fn used_and_peak_bytes_track_live_paths_and_open_handles() {
+            let fs = MemFs::new();
+            fs.create_dir_all(&p("/d")).unwrap();
+            fs.sync_dir(&p("/")).unwrap();
+
+            // Write N bytes, sync (so crash_image retains the durable node), close, and unlink:
+            // live allocation drops to 0 even before sync_dir, while crash_image still sees it.
+            {
+                let mut a = fs.create(&p("/d/a")).unwrap();
+                a.write_all(&[1u8; 100]).unwrap();
+                a.sync().unwrap();
+            }
+            fs.sync_dir(&p("/d")).unwrap();
+            assert_eq!(fs.used_bytes(), 100);
+            assert_eq!(fs.peak_bytes(), 100);
+
+            // An open reader keeps an unlinked file allocated until the handle drops.
+            let r = fs.open(&p("/d/a")).unwrap();
+            fs.unlink(&p("/d/a")).unwrap();
+            assert_eq!(fs.used_bytes(), 100);
+            drop(r);
+            assert_eq!(fs.used_bytes(), 0);
+            assert_eq!(fs.crash_image().read(&p("/d/a")).unwrap().len(), 100);
+
+            // Writing a second sequential 100-byte file reports peak == 100, not 200.
+            {
+                let mut b = fs.create(&p("/d/b")).unwrap();
+                b.write_all(&[2u8; 100]).unwrap();
+            }
+            assert_eq!(fs.used_bytes(), 100);
+            assert_eq!(fs.peak_bytes(), 100);
+            fs.unlink(&p("/d/b")).unwrap();
+            assert_eq!(fs.used_bytes(), 0);
         }
     }
 }

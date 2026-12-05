@@ -6,6 +6,7 @@
 //! directories), and looks a key up in the work file, or reads the work in key order beside it.
 //! Nothing walks the head per shard.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -25,8 +26,8 @@ use super::{
 use crate::store::StoreError;
 use crate::store::control::{self, Placed, Temp};
 use crate::store::keys::{
-    self, Counts, Dirs, FileRow, KeyRec, KeyRegistry, KeySetView, RICH, StoreRow, decode_run, encode_rec,
-    run_key, run_value,
+    self, Counts, Dirs, FileRow, KeyLookup, KeyRec, KeyRegistry, KeySetView, RICH, StoreRow, decode_run,
+    encode_rec, run_key, run_value,
 };
 use crate::store::kv::{KvFile, KvKind, KvMeta, KvWriter};
 use crate::store::sort::{Sorter, temp_name};
@@ -78,20 +79,54 @@ fn from_rank_record(rec: &[u8]) -> Option<(String, Vec<u8>)> {
 
 // --- head --------------------------------------------------------------------------------------
 
+/// Lazily promotes [`KvHead`] point reads from one-shot [`KeySetView::get`] (zero cursor
+/// allocation for browser-list / retention / single-key callers) to a persistent [`KeyLookup`]
+/// once a strictly ascending second lookup is observed.
+enum HeadReader {
+    Direct { last_key: Option<String> },
+    Cursor(KeyLookup),
+}
+
 /// The head's reads: one view of a bundle's key set, hits through `c`.
 pub struct KvHead<'c> {
     c: &'c Connection,
     reg: KeyRegistry,
     view: Arc<KeySetView>,
+    reader: RefCell<HeadReader>,
 }
 
 impl<'c> KvHead<'c> {
     pub fn new(c: &'c Connection, reg: KeyRegistry, view: Arc<KeySetView>) -> KvHead<'c> {
-        KvHead { c, reg, view }
+        KvHead {
+            c,
+            reg,
+            view,
+            reader: RefCell::new(HeadReader::Direct { last_key: None }),
+        }
     }
 
     fn r<T>(&self, r: crate::store::Result<T>) -> Result<T> {
         r.map_err(|e| store_err(&self.reg, &self.view, e))
+    }
+
+    fn lookup_rec(&self, key: &str) -> Result<Option<KeyRec>> {
+        let mut rd = self.reader.borrow_mut();
+        match &mut *rd {
+            HeadReader::Direct { last_key } => {
+                if let Some(prev) = last_key.as_deref()
+                    && key > prev
+                {
+                    let mut lk = self.view.lookup();
+                    let res = self.r(lk.get(key));
+                    *rd = HeadReader::Cursor(lk);
+                    res
+                } else {
+                    *last_key = Some(key.to_owned());
+                    self.r(self.view.get(key))
+                }
+            }
+            HeadReader::Cursor(lk) => self.r(lk.get(key)),
+        }
     }
 
     fn state(&self, key: &str, rec: KeyRec) -> KeyState {
@@ -160,11 +195,11 @@ impl<'c> KvHead<'c> {
 
 impl KeySet for KvHead<'_> {
     fn get(&self, key: &str) -> Result<Option<KeyState>> {
-        Ok(self.r(self.view.get(key))?.map(|r| self.state(key, r)))
+        Ok(self.lookup_rec(key)?.map(|r| self.state(key, r)))
     }
 
     fn has(&self, key: &str) -> Result<bool> {
-        Ok(self.r(self.view.get(key))?.is_some())
+        Ok(self.lookup_rec(key)?.is_some())
     }
 
     fn any_below(&self, key: &str, mask: u64) -> Result<bool> {
@@ -244,7 +279,7 @@ impl KeySet for KvHead<'_> {
     }
 
     fn rank_of(&self, key: &str, before: &str) -> Result<Option<String>> {
-        let Some(rec) = self.r(self.view.get(key))? else {
+        let Some(rec) = self.lookup_rec(key)? else {
             return Ok(None);
         };
         let hash = self.view.hash(key.as_bytes());

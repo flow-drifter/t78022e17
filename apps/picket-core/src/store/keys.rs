@@ -32,8 +32,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::codec::{Reader, put_bytes, put_var, unzigzag, zigzag};
+use super::filter::{self, Filter};
 use super::fs::FsRef;
 use super::kv::{KvCursor, KvExpect, KvFile, KvKind, KvMeta};
+use super::stats;
 use super::{Result, StoreError, corrupt};
 
 /// The rich bit of a compiled value (`picket_bundle::Value`).
@@ -508,14 +510,25 @@ impl KeySetView {
 
     /// A key's record; `None` for a key the head doesn't have.
     pub fn get(&self, key: &str) -> Result<Option<KeyRec>> {
+        stats::inc_kv_get_call();
+        if self.keys.is_empty() {
+            return Ok(None);
+        }
+        let kb = key.as_bytes();
+        let hash = filter::key_hash(kb);
         for f in self.keys.iter().rev() {
-            match f.get(key.as_bytes())? {
+            match f.get_hashed(kb, hash)? {
                 Some(Some(v)) => return decode_rec(&v).map(Some),
                 Some(None) => return Ok(None),
                 None => {}
             }
         }
         Ok(None)
+    }
+
+    /// A cursor-backed point reader optimized for ascending lookups over this view.
+    pub fn lookup(self: &Arc<Self>) -> KeyLookup {
+        KeyLookup::new(self.clone())
     }
 
     /// The keys from `from` on, newest record first per key, without tombstones. A walk from
@@ -562,6 +575,123 @@ impl KeySetView {
             c.advance()?;
         }
         Ok(RunWalk { c })
+    }
+}
+
+/// Per-file state held by [`KeyLookup`].
+struct LookupFile {
+    file: Arc<KvFile>,
+    filter: Option<Arc<Filter>>,
+    cursor: KvCursor,
+    /// Lowest key such that `cursor` is positioned at the first key `>= min_seek` (or EOF).
+    min_seek: Vec<u8>,
+    started: bool,
+}
+
+/// Reusable cursor-backed point reader over a [`KeySetView`].
+///
+/// Optimized for ascending lookups (such as a compiler key pass): each file's Bloom filter is
+/// cached for the reader's lifetime and its [`KvCursor`] stays positioned on its decoded block
+/// across consecutive keys without re-reading or re-decoding. Out-of-order lookups fall back
+/// to [`KvFile::get_hashed`] without disturbing the forward cursor.
+pub struct KeyLookup {
+    #[expect(
+        dead_code,
+        reason = "pins the KeySetView and its files alive for the lookup's lifetime"
+    )]
+    view: Arc<KeySetView>,
+    /// Files newest first (matching [`KeySetView::get`]).
+    files: Vec<LookupFile>,
+}
+
+enum ProbeHit {
+    Miss,
+    Tombstone,
+    Found(KeyRec),
+}
+
+impl LookupFile {
+    fn decode_cursor_value(&self) -> Result<ProbeHit> {
+        match self.cursor.value() {
+            Some(v) => decode_rec(v).map(ProbeHit::Found),
+            None => Ok(ProbeHit::Tombstone),
+        }
+    }
+
+    fn probe_key(&mut self, kb: &[u8], hash: u64) -> Result<ProbeHit> {
+        if self.file.meta().records == 0 {
+            return Ok(ProbeHit::Miss);
+        }
+        stats::inc_filter_probe();
+        let f = match &self.filter {
+            Some(f) => f,
+            None => self.filter.insert(self.file.key_filter()?),
+        };
+        if !f.may_contain(hash) {
+            return Ok(ProbeHit::Miss);
+        }
+        stats::inc_filter_hit();
+        if self.started && kb < self.min_seek.as_slice() {
+            // Out-of-order probe (e.g. ancestor lookup): filter already passed above, leave the
+            // ascending cursor in place and read the target block directly.
+            return match self.file.get_after_filter(kb)? {
+                Some(Some(v)) => decode_rec(&v).map(ProbeHit::Found),
+                Some(None) => Ok(ProbeHit::Tombstone),
+                None => Ok(ProbeHit::Miss),
+            };
+        }
+        let hit = match self.cursor.seek_exact(kb) {
+            Ok(hit) => hit,
+            Err(e) => {
+                self.cursor = self.file.cursor();
+                self.started = false;
+                self.min_seek.clear();
+                return Err(e);
+            }
+        };
+        self.min_seek.clear();
+        self.min_seek.extend_from_slice(kb);
+        self.started = true;
+        if hit {
+            return self.decode_cursor_value();
+        }
+        Ok(ProbeHit::Miss)
+    }
+}
+
+impl KeyLookup {
+    pub fn new(view: Arc<KeySetView>) -> KeyLookup {
+        let files = view
+            .keys
+            .iter()
+            .rev()
+            .map(|f| LookupFile {
+                cursor: f.cursor(),
+                file: f.clone(),
+                filter: None,
+                min_seek: Vec::new(),
+                started: false,
+            })
+            .collect();
+        KeyLookup { view, files }
+    }
+
+    /// A key's record; `None` for a key the head doesn't have (or whose newest record is a tombstone).
+    pub fn get(&mut self, key: &str) -> Result<Option<KeyRec>> {
+        stats::inc_kv_get_call();
+        if self.files.is_empty() {
+            return Ok(None);
+        }
+        let kb = key.as_bytes();
+        let hash = filter::key_hash(kb);
+        for lf in &mut self.files {
+            match lf.probe_key(kb, hash)? {
+                ProbeHit::Miss => continue,
+                ProbeHit::Tombstone => return Ok(None),
+                ProbeHit::Found(rec) => return Ok(Some(rec)),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1299,6 +1429,135 @@ pub(crate) mod tests {
         assert_eq!(
             reg.damage("b").as_deref(),
             Some("1-b.kv: damaged store file: a test's damage")
+        );
+    }
+
+    #[test]
+    fn key_lookup_handles_ascending_bloom_fp_tombstones_ooo_and_eof() {
+        use super::super::fs::Op;
+        let (fs, m) = mem();
+        let h = |v| Some(rec(Part::Hot, v, Some("hot"), None));
+        // Build multi-block base + delta (with tombstones shadowing older keys and updates).
+        let base_recs: Vec<(String, Option<KeyRec>)> = (0..1200u64)
+            .map(|i| (format!("k{i:04}.example.com"), h(i + 1)))
+            .collect();
+        let base_refs: Vec<(&str, Option<KeyRec>)> =
+            base_recs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        write_keys(&fs, "/d/staging/kl-base.kv", KvKind::Base, &base_refs);
+
+        let mut delta_recs: Vec<(String, Option<KeyRec>)> = Vec::new();
+        for i in (0..1200u64).step_by(20) {
+            delta_recs.push((format!("k{i:04}.example.com"), None)); // tombstone shadows base
+        }
+        for i in (5..1200u64).step_by(20) {
+            delta_recs.push((format!("k{i:04}.example.com"), h(10_000 + i))); // update shadows base
+        }
+        delta_recs.sort_by(|a, b| a.0.cmp(&b.0));
+        let delta_refs: Vec<(&str, Option<KeyRec>)> =
+            delta_recs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        write_keys(&fs, "/d/staging/kl-delta.kv", KvKind::Delta, &delta_refs);
+
+        let open = |p: &str| KvFile::open(&fs, Path::new(p), None).unwrap();
+        let passes = Arc::new(AtomicU64::new(0));
+        let base = open("/d/staging/kl-base.kv");
+        let delta = open("/d/staging/kl-delta.kv");
+        assert!(base.block_count() > 2, "expected multi-block base kv");
+        // Preload filters so reads measure data block fetches only.
+        base.key_filter().unwrap();
+        delta.key_filter().unwrap();
+        let view = Arc::new(
+            KeySetView::new(
+                "kl",
+                None,
+                vec![base.clone(), delta.clone()],
+                None,
+                None,
+                Counts::default(),
+                passes,
+            )
+            .unwrap(),
+        );
+
+        let mut lookup = KeyLookup::new(view.clone());
+        m.count_only(&[Op::Read]);
+        let reads_before = m.calls();
+
+        // 1. Ascending lookups hitting live keys, updated keys, tombstones, and gaps (including
+        //    any Bloom false positives landing on the next key without discarding the block).
+        for i in 0..1200u64 {
+            let k = format!("k{i:04}.example.com");
+            let got = lookup.get(&k).unwrap().map(|r| r.value);
+            let want = if i % 20 == 0 {
+                None
+            } else if i % 20 == 5 {
+                Some(10_000 + i)
+            } else {
+                Some(i + 1)
+            };
+            assert_eq!(got, want, "ascending key {k}");
+
+            // Interleave an absent gap key right after `k` (still strictly ascending).
+            let gap = format!("k{i:04}.example.com.absent");
+            assert_eq!(lookup.get(&gap).unwrap(), None, "gap key {gap}");
+        }
+        let ascending_reads = m.calls() - reads_before;
+        let max_blocks = (base.block_count() + delta.block_count()) as u64;
+        assert!(
+            ascending_reads <= max_blocks,
+            "ascending pass read {ascending_reads} blocks across {max_blocks} total blocks"
+        );
+
+        // 2. Specifically search for a Bloom false positive on `base` (between existing keys) and
+        //    verify querying it does NOT discard the loaded block on a fresh KeyLookup.
+        let base_filter = base.key_filter().unwrap();
+        let mut fp_key = None;
+        for n in 0..200_000u64 {
+            let cand = format!("k0010.example.com.fp{n}");
+            if base_filter.may_contain(filter::key_hash(cand.as_bytes())) {
+                fp_key = Some(cand);
+                break;
+            }
+        }
+        if let Some(fp) = fp_key {
+            let mut l2 = KeyLookup::new(view.clone());
+            assert_eq!(l2.get("k0010.example.com").unwrap().unwrap().value, 11);
+            let before_fp = m.calls();
+            assert_eq!(l2.get(&fp).unwrap(), None);
+            assert_eq!(l2.get("k0011.example.com").unwrap().unwrap().value, 12);
+            assert_eq!(
+                m.calls() - before_fp,
+                0,
+                "Bloom false positive in same block must not discard loaded block"
+            );
+        }
+
+        // 3. EOF cursor reuse: queries past the highest key must not perform extra disk reads.
+        assert_eq!(lookup.get("zzz.1").unwrap(), None);
+        let before_eof = m.calls();
+        for n in 2..20u64 {
+            assert_eq!(lookup.get(&format!("zzz.{n}")).unwrap(), None);
+        }
+        assert_eq!(
+            m.calls() - before_eof,
+            0,
+            "EOF cursor must be reused without reads"
+        );
+
+        // 4. Out-of-order (backward) lookup returns exact value without disturbing forward cursor.
+        let mut l3 = KeyLookup::new(view.clone());
+        assert_eq!(l3.get("k0600.example.com").unwrap(), None); // tombstone
+        assert_eq!(l3.get("k0601.example.com").unwrap().unwrap().value, 602);
+        // Out-of-order queries (backward):
+        assert_eq!(l3.get("k0005.example.com").unwrap().unwrap().value, 10_005);
+        assert_eq!(l3.get("k0020.example.com").unwrap(), None);
+        assert_eq!(l3.get("k0001.example.com").unwrap().unwrap().value, 2);
+        // Resume forward from k0601: still warm in the forward cursor!
+        let before_resume = m.calls();
+        assert_eq!(l3.get("k0602.example.com").unwrap().unwrap().value, 603);
+        assert_eq!(
+            m.calls() - before_resume,
+            0,
+            "out-of-order lookups must not disturb forward cursor"
         );
     }
 }

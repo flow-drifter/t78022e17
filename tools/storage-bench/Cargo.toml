@@ -25,6 +25,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
 jiff = { version = "1.0.3", default-features = false, features = ["std", "perf-inline"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
 
 # Optimised like a release build, with the overflow checks production keeps and no LTO (the
 # harness is rebuilt often; the measured work is in the dependencies, compiled at opt-level 3).

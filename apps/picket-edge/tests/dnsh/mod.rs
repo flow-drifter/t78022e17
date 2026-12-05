@@ -941,6 +941,14 @@ pub fn set_bundles(edge: &Edge, list: Vec<(&str, Arc<Bundle>)>) {
     edge.active.store(Arc::new(next));
 }
 
+/// Tags the serving snapshot with an activation attempt (`None`: outside one), as a publication of
+/// that attempt does (#153 §4): the queries it serves carry the id.
+pub fn set_attempt(edge: &Edge, attempt_id: Option<&str>) {
+    let mut next = ActiveState::clone(&edge.active());
+    next.attempt_id = attempt_id.map(str::to_owned);
+    edge.active.store(Arc::new(next));
+}
+
 /// Publishes the upstream pool and the lookup clients as they are now, as an activation does once
 /// it has configured them (#153 §3.6): a query resolves with the groups its snapshot holds, so a
 /// test that configures the pool by hand publishes after.

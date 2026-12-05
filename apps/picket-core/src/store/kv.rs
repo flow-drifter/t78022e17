@@ -24,6 +24,7 @@
 //! footer and block index in memory, its filter loaded on first use, a few decoded blocks kept
 //! for point reads, everything else read on demand.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,7 +33,33 @@ use super::codec::{self, Reader, put_bytes, put_var};
 use super::filter::{self, Filter};
 use super::fs::{self, FileRead, FileWrite, FsRef};
 use super::sort::{SpoolWriter, temp_name};
+use super::stats;
 use super::{Result, StoreError, corrupt, misuse};
+
+const KV_RAW_SCRATCH_RETAIN_CAP: usize = 256 << 10;
+
+thread_local! {
+    /// Reusable compressed-read buffer for single-`pread` key-set block reads.
+    static KV_RAW_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_raw_scratch<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    KV_RAW_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            let out = f(&mut buf);
+            if buf.capacity() > KV_RAW_SCRATCH_RETAIN_CAP {
+                *buf = Vec::new();
+            } else {
+                buf.clear();
+            }
+            out
+        }
+        Err(_) => {
+            let mut buf = Vec::new();
+            f(&mut buf)
+        }
+    })
+}
 
 const MAGIC: &[u8; 8] = b"PKKV0001";
 /// Record bytes a block holds before it is cut.
@@ -710,6 +737,11 @@ impl KvFile {
         &self.meta
     }
 
+    #[cfg(test)]
+    pub(crate) fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -753,25 +785,33 @@ impl KvFile {
                 let hit = c.remove(i);
                 let block = hit.1.clone();
                 c.push(hit);
+                stats::inc_kv_block_cache_hit();
                 return Ok(block);
             }
         }
+        stats::inc_kv_block_cache_miss();
         let Some(b) = self.index.get(n) else {
             return corrupt("block past the index");
         };
-        let mut head = [0u8; 4];
-        self.file.read_at(b.off, &mut head)?;
-        if u32::from_le_bytes(head) != b.len {
-            return corrupt("unit length differs from the index");
+        let Ok(len_usize) = usize::try_from(b.len) else {
+            return corrupt("part length out of range");
+        };
+        if len_usize > codec::MAX_PART {
+            return corrupt("part length out of range");
         }
-        let (mut raw, mut payload) = (Vec::new(), Vec::new());
-        read_part(
-            self.file.as_ref(),
-            b.off + UNIT_HEAD,
-            u64::from(b.len),
-            &mut raw,
-            &mut payload,
-        )?;
+        let Some(total) = len_usize.checked_add(4) else {
+            return corrupt("part length out of range");
+        };
+        let mut payload = Vec::new();
+        with_raw_scratch(|raw| -> Result<()> {
+            fs::read_exact_at(self.file.as_ref(), b.off, total, raw)?;
+            let head = <[u8; 4]>::try_from(&raw[..4]).or_else(|_| corrupt("short unit header"))?;
+            if u32::from_le_bytes(head) != b.len {
+                return corrupt("unit length differs from the index");
+            }
+            codec::unpack(&raw[4..], &mut payload)
+        })?;
+        stats::inc_kv_block_read();
         let mut r = Reader::new(&payload);
         if r.u8()? != UNIT_BLOCK || r.var()? != u64::from(b.records) {
             return corrupt("block differs from the index");
@@ -802,8 +842,17 @@ impl KvFile {
     }
 
     /// Uncompressed RAM size of this file's Bloom filter once loaded.
+    ///
+    /// Returns the exact loaded filter size when resident, and otherwise accounts for the stored
+    /// filter payload size (`KvWriter` stores filters uncompressed as 1-byte tag + payload + 4-byte
+    /// CRC) so oversized hinted filters never undercount against RAM budgets.
     pub fn filter_ram_bytes(&self) -> u64 {
-        filter::blocks_for(self.meta.records).saturating_mul(filter::BLOCK as u64)
+        if let Some(f) = lock(&self.filter).as_ref() {
+            return f.as_bytes().len() as u64;
+        }
+        self.filter_len
+            .saturating_sub(5)
+            .max(filter::blocks_for(self.meta.records).saturating_mul(filter::BLOCK as u64))
     }
 
     /// True while the Bloom filter is resident in memory.
@@ -816,8 +865,9 @@ impl KvFile {
         *lock(&self.filter) = None;
     }
 
-    /// Point lookup directly via the block index without loading the Bloom filter.
-    pub fn get_unfiltered(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+    /// Point lookup for `key` starting at the block index without consulting or loading the key
+    /// filter (used both after an external filter check and for filter-capped scratch probes).
+    pub fn get_after_filter(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
         if self.meta.records == 0 {
             return Ok(None);
         }
@@ -832,13 +882,29 @@ impl KvFile {
         Ok(None)
     }
 
+    /// What the file says of `key` with precomputed filter hash `hash`: `None` when it has no
+    /// record of it, `Some(None)` for a tombstone, else its value.
+    pub fn get_hashed(&self, key: &[u8], hash: u64) -> Result<Option<Option<Vec<u8>>>> {
+        if self.meta.records == 0 {
+            return Ok(None);
+        }
+        stats::inc_filter_probe();
+        if !self.filter()?.may_contain(hash) {
+            return Ok(None);
+        }
+        stats::inc_filter_hit();
+        self.get_after_filter(key)
+    }
+
     /// What the file says of `key`: `None` when it has no record of it, `Some(None)` for a
     /// tombstone, else its value.
     pub fn get(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
-        if self.meta.records == 0 || !self.filter()?.may_contain(filter::key_hash(key)) {
-            return Ok(None);
-        }
-        self.get_unfiltered(key)
+        self.get_hashed(key, filter::key_hash(key))
+    }
+
+    /// The file's key filter (alias for [`Self::filter`]).
+    pub fn key_filter(&self) -> Result<Arc<Filter>> {
+        self.filter()
     }
 
     /// A cursor before the first record.
@@ -976,6 +1042,33 @@ impl KvCursor {
         // Past the block: the next record is the next block's first.
         self.on = false;
         self.advance()
+    }
+
+    /// Positions the cursor on `target` if present without reading the following block when
+    /// `target` falls in the gap between two blocks. Reuses the already-decoded block when
+    /// `target` maps to it; returns `true` iff `self.key() == Some(target)`.
+    pub fn seek_exact(&mut self, target: &[u8]) -> Result<bool> {
+        let Some(n) = self.file.block_of(target) else {
+            self.on = false;
+            return Ok(false);
+        };
+        if !(self.block.is_some() && self.next_block == n + 1) {
+            self.block = Some(self.file.block(n, false)?);
+            self.next_block = n + 1;
+        }
+        self.ended = false;
+        let Some(b) = &self.block else {
+            self.on = false;
+            return Ok(false);
+        };
+        let i = b.lower_bound(target);
+        if i < b.len() {
+            self.at = i;
+            self.on = true;
+            return Ok(b.key(i) == target);
+        }
+        self.on = false;
+        Ok(false)
     }
 }
 
@@ -1472,6 +1565,17 @@ pub(crate) mod tests {
         }
         wo.finish().unwrap();
         let fo = KvFile::open(&fs, over_hinted, None).unwrap();
+        let hinted_est = fo.filter_ram_bytes();
+        let actual_filter_bytes = fo.filter().unwrap().as_bytes().len() as u64;
+        assert_eq!(
+            hinted_est, actual_filter_bytes,
+            "unloaded filter_ram_bytes must match actual oversized hinted filter size"
+        );
+        assert_eq!(fo.filter_ram_bytes(), actual_filter_bytes);
+        assert!(
+            actual_filter_bytes > filter::blocks_for(100) * filter::BLOCK as u64,
+            "oversized hint should build a filter larger than the 100-record default"
+        );
         for i in 0..100u64 {
             assert_eq!(
                 fo.get(format!("{i:012}").as_bytes()).unwrap(),

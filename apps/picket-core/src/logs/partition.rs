@@ -18,9 +18,14 @@ use rusqlite::{Connection, ToSql};
 pub const LOGS_DIR: &str = "logs";
 
 /// The log schema version of partitions this release creates (`PRAGMA user_version`).
-pub const LOG_SCHEMA_VERSION: u32 = 6;
+pub const LOG_SCHEMA_VERSION: u32 = 7;
 
-/// The log schema, version 6: version 1, plus `events.reason_json` and `events.edns_json` (v2:
+/// The table of `q` records only core's transition replay takes (decision record 0043): the
+/// profile's `query_log` doesn't keep them. Nothing but the replay reads it; its rows go once
+/// their activation window is checked, or with the partition.
+pub const TRANSITION_ONLY: &str = "transition_only";
+
+/// The log schema, version 7: version 1, plus `events.reason_json` and `events.edns_json` (v2:
 /// the whole `reason`, with the deciding value and `cold`, and the client's OPT; api.md §5), plus
 /// `events.cold_check` (v3: the result of core's check of the record's unchecked cold lookups,
 /// core.md §6) and the index on `bundle` the tiering dry run reads a bundle's blocks by
@@ -29,7 +34,12 @@ pub const LOG_SCHEMA_VERSION: u32 = 6;
 /// reads as "not recorded"), plus `events.attempt_id`, `events.publication_id` and
 /// `events.temp_allowed` (v5: snapshot ids and response-stage temporary-allow marker for #153 §4
 /// transition replay check, with partial index `events_attempt`), and `events.trace_json` (v6:
-/// the optional waterfall, read only for a query's detail). Core's progress through a
+/// the optional waterfall, read only for a query's detail), and the table [`TRANSITION_ONLY`] (v7:
+/// records the query log doesn't keep, held for the transition replay only, with the `events`
+/// columns the replay reads and the answer's wire inline, so dropping a row drops its answer, and
+/// `transition_only_seen`, the key of every such record, kept or not, which outlives the rows for
+/// dedupe, and `transition_only_totals`, its counts per attempt, for the window's; decision record
+/// 0043). Core's progress through a
 /// partition (the analysis, retro-match) is kept in core.db, never here, so it works on
 /// partitions of every version. Later versions only add tables and nullable or defaulted columns.
 pub const LOG_SCHEMA: &str = r#"
@@ -135,6 +145,80 @@ CREATE TABLE IF NOT EXISTS version_sets (
     blake3 TEXT NOT NULL UNIQUE,
     versions_json TEXT NOT NULL
 );
+
+-- `id` is the rowid the replay's cursor follows: AUTOINCREMENT, so a row inserted after the
+-- replay dropped the rows it checked never takes a rowid at or below the cursor.
+CREATE TABLE IF NOT EXISTS transition_only (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    edge_id TEXT NOT NULL,
+    boot TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    version_set INTEGER,
+    listener TEXT,
+    proto TEXT,
+    client_ip TEXT,
+    device TEXT,
+    profile TEXT,
+    qname TEXT,
+    qtype TEXT,
+    rcode TEXT,
+    decision TEXT,
+    step INTEGER,
+    bundle TEXT,
+    rule_key TEXT,
+    match_kind TEXT,
+    stage TEXT,
+    block_id TEXT,
+    answers_json TEXT,
+    targets_json TEXT,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    response BLOB,
+    tc INTEGER NOT NULL DEFAULT 0,
+    answer_id TEXT,
+    answer_wire BLOB,
+    received_at TEXT,
+    age_s INTEGER,
+    answer_missing INTEGER NOT NULL DEFAULT 0,
+    client_do INTEGER,
+    cname_json TEXT,
+    lookups_json TEXT,
+    cold_unchecked_json TEXT,
+    upstream_json TEXT,
+    fw_json TEXT,
+    timings_json TEXT,
+    reason_json TEXT,
+    edns_json TEXT,
+    selected TEXT,
+    attempt_id TEXT NOT NULL,
+    publication_id INTEGER,
+    temp_allowed INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (edge_id, boot, seq)
+);
+CREATE INDEX IF NOT EXISTS transition_only_attempt ON transition_only(edge_id, attempt_id);
+
+-- The key of every transition-only record that reached the partition, kept when its row goes: a
+-- batch the edge sends again after the window was checked (its ack lost) is still a duplicate.
+-- `kept` 0: past its window's bound.
+CREATE TABLE IF NOT EXISTS transition_only_seen (
+    edge_id TEXT NOT NULL,
+    boot TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    attempt_id TEXT NOT NULL,
+    kept INTEGER NOT NULL,
+    PRIMARY KEY (edge_id, boot, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS transition_only_seen_attempt ON transition_only_seen(edge_id, attempt_id);
+
+-- Per attempt, how many keys transition_only_seen holds, kept and not: kept with each new key in
+-- its transaction, so reading a window's totals costs one row, however many records it had.
+CREATE TABLE IF NOT EXISTS transition_only_totals (
+    edge_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    kept INTEGER NOT NULL,
+    not_kept INTEGER NOT NULL,
+    PRIMARY KEY (edge_id, attempt_id)
+) WITHOUT ROWID;
 "#;
 
 /// The file name of the partition holding `t`'s hour (UTC).

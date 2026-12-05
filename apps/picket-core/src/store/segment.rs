@@ -28,7 +28,9 @@
 //! publication's job. A [`Segment`] is an open file: its footer, run table and block index in
 //! memory, everything else read on demand.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as Atomic};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -38,7 +40,40 @@ use super::filter::{self, Filter};
 use super::fs::{self, FileRead, FileWrite, FsRef};
 use super::record::{self, Prev, Rec, RunRef, RunTable, Sect};
 use super::sort::{Sorter, SpoolWriter, temp_name};
+use super::stats;
 use super::{Result, StoreError, corrupt, io_lost, misuse};
+
+/// Default memory budget of [`Gate`]'s shared block & ID-chunk cache.
+pub const BLOCK_CACHE_BYTES: usize = 32 << 20;
+/// Cache tag distinguishing ID-index chunks from section data blocks (`0..=3`).
+const ID_CHUNK_TAG: u8 = 0xff;
+/// Cap retained capacity of thread-local read scratch buffers.
+const RAW_SCRATCH_RETAIN_CAP: usize = 256 << 10;
+
+static NEXT_SEG_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Reusable compressed-read buffer for single-`pread` unit and part reads.
+    static RAW_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_raw_scratch<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    RAW_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            let out = f(&mut buf);
+            if buf.capacity() > RAW_SCRATCH_RETAIN_CAP {
+                *buf = Vec::new();
+            } else {
+                buf.clear();
+            }
+            out
+        }
+        Err(_) => {
+            let mut buf = Vec::new();
+            f(&mut buf)
+        }
+    })
+}
 
 const MAGIC: &[u8; 8] = b"PKSEG001";
 /// Record bytes a block holds before it is cut.
@@ -581,24 +616,182 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// An inflated, index-validated data block shared across cursors and the gate's block cache.
+#[derive(Debug)]
+pub(crate) struct CachedBlock {
+    pub(crate) bytes: Box<[u8]>,
+    pub(crate) records: u32,
+    pub(crate) start: usize,
+}
+
+type IdChunkEntries = Arc<[(u64, Sect, usize)]>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BlockKey {
+    seg_id: u64,
+    tag: u8,
+    idx: usize,
+}
+
+#[derive(Clone)]
+enum CacheValue {
+    Block(Arc<CachedBlock>),
+    IdChunk(IdChunkEntries),
+}
+
+struct CacheSlot {
+    key: BlockKey,
+    value: CacheValue,
+    bytes: usize,
+    referenced: bool,
+}
+
+/// Bounded scan-resistant CLOCK cache of inflated segment data blocks and decoded ID chunks.
+struct BlockCache {
+    cap: usize,
+    bytes: usize,
+    hand: usize,
+    slots: Vec<CacheSlot>,
+    index: HashMap<BlockKey, usize>,
+}
+
+impl BlockCache {
+    fn new(cap: usize) -> BlockCache {
+        BlockCache {
+            cap,
+            bytes: 0,
+            hand: 0,
+            slots: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: BlockKey) -> Option<CacheValue> {
+        let &i = self.index.get(&key)?;
+        self.slots[i].referenced = true;
+        Some(self.slots[i].value.clone())
+    }
+
+    fn remove_at(&mut self, idx: usize) {
+        let evicted = self.slots.swap_remove(idx);
+        self.index.remove(&evicted.key);
+        self.bytes = self.bytes.saturating_sub(evicted.bytes);
+        if idx < self.slots.len() {
+            let moved_key = self.slots[idx].key;
+            self.index.insert(moved_key, idx);
+        }
+        if self.slots.is_empty() || self.hand >= self.slots.len() {
+            self.hand = 0;
+        }
+    }
+
+    fn insert(&mut self, key: BlockKey, value: CacheValue, entry_bytes: usize) {
+        if self.cap == 0 || entry_bytes > self.cap {
+            if let Some(&i) = self.index.get(&key) {
+                self.remove_at(i);
+            }
+            return;
+        }
+        if let Some(&i) = self.index.get(&key) {
+            self.remove_at(i);
+        }
+        while self.bytes.saturating_add(entry_bytes) > self.cap && !self.slots.is_empty() {
+            if self.hand >= self.slots.len() {
+                self.hand = 0;
+            }
+            if self.slots[self.hand].referenced {
+                self.slots[self.hand].referenced = false;
+                self.hand = (self.hand + 1) % self.slots.len();
+            } else {
+                let evicted = self.slots.swap_remove(self.hand);
+                self.index.remove(&evicted.key);
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+                if self.slots.is_empty() {
+                    self.hand = 0;
+                } else if self.hand < self.slots.len() {
+                    let moved_key = self.slots[self.hand].key;
+                    self.index.insert(moved_key, self.hand);
+                    // Step past the swapped-in tail slot so CLOCK sweeps every slot in turn.
+                    self.hand = (self.hand + 1) % self.slots.len();
+                } else {
+                    self.hand = 0;
+                }
+            }
+        }
+        let idx = self.slots.len();
+        self.slots.push(CacheSlot {
+            key,
+            value,
+            bytes: entry_bytes,
+            referenced: true,
+        });
+        self.index.insert(key, idx);
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+    }
+}
+
 /// What the open segments of a process share (decision 0003, Views and readers): the memory
-/// their key filters may take, and the file handles they may keep open while nothing reads
-/// them. The least recently used filter or idle handle goes first; both come back on demand.
+/// their key filters may take, the file handles they may keep open while nothing reads
+/// them, and a bounded shared cache of inflated data blocks and ID chunks. The least recently
+/// used filter or idle handle goes first; both come back on demand.
 pub struct Gate {
     filter_cap: usize,
     handle_cap: usize,
     tick: AtomicU64,
     segs: Mutex<Vec<Weak<Segment>>>,
+    blocks: Mutex<BlockCache>,
 }
 
 impl Gate {
     pub fn new(filter_cap: usize, handle_cap: usize) -> Arc<Gate> {
+        Gate::with_block_cache(filter_cap, handle_cap, BLOCK_CACHE_BYTES)
+    }
+
+    /// [`Self::new`] with an explicit block-cache byte cap (tests).
+    pub fn with_block_cache(filter_cap: usize, handle_cap: usize, block_cache_bytes: usize) -> Arc<Gate> {
         Arc::new(Gate {
             filter_cap,
             handle_cap,
             tick: AtomicU64::new(1),
             segs: Mutex::new(Vec::new()),
+            blocks: Mutex::new(BlockCache::new(block_cache_bytes)),
         })
+    }
+
+    /// Bytes currently accounted in the shared block cache.
+    pub fn block_cache_bytes(&self) -> usize {
+        lock(&self.blocks).bytes
+    }
+
+    fn get_block(&self, key: BlockKey) -> Option<Arc<CachedBlock>> {
+        match lock(&self.blocks).get(key)? {
+            CacheValue::Block(b) => Some(b),
+            CacheValue::IdChunk(_) => None,
+        }
+    }
+
+    fn insert_block(&self, key: BlockKey, block: Arc<CachedBlock>) {
+        let bytes = block
+            .bytes
+            .len()
+            .saturating_add(size_of::<CachedBlock>())
+            .saturating_add(size_of::<CacheSlot>());
+        lock(&self.blocks).insert(key, CacheValue::Block(block), bytes);
+    }
+
+    fn get_id_chunk(&self, key: BlockKey) -> Option<IdChunkEntries> {
+        match lock(&self.blocks).get(key)? {
+            CacheValue::IdChunk(c) => Some(c),
+            CacheValue::Block(_) => None,
+        }
+    }
+
+    fn insert_id_chunk(&self, key: BlockKey, chunk: IdChunkEntries) {
+        let bytes = chunk
+            .len()
+            .saturating_mul(size_of::<(u64, Sect, usize)>())
+            .saturating_add(size_of::<CacheSlot>());
+        lock(&self.blocks).insert(key, CacheValue::IdChunk(chunk), bytes);
     }
 
     fn touch(&self) -> u64 {
@@ -667,6 +860,8 @@ impl Gate {
 
 /// An open segment.
 pub struct Segment {
+    /// Monotonic per-process identity (avoids pointer aliasing in caches without pinning).
+    id: u64,
     fs: FsRef,
     /// The handle, while it is open: closed when idle beyond the gate's cap, opened on demand.
     file: Mutex<Option<Arc<dyn FileRead>>>,
@@ -714,14 +909,24 @@ fn read_part(file: &dyn FileRead, off: u64, len: u64, raw: &mut Vec<u8>, out: &m
     codec::unpack(raw, out)
 }
 
-/// Reads the unit at `off` whose part is `len` bytes long; its own length must say the same.
+/// Reads the unit at `off` whose part is `len` bytes long in a single `read_at` call; its own
+/// length prefix must say the same.
 fn read_unit(file: &dyn FileRead, off: u64, len: u64, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<()> {
-    let mut head = [0u8; 4];
-    file.read_at(off, &mut head)?;
+    let Ok(len_usize) = usize::try_from(len) else {
+        return corrupt("part length out of range");
+    };
+    if len_usize > codec::MAX_PART {
+        return corrupt("part length out of range");
+    }
+    let Some(total) = len_usize.checked_add(4) else {
+        return corrupt("part length out of range");
+    };
+    fs::read_exact_at(file, off, total, raw)?;
+    let head = <[u8; 4]>::try_from(&raw[..4]).or_else(|_| corrupt("short unit header"))?;
     if u64::from(u32::from_le_bytes(head)) != len {
         return corrupt("unit length differs from what points at it");
     }
-    read_part(file, off + UNIT_HEAD, len, raw, out)
+    codec::unpack(&raw[4..], out)
 }
 
 /// The runs of a run-table unit's payload.
@@ -924,6 +1129,7 @@ impl Segment {
             return corrupt("id index does not cover its chunks");
         }
         let seg = Arc::new(Segment {
+            id: NEXT_SEG_ID.fetch_add(1, Atomic::Relaxed),
             fs: fs.clone(),
             file: Mutex::new(Some(file)),
             path: path.to_path_buf(),
@@ -974,6 +1180,26 @@ impl Segment {
             }
             _ => false,
         }
+    }
+
+    /// Monotonic per-process identifier for this open segment.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Refreshes the segment's LRU tick in its gate (for lock-free cache/weak-filter hits).
+    pub(crate) fn touch_used(&self) {
+        if let Some(g) = &self.gate {
+            self.used.store(g.touch(), Atomic::Relaxed);
+        }
+    }
+
+    /// False when section `sect` is empty or starts strictly after `lead`, so no record in it
+    /// can match `lead`.
+    pub(crate) fn may_hold_lead(&self, sect: Sect, lead: &[u8]) -> bool {
+        self.index[sect.index()]
+            .first()
+            .is_some_and(|b| lead >= &*b.first)
     }
 
     /// Marks the file replaced: it is unlinked when the last reader of this segment is gone.
@@ -1046,33 +1272,68 @@ impl Segment {
         *lock(&self.filter) = None;
     }
 
-    /// Reads block `n` of a section into `out`; returns its record count and where its records
-    /// start in `out`.
-    fn read_block(&self, sect: Sect, n: usize, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(u32, usize)> {
+    /// Reads and validates block `n` of section `sect`, consulting the gate's shared block cache.
+    /// When `cache_blocks` is false (streaming scans), warm hits still return without I/O, while
+    /// misses avoid churning hot random-access blocks out of the cache.
+    fn read_block(&self, sect: Sect, n: usize, cache_blocks: bool) -> Result<Arc<CachedBlock>> {
         let Some(b) = self.index[sect.index()].get(n) else {
             return corrupt("block past its section");
         };
-        read_unit(self.file()?.as_ref(), b.off, u64::from(b.len), raw, out)?;
-        let mut r = Reader::new(out);
+        let key = BlockKey {
+            seg_id: self.id,
+            tag: u8::try_from(sect.index()).unwrap_or(0),
+            idx: n,
+        };
+        if let Some(g) = &self.gate {
+            if let Some(hit) = g.get_block(key) {
+                stats::inc_block_cache_hit();
+                self.touch_used();
+                return Ok(hit);
+            }
+            stats::inc_block_cache_miss();
+        }
+        let mut out = Vec::new();
+        let file = self.file()?;
+        with_raw_scratch(|raw| read_unit(file.as_ref(), b.off, u64::from(b.len), raw, &mut out))?;
+        stats::inc_block_read();
+        let mut r = Reader::new(&out);
         if usize::from(r.u8()?) != sect.index() || r.var()? != u64::from(b.records) || r.u8()? != b.features {
             return corrupt("block differs from the index");
         }
-        Ok((b.records, r.pos()))
+        let start = r.pos();
+        let block = Arc::new(CachedBlock {
+            bytes: out.into_boxed_slice(),
+            records: b.records,
+            start,
+        });
+        if cache_blocks && let Some(g) = &self.gate {
+            g.insert_block(key, block.clone());
+        }
+        Ok(block)
     }
 
-    /// The (id, section, block) entries of id chunk `n`.
-    fn read_chunk(&self, n: usize) -> Result<Vec<(u64, Sect, usize)>> {
+    /// The (id, section, block) entries of id chunk `n`, cached in the gate's shared block cache.
+    fn read_chunk(&self, n: usize) -> Result<IdChunkEntries> {
         let Some(c) = self.chunks.get(n) else {
             return corrupt("id chunk past the index");
         };
-        let (mut raw, mut part) = (Vec::new(), Vec::new());
-        read_part(
-            self.file()?.as_ref(),
-            c.off,
-            u64::from(c.len),
-            &mut raw,
-            &mut part,
-        )?;
+        let key = BlockKey {
+            seg_id: self.id,
+            tag: ID_CHUNK_TAG,
+            idx: n,
+        };
+        if let Some(g) = &self.gate {
+            if let Some(hit) = g.get_id_chunk(key) {
+                stats::inc_id_chunk_cache_hit();
+                self.touch_used();
+                return Ok(hit);
+            }
+            stats::inc_id_chunk_cache_miss();
+        }
+        let mut part = Vec::new();
+        let file = self.file()?;
+        with_raw_scratch(|raw| read_part(file.as_ref(), c.off, u64::from(c.len), raw, &mut part))?;
+        stats::inc_id_chunk_read();
         let mut r = Reader::new(&part);
         let count = r.var_usize()?;
         if count > ID_CHUNK {
@@ -1092,7 +1353,11 @@ impl Segment {
             let block = usize::try_from(loc / 4).or_else(|_| corrupt("id names no block"))?;
             out.push((id, sect, block));
         }
-        Ok(out)
+        let entries: IdChunkEntries = Arc::from(out);
+        if let Some(g) = &self.gate {
+            g.insert_id_chunk(key, entries.clone());
+        }
+        Ok(entries)
     }
 
     /// The index of the chunk that may hold `id`.
@@ -1113,11 +1378,10 @@ impl Segment {
             return Ok(None);
         };
         let (_, sect, block) = entries[at];
-        let (mut raw, mut buf) = (Vec::new(), Vec::new());
-        let (records, start) = self.read_block(sect, block, &mut raw, &mut buf)?;
-        let mut r = Reader::new(buf.get(start..).unwrap_or(&[]));
+        let blk = self.read_block(sect, block, true)?;
+        let mut r = Reader::new(blk.bytes.get(blk.start..).unwrap_or(&[]));
         let mut prev = Prev::default();
-        for _ in 0..records {
+        for _ in 0..blk.records {
             let rec = record::decode(&mut r, sect, &mut prev, &self.runs)?;
             if rec.id == id {
                 return Ok(Some(rec));
@@ -1135,7 +1399,7 @@ impl Segment {
         };
         let mut taken = 0usize;
         while taken < max && chunk < self.chunks.len() {
-            for (id, _, _) in self.read_chunk(chunk)? {
+            for &(id, _, _) in self.read_chunk(chunk)?.iter() {
                 if after.is_none_or(|a| id > a) && taken < max {
                     out.push(id);
                     taken += 1;
@@ -1163,13 +1427,24 @@ impl Segment {
     /// ([`record::feature`]); 0 reads every block. Records without the bits still come by, from
     /// the blocks that are read.
     pub fn cursor_for(self: &Arc<Self>, sect: Sect, features: u8) -> Cursor {
+        self.cursor_with(sect, features, true)
+    }
+
+    /// Like [`Self::cursor_for`], for full sequential scans: hits warm cached blocks without
+    /// inserting misses into the shared block cache.
+    pub fn cursor_streaming(self: &Arc<Self>, sect: Sect, features: u8) -> Cursor {
+        self.cursor_with(sect, features, false)
+    }
+
+    fn cursor_with(self: &Arc<Self>, sect: Sect, features: u8, cache_blocks: bool) -> Cursor {
         Cursor {
             seg: self.clone(),
             sect,
             features,
+            cache_blocks,
+            from_cache: false,
             next_block: 0,
-            raw: Vec::new(),
-            buf: Vec::new(),
+            block: None,
             pos: 0,
             left: 0,
             prev: Prev::default(),
@@ -1184,9 +1459,10 @@ pub struct Cursor {
     seg: Arc<Segment>,
     sect: Sect,
     features: u8,
+    cache_blocks: bool,
+    from_cache: bool,
     next_block: usize,
-    raw: Vec<u8>,
-    buf: Vec<u8>,
+    block: Option<Arc<CachedBlock>>,
     pos: usize,
     left: u32,
     prev: Prev,
@@ -1194,48 +1470,200 @@ pub struct Cursor {
     ended: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SeekKey {
+    seg_id: u64,
+    sect: Sect,
+    features: u8,
+}
+
+struct SeekSlot {
+    key: SeekKey,
+    through: Vec<u8>,
+    cursor: Cursor,
+    bytes: usize,
+    referenced: bool,
+}
+
+/// Default maximum cached cursors in a [`SeekCache`].
+const SEEK_CACHE_MAX_SLOTS: usize = 1024;
+/// Default maximum retained bytes in a [`SeekCache`].
+const SEEK_CACHE_MAX_BYTES: usize = 16 << 20;
+
 /// Decoder positions shared by the ordered point and range reads of one entry source.
-#[derive(Default)]
-pub(crate) struct SeekCache(Vec<(Vec<u8>, Cursor)>);
+///
+/// Indexed by `(segment_id, section, features)` in O(1) with a bounded CLOCK eviction policy
+/// over both slot count and retained memory (including pinned `CachedBlock` payloads and `Rec`
+/// string capacities).
+pub(crate) struct SeekCache {
+    max_slots: usize,
+    max_bytes: usize,
+    bytes: usize,
+    hand: usize,
+    slots: Vec<SeekSlot>,
+    index: HashMap<SeekKey, usize>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for SeekCache {
+    fn default() -> SeekCache {
+        SeekCache::with_limits(SEEK_CACHE_MAX_SLOTS, SEEK_CACHE_MAX_BYTES)
+    }
+}
 
 impl SeekCache {
+    pub(crate) fn with_limits(max_slots: usize, max_bytes: usize) -> SeekCache {
+        SeekCache {
+            max_slots,
+            max_bytes,
+            bytes: 0,
+            hand: 0,
+            slots: Vec::new(),
+            index: HashMap::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub(crate) fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn key_of(c: &Cursor) -> SeekKey {
+        SeekKey {
+            seg_id: c.seg.id(),
+            sect: c.sect,
+            features: c.features,
+        }
+    }
+
+    fn remove_at(&mut self, idx: usize) -> SeekSlot {
+        let removed = self.slots.swap_remove(idx);
+        self.index.remove(&removed.key);
+        self.bytes = self.bytes.saturating_sub(removed.bytes);
+        if idx < self.slots.len() {
+            let moved_key = self.slots[idx].key;
+            self.index.insert(moved_key, idx);
+        }
+        if self.slots.is_empty() || self.hand >= self.slots.len() {
+            self.hand = 0;
+        }
+        removed
+    }
+
     /// Take a saved decoder only for this immutable segment and the same section and filter.
     /// A repeated or backwards lookup must see all records at its target again.
     pub(crate) fn seek(&mut self, cursor: &mut Cursor, target: &[u8]) -> Result<()> {
-        if let Some(i) = self.0.iter().position(|(_, c)| {
-            Arc::ptr_eq(&c.seg, &cursor.seg) && c.sect == cursor.sect && c.features == cursor.features
-        }) {
-            let (through, saved) = self.0.swap_remove(i);
-            if through.as_slice() < target {
-                *cursor = saved;
+        let key = Self::key_of(cursor);
+        if let Some(&i) = self.index.get(&key) {
+            let slot = self.remove_at(i);
+            if slot.through.as_slice() < target {
+                self.hits += 1;
+                stats::inc_seek_cache_hit();
+                *cursor = slot.cursor;
+                cursor.from_cache = true;
                 cursor.seek_forward(target)?;
                 return Ok(());
             }
         }
+        self.misses += 1;
+        stats::inc_seek_cache_miss();
+        cursor.from_cache = false;
         cursor.seek(target)?;
         Ok(())
     }
 
     /// The caller consumed records through at most this key. The lookahead, if any, is
-    /// still on the cursor. Keep only a small working set for the lifetime of this reader.
-    pub(crate) fn save(&mut self, cursor: Cursor, through: &[u8]) {
-        const SLOTS: usize = 16;
-        // A full block can end past BLOCK_BYTES. Allow Vec to double when the next block is larger.
-        const MAX_BUFFER_CAPACITY: usize = 4 * BLOCK_BYTES;
-        if cursor.buf.capacity() > MAX_BUFFER_CAPACITY
-            || cursor.raw.capacity() > MAX_BUFFER_CAPACITY
-            || through.len() > BLOCK_BYTES
-        {
+    /// still on the cursor.
+    pub(crate) fn save(&mut self, mut cursor: Cursor, through: &[u8]) {
+        let key = Self::key_of(&cursor);
+        let was_present = if let Some(&i) = self.index.get(&key) {
+            self.remove_at(i);
+            true
+        } else {
+            false
+        };
+        if self.max_slots == 0 || self.max_bytes == 0 || through.len() > BLOCK_BYTES {
             return;
         }
-        if self.0.len() == SLOTS {
-            self.0.remove(0);
+        let entry_bytes = cursor.estimated_bytes().saturating_add(through.len());
+        if entry_bytes > self.max_bytes {
+            return;
         }
-        self.0.push((through.to_vec(), cursor));
+        let referenced = cursor.from_cache || was_present;
+        cursor.from_cache = false;
+        while (self.slots.len() >= self.max_slots || self.bytes.saturating_add(entry_bytes) > self.max_bytes)
+            && !self.slots.is_empty()
+        {
+            if self.hand >= self.slots.len() {
+                self.hand = 0;
+            }
+            if self.slots[self.hand].referenced {
+                self.slots[self.hand].referenced = false;
+                self.hand = (self.hand + 1) % self.slots.len();
+            } else {
+                let evicted = self.slots.swap_remove(self.hand);
+                self.index.remove(&evicted.key);
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+                stats::inc_seek_cache_eviction();
+                if self.slots.is_empty() {
+                    self.hand = 0;
+                } else if self.hand < self.slots.len() {
+                    let moved_key = self.slots[self.hand].key;
+                    self.index.insert(moved_key, self.hand);
+                    self.hand = (self.hand + 1) % self.slots.len();
+                } else {
+                    self.hand = 0;
+                }
+            }
+        }
+        let idx = self.slots.len();
+        self.slots.push(SeekSlot {
+            key,
+            through: through.to_vec(),
+            cursor,
+            bytes: entry_bytes,
+            referenced,
+        });
+        self.index.insert(key, idx);
+        self.bytes = self.bytes.saturating_add(entry_bytes);
     }
 }
 
 impl Cursor {
+    /// Honest upper bound on bytes retained by this cursor if cached.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let block_bytes = self
+            .block
+            .as_ref()
+            .map_or(0, |b| b.bytes.len().saturating_add(size_of::<CachedBlock>()));
+        let rec_bytes = self.rec.as_ref().map_or(0, |r| {
+            r.key
+                .capacity()
+                .saturating_add(r.value_json.capacity())
+                .saturating_add(r.raw.capacity())
+        });
+        size_of::<Cursor>()
+            .saturating_add(block_bytes)
+            .saturating_add(self.prev.capacity_bytes())
+            .saturating_add(rec_bytes)
+    }
+
     /// The record the cursor is on: `None` before the first [`Self::advance`] and at the end.
     pub fn rec(&self) -> Option<&Rec> {
         self.rec.as_ref()
@@ -1250,35 +1678,49 @@ impl Cursor {
         Ok(rec)
     }
 
+    /// Loads the next block matching `self.features`, releasing retained block/key state at EOF.
+    fn load_next_block(&mut self) -> Result<bool> {
+        let blocks = &self.seg.index[self.sect.index()];
+        while blocks
+            .get(self.next_block)
+            .is_some_and(|b| self.features != 0 && b.features & self.features == 0)
+        {
+            self.next_block += 1;
+        }
+        if self.next_block >= blocks.len() {
+            self.rec = None;
+            self.block = None;
+            self.pos = 0;
+            self.left = 0;
+            self.prev.shrink();
+            self.ended = true;
+            return Ok(false);
+        }
+        let block_idx = self.next_block;
+        let blk = self.seg.read_block(self.sect, block_idx, self.cache_blocks)?;
+        self.left = blk.records;
+        self.pos = blk.start;
+        self.block = Some(blk);
+        self.next_block = block_idx + 1;
+        self.prev.clear();
+        Ok(true)
+    }
+
     /// Moves to the next record; false at the end.
     pub fn advance(&mut self) -> Result<bool> {
         while self.left == 0 {
-            let blocks = &self.seg.index[self.sect.index()];
-            // Blocks without what this cursor is after are not read.
-            while blocks
-                .get(self.next_block)
-                .is_some_and(|b| self.features != 0 && b.features & self.features == 0)
-            {
-                self.next_block += 1;
-            }
-            if self.next_block >= blocks.len() {
-                self.rec = None;
-                self.ended = true;
+            if !self.load_next_block()? {
                 return Ok(false);
             }
-            let (records, start) =
-                self.seg
-                    .read_block(self.sect, self.next_block, &mut self.raw, &mut self.buf)?;
-            self.left = records;
-            self.pos = start;
-            self.next_block += 1;
-            self.prev.clear();
         }
-        let mut r = Reader::new(self.buf.get(self.pos..).unwrap_or(&[]));
+        let Some(blk) = self.block.as_ref() else {
+            return corrupt("cursor missing active block");
+        };
+        let mut r = Reader::new(blk.bytes.get(self.pos..).unwrap_or(&[]));
         let rec = record::decode(&mut r, self.sect, &mut self.prev, &self.seg.runs)?;
         self.pos += r.pos();
         self.left -= 1;
-        if self.left == 0 && self.pos != self.buf.len() {
+        if self.left == 0 && self.pos != blk.bytes.len() {
             return corrupt("block has bytes past its records");
         }
         self.rec = Some(rec);
@@ -1308,20 +1750,40 @@ impl Cursor {
             // after it; none before it can.
             let start = blocks.partition_point(|b| &*b.first < target).saturating_sub(1);
             self.next_block = start;
+            self.block = None;
+            self.pos = 0;
             self.left = 0;
+            self.prev.clear();
             self.rec = None;
             self.ended = false;
         }
+        if self
+            .rec
+            .as_ref()
+            .is_some_and(|r| Self::lead(self.sect, r) >= target)
+        {
+            return Ok(true);
+        }
+        self.rec = None;
         loop {
-            if self
-                .rec
-                .as_ref()
-                .is_some_and(|r| Self::lead(self.sect, r) >= target)
-            {
-                return Ok(true);
+            while self.left == 0 {
+                if !self.load_next_block()? {
+                    return Ok(false);
+                }
             }
-            if !self.advance()? {
-                return Ok(false);
+            let Some(blk) = self.block.as_ref() else {
+                return corrupt("cursor missing active block");
+            };
+            let mut r = Reader::new(blk.bytes.get(self.pos..).unwrap_or(&[]));
+            let maybe = record::decode_if_ge(&mut r, self.sect, &mut self.prev, &self.seg.runs, target)?;
+            self.pos += r.pos();
+            self.left -= 1;
+            if self.left == 0 && self.pos != blk.bytes.len() {
+                return corrupt("block has bytes past its records");
+            }
+            if let Some(rec) = maybe {
+                self.rec = Some(rec);
+                return Ok(true);
             }
         }
     }
@@ -2277,6 +2739,168 @@ pub(crate) mod tests {
             m.files().is_empty(),
             "no leftover staging files after failed finish: {:?}",
             m.files()
+        );
+    }
+
+    #[test]
+    fn block_cache_evicts_past_cap_across_disjoint_working_sets() {
+        let (fs, m) = mem();
+        // Write enough records to span at least 8 blocks.
+        let recs: Vec<Rec> = (0..5500u64)
+            .map(|i| name(i + 1, &format!("b{i:04}.working-set.example"), 4))
+            .collect();
+        write(&fs, "/d/staging/bc.seg", recs);
+        // First open with a large cache to measure one block's cached size.
+        let probe_gate = Gate::with_block_cache(16 << 20, 64, 16 << 20);
+        let probe_seg =
+            Segment::open_with(&fs, Path::new("/d/staging/bc.seg"), None, Some(&probe_gate)).unwrap();
+        let nblocks = probe_seg.index[Sect::Plain.index()].len();
+        assert!(nblocks >= 8, "expected >= 8 blocks, got {nblocks}");
+        probe_seg.read_block(Sect::Plain, 0, true).unwrap();
+        let one_block = probe_gate.block_cache_bytes();
+        assert!(one_block > 0);
+
+        // Cap holds ~3 blocks: strictly smaller than each half (nblocks / 2 >= 4) or 3-block sets.
+        let cap = one_block * 3 + one_block / 2;
+        let gate = Gate::with_block_cache(16 << 20, 64, cap);
+        let seg = Segment::open_with(&fs, Path::new("/d/staging/bc.seg"), None, Some(&gate)).unwrap();
+
+        m.count_only(&[Op::Read]);
+        // Warm working set A: blocks 0, 1, 2 (fits inside cap).
+        for b in 0..3 {
+            seg.read_block(Sect::Plain, b, true).unwrap();
+        }
+        assert!(gate.block_cache_bytes() <= cap);
+        let before_a_hit = m.calls();
+        for b in 0..3 {
+            seg.read_block(Sect::Plain, b, true).unwrap();
+        }
+        assert_eq!(m.calls() - before_a_hit, 0, "working set A should be cached");
+
+        // Streaming cursor hits warm block 0 without inserting cold block 7 into BlockCache.
+        let bytes_before_stream = gate.block_cache_bytes();
+        let mut sc = seg.cursor_streaming(Sect::Plain, 0);
+        assert!(sc.seek(b"example.working-set.b0000").unwrap());
+        assert_eq!(m.calls() - before_a_hit, 0, "streaming cursor hits warm block");
+        assert!(sc.seek(b"example.working-set.b5499").unwrap());
+        assert_eq!(
+            gate.block_cache_bytes(),
+            bytes_before_stream,
+            "streaming cursor miss must not insert into BlockCache"
+        );
+
+        // Switch to disjoint working set B: blocks 3, 4, 5 (must evict A via CLOCK hand sweep).
+        for b in 3..6 {
+            seg.read_block(Sect::Plain, b, true).unwrap();
+            assert!(
+                gate.block_cache_bytes() <= cap,
+                "cache bytes {} exceeded cap {cap}",
+                gate.block_cache_bytes()
+            );
+        }
+        let before_b_hit = m.calls();
+        for b in 3..6 {
+            seg.read_block(Sect::Plain, b, true).unwrap();
+        }
+        assert_eq!(m.calls() - before_b_hit, 0, "working set B should stay hot");
+
+        // Reading block 0 again must miss (it was evicted) and evict one of B without exceeding cap.
+        let before_a_miss = m.calls();
+        seg.read_block(Sect::Plain, 0, true).unwrap();
+        assert!(
+            m.calls() > before_a_miss,
+            "evicted block 0 must be re-read from disk"
+        );
+        assert!(gate.block_cache_bytes() <= cap);
+    }
+
+    #[test]
+    fn seek_cache_clock_eviction_second_chance_replacement_and_eof_release() {
+        let (fs, _m) = mem();
+        let mut segs = Vec::new();
+        for s in 0..6u64 {
+            let recs: Vec<Rec> = (0..1200u64)
+                .map(|i| {
+                    let pad = if i > 600 {
+                        "-very-long-hostname-padding-for-larger-cursor"
+                    } else {
+                        ""
+                    };
+                    name(s * 10_000 + i + 1, &format!("s{s}k{i:04}{pad}.example"), 4)
+                })
+                .collect();
+            let path = format!("/d/staging/sc{s}.seg");
+            write(&fs, &path, recs);
+            segs.push(Segment::open(&fs, Path::new(&path), None).unwrap());
+        }
+
+        // 1. Slot eviction + `from_cache` second-chance protection.
+        let mut cache = SeekCache::with_limits(4, 32 << 20);
+        for (i, seg) in segs.iter().take(4).enumerate() {
+            let mut c = seg.cursor(Sect::Plain);
+            let target = format!("example.s{i}k0010");
+            assert!(c.seek(target.as_bytes()).unwrap());
+            cache.save(c, target.as_bytes());
+        }
+        assert_eq!(cache.len(), 4);
+        // Touch segs 0, 1, and 3 via seek -> save so `from_cache == true` sets `referenced = true`,
+        // leaving ONLY seg 2 unreferenced.
+        for i in [0usize, 1, 3] {
+            let mut c = segs[i].cursor(Sect::Plain);
+            let target = format!("example.s{i}k0020");
+            cache.seek(&mut c, target.as_bytes()).unwrap();
+            assert!(c.from_cache);
+            cache.save(c, target.as_bytes());
+        }
+
+        // Insert seg 4: CLOCK must skip referenced segs (giving them a second chance) and evict
+        // the sole unreferenced slot (seg 2).
+        let mut c4 = segs[4].cursor(Sect::Plain);
+        assert!(c4.seek(b"example.s4k0010").unwrap());
+        cache.save(c4, b"example.s4k0010");
+        assert_eq!(cache.len(), 4);
+
+        for i in [0usize, 1, 3] {
+            let mut chk = segs[i].cursor(Sect::Plain);
+            let target = format!("example.s{i}k0030");
+            cache.seek(&mut chk, target.as_bytes()).unwrap();
+            assert!(chk.from_cache, "seg {i} must survive via CLOCK second chance");
+            cache.save(chk, target.as_bytes());
+        }
+        let mut check2 = segs[2].cursor(Sect::Plain);
+        cache.seek(&mut check2, b"example.s2k0030").unwrap();
+        assert!(!check2.from_cache, "unreferenced seg 2 must be evicted first");
+
+        // 2. Enlarged in-place replacement respects `max_bytes`.
+        let mut c_small = segs[0].cursor(Sect::Plain);
+        // Before seeking, cursor holds no block (small).
+        let small_bytes = c_small.estimated_bytes();
+        assert!(c_small.seek(b"example.s0k0010").unwrap());
+        let big_bytes = c_small.estimated_bytes();
+        assert!(big_bytes > small_bytes);
+
+        let tight_cap = big_bytes + small_bytes + 64;
+        let mut bcache = SeekCache::with_limits(8, tight_cap);
+        bcache.save(segs[0].cursor(Sect::Plain), b"a");
+        bcache.save(segs[1].cursor(Sect::Plain), b"a");
+        let mut c_grow = segs[0].cursor(Sect::Plain);
+        bcache.seek(&mut c_grow, b"example.s0k0900").unwrap();
+        bcache.save(c_grow, b"example.s0k0900");
+        assert!(
+            bcache.bytes() <= tight_cap,
+            "enlarged replacement bytes {} exceeded cap {tight_cap}",
+            bcache.bytes()
+        );
+
+        // 3. EOF block release reduces `estimated_bytes()`.
+        let mut ceof = segs[0].cursor(Sect::Plain);
+        assert!(ceof.seek(b"example.s0k0010").unwrap());
+        let loaded_bytes = ceof.estimated_bytes();
+        assert!(!ceof.seek(b"zzzzzz.past.end").unwrap());
+        let eof_bytes = ceof.estimated_bytes();
+        assert!(
+            eof_bytes < loaded_bytes,
+            "EOF cursor should release block/prev ({eof_bytes} vs {loaded_bytes})"
         );
     }
 }

@@ -37,6 +37,7 @@ pub mod record;
 pub mod run;
 pub mod segment;
 pub mod sort;
+pub mod stats;
 pub mod view;
 
 /// Why a store operation failed. A caller keeps the two apart ([`StoreError::is_damage`]): a

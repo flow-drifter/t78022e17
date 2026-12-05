@@ -32,7 +32,7 @@
 //! afterwards. Work tables are scratch: a restart empties them and re-derives the build
 //! (README §2 Restarts).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -50,7 +50,9 @@ use super::source::{self, View};
 use super::spec::{self, Runs, Spec};
 use super::store::{self, BuildState};
 use crate::config::model::Tier;
-use crate::entries::EntrySource;
+use crate::entries::seg::{
+    NUMERIC_PREPARE_PER_STEP, ORDER_SCAN_PER_STEP, OrderStep, OrderStream, OrderedEntries,
+};
 use crate::scheduler::{BoxFuture, HeavyJob, Step};
 use crate::state::SharedState;
 
@@ -68,6 +70,10 @@ pub const MAX_PATTERN_RULES: usize = picket_bundle::patterns::MAX_ENTRIES;
 pub const MAX_IP_RULES: usize = 2_000_000;
 /// Rows one step of urlfilter's exact filing reads (core.md §3: bounded steps).
 pub const ORDER_ROWS_PER_STEP: usize = 100_000;
+/// Maximum entries kept in [`Ctx::ancestor_cache`] across `Phase::Keys` steps (bounded RAM).
+pub const ANCESTOR_CACHE_CAP: usize = 65_536;
+/// Changed keys fetched per batch in [`expand_step`].
+const EXPAND_BATCH: usize = 512;
 /// The most `$dnsrewrite` or entity rules read for the bundle-wide pass.
 pub const MAX_WIDE_RULES: usize = 100_000;
 /// Provisional shard numbers of a fresh build: this + the key's directory index, until the
@@ -236,6 +242,13 @@ pub struct Ctx {
     pub pattern_pass: Option<super::assemble::PatternPass>,
     pub patterns: Option<super::assemble::PatternOutcome>,
     pub assembly: Option<super::assemble::Assembly>,
+    /// Persistent ordered reader reused across `Phase::Expand` steps (dropped on exit).
+    expand_src: Option<OrderedEntries>,
+    /// Persistent ordered reader reused across `Phase::Keys` steps (dropped on exit).
+    keys_src: Option<OrderedEntries>,
+    /// Committed ancestor kept states cached across `Phase::Keys` steps (bounded by
+    /// [`ANCESTOR_CACHE_CAP`], strictly isolated from an uncommitted chunk's `local` map).
+    ancestor_cache: HashMap<String, Option<(Part, Flags)>>,
 }
 
 /// Counts a build reports (stats_json).
@@ -740,6 +753,9 @@ impl BuildJob {
             pattern_pass: None,
             patterns: None,
             assembly: None,
+            expand_src: None,
+            keys_src: None,
+            ancestor_cache: HashMap::new(),
         }));
         let bundle = self.bundle.clone();
         // The work a build before this one left goes: this one starts empty.
@@ -797,7 +813,7 @@ impl BuildJob {
             wanted,
             orders: HashMap::new(),
             feed: 0,
-            cursor: None,
+            stream: None,
             wide: wide.clone(),
         });
         ctx.wide = Arc::new(wide);
@@ -808,31 +824,84 @@ impl BuildJob {
         })
     }
 
-    /// One page of urlfilter's exact filing ([`OrderPass`]); at the end the orders join the
-    /// bundle-wide inputs.
+    /// One bounded step of urlfilter's exact filing ([`OrderPass`]); runs on `spawn_blocking`
+    /// without holding any SQLite lock, using a single-pass bounded-RAM [`OrderStream`]. At the
+    /// end the orders join the bundle-wide inputs.
     async fn order(&mut self) -> Result<Phase> {
         let ctx = self.ctx()?;
         let mut pass = ctx.order.take().ok_or_else(|| anyhow!("order pass missing"))?;
         let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
-        let (feed, cursor) = (pass.feed, pass.cursor.clone());
         let page_rows = self.state.compiler.order_rows().unwrap_or(ORDER_ROWS_PER_STEP);
         let entries = self.state.entries.clone();
-        let page = self
-            .state
-            .db
-            .read(move |c| {
-                let view = View::with_browser(&entries, &spec, &runs);
-                let Some((f, _)) = view.feeds().nth(feed) else {
-                    return Ok::<_, anyhow::Error>(None);
-                };
-                let mut bad = 0u64;
-                let (rows, next) = view.order_page(c, f, cursor.as_ref(), page_rows, &mut bad)?;
-                Ok(Some((rows, next, bad)))
-            })
-            .await?;
+        let mut feed_idx = pass.feed;
+        let mut stream = pass.stream.take();
+        enum OrderOut {
+            Scanning {
+                feed_idx: usize,
+                stream: OrderStream,
+            },
+            Rows {
+                feed_idx: usize,
+                stream: Option<OrderStream>,
+                rows: Vec<source::Row>,
+                bad: u64,
+            },
+            Done,
+        }
+        let outcome = tokio::task::spawn_blocking(move || -> Result<OrderOut> {
+            let view = View::with_browser(&entries, &spec, &runs);
+            let feeds: Vec<String> = view.feeds().map(|(f, _)| f.to_string()).collect();
+            let mut active = match stream.take() {
+                Some(s) => s,
+                None => loop {
+                    let Some(feed) = feeds.get(feed_idx) else {
+                        return Ok(OrderOut::Done);
+                    };
+                    if let Some(s) = view.order_stream(feed)? {
+                        break s;
+                    }
+                    feed_idx += 1;
+                },
+            };
+            match active.step(ORDER_SCAN_PER_STEP, page_rows)? {
+                OrderStep::Scanning => Ok(OrderOut::Scanning {
+                    feed_idx,
+                    stream: active,
+                }),
+                OrderStep::Rows { entries: raw, done } => {
+                    let mut bad = 0u64;
+                    let rows: Vec<source::Row> =
+                        raw.into_iter().filter_map(|e| view.row_of(e, &mut bad)).collect();
+                    let (next_feed, next_stream) = if done {
+                        (feed_idx + 1, None)
+                    } else {
+                        (feed_idx, Some(active))
+                    };
+                    Ok(OrderOut::Rows {
+                        feed_idx: next_feed,
+                        stream: next_stream,
+                        rows,
+                        bad,
+                    })
+                }
+            }
+        })
+        .await
+        .map_err(|e| anyhow!("order step join: {e}"))??;
         let ctx = self.ctx()?;
-        match page {
-            Some((rows, next, bad)) => {
+        match outcome {
+            OrderOut::Scanning { feed_idx, stream } => {
+                pass.feed = feed_idx;
+                pass.stream = Some(stream);
+                ctx.order = Some(pass);
+                Ok(Phase::Order)
+            }
+            OrderOut::Rows {
+                feed_idx,
+                stream,
+                rows,
+                bad,
+            } => {
                 ctx.bad_rows += bad;
                 for row in &rows {
                     let o = pass.filer.push(&row.rule);
@@ -842,17 +911,12 @@ impl BuildJob {
                         pass.orders.insert(row.order.clone(), o);
                     }
                 }
-                match next {
-                    Some(c) => pass.cursor = Some(c),
-                    None => {
-                        pass.feed += 1;
-                        pass.cursor = None;
-                    }
-                }
+                pass.feed = feed_idx;
+                pass.stream = stream;
                 ctx.order = Some(pass);
                 Ok(Phase::Order)
             }
-            None => {
+            OrderOut::Done => {
                 let mut wide = pass.wide;
                 wide.orders = ranked_orders(pass.wanted, &pass.orders);
                 let digest = wide_digest(&wide);
@@ -1093,28 +1157,47 @@ impl BuildJob {
         let keyset = self.state.keys.clone();
         let ctx = self.ctx()?;
         let fresh = ctx.mode == Mode::Fresh;
-        // Member feeds whose `dns` rules the bundle compiles, with their snapshot runs.
-        let feeds: Vec<(String, i64)> = {
+        // Include all compiled member feeds so numeric wildcard removals also rediscover IPv4
+        // literals (`RuleType::Ip`) held by IP-only members; skip expansion entirely when no
+        // member contributes `dns` rules (only `dns` rules can act as wildcard ancestors).
+        let (feeds, dns_mask, ip_mask) = {
             let view = View::new(&entries, &ctx.spec, &ctx.runs);
-            view.feeds()
-                .filter(|(f, _)| {
-                    ctx.spec
-                        .member(f)
-                        .is_some_and(|m| ctx.spec.compiled_types(m).contains(&RuleType::Dns))
-                })
-                .map(|(f, r)| (f.to_string(), r))
-                .collect()
+            let feeds: Vec<(String, i64)> = view.feeds().map(|(f, r)| (f.to_string(), r)).collect();
+            (feeds, view.dns_mask(), view.ip_mask())
         };
-        if feeds.is_empty() {
+        if !dns_mask.iter().any(|&b| b) {
+            ctx.expand_src = None;
             return Ok(Phase::Keys {
                 cursor: String::new(),
             });
         }
-        let (next, added) = self
+        let mut ordered = match ctx.expand_src.take() {
+            Some(src) => src,
+            None => {
+                let pairs: Vec<(&str, i64)> = feeds.iter().map(|(f, r)| (f.as_str(), *r)).collect();
+                entries.open_ordered(&pairs)?
+            }
+        };
+        let (next, added, ordered_back) = self
             .state
             .db
-            .read(move |c| expand_step(c, &entries, &keyset.build(c, &bundle, fresh), &feeds, at))
+            .read(move |c| {
+                let (next, added) = expand_step(
+                    &mut ordered,
+                    &dns_mask,
+                    &ip_mask,
+                    &keyset.build(c, &bundle, fresh),
+                    at,
+                )?;
+                Ok::<_, anyhow::Error>((next, added, ordered))
+            })
             .await?;
+        let ctx = self.ctx()?;
+        if next.is_some() {
+            ctx.expand_src = Some(ordered_back);
+        } else {
+            drop(ordered_back);
+        }
         if !added.is_empty() {
             self.insert_descendants(added).await?;
         }
@@ -1138,10 +1221,11 @@ impl BuildJob {
         let bundle = self.bundle.clone();
         let entries = self.state.entries.clone();
         let keyset = self.state.keys.clone();
+        let cache_cap = self.state.compiler.ancestor_cache_cap();
         let ctx = self.ctx()?;
         let input = KeyPass {
             bundle: bundle.clone(),
-            entries,
+            entries: entries.clone(),
             keyset: keyset.clone(),
             spec: ctx.spec.clone(),
             runs: ctx.runs.clone(),
@@ -1152,15 +1236,21 @@ impl BuildJob {
             cold_dir: ctx.cold_dir.clone(),
             cutoffs: ctx.state.tier.clone(),
             edge: ctx.spec.has_edge_bundle(),
+            ancestor_cache_cap: cache_cap,
         };
         let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
+        let mut ordered = match ctx.keys_src.take() {
+            Some(src) => src,
+            None => View::new(&entries, &ctx.spec, &ctx.runs).open_ordered()?,
+        };
+        let mut ancestor_cache = std::mem::take(&mut ctx.ancestor_cache);
         let cur = cursor.clone();
-        let (out, rich_back) = self
+        let (out, rich_back, ordered_back, cache_back) = self
             .state
             .db
             .read(move |c| {
-                let r = key_pass(c, &input, &cur, &mut rich);
-                Ok::<_, anyhow::Error>((r, rich))
+                let r = key_pass(c, &input, &cur, &mut rich, &mut ordered, &mut ancestor_cache);
+                Ok::<_, anyhow::Error>((r, rich, ordered, ancestor_cache))
             })
             .await?;
         let ctx = self.ctx()?;
@@ -1189,15 +1279,40 @@ impl BuildJob {
         let direct = ctx.mode == Mode::Fresh;
         let last = out.last.clone();
         let ops = out.ops;
+        let local = out.local;
         // Only the work file is written: this holds no writer of `core.db`.
         self.state
             .db
             .read(move |c| keyset.build(c, &bundle, direct).write(&ops))
             .await?;
-        Ok(match last {
-            Some(k) => Phase::Keys { cursor: k },
-            None => Phase::Ips,
-        })
+        let ctx = self.ctx()?;
+        match last {
+            Some(k) => {
+                let mut cache = cache_back;
+                // Merge this chunk's computed states only after `build.write(&ops)` succeeds so
+                // `ancestor_cache` never reflects uncommitted work.
+                if cache_cap > 0 {
+                    for (key, state) in local {
+                        if cache.len() >= cache_cap && !cache.contains_key(&key) {
+                            cache.clear();
+                        }
+                        cache.insert(key, state);
+                    }
+                }
+                ctx.ancestor_cache = cache;
+                ctx.keys_src = Some(ordered_back);
+                Ok(Phase::Keys { cursor: k })
+            }
+            None => {
+                // Done with Phase::Keys: drop persistent reader & ancestor cache to free RAM.
+                drop(ordered_back);
+                drop(cache_back);
+                ctx.keys_src = None;
+                ctx.ancestor_cache.clear();
+                ctx.ancestor_cache.shrink_to_fit();
+                Ok(Phase::Ips)
+            }
+        }
     }
 }
 
@@ -1210,17 +1325,68 @@ pub struct ExpandAt {
     root: Option<(String, String)>,
 }
 
+fn ancestor_covered(
+    k: &str,
+    found: &BTreeSet<String>,
+    changed_cache: &mut HashMap<String, bool>,
+    build: &impl BuildKeys,
+) -> Result<bool> {
+    let mut s = k;
+    while let Some(i) = s.rfind('.') {
+        s = &s[..i];
+        if found.contains(s) {
+            return Ok(true);
+        }
+        let is_ch = match changed_cache.get(s) {
+            Some(&v) => v,
+            None => {
+                let v = build.is_changed(s)?;
+                changed_cache.insert(s.to_string(), v);
+                v
+            }
+        };
+        if is_ch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn refill_expand_batch(
+    cursor: &str,
+    roots_left: usize,
+    build: &impl BuildKeys,
+    batch: &mut VecDeque<String>,
+    changed_cache: &mut HashMap<String, bool>,
+    exhausted: &mut bool,
+) -> Result<()> {
+    if !batch.is_empty() || *exhausted {
+        return Ok(());
+    }
+    let take = roots_left.min(EXPAND_BATCH);
+    let fetched = build.changed_after(cursor, take)?;
+    if fetched.len() < take {
+        *exhausted = true;
+    }
+    for k in &fetched {
+        changed_cache.insert(k.clone(), true);
+    }
+    batch.extend(fetched);
+    Ok(())
+}
+
 /// One expand step: returns where to go on (`None`: done) and the descendants found.
 fn expand_step(
-    c: &rusqlite::Connection,
-    entries: &crate::entries::Entries,
+    src: &mut OrderedEntries,
+    dns_mask: &[bool],
+    ip_mask: &[bool],
     build: &impl BuildKeys,
-    feeds: &[(String, i64)],
     mut at: ExpandAt,
 ) -> Result<(Option<ExpandAt>, Vec<String>)> {
-    let src = entries.open(c);
-    let feeds: Vec<(&str, i64)> = feeds.iter().map(|(f, r)| (f.as_str(), *r)).collect();
     let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut changed_cache: HashMap<String, bool> = HashMap::new();
+    let mut batch: VecDeque<String> = VecDeque::new();
+    let mut exhausted = false;
     let mut rows_left = DESCENDANT_ROWS_PER_STEP;
     let mut roots_left = DESCENDANTS_PER_STEP;
     while rows_left > 0 {
@@ -1230,30 +1396,35 @@ fn expand_step(
                 if roots_left == 0 {
                     break;
                 }
-                let Some(k) = build.changed_after(&at.cursor, 1)?.pop() else {
+                refill_expand_batch(
+                    &at.cursor,
+                    roots_left,
+                    build,
+                    &mut batch,
+                    &mut changed_cache,
+                    &mut exhausted,
+                )?;
+                let Some(k) = batch.pop_front() else {
                     return Ok((None, found.into_iter().collect()));
                 };
                 at.cursor = k.clone();
                 roots_left -= 1;
                 // Below a changed key (or a descendant just added): covered by that key's scan.
-                let mut covered = false;
-                let mut s: &str = &k;
-                while let Some(i) = s.rfind('.') {
-                    s = &s[..i];
-                    if found.contains(s) || build.is_changed(s)? {
-                        covered = true;
-                        break;
-                    }
-                }
-                if covered {
+                if ancestor_covered(&k, &found, &mut changed_cache, build)? {
                     continue;
                 }
                 (k.clone(), format!("{k}."))
             }
         };
         let hi = format!("{root}/");
+        if OrderedEntries::needs_numeric_index(&hi, ip_mask)
+            && !src.prepare_numeric_step(ip_mask, NUMERIC_PREPARE_PER_STEP)?
+        {
+            at.root = Some((root, from_key));
+            break;
+        }
         let limit = rows_left;
-        let keys = src.keys_between(&feeds, &from_key, &hi, limit)?;
+        let keys = src.keys_between_filtered(dns_mask, Some(ip_mask), &from_key, &hi, limit)?;
         let n = keys.len();
         let last = keys.last().cloned();
         found.extend(keys);
@@ -1344,6 +1515,7 @@ pub struct WidePass {
     pattern_group: bool,
     ip_group: bool,
     candidates: Vec<(source::OrderKey, picket_rules::rule::RichRule)>,
+    ordered: Option<OrderedEntries>,
 }
 
 impl WidePass {
@@ -1358,6 +1530,7 @@ impl WidePass {
             pattern_group: false,
             ip_group: false,
             candidates: Vec::new(),
+            ordered: None,
         }
     }
 
@@ -1432,26 +1605,45 @@ impl WidePass {
                     .cloned()
                     .collect();
                 let last = page.last().cloned();
-                let (cands, bad) = state
-                    .db
-                    .read(move |c| {
-                        let view = View::new(&entries, &spec, &runs);
-                        let mut bad = 0u64;
-                        let mut out = Vec::new();
-                        for k in &page {
-                            let group = view.key_rules(c, k, &mut bad)?;
-                            out.extend(compile::entity_candidates(purpose, &group));
-                        }
-                        Ok::<_, anyhow::Error>((out, bad))
-                    })
-                    .await?;
-                ctx.bad_rows += bad;
-                self.candidates.extend(cands);
+                if !page.is_empty() {
+                    let ordered_in = self.ordered.take();
+                    let (cands, bad, ordered_back) = state
+                        .db
+                        .read(move |_c| {
+                            let view = View::new(&entries, &spec, &runs);
+                            let mut ordered = match ordered_in {
+                                Some(o) => o,
+                                None => view.open_ordered()?,
+                            };
+                            let mut bad = 0u64;
+                            let mut out = Vec::new();
+                            for k in &page {
+                                let group = view.key_rules_ordered(&mut ordered, k, &mut bad)?;
+                                out.extend(compile::entity_candidates(purpose, &group));
+                            }
+                            Ok::<_, anyhow::Error>((out, bad, ordered))
+                        })
+                        .await?;
+                    ctx.bad_rows += bad;
+                    self.candidates.extend(cands);
+                    if last.is_some() {
+                        self.ordered = Some(ordered_back);
+                    }
+                } else {
+                    self.ordered = None;
+                }
                 self.at = match last {
                     Some(k) => WideAt::Keys(k),
-                    None if self.pattern_group => WideAt::Patterns,
-                    None if self.ip_group => WideAt::Ips(None),
-                    None => return Ok(Some(self.finish())),
+                    None => {
+                        self.ordered = None;
+                        if self.pattern_group {
+                            WideAt::Patterns
+                        } else if self.ip_group {
+                            WideAt::Ips(None)
+                        } else {
+                            return Ok(Some(self.finish()));
+                        }
+                    }
                 };
             }
             WideAt::Patterns => {
@@ -1572,9 +1764,9 @@ pub struct OrderPass {
     filer: picket_rules::order::OrderFiler,
     wanted: HashSet<source::OrderKey>,
     orders: HashMap<source::OrderKey, picket_rules::order::MatchOrder>,
-    /// The member feed being read (index into the view's feeds) and its cursor.
+    /// The member feed being read (index into the view's feeds) and its active stream.
     feed: usize,
-    cursor: Option<source::OrderCursor>,
+    stream: Option<OrderStream>,
     wide: BundleWide,
 }
 
@@ -1592,12 +1784,16 @@ struct KeyPass {
     cold_dir: Option<ShardDir>,
     cutoffs: Option<store::TierCutoffs>,
     edge: bool,
+    ancestor_cache_cap: usize,
 }
 
 struct KeyPassOut {
     ops: Vec<Op>,
     /// The last key of the chunk (`None`: the pass is done).
     last: Option<String>,
+    /// Kept `(part, flags)` computed for this chunk's keys; merged into `Ctx::ancestor_cache`
+    /// only after `build.write(&ops)` succeeds.
+    local: HashMap<String, Option<(Part, Flags)>>,
     counts: CompileCounts,
     bad: u64,
     pruned: u64,
@@ -1611,6 +1807,8 @@ fn key_pass(
     p: &KeyPass,
     cursor: &str,
     rich: &mut RichBuilder,
+    ordered: &mut OrderedEntries,
+    ancestor_cache: &mut HashMap<String, Option<(Part, Flags)>>,
 ) -> Result<KeyPassOut> {
     let build = p.keyset.build(c, &p.bundle, p.mode == Mode::Fresh);
     let head = p.keyset.head(c, &p.bundle);
@@ -1623,21 +1821,21 @@ fn key_pass(
         } else {
             None
         },
+        local: HashMap::new(),
         counts: CompileCounts::default(),
         bad: 0,
         pruned: 0,
     };
     // Kept (part, flags) of keys this chunk computed: their descendants later in the chunk read
-    // them here.
+    // them here. Kept strictly separate from `ancestor_cache` until `build.write(&ops)` commits.
     let mut local: HashMap<String, Option<(Part, Flags)>> = HashMap::new();
     let tiers: HashMap<&str, Tier> = p.spec.members.iter().map(|m| (m.feed.as_str(), m.tier)).collect();
-    let src = p.entries.open(c);
     for key in keys {
         if !picket_bundle::delta::valid_key(key.as_bytes()) {
             out.bad += 1;
             continue;
         }
-        let rows = view.key_rules_from(&src, &key, &mut out.bad)?;
+        let rows = view.key_rules_ordered(ordered, &key, &mut out.bad)?;
         let kv = compile::compile_key(&p.wide, &rows, &mut out.counts);
         let old = if p.mode == Mode::Fresh {
             None
@@ -1664,7 +1862,8 @@ fn key_pass(
                 let mut s: &str = &key;
                 while let Some(i) = s.rfind('.') {
                     s = &s[..i];
-                    if let Some(st) = ancestor_state(&build, &local, s)? {
+                    if let Some(st) = ancestor_state(&build, &local, ancestor_cache, p.ancestor_cache_cap, s)?
+                    {
                         ancestors.push((st.1, st.0));
                     }
                 }
@@ -1726,22 +1925,35 @@ fn key_pass(
             });
         }
     }
+    out.local = local;
     Ok(out)
 }
 
-/// An ancestor's new kept (part, flags): this chunk's result, else the build's op, else its
-/// unchanged compiled state.
+/// An ancestor's new kept (part, flags): this chunk's result, else the committed ancestor cache,
+/// else the build's op / unchanged compiled state (cached up to `cache_cap`).
 fn ancestor_state(
     build: &impl BuildKeys,
     local: &HashMap<String, Option<(Part, Flags)>>,
+    cache: &mut HashMap<String, Option<(Part, Flags)>>,
+    cache_cap: usize,
     key: &str,
 ) -> Result<Option<(Part, Flags)>> {
     if let Some(s) = local.get(key) {
         return Ok(*s);
     }
-    Ok(build
+    if let Some(s) = cache.get(key) {
+        return Ok(*s);
+    }
+    let state = build
         .kept(key)?
-        .map(|(part, v)| (part, picket_bundle::Value::from_stored(v).flags())))
+        .map(|(part, v)| (part, picket_bundle::Value::from_stored(v).flags()));
+    if cache_cap > 0 {
+        if cache.len() >= cache_cap {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), state);
+    }
+    Ok(state)
 }
 
 impl HeavyJob for BuildJob {

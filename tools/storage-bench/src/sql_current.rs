@@ -1214,7 +1214,12 @@ impl Store for SqlCurrent {
              FROM feed_entries WHERE feed_id = ?1 AND removed_run IS NULL",
         )?;
         let mut q = st.query([feed])?;
+        let mut pulled = 0u64;
         while let Some(r) = q.next()? {
+            pulled += 1;
+            if pulled.is_multiple_of(4096) {
+                crate::progress::checkpoint()?;
+            }
             acc.add(
                 r.get::<_, i64>(0)? as u64,
                 rt_of(r.get_ref(1)?.as_str()?),

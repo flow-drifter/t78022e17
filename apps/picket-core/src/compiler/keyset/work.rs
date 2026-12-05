@@ -250,7 +250,7 @@ fn loaded_filter_bytes(runs: &[TempKv]) -> u64 {
 
 /// Ensures loading `need` filter bytes for `runs[target_idx]` stays within `budget`, evicting
 /// other runs' resident Bloom filters when needed. Returns `false` if a single run's filter
-/// exceeds `budget` (caller should fall back to `KvFile::get_unfiltered`).
+/// exceeds `budget` (caller should fall back to `KvFile::get_after_filter`).
 fn ensure_filter_budget(runs: &[TempKv], target_idx: usize, need: u64, budget: u64) -> bool {
     if need > budget {
         return false;
@@ -297,7 +297,7 @@ fn probe_runs(
         let hit = if use_filter {
             f.get(key)?
         } else {
-            f.get_unfiltered(key)?
+            f.get_after_filter(key)?
         };
         if hit.is_some() {
             return Ok(hit);
