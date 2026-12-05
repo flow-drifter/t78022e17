@@ -563,13 +563,13 @@ impl Http {
 /// Core's resolver for feed and lookup-provider hosts (core.md §11 `resolver`): the members of an
 /// encrypted upstream group by IP over DoT or DoH, never resolved themselves (README §2 rule 9).
 ///
-/// Core resolves the group reference before it gets here ([`ResolverGroup`] holds the members
+/// Core resolves the group reference before it gets here ([`ResolverGroup`](resolver::ResolverGroup) holds the members
 /// themselves), so a change to the group or one of its upstreams is a new value and the clients
 /// built from the old one are rebuilt. Each member gets its own hickory resolver with its own
 /// roots: one member's private CA never vouches for another member's name. The group's strategy
 /// picks the order (`failover`: the group's order; `fastest`: the lowest smoothed answer time
 /// first, members not yet measured before measured ones), a member that failed is skipped for
-/// [`SKIP_FAILED`] while another works, and every member is tried before the lookup fails. The
+/// [`SKIP_FAILED`](resolver::SKIP_FAILED) while another works, and every member is tried before the lookup fails. The
 /// edge's hedging and breakers are not reproduced: core resolves a few service names, not client
 /// traffic.
 pub mod resolver {

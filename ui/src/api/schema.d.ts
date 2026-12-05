@@ -2660,8 +2660,10 @@ export interface components {
             delay: components["schemas"]["DelayView"];
             description: string;
             /**
-             * @description Raised from the query records edges send (`q` records, and `check` records for queries a
-             *     profile's `query_log` doesn't keep): what profiles log changes what it sees. False for kinds
+             * @description Raised from the query records edges send (`q` records; `check` records for queries a
+             *     profile's `query_log` doesn't keep; `transition` records, the queries of an activation it
+             *     doesn't keep): what profiles log changes what it sees, except for the transition replay's
+             *     kinds, which see every query of an activation (decision record 0043). False for kinds
              *     raised from hellos and heartbeats, events an edge reports, core's own checks, builds,
              *     feeds or sign-ins.
              */

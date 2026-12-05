@@ -26,11 +26,17 @@ systemd and the packages; this file talks to core and to the edge's DNS listener
   update-refused EDGE        the same must be refused as a downgrade (409 would_downgrade)
 
 API calls read core's address from PICKET_E2_BASE (https://127.0.0.1:8443) and the session
-cookie from the curl cookie file PICKET_E2_COOKIES (check-packages.sh signs in).
+cookie from the curl cookie file PICKET_E2_COOKIES (check-packages.sh signs in). They verify core's
+certificate (#55), as scripts/core-curl.sh does: PICKET_E2_CA is core's LAN CA root (lanca/ca.crt
+in its data directory), PICKET_E2_TLS_NAME a name its web certificate carries
+(`core-curl.sh --tls-name`) and PICKET_E2_CERT that certificate (lanca/web.crt), which the server's
+must be. The certificate never names loopback, so the request goes to PICKET_E2_BASE with its
+Host, and TLS checks the certificate against PICKET_E2_TLS_NAME.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import random
@@ -42,6 +48,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import NamedTuple
 
 ZONE = "e2.picket.example.org"
 ALLOWED_NAME = f"allowed.{ZONE}"
@@ -206,13 +213,77 @@ def _validate_base_url(base: str) -> str:
     return base.rstrip("/")
 
 
-def _build_loopback_opener(ctx: ssl.SSLContext) -> urllib.request.OpenerDirector:
+class CoreTLS(NamedTuple):
+    """How API calls verify core (#55): its LAN CA root as the only trust anchor, hostname checks
+    on against `name`, a name its web certificate carries (it never names loopback), and that
+    certificate itself, the first in `cert_file`, read again for every connection."""
+
+    context: ssl.SSLContext
+    name: str
+    cert_file: str
+
+
+def _first_cert_der(path: str) -> bytes:
+    with open(path, encoding="ascii") as f:
+        pem = f.read()
+    begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+    start = pem.find(begin)
+    stop = pem.find(end, start)
+    if start < 0 or stop < 0:
+        raise ssl.SSLError(f"no certificate in {path}")
+    return ssl.PEM_cert_to_DER_cert(pem[start : stop + len(end)])
+
+
+class _CoreHTTPSConnection(http.client.HTTPSConnection):
+    """Connects to the loopback address of the URL and verifies core's certificate (CoreTLS)."""
+
+    def __init__(self, *args, core_tls: CoreTLS, **kwargs) -> None:
+        super().__init__(*args, context=core_tls.context, **kwargs)
+        self._core_tls = core_tls
+
+    def connect(self) -> None:
+        http.client.HTTPConnection.connect(self)
+        sock = self._core_tls.context.wrap_socket(self.sock, server_hostname=self._core_tls.name)
+        self.sock = sock
+        # With no web.names, core's name is the synthesized core.<zone>, which an edge's listener
+        # certificate from the same root may also carry: only core's own certificate will do.
+        if sock.getpeercert(binary_form=True) != _first_cert_der(self._core_tls.cert_file):
+            sock.close()
+            raise ssl.SSLCertVerificationError(1, f"core's certificate is not the one in {self._core_tls.cert_file}")
+
+
+class _CoreHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, core_tls: CoreTLS) -> None:
+        super().__init__(context=core_tls.context)
+        self._core_tls = core_tls
+
+    def https_open(self, req):
+        return self.do_open(_CoreHTTPSConnection, req, core_tls=self._core_tls)
+
+
+def _core_tls() -> CoreTLS:
+    cafile = os.environ.get("PICKET_E2_CA", "")
+    name = os.environ.get("PICKET_E2_TLS_NAME", "")
+    cert_file = os.environ.get("PICKET_E2_CERT", "")
+    if not cafile or not name or not cert_file:
+        fail(
+            "PICKET_E2_CA (core's LAN CA root), PICKET_E2_TLS_NAME (a name its web certificate "
+            "carries) and PICKET_E2_CERT (that certificate) must be set"
+        )
+    try:
+        ctx = ssl.create_default_context(cafile=cafile)
+    except OSError as e:  # ssl.SSLError included
+        fail(f"PICKET_E2_CA {cafile!r}: {e}")
+    return CoreTLS(ctx, name, cert_file)
+
+
+def _build_loopback_opener(core_tls: CoreTLS) -> urllib.request.OpenerDirector:
     """Build an HTTPS-only, no-proxy, non-redirecting opener for the local test Core."""
     opener = urllib.request.OpenerDirector()
     for handler in (
         urllib.request.ProxyHandler({}),
         urllib.request.UnknownHandler(),
-        urllib.request.HTTPSHandler(context=ctx),
+        _CoreHTTPSHandler(core_tls),
         urllib.request.HTTPDefaultErrorHandler(),
         _NoRedirectHandler(),
         urllib.request.HTTPErrorProcessor(),
@@ -232,16 +303,14 @@ def api(method: str, path: str, body: object | None = None, ok: tuple[int, ...] 
     req.add_header("X-Picket-UI", "1")
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    # Core's own certificate (decision 0009 setup): the check is on the same host.
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    opener = _build_loopback_opener(ctx)
+    opener = _build_loopback_opener(_core_tls())
     try:
         with opener.open(req, timeout=HTTP_TIMEOUT) as r:
             status, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read()
+    except urllib.error.URLError as e:
+        fail(f"{method} {path}: {getattr(e.reason, 'strerror', None) or e.reason}")
     value = json.loads(raw) if raw else None
     if status not in ok:
         fail(f"{method} {path}: {status} {raw[:500]!r}")
