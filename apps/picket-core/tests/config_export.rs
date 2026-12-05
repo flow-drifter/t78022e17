@@ -420,6 +420,48 @@ async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
     );
 }
 
+/// #72: an export from before the DNSSEC audit resolved from core is refused, as retired
+/// settings are: `dnssec.listener`, `dnssec.source_ips`, and the `dnssec-validator` system
+/// profile; nothing is replaced. `dnssec.group` round-trips.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_with_the_edge_listener_audit_path_is_refused() {
+    let (srv, _) = server().await;
+    let c = core_with(&srv).await;
+    let (_, doc) = export(&c).await;
+    assert_eq!(doc["configuration"]["settings"].get("dnssec.listener"), None);
+    let mut validator = doc["configuration"]["profiles"][0].clone();
+    validator["id"] = json!("dnssec-validator");
+    validator["name"] = json!("DNSSEC validator");
+    validator["system"] = json!(true);
+    for (what, bad) in [
+        ("dnssec.listener", {
+            let mut d = doc.clone();
+            d["configuration"]["settings"]["dnssec.listener"] = json!("doh-lan");
+            d
+        }),
+        ("dnssec.source_ips", {
+            let mut d = doc.clone();
+            d["configuration"]["settings"]["dnssec.source_ips"] = json!(["192.0.2.1/32"]);
+            d
+        }),
+        ("the dnssec-validator profile", {
+            let mut d = doc.clone();
+            d["configuration"]["profiles"].as_array_mut().unwrap().push(validator.clone());
+            d
+        }),
+    ] {
+        let r = restore(&c, &bad).await;
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY, "{what}");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("dnssec"), "{what}: {body}");
+    }
+    let mut ok = doc.clone();
+    ok["configuration"]["settings"]["dnssec.group"] = json!("cloudflare");
+    let r = restore(&c, &ok).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    assert_eq!(export(&c).await.1["configuration"]["settings"]["dnssec.group"], json!("cloudflare"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
     let (srv, _) = server().await;

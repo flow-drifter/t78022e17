@@ -384,8 +384,9 @@ pub fn roots(opts: &HttpOptions) -> anyhow::Result<rustls::RootCertStore> {
 }
 
 /// A trust store's certificates (`pem`), with the public roots when `mozilla` is set (#73): then
-/// it may hold none. Without `mozilla` it must hold at least one, so an empty or missing store
-/// trusts nothing rather than falling back. `None`: the public roots.
+/// it may be empty. Otherwise it must hold at least one certificate, so an empty or missing store
+/// trusts nothing rather than falling back, and text without one is refused either way. `None`:
+/// the public roots.
 pub fn store_roots(
     pem: Option<&str>,
     mozilla: bool,
@@ -408,7 +409,12 @@ pub fn store_roots(
             .map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
         own += 1;
     }
-    anyhow::ensure!(mozilla || own > 0, "{what} holds no certificate");
+    // None is fine only for a store that adds Mozilla's roots and holds nothing at all: text that
+    // reads as no certificate is refused, never quietly left out.
+    anyhow::ensure!(
+        own > 0 || (mozilla && pem.trim().is_empty()),
+        "{what} holds no certificate"
+    );
     Ok(roots)
 }
 
@@ -1140,6 +1146,35 @@ pub mod resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #73: a trust store's certificates alone, or beside the public roots (and the test hook's
+    /// extra roots, which stand in for them); an empty store only beside them; text without a
+    /// certificate never.
+    #[test]
+    fn a_store_adds_to_the_public_roots_or_replaces_them() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&key).unwrap();
+        let pem = ca.pem();
+        let extra = vec![ca.der().to_vec()];
+        let public = picket_api::roots::mozilla().count();
+        let n = |pem: Option<&str>, mozilla| store_roots(pem, mozilla, &extra, "the store").map(|r| r.len());
+        assert_eq!(
+            n(None, false).unwrap(),
+            public + 1,
+            "the public roots and the extra ones"
+        );
+        assert_eq!(n(Some(&pem), false).unwrap(), 1, "the store alone");
+        assert_eq!(n(Some(&pem), true).unwrap(), public + 2, "the store beside them");
+        assert_eq!(
+            n(Some(" \n"), true).unwrap(),
+            public + 1,
+            "an empty store adds nothing"
+        );
+        assert!(n(Some(""), false).is_err(), "an empty store alone trusts nothing");
+        assert!(n(Some("not a certificate"), true).is_err());
+    }
 
     /// README §2 Secrets: a request's `Debug` prints no resolved secret (user info, query,
     /// header values, body), only the method, origin, path and header names.

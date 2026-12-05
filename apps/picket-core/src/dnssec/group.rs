@@ -8,11 +8,18 @@
 //!   (`config::shared::core_group`). Nothing else is ever connected to: never core's resolver,
 //!   never an edge, never the host's resolver, and never a direct connection when a group's
 //!   route fails (every group is direct until #66 gives groups a route; [`CoreMember::route`]).
-//! - **Order:** members are asked in the group's order. One that failed (a connect, TLS or
-//!   transport error, a timeout, or REFUSED: a member that won't answer this core) is passed over
-//!   for [`SKIP_FAILED`] while another hasn't failed; with every member failed, the group's order
-//!   applies again. Failures are kept by upstream id, so one the audit found down is passed over by
-//!   the cross-check too.
+//! - **Order:** members are asked in the group's order. One that failed is passed over for
+//!   [`SKIP_FAILED`] while another hasn't failed; with every member failed, the group's order
+//!   applies again. Failures are kept by member as it is reached (its upstream id and its server:
+//!   address, TLS name, path and trust), so one the audit found down is passed over by the
+//!   cross-check too, and an edit of a member's endpoint or trust asks it again at once; a restore
+//!   forgets them all ([`GroupClient::reset`]).
+//! - **Two kinds of failure** ([`Failure`]): a member that couldn't be reached (a connect or TLS
+//!   failure, or connecting that timed out) and one that was reached and failed the request (a
+//!   timeout after connecting, an HTTP or transport error, a bad answer, REFUSED). Both are passed
+//!   over; only a group whose every member couldn't be reached counts as unreachable
+//!   ([`GroupClient::all_unreachable`]), so a member that refuses core is retried with backoff, never
+//!   waited on for ever.
 //! - **Answers are the caller's only:** nothing here caches an answer, and core's resolver (feed,
 //!   SQS and lookup-provider names) never sees one.
 
@@ -20,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use picket_lookup::DnsServerClient;
+use picket_lookup::{DnsServer, DnsServerClient};
 use tokio::time::Instant;
 
 use crate::config::shared::{CoreGroup, CoreMember};
@@ -28,12 +35,28 @@ use crate::config::shared::{CoreGroup, CoreMember};
 /// How long a member that failed is passed over while another hasn't failed.
 pub const SKIP_FAILED: Duration = Duration::from_secs(30);
 
+/// How a member failed (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// It couldn't be reached: connecting or the TLS handshake failed or timed out.
+    Unreachable,
+    /// It was reached and the request failed.
+    Request,
+}
+
+/// A member as it is reached: its upstream id and server.
+type Key = (String, DnsServer);
+
+fn key(m: &CoreMember) -> Key {
+    (m.upstream.clone(), m.server.clone())
+}
+
 /// The shared client (module docs).
 #[derive(Default)]
 pub struct GroupClient {
     client: Mutex<Option<Arc<dyn DnsServerClient>>>,
-    /// Members that failed recently, by upstream id, until when they are passed over.
-    failed: Mutex<HashMap<String, Instant>>,
+    /// Members that failed recently: until when they are passed over, and how they failed.
+    failed: Mutex<HashMap<Key, (Instant, Failure)>>,
 }
 
 impl GroupClient {
@@ -58,6 +81,14 @@ impl GroupClient {
         self.client.lock().ok()?.clone()
     }
 
+    /// The failures still in force.
+    fn current(&self) -> std::sync::MutexGuard<'_, HashMap<Key, (Instant, Failure)>> {
+        let now = Instant::now();
+        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        failed.retain(|_, (until, _)| *until > now);
+        failed
+    }
+
     /// The members of `group` that `eligible` allows, in the order to ask them: from the
     /// `start`-th in the group's order on, wrapping (an item's retries go to other members in
     /// turn), those not passed over since they failed first.
@@ -67,14 +98,22 @@ impl GroupClient {
         start: usize,
         eligible: impl Fn(&CoreMember) -> bool,
     ) -> Vec<&'a CoreMember> {
-        let now = Instant::now();
-        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
-        failed.retain(|_, until| *until > now);
+        let failed = self.current();
         let ok: Vec<&CoreMember> = group.members.iter().filter(|m| eligible(m)).collect();
         let n = ok.len();
         let rotated = (0..n).map(|i| ok[(start + i) % n]);
-        let (fresh, passed): (Vec<_>, Vec<_>) = rotated.partition(|m| !failed.contains_key(&m.upstream));
+        let (fresh, passed): (Vec<_>, Vec<_>) = rotated.partition(|m| !failed.contains_key(&key(m)));
         fresh.into_iter().chain(passed).collect()
+    }
+
+    /// The members of `group` not passed over now, in the group's order.
+    pub fn fresh<'a>(&self, group: &'a CoreGroup) -> Vec<&'a CoreMember> {
+        let failed = self.current();
+        group
+            .members
+            .iter()
+            .filter(|m| !failed.contains_key(&key(m)))
+            .collect()
     }
 
     /// The member one query goes to (the first of [`GroupClient::order`]); `None` when none is
@@ -88,27 +127,34 @@ impl GroupClient {
         self.order(group, start, eligible).into_iter().next()
     }
 
-    /// True when every member of `group` is passed over now (each failed within [`SKIP_FAILED`]),
-    /// or it has none.
-    pub fn all_failed(&self, group: &CoreGroup) -> bool {
-        let now = Instant::now();
-        let failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
-        group
-            .members
-            .iter()
-            .all(|m| failed.get(&m.upstream).is_some_and(|until| *until > now))
+    /// True when no member of `group` can be reached now: each couldn't be within
+    /// [`SKIP_FAILED`] ([`Failure::Unreachable`]), or it has none. A member that was reached and
+    /// failed the request doesn't count: what waits for a reachable member would wait on it for
+    /// ever.
+    pub fn all_unreachable(&self, group: &CoreGroup) -> bool {
+        let failed = self.current();
+        group.members.iter().all(|m| {
+            failed
+                .get(&key(m))
+                .is_some_and(|(_, f)| *f == Failure::Unreachable)
+        })
     }
 
-    /// `member` failed: it is passed over for [`SKIP_FAILED`].
-    pub fn failed(&self, member: &CoreMember) {
+    /// `member` failed as `how`: it is passed over for [`SKIP_FAILED`].
+    pub fn failed(&self, member: &CoreMember, how: Failure) {
         let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
-        failed.insert(member.upstream.clone(), Instant::now() + SKIP_FAILED);
+        failed.insert(key(member), (Instant::now() + SKIP_FAILED, how));
     }
 
     /// `member` answered: it is no longer passed over.
     pub fn answered(&self, member: &CoreMember) {
         let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
-        failed.remove(&member.upstream);
+        failed.remove(&key(member));
+    }
+
+    /// Forgets every failure (a restore, on the writer right after its commit).
+    pub fn reset(&self) {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 }
 
@@ -141,6 +187,7 @@ pub(crate) mod tests {
 
     /// #72: members in the group's order; one that failed is passed over for 30 s while another
     /// hasn't; an answer clears it; with every member failed, the group's order applies again.
+    /// Only members that couldn't be reached make the group unreachable.
     #[tokio::test(start_paused = true)]
     async fn a_failed_member_is_passed_over_for_thirty_seconds() {
         let group = CoreGroup {
@@ -154,13 +201,22 @@ pub(crate) mod tests {
                 .map(|m| m.upstream.clone())
                 .collect()
         };
+        let fresh =
+            |c: &GroupClient| -> Vec<String> { c.fresh(&group).iter().map(|m| m.upstream.clone()).collect() };
         assert_eq!(order(&c), ["a", "b", "c"]);
-        c.failed(&group.members[0]);
+        c.failed(&group.members[0], Failure::Unreachable);
         assert_eq!(order(&c), ["b", "c", "a"], "a is passed over");
-        assert!(!c.all_failed(&group));
-        c.failed(&group.members[1]);
-        c.failed(&group.members[2]);
-        assert!(c.all_failed(&group));
+        assert_eq!(fresh(&c), ["b", "c"]);
+        assert!(!c.all_unreachable(&group));
+        c.failed(&group.members[1], Failure::Unreachable);
+        c.failed(&group.members[2], Failure::Request);
+        assert!(fresh(&c).is_empty());
+        assert!(
+            !c.all_unreachable(&group),
+            "c was reached: the group isn't unreachable"
+        );
+        c.failed(&group.members[2], Failure::Unreachable);
+        assert!(c.all_unreachable(&group));
         assert_eq!(
             order(&c),
             ["a", "b", "c"],
@@ -170,7 +226,7 @@ pub(crate) mod tests {
         assert_eq!(order(&c), ["b", "a", "c"]);
         tokio::time::advance(SKIP_FAILED + Duration::from_secs(1)).await;
         assert_eq!(order(&c), ["a", "b", "c"], "30 s on, a is asked first again");
-        assert!(!c.all_failed(&group));
+        assert!(!c.all_unreachable(&group));
         // From the second member on (a retry), wrapping; eligibility filters.
         let starts: Vec<String> = (0..4)
             .map(|s| c.pick(&group, s, |_| true).unwrap().upstream.clone())
@@ -183,6 +239,19 @@ pub(crate) mod tests {
             members: vec![],
         };
         assert!(c.pick(&empty, 0, |_| true).is_none());
-        assert!(c.all_failed(&empty));
+        assert!(c.all_unreachable(&empty));
+        // A member's failure is its endpoint's: an edit of its address asks it again at once, and
+        // a restore forgets every failure.
+        c.failed(&group.members[0], Failure::Unreachable);
+        let mut moved = group.members[0].clone();
+        moved.server.ip = "192.0.2.9".parse().unwrap();
+        let edited = CoreGroup {
+            id: "g".into(),
+            members: vec![moved, group.members[1].clone()],
+        };
+        assert_eq!(c.fresh(&edited).len(), 2);
+        assert_eq!(fresh(&c), ["b", "c"]);
+        c.reset();
+        assert_eq!(fresh(&c), ["a", "b", "c"]);
     }
 }

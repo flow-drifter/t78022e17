@@ -1,6 +1,6 @@
 //! Resolve the provider's current route for each check and signed SQS operation, and the roots
-//! its downloads trust: the provider's trust store alone when it names one (decision record
-//! 0220). SQS keeps the public roots: the store is for the feed's own servers, not AWS. An HTTPS
+//! its downloads trust: the provider's trust store when it names one, alone or beside Mozilla's
+//! roots as the store says (decision record 0220, #73). SQS keeps the public roots: the store is for the feed's own servers, not AWS. An HTTPS
 //! proxy's own certificate is checked against the proxy's trust store, apart from the
 //! destination's inside its tunnel.
 use std::sync::Arc;

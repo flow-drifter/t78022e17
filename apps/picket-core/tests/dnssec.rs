@@ -815,6 +815,52 @@ async fn chain_queries_go_from_core_to_the_groups_members() {
     );
 }
 
+/// #72: a fallback query goes to a DoT member of `dnssec.group` too, with DO=1 and CD=1; its
+/// trust store adds the operator's CA to Mozilla's roots (#73's default).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_queries_go_to_a_dot_member() {
+    let s = Setup::new(None).await;
+    let state = &s.c.state;
+    state
+        .dnssec
+        .set_resolver(Arc::new(picket_core::dnssec::resolver::GroupResolver::new(Arc::downgrade(state))));
+    state
+        .dnssec
+        .group
+        .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(&Default::default())));
+    let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA").unwrap();
+    let (addr, seen) = common::zones::dot_server(s.world.clone(), &ca, "dot.home.arpa").await;
+    put_entity(&s.c, "trust-stores", "private", json!({"id": "private", "name": "Private CA", "pem": ca.trust_pem()})).await;
+    put_entity(
+        &s.c,
+        "upstreams",
+        "dot",
+        json!({"id": "dot", "name": "dot", "protocol": "dot", "ip": "127.0.0.1", "port": addr.port(),
+               "tls_host": "dot.home.arpa", "trust_store": "private", "operator": "home"}),
+    )
+    .await;
+    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["dot"]})).await;
+    let r = ui(&s.c, Method::PUT, "/settings")
+        .json(&json!({"dnssec": {"group": "audit"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    // A truncated answer: core's own (fallback) query.
+    s.post(vec![s.q("www.test", "A", "NOERROR", "allow", None, &["192.0.2.1"], json!({"truncated": true}))])
+        .await;
+    s.run().await;
+    picket_core::dnssec::drain(state).await.unwrap();
+    let r = s.results("www.test").await;
+    assert_eq!((r[0].0.as_str(), &r[0].1["kind"]), ("secure", &json!("fallback")), "{r:?}");
+    assert_eq!(r[0].1["group"], json!("audit"), "{r:?}");
+    assert_eq!(r[0].1["answered_by"][0]["upstream"], json!("dot"), "{r:?}");
+    assert!(s.world.asked("www.test.", "A") >= 1, "the fallback query went to the member");
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|x| x == "dot cd=true do=true"), "{seen:?}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // The cross-check
 

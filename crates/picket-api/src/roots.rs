@@ -80,12 +80,18 @@ pub fn is_distrusted(anchor: &TrustAnchor<'_>) -> bool {
     DISTRUSTED.iter().any(|d| d.spki_sha256 == h)
 }
 
-/// Mozilla's roots as Picket trusts them: `webpki-roots` less [`DISTRUSTED`].
-pub fn mozilla() -> impl Iterator<Item = TrustAnchor<'static>> {
+/// [`mozilla`]'s anchors, filtered once (a client is built per DoT query on core).
+static MOZILLA: std::sync::LazyLock<Vec<TrustAnchor<'static>>> = std::sync::LazyLock::new(|| {
     webpki_roots::TLS_SERVER_ROOTS
         .iter()
         .filter(|a| !is_distrusted(a))
         .cloned()
+        .collect()
+});
+
+/// Mozilla's roots as Picket trusts them: `webpki-roots` less [`DISTRUSTED`].
+pub fn mozilla() -> impl Iterator<Item = TrustAnchor<'static>> {
+    MOZILLA.iter().cloned()
 }
 
 #[cfg(test)]

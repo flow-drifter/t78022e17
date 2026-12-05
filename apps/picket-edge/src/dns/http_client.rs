@@ -584,6 +584,15 @@ mod tests {
         // Without a store the test hook's extra root applies beside the Mozilla roots.
         let public = EdgeHttpClient::new(names(), Some(cert.pem().into()));
         assert_eq!(public.send(request(&url)).await.unwrap().status, 200);
+        // #73: a store that adds the Mozilla roots (the extra root stands in for them) trusts
+        // them beside its own certificates.
+        let beside = EdgeHttpClient::with_trust_store(
+            names(),
+            Some(other.pem().into()),
+            true,
+            Some(cert.pem().into()),
+        );
+        assert_eq!(beside.send(request(&url)).await.unwrap().status, 200);
         server.abort();
     }
 }

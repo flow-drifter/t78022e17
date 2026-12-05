@@ -585,6 +585,83 @@ pub async fn doh_server(
     (addr, paths)
 }
 
+/// Serves the world over DoT (RFC 7858: length-prefixed messages over TLS, ALPN `dot`) with a
+/// certificate for `tls_name` from `ca`, on 127.0.0.1; returns the address and, per query,
+/// `dot cd=… do=…`.
+pub async fn dot_server(
+    world: Arc<World>,
+    ca: &picket_core::lanca::LanCa,
+    tls_name: &str,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    use rustls_pki_types::pem::PemObject;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (issued, key_pem) = ca
+        .issue_with_new_key(
+            &[tls_name.to_string()],
+            &[],
+            std::time::Duration::from_secs(86_400),
+        )
+        .unwrap();
+    let chain: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pki_types::CertificateDer::pem_slice_iter(
+            format!("{}{}", issued.cert_pem, issued.chain_pem).as_bytes(),
+        )
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+    let mut cfg =
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+    cfg.alpn_protocols = vec![b"dot".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, world, seen) = (acceptor.clone(), world.clone(), seen2.clone());
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut len = [0u8; 2];
+                while tls.read_exact(&mut len).await.is_ok() {
+                    let mut body = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                    if tls.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let q = Message::from_vec(&body).unwrap();
+                    seen.lock().unwrap().push(format!(
+                        "dot cd={} do={}",
+                        q.metadata.checking_disabled,
+                        q.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok)
+                    ));
+                    let query = q.queries.first().unwrap().clone();
+                    world
+                        .asked
+                        .lock()
+                        .unwrap()
+                        .push((query.name().to_string(), query.query_type().to_string()));
+                    let mut a = world.answer_message(query.name(), query.query_type());
+                    a.metadata.id = q.metadata.id;
+                    let out = a.to_vec().unwrap();
+                    let mut framed = u16::try_from(out.len()).unwrap().to_be_bytes().to_vec();
+                    framed.extend_from_slice(&out);
+                    if tls.write_all(&framed).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
 /// Unused-key helper so the test can also check a public key's algorithm.
 pub fn algorithm(k: &Key) -> Algorithm {
     k.public.algorithm()

@@ -498,11 +498,11 @@ describe("an upstream group", () => {
     renderApp("/upstream-groups/spare");
     expect(await screen.findByText(/What uses it is not known: part of the configuration could not be read/, undefined, T)).toBeInTheDocument();
     const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
-    expect(form).toHaveTextContent("What uses this group (profiles, forward zones, core's resolver, the cross-check, lookup providers) is not known yet.");
+    expect(form).toHaveTextContent("What uses this group (profiles, forward zones, core's resolver, the cross-check, the DNSSEC audit, lookup providers) is not known yet.");
     expect(form).not.toHaveTextContent("Nothing uses it");
   });
 
-  it("warns, before saving, that core's resolver and a lookup provider would refuse a plain member or more than 8 (#11)", async () => {
+  it("warns, before saving, that core's resolver, the DNSSEC audit and a lookup provider would refuse a plain member or more than 8 (#11, #72)", async () => {
     const user = userEvent.setup();
     const settings = fixtures["/settings"] as { settings: Rec };
     const more = Array.from({ length: 4 }, (_, i) => ({ id: `extra-${i}`, name: `Extra ${i}`, protocol: "dot", ip: `9.9.9.${10 + i}`, port: 853, tls_host: "dns.example", path: null, operator: "example", trust_store: null }));
@@ -524,6 +524,8 @@ describe("an upstream group", () => {
     }
     const warning = (await within(form).findByText("Core refuses these upstreams for what uses this group", undefined, T)).closest("[data-slot=attention]") as HTMLElement;
     expect(warning).toHaveTextContent("Core's resolver uses this group, and it has 9 upstreams; at most 8 are taken");
+    // The audit asks the Cloudflare group by default.
+    expect(warning).toHaveTextContent("The DNSSEC audit uses this group, and it has 9 upstreams; at most 8 are taken");
     expect(warning).toHaveTextContent("The lookup provider Cloudflare check sends its verdict queries to this group, and it has 9 upstreams; at most 8 are taken");
   });
 

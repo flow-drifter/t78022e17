@@ -133,7 +133,7 @@ function network(s: DemoState): Network {
     net: demoNet(),
     trustStores: [
       // Its summary is read from the PEM, as a save reads it.
-      { id: "home-ca", name: "Home CA", pem: HOME_CA_PEM, ...certificatesOf(HOME_CA_PEM) },
+      { id: "home-ca", name: "Home CA", pem: HOME_CA_PEM, mozilla_roots: false, ...certificatesOf(HOME_CA_PEM) },
     ],
   };
   states.set(s, n);
@@ -150,8 +150,11 @@ function outsideRefusal(line: string): string | null {
 
 const certificateBlock = (lines: string[]) => `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n-----END CERTIFICATE-----\n`;
 
-/** The CERTIFICATE blocks of PEM text, as core splits them; core's refusal for anything else. */
-function pemBlocks(pem: string): { blocks: string[] } | { refusal: string } {
+/**
+ * The CERTIFICATE blocks of PEM text, as core splits them; core's refusal for anything else.
+ * None is fine only for a store that trusts Mozilla's roots too (#73).
+ */
+function pemBlocks(pem: string, mozillaRoots = false): { blocks: string[] } | { refusal: string } {
   const blocks: string[] = [];
   let open: string[] | null = null;
   for (const raw of pem.split("\n")) {
@@ -167,7 +170,7 @@ function pemBlocks(pem: string): { blocks: string[] } | { refusal: string } {
     if (refusal) return { refusal };
     if (line !== "") open = [];
   }
-  if (open !== null || blocks.length === 0) return { refusal: "no complete certificate" };
+  if (open !== null || (blocks.length === 0 && !mozillaRoots)) return { refusal: "no complete certificate" };
   return { blocks };
 }
 
@@ -175,8 +178,8 @@ function pemBlocks(pem: string): { blocks: string[] } | { refusal: string } {
  * A trust store's certificates as core reads them (config/trust.rs): CERTIFICATE blocks only,
  * each one X.509; null with core's refusal otherwise. The demo parses with Node's own reader.
  */
-function readCertificates(pem: string): { certificates: Rec[] } | { refusal: string } {
-  const read = pemBlocks(pem);
+function readCertificates(pem: string, mozillaRoots = false): { certificates: Rec[] } | { refusal: string } {
+  const read = pemBlocks(pem, mozillaRoots);
   if ("refusal" in read) return read;
   try {
     return {
@@ -505,9 +508,11 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
         const id = seg[1] ?? String(def.id ?? "");
         if (method === "POST" && n.trustStores.some((x) => x.id === id)) return refuse(409, "conflict", `trust store "${id}" already exists`);
         if (method === "PUT" && !n.trustStores.some((x) => x.id === id)) return refuse(404, "not_found", "no such trust store");
-        const read = readCertificates(String(def.pem ?? ""));
+        // Mozilla's roots too unless the store turns them off (#73).
+        const mozilla_roots = def.mozilla_roots !== false;
+        const read = readCertificates(String(def.pem ?? ""), mozilla_roots);
         if ("refusal" in read) return refuse(422, "validation", "the change was refused", [{ severity: "error", entity: "trust_store", id, field: "pem", code: "bad_trust_store", message: read.refusal }]);
-        const saved = { id, name: String(def.name ?? id), pem: String(def.pem), certificates: read.certificates };
+        const saved = { id, name: String(def.name ?? id), pem: String(def.pem ?? ""), mozilla_roots, certificates: read.certificates };
         n.trustStores = [...n.trustStores.filter((x) => x.id !== id), saved].sort((a, b) => String(a.id).localeCompare(String(b.id)));
         return { status: method === "POST" ? 201 : 200, body: { id, entity: saved, warnings: [] } };
       }

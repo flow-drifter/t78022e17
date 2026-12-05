@@ -98,7 +98,7 @@ describe("trust store helpers", () => {
 describe("the Trust stores page", () => {
   it("lists each store with what it trusts, first expiry and what uses it, under Network", async () => {
     mockApi([
-      ...stores([HOME, LAB]).routes,
+      ...stores([HOME, LAB, { id: "public", name: "Public only", pem: "", mozilla_roots: true, certificates: [] }]).routes,
       { method: "GET", path: "/upstreams", body: page([...fx["/upstreams"]!.items, LAN_DOT]) },
     ]);
     renderApp("/trust-stores");
@@ -110,6 +110,10 @@ describe("the Trust stores page", () => {
     const lab = within(table).getByRole("link", { name: "Lab CA" }).closest("tr")!;
     expect(within(lab).getByText("Mozilla's roots + 1 certificate")).toBeVisible();
     expect(within(lab).getByText("Unused")).toBeVisible();
+    // A store of Mozilla's roots alone has nothing of its own to expire, and nothing unread.
+    const only = within(table).getByRole("link", { name: "Public only" }).closest("tr")!;
+    expect(within(only).getByText("Mozilla's roots")).toBeVisible();
+    expect(within(only).getByText("None of its own")).toBeVisible();
     const nav = screen.getByRole("navigation");
     expect(within(nav).getByRole("link", { name: /Trust stores/ })).toHaveAttribute("href", "/trust-stores");
   });

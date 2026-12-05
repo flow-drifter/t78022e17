@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { useEntities } from "@/api/queries";
 import type { TrustStoreDef } from "@/api/types";
 import { formatTime, timeOrder } from "@/lib/format";
-import { PUBLIC_ROOTS, earliest, effectiveRoots, expiryOf } from "./certificates";
+import { PUBLIC_ROOTS, addsMozilla, earliest, effectiveRoots, expiryOf } from "./certificates";
 import { useTrustStoreUsers } from "./usage";
 
 function NewTrustStore() {
@@ -28,6 +28,8 @@ function NewTrustStore() {
 /** The first certificate to expire, with whether it has or soon will. */
 function EarliestExpiry({ store }: { store: TrustStoreDef }) {
   const first = earliest(store);
+  // A store of Mozilla's roots alone has no certificate of its own to expire (#73).
+  if (!first && (store.pem ?? "").trim() === "" && addsMozilla(store)) return <span className="text-muted-foreground">None of its own</span>;
   if (!first) return <span className="text-muted-foreground">Not read</span>;
   const state = expiryOf(first.not_after);
   return (

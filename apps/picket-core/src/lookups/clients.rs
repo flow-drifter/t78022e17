@@ -16,7 +16,8 @@
 //!   `resolver` (core.md §11). `timeout` bounds the whole exchange and the body is read up to
 //!   `max_body` bytes. Errors never carry a URL (a URL may hold a resolved secret).
 //! - **DNS servers** ([`CoreDns`]): one query to a server the provider names, by IP, never through
-//!   `resolver` (providers.md §5 `dns`): `udp` (answers up to 65,535 bytes, matched by the query's
+//!   `resolver` (providers.md §5 `dns`), connecting within `CONNECT_TIMEOUT` (running out of it is
+//!   a connect failure, not a timeout): `udp` (answers up to 65,535 bytes, matched by the query's
 //!   id from the server's own address), `tcp` and `dot` (one length-prefixed message; DoT over
 //!   rustls with the server's `tls_host` and trust store) or `doh` (POST
 //!   `application/dns-message` to `https://<tls_host>:<port><path>`, connected to the IP). The
@@ -42,6 +43,24 @@ const MAX_HEADERS: usize = 100;
 const MAX_DNS: usize = 65_535;
 /// DoH clients one provider keeps (one per server it names; README §2 Bounded).
 const MAX_DOH_CLIENTS: usize = 16;
+/// How long connecting to a TCP, DoT or DoH server (and its TLS handshake) may take before the
+/// server counts as unreachable (`DnsClientError::Connect`), not as a request that timed out: a
+/// server behind a firewall that drops packets is unreachable, not slow (#72: the DNSSEC audit
+/// waits for a reachable member instead of spending attempts on it).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Connects within [`CONNECT_TIMEOUT`]; running out of it is a connect failure.
+async fn connecting<T, E: std::fmt::Display>(
+    f: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, DnsClientError> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, f).await {
+        Ok(r) => r.map_err(|e| DnsClientError::Connect(e.to_string())),
+        Err(_) => Err(DnsClientError::Connect(format!(
+            "connecting timed out after {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ))),
+    }
+}
 
 /// The roots a DNS server's connection trusts: its trust store's certificates, alone or beside
 /// the Mozilla roots (and the test hook's extra roots) as the store says (#73), or the Mozilla
@@ -358,6 +377,8 @@ impl CoreDns {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .referer(false)
+            // A connect timeout is a connect error (`is_connect`): the server is unreachable.
+            .connect_timeout(CONNECT_TIMEOUT)
             // Connected by IP: the name is the TLS name only, never resolved (README §2 rule 9).
             .resolve(&host, SocketAddr::new(s.ip, s.port))
             .build()
@@ -407,9 +428,7 @@ impl CoreDns {
     }
 
     async fn tcp(s: &DnsServer, query: &[u8]) -> Result<Vec<u8>, DnsClientError> {
-        let stream = tokio::net::TcpStream::connect(SocketAddr::new(s.ip, s.port))
-            .await
-            .map_err(|e| DnsClientError::Connect(e.to_string()))?;
+        let stream = connecting(tokio::net::TcpStream::connect(SocketAddr::new(s.ip, s.port))).await?;
         exchange_framed(stream, query).await
     }
 
@@ -425,13 +444,14 @@ impl CoreDns {
         .map_err(|e| DnsClientError::Connect(e.to_string()))?;
         let name = rustls_pki_types::ServerName::try_from(host)
             .map_err(|_| DnsClientError::Connect("tls_host isn't a TLS name".into()))?;
-        let tcp = tokio::net::TcpStream::connect(SocketAddr::new(s.ip, s.port))
-            .await
-            .map_err(|e| DnsClientError::Connect(e.to_string()))?;
-        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
-            .connect(name, tcp)
-            .await
-            .map_err(|e| DnsClientError::Connect(e.to_string()))?;
+        let addr = SocketAddr::new(s.ip, s.port);
+        let stream = connecting(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await?;
+            tokio_rustls::TlsConnector::from(Arc::new(tls))
+                .connect(name, tcp)
+                .await
+        })
+        .await?;
         exchange_framed(stream, query).await
     }
 
@@ -566,6 +586,39 @@ pub fn factory(live: Arc<LiveOptions>) -> picket_lookup::ConnectionFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #72: a server that takes the connection and never finishes the TLS handshake (or a
+    /// firewall that drops the packets) is unreachable once `CONNECT_TIMEOUT` runs out, not a
+    /// request that timed out, whatever time the query has left.
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_that_never_ends_is_a_connect_failure() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let held = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((tcp, _)) = l.accept().await {
+                kept.push(tcp);
+            }
+        });
+        let client = CoreDns::new(&HttpOptions::default());
+        for transport in [UpstreamProtocol::Dot, UpstreamProtocol::Doh] {
+            let s = DnsServer {
+                transport,
+                ip: addr.ip(),
+                port: addr.port(),
+                tls_host: Some("dns.example".into()),
+                trust_store: None,
+                mozilla_roots: false,
+                path: Some("/dns-query".into()),
+            };
+            let r = client.query(&s, b"\x12\x34query", Duration::from_secs(10)).await;
+            assert!(
+                matches!(r, Err(DnsClientError::Connect(_))),
+                "{transport:?}: {r:?}"
+            );
+        }
+        held.abort();
+    }
 
     #[tokio::test]
     async fn framed_messages_roundtrip_and_refuse_short_reads() {

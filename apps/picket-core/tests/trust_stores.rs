@@ -279,6 +279,24 @@ async fn providers_trust_only_their_store() {
         eventually(|| async { count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await >= 1 }).await,
         "the download trusts the rotated store"
     );
+    // #73: turning the store's `mozilla_roots` on is a route change for the provider too (its
+    // pooled clients are rebuilt with the public roots beside the store).
+    let before = route_gen().await;
+    let (st, v) = send(&c, Method::PUT, "/trust-stores/elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": other_ca(), "mozilla_roots": true})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(route_gen().await > before, "the flag renews the provider's route");
+    let failed = count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await;
+    let checks = count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists'").await;
+    common::feeds::check_provider(&c, "lists").await;
+    assert!(
+        eventually(|| async { count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists'").await > checks }).await,
+        "another check ran"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await,
+        failed,
+        "another CA's store beside the public (here: extra) roots still trusts the server"
+    );
 
     // A lookup provider on core.
     let lookup = |store: &str| {

@@ -3962,7 +3962,8 @@ export interface components {
         DnssecQueueItem: {
             /**
              * Format: int64
-             * @description Failed requests so far (an item waiting for a reachable edge uses none).
+             * @description Failed requests so far (an item waiting for a reachable member of the audit's group uses
+             *     none).
              */
             attempts: number;
             clients: string[];
@@ -5146,10 +5147,10 @@ export interface components {
              */
             trigger?: components["schemas"]["Trigger"];
             /**
-             * @description The trust store whose certificates are the only roots for this provider's downloads, through
-             *     its proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own
-             *     certificate is checked against the proxy's trust store). Omit for the public roots
-             *     (Mozilla's list).
+             * @description The trust store this provider's downloads are checked against (its certificates, beside
+             *     Mozilla's roots unless the store turns those off), through its proxy's tunnel when it has
+             *     one (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the
+             *     proxy's trust store). Omit for the public roots (Mozilla's list).
              */
             trust_store?: string | null;
         };
@@ -6618,9 +6619,10 @@ export interface components {
              */
             scope?: components["schemas"]["LookupScope"];
             /**
-             * @description HTTP modules (`http_json`): the trust store whose certificates are the only roots for the
-             *     provider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's
-             *     list). Managed: it never inherits from a preset.
+             * @description HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked
+             *     against, on core and on edges (its certificates, beside Mozilla's roots unless the store
+             *     turns those off); omit for the public roots (Mozilla's list). Managed: it never inherits
+             *     from a preset.
              */
             trust_store?: string | null;
         };
@@ -7802,9 +7804,9 @@ export interface components {
             /** @description DNS identity on the HTTPS proxy certificate. Omit to verify the address IP. */
             tls_server_name?: string | null;
             /**
-             * @description HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own
-             *     certificate; never for a destination inside its tunnel. Omit for the public roots
-             *     (Mozilla's list).
+             * @description HTTPS proxies: the trust store that vouches for the proxy's own certificate (its
+             *     certificates, beside Mozilla's roots unless the store turns those off); never for a
+             *     destination inside its tunnel. Omit for the public roots (Mozilla's list).
              */
             trust_store?: string | null;
         };
@@ -10000,8 +10002,9 @@ export interface components {
              */
             tls_host?: string | null;
             /**
-             * @description DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's
-             *     certificate is checked against; null = the public roots (Mozilla's list).
+             * @description DoT and DoH: the id of the trust store this upstream's certificate is checked against (its
+             *     certificates, beside Mozilla's roots unless the store turns those off); null = the public
+             *     roots (Mozilla's list).
              * @default null
              */
             trust_store?: string | null;

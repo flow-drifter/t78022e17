@@ -192,14 +192,15 @@ impl Dnssec {
         self.cap.store(cap.max(1), Ordering::Relaxed);
     }
 
-    /// Forgets every cached chain answer and verdict, and takes only those of restore
-    /// generation `generation` from now on (a restore, on the writer right after its commit:
-    /// a validation that began before it caches nothing after it, core.md §2).
+    /// Forgets every cached chain answer and verdict, and every member failure the group client
+    /// noted, and takes only answers of restore generation `generation` from now on (a restore,
+    /// on the writer right after its commit: a validation that began before it caches nothing
+    /// after it, core.md §2).
     pub fn reset_to(&self, generation: u64) {
         self.cache.reset_to(generation);
         self.memo.reset_to(generation);
         self.parts.clear();
-        self.crosscheck.reset();
+        self.group.reset();
     }
 
     fn shared(&self, generation: u64) -> Option<Shared> {
@@ -862,6 +863,14 @@ async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>, generation: u
                     }
                     continue;
                 }
+                // The group the verdict's queries went to, from the members that answered them
+                // (an edit of `dnssec.group` while it ran never relabels it); the setting when
+                // none was asked (everything came from the logged wire or the memo).
+                let group = v
+                    .answered
+                    .first()
+                    .map(|a| a.group.clone())
+                    .or_else(|| group.clone());
                 let outcome = if v.stale || v.failed.is_some() {
                     Outcome::Indeterminate
                 } else {

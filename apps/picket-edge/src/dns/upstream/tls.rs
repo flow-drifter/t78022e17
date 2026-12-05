@@ -33,7 +33,9 @@ pub fn roots(trust_store: Option<&str>, mozilla_roots: bool) -> Result<RootCertS
                 store.add(c).context("trust_store certificate")?;
                 n += 1;
             }
-            if n == 0 && !mozilla_roots {
+            // None is fine only for a store that adds the Mozilla roots and holds nothing at
+            // all: text that reads as no certificate is refused, never quietly left out.
+            if n == 0 && !(mozilla_roots && pem.trim().is_empty()) {
                 return Err(anyhow!("trust_store holds no certificate"));
             }
         }
@@ -136,6 +138,10 @@ mod tests {
         assert!(
             roots(Some(""), false).is_err(),
             "an empty store alone trusts nothing"
+        );
+        assert!(
+            roots(Some("not a certificate"), true).is_err(),
+            "text with no certificate is refused, Mozilla's roots or not"
         );
     }
 }

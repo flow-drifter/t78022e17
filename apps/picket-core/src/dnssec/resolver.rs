@@ -6,14 +6,19 @@
 //! trust).
 //!
 //! The client is the one the cross-check shares ([`super::group::GroupClient`]): members are
-//! asked in the group's order, one that failed is passed over for 30 s. Within one query:
+//! asked in the group's order, and one that failed is passed over for 30 s. One query asks the
+//! members not passed over, in order, until one answers (all of them when every member is passed
+//! over, the group's order again):
 //!
-//! - a connect or TLS failure moves to the next member; when no member can be reached, the
+//! - a member that can't be reached (connecting or the TLS handshake failed or timed out) is
+//!   passed over as unreachable, and the next is asked; when no member could be reached, the
 //!   query is [`ResolveError::Unreachable`] and the item waits without using an attempt. While
-//!   every member is passed over, that is said at once, so a waiting queue doesn't knock on dead
+//!   every member is unreachable, that is said at once, so a waiting queue doesn't knock on dead
 //!   members for every item;
-//! - anything after connecting (a timeout, HTTP error, a bad answer, REFUSED) is a failed request
-//!   ([`ResolveError::Failed`]), retried with backoff, and the member is passed over;
+//! - a member that was reached and failed the request (a timeout, an HTTP error, a bad answer,
+//!   REFUSED) is passed over too, and the next is asked; when none answers and one of them was
+//!   reached, the query is a failed request ([`ResolveError::Failed`]), retried with backoff:
+//!   a member that refuses core never makes the audit wait for ever;
 //! - nothing falls back to another path: a group that is gone, too large or holds a plain member
 //!   has no member to ask (validation reports it), and its items wait.
 //!
@@ -27,6 +32,7 @@ use async_trait::async_trait;
 use hickory_net::proto::rr::{Name, RecordType};
 use picket_lookup::DnsClientError;
 
+use super::group::Failure;
 use super::validator::{Answered, ChainResolver, ResolveError, chain_query};
 use crate::config::shared::{CoreGroup, CoreMember};
 use crate::state::AppState;
@@ -73,7 +79,7 @@ impl ChainResolver for GroupResolver {
         let Some(group) = refs.dnssec.as_ref() else {
             return false;
         };
-        state.dnssec.group.client().is_some() && !state.dnssec.group.all_failed(group)
+        state.dnssec.group.client().is_some() && !state.dnssec.group.all_unreachable(group)
     }
 
     async fn query(&self, qname: &Name, qtype: RecordType) -> Result<Vec<u8>, ResolveError> {
@@ -106,43 +112,53 @@ impl ChainResolver for GroupResolver {
                 group.id
             )));
         }
-        if gc.all_failed(&group) {
+        if gc.all_unreachable(&group) {
             return Err(ResolveError::Unreachable(format!(
-                "no member of upstream group {:?} answered in the last {} s",
+                "no member of upstream group {:?} could be reached in the last {} s",
                 group.id,
                 super::group::SKIP_FAILED.as_secs()
             )));
         }
         let query = chain_query(qname, qtype).map_err(ResolveError::Failed)?;
-        let mut last_err = String::new();
-        for m in gc.order(&group, 0, |_| true) {
+        // The members not passed over; with every member passed over, all of them in order.
+        let fresh = gc.fresh(&group);
+        let ask = if fresh.is_empty() {
+            gc.order(&group, 0, |_| true)
+        } else {
+            fresh
+        };
+        let mut unreachable = String::new();
+        // The last error from a member that was reached.
+        let mut reached: Option<String> = None;
+        for m in ask {
             let at = format!("{} ({}:{})", m.upstream, m.server.ip, m.server.port);
             match client.query(&m.server, &query, REQUEST_TIMEOUT).await {
+                // REFUSED: a member that won't answer this core (an access list, say).
+                Ok(answer) if replies_to(&answer, &query) && answer[3] & 0x0f == 5 => {
+                    gc.failed(m, Failure::Request);
+                    reached = Some(format!("{at} refused the query"));
+                }
                 Ok(answer) if replies_to(&answer, &query) => {
-                    // REFUSED: a member that won't answer this core (an access list, say).
-                    if answer[3] & 0x0f == 5 {
-                        gc.failed(m);
-                        return Err(ResolveError::Failed(format!("{at} refused the query")));
-                    }
                     gc.answered(m);
                     return Ok((answer, Some(answered_by(&group, m))));
                 }
                 Ok(_) => {
-                    gc.failed(m);
-                    return Err(ResolveError::Failed(format!(
-                        "{at}: an answer that isn't the reply to the query"
-                    )));
+                    gc.failed(m, Failure::Request);
+                    reached = Some(format!("{at}: an answer that isn't the reply to the query"));
                 }
                 Err(DnsClientError::Connect(e)) => {
-                    gc.failed(m);
-                    last_err = format!("{at}: {e}");
+                    gc.failed(m, Failure::Unreachable);
+                    unreachable = format!("{at}: {e}");
                 }
                 Err(e) => {
-                    gc.failed(m);
-                    return Err(ResolveError::Failed(format!("{at}: {e}")));
+                    gc.failed(m, Failure::Request);
+                    reached = Some(format!("{at}: {e}"));
                 }
             }
         }
-        Err(ResolveError::Unreachable(last_err))
+        Err(match reached {
+            Some(why) => ResolveError::Failed(why),
+            None => ResolveError::Unreachable(unreachable),
+        })
     }
 }

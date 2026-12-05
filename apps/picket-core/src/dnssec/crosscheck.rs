@@ -61,6 +61,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::candidate::{ConfigParts, sinkhole_ip};
+use super::group::Failure;
 use super::queue::{Answered, Context as DnssecContext, Item as DnssecItem, RecRef};
 use super::validator::Limiter;
 use crate::alerts::{Changes, RaiseSpec, Severity};
@@ -157,19 +158,17 @@ impl Runtime {
     pub async fn notified(&self) {
         self.claims.wake.notified().await
     }
-
-    pub fn reset(&self) {}
 }
 
-/// Records how a member did in the shared client: a timeout, a transport error or REFUSED (a
-/// member that won't answer this core, an access list say) passes it over for 30 s; any other
-/// answer clears that.
+/// Records how a member did in the shared client: one that couldn't be reached, or a timeout, a
+/// transport error or REFUSED (a member that won't answer this core, an access list say), passes
+/// it over for 30 s; any other answer clears that.
 fn record(gc: &super::group::GroupClient, member: &CoreMember, asked: &Asked) {
     let refused = matches!(asked, Asked::NoAnswer(_, Some(a)) if a.rcode == "REFUSED");
-    if matches!(asked, Asked::Retry(_)) || refused {
-        gc.failed(member);
-    } else {
-        gc.answered(member);
+    match asked {
+        Asked::Retry(_, how) => gc.failed(member, *how),
+        _ if refused => gc.failed(member, Failure::Request),
+        _ => gc.answered(member),
     }
 }
 
@@ -466,8 +465,9 @@ pub enum Asked {
     Answer(ResolverAnswer),
     /// SERVFAIL, REFUSED, a filtering answer or an invalid one: no answer, never retried.
     NoAnswer(String, Option<ResolverAnswer>),
-    /// A timeout or transport error: retried.
-    Retry(String),
+    /// A member that couldn't be reached, a timeout or a transport error: retried. How it failed
+    /// teaches the shared client ([`super::group::Failure`]).
+    Retry(String, Failure),
 }
 
 /// True when `m` holds an RRset of `qtype` at `qname` or at the end of its CNAME chain.
@@ -513,7 +513,8 @@ pub async fn ask(client: &dyn DnsServerClient, s: &DnsServer, qname: &str, qtype
         Err(DnsClientError::TooLarge) => {
             return Asked::NoAnswer("an answer over the size limit".into(), None);
         }
-        Err(e) => return Asked::Retry(e.to_string()),
+        Err(e @ DnsClientError::Connect(_)) => return Asked::Retry(e.to_string(), Failure::Unreachable),
+        Err(e) => return Asked::Retry(e.to_string(), Failure::Request),
     };
     let sent = SentQuery {
         id,
@@ -572,7 +573,7 @@ pub fn judge(check: Check, asked: &Asked, block_page: &[IpAddr]) -> &'static str
                 }
             }
         },
-        Asked::NoAnswer(..) | Asked::Retry(_) => "no_answer",
+        Asked::NoAnswer(..) | Asked::Retry(..) => "no_answer",
     }
 }
 
@@ -857,7 +858,7 @@ async fn apply(
             // changes without a DNSSEC result).
             let mut changed = crate::web::events::DnssecQueuedEvent::default();
             for (it, asked, by) in &results {
-                if let Asked::Retry(_) = asked
+                if let Asked::Retry(..) = asked
                     && let Ok(attempt) = crate::queues::RetryBudget(MAX_ATTEMPTS).after_failure(it.attempts)
                 {
                     let next = crate::util::ts(&(now + jiff::SignedDuration::try_from(backoff(attempt)).unwrap_or_default()));
@@ -899,7 +900,7 @@ async fn apply(
                     params![it.qname, it.qtype],
                 )?;
                 changed.crosscheck_ended += 1;
-                if matches!(asked, Asked::Retry(_)) { counts.push(DropReason::Attempts.metric("crosscheck", now, 1.0)); }
+                if matches!(asked, Asked::Retry(..)) { counts.push(DropReason::Attempts.metric("crosscheck", now, 1.0)); }
                 let result = judge(it.check, asked, &block_page);
                 counts.push(count(it.check.as_str(), result));
                 if result == "disagree"
@@ -1153,7 +1154,11 @@ mod tests {
         let gc = GroupClient::default();
         let pick = |gc: &GroupClient| gc.pick(&group, 0, |_| true).map(|m| m.upstream.clone());
         assert_eq!(pick(&gc).as_deref(), Some("a"));
-        record(&gc, &group.members[0], &Asked::Retry("timeout".into()));
+        record(
+            &gc,
+            &group.members[0],
+            &Asked::Retry("timeout".into(), Failure::Request),
+        );
         assert_eq!(pick(&gc).as_deref(), Some("b"), "a is passed over");
         record(&gc, &group.members[0], &Asked::NoAnswer("SERVFAIL".into(), None));
         assert_eq!(pick(&gc).as_deref(), Some("a"), "an answer clears it");

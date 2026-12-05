@@ -558,13 +558,16 @@ pub const RETIRED: &[&str] = &[
 ];
 
 /// Settings whose default is more open than what an admin may have set: who may reach the web
-/// port, the lists and the metrics export, and the resolver core asks (system DNS). A stored row
-/// of one that can't be read must never fall back to its default: [`unreadable_fail_closed`].
+/// port, the lists and the metrics export, the resolver core asks (system DNS), and the group the
+/// DNSSEC audit sends every audited name to (#72: Cloudflare's by default, where an admin may have
+/// chosen a resolver of their own to keep those names). A stored row of one that can't be read
+/// must never fall back to its default: [`unreadable_fail_closed`].
 pub const FAIL_CLOSED: &[&str] = &[
     "web.allow_networks",
     "lists.allow_networks",
     "metrics.allow_networks",
     "resolver",
+    "dnssec.group",
 ];
 
 /// The [`FAIL_CLOSED`] settings whose stored row can't be read (not JSON, or not a value of its
@@ -597,7 +600,8 @@ pub fn unreadable_fail_closed(conn: &Connection) -> Result<Vec<String>> {
 mod fail_closed_tests {
     use super::*;
 
-    /// A stored access list or resolver that can't be read is reported, never its open default.
+    /// A stored access list, resolver or DNSSEC audit group that can't be read is reported, never
+    /// its open default.
     #[test]
     fn unreadable_access_lists_and_resolvers_are_reported() {
         let c = Connection::open_in_memory().unwrap();
@@ -606,12 +610,13 @@ mod fail_closed_tests {
         assert!(unreadable_fail_closed(&c).unwrap().is_empty());
         c.execute_batch(
             "INSERT INTO settings VALUES ('web.allow_networks', '{oops'), ('resolver', '42'),
-             ('lists.allow_networks', '[{\"network\": \"private\"}]'), ('dnssec.audit.enabled', 'nope')",
+             ('lists.allow_networks', '[{\"network\": \"private\"}]'), ('dnssec.audit.enabled', 'nope'),
+             ('dnssec.group', '42')",
         )
         .unwrap();
         assert_eq!(
             unreadable_fail_closed(&c).unwrap(),
-            ["resolver", "web.allow_networks"]
+            ["dnssec.group", "resolver", "web.allow_networks"]
         );
     }
 }

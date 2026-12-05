@@ -3593,7 +3593,7 @@
         "description": "One queued check.",
         "properties": {
           "attempts": {
-            "description": "Failed requests so far (an item waiting for a reachable edge uses none).",
+            "description": "Failed requests so far (an item waiting for a reachable member of the audit's group uses\nnone).",
             "format": "int64",
             "type": "integer"
           },
@@ -6032,7 +6032,7 @@
             }
           },
           "trust_store": {
-            "description": "The trust store whose certificates are the only roots for this provider's downloads, through\nits proxy's tunnel when it has one (SQS keeps the public roots; an HTTPS proxy's own\ncertificate is checked against the proxy's trust store). Omit for the public roots\n(Mozilla's list).",
+            "description": "The trust store this provider's downloads are checked against (its certificates, beside\nMozilla's roots unless the store turns those off), through its proxy's tunnel when it has\none (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the\nproxy's trust store). Omit for the public roots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -9368,7 +9368,7 @@
             }
           },
           "trust_store": {
-            "description": "HTTP modules (`http_json`): the trust store whose certificates are the only roots for the\nprovider's HTTPS requests, on core and on edges; omit for the public roots (Mozilla's\nlist). Managed: it never inherits from a preset.",
+            "description": "HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked\nagainst, on core and on edges (its certificates, beside Mozilla's roots unless the store\nturns those off); omit for the public roots (Mozilla's list). Managed: it never inherits\nfrom a preset.",
             "type": [
               "string",
               "null"
@@ -13703,7 +13703,7 @@
             ]
           },
           "trust_store": {
-            "description": "HTTPS proxies: the trust store whose certificates alone vouch for the proxy's own\ncertificate; never for a destination inside its tunnel. Omit for the public roots\n(Mozilla's list).",
+            "description": "HTTPS proxies: the trust store that vouches for the proxy's own certificate (its\ncertificates, beside Mozilla's roots unless the store turns those off); never for a\ndestination inside its tunnel. Omit for the public roots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -19314,7 +19314,7 @@
           },
           "trust_store": {
             "default": null,
-            "description": "DoT and DoH: the id of the trust store whose certificates are the only roots this upstream's\ncertificate is checked against; null = the public roots (Mozilla's list).",
+            "description": "DoT and DoH: the id of the trust store this upstream's certificate is checked against (its\ncertificates, beside Mozilla's roots unless the store turns those off); null = the public\nroots (Mozilla's list).",
             "type": [
               "string",
               "null"
