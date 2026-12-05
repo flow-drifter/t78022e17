@@ -1560,6 +1560,19 @@ fn check_head_with(
     unique("edge", &cfg.edges, |e| e.id.clone(), &mut m.edges)?;
     unique("listener", &cfg.listeners, |e| e.id.clone(), &mut m.listeners)?;
     unique("profile", &cfg.profiles, |e| e.id.clone(), &mut m.profiles)?;
+    // A system profile this release no longer has (`dnssec-validator`, #72: the DNSSEC audit
+    // resolves from core through `dnssec.group`) is refused like a retired setting, never
+    // restored as an ordinary profile.
+    if let Some(p) = m
+        .profiles
+        .values()
+        .find(|p| p.system && !super::system::is_system(EntityKind::Profile, &p.id))
+    {
+        return Err(Refused::Invalid(format!(
+            "the export holds system profile {:?}, which this release removed: remove it from the export",
+            p.id
+        )));
+    }
     unique("proxy", &cfg.proxies, |e| e.id.clone(), &mut m.proxies)?;
     unique(
         "trust store",

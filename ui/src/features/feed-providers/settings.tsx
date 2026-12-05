@@ -250,7 +250,7 @@ export function ProviderBasics({ api }: { api: ProviderForm }) {
             {...control}
             value={api.v.trust_store}
             onChange={(id) => api.set("trust_store", id)}
-            purpose="The certificate authorities this provider's downloads trust, in place of the public ones. SQS requests keep the public ones."
+            purpose="The certificate authorities this provider's downloads trust: beside the public ones, or in their place, as the trust store says. SQS requests keep the public ones."
           />
         )}
       </Field>

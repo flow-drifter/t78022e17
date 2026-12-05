@@ -18,7 +18,7 @@
 //! the release offer and the requests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use picket_api::EdgeConfig;
 use picket_api::edge_config::{
@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::model::{EdgeDef, Model};
 use crate::config::sources::Read;
-use crate::config::system::DNSSEC_PROFILE;
 
 /// The release core offers (core.md §5): its own version, one tarball per architecture.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +92,6 @@ pub struct EdgeState {
     /// What each secret's source says now, by name (values decrypted by the caller). Render
     /// reads only the revisions; the publisher seals the values.
     pub secrets: BTreeMap<String, Read>,
-    /// Core's own addresses: the default `dnssec.source_ips`.
-    pub core_ips: Vec<IpAddr>,
     /// The LAN CA's current root: edges replace managed certificates another root issued
     /// (`EdgeConfig.lanca_root`; core.md §11, edge.md §5).
     pub lanca_root: Option<String>,
@@ -356,13 +353,8 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     let mut sync: BTreeSet<String> = BTreeSet::new();
     for (id, p) in &model.profiles {
         let mut ep = p.edge.clone();
-        ep.admitted_sources = if id == DNSSEC_PROFILE {
-            // core.md §8: only core's (source) addresses may name it.
-            dnssec_sources(model, state)
-        } else {
-            // The networks' ranges and MACs and the client entries' names (decision record 0220).
-            crate::config::networks::admitted_sources(model, p)
-        };
+        // The networks' ranges and MACs and the client entries' names (decision record 0220).
+        ep.admitted_sources = crate::config::networks::admitted_sources(model, p);
         zones.extend(ep.forward_zones.iter().cloned());
         bundles.extend(ep.allow.iter().cloned());
         bundles.extend(ep.block.iter().cloned());
@@ -407,6 +399,9 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             );
             for u in &def.upstreams {
                 if let Some(ud) = model.upstreams.get(u) {
+                    // The trust store as its certificates and whether Mozilla's roots go beside
+                    // them (#73): an edge restarts without core.
+                    let trust = crate::config::trust::roots_of(model, ud.trust_store.as_deref());
                     // `operator` goes too: the edge logs who answered (core.md §8).
                     cfg.upstreams.insert(
                         u.clone(),
@@ -416,7 +411,8 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                             port: ud.port,
                             tls_host: ud.tls_host.clone(),
                             path: ud.path.clone(),
-                            trust_store: crate::config::trust::pem_of(model, ud.trust_store.as_deref()),
+                            trust_store: trust.pem,
+                            mozilla_roots: trust.mozilla_roots,
                             operator: ud
                                 .operator
                                 .as_deref()
@@ -443,6 +439,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             }
             bundles.extend(lp.settings.scope.include_bundles.iter().cloned());
             bundles.extend(lp.settings.scope.exclude_bundles.iter().cloned());
+            let trust = crate::config::trust::roots_of(model, lp.trust_store.as_deref());
             cfg.lookup_providers.insert(
                 pid.clone(),
                 LookupProviderConfig {
@@ -454,9 +451,10 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     config: crate::config::shared::runtime_lookup_config(model, lp)
                         .unwrap_or_else(|_| lp.config.clone()),
                     cache_generation: lp.cache_generation.clone(),
-                    // The provider's trust store as its certificates: an edge restarts without
-                    // core, and a rotation is a new config.
-                    trust_store: crate::config::trust::pem_of(model, lp.trust_store.as_deref()),
+                    // The provider's trust store as its certificates and flag (#73): an edge
+                    // restarts without core, and a rotation is a new config.
+                    trust_store: trust.pem,
+                    mozilla_roots: trust.mozilla_roots,
                     settings: lp.settings.clone(),
                 },
             );
@@ -655,24 +653,6 @@ fn finish(
         unavailable_secrets,
         retire,
     })
-}
-
-/// `dnssec.source_ips`, or core's own addresses as host routes (README §3).
-fn dnssec_sources(model: &Model, state: &EdgeState) -> Vec<String> {
-    match &model.settings.dnssec.source_ips {
-        Some(list) => list.clone(),
-        None => {
-            let mut v: Vec<String> = state
-                .core_ips
-                .iter()
-                .filter(|ip| !ip.is_loopback() && !picket_api::is_unspecified(**ip))
-                .map(|ip| ipnet::IpNet::from(crate::net::canonical_ip(*ip)).to_string())
-                .collect();
-            v.sort();
-            v.dedup();
-            v
-        }
-    }
 }
 
 /// How the release an edge runs relates to the one core offers it.
@@ -928,8 +908,6 @@ mod tests {
         };
         kids.edge.block = vec!["block-common".into(), "adult".into()];
         m.profiles.insert("kids".into(), kids);
-        m.profiles
-            .insert(system::DNSSEC_PROFILE.into(), system::dnssec_profile());
         m.settings.default_profile = Some("kids".into());
         m.clients.push(ClientDef {
             name: "office-pc".into(),
@@ -1038,7 +1016,6 @@ mod tests {
         s.secrets.insert("am_rt".into(), value("token-value", "r-am"));
         s.secrets
             .insert("async_key".into(), value("must-not-leak", "r-async"));
-        s.core_ips = vec!["192.168.1.20".parse().unwrap(), "127.0.0.1".parse().unwrap()];
         s.release = Some(ReleaseInput {
             version: "1.4.0".into(),
             tarballs: [("aarch64".to_string(), "ab".repeat(32))].into(),
@@ -1125,6 +1102,7 @@ mod tests {
             id: "lan-ca".into(),
             name: "LAN CA".into(),
             pem: pem.into(),
+            mozilla_roots: false,
             certificates: vec![],
         };
         m.trust_stores.insert("lan-ca".into(), store("PEM-1"));
@@ -1149,6 +1127,23 @@ mod tests {
             Some("PEM-2")
         );
         assert_ne!(r.config_id, before, "a rotation is a new config");
+        assert!(!r.config.upstreams[&member].mozilla_roots);
+        // #73: the flag goes beside the PEM, never the Mozilla bundle; turning it on is a new
+        // config; a store that adds Mozilla's roots and holds no certificate is the public roots.
+        let before = r.config_id.clone();
+        m.trust_stores.get_mut("lan-ca").unwrap().mozilla_roots = true;
+        let r = render(&m, "e-01", &s).unwrap();
+        let up = &r.config.upstreams[&member];
+        assert_eq!(
+            (up.trust_store.as_deref(), up.mozilla_roots),
+            (Some("PEM-2"), true)
+        );
+        assert!(r.config.lookup_providers["am-rt"].mozilla_roots);
+        assert_ne!(r.config_id, before);
+        m.trust_stores.get_mut("lan-ca").unwrap().pem = String::new();
+        let r = render(&m, "e-01", &s).unwrap();
+        let up = &r.config.upstreams[&member];
+        assert_eq!((up.trust_store.as_deref(), up.mozilla_roots), (None, false));
         // A provider without a store sends none: the edge keeps the public roots.
         m.lookup_providers.get_mut("am-rt").unwrap().trust_store = None;
         let r = render(&m, "e-01", &s).unwrap();
@@ -1234,7 +1229,10 @@ mod tests {
             vec!["lan-dns", "lan-doh"]
         );
         // ips filled from a specific bind only.
-        assert_eq!(c.listeners[1].ips, vec!["192.168.1.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            c.listeners[1].ips,
+            vec!["192.168.1.1".parse::<std::net::IpAddr>().unwrap()]
+        );
         assert!(c.listeners[0].ips.is_empty());
         assert_eq!(
             c.clients.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
@@ -1260,11 +1258,8 @@ mod tests {
             BTreeMap::from([("am_rt".to_string(), "r-am".to_string())])
         );
         assert_eq!(r.manifest.verdict_sets.keys().collect::<Vec<_>>(), vec!["am-rt"]);
-        // dnssec-validator admits core's (non-loopback) addresses.
-        assert_eq!(
-            c.profiles[system::DNSSEC_PROFILE].admitted_sources,
-            vec!["192.168.1.20/32"]
-        );
+        // #72: no profile for core's own DNSSEC queries; they don't go through an edge.
+        assert!(!c.profiles.contains_key("dnssec-validator"));
         // UniFi edges default to a 16 MiB overlay budget.
         assert_eq!(c.memory.overlay_budget_mib, 16);
         assert_eq!(c.logging.retention_h, 72);
@@ -1294,30 +1289,15 @@ mod tests {
         assert!(render(&model(), "nope", &s2).is_err());
     }
 
-    #[test]
-    fn dnssec_sources_setting() {
-        let mut m = model();
-        m.settings.dnssec.source_ips = Some(vec!["10.9.9.9/32".into()]);
-        let r = render(&m, "e-01", &state()).unwrap();
-        assert_eq!(
-            r.config.profiles[system::DNSSEC_PROFILE].admitted_sources,
-            vec!["10.9.9.9/32"]
-        );
-    }
-
     /// #186 (decision record 0042): the checks of a profile whose `query_log` keeps no record of some
-    /// queries are derived from what it enables, existing providers only; none for `query_log: all`
-    /// or the validator profile (whose unset `traffic_alerts.lookup_providers` names every security
-    /// provider); a profile without any is left out (an unchanged config keeps its id).
+    /// queries are derived from what it enables, existing providers only; none for `query_log: all`;
+    /// a profile without any is left out (an unchanged config keeps its id).
     #[test]
     fn checks_are_derived_from_what_each_profile_enables() {
         use picket_api::edge_config::{ProfileChecks, QueryLog};
         let s = state();
         let base = render(&model(), "e-01", &s).unwrap();
-        assert!(
-            base.config.checks.is_empty(),
-            "every profile logs fully; the validator has none"
-        );
+        assert!(base.config.checks.is_empty(), "every profile logs fully");
         assert!(
             !String::from_utf8(base.config_bytes.clone())
                 .unwrap()
@@ -1342,7 +1322,6 @@ mod tests {
              retries"
         );
         assert!(!c.contains_key("kids"), "no attachment, alerting on none");
-        assert!(!c.contains_key(system::DNSSEC_PROFILE));
         // Alerting on a provider that is gone counts for nothing; on one that exists, answers.
         m.profiles
             .get_mut("kids")

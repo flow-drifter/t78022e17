@@ -23,6 +23,11 @@
 //!   group's order. Its independence is checked against the upstreams that forward queries
 //!   ([`forwarding_upstreams`]), not against every upstream defined, so a checker kept in the
 //!   shared registry doesn't conflict with itself.
+//! - **The DNSSEC audit** ([`dnssec`], #72): `dnssec.group`'s members, all DoT or DoH, asked in
+//!   the group's order for chain and fallback queries. No independence rule: those queries carry
+//!   DO=1 and CD=1 and core validates against the root trust anchor, so who returns the data
+//!   can't change a verdict. The cross-check and the audit share one client
+//!   (`dnssec::group`).
 //!
 //! An upstream's trust store is resolved here too: consumers receive its certificates, not the
 //! reference, so an edit of the store's certificates is an edit of the upstream for each of them.
@@ -66,13 +71,14 @@ fn complete_members<'a>(m: &'a Model, group: &str) -> Option<Vec<&'a UpstreamDef
 }
 
 /// An encrypted upstream as one of core's resolver's members, its trust store resolved to its
-/// certificates (`config::trust::pem_of`); `None` for a plain one.
+/// certificates and flag (`config::trust::roots_of`); `None` for a plain one.
 pub fn resolver_upstream(m: &Model, u: &UpstreamDef) -> Option<ResolverUpstream> {
     let protocol = match u.protocol {
         UpstreamProtocol::Dot => EncryptedProtocol::Dot,
         UpstreamProtocol::Doh => EncryptedProtocol::Doh,
         UpstreamProtocol::Udp | UpstreamProtocol::Tcp => return None,
     };
+    let trust = super::trust::roots_of(m, u.trust_store.as_deref());
     Some(ResolverUpstream {
         protocol,
         ip: u.ip,
@@ -82,7 +88,8 @@ pub fn resolver_upstream(m: &Model, u: &UpstreamDef) -> Option<ResolverUpstream>
             EncryptedProtocol::Doh => Some(u.path.clone().unwrap_or_else(|| DEFAULT_DOH_PATH.into())),
             EncryptedProtocol::Dot => None,
         },
-        trust_store: super::trust::pem_of(m, u.trust_store.as_deref()),
+        trust_store: trust.pem,
+        mozilla_roots: trust.mozilla_roots,
     })
 }
 
@@ -116,28 +123,30 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     })
 }
 
-/// An upstream as a server the cross-check or a `dns` provider asks, its trust store resolved to
-/// its certificates.
+/// An upstream as a server the cross-check, the DNSSEC audit or a `dns` provider asks, its trust
+/// store resolved to its certificates and flag.
 pub fn dns_server(m: &Model, u: &UpstreamDef) -> DnsServer {
     let encrypted = u.protocol.is_encrypted();
+    let trust = if encrypted {
+        super::trust::roots_of(m, u.trust_store.as_deref())
+    } else {
+        super::trust::Roots::default()
+    };
     DnsServer {
         transport: u.protocol,
         ip: u.ip,
         port: u.port,
         tls_host: if encrypted { u.tls_host.clone() } else { None },
-        trust_store: if encrypted {
-            super::trust::pem_of(m, u.trust_store.as_deref())
-        } else {
-            None
-        },
+        trust_store: trust.pem,
+        mozilla_roots: trust.mozilla_roots,
         path: (u.protocol == UpstreamProtocol::Doh)
             .then(|| u.path.clone().unwrap_or_else(|| DEFAULT_DOH_PATH.into())),
     }
 }
 
-/// One member of the cross-check's group.
+/// One member of a group core asks itself (the cross-check's, the DNSSEC audit's).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CrosscheckMember {
+pub struct CoreMember {
     /// The upstream's id.
     pub upstream: String,
     pub operator: String,
@@ -145,22 +154,30 @@ pub struct CrosscheckMember {
     pub identity: Identity,
 }
 
-/// The cross-check's group as it runs.
+impl CoreMember {
+    /// The route its queries take: `direct` until groups carry a route (#66).
+    pub fn route(&self) -> &'static str {
+        "direct"
+    }
+}
+
+/// A group core asks itself, as it runs (module docs: the cross-check, the DNSSEC audit).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CrosscheckGroup {
+pub struct CoreGroup {
     pub id: String,
     /// In the group's order; empty when the group is gone, too large or holds a plain member
     /// (nothing is asked then).
-    pub members: Vec<CrosscheckMember>,
+    pub members: Vec<CoreMember>,
 }
 
-/// The cross-check's group (module docs): `None` when none is set.
-pub fn crosscheck(m: &Model) -> Option<CrosscheckGroup> {
-    let id = m.settings.crosscheck.group.clone()?;
-    let members: Option<Vec<CrosscheckMember>> = complete_members(m, &id).and_then(|ms| {
+/// Group `id` as core asks it (module docs): every member DoT or DoH, at most
+/// [`MAX_CORE_GROUP_MEMBERS`]; otherwise no member at all, so nothing is asked and nothing falls
+/// back to another path.
+pub fn core_group(m: &Model, id: &str) -> CoreGroup {
+    let members: Option<Vec<CoreMember>> = complete_members(m, id).and_then(|ms| {
         ms.into_iter()
             .map(|u| {
-                u.protocol.is_encrypted().then(|| CrosscheckMember {
+                u.protocol.is_encrypted().then(|| CoreMember {
                     upstream: u.id.clone(),
                     operator: u.operator.clone().unwrap_or_default(),
                     server: dns_server(m, u),
@@ -172,7 +189,21 @@ pub fn crosscheck(m: &Model) -> Option<CrosscheckGroup> {
     let members = members
         .filter(|ms| ms.len() <= MAX_CORE_GROUP_MEMBERS)
         .unwrap_or_default();
-    Some(CrosscheckGroup { id, members })
+    CoreGroup {
+        id: id.to_string(),
+        members,
+    }
+}
+
+/// The cross-check's group (module docs): `None` when none is set.
+pub fn crosscheck(m: &Model) -> Option<CoreGroup> {
+    let id = m.settings.crosscheck.group.as_deref()?;
+    Some(core_group(m, id))
+}
+
+/// The DNSSEC audit's group (`dnssec.group`, #72): chain and fallback queries go to its members.
+pub fn dnssec(m: &Model) -> CoreGroup {
+    core_group(m, &m.settings.dnssec.group)
 }
 
 /// The upstreams that forward queries, each with the groups it forwards for: the members of
@@ -248,6 +279,9 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
             }
             if let Some(t) = s.trust_store {
                 v["trust_store"] = json!(t);
+            }
+            if s.mozilla_roots {
+                v["mozilla_roots"] = json!(true);
             }
             v
         })
@@ -332,7 +366,10 @@ impl Identity {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refs {
     pub core_resolver: Option<ResolverGroup>,
-    pub crosscheck: Option<CrosscheckGroup>,
+    pub crosscheck: Option<CoreGroup>,
+    /// The DNSSEC audit's group (`dnssec.group`, #72). `None` until the references are read
+    /// (`Refs::default()`): nothing is asked then.
+    pub dnssec: Option<CoreGroup>,
     /// Every group's members, as the cross-check tells a record's group apart from its own
     /// members at query time (a record forwarded before an edit still names its old group).
     pub groups: BTreeMap<String, Vec<Identity>>,
@@ -353,6 +390,7 @@ pub fn refs(m: &Model) -> Refs {
     Refs {
         core_resolver: core_resolver(m),
         crosscheck: crosscheck(m),
+        dnssec: Some(dnssec(m)),
         allow: super::networks::allow_lists(m),
         loaded: true,
         upstreams: m

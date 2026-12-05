@@ -1,5 +1,6 @@
-// Named trust stores (#11, decision record 0220): PEM certificates that are the only roots for
-// whatever names the store. No store means the public certificate authorities (Mozilla's list).
+// Named trust stores (#11, decision record 0220): PEM certificates trusted by whatever names the
+// store, beside Mozilla's list unless the store turns that off (#73). No store means the public
+// certificate authorities (Mozilla's list) alone.
 import type { Consumer } from "@/components/patterns/impact";
 import type { FeedProviderDef, LookupProviderDef, ProxyDef, TrustStoreDef, UpstreamDef } from "@/api/types";
 import { parseTime } from "@/lib/format";
@@ -36,6 +37,18 @@ export function expiryOf(notAfter: string, now = Date.now()): "expired" | "soon"
 export function certificateCount(n: number): string {
   return n === 1 ? "1 certificate" : `${n} certificates`;
 }
+
+/** Whether a store trusts Mozilla's roots beside its certificates (#73): on unless set off. */
+export const addsMozilla = (store: Pick<TrustStoreDef, "mozilla_roots">): boolean => store.mozilla_roots !== false;
+
+/** What a store with `n` certificates trusts, in words (#73): "Mozilla's roots + 2 certificates", "1 certificate only". */
+export function rootsWords(mozillaRoots: boolean, n: number): string {
+  if (!mozillaRoots) return n === 0 ? "nothing" : `${certificateCount(n)} only`;
+  return n === 0 ? "Mozilla's roots" : `Mozilla's roots + ${certificateCount(n)}`;
+}
+
+/** What a saved store trusts, in words, from the certificates core read. */
+export const effectiveRoots = (store: Pick<TrustStoreDef, "mozilla_roots" | "certificates">): string => rootsWords(addsMozilla(store), store.certificates?.length ?? 0);
 
 /**
  * The upstreams and providers that trust a store: core refuses to delete it while any does
@@ -75,10 +88,11 @@ function readPemLine(line: string, open: boolean): { open: boolean; problem?: st
 /**
  * The form's own first look at pasted PEM: core reads every section and refuses anything but
  * certificate blocks (a private key above all), so the form says the same before sending it.
- * Core's check of each certificate is the one that counts.
+ * None is fine while the store trusts Mozilla's roots too (#73). Core's check of each certificate
+ * is the one that counts.
  */
-export function pemProblem(pem: string): string | null {
-  if (pem.trim() === "") return "Paste one or more certificates, each from -----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----.";
+export function pemProblem(pem: string, mozillaRoots: boolean): string | null {
+  if (pem.trim() === "") return mozillaRoots ? null : "Paste one or more certificates, each from -----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----, or trust Mozilla's roots too.";
   if (new TextEncoder().encode(pem).length > MAX_PEM_BYTES) return "A trust store holds at most 64 KiB of certificates.";
   let open = false;
   let blocks = 0;

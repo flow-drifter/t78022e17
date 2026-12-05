@@ -26,6 +26,31 @@ over it); `features/feed-providers/pages.test.tsx` › a provider's live default
 Remove preset keeping the preset's source, the trigger as one value);
 `features/feeds/pages.test.tsx` › a feed's live defaults (gate origins, Reset, a sparse save).
 
+## DNSSEC audits from core, and trust stores that add to Mozilla's roots — #72, #73
+
+The `dnssec-validator` system profile, `dnssec.listener` and `dnssec.source_ips` are gone: the
+audit asks `dnssec.group`, an encrypted upstream group, from core. A trust store trusts Mozilla's
+roots beside its certificates unless `mozilla_roots` is off, and pages say what it trusts.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/profiles/model.test.ts` › says what Picket holds fixed on the DNSSEC validator, over any derived provenance | Deleted: no profile has fields Picket holds fixed |
+| `features/profiles/model.test.ts` › checks the lifetimes of the DNSSEC validator's profile too | Deleted: the lifetimes of every profile are checked by › checks every limit of a field the form shows |
+| `features/profiles/protection.test.tsx` › shows the DNSSEC validator's profile as filtering nothing by design | Deleted: no profile is unfiltered by design |
+| `features/profiles/settings.test.tsx` › shows what Picket holds fixed on the DNSSEC validator's profile read-only | Deleted, as above |
+| `features/profiles/settings.test.tsx` › checks the DNSSEC validator's lifetimes before sending | Now on an ordinary profile (`kids`): › checks the lifetimes before sending |
+| `features/profiles/profiles.test.tsx` › lists each profile with who gets it, what it blocks with and what is on trial | No longer checks the validator's row ("Nothing, by design") |
+| `features/upstreams/upstreams.test.tsx` › a listener is needed by the DNSSEC audit that names it and by a redirect only it serves | Only the redirect: › a listener is needed by a redirect only it serves |
+| `features/upstreams/upstreams.test.tsx` › lists core's resolver, the cross-check and the dns lookup providers that name it | Also the DNSSEC audit, with the users joined as a list ("A, B and C") |
+| `features/trust-stores/trust-stores.test.tsx` › lists each store with its certificates, first expiry and what uses it | Checks what each store trusts ("2 certificates only", "Mozilla's roots + 1 certificate") |
+| `features/trust-stores/trust-stores.test.tsx` › creates a store from pasted certificates | A new store sends `mozilla_roots: true`, and says what it trusts |
+| `features/trust-stores/trust-stores.test.tsx` › on an upstream: the public authorities by default, a saved store, or one made in place | The picker says what the chosen store trusts |
+
+Added: in `features/settings/settings.test.tsx` › Audits names the DNSSEC audit's upstream group;
+in `features/trust-stores/trust-stores.test.tsx` › makes a store of its certificates only, or of
+Mozilla's roots alone, and the helpers' `effectiveRoots` and `pemProblem` with the flag; the group
+users test's audit that is off.
+
 ## Sonar major code smells in the UI
 
 The network picker's three sections (Built-in networks, Your networks, Clients) are named lists

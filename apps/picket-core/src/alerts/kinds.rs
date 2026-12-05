@@ -938,9 +938,9 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Listener certificate not from the current LAN CA root",
-        "An online edge's managed listener serves a certificate from another root, or none, after a rotation: core can't \
-         reach it, and devices trusting the current root reject it. Often core's clock isn't synchronised (certificate \
-         requests are refused until it is).",
+        "An online edge's managed listener serves a certificate from another root, or none, after a rotation: devices \
+         trusting the current root reject it. Often core's clock isn't synchronised (certificate requests are refused \
+         until it is).",
         Waits(delayed::LANCA_LISTENER_OTHER_ROOT),
         Condition(
             None,

@@ -154,6 +154,9 @@ function validate(v: GroupValues, isNew: boolean, all: UpstreamDef[] | undefined
  * stays on the row's button; after a removal it goes to the next row's Remove, else the previous
  * one's, else the control that adds an upstream (`useListFocus`). What changed is announced once.
  */
+/** "A", "A and B", "A, B and C". */
+const andList = (items: string[]) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
+
 export function Members({ value, onChange, all, strategy, control, kindOf, own }: { value: string[]; onChange: (v: string[]) => void; all: UpstreamDef[]; strategy: Strategy; control: { id: string; "aria-describedby"?: string }; /** The group's kind with the preset's members. */ kindOf?: ReturnType<typeof groupTransport>; /** They come after a preset's members. */ own?: boolean }) {
   const by = new Map(all.map((u) => [u.id ?? "", u]));
   const kind = kindOf ?? groupTransport(value, all);
@@ -329,15 +332,17 @@ function useNamers(): { namers: GroupNamers; queries: { data: unknown; error: un
 }
 
 /**
- * Why a consumer that is not a profile would refuse the group's upstreams (#11): core's resolver
- * and the cross-check take 1 to 8 DNS over TLS or DNS over HTTPS upstreams, a `dns` lookup
- * provider 1 to 8 of one kind. Core refuses the group's save while any of them would.
+ * Why a consumer that is not a profile would refuse the group's upstreams (#11, #72): core's
+ * resolver, the cross-check and the DNSSEC audit take 1 to 8 DNS over TLS or DNS over HTTPS
+ * upstreams, a `dns` lookup provider 1 to 8 of one kind. Core refuses the group's save while any
+ * of them would.
  */
 export function consumerRefusals(id: string, ids: string[], upstreams: UpstreamDef[], settings: Settings | undefined, providers: LookupProviderDef[] | undefined): string[] {
   const out: string[] = [];
   const core = encryptedGroupProblem(ids, upstreams);
   if (core && resolverGroupOf(settings) === id) out.push(`core's resolver uses this group, and ${core}`);
   if (core && settings?.crosscheck?.group === id) out.push(`the cross-check uses this group, and ${core}`);
+  if (core && settings?.dnssec?.group === id) out.push(`the DNSSEC audit uses this group, and ${core}`);
   const lookup = lookupGroupProblem(ids, upstreams);
   const asking = (providers ?? []).filter((p) => lookupGroupOf(p) === id);
   if (lookup && asking.length > 0) out.push(`${asking.length === 1 ? "the lookup provider" : "the lookup providers"} ${asking.map((p) => p.name || p.id).join(", ")} ${asking.length === 1 ? "sends its" : "send their"} verdict queries to this group, and ${lookup}`);
@@ -347,9 +352,9 @@ export function consumerRefusals(id: string, ids: string[], upstreams: UpstreamD
 function Impact({ saved, namers, namersKnown }: { saved: UpstreamGroupDef | undefined; namers: GroupNamers; /** The settings and the lookup providers are read. */ namersKnown: boolean }) {
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
-  if (!saved) return <ImpactNote title="What uses this group" lines={["A new group resolves nothing until a profile, a forward zone, core's resolver, the cross-check or a lookup provider chooses it."]} />;
+  if (!saved) return <ImpactNote title="What uses this group" lines={["A new group resolves nothing until a profile, a forward zone, core's resolver, the cross-check, the DNSSEC audit or a lookup provider chooses it."]} />;
   // Never "nothing uses it" while a part of what could is unread.
-  if (!profiles.data || !zones.data || !namersKnown) return <ImpactNote title="What uses this group" lines={[]} unknown="What uses this group (profiles, forward zones, core's resolver, the cross-check, lookup providers) is not known yet." />;
+  if (!profiles.data || !zones.data || !namersKnown) return <ImpactNote title="What uses this group" lines={[]} unknown="What uses this group (profiles, forward zones, core's resolver, the cross-check, the DNSSEC audit, lookup providers) is not known yet." />;
   const users = groupUsers(saved.id ?? "", profiles.data, zones.data, namers);
   const p = users.filter((c) => c.kind === "Profile");
   const z = users.filter((c) => c.kind === "Forward zone");
@@ -363,7 +368,7 @@ function Impact({ saved, namers, namersKnown }: { saved: UpstreamGroupDef | unde
         p.length > 0 && `Devices on ${p.length === 1 ? "the profile" : `${p.length} profiles:`} ${p.map((c) => c.label).join(", ")} get their answers through it.`,
         z.length > 0 && `${countLead(z.length, "The forward zone", "forward zones:")} ${z.map((c) => c.label).join(", ")} ${z.length === 1 ? "sends its" : "send their"} names to it.`,
         (p.length > 0 || z.length > 0) && "Edges use the change once they apply it; an offline edge follows when it reconnects. Answers cached from this group are fetched again when its upstreams change.",
-        settings.length > 0 && `${settings.map((c) => c.label).join(" and ")} ${settings.length === 1 ? "uses" : "use"} the changed upstreams from the save on, on core.`,
+        settings.length > 0 && `${andList(settings.map((c) => c.label))} ${settings.length === 1 ? "uses" : "use"} the changed upstreams from the save on, on core.`,
         lookups.length > 0 && `${countLead(lookups.length, "The lookup provider", "lookup providers:")} ${lookups.map((c) => c.label).join(", ")} ${lookups.length === 1 ? "asks" : "ask"} the changed upstreams once core and the edges have the change, as after a save of the provider (its self-test runs on core; cached verdicts are kept).`,
       ]}
     />

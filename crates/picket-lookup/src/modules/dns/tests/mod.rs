@@ -704,6 +704,7 @@ async fn per_server_timeout_fits_a_short_async_timeout() {
                 generation: "3f9a0c17d2e84b65".into(),
                 settings,
                 trust_store: None,
+                mozilla_roots: false,
             },
             &Default::default(),
             ClientOptions::new(Role::Core, Arc::new(crate::Registry::builtin()), factory),
@@ -1081,6 +1082,7 @@ async fn config_errors_never_show_part_of_a_secret() {
                     generation: "3f9a0c17d2e84b65".into(),
                     settings: Default::default(),
                     trust_store: None,
+                    mozilla_roots: false,
                 },
                 &secrets,
                 ClientOptions::new(
@@ -1140,6 +1142,7 @@ async fn config_errors_quote_values_untransformed() {
                 generation: "3f9a0c17d2e84b65".into(),
                 settings: Default::default(),
                 trust_store: None,
+                mozilla_roots: false,
             },
             &secrets,
             ClientOptions::new(

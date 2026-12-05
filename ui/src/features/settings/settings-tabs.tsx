@@ -6,9 +6,8 @@ import { useEntities, useSession } from "@/api/queries";
 import type { ControlProps } from "@/components/patterns/field";
 import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
-import { AddressListInput, DurationInput } from "@/components/patterns/inputs";
+import { DurationInput } from "@/components/patterns/inputs";
 import { Explain } from "@/components/patterns/page";
-import { IdSelect } from "@/components/patterns/select";
 import { SettingField } from "@/components/patterns/setting-field";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { useNow } from "@/components/patterns/time";
@@ -299,13 +298,13 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
 }
 
 /** The DNSSEC audit's settings that are shown only while the audit is on. */
-export const AUDIT_KEYS = ["dnssec.listener", "dnssec.source_ips", "dnssec.dedupe_window", "dnssec.max_per_minute"];
+export const AUDIT_KEYS = ["dnssec.group", "dnssec.dedupe_window", "dnssec.max_per_minute"];
 
 export function AuditsTab({ api }: { api: SettingsFormApi }) {
-  const listeners = useEntities("listeners");
   const on = api.v["dnssec.audit.enabled"] === true;
-  const source = api.v["dnssec.source_ips"] as string[] | null;
-  const doh = (listeners.data ?? []).filter((l) => l.proto === "doh");
+  const group = api.v["dnssec.group"] as string;
+  const def = SETTING["dnssec.group"];
+  const field = api.field("dnssec.group");
   return (
     <>
       <FormSection title="DNSSEC audit" description={<>Results are on the <Link to="/dnssec" className="underline underline-offset-2">DNSSEC audit</Link> page.</>}>
@@ -319,40 +318,35 @@ export function AuditsTab({ api }: { api: SettingsFormApi }) {
           </p>
         )}
         <When applies={on}>
-          <Setting api={api} k="dnssec.listener" effective={listeners.error ? "The listeners could not be read, so only the stored choice is shown." : undefined}>
-            {(control) => (
-              <IdSelect
-                {...control}
-                className="w-full max-w-md"
-                value={api.v["dnssec.listener"] as string | null}
-                onChange={(x) => api.set("dnssec.listener", x)}
-                nullable
-                noneLabel="The first DoH listener of a connected edge"
-                options={doh.map((l) => ({ value: l.id ?? "", label: l.name || l.id }))}
-              />
-            )}
-          </Setting>
-          <Setting api={api} k="dnssec.source_ips" controlId={`${api.field("dnssec.source_ips").id}-mode`} effective={source === null ? "Core's own addresses." : undefined}>
-            {(control) => (
-              <div className="space-y-2">
-                <Choice
-                  {...control}
-                  aria-invalid={undefined}
-                  value={source === null ? "own" : "listed"}
-                  onChange={(m) => api.set("dnssec.source_ips", m === "own" ? null : [])}
-                  options={[
-                    { value: "own", label: "Core's own addresses" },
-                    { value: "listed", label: "These addresses" },
-                  ]}
-                />
-                {source !== null && (
-                  <Field label="Source addresses" id={api.field("dnssec.source_ips").id}>
-                    {addresses => <AddressListInput {...control} {...addresses} value={source} onChange={x => api.set("dnssec.source_ips", x)} />}
-                  </Field>
-                )}
-              </div>
-            )}
-          </Setting>
+          <AttentionCallout
+            item={{
+              tone: "attention",
+              title: "The audit's upstreams see every name it checks",
+              effect: "Core asks them, unfiltered, for the keys of the names your devices looked up. A resolver you run yourself keeps those queries on your own infrastructure.",
+            }}
+          />
+          <GroupPicker
+            label={def?.label ?? "dnssec.group"}
+            required
+            help={
+              <>
+                {def?.help} Core asks the upstreams in the group&apos;s order, at most {MAX_ASKED_MEMBERS} of them; one that failed is passed over for 30 s. When none can be reached, the audit waits: it never asks anything else.
+              </>
+            }
+            purpose={`The DNSSEC audit asks its upstreams for the keys that sign audited answers. Only groups of DNS over TLS or DNS over HTTPS upstreams, at most ${MAX_ASKED_MEMBERS}, are offered. Core validates what they return itself, so any such group will do, the cross-check's too.`}
+            field={field}
+            value={group || null}
+            onChange={(g) => api.set("dnssec.group", g ?? "")}
+            problem={encryptedGroupProblem}
+          />
+          {api.prov("dnssec.group").source === "override" && (
+            <p className="flex flex-wrap items-center gap-2 text-small">
+              <span>By default the audit asks the Cloudflare group.</span>
+              <Button type="button" variant="outline" size="sm" onClick={() => api.reset("dnssec.group")}>
+                Use the default
+              </Button>
+            </p>
+          )}
           <Setting api={api} k="dnssec.dedupe_window" />
           <Setting api={api} k="dnssec.max_per_minute" />
         </When>

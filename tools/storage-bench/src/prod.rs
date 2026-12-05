@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use picket_core::compiler::build::BuildJob;
 use picket_core::config::Actor;
 use picket_core::config::model::EntityKind;
 use picket_core::config::store::Op;
+use picket_core::db::Db;
 use picket_core::feeds::JobGuard;
 use picket_core::feeds::ingest::{DownloadInput, IngestJob, Work};
 use picket_core::instance::{self, DataDirLock, InitOptions};
@@ -39,9 +40,9 @@ use crate::measure::{self, Phase, PhaseControl, TxnLog};
 use crate::model::{BundleSpec, FeedFormat, run_time_us};
 use crate::workload::{Workload, rev_path};
 
-/// Zero-byte sentinel file created inside a `prod-build` scratch directory so we never wipe a
-/// live Core instance or an unrelated non-empty directory.
-pub const PROD_SENTINEL: &str = ".picket-storage-bench";
+/// Where `prod-build` puts its Core instance inside `--dir`, the benchmark's scratch directory
+/// ([`crate::scratch`]).
+pub const CORE_DIR: &str = "core";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CanonicalDigest {
@@ -53,92 +54,36 @@ pub struct CanonicalDigest {
     pub runs_digest: String,
 }
 
-/// Validates and prepares `root` for a fresh `prod-build` run.
-///
-/// Rejects empty paths, acquires Core's directory lock (`instance::lock_data_dir`) BEFORE
-/// inspecting or removing any files so a concurrent `prod-build` or live Core process can never
-/// have its data wiped, refuses any non-empty directory that does not carry [`PROD_SENTINEL`],
-/// initializes the instance under that lock, and returns the held [`DataDirLock`] so the caller
-/// can hand it directly into [`open_headless_locked`] without a lock gap.
-pub fn prepare_prod_dir(root: &Path) -> Result<DataDirLock> {
-    if root.as_os_str().is_empty() {
-        bail!("--dir must not be empty");
-    }
-    match std::fs::symlink_metadata(root) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
-        }
-        Err(e) => return Err(e).with_context(|| format!("stat {}", root.display())),
-        Ok(md) => {
-            if !md.is_dir() {
-                bail!("{} exists and is not a directory", root.display());
-            }
-        }
-    }
+/// `prod-build`'s directories, locked.
+pub struct ProdDir {
+    /// `--dir`'s lock, held for the whole run: no other benchmark resets it meanwhile.
+    pub scratch: DataDirLock,
+    /// The Core instance's lock, for [`open_headless_locked`].
+    pub core: DataDirLock,
+}
 
-    // Acquire Core's exclusive directory lock BEFORE inspecting or deleting any files.
-    let lock = instance::lock_data_dir(root).map_err(|e| anyhow!("lock {}: {e}", root.display()))?;
-    let entries = std::fs::read_dir(root)
-        .with_context(|| format!("read {}", root.display()))?
-        .collect::<std::io::Result<Vec<_>>>()?;
-    if !entries.is_empty() {
-        let sentinel = entries.iter().find(|e| e.file_name() == PROD_SENTINEL);
-        let sentinel_ok = sentinel
-            .map(|e| std::fs::symlink_metadata(e.path()))
-            .transpose()?
-            .is_some_and(|m| m.is_file() && m.len() == 0);
-        if !sentinel_ok {
-            if entries
-                .iter()
-                .any(|e| e.file_name() == instance::MARKER || e.file_name() == instance::INIT_FILE)
-            {
-                bail!(
-                    "refusing to overwrite live Core instance at {}; choose a dedicated scratch directory",
-                    root.display()
-                );
-            }
-            bail!(
-                "refusing to wipe non-empty directory {} without {PROD_SENTINEL} sentinel",
-                root.display()
-            );
-        }
-        for entry in entries {
-            let p = entry.path();
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(&p).with_context(|| format!("remove dir {}", p.display()))?;
-            } else {
-                std::fs::remove_file(&p).with_context(|| format!("remove file {}", p.display()))?;
-            }
-        }
-    }
-    // Hold the SAME directory lock continuously through validation, cleanup, Core initialization,
-    // and sentinel creation so no concurrent `picket-core init` can race between steps.
-    let init_res = instance::init_locked(
+/// Prepares `root` for a fresh `prod-build` run: locks it and checks it is the benchmark's,
+/// empties it in place ([`crate::scratch::prepare`]), and initializes a Core instance in
+/// [`CORE_DIR`] under that instance's own lock, returned so it goes into
+/// [`open_headless_locked`] without a gap.
+///
+/// The benchmark's marker is in `root`, never in the instance's directory (which `init` wants
+/// empty), so it stays there throughout: a reset or an `init` cut off part-way leaves a
+/// directory the next run still recognizes as its own and cleans (#64).
+pub fn prepare_prod_dir(root: &Path) -> Result<ProdDir> {
+    let scratch = crate::scratch::prepare(root, crate::scratch::Open::Fresh)?;
+    let data_dir = root.join(CORE_DIR);
+    std::fs::create_dir(&data_dir).with_context(|| format!("create {}", data_dir.display()))?;
+    let core = instance::lock_data_dir(&data_dir).map_err(|e| anyhow!("lock {}: {e}", data_dir.display()))?;
+    instance::init_locked(
         &InitOptions {
-            data_dir: root.to_path_buf(),
-            web_port: None,
-            web_addresses: None,
-            edge_port: None,
-            lanca_zones: None,
+            data_dir,
+            ..InitOptions::default()
         },
-        &lock,
-    );
-    if let Err(err) = init_res {
-        // Still holding `lock` on a directory we already verified we owned and wiped: restore the
-        // sentinel only if partial init artifacts were created and no live instance marker exists.
-        if std::fs::symlink_metadata(root.join(instance::MARKER)).is_err()
-            && std::fs::read_dir(root)
-                .ok()
-                .and_then(|mut it| it.next())
-                .is_some()
-        {
-            let _ = std::fs::File::create(root.join(PROD_SENTINEL));
-        }
-        return Err(anyhow!("instance::init failed: {err}"));
-    }
-    std::fs::File::create_new(root.join(PROD_SENTINEL))
-        .with_context(|| format!("write {PROD_SENTINEL} in {}", root.display()))?;
-    Ok(lock)
+        &core,
+    )
+    .map_err(|e| anyhow!("instance::init failed: {e}"))?;
+    Ok(ProdDir { scratch, core })
 }
 
 /// Planned phase list for `prod-build`, truncated at `stop_after` when provided.
@@ -223,26 +168,49 @@ fn hash_and_gzip_source(
     Ok((hasher.finalize().to_hex().to_string(), size))
 }
 
-fn canonical_rich_set(rich: &RichSegment, cache: &mut HashMap<u32, String>, idx: u32) -> Result<String> {
-    if let Some(s) = cache.get(&idx) {
-        return Ok(s.clone());
+/// The digests [`canonical_rich_set`] keeps: 32 bytes per rule and per set, however large the
+/// rules' JSON is and however many sets share a rule.
+#[derive(Default)]
+struct RichDigests {
+    rules: HashMap<u32, [u8; 32]>,
+    sets: HashMap<u32, [u8; 32]>,
+}
+
+/// Rich set `idx`'s canonical digest: the hash of its rules' sorted digests, each rule's the hash
+/// of its JSON (explicit rewrite order fields included). Sorting makes it independent of the
+/// `RichBuilder` rule ids a build happened to assign. Each rule is serialized and hashed once,
+/// and each set digested once, for the whole walk (#64).
+fn canonical_rich_set(rich: &RichSegment, cache: &mut RichDigests, idx: u32) -> Result<[u8; 32]> {
+    if let Some(d) = cache.sets.get(&idx) {
+        return Ok(*d);
     }
     if !rich.has_set(idx) {
         bail!("unknown rich set index {idx}");
     }
-    let mut rules: Vec<String> = Vec::new();
+    let mut rules: Vec<[u8; 32]> = Vec::with_capacity(rich.set(idx).len());
     for &rid in rich.set(idx) {
-        let r = rich
-            .rule(rid)
-            .ok_or_else(|| anyhow!("rich set {idx} references unknown rule id {rid}"))?;
-        rules.push(serde_json::to_string(r)?);
+        let d = match cache.rules.get(&rid) {
+            Some(d) => *d,
+            None => {
+                let r = rich
+                    .rule(rid)
+                    .ok_or_else(|| anyhow!("rich set {idx} references unknown rule id {rid}"))?;
+                let d = *blake3::hash(&serde_json::to_vec(r)?).as_bytes();
+                cache.rules.insert(rid, d);
+                d
+            }
+        };
+        rules.push(d);
     }
-    // Sort serialized rule entries so the digest is independent of internal `RichBuilder` rule ID
-    // numbering while preserving each rule's explicit rewrite order fields.
-    rules.sort();
-    let encoded = serde_json::to_string(&rules)?;
-    cache.insert(idx, encoded.clone());
-    Ok(encoded)
+    rules.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    h.update(&(rules.len() as u64).to_le_bytes());
+    for d in &rules {
+        h.update(d);
+    }
+    let d = *h.finalize().as_bytes();
+    cache.sets.insert(idx, d);
+    Ok(d)
 }
 
 /// Computes the full canonical digest of `bundle`'s committed head: every `(key, part, flags,
@@ -265,7 +233,7 @@ fn canonical_digest(
     let rich_bytes = std::fs::read(blobs::path(&state.data_dir, rich_id)?)
         .with_context(|| format!("read rich blob {rich_id}"))?;
     let rich = RichSegment::from_bytes(&rich_bytes).map_err(|e| anyhow!("parse rich.json {rich_id}: {e}"))?;
-    let mut rich_cache: HashMap<u32, String> = HashMap::new();
+    let mut rich_cache = RichDigests::default();
 
     let view = state.keys.registry().view(bundle);
     let mut kw = view
@@ -288,10 +256,8 @@ fn canonical_digest(
         let val = BundleValue::from_stored(rec.value);
         kh.update(&val.flags().bits().to_le_bytes());
         if let Some(ridx) = val.rich_idx() {
-            let rs = canonical_rich_set(&rich, &mut rich_cache, ridx)?;
             kh.update(&[1]);
-            kh.update(&(rs.len() as u32).to_le_bytes());
-            kh.update(rs.as_bytes());
+            kh.update(&canonical_rich_set(&rich, &mut rich_cache, ridx)?);
         } else {
             kh.update(&[0]);
         }
@@ -322,10 +288,8 @@ fn canonical_digest(
         rh.update(&run.last.to_be_bytes());
         rh.update(&run.value.flags().bits().to_le_bytes());
         if let Some(ridx) = run.value.rich_idx() {
-            let rs = canonical_rich_set(&rich, &mut rich_cache, ridx)?;
             rh.update(&[1]);
-            rh.update(&(rs.len() as u32).to_le_bytes());
-            rh.update(rs.as_bytes());
+            rh.update(&canonical_rich_set(&rich, &mut rich_cache, ridx)?);
         } else {
             rh.update(&[0]);
         }
@@ -561,61 +525,101 @@ async fn build_one(state: &SharedState, bundle_id: &str) -> Result<BuildOutcome>
     })
 }
 
+/// A bundle's latest head and the mode of the build that published it.
+#[derive(Clone, Debug, Serialize)]
+struct BuiltHead {
+    head_id: String,
+    mode: &'static str,
+}
+
+/// The head `build-full` rebuilds in full and compares with, digested.
+struct Baseline {
+    /// The mode of the build that published it: only an `incremental` one makes the comparison
+    /// an incremental-parity check. `build-fresh`'s head (no revision touched the bundle) is
+    /// compared with a second full build instead (#64).
+    mode: &'static str,
+    digest: CanonicalDigest,
+}
+
+/// What `build-full` checks, by its baseline's mode.
+fn parity_check(baseline_mode: &str) -> &'static str {
+    match baseline_mode {
+        "incremental" => "incremental_vs_full",
+        "fresh" | "full" => "full_vs_full",
+        _ => "unknown_vs_full",
+    }
+}
+
 fn check_full_parity(
     bundle: &str,
-    inc: &CanonicalDigest,
+    baseline: &Baseline,
     full: &CanonicalDigest,
     full_mode: &str,
     full_delta_keys: u64,
 ) -> (bool, Value) {
-    let digest_eq = inc.keys_count == full.keys_count
-        && inc.keys_digest == full.keys_digest
-        && inc.runs_count == full.runs_count
-        && inc.runs_digest == full.runs_digest
-        && inc.answers_digest == full.answers_digest;
+    let base = &baseline.digest;
+    let digest_eq = base.keys_count == full.keys_count
+        && base.keys_digest == full.keys_digest
+        && base.runs_count == full.runs_count
+        && base.runs_digest == full.runs_digest
+        && base.answers_digest == full.answers_digest;
     let mode_ok = full_mode == "full";
     let delta_ok = full_delta_keys == 0;
     let matches = digest_eq && mode_ok && delta_ok;
     let payload = json!({
         "bundle": bundle,
+        "check": parity_check(baseline.mode),
+        "baseline_mode": baseline.mode,
         "mode": full_mode,
         "delta_keys": full_delta_keys,
         "matches": matches,
-        "incremental": inc,
+        "baseline": base,
         "full": full,
     });
     (matches, payload)
+}
+
+/// How often the DB probe writes.
+const PROBE_EVERY: Duration = Duration::from_millis(20);
+
+/// Times each Core write ([`picket_core::db::Db::time_writes`]) into `txns`: how long it held the
+/// writer, as the other layouts time their transactions. The probe writes untimed: it is
+/// measured as the probe.
+fn txn_timer(txns: TxnLog) -> picket_core::db::WriteTimer {
+    Arc::new(move |d| txns.record_elapsed(d))
 }
 
 /// Contention probe routed through Core's own serialized `Db` writer channel so it measures real
 /// write-queue latency without opening an unsupported second SQLite writer connection against
 /// Core's `BEGIN DEFERRED` transactions.
 struct DbProbe {
-    stop: Arc<AtomicBool>,
+    stop: CancellationToken,
     samples: Arc<Mutex<Vec<u64>>>,
     failed: Arc<AtomicU64>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DbProbe {
-    fn start(rt: &tokio::runtime::Runtime, state: SharedState, every: Duration) -> DbProbe {
-        let stop = Arc::new(AtomicBool::new(false));
+    /// Starts probing. A phase starts it with its measured work, after the samplers' first
+    /// reads, and stops it ([`Self::stop`]) the moment that work returns (#64).
+    fn start(rt: &tokio::runtime::Runtime, db: Db, every: Duration) -> DbProbe {
+        let stop = CancellationToken::new();
         let samples = Arc::new(Mutex::new(Vec::new()));
         let failed = Arc::new(AtomicU64::new(0));
         let (s, v, f) = (stop.clone(), samples.clone(), failed.clone());
         let handle = rt.spawn(async move {
             let mut n = 0i64;
-            while !s.load(Ordering::Relaxed) {
-                tokio::time::sleep(every).await;
-                if s.load(Ordering::Relaxed) {
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = s.cancelled() => break,
+                    () = tokio::time::sleep(every) => {}
                 }
                 n += 1;
                 let t = Instant::now();
                 let val = n;
-                match state
-                    .db
-                    .write(move |c| {
+                match db
+                    .write_untimed(move |c| {
                         c.execute("INSERT INTO probe(n) VALUES (?1)", [val])
                             .map_err(anyhow::Error::from)
                     })
@@ -636,8 +640,14 @@ impl DbProbe {
         }
     }
 
+    /// Stops the probe's writes without waiting for it: a sleeping probe ends at once, one
+    /// mid-write after that write. [`Self::finish`] collects them after.
+    fn stop(&self) {
+        self.stop.cancel();
+    }
+
     fn finish(mut self, rt: &tokio::runtime::Runtime) -> (measure::Dist, u64) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.cancel();
         if let Some(h) = self.handle.take() {
             let _ = rt.block_on(h);
         }
@@ -648,7 +658,7 @@ impl DbProbe {
 
 impl Drop for DbProbe {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.cancel();
         if let Some(h) = self.handle.take() {
             h.abort();
         }
@@ -658,6 +668,8 @@ impl Drop for DbProbe {
 struct ProdOpts {
     wdir: PathBuf,
     root: PathBuf,
+    /// The Core instance in `root` ([`CORE_DIR`]): what the phases measure.
+    data_dir: PathBuf,
     out: PathBuf,
     workload: Workload,
     selected_bundles: Vec<BundleSpec>,
@@ -702,6 +714,7 @@ fn parse_prod_opts(args: &Args) -> Result<ProdOpts> {
         .map(Duration::from_secs);
     Ok(ProdOpts {
         wdir,
+        data_dir: root.join(CORE_DIR),
         root,
         out,
         workload,
@@ -725,9 +738,10 @@ struct ProdRunner<'a> {
     state: &'a SharedState,
     txns: TxnLog,
     run_seq: i64,
-    latest_heads: BTreeMap<String, String>,
+    latest_heads: BTreeMap<String, BuiltHead>,
     full_parity: Option<Value>,
-    parity_failed: bool,
+    /// The check that failed ([`parity_check`]), if one did.
+    parity_failed: Option<&'static str>,
 }
 
 impl<'a> ProdRunner<'a> {
@@ -772,10 +786,8 @@ impl<'a> ProdRunner<'a> {
             .filter_map(|f| rev_path(&self.opts.wdir, f, rev).map(|p| (f.spec.id.clone(), p)))
             .collect();
         let ctrl = self.make_ctrl();
-        let db_probe = self
-            .opts
-            .probe_enabled
-            .then(|| DbProbe::start(self.rt, self.state.clone(), Duration::from_millis(20)));
+        let probe_enabled = self.opts.probe_enabled;
+        let mut db_probe: Option<Option<DbProbe>> = None;
         let run_seq = &mut self.run_seq;
         let state = self.state;
         let rt = self.rt;
@@ -784,25 +796,34 @@ impl<'a> ProdRunner<'a> {
         // Accumulate committed feed ingests outside the fallible closure so a mid-phase timeout
         // still retains already-committed runs in the report.
         let mut items = Vec::new();
-        let mut res = measure::phase_controlled(&self.opts.root, None, &self.txns, ph_name, ctrl, || {
-            rt.block_on(async {
-                for (fid, path) in &feeds {
-                    *run_seq += 1;
-                    crate::progress::set_stage(format!("feed={fid}"), "steps");
-                    crate::progress::checkpoint()?;
-                    items.push(
-                        ingest_one(state, fid, path, rev, *run_seq, phase_deadline, run_deadline).await?,
-                    );
+        let mut res =
+            measure::phase_controlled(&self.opts.data_dir, None, &self.txns, ph_name, ctrl, || {
+                // Started with the measured work, after the samplers' first reads (#64).
+                let probe =
+                    db_probe.insert(probe_enabled.then(|| DbProbe::start(rt, state.db.clone(), PROBE_EVERY)));
+                let r = rt.block_on(async {
+                    for (fid, path) in &feeds {
+                        *run_seq += 1;
+                        crate::progress::set_stage(format!("feed={fid}"), "steps");
+                        crate::progress::checkpoint()?;
+                        items.push(
+                            ingest_one(state, fid, path, rev, *run_seq, phase_deadline, run_deadline).await?,
+                        );
+                    }
+                    Ok(((), json!({ "feeds": feeds.len() })))
+                });
+                // Stopped the moment the work returns: no probe write lands in the teardown.
+                if let Some(p) = probe {
+                    p.stop();
                 }
-                Ok(((), json!({ "feeds": feeds.len() })))
-            })
-        })?;
+                r
+            })?;
         if let Some(obj) = res.phase.detail.as_object_mut() {
             obj.entry("feeds".to_string())
                 .or_insert_with(|| json!(feeds.len()));
             obj.insert("ingests".to_string(), json!(items));
         }
-        self.finish_probe(db_probe, &mut res.phase);
+        self.finish_probe(db_probe.flatten(), &mut res.phase);
         self.check_post_teardown_deadline(&mut res);
         measure::print_phase(&res.phase);
         Ok(res)
@@ -834,18 +855,16 @@ impl<'a> ProdRunner<'a> {
             .collect())
     }
 
-    fn prepare_full_parity(&self, target_bundles: &[BundleSpec]) -> Result<Option<CanonicalDigest>> {
+    fn prepare_full_parity(&self, target_bundles: &[BundleSpec]) -> Result<Option<Baseline>> {
         crate::progress::check_deadlines(None, self.opts.run_deadline)?;
         let Some(b) = target_bundles.first() else {
             return Ok(None);
         };
         let pre_full_digest = match self.latest_heads.get(&b.id) {
-            Some(prev_head) => Some(canonical_digest(
-                self.state,
-                &b.id,
-                prev_head,
-                self.opts.run_deadline,
-            )?),
+            Some(prev) => Some(Baseline {
+                mode: prev.mode,
+                digest: canonical_digest(self.state, &b.id, &prev.head_id, self.opts.run_deadline)?,
+            }),
             None => None,
         };
         crate::progress::check_deadlines(None, self.opts.run_deadline)?;
@@ -864,20 +883,27 @@ impl<'a> ProdRunner<'a> {
     fn record_build_outcomes(
         &mut self,
         is_full: bool,
-        pre_full_digest: Option<&CanonicalDigest>,
+        baseline: Option<&Baseline>,
         outcomes: Vec<BuildRecord>,
     ) -> Result<()> {
-        for (bid, head_id, _, _) in &outcomes {
-            self.latest_heads.insert(bid.clone(), head_id.clone());
+        for (bid, head_id, mode, _) in &outcomes {
+            self.latest_heads.insert(
+                bid.clone(),
+                BuiltHead {
+                    head_id: head_id.clone(),
+                    mode,
+                },
+            );
         }
         for (bid, head_id, mode, delta_keys) in outcomes {
-            if is_full && let Some(inc) = pre_full_digest {
+            if is_full && let Some(base) = baseline {
                 let dig = canonical_digest(self.state, &bid, &head_id, self.opts.run_deadline)?;
-                let (matches, payload) = check_full_parity(&bid, inc, &dig, mode, delta_keys);
+                let (matches, payload) = check_full_parity(&bid, base, &dig, mode, delta_keys);
                 if !matches {
-                    self.parity_failed = true;
+                    self.parity_failed = Some(parity_check(base.mode));
                     eprintln!(
-                        "  [PARITY MISMATCH] bundle={bid} mode={mode} delta_keys={delta_keys}: incremental != full (inc={inc:?}, full={dig:?})"
+                        "  [PARITY MISMATCH] bundle={bid} mode={mode} delta_keys={delta_keys}: {} baseline != full (baseline={:?}, full={dig:?})",
+                        base.mode, base.digest
                     );
                 }
                 self.full_parity = Some(payload);
@@ -887,7 +913,7 @@ impl<'a> ProdRunner<'a> {
     }
 
     fn make_timed_out_phase(&self, ph_name: &str, err: &anyhow::Error) -> measure::ControlledOut<()> {
-        let disk_after = measure::disk(&self.opts.root);
+        let disk_after = measure::disk(&self.opts.data_dir);
         let phase = Phase {
             name: ph_name.to_string(),
             status: "timed_out".to_string(),
@@ -957,34 +983,41 @@ impl<'a> ProdRunner<'a> {
             None
         };
         let ctrl = self.make_ctrl();
-        let db_probe = self
-            .opts
-            .probe_enabled
-            .then(|| DbProbe::start(self.rt, self.state.clone(), Duration::from_millis(20)));
+        let probe_enabled = self.opts.probe_enabled;
+        let mut db_probe: Option<Option<DbProbe>> = None;
         let state = self.state;
         let rt = self.rt;
         // Accumulate committed bundle heads and measurements outside the fallible closure so a
         // mid-phase timeout preserves every bundle that already committed.
         let mut per_bundle = Vec::new();
         let mut outcomes = Vec::new();
-        let mut res = measure::phase_controlled(&self.opts.root, None, &self.txns, ph_name, ctrl, || {
-            rt.block_on(async {
-                for b in &target_bundles {
-                    crate::progress::set_stage(format!("bundle={}", b.id), "steps");
-                    crate::progress::checkpoint()?;
-                    let out = build_one(state, &b.id).await?;
-                    per_bundle.push(out.info);
-                    outcomes.push((b.id.clone(), out.head_id, out.mode, out.delta_keys));
+        let mut res =
+            measure::phase_controlled(&self.opts.data_dir, None, &self.txns, ph_name, ctrl, || {
+                // Started with the measured work, after the samplers' first reads (#64).
+                let probe =
+                    db_probe.insert(probe_enabled.then(|| DbProbe::start(rt, state.db.clone(), PROBE_EVERY)));
+                let r = rt.block_on(async {
+                    for b in &target_bundles {
+                        crate::progress::set_stage(format!("bundle={}", b.id), "steps");
+                        crate::progress::checkpoint()?;
+                        let out = build_one(state, &b.id).await?;
+                        per_bundle.push(out.info);
+                        outcomes.push((b.id.clone(), out.head_id, out.mode, out.delta_keys));
+                    }
+                    Ok(((), json!({ "bundles": target_bundles.len() })))
+                });
+                // Stopped the moment the work returns: no probe write lands in the teardown.
+                if let Some(p) = probe {
+                    p.stop();
                 }
-                Ok(((), json!({ "bundles": target_bundles.len() })))
-            })
-        })?;
+                r
+            })?;
         if let Some(obj) = res.phase.detail.as_object_mut() {
             obj.entry("bundles".to_string())
                 .or_insert_with(|| json!(target_bundles.len()));
             obj.insert("per_bundle".to_string(), json!(per_bundle));
         }
-        self.finish_probe(db_probe, &mut res.phase);
+        self.finish_probe(db_probe.flatten(), &mut res.phase);
         self.check_post_teardown_deadline(&mut res);
         if !outcomes.is_empty() {
             let parity_res = self.record_build_outcomes(is_full, pre_full_digest.as_ref(), outcomes);
@@ -1035,23 +1068,31 @@ pub fn run(args: &Args) -> Result<()> {
     // 1. Validate workload, bundle selection, and flags BEFORE touching `--dir`.
     let opts = parse_prod_opts(args)?;
 
-    // 2. Safely prepare the Core data directory.
-    let dir_lock = prepare_prod_dir(&opts.root)?;
+    // 2. Safely prepare the scratch directory and the Core instance in it. `--dir` stays locked
+    // until the run ends (`_scratch` drops after `state`).
+    let ProdDir {
+        scratch: _scratch,
+        core: core_lock,
+    } = prepare_prod_dir(&opts.root)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let shutdown = CancellationToken::new();
+    // Dropped on every way out of this function (an error included), closing the heavy lane
+    // so a queued job's hold on the state does not keep the instance locked (#64).
     let state = rt
         .block_on(open_headless_locked(
-            &opts.root,
+            &opts.data_dir,
             shutdown.clone(),
             StartOptions {
                 disk_watch: false,
                 clock_synced: Some(true),
                 ..StartOptions::default()
             },
-            dir_lock,
+            core_lock,
         ))
         .map_err(|e| anyhow!("open_headless_locked: {e}"))?;
+    let txns = TxnLog::default();
+    state.db.time_writes(Some(txn_timer(txns.clone())));
     if opts.probe_enabled {
         rt.block_on(state.db.write(|c| {
             c.execute_batch("CREATE TABLE IF NOT EXISTS probe (n INTEGER) STRICT;")?;
@@ -1075,11 +1116,11 @@ pub fn run(args: &Args) -> Result<()> {
         opts: &opts,
         rt: &rt,
         state: &state,
-        txns: TxnLog::default(),
+        txns,
         run_seq: 0,
         latest_heads: BTreeMap::new(),
         full_parity: None,
-        parity_failed: false,
+        parity_failed: None,
     };
     let (phases, completed_phases, timed_out_phase) = runner.execute_all()?;
     let aborted = timed_out_phase.is_some();
@@ -1127,8 +1168,8 @@ pub fn run(args: &Args) -> Result<()> {
     drop(state);
     drop(rt);
 
-    if parity_failed {
-        bail!("prod-build canonical parity check failed (incremental != full)");
+    if let Some(check) = parity_failed {
+        bail!("prod-build canonical parity check failed ({check})");
     }
     if aborted && !opts.allow_partial {
         bail!(
@@ -1144,45 +1185,127 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prepare_prod_dir_protects_live_core_and_non_sentinel_dirs() {
-        // 1. Non-empty directory without sentinel is refused and left intact.
+    fn prepare_prod_dir_protects_live_core_and_non_benchmark_dirs() {
+        use crate::scratch::MARKER;
+        // 1. Non-empty directory without the marker is refused and left intact.
         let non_empty = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-non-empty"));
         std::fs::create_dir_all(&non_empty).unwrap();
         let keep = non_empty.join("important.txt");
         std::fs::write(&keep, b"do-not-delete").unwrap();
-        let err = prepare_prod_dir(&non_empty).unwrap_err();
-        assert!(err.to_string().contains(PROD_SENTINEL), "{err}");
+        let err = prepare_prod_dir(&non_empty).err().unwrap();
+        assert!(err.to_string().contains(MARKER), "{err}");
         assert_eq!(std::fs::read(&keep).unwrap(), b"do-not-delete");
 
-        // 2. Live Core instance marker without sentinel is explicitly refused.
+        // 2. A live Core instance is explicitly refused.
         std::fs::write(non_empty.join(instance::MARKER), b"{}").unwrap();
-        let err = prepare_prod_dir(&non_empty).unwrap_err();
+        let err = prepare_prod_dir(&non_empty).err().unwrap();
         assert!(err.to_string().contains("live Core instance"), "{err}");
         assert_eq!(std::fs::read(&keep).unwrap(), b"do-not-delete");
         std::fs::remove_dir_all(&non_empty).unwrap();
 
-        // 3. Non-existent directory succeeds, creates sentinel, and can be safely re-prepared.
+        // 3. A missing directory becomes the benchmark's, with the instance in `core/`, and can
+        // be prepared again.
         let fresh = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-fresh"));
-        let lock = prepare_prod_dir(&fresh).unwrap();
+        let dirs = prepare_prod_dir(&fresh).unwrap();
+        assert!(std::fs::symlink_metadata(fresh.join(MARKER)).unwrap().is_file());
         assert!(
-            std::fs::symlink_metadata(fresh.join(PROD_SENTINEL))
+            std::fs::symlink_metadata(fresh.join(CORE_DIR).join(instance::MARKER))
                 .unwrap()
                 .is_file()
         );
-        assert!(
-            std::fs::symlink_metadata(fresh.join(instance::MARKER))
-                .unwrap()
-                .is_file()
-        );
-        drop(lock);
-        let lock = prepare_prod_dir(&fresh).unwrap();
-        assert!(
-            std::fs::symlink_metadata(fresh.join(PROD_SENTINEL))
-                .unwrap()
-                .is_file()
-        );
-        drop(lock);
+        drop(dirs);
+        drop(prepare_prod_dir(&fresh).unwrap());
         std::fs::remove_dir_all(&fresh).unwrap();
+    }
+
+    /// #64: a run stopped between the instance's marker and anything after it (or in the middle
+    /// of the reset) leaves the benchmark's marker in place: the next run cleans and starts over
+    /// instead of taking the directory for a live Core instance.
+    #[test]
+    fn prepare_prod_dir_recovers_an_interrupted_reset_or_init() {
+        use crate::scratch::MARKER;
+        let root = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-interrupted"));
+        drop(prepare_prod_dir(&root).unwrap());
+        // As an `init` cut off part-way leaves it: an init file, some of its databases.
+        let core = root.join(CORE_DIR);
+        std::fs::remove_dir_all(&core).unwrap();
+        std::fs::create_dir(&core).unwrap();
+        std::fs::write(core.join(instance::INIT_FILE), b"{}").unwrap();
+        std::fs::write(core.join("core.db"), b"partial").unwrap();
+        std::fs::write(root.join("stray.tmp"), b"x").unwrap();
+        let dirs = prepare_prod_dir(&root).unwrap();
+        assert!(std::fs::symlink_metadata(root.join(MARKER)).unwrap().is_file());
+        assert!(std::fs::symlink_metadata(root.join("stray.tmp")).is_err());
+        assert!(std::fs::symlink_metadata(core.join(instance::INIT_FILE)).is_err());
+        assert!(instance::require_marker(&core).is_ok());
+        drop(dirs);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #64: the probe writes only while it runs, wakes at once when stopped, and its writes are
+    /// not among the timed Core writes (`txn`).
+    #[test]
+    fn the_probe_stops_at_once_and_is_not_timed_as_a_core_write() {
+        let tmp = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-probe"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut opts = picket_core::db::DbOptions::core(&tmp);
+        opts.path = tmp.join("probe.db");
+        let db = Db::open(opts).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(db.write(|c| {
+            c.execute_batch("CREATE TABLE probe (n INTEGER) STRICT;")?;
+            Ok::<_, anyhow::Error>(())
+        }))
+        .unwrap();
+        let txns = TxnLog::default();
+        db.time_writes(Some(txn_timer(txns.clone())));
+        let rows = || {
+            rt.block_on(db.read(|c| {
+                Ok::<i64, anyhow::Error>(c.query_row("SELECT count(*) FROM probe", [], |r| r.get(0))?)
+            }))
+            .unwrap()
+        };
+
+        // A long interval: a stop must not wait it out.
+        let idle = DbProbe::start(&rt, db.clone(), Duration::from_secs(60));
+        let t = Instant::now();
+        idle.stop();
+        let (dist, failed) = idle.finish(&rt);
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!((dist.n, failed), (0, 0));
+
+        let probe = DbProbe::start(&rt, db.clone(), Duration::from_millis(1));
+        let until = Instant::now() + Duration::from_secs(30);
+        while rows() < 5 {
+            assert!(
+                Instant::now() < until,
+                "the probe wrote {} rows and failed {} writes in 30s",
+                rows(),
+                probe.failed.load(Ordering::Relaxed)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt.block_on(db.write(|c| {
+            c.execute("INSERT INTO probe(n) VALUES (-1)", [])?;
+            Ok::<_, anyhow::Error>(())
+        }))
+        .unwrap();
+        probe.stop();
+        let (dist, failed) = probe.finish(&rt);
+        assert_eq!(failed, 0);
+        let after = rows();
+        assert_eq!(
+            after,
+            i64::try_from(dist.n).unwrap() + 1,
+            "every probe write was sampled"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(rows(), after, "no probe write after it stopped");
+        assert_eq!(txns.take().len(), 1, "only the Core write was timed");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1228,11 +1351,25 @@ mod tests {
             rest: Vec::new(),
         };
         run(&args).unwrap();
+        // Every lock is released once the run returns, the instance's included (#64): the
+        // directory is prepared again at once.
+        drop(prepare_prod_dir(&dir).unwrap());
 
         let report: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(report["status"], "completed");
         assert_eq!(report["full_parity"]["matches"], true);
         assert_eq!(report["full_parity"]["mode"], "full");
+        assert_eq!(report["full_parity"]["check"], "incremental_vs_full");
+        assert_eq!(report["full_parity"]["baseline_mode"], "incremental");
+        assert_eq!(report["heads"]["all"]["mode"], "full");
+        // Core's writes are timed (#64); the probe's own are not among them.
+        let txns: u64 = report["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ph| ph["txn"]["n"].as_u64().unwrap())
+            .sum();
+        assert!(txns > 0, "no Core write was timed");
         assert_eq!(report["full_parity"]["delta_keys"], 0);
         for ph in report["phases"].as_array().unwrap() {
             assert_eq!(ph["probe_failed"], 0, "probe should never hit SQLITE_BUSY: {ph}");
@@ -1246,31 +1383,31 @@ mod tests {
 
     #[test]
     fn prepare_prod_dir_rejects_empty_path_and_active_lock() {
-        // 1. Empty path must fail without touching or writing sentinel in cwd.
-        let err = prepare_prod_dir(Path::new("")).unwrap_err();
+        // 1. Empty path must fail without touching or writing the marker in cwd.
+        let err = prepare_prod_dir(Path::new("")).err().unwrap();
         assert!(err.to_string().contains("must not be empty"), "{err}");
         assert!(
-            std::fs::symlink_metadata(PROD_SENTINEL).is_err(),
-            "empty --dir must never write sentinel into current working directory"
+            std::fs::symlink_metadata(crate::scratch::MARKER).is_err(),
+            "empty --dir must never write the marker into the current working directory"
         );
 
-        // 2. Active lock on a sentinel-marked directory prevents wiping any file.
+        // 2. An active lock on the benchmark's directory prevents wiping any file.
         let active = std::env::temp_dir().join(picket_core::store::sort::temp_name("prod-active-lock"));
-        let _held_lock = prepare_prod_dir(&active).unwrap();
-        let sentinel_data = active.join("keep-while-running.dat");
-        std::fs::write(&sentinel_data, b"live-instance-state").unwrap();
-        let err = prepare_prod_dir(&active).unwrap_err();
+        let held = prepare_prod_dir(&active).unwrap();
+        let kept = active.join("keep-while-running.dat");
+        std::fs::write(&kept, b"live-instance-state").unwrap();
+        let err = prepare_prod_dir(&active).err().unwrap();
         assert!(err.to_string().contains("lock"), "expected lock failure: {err}");
         assert_eq!(
-            std::fs::read(&sentinel_data).unwrap(),
+            std::fs::read(&kept).unwrap(),
             b"live-instance-state",
             "active locked benchmark dir must not lose any files"
         );
         assert!(
-            std::fs::symlink_metadata(active.join("core.db")).is_ok(),
+            std::fs::symlink_metadata(active.join(CORE_DIR).join("core.db")).is_ok(),
             "core.db must survive refused concurrent prepare_prod_dir"
         );
-        drop(_held_lock);
+        drop(held);
         let _ = std::fs::remove_dir_all(&active);
     }
 
@@ -1293,6 +1430,7 @@ mod tests {
         b1.rule(&r_a);
         b1.rule(&r_b);
         let s1 = b1.set(&[r_a.clone(), r_b.clone()]);
+        let only_a = b1.set(std::slice::from_ref(&r_a));
         let seg1 = RichSegment::from_bytes(&b1.to_bytes().unwrap()).unwrap();
 
         let mut b2 = RichBuilder::new();
@@ -1302,8 +1440,8 @@ mod tests {
         let s2 = b2.set(&[r_b, r_a]);
         let seg2 = RichSegment::from_bytes(&b2.to_bytes().unwrap()).unwrap();
 
-        let mut c1 = HashMap::new();
-        let mut c2 = HashMap::new();
+        let mut c1 = RichDigests::default();
+        let mut c2 = RichDigests::default();
         assert_eq!(
             canonical_rich_set(&seg1, &mut c1, s1).unwrap(),
             canonical_rich_set(&seg2, &mut c2, s2).unwrap(),
@@ -1313,6 +1451,12 @@ mod tests {
             canonical_rich_set(&seg1, &mut c1, 9999).is_err(),
             "unknown rich set index must error instead of resolving to []"
         );
+        // A set sharing a rule reuses its digest: one fixed-size digest per rule and per set.
+        assert_ne!(
+            canonical_rich_set(&seg1, &mut c1, only_a).unwrap(),
+            canonical_rich_set(&seg1, &mut c1, s1).unwrap()
+        );
+        assert_eq!((c1.rules.len(), c1.sets.len()), (2, 2));
     }
 
     #[test]
@@ -1325,11 +1469,44 @@ mod tests {
             runs_count: 2,
             runs_digest: "r1".into(),
         };
-        assert!(check_full_parity("all", &base, &base, "full", 0).0);
-        assert!(!check_full_parity("all", &base, &base, "incremental", 0).0);
-        assert!(!check_full_parity("all", &base, &base, "full", 1).0);
+        let inc = Baseline {
+            mode: "incremental",
+            digest: base.clone(),
+        };
+        assert!(check_full_parity("all", &inc, &base, "full", 0).0);
+        assert!(!check_full_parity("all", &inc, &base, "incremental", 0).0);
+        assert!(!check_full_parity("all", &inc, &base, "full", 1).0);
         let mut diff = base.clone();
         diff.keys_digest = "k2".into();
-        assert!(!check_full_parity("all", &base, &diff, "full", 0).0);
+        assert!(!check_full_parity("all", &inc, &diff, "full", 0).0);
+        assert_eq!(
+            check_full_parity("all", &inc, &base, "full", 0).1["check"],
+            "incremental_vs_full"
+        );
+    }
+
+    /// #64: a `build-full` whose baseline came from a full build (no revision touched the
+    /// bundle, so its head is `build-fresh`'s) is never reported as incremental parity.
+    #[test]
+    fn a_full_baseline_is_not_reported_as_incremental_parity() {
+        let digest = CanonicalDigest {
+            head_id: "h1".into(),
+            answers_digest: "d1".into(),
+            keys_count: 1,
+            keys_digest: "k1".into(),
+            runs_count: 0,
+            runs_digest: "r1".into(),
+        };
+        for mode in ["fresh", "full"] {
+            let base = Baseline {
+                mode,
+                digest: digest.clone(),
+            };
+            let (matches, payload) = check_full_parity("all", &base, &digest, "full", 0);
+            assert!(matches);
+            assert_eq!(payload["check"], "full_vs_full");
+            assert_eq!(payload["baseline_mode"], mode);
+            assert!(payload.get("incremental").is_none(), "{payload}");
+        }
     }
 }

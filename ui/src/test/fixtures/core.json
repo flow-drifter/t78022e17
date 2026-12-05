@@ -1057,60 +1057,6 @@
       "min": 0
      },
      "upstream_group": "cloudflare"
-    },
-    "dnssec-validator": {
-     "allow": [],
-     "admitted_sources": [
-      "10.255.255.254/32",
-      "172.16.89.1/32",
-      "172.17.0.1/32",
-      "172.18.0.1/32",
-      "172.19.0.1/32",
-      "172.20.0.1/32",
-      "172.21.0.1/32",
-      "172.22.0.1/32",
-      "172.23.0.1/32",
-      "172.24.0.1/32",
-      "172.25.0.1/32",
-      "172.26.0.1/32",
-      "172.27.0.1/32",
-      "172.28.0.1/32",
-      "172.29.0.1/32",
-      "172.30.252.206/32",
-      "172.31.0.1/32",
-      "fe80::215:5dff:fee4:f5ff/128",
-      "fe80::904d:e8ff:fe7a:396c/128",
-      "fe80::a4a4:c4ff:fe8d:5ca5/128"
-     ],
-     "block": [],
-     "block_response": {
-      "ttl": 10,
-      "type": "null_ip"
-     },
-     "temporary_allows": {
-      "ips": false,
-      "max_active": 50,
-      "max_duration": "1d",
-      "self_service": false,
-      "rate_per_hour": 20
-     },
-     "firewall": {
-      "add_entries": false,
-      "grace_s": 120,
-      "granularity": "per_device",
-      "on_full": "reply_anyway"
-     },
-     "forward_zones": [],
-     "query_log": "none",
-     "before_answer_budget_ms": 150,
-     "lookup_providers": [],
-     "private_reverse": "nxdomain",
-     "response_checks": "skip_after_allow",
-     "ttl": {
-      "max": 300,
-      "min": 0
-     },
-     "upstream_group": "cloudflare"
     }
    },
    "unifi": {
@@ -2634,50 +2580,6 @@
      "min": 0
     },
     "upstream_group": "cloudflare"
-   },
-   {
-    "traffic_alerts": {
-     "feed_categories": [],
-     "lookup_providers": []
-    },
-    "allow": [],
-    "admitted_sources": [],
-    "block": [],
-    "block_response": {
-     "ttl": 10,
-     "type": "null_ip"
-    },
-    "browser_list": {
-     "enabled": false
-    },
-    "temporary_allows": {
-     "ips": false,
-     "max_active": 50,
-     "max_duration": "1d",
-     "self_service": false,
-     "rate_per_hour": 20
-    },
-    "firewall": {
-     "add_entries": false,
-     "grace_s": 120,
-     "granularity": "per_device",
-     "on_full": "reply_anyway"
-    },
-    "forward_zones": [],
-    "id": "dnssec-validator",
-    "query_log": "none",
-    "before_answer_budget_ms": 150,
-    "lookup_providers": [],
-    "name": "DNSSEC validator",
-    "private_reverse": "nxdomain",
-    "response_checks": "skip_after_allow",
-    "system": true,
-    "trial_bundles": [],
-    "ttl": {
-     "max": 300,
-     "min": 0
-    },
-    "upstream_group": "cloudflare"
    }
   ],
   "next_cursor": null
@@ -2786,9 +2688,8 @@
    "dnssec": {
     "dedupe_window": "1d",
     "enabled": true,
-    "listener": null,
-    "max_per_minute": 120,
-    "source_ips": null
+    "group": "cloudflare",
+    "max_per_minute": 120
    },
    "edge_api": {
     "port": 17443

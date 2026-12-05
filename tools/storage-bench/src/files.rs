@@ -16,6 +16,7 @@
 //! the feed's manifest. A crash before that transaction leaves files nothing refers to; start-up
 //! removes them. There is no undo journal.
 
+use picket_core::instance::DataDirLock;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::io::Write;
@@ -356,10 +357,12 @@ pub struct FileStore {
     registry: bool,
     views: HashMap<(String, u64), Option<View>>,
     versions: HashMap<(String, String), Option<control::Version>>,
+    /// The directory's lock ([`crate::scratch::prepare`]), released after everything above.
+    _lock: DataDirLock,
 }
 
 impl FileStore {
-    pub fn open(root: &Path, mode: Mode, compress: bool) -> Result<FileStore> {
+    pub fn open(root: &Path, mode: Mode, compress: bool, lock: DataDirLock) -> Result<FileStore> {
         crate::segstore::set_block_compression(compress);
         std::fs::create_dir_all(root)?;
         for d in ["feeds", "sources", "bundles", "tmp"] {
@@ -379,6 +382,7 @@ impl FileStore {
             registry: crate::segstore::registry_modelled(),
             views: HashMap::new(),
             versions: HashMap::new(),
+            _lock: lock,
         })
     }
 

@@ -20,6 +20,9 @@ schemars.workspace = true
 # `envelope` only: picket-edge-helper, which runs as root, doesn't build it.
 aws-lc-rs = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+# `roots` only: Mozilla's roots as Picket trusts them (core, picket-edge, picket-download).
+webpki-roots = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 object = { version = "=0.41.0", default-features = false, features = ["read", "std"], optional = true }
@@ -35,3 +38,5 @@ package-ci = ["dep:object"]
 testkit = []
 # The secrets envelope (decision record 0131), for core and picket-edge.
 envelope = ["dep:aws-lc-rs", "dep:thiserror"]
+# Mozilla's roots less those with a TLS distrust-after date (`roots`, #73).
+roots = ["dep:webpki-roots", "dep:rustls-pki-types"]

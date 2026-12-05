@@ -26,9 +26,18 @@ pub struct ConnectProxy {
     endpoint: Url,
     address: SocketAddr,
     authorization: Option<HeaderValue>,
-    /// An HTTPS proxy's trust store (PEM): the only roots for the proxy's own certificate.
-    /// `None`: the public roots.
-    trust_store: Option<String>,
+    /// An HTTPS proxy's trust store: what vouches for the proxy's own certificate. `None`: the
+    /// public roots.
+    trust_store: Option<ProxyTrust>,
+}
+
+/// What vouches for an HTTPS proxy's own certificate (#73): a trust store's certificates (PEM),
+/// alone or beside Mozilla's roots. Never a destination inside the tunnel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyTrust {
+    pub pem: String,
+    /// Mozilla's roots are trusted too (the store's `mozilla_roots`).
+    pub mozilla_roots: bool,
 }
 
 impl fmt::Debug for HttpRoute {
@@ -103,9 +112,9 @@ impl HttpRoute {
         }))
     }
 
-    /// The certificates (PEM) that alone vouch for an HTTPS proxy's own certificate; `None` for
-    /// the public roots. Only an HTTPS proxy has a certificate to check.
-    pub fn with_proxy_trust_store(self, trust_store: Option<String>) -> Result<Self> {
+    /// The trust store that vouches for an HTTPS proxy's own certificate; `None` for the public
+    /// roots. Only an HTTPS proxy has a certificate to check.
+    pub fn with_proxy_trust_store(self, trust_store: Option<ProxyTrust>) -> Result<Self> {
         match (self, trust_store) {
             // `None` selects the public roots: it clears a store set before.
             (Self::Connect(mut proxy), None) => {
@@ -121,10 +130,10 @@ impl HttpRoute {
         }
     }
 
-    /// An HTTPS proxy's TLS identity (its TLS server name, else its address) and the
-    /// certificates that alone vouch for it (`None`: the public roots). `None` for a route
-    /// without a TLS hop of its own.
-    pub fn https_proxy(&self) -> Option<(rustls_pki_types::ServerName<'static>, Option<&str>)> {
+    /// An HTTPS proxy's TLS identity (its TLS server name, else its address) and the trust store
+    /// that vouches for it (`None`: the public roots). `None` for a route without a TLS hop of
+    /// its own.
+    pub fn https_proxy(&self) -> Option<(rustls_pki_types::ServerName<'static>, Option<&ProxyTrust>)> {
         let Self::Connect(proxy) = self else { return None };
         if proxy.endpoint.scheme() != "https" {
             return None;
@@ -133,7 +142,7 @@ impl HttpRoute {
             Some(domain) => rustls_pki_types::ServerName::try_from(domain.to_owned()).ok()?,
             None => rustls_pki_types::ServerName::IpAddress(proxy.address.ip().into()),
         };
-        Some((name, proxy.trust_store.as_deref()))
+        Some((name, proxy.trust_store.as_ref()))
     }
 
     pub fn validate_http_destination(&self, url: &Url) -> Result<()> {
@@ -217,12 +226,12 @@ mod tests {
         // `None` after a store clears it: the public roots again.
         let cleared = named
             .clone()
-            .with_proxy_trust_store(Some("PEM".into()))
+            .with_proxy_trust_store(Some(pem()))
             .and_then(|r| r.with_proxy_trust_store(None))
             .unwrap();
         assert_eq!(cleared.https_proxy().map(|(_, t)| t.is_none()), Some(true));
-        let named = named.with_proxy_trust_store(Some("PEM".into())).unwrap();
-        assert_eq!(named.https_proxy().unwrap().1, Some("PEM"));
+        let named = named.with_proxy_trust_store(Some(pem())).unwrap();
+        assert_eq!(named.https_proxy().unwrap().1, Some(&pem()));
         // Its own name is no destination; any other is.
         for url in ["https://relay.example/x", "https://Relay.Example./x"] {
             assert!(
@@ -248,10 +257,17 @@ mod tests {
         // A plain HTTP proxy and SOCKS5 have no TLS hop and take no store.
         let plain = HttpRoute::connect_proxy(addr, false, None, None).unwrap();
         assert!(plain.https_proxy().is_none());
-        assert!(plain.clone().with_proxy_trust_store(Some("PEM".into())).is_err());
+        assert!(plain.clone().with_proxy_trust_store(Some(pem())).is_err());
         assert!(plain.with_proxy_trust_store(None).is_ok());
         let socks = HttpRoute::Socks5(crate::Socks5::new(addr, None).unwrap());
-        assert!(socks.with_proxy_trust_store(Some("PEM".into())).is_err());
+        assert!(socks.with_proxy_trust_store(Some(pem())).is_err());
+    }
+
+    fn pem() -> ProxyTrust {
+        ProxyTrust {
+            pem: "PEM".into(),
+            mozilla_roots: true,
+        }
     }
 
     #[test]

@@ -91,9 +91,11 @@ struct Pool {
 
 pub struct EdgeHttpClient {
     names: Arc<UpstreamNames>,
-    /// The provider's trust store (PEM): its only roots. `None`: the Mozilla roots.
+    /// The provider's trust store (PEM): its only roots, or beside the Mozilla roots with
+    /// `mozilla_roots` (#73). `None`: the Mozilla roots.
     trust_store: Option<Arc<str>>,
-    /// Extra roots beside the Mozilla roots (tests), never beside a trust store.
+    mozilla_roots: bool,
+    /// Extra roots beside the Mozilla roots (tests), never beside a trust store alone.
     extra_roots: Option<Arc<str>>,
     /// The TLS configuration (its root store and session cache), built for the first connection
     /// (#44): a provider that never makes an HTTP request, or is answered from its caches, never
@@ -105,19 +107,22 @@ pub struct EdgeHttpClient {
 
 impl EdgeHttpClient {
     pub fn new(names: Arc<UpstreamNames>, extra_roots: Option<Arc<str>>) -> Self {
-        Self::with_trust_store(names, None, extra_roots)
+        Self::with_trust_store(names, None, false, extra_roots)
     }
 
-    /// A client whose HTTPS requests trust `trust_store` (PEM) alone, when set. The provider gets a
-    /// new client when its store changes (`ProviderSpec::trust_store`).
+    /// A client whose HTTPS requests trust `trust_store` (PEM) when set: alone, or beside the
+    /// Mozilla roots with `mozilla_roots`. The provider gets a new client when its store changes
+    /// (`ProviderSpec::trust_store`).
     pub fn with_trust_store(
         names: Arc<UpstreamNames>,
         trust_store: Option<Arc<str>>,
+        mozilla_roots: bool,
         extra_roots: Option<Arc<str>>,
     ) -> Self {
         Self {
             names,
             trust_store,
+            mozilla_roots,
             extra_roots,
             tls: OnceLock::new(),
             tls_builds: AtomicU32::new(0),
@@ -133,6 +138,7 @@ impl EdgeHttpClient {
                 self.tls_builds.fetch_add(1, Ordering::Relaxed);
                 super::upstream::tls::web_client_config(
                     self.trust_store.as_deref(),
+                    self.mozilla_roots,
                     self.extra_roots.as_deref(),
                     &[b"h2", b"http/1.1"],
                 )
@@ -562,11 +568,15 @@ mod tests {
         });
         let url = format!("https://127.0.0.1:{port}/v1/x");
         let names = || Arc::new(UpstreamNames::detached());
-        let trusted = EdgeHttpClient::with_trust_store(names(), Some(cert.pem().into()), None);
+        let trusted = EdgeHttpClient::with_trust_store(names(), Some(cert.pem().into()), false, None);
         let r = trusted.send(request(&url)).await.unwrap();
         assert_eq!(r.status, 200);
-        let elsewhere =
-            EdgeHttpClient::with_trust_store(names(), Some(other.pem().into()), Some(cert.pem().into()));
+        let elsewhere = EdgeHttpClient::with_trust_store(
+            names(),
+            Some(other.pem().into()),
+            false,
+            Some(cert.pem().into()),
+        );
         assert!(
             elsewhere.send(request(&url)).await.is_err(),
             "only the store is trusted"
@@ -574,6 +584,15 @@ mod tests {
         // Without a store the test hook's extra root applies beside the Mozilla roots.
         let public = EdgeHttpClient::new(names(), Some(cert.pem().into()));
         assert_eq!(public.send(request(&url)).await.unwrap().status, 200);
+        // #73: a store that adds the Mozilla roots (the extra root stands in for them) trusts
+        // them beside its own certificates.
+        let beside = EdgeHttpClient::with_trust_store(
+            names(),
+            Some(other.pem().into()),
+            true,
+            Some(cert.pem().into()),
+        );
+        assert_eq!(beside.send(request(&url)).await.unwrap().status, 200);
         server.abort();
     }
 }

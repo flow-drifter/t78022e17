@@ -29,7 +29,7 @@ says what core serves instead, and where it serves something other than what was
   `/logs/totals` counts at most 74 hourly partitions, newest first: the default 72 h retention
   whole; past that it says `complete: false` and where counting began (`from`).
 - **Separate reads rather than wider entity views** where the answer depends on more than the
-  object (`/profiles/{id}/lookup-scopes`, `/profiles/{id}/managed`, `/feed-formats`,
+  object (`/profiles/{id}/lookup-scopes`, `/profiles/{id}/managed` (removed by #72), `/feed-formats`,
   `/devices/{key}/protection`, `/profiles/{id}/reach`, `/references`): the entity CRUD views stay
   the stored objects, so a form that reads an object and writes it back never sends derived
   fields.
@@ -87,8 +87,8 @@ core cannot know when a file first went without a feed.
 ### Which controls apply (A-10, A-12)
 
 `GET /feed-formats` says what each format holds; `FeedStatus.applicable` says, per setting path,
-whether it acts for this feed and why not; `GET /profiles/{id}/managed` lists the fields Picket
-manages on the DNSSEC validator's profile. In the schema, `x-picket.applies_when` marks fields
+whether it acts for this feed and why not; `GET /profiles/{id}/managed` listed the fields Picket
+managed on the DNSSEC validator's profile (gone with that profile, #72). In the schema, `x-picket.applies_when` marks fields
 that act only for some values of another (a bundle's tiering fields for block bundles) and
 `x-picket.applies: restart` the settings read at start. Labels stay in the UI (`lib/terms.ts`):
 presentation text in the schema would be a second source the UI cannot word consistently.

@@ -275,6 +275,7 @@ impl Upstream {
             port: cfg.port,
             tls_host: cfg.tls_host.clone(),
             trust_store: cfg.trust_store.clone(),
+            mozilla_roots: cfg.mozilla_roots,
             path: cfg.path.clone(),
         };
         Ok(Arc::new(Self {

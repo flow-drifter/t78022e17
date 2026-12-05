@@ -18,10 +18,6 @@ fuzz_target!(|data: &[u8]| {
         "cloudflare".into(),
         picket_core::config::system::cloudflare_group(),
     );
-    m.profiles.insert(
-        "dnssec-validator".into(),
-        picket_core::config::system::dnssec_profile(),
-    );
     if let Ok(x) = serde_json::from_value::<ProfileDef>(v.clone()) {
         m.profiles.insert(x.id.clone(), x);
     }

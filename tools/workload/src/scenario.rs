@@ -796,7 +796,10 @@ async fn configure(inst: &Instance) -> Result<()> {
     // The firewall helper isn't part of this harness (#156 owns reply-side firewall costs).
     prof["firewall"]["add_entries"] = json!(false);
     a.send(reqwest::Method::PUT, "/profiles/default", &prof).await?;
-    // Keep the run off the network: the validator profile's group is Cloudflare's.
+    // Keep the run off the network on builds before #72, whose `dnssec-validator` profile used
+    // Cloudflare's group (every edge connected to it). Later builds have no such profile (the
+    // call fails and is ignored): the audit resolves from core through `dnssec.group`, and the
+    // bench's plain upstream gives it nothing to check.
     let _ = a
         .patch_entity("profiles", "dnssec-validator", json!({(upstream): "bench"}))
         .await;

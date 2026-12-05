@@ -1,5 +1,5 @@
 // Trust stores (#11, decision record 0220): named sets of certificates that upstreams, providers
-// and HTTPS proxies trust in place of the public certificate authorities.
+// and HTTPS proxies trust beside the public certificate authorities, or in place of them (#73).
 import { Link } from "@tanstack/react-router";
 import { PlusIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { useEntities } from "@/api/queries";
 import type { TrustStoreDef } from "@/api/types";
 import { formatTime, timeOrder } from "@/lib/format";
-import { PUBLIC_ROOTS, certificateCount, earliest, expiryOf } from "./certificates";
+import { PUBLIC_ROOTS, addsMozilla, earliest, effectiveRoots, expiryOf } from "./certificates";
 import { useTrustStoreUsers } from "./usage";
 
 function NewTrustStore() {
@@ -28,6 +28,8 @@ function NewTrustStore() {
 /** The first certificate to expire, with whether it has or soon will. */
 function EarliestExpiry({ store }: { store: TrustStoreDef }) {
   const first = earliest(store);
+  // A store of Mozilla's roots alone has no certificate of its own to expire (#73).
+  if (!first && (store.pem ?? "").trim() === "" && addsMozilla(store)) return <span className="text-muted-foreground">None of its own</span>;
   if (!first) return <span className="text-muted-foreground">Not read</span>;
   const state = expiryOf(first.not_after);
   return (
@@ -76,7 +78,7 @@ function trustStoreColumns(usersOf: ReturnType<typeof useTrustStoreUsers>): Colu
         </Link>
       ),
     },
-    { id: "certificates", header: "Certificates", priority: "detail", align: "right", sort: (a, b) => (a.certificates?.length ?? 0) - (b.certificates?.length ?? 0), cell: (t) => certificateCount(t.certificates?.length ?? 0) },
+    { id: "certificates", header: "Trusts", priority: "detail", sort: (a, b) => (a.certificates?.length ?? 0) - (b.certificates?.length ?? 0), cell: (t) => effectiveRoots(t) },
     { id: "expiry", header: "Earliest expiry", priority: "detail", sort: (a, b) => timeOrder(earliest(a)?.not_after, earliest(b)?.not_after), cell: (t) => <EarliestExpiry store={t} /> },
     { id: "users", header: "Used by", priority: "detail", cell: (t) => <UsedByCell users={usersOf(t.id)} /> },
   ];
@@ -90,7 +92,7 @@ export function TrustStoresPage() {
     <div className="space-y-4">
       <PageHeader
         title="Trust stores"
-        description={`Certificate authorities you choose to trust instead of the public ones: for a resolver, feed server, lookup service or HTTPS proxy whose certificate comes from your own authority. Anything that names no trust store trusts the default, ${PUBLIC_ROOTS}.`}
+        description={`Certificate authorities you choose to trust, beside the public ones or in their place: for a resolver, feed server, lookup service or HTTPS proxy whose certificate comes from your own authority. Anything that names no trust store trusts the default, ${PUBLIC_ROOTS}.`}
         actions={<NewTrustStore />}
       />
       <QueryView query={stores} what="Trust stores" rows={4}>

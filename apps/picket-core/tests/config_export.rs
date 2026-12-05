@@ -374,7 +374,8 @@ async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
     let mut params = rcgen::CertificateParams::new(vec!["lan-ca.example".to_string()]).unwrap();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let pem = params.self_signed(&key).unwrap().pem();
-    doc["configuration"]["trust_stores"] = json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem}]);
+    // #73: the flag goes with the store; this one trusts its certificate alone.
+    doc["configuration"]["trust_stores"] = json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem, "mozilla_roots": false}]);
     doc["configuration"]["upstreams"].as_array_mut().unwrap().push(json!({"id": "lan-dot", "name": "LAN DoT",
         "protocol": "dot", "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan",
         "trust_store": "lan-ca"}));
@@ -386,7 +387,7 @@ async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
     let (_, exported) = export(&c).await;
     assert_eq!(
         exported["configuration"]["trust_stores"],
-        json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem}]),
+        json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem, "mozilla_roots": false}]),
         "the entity as stored, without the read-only summaries"
     );
     let up = exported["configuration"]["upstreams"]
@@ -402,6 +403,8 @@ async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
         ("/configuration/trust_stores/0/pem", json!(format!("{pem}{private}"))),
         ("/configuration/feed_providers/0/trust_store", json!("absent")),
         ("/configuration/trust_stores", json!([])),
+        // No certificate is refused while the store doesn't add Mozilla's roots.
+        ("/configuration/trust_stores/0/pem", json!("")),
     ] {
         let mut bad = exported.clone();
         *bad.pointer_mut(path).unwrap() = invalid;
@@ -415,6 +418,48 @@ async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
         exported["configuration"]["trust_stores"],
         "nothing was replaced"
     );
+}
+
+/// #72: an export from before the DNSSEC audit resolved from core is refused, as retired
+/// settings are: `dnssec.listener`, `dnssec.source_ips`, and the `dnssec-validator` system
+/// profile; nothing is replaced. `dnssec.group` round-trips.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_with_the_edge_listener_audit_path_is_refused() {
+    let (srv, _) = server().await;
+    let c = core_with(&srv).await;
+    let (_, doc) = export(&c).await;
+    assert_eq!(doc["configuration"]["settings"].get("dnssec.listener"), None);
+    let mut validator = doc["configuration"]["profiles"][0].clone();
+    validator["id"] = json!("dnssec-validator");
+    validator["name"] = json!("DNSSEC validator");
+    validator["system"] = json!(true);
+    for (what, bad) in [
+        ("dnssec.listener", {
+            let mut d = doc.clone();
+            d["configuration"]["settings"]["dnssec.listener"] = json!("doh-lan");
+            d
+        }),
+        ("dnssec.source_ips", {
+            let mut d = doc.clone();
+            d["configuration"]["settings"]["dnssec.source_ips"] = json!(["192.0.2.1/32"]);
+            d
+        }),
+        ("the dnssec-validator profile", {
+            let mut d = doc.clone();
+            d["configuration"]["profiles"].as_array_mut().unwrap().push(validator.clone());
+            d
+        }),
+    ] {
+        let r = restore(&c, &bad).await;
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY, "{what}");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("dnssec"), "{what}: {body}");
+    }
+    let mut ok = doc.clone();
+    ok["configuration"]["settings"]["dnssec.group"] = json!("cloudflare");
+    let r = restore(&c, &ok).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    assert_eq!(export(&c).await.1["configuration"]["settings"]["dnssec.group"], json!("cloudflare"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -876,10 +921,6 @@ async fn an_older_document_restores_with_defaults() {
         1
     );
     // System objects are created again (core.md §2).
-    assert_eq!(
-        q_i64(&b, "SELECT count(*) FROM profiles WHERE id = 'dnssec-validator'").await,
-        1
-    );
     assert_eq!(
         q_i64(&b, "SELECT count(*) FROM feeds WHERE id = 'manual-block'").await,
         1

@@ -457,7 +457,7 @@ describe("an upstream group", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/upstream-groups/nextdns-abc123"), T);
   });
 
-  it("lists core's resolver, the cross-check and the dns lookup providers that name it, and what a change does to them (#11)", async () => {
+  it("lists core's resolver, the cross-check, the DNSSEC audit and the dns lookup providers that name it, and what a change does to them (#11, #72)", async () => {
     const settings = fixtures["/settings"] as { settings: Rec };
     core([
       { method: "GET", path: "/settings", body: { ...settings, settings: { ...settings.settings, resolver: { group: "cloudflare" }, crosscheck: { ...(settings.settings.crosscheck as Rec), enabled: true, group: "cloudflare" } } } },
@@ -469,9 +469,11 @@ describe("an upstream group", () => {
     expect(users).toHaveTextContent(/Lookup provider\s*Cloudflare check\s*sends its verdict queries to it/);
     expect(within(users).getByRole("link", { name: "Core's resolver" })).toHaveAttribute("href", "/settings?tab=feeds");
     expect(within(users).getByRole("link", { name: "Cross-check" })).toHaveAttribute("href", "/settings?tab=dnssec");
+    // The audit's group is Cloudflare's by default.
+    expect(within(users).getByRole("link", { name: "DNSSEC audit" })).toHaveAttribute("href", "/settings?tab=dnssec");
     expect(within(users).queryByRole("link", { name: "Other" })).toBeNull();
     const form = screen.getByRole("form", { name: "Edit upstream group" });
-    expect(form).toHaveTextContent("Core's resolver and Cross-check use the changed upstreams from the save on, on core.");
+    expect(form).toHaveTextContent("Core's resolver, Cross-check and DNSSEC audit use the changed upstreams from the save on, on core.");
     expect(form).toHaveTextContent("The lookup provider Cloudflare check asks the changed upstreams once core and the edges have the change");
   });
 
@@ -496,11 +498,11 @@ describe("an upstream group", () => {
     renderApp("/upstream-groups/spare");
     expect(await screen.findByText(/What uses it is not known: part of the configuration could not be read/, undefined, T)).toBeInTheDocument();
     const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
-    expect(form).toHaveTextContent("What uses this group (profiles, forward zones, core's resolver, the cross-check, lookup providers) is not known yet.");
+    expect(form).toHaveTextContent("What uses this group (profiles, forward zones, core's resolver, the cross-check, the DNSSEC audit, lookup providers) is not known yet.");
     expect(form).not.toHaveTextContent("Nothing uses it");
   });
 
-  it("warns, before saving, that core's resolver and a lookup provider would refuse a plain member or more than 8 (#11)", async () => {
+  it("warns, before saving, that core's resolver, the DNSSEC audit and a lookup provider would refuse a plain member or more than 8 (#11, #72)", async () => {
     const user = userEvent.setup();
     const settings = fixtures["/settings"] as { settings: Rec };
     const more = Array.from({ length: 4 }, (_, i) => ({ id: `extra-${i}`, name: `Extra ${i}`, protocol: "dot", ip: `9.9.9.${10 + i}`, port: 853, tls_host: "dns.example", path: null, operator: "example", trust_store: null }));
@@ -522,6 +524,8 @@ describe("an upstream group", () => {
     }
     const warning = (await within(form).findByText("Core refuses these upstreams for what uses this group", undefined, T)).closest("[data-slot=attention]") as HTMLElement;
     expect(warning).toHaveTextContent("Core's resolver uses this group, and it has 9 upstreams; at most 8 are taken");
+    // The audit asks the Cloudflare group by default.
+    expect(warning).toHaveTextContent("The DNSSEC audit uses this group, and it has 9 upstreams; at most 8 are taken");
     expect(warning).toHaveTextContent("The lookup provider Cloudflare check sends its verdict queries to this group, and it has 9 upstreams; at most 8 are taken");
   });
 
@@ -739,24 +743,27 @@ describe("what uses a Network object", () => {
 
   it("a group is used by profiles and forward zones; a zone by the profiles that list it", () => {
     expect(groupUsers("g", [profile("p1", "g"), profile("p2", "other")], [{ id: "z", zone: "lan", group: "g" }]).map((c) => `${c.kind} ${c.label}`)).toEqual(["Profile p1", "Forward zone lan"]);
-    // #11: core's resolver, the cross-check (on or off) and dns lookup providers whose servers are the group.
-    const more = { settings: { resolver: { group: "g" }, crosscheck: { enabled: false, group: "g" } }, lookupProviders: [{ id: "lp", name: "LP", config: { servers: { group: "g" } } }, { id: "list", config: { servers: [{ ip: "9.9.9.9" }] } }] } as Parameters<typeof groupUsers>[3];
+    // #11, #72: core's resolver, the cross-check (on or off), the DNSSEC audit and dns lookup providers whose servers are the group.
+    const more = { settings: { resolver: { group: "g" }, crosscheck: { enabled: false, group: "g" }, dnssec: { group: "g" } }, lookupProviders: [{ id: "lp", name: "LP", config: { servers: { group: "g" } } }, { id: "list", config: { servers: [{ ip: "9.9.9.9" }] } }] } as Parameters<typeof groupUsers>[3];
     expect(groupUsers("g", [], [], more).map((c) => `${c.kind} ${c.label}: ${c.effect}`)).toEqual([
       "Setting Core's resolver: looks up the servers of feeds and lookup providers through it",
       "Setting Cross-check: names it (the cross-check is off)",
+      "Setting DNSSEC audit: asks it for the keys that sign audited answers",
       "Lookup provider LP: sends its verdict queries to it",
     ]);
+    const off = { settings: { dnssec: { group: "g", audit: { enabled: false } } } } as Parameters<typeof groupUsers>[3];
+    expect(groupUsers("g", [], [], off).map((c) => `${c.label}: ${c.effect}`)).toEqual(["DNSSEC audit: names it (the audit is off)"]);
     expect(groupUsers("other", [], [], more)).toEqual([]);
     expect(zoneUsers("z", [profile("p1", "g", ["z"]), profile("p2", "g")]).map((c) => c.label)).toEqual(["p1"]);
   });
 
-  it("a listener is needed by the DNSSEC audit that names it and by a redirect only it serves", () => {
+  it("a listener is needed by a redirect only it serves", () => {
     const dns = (id: string, interfaces: string[]) => ({ id, proto: "dns", edges: ["e1"], interfaces }) as ListenerDef;
     const edge = { id: "e1", name: "gw", unifi: { redirect: { interfaces: ["br0"], ipv6: true } } } as EdgeView;
     const l = dns("dns-lan", ["br0", "br1"]);
-    expect(listenerUsers(l, [l], [edge], { dnssec: { listener: "dns-lan" } }).map((c) => c.label)).toEqual(["DNSSEC audit", "gw"]);
+    expect(listenerUsers(l, [l], [edge]).map((c) => c.label)).toEqual(["gw"]);
     // Another plain-DNS listener on the edge that accepts the redirected network takes over.
-    expect(listenerUsers(l, [l, dns("dns-2", ["br0"])], [edge], undefined)).toEqual([]);
+    expect(listenerUsers(l, [l, dns("dns-2", ["br0"])], [edge])).toEqual([]);
   });
 
   it("a group's transport is encrypted, plain, or a mix core refuses", () => {

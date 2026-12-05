@@ -43,6 +43,10 @@ impl Cfg {
         })
     }
 
+    fn model(&self) -> picket_core::config::Model {
+        store::load_model(&self.conn).unwrap()
+    }
+
     fn ok(&mut self, kind: EntityKind, v: Value) {
         if let Err(e) = self.create(kind, v.clone()) {
             panic!("{kind:?} {v}: {e}");
@@ -665,15 +669,6 @@ fn references_clients_and_settings() {
         "unknown_profile",
     );
     refused(c.settings(json!({"default_profile": "nope"})), "unknown_profile");
-    // The dnssec-validator profile stays unfiltered.
-    refused(
-        c.update(
-            EntityKind::Profile,
-            "dnssec-validator",
-            json!({"name": "v", "block": ["block-common"], "query_log": "none", "firewall": {"add_entries": false}}),
-        ),
-        "validator_filtered",
-    );
 }
 
 #[test]
@@ -683,7 +678,6 @@ fn system_objects_and_journal() {
         (EntityKind::Feed, "canaries"),
         (EntityKind::Feed, "lookup-exclude"),
         (EntityKind::Bundle, "warn-common"),
-        (EntityKind::Profile, "dnssec-validator"),
         (EntityKind::UpstreamGroup, "cloudflare"),
     ] {
         assert!(
@@ -1250,7 +1244,13 @@ fn trust_stores_must_hold_certificates() {
     let garbage = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
     let store = |pem: &str| json!({"id": "ca", "name": "CA", "pem": pem});
     refused(c.create(EntityKind::TrustStore, store(garbage)), "bad_trust_store");
-    refused(c.create(EntityKind::TrustStore, store("")), "bad_trust_store");
+    // #73: a store may hold no certificate only while it adds Mozilla's roots (the default).
+    refused(
+        c.create(EntityKind::TrustStore, json!({"id": "ca", "name": "CA", "pem": "", "mozilla_roots": false})),
+        "bad_trust_store",
+    );
+    c.ok(EntityKind::TrustStore, json!({"id": "public", "name": "Public", "pem": ""}));
+    assert!(c.model().trust_stores["public"].mozilla_roots, "on by default");
     let up = |ts: &str| {
         json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.9", "port": 853,
                "tls_host": "dns.quad9.net", "operator": "quad9", "trust_store": ts})
@@ -1289,6 +1289,43 @@ fn trust_stores_must_hold_certificates() {
         "group_not_encrypted",
     );
     refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("q9".into())), "unknown_upstream_group");
+}
+
+/// #72: the DNSSEC audit names a shared group whose members are all DoT or DoH, the system
+/// `cloudflare` group by default, with no independence rule; a group it names can't be deleted;
+/// `dnssec.listener` and `dnssec.source_ips` are gone.
+#[test]
+fn the_dnssec_audit_names_an_encrypted_group() {
+    let mut c = Cfg::new();
+    assert_eq!(c.model().settings.dnssec.group, "cloudflare");
+    refused(c.settings(json!({"dnssec": {"group": "nope"}})), "unknown_upstream_group");
+    c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
+    c.ok(EntityKind::UpstreamGroup, json!({"id": "plain", "name": "plain", "upstreams": ["lan"]}));
+    refused(c.settings(json!({"dnssec": {"group": "plain"}})), "group_not_encrypted");
+    c.ok(
+        EntityKind::Upstream,
+        json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.9", "port": 853,
+               "tls_host": "dns.quad9.net", "operator": "quad9"}),
+    );
+    c.ok(EntityKind::UpstreamGroup, json!({"id": "q9", "name": "q9", "upstreams": ["q9"]}));
+    // No independence rule: the group may forward devices' queries too.
+    c.ok(EntityKind::Profile, json!({"id": "p", "name": "p", "upstream_group": "q9"}));
+    c.settings(json!({"dnssec": {"group": "q9"}})).unwrap();
+    refused(
+        c.update(EntityKind::UpstreamGroup, "q9", json!({"id": "q9", "name": "q9", "upstreams": ["lan"]})),
+        "group_not_encrypted",
+    );
+    c.apply(EntityKind::Profile, Op::Delete("p".into())).unwrap();
+    refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("q9".into())), "unknown_upstream_group");
+    let refs = picket_core::config::refs::of(&c.model(), EntityKind::UpstreamGroup, "q9");
+    assert!(
+        refs.used_by.iter().any(|r| r.role == "dnssec" && r.field == "dnssec.group"),
+        "{:?}",
+        refs.used_by
+    );
+    for retired in [json!({"dnssec": {"listener": "doh"}}), json!({"dnssec": {"source_ips": ["10.0.0.1/32"]}})] {
+        assert!(c.settings(retired.clone()).is_err(), "{retired}");
+    }
 }
 
 #[test]
@@ -1471,14 +1508,6 @@ fn profile_warnings() {
         )
         .unwrap_or_else(|e| panic!("{id}: {e:?}"));
     }
-    // The validator profile admits only core: no warning for it.
-    let issues =
-        picket_core::config::validate::validate(&picket_core::config::store::load_model(&c.conn).unwrap());
-    assert!(
-        !issues
-            .iter()
-            .any(|i| i.id == "dnssec-validator" && i.code == "no_sources")
-    );
 }
 
 #[test]

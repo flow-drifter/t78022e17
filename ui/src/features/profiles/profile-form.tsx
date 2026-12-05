@@ -17,7 +17,7 @@ import { COUPLED_FIELDS, mergeKeepingMine } from "@/lib/merge";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { profileFollowKey } from "./data";
-import { FIELDS, bodyOf, changeLines, changedFields, defaultOf, fieldOf, hiddenWhy, isValidator, provenanceOf, validateProfile, valueWords, valuesOf, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
+import { FIELDS, bodyOf, changeLines, changedFields, defaultOf, fieldOf, hiddenWhy, provenanceOf, validateProfile, valueWords, valuesOf, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
 
 /** The reader chose not to save over a change made elsewhere: nothing was written, the choice stays open. */
 class KeptOpen extends Error {
@@ -33,8 +33,6 @@ export interface ProfileFormApi {
   saved: ProfileDef | undefined;
   savedValues: ProfileValues;
   creating: boolean;
-  /** The DNSSEC validator's system profile: Picket holds parts of it fixed. */
-  validator: boolean;
   /** Sets the value at a field path (`"query_log"`, `"block_response.ttl"`). */
   set: (path: string, value: unknown) => void;
   /** What a `Field` needs for the field at a path: the id the error summary links to, and its problem. */
@@ -88,7 +86,6 @@ export function useProfileForm({
   // The form stays mounted across the page's tabs: switching one is not leaving.
   const guard = usePageDraftGuard({ staysOnPage: true });
   const creating = saved === undefined;
-  const validator = isValidator(saved);
   const start = React.useMemo(() => valuesOf(saved ?? initial), [saved, initial]);
   const savedValues = React.useMemo(() => valuesOf(saved), [saved]);
   const existingIds = React.useMemo(() => (profiles.data ?? []).map((p) => p.id ?? ""), [profiles.data]);
@@ -99,7 +96,7 @@ export function useProfileForm({
     initial: start,
     // The entity the form's draft was edited from (`base` below) is what a save checks core still has.
     source: saved,
-    validate: (x) => validateProfile(x, { creating, existingIds, validator }),
+    validate: (x) => validateProfile(x, { creating, existingIds }),
     save: async (values, { overwrite, base }) => {
       const key = profileFollowKey(values.id);
       const write = async (args: Parameters<typeof save.mutateAsync>[0], what: string) => {
@@ -170,7 +167,7 @@ export function useProfileForm({
   const unshown: Record<string, string> = {};
   for (const [path, message] of Object.entries(form.errors)) {
     const owner = fieldOf(path);
-    const why = owner ? hiddenWhy(owner, v, validator) : "";
+    const why = owner ? hiddenWhy(owner, v) : "";
     if (owner && why === null) {
       if (!byField.has(owner)) byField.set(owner, message);
     } else unshown[path] = why ?? "";
@@ -250,20 +247,19 @@ export function useProfileForm({
     saved,
     savedValues,
     creating,
-    validator,
     set,
     field,
-    prov: (path) => provenanceOf(path, v, saved),
+    prov: (path) => provenanceOf(path, v),
     reset: (path) => set(path, defaultOf(path)),
     errorsIn,
     notesIn: (paths) =>
       paths
-        .filter((p) => provenanceOf(p, v, saved)?.source === "override")
+        .filter((p) => provenanceOf(p, v)?.source === "override")
         .map((p) => {
           const f = fieldOf(p);
           return { label: f ? FIELDS[f].label : p, value: valueWords(p, v) };
         }),
-    shown: (path) => hiddenWhy(path, v, validator) === null,
+    shown: (path) => hiddenWhy(path, v) === null,
     labels,
     unshown,
     guard,

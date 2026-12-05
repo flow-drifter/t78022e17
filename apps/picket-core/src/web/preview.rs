@@ -638,7 +638,6 @@ pub async fn preview(
         None
     };
     let entries = s.entries.diagnostic();
-    let core_ips = s.core_ips();
     let state = s.clone();
     let store = s.logs.writer().store().clone();
     let out =
@@ -654,7 +653,6 @@ pub async fn preview(
                     c,
                     &entries,
                     &caches,
-                    &core_ips,
                     &current,
                     proposed.as_ref(),
                     &served.config_id,
@@ -823,7 +821,6 @@ fn evaluate(
     c: &Connection,
     entries: &crate::entries::Entries,
     caches: &replay::ReplayCaches,
-    core_ips: &[IpAddr],
     current: &Model,
     proposed: Option<&Model>,
     config_id: &str,
@@ -849,7 +846,6 @@ fn evaluate(
             }
             let state = crate::edges::render::EdgeState {
                 bundle_heads: heads.clone(),
-                core_ips: core_ips.to_vec(),
                 lookup_modules: live
                     .hello
                     .as_ref()

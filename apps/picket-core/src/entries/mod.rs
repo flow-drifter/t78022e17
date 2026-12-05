@@ -303,6 +303,31 @@ pub trait EntrySource {
         limit: usize,
     ) -> Result<Page<KeyCursor>>;
 
+    /// [`Self::feed_keys`] that stops once it has examined `scan` stored records, whether or not
+    /// `filter` took them (at the end of the key's, or address's, group that reaches it): a heavy step stays bounded on a feed whose records the filter mostly
+    /// skips (core.md §3), such as the plain addresses of an `ip` feed under
+    /// [`KeyFilter::KeyedBlocks`]. Such a page holds fewer than `limit` entries, possibly none,
+    /// and still has a cursor: the paging rule of the module docs holds only for pages that end
+    /// on `limit` or at the feed's end. The cursor resumes after the last record examined. A
+    /// source that reads nothing it does not yield may ignore `scan`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "feed_keys' arguments and the scan budget"
+    )]
+    fn feed_keys_bounded(
+        &self,
+        feed: FeedRun<'_>,
+        rule_type: RuleType,
+        range: Option<(&str, &str)>,
+        filter: KeyFilter,
+        cursor: Option<&KeyCursor>,
+        limit: usize,
+        scan: usize,
+    ) -> Result<Page<KeyCursor>> {
+        let _ = scan;
+        self.feed_keys(feed, rule_type, range, filter, cursor, limit)
+    }
+
     /// The distinct keys `k` with `after < k < hi` under which some feed of `feeds` has a `dns`
     /// entry, ascending, at most `limit`.
     fn keys_between(&self, feeds: &[FeedRun<'_>], after: &str, hi: &str, limit: usize)
