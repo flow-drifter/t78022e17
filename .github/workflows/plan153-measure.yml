@@ -104,7 +104,7 @@ jobs:
       - name: Item 3, the cold probe, on the binaries the campaign built
         run: |
           mkdir -p /tmp/plan153-probe
-          /tmp/plan153-work/bin/plan153_bundle_measure arm-cold-probe \
+          /tmp/plan153-work/target-tests/release/examples/plan153_bundle_measure arm-cold-probe \
             /tmp/plan153-work/feeds/keys_scale1.txt \
             /tmp/plan153-work/feeds/keys_old.txt \
             /tmp/plan153-probe \
