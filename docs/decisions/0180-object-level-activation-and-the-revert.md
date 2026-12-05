@@ -1120,7 +1120,8 @@ Tests:
     `batches_and_their_revert_peaks` now holds a batch of several steps to both its peaks plus
     the reserve (`batch::reserve`), and checks such a batch is there.
 24. Optional, not done: holding union mode and the transitional runtime to the degraded gate's
-    assertion (below, "The gate", at its end).
+    assertion (below, "The gate", at its end; #54 narrowed what the variant drops, and #86 holds
+    the union half's open question).
 
 0180 and simplifications:
 25. **This record listed "not yet" items while it said nothing was left.** Built: a resume of a
@@ -1157,11 +1158,14 @@ thread while the activation holds its lock (`block_in_place`), so each query loa
 stored.
 
 Each seed draws an old and a new object over allow bundles `w`, `x` and block bundles `a`, `b`,
-`c` (blocks, exceptions, `$important`, host mappings and `$dnsrewrite` rules over ten names, keys
-placed hot or cold, random shard caps), three profiles' allow and block lists (order included),
-and a client table of four entries (a `/32` inside a `/24` among them) whose profiles change. The
-corpus asks every name, a subdomain and a near miss from five addresses (each entry's, one only
-the range holds, one no entry names).
+`c` (blocks, exceptions, `$important`, `$client` and `$ctag` conditions, host mappings and
+`$dnsrewrite` rules over ten queried names and the two CNAME aliases their answers go through,
+keys placed hot or cold, random shard caps), three profiles' allow and block lists (order
+included), each profile's `response_checks` and its lookup attachment, the lookup provider those
+attach with its own scope lists and the verdict its set gives each of its names, and a client
+table of four entries (a `/32` inside a `/24` among them, each with tags) whose profiles change.
+The corpus asks every name, a subdomain and a near miss from five addresses (each entry's, one
+only the range holds, one no entry names).
 
 Checked, for every seed:
 - forward: every publication leaves unblocked what both revisions leave unblocked, and answers
@@ -1239,21 +1243,108 @@ skipped) and `retried` (one whose target went live after all). At the commit, th
 2 skipped and 1 retried in the plain and `step_by_step` variants, 3 and 2 in the degraded one,
 and 4 and 4 under random headroom, with no violation.
 
-Two forms of the skip are not in the gate:
-- T superseded before its attempt starts (core offering T, then T2 before the edge begins T).
-  The edge fetches and converges in the same round, so whether it begins T depends on timing.
-  When it doesn't begin T, it never saw T, and the change is an ordinary transition to T2.
-- T2 arriving while T's revert is pending. The gate offers T2 once the revert ended.
-  `core_going_back_to_o_finishes_a_pending_revert` covers O's own object arriving then.
+The skip's second form, T superseded before its attempt starts (core offering T, then T2 before
+the edge begins T), joined the gate with #54, below. Its third, T2 arriving while T's revert is
+pending, has not; the gate offers T2 once the revert ended, and
+`core_going_back_to_o_finishes_a_pending_revert` covers O's own object arriving then.
 
 At the gate's commit, the activation of then failed it as expected: over the 8 fixed seeds, 182
 violations. Forward and back, a client's query is blocked, or answered by a rewrite no revision
 gives, while the bundles swap ahead of the config that moves the client or reorders its lists;
 and each failed attempt stays part-way instead of reverting to O.
 
-Not yet in the gate, and to add as the executor grows: verdict sets and provider scopes (a
-tainted profile with an attached provider), the skipped object's two other forms (above: T
-superseded before its attempt starts, T2 while T's revert is pending), a restart mid-attempt
-and mid-revert, CNAME chains for the response stage, and `$client` / `$ctag` contexts. Nor are
-union mode and the transitional runtime under the degraded variant: it drops every query whose
-profile lists a split bundle, union-mode ones included (the joint review's optional item 24).
+**What #54 added.** The paragraph that closed this section listed seven cases the gate was meant
+to hold and didn't. Five are in it now, each with a coverage counter the gate asserts, so a draw
+that stops reaching one fails the run rather than quietly weakening it. Every count recorded
+above describes the gate as it stood before this: a revision draws more now, so each seed's
+objects differ and those figures are history, not a current reading. The cases:
+
+- **A lookup provider and its verdict set** (`objects::ProviderSpec`), with the provider's own
+  `scope` lists, an attachment's lists per profile and the verdict each of `VERDICT_NAMES` gets,
+  so the taint and closure of §3.3 run over a provider unit: a tainted profile reaches the units
+  it attaches `before_answer`, a staged unit its changing scope bundles, and a changed verdict-set
+  head its unit. The gate builds one set per set of verdicts, so two revisions holding the same
+  verdicts share its head id; built twice it would carry two `obtained_at` stamps, its id would
+  differ, and every transition would stage the unit for its set alone — hiding the staging the
+  profile causes. The provider's RAM verdict tier is off (`cache.max_mib` 0): an entry there is
+  dropped only for a set record at least as new, so a Clean the module answered while a verdict
+  directory was detached, or a set read gave up on, would outlive the next set and differ from
+  what a fresh edge answers. The counters, `verdict_sets` and `provider_scoped`, count the
+  revisions the gate served that attach the provider, since one no profile attaches is stripped
+  from the config before a plan is made.
+- **CNAME chains for the response stage.** The gate's upstream answers each of `CNAMED` with a
+  chain through its alias (`VIA`), rules are written for the aliases as for any other name, and
+  each profile draws `response_checks`. A block on the alias then replaces the answer at step 5.
+  Counter: `cname_blocked`, which counts only a revision that blocks such a query although no
+  bundle its profile reads writes a rule for the queried name itself.
+- **`$client` and `$ctag` contexts**, as rule forms of the block bundles, over client entries that
+  now carry tags. The counters take the two modifiers apart: `client_named` is one name answering
+  two ways to two clients of one profile that differ only in whether `$client` names them, and
+  `client_tagged` two that differ only in the tag `$ctag` asks for. With the same profile and the
+  same bundles, nothing else can tell either pair apart, so neither counter can stand in for the
+  other.
+- **T superseded before its attempt starts.** The mock core's config-fetch hold point, the
+  deterministic kind record 0004 asks for, settles it: the gate waits for the edge to have settled
+  on O (its activation over and the fetch the session's welcome wakes behind it, which could
+  otherwise be answered with T), shuts the hold, offers T, sets T2 while the fetch waits, then
+  releases it. The edge's one fetch is answered with T2 and it never sees T, so the change is an
+  ordinary transition to T2, held to O's and T2's answers. That the edge never began T comes from
+  the event order: once T2's `activation_started` is at core, T's would be there too had it
+  happened. Counter: `superseded`, in every variant but random headroom — a superseded T never
+  runs, and every seed fails there, for the batched reverts that variant is for.
+- **More of the degraded variant held** (part of item 24, which stays open). The variant dropped
+  every query whose profile listed a split bundle, so the assertion never reached a publication of
+  a union or of the transitional runtime at all. `objects::untouched` now drops a query only where
+  a split bundle can decide it: a profile serving it reads that bundle — in its ladder, in its
+  attachment's lists or, for an attached provider, in the provider's own scope — and the bundle
+  writes a rule for the query's name, a parent of it, or the alias its answer goes through. A
+  bundle with no such rule matches nothing of the query in any state of a split, since a split
+  moves keys between shards and can't invent one. That narrowing also fixed a soundness bug of
+  the rule it replaced, which asked each revision whether *its own* copy of a split bundle decided
+  the query: a bundle read under O whose rule for the name arrives only in T slipped through both
+  halves and was held, and a simulation over 500 seeds false-blocked on 16 of them.
+  `union_decided` counts the queries a split bundle in union mode decides, which is what holding
+  union mode would hold; holding them is #86's open question, since a run that did drew false
+  blocks whose cause — the product or the rule — isn't settled.
+
+**Still not in the gate**, and to add as the executor grows:
+
+- **Union mode held to the assertion** (item 24). The queries that would hold it are counted
+  (`union_decided`) and a run that held them false-blocked in this variant: #86 has the failing
+  seeds and what would tell the product's fault from the rule's.
+- **The transitional runtime held to the assertion** (item 24's other half). A missing transitional
+  runtime false-blocks a name a profile's grown allow list covers while a block bundle of its
+  running list already serves the target's rule — and that block bundle is one the taint staged,
+  so it is in the split and the rule above drops the query. Holding it needs the gate to tell, per
+  name, an allow rule from a block one, and to hold a query only where an allow bundle the
+  transitional lists add covers it while every split bundle deciding it swaps under a layer or the
+  fast path. Short of that the queries held at those publications (`transitional_held`, which
+  reads each publication's own allow lists, not the one step named `transitional`) show the
+  assertion reached them, not that the lists are what keeps them unblocked.
+
+- **T2 arriving while T's revert is pending.** The gate offers T2 once the revert has ended;
+  reaching the other order needs the revert to stop first, which takes O's files for the shards
+  the attempt swapped away from both the store and core — the crafted setup
+  `unrecoverable_revert` has, not something the random draw arranges. It also widens the
+  assertion: a leftover of T's attempt with T2 arriving over it has three participating
+  revisions, where `Violations::intermediate` takes two, so the gate would have to hold those
+  publications to O, T and T2 at once.
+  `core_going_back_to_o_finishes_a_pending_revert` still covers O's own object arriving then.
+- **A restart mid-attempt and mid-revert**, held to the gate's assertion. Cutting an attempt
+  short is easy — `Running::shutdown` waits only for the log shipper, not for the activation — but
+  making the cut land *inside* an attempt needs a hold point that stops the publisher. The gate's
+  observer runs on the publisher's thread while the activation holds its lock, so holding there
+  parks the publisher rather than stopping it: a second edge started on the same data directory
+  while the first attempt is parked would race it, and releasing the hold first lets the cut
+  attempt carry on beside the new edge. Without such a point the restart lands wherever timing
+  puts it, and a coverage counter for "it landed mid-attempt" would fail on the seeds where it
+  didn't. `restart_mid_activation_then_an_offline_start_from_disk` covers a restart as a focused
+  test outside the gate.
+- **A whole-step undo over a mixed version** (item 11): reaching it needs a hash-seed change,
+  which this format never produces for a running bundle, or the undo of an evicted mixed version
+  that neither config names.
+
+**The gates on a schedule.** `scripts/activation-gates-live.sh` now runs weekly (`.github/workflows/activation-gates.yml`,
+Sunday 01:47 UTC, and on demand), not on pull requests: a 48-seed run of each variant takes the
+better part of an hour, while every pull request runs the same gates at 8 seeds. A scheduled
+failure opens an issue, or comments on the open one, as the nightly fuzzing campaign does.

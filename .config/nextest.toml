@@ -53,3 +53,6 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 [profile.live]
 fail-fast = false
 slow-timeout = { period = "120s", terminate-after = 10 }
+# Every failing seed is reprinted at the end: with `fail-fast` off, the first failure of a long
+# run would otherwise be buried thousands of lines up.
+failure-output = "immediate-final"

@@ -1,6 +1,7 @@
 //! The object-level parity gate (#153 §3.11, step 6): random old and new objects (allow and
-//! block bundles, each profile's allow and block lists, the client table) whose every publication
-//! runs a corpus of queries through the DNS pipeline, from the clients the table names.
+//! block bundles, each profile's allow and block lists and response checks, the client table, and
+//! the lookup provider and verdict set the profiles attach) whose every publication runs a corpus
+//! of queries through the DNS pipeline, from the clients the table names.
 //!
 //! The reference for a complete revision is what an edge started fresh on it answers: the
 //! within-bundle gates hold a full load to `picket_rules`' matcher, so this gate holds the
@@ -15,12 +16,16 @@ use tokio::sync::mpsc;
 
 use picket_api::logs::Proto;
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, build, compile_rules};
+use picket_bundle::verdict::{VerdictHead, VerdictKind};
 use picket_edge::bundles::PublicationObserver;
 use picket_edge::dns::pipeline::{self, Admitted, Inbound};
 use picket_edge::edge::{ActiveState, Edge};
 use picket_rules::compile::Part;
 use picket_rules::matcher::BundlePurpose;
 use picket_rules::name::reverse_dotted;
+
+use crate::bundlekit::Store;
+use crate::dnsh::{Act, Ans, Msg, a, cname};
 
 /// What a client got for a query.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,7 +45,7 @@ pub struct ObjectQuery {
     pub name: String,
 }
 
-/// The names rules are written for.
+/// The names queries ask.
 pub const NAMES: [&str; 10] = [
     "q.demo",
     "ads.demo",
@@ -54,22 +59,57 @@ pub const NAMES: [&str; 10] = [
     "news.demo",
 ];
 
+/// The names whose upstream answer is a CNAME chain through the matching [`VIA`] alias: a rule
+/// for the alias decides at the response stage (rules.md §5 step 5), which the gate holds too.
+pub const CNAMED: [&str; 2] = ["shop.demo", "game.demo"];
+
+/// The alias each [`CNAMED`] name's answer goes through, in the same order. Rules are written for
+/// these as for any other name, but no query asks them.
+pub const VIA: [&str; 2] = ["via-shop.demo", "via-game.demo"];
+
+/// The alias `name`'s upstream answer goes through, when it has one.
+pub fn via_of(name: &str) -> Option<&'static str> {
+    CNAMED.iter().position(|c| *c == name).map(|i| VIA[i])
+}
+
+/// Every name a revision writes rules for: the queried names whose answers are their own, and
+/// the aliases of those that go through a chain. A [`CNAMED`] name gets no rule of its own, so
+/// only the response stage can decide it, and a block of one is that stage's work.
+fn rule_names() -> impl Iterator<Item = &'static str> {
+    NAMES.into_iter().filter(|n| via_of(n).is_none()).chain(VIA)
+}
+
 /// The allow bundles and the block bundles a revision may hold.
 pub const ALLOW: [&str; 2] = ["w", "x"];
 pub const BLOCK: [&str; 3] = ["a", "b", "c"];
 pub const PROFILES: [&str; 3] = ["default", "home", "kids"];
 
-/// The client table's entries: (name, range). Each revision gives each a profile, or none.
-pub const CLIENTS: [(&str, &str); 4] = [
-    ("tablet", "10.0.0.1"),
-    ("laptop", "10.0.0.2"),
-    ("lab", "10.0.1.0/24"),
-    ("lab-pi", "10.0.1.7"),
+/// The client table's entries: (name, range, tags). Each revision gives each a profile, or none;
+/// `$client` rules match the name, `$ctag` rules the tags (edge.md §5; rules.md §4).
+pub const CLIENTS: [(&str, &str, &[&str]); 4] = [
+    ("tablet", "10.0.0.1", &["kids"]),
+    ("laptop", "10.0.0.2", &["adults"]),
+    ("lab", "10.0.1.0/24", &["lab"]),
+    ("lab-pi", "10.0.1.7", &["lab", "kids"]),
 ];
 
+/// The client `$client` rules name, and the tag `$ctag` rules ask for: the two traits that tell
+/// one client of a profile from another ([`client_differs`]).
+pub const CLIENT_NAMED: &str = "laptop";
+pub const CLIENT_TAG: &str = "kids";
+
 /// The addresses queries come from: each entry's, one inside the range only, and one no entry
-/// names (the default profile).
+/// names (the default profile, and no client name or tag).
 pub const SOURCES: [&str; 5] = ["10.0.0.1", "10.0.0.2", "10.0.1.5", "10.0.1.7", "192.168.9.9"];
+
+/// The lookup provider a revision runs, and the generation of its verdict set (providers.md §4).
+pub const PROVIDER: &str = "vp";
+pub const GENERATION: &str = "0123456789abcdef";
+
+/// The names the verdict set holds in every revision, so the set — never the edge's RAM tier —
+/// decides them. Only a name the set lacks reaches the module, and the Clean it caches in RAM
+/// would outlive a set change and differ from what a fresh edge answers.
+pub const VERDICT_NAMES: [&str; 2] = ["map.demo", "news.demo"];
 
 /// The draws [`ObjectRevision::pad`] takes `p` from: three, so a revision's differs from those
 /// of the two before it.
@@ -96,16 +136,77 @@ pub struct BundleSpec {
     /// Keys (reversed names) placed in the cold part.
     pub cold: BTreeSet<String>,
     pub cap: u64,
+    /// The queried names and aliases this bundle writes a rule for (its exceptions, host
+    /// mappings and `$dnsrewrite` rules included), whatever the rule's conditions: the names it
+    /// can decide. Padding, which no query asks, is left out.
+    pub decides: BTreeSet<String>,
+}
+
+/// One profile of a revision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileSpec {
+    /// The allow bundles, in order (ladder step 2).
+    pub allow: Vec<String>,
+    /// The block bundles, in order (ladder step 3).
+    pub block: Vec<String>,
+    /// `response_checks: all`, so the response stage runs even after an allow (rules.md §5).
+    pub checks_all: bool,
+    /// The scope lists of this profile's attachment, when it attaches the provider
+    /// `before_answer` (#153 §3.3).
+    pub attach: Option<(Vec<String>, Vec<String>)>,
+}
+
+impl ProfileSpec {
+    /// Every bundle the profile reads: its ladder and its attachment's scope lists.
+    fn bundles(&self) -> impl Iterator<Item = &String> {
+        self.allow
+            .iter()
+            .chain(&self.block)
+            .chain(self.attach.iter().flat_map(|(i, e)| i.iter().chain(e)))
+    }
+}
+
+/// The lookup provider a revision runs, with the verdict set it reads (#153 §3.3: a tainted
+/// profile stages the units of the providers it attaches `before_answer`, a staged unit stages
+/// its changing scope bundles, and a verdict-set head change stages the unit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderSpec {
+    /// The verdict its set gives each [`VERDICT_NAMES`] entry.
+    pub verdicts: [VerdictKind; VERDICT_NAMES.len()],
+    /// The bundles in the provider's own `scope` lists. A profile's attachment has lists of its
+    /// own ([`ProfileSpec::attach`]): both decide whether the provider runs for a name, but only
+    /// these are global, so a change to them stages the unit for every profile that attaches it.
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl ProviderSpec {
+    /// The verdict set's head and blobs: one record per [`VERDICT_NAMES`] entry.
+    pub fn verdict_set(&self) -> (VerdictHead, Store) {
+        let records: Vec<(&str, VerdictKind)> = VERDICT_NAMES
+            .iter()
+            .zip(self.verdicts)
+            .map(|(n, v)| (*n, v))
+            .collect();
+        crate::bundlekit::verdict_set(PROVIDER, GENERATION, &records)
+    }
+
+    /// The bundles in a scope role for the provider itself.
+    fn scope(&self) -> impl Iterator<Item = &String> {
+        self.include.iter().chain(&self.exclude)
+    }
 }
 
 /// One revision of the object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectRevision {
     pub bundles: BTreeMap<String, BundleSpec>,
-    /// Each profile's (allow, block) lists.
-    pub profiles: BTreeMap<String, (Vec<String>, Vec<String>)>,
+    pub profiles: BTreeMap<String, ProfileSpec>,
     /// Each client entry's profile.
     pub clients: Vec<Option<String>>,
+    /// The lookup provider the config runs. One is enough for the gate: taint and closure work
+    /// per provider unit (#153 §3.3), so a second would repeat the first's paths.
+    pub provider: Option<ProviderSpec>,
 }
 
 /// A splitmix64 generator: reproducible from the seed.
@@ -151,7 +252,8 @@ impl ObjectRevision {
             }
             let mut rules = vec![format!("||filler-{name}.demo^")];
             let mut cold = BTreeSet::new();
-            for (j, n) in NAMES.iter().enumerate() {
+            let mut decides = BTreeSet::new();
+            for (j, n) in rule_names().enumerate() {
                 let form = if purpose == BundlePurpose::Allow {
                     *rng.pick(&["", "", "", "||D^", "||D^", "@@||D^"])
                 } else if *name == "c" {
@@ -159,6 +261,8 @@ impl ObjectRevision {
                     // other block bundles' layers are what the gate is for.
                     *rng.pick(&["", "", "||D^", "@@||D^", "HOST D", "||D^$dnsrewrite=10.8.I.J"])
                 } else {
+                    // `$client` and `$ctag` rules decide by client, so two sources on one profile
+                    // get different answers (rules.md §4; `rich.json`).
                     *rng.pick(&[
                         "",
                         "",
@@ -170,6 +274,10 @@ impl ObjectRevision {
                         "@@||D^",
                         "||D^$important",
                         "@@||D^$important",
+                        "||D^$ctag=T",
+                        "@@||D^$ctag=T",
+                        "||D^$client=C",
+                        "@@||D^$client=C",
                     ])
                 };
                 if form.is_empty() {
@@ -177,10 +285,13 @@ impl ObjectRevision {
                 }
                 rules.push(
                     form.replace("HOST", &format!("10.9.{i}.{j}"))
+                        .replace('T', CLIENT_TAG)
+                        .replace('C', CLIENT_NAMED)
                         .replace('I', &i.to_string())
                         .replace('J', &j.to_string())
                         .replace('D', n),
                 );
+                decides.insert(n.to_owned());
                 if rng.below(3) == 0 {
                     cold.insert(reverse_dotted(n));
                 }
@@ -192,30 +303,107 @@ impl ObjectRevision {
                     rules,
                     cold,
                     cap: 1 + rng.below(4),
+                    decides,
                 },
             );
         }
+        // The provider and its verdict set: kept as it was, drawn again, or none. Its scope names
+        // only bundles this revision holds.
+        let here = |of: &[String], bundles: &BTreeMap<String, BundleSpec>| -> Vec<String> {
+            of.iter().filter(|b| bundles.contains_key(*b)).cloned().collect()
+        };
+        let provider = match like.and_then(|l| l.provider.as_ref()) {
+            Some(prev) if rng.below(3) == 0 => Some(ProviderSpec {
+                verdicts: prev.verdicts,
+                include: here(&prev.include, &bundles),
+                exclude: here(&prev.exclude, &bundles),
+            }),
+            _ if rng.below(4) == 0 => None,
+            _ => {
+                let scope = |rng: &mut Rng| -> Vec<String> {
+                    let mut out = Vec::new();
+                    for b in BLOCK.iter().chain(ALLOW.iter()) {
+                        // An allow bundle in a scope role stages (§3.3), so it is drawn rarely.
+                        let odds = if ALLOW.contains(b) { 16 } else { 4 };
+                        if bundles.contains_key(*b) && rng.below(odds) == 0 {
+                            out.push((*b).to_owned());
+                        }
+                    }
+                    out
+                };
+                Some(ProviderSpec {
+                    verdicts: VERDICT_NAMES.map(|_| {
+                        if rng.below(2) == 0 {
+                            VerdictKind::Block
+                        } else {
+                            VerdictKind::Clean
+                        }
+                    }),
+                    include: scope(rng),
+                    exclude: scope(rng),
+                })
+            }
+        };
         let mut profiles = BTreeMap::new();
         for p in PROFILES {
             if let Some(prev) = like.and_then(|l| l.profiles.get(p))
                 && rng.below(2) == 0
             {
-                let keep = |v: &Vec<String>| v.iter().filter(|b| bundles.contains_key(*b)).cloned().collect();
-                profiles.insert(p.to_owned(), (keep(&prev.0), keep(&prev.1)));
+                profiles.insert(
+                    p.to_owned(),
+                    ProfileSpec {
+                        allow: here(&prev.allow, &bundles),
+                        block: here(&prev.block, &bundles),
+                        checks_all: prev.checks_all,
+                        attach: prev
+                            .attach
+                            .as_ref()
+                            .map(|(i, e)| (here(i, &bundles), here(e, &bundles))),
+                    },
+                );
                 continue;
             }
-            let mut pick = |of: &[&str]| -> Vec<String> {
-                of.iter()
-                    .filter(|b| bundles.contains_key(**b) && rng.below(3) != 0)
-                    .map(|b| (*b).to_owned())
-                    .collect()
+            let pick = |rng: &mut Rng, of: &[&str]| -> Vec<String> {
+                let mut out = Vec::new();
+                for b in of {
+                    if bundles.contains_key(*b) && rng.below(3) != 0 {
+                        out.push((*b).to_owned());
+                    }
+                }
+                out
             };
-            let allow = pick(&ALLOW);
-            let mut block = pick(&BLOCK);
+            let allow = pick(rng, &ALLOW);
+            let mut block = pick(rng, &BLOCK);
             if rng.below(2) == 0 {
                 block.reverse();
             }
-            profiles.insert(p.to_owned(), (allow, block));
+            let checks_all = rng.below(3) == 0;
+            // Scope lists are drawn sparsely: an `exclude_bundles` naming most block bundles
+            // keeps the set's names from ever reaching the provider, and an `include_bundles`
+            // naming one that already blocks them at step 3 does the same.
+            let scope = |rng: &mut Rng| -> Vec<String> {
+                BLOCK
+                    .iter()
+                    .filter(|b| bundles.contains_key(**b) && rng.below(6) == 0)
+                    .map(|b| (*b).to_owned())
+                    .collect()
+            };
+            let attach = (rng.below(2) == 0).then(|| (scope(rng), scope(rng)));
+            profiles.insert(
+                p.to_owned(),
+                ProfileSpec {
+                    allow,
+                    block,
+                    checks_all,
+                    attach,
+                },
+            );
+        }
+        // An attachment without a provider to attach is no config at all.
+        if provider.is_none() {
+            for s in profiles.values_mut() {
+                s.attach = None;
+            }
         }
         let clients = CLIENTS
             .iter()
@@ -231,6 +419,7 @@ impl ObjectRevision {
             bundles,
             profiles,
             clients,
+            provider,
         }
     }
 
@@ -270,10 +459,16 @@ impl ObjectRevision {
                     rules,
                     cold: BTreeSet::new(),
                     cap: 6_500,
+                    decides: BTreeSet::new(),
                 },
             );
-            self.profiles
-                .insert("pad".to_owned(), (Vec::new(), vec!["p".to_owned()]));
+            self.profiles.insert(
+                "pad".to_owned(),
+                ProfileSpec {
+                    block: vec!["p".to_owned()],
+                    ..ProfileSpec::default()
+                },
+            );
         }
         for name in ["a", "b"] {
             let spec = self.bundles.entry(name.to_owned()).or_insert_with(|| BundleSpec {
@@ -281,6 +476,7 @@ impl ObjectRevision {
                 rules: vec![format!("||filler-{name}.demo^")],
                 cold: BTreeSet::new(),
                 cap: 1,
+                decides: BTreeSet::new(),
             });
             if spec.rules.iter().any(|r| r.contains(".pad-")) {
                 continue;
@@ -289,6 +485,31 @@ impl ObjectRevision {
             spec.rules.extend(names(rng, name, n));
             spec.cap = n / (8 + rng.below(5));
         }
+    }
+
+    /// Drops the lookup provider and every attachment of it.
+    pub fn without_provider(&mut self) {
+        self.provider = None;
+        for s in self.profiles.values_mut() {
+            s.attach = None;
+        }
+    }
+
+    /// Some profile attaches the provider `before_answer`. One the config runs but no profile
+    /// attaches is stripped before a plan is made (`keep_required_providers`), set and all.
+    pub fn attaches(&self) -> bool {
+        self.provider.is_some() && self.profiles.values().any(|s| s.attach.is_some())
+    }
+
+    /// Some bundle holds a scope role: in the provider's own lists, or in an attachment's
+    /// (#153 §3.3, the taint table's include and exclude roles).
+    pub fn scoped(&self) -> bool {
+        self.provider.as_ref().is_some_and(|p| p.scope().next().is_some())
+            || self.profiles.values().any(|s| {
+                s.attach
+                    .as_ref()
+                    .is_some_and(|(i, e)| !i.is_empty() || !e.is_empty())
+            })
     }
 
     /// The bundle built from scratch as core would, its keys placed as the spec says.
@@ -315,19 +536,43 @@ impl ObjectRevision {
         .unwrap()
     }
 
-    /// The edge config of this revision, its bundles at `heads`.
-    pub fn config(&self, up: &crate::dnsh::FakeUpstream, heads: &BTreeMap<String, String>) -> Value {
+    /// The edge config of this revision, its bundles at `heads` and its verdict set at `sets`
+    /// (empty when it runs no provider).
+    pub fn config(
+        &self,
+        up: &crate::dnsh::FakeUpstream,
+        heads: &BTreeMap<String, String>,
+        sets: &BTreeMap<String, String>,
+    ) -> Value {
         let profiles: serde_json::Map<String, Value> = self
             .profiles
             .iter()
-            .map(|(p, (allow, block))| {
+            .map(|(p, s)| {
+                let attached: Vec<Value> = s
+                    .attach
+                    .iter()
+                    .map(|(include, exclude)| {
+                        json!({
+                            "provider": PROVIDER,
+                            "timing": "before_answer",
+                            "include_bundles": include,
+                            "exclude_bundles": exclude,
+                        })
+                    })
+                    .collect();
                 (
                     p.clone(),
                     json!({
                         "upstream_group": "g",
-                        "allow": allow,
-                        "block": block,
+                        "allow": s.allow,
+                        "block": s.block,
                         "block_response": {"type": "nxdomain", "ttl": 10},
+                        "response_checks": if s.checks_all { "all" } else { "skip_after_allow" },
+                        "lookup_providers": attached,
+                        "before_answer_budget_ms": 5000,
+                        // No query records: one per query per publication is thousands a seed,
+                        // and a full log buffer drops the events the gate reads.
+                        "query_log": "none",
                     }),
                 )
             })
@@ -335,8 +580,29 @@ impl ObjectRevision {
         let clients: Vec<Value> = CLIENTS
             .iter()
             .zip(&self.clients)
-            .map(|((name, range), p)| json!({"name": name, "source_ips": [range], "profile": p}))
+            .map(|((name, range, tags), p)| {
+                json!({"name": name, "source_ips": [range], "tags": tags, "profile": p})
+            })
             .collect();
+        let providers = match &self.provider {
+            Some(pr) => json!({PROVIDER: {
+                "module": "scripted",
+                "config": {},
+                "cache_generation": GENERATION,
+                "before_answer_timeout_ms": 5000,
+                "after_answer_timeout_ms": 5000,
+                "fail_mode": "open",
+                "retries": false,
+                "cache": {"max_mib": 0},
+                "limits": {"rps": 1000000, "burst": 1000000},
+                "scope": {
+                    "include_bundles": pr.include,
+                    "exclude_bundles": pr.exclude,
+                    "qtypes": ["A", "AAAA"],
+                },
+            }}),
+            None => json!({}),
+        };
         json!({
             "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
             "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
@@ -346,9 +612,29 @@ impl ObjectRevision {
             "upstreams": {"up1": crate::dnsh::plain_upstream(up, "udp")},
             "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
             "bundles": heads,
+            "lookup_providers": providers,
+            "verdict_sets": sets,
             "limits": {"client_qps": 1_000_000, "client_inflight": 10_000},
             "logging": {"spool_after_s": 1},
         })
+    }
+}
+
+/// The upstream the gate's edges share: an address for every name, and for a [`CNAMED`] name a
+/// chain through its alias, so the response stage has a name of its own to decide.
+pub fn upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
+    |m: &Msg, _q: &[u8]| {
+        let name = m.qname.trim_end_matches('.');
+        if m.qtype != 1 {
+            return Act::Answer(Ans::records(vec![]));
+        }
+        match via_of(name) {
+            Some(via) => Act::Answer(Ans::records(vec![
+                cname(name, via, 300),
+                a(via, "93.184.216.34", 300),
+            ])),
+            None => Act::Answer(Ans::records(vec![a(name, "93.184.216.34", 300)])),
+        }
     }
 }
 
@@ -410,6 +696,8 @@ pub struct ObjectPublication {
     pub seen: Vec<Seen>,
     /// Bundles holding an activation layer.
     pub layered: usize,
+    /// Bundles in union mode: they retain the version they ran until phase 3 (#153 §3.5).
+    pub unions: usize,
     /// Each profile's allow list as it served: the transitional runtime's while a degraded
     /// transition is under way (#153 §3.9), the config's otherwise.
     pub allow: BTreeMap<String, Vec<String>>,
@@ -456,6 +744,12 @@ impl PublicationObserver for ObjectObserver {
                 .values()
                 .filter(|b| !b.layer().is_empty())
                 .count(),
+            unions: state
+                .bundles
+                .bundles
+                .values()
+                .filter(|b| b.previous().is_some())
+                .count(),
             allow,
             executed: edge.bundles.executed(),
         });
@@ -470,12 +764,9 @@ pub fn profile_of(rev: &ObjectRevision, source: IpAddr) -> String {
         return PROFILES[0].to_owned();
     };
     let mut holding: Vec<(u32, usize, &String)> = Vec::new();
-    for (i, ((_, range), p)) in CLIENTS.iter().zip(&rev.clients).enumerate() {
-        let (addr, bits) = range.split_once('/').unwrap_or((range, "32"));
-        let addr: std::net::Ipv4Addr = addr.parse().unwrap();
-        let bits: u32 = bits.parse().unwrap();
-        let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-        if u32::from(src) & mask == u32::from(addr) & mask
+    for (i, ((_, range, _), p)) in CLIENTS.iter().zip(&rev.clients).enumerate() {
+        let bits: u32 = range.split_once('/').map_or(32, |(_, b)| b.parse().unwrap());
+        if holds(range, IpAddr::V4(src))
             && let Some(p) = p
         {
             holding.push((bits, i, p));
@@ -487,34 +778,191 @@ pub fn profile_of(rev: &ObjectRevision, source: IpAddr) -> String {
         .map_or_else(|| PROFILES[0].to_owned(), |(_, _, p)| (*p).clone())
 }
 
-/// The queries a degraded transition splitting `split` leaves alone (#153 §3.9): neither profile
-/// serving the query ([`profile_of`] each revision) holds a split bundle in either revision's
-/// lists. Those keep the never-false-block guarantee; the others can briefly false-block
-/// (accepted, alerted).
+/// True when `spec` writes a rule that bears on `name`: one for the name itself, for a parent of
+/// it, or for the alias its upstream answer goes through (the response stage decides that alias
+/// as a name of its own). A bundle with no such rule matches nothing of this query in any state
+/// of a split: a split moves keys between shards and can't invent one.
+fn decides(spec: &BundleSpec, name: &str) -> bool {
+    let under = |q: &str| {
+        spec.decides
+            .iter()
+            .any(|d| q == d.as_str() || q.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.')))
+    };
+    under(name) || via_of(name).is_some_and(under)
+}
+
+/// Every bundle `profiles` read under `rev`: each profile's ladder and attachment lists, and,
+/// where a profile attaches the provider, the provider's own scope lists.
+fn read_by(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for p in profiles {
+        let Some(s) = rev.profiles.get(p) else { continue };
+        out.extend(s.bundles().cloned());
+        if s.attach.is_some()
+            && let Some(pr) = &rev.provider
+        {
+            out.extend(pr.scope().cloned());
+        }
+    }
+    out
+}
+
+/// The queries a degraded transition leaves alone (#153 §3.9), and, of those, the ones a split
+/// bundle in union mode decides. `split` is the staged group the transition splits part by part
+/// and `modes` each bundle's mode in the plan, both from the attempt's record.
+///
+/// A split bundle can decide a query when a profile serving it ([`profile_of`] each revision)
+/// reads that bundle — in its ladder, in its attachment's scope lists or, for an attached
+/// provider, in the provider's own — and the bundle writes a rule bearing on the query's name
+/// ([`decides`]). A bundle with no such rule matches nothing of the query in any state of a
+/// split, which moves keys between shards and can't invent one.
+///
+/// The second return value marks the queries a split bundle in union mode decides: the ones that
+/// would hold union mode itself, since a union keeps every part it replaces until phase 3 and the
+/// filter reads both. Holding them is not sound as it stands — a run that did drew false blocks in
+/// the degraded variant, and whether the product or the rule is wrong is open in #86 — so they are
+/// counted, not held.
+///
+/// Before #54 a query was dropped as soon as a serving profile listed any split bundle, which
+/// dropped every query of a profile whose ladder held one.
 pub fn untouched(
     old: &ObjectRevision,
     new: &ObjectRevision,
     split: &[String],
+    modes: &BTreeMap<String, String>,
     queries: &[ObjectQuery],
-) -> Vec<bool> {
-    let lists = |r: &ObjectRevision, p: &str| -> Vec<String> {
-        r.profiles
-            .get(p)
-            .map(|(a, b)| a.iter().chain(b).cloned().collect())
-            .unwrap_or_default()
+) -> (Vec<bool>, Vec<bool>) {
+    // Which split bundles run in union mode (#86: not yet a reason to hold their queries).
+    let union = |b: &String| modes.get(b).is_some_and(|m| m.starts_with("Union"));
+    // The corpus asks every name from each of five addresses, so the profiles serving an address
+    // and the split bundles they read are settled once per address.
+    let mut read: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
+    for q in queries {
+        if read.contains_key(&q.client) {
+            continue;
+        }
+        let profiles = BTreeSet::from([profile_of(old, q.client), profile_of(new, q.client)]);
+        let reach: BTreeSet<String> = read_by(old, &profiles)
+            .union(&read_by(new, &profiles))
+            .cloned()
+            .collect();
+        read.insert(q.client, split.iter().filter(|b| reach.contains(*b)).collect());
+    }
+    let decided = |b: &String, name: &str| {
+        [old, new]
+            .iter()
+            .any(|rev| rev.bundles.get(b).is_some_and(|s| decides(s, name)))
     };
     queries
         .iter()
         .map(|q| {
-            let profiles = BTreeSet::from([profile_of(old, q.client), profile_of(new, q.client)]);
-            profiles.iter().all(|p| {
-                lists(old, p)
-                    .iter()
-                    .chain(&lists(new, p))
-                    .all(|b| !split.contains(b))
-            })
+            let bundles = &read[&q.client];
+            (
+                !bundles.iter().any(|b| decided(b, &q.name)),
+                bundles.iter().any(|b| union(b) && decided(b, &q.name)),
+            )
         })
         .collect()
+}
+
+/// True when `rev` blocks a CNAMED query although no bundle its profile reads writes a rule for
+/// the name itself: the response stage decided it, on the alias the answer goes through
+/// (rules.md §5 step 5). `reference` is what an edge started fresh on `rev` answered.
+pub fn cname_stage_block(rev: &ObjectRevision, reference: &[Seen], queries: &[ObjectQuery]) -> bool {
+    queries.iter().zip(reference).any(|(q, s)| {
+        let Some(via) = via_of(&q.name) else {
+            return false;
+        };
+        if *s != Seen::Blocked {
+            return false;
+        }
+        // The response stage runs the profile's ladder, so only a bundle of that ladder can have
+        // blocked the alias; one in a scope role decides whether the provider runs, not this.
+        let Some(profile) = rev.profiles.get(&profile_of(rev, q.client)) else {
+            return false;
+        };
+        let wrote = |name: &str| {
+            profile
+                .allow
+                .iter()
+                .chain(&profile.block)
+                .any(|b| rev.bundles.get(b).is_some_and(|sp| sp.decides.contains(name)))
+        };
+        wrote(via) && !wrote(&q.name)
+    })
+}
+
+/// True when `rev`'s verdict set blocked a query no bundle of the profile's ladder writes a rule
+/// for: the lookup decided it at step 4, after the ladder passed it (`reference` is what an edge
+/// started fresh on `rev` answered).
+pub fn verdict_set_blocked(rev: &ObjectRevision, reference: &[Seen], queries: &[ObjectQuery]) -> bool {
+    queries.iter().zip(reference).any(|(q, s)| {
+        if *s != Seen::Blocked || !VERDICT_NAMES.contains(&q.name.as_str()) {
+            return false;
+        }
+        let Some(profile) = rev.profiles.get(&profile_of(rev, q.client)) else {
+            return false;
+        };
+        !profile
+            .allow
+            .iter()
+            .chain(&profile.block)
+            .any(|b| rev.bundles.get(b).is_some_and(|sp| sp.decides.contains(&q.name)))
+    })
+}
+
+/// Whether some name answers two ways under `rev` to two clients of one profile that differ only
+/// in the `$client` rules' name, and whether to two that differ only in the `kids` tag. With the
+/// same profile and the same bundles, only a `$client` rule can decide the first pair apart and
+/// only a `$ctag` rule the second, so each stands for its own modifier (`reference` is what an
+/// edge started fresh on `rev` answered).
+pub fn client_differs(rev: &ObjectRevision, reference: &[Seen], queries: &[ObjectQuery]) -> (bool, bool) {
+    let named = |ip: IpAddr| {
+        CLIENTS
+            .iter()
+            .zip(&rev.clients)
+            .any(|((name, range, _), _)| *name == CLIENT_NAMED && holds(range, ip))
+    };
+    let tagged = |ip: IpAddr| {
+        CLIENTS
+            .iter()
+            .zip(&rev.clients)
+            .any(|((_, range, tags), _)| tags.contains(&CLIENT_TAG) && holds(range, ip))
+    };
+    // By (profile, name): what each client saw, with the two traits that can tell them apart.
+    /// (named by `$client`, carrying the `$ctag` tag, what it saw).
+    type Saw<'a> = (bool, bool, &'a Seen);
+    let mut by: BTreeMap<(String, &str), Vec<Saw<'_>>> = BTreeMap::new();
+    for (q, s) in queries.iter().zip(reference) {
+        by.entry((profile_of(rev, q.client), q.name.as_str()))
+            .or_default()
+            .push((named(q.client), tagged(q.client), s));
+    }
+    let mut differs = (false, false);
+    for seen in by.values() {
+        for a in seen {
+            for b in seen {
+                if a.2 == b.2 {
+                    continue;
+                }
+                differs.0 |= a.0 != b.0 && a.1 == b.1;
+                differs.1 |= a.1 != b.1 && a.0 == b.0;
+            }
+        }
+    }
+    differs
+}
+
+/// True when the address range `range` holds `ip`.
+fn holds(range: &str, ip: IpAddr) -> bool {
+    let (IpAddr::V4(ip), Some((addr, bits))) = (ip, range.split_once('/').or(Some((range, "32")))) else {
+        return false;
+    };
+    let (Ok(addr), Ok(bits)) = (addr.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>()) else {
+        return false;
+    };
+    let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+    u32::from(ip) & mask == u32::from(addr) & mask
 }
 
 /// Violations of the gate, gathered over every seed so a failing run names them all.

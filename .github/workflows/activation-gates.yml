@@ -1,0 +1,109 @@
+name: activation-gates
+# The edge's activation parity gates at their long seed counts (#54; decision records 0160 and
+# 0180, "The gate"): `scripts/activation-gates-live.sh` runs 48 seeds of each object gate variant
+# and the within-bundle gates' long runs, where the test suite runs 8. Weekly, because a run takes
+# the better part of an hour and the gates' short runs guard every pull request already; a failure
+# opens an issue (or comments on the open one), as the nightly fuzzing campaign does.
+on:
+  schedule:
+    - cron: '47 1 * * 0'
+  workflow_dispatch:
+permissions:
+  contents: read
+# One group per trigger. Within a group a waiting run is replaced by a newer one, and only a
+# scheduled run reports its failure, so a manual dispatch must never be the run that replaces it.
+concurrency:
+  group: activation-gates-${{ github.event_name }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUST_BACKTRACE: '1'
+jobs:
+  # Read-only: this job builds and runs the workspace's code, so it gets no write authority. The
+  # report job below, which runs no repository code, holds the one write.
+  gates:
+    name: Activation gates (48 seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      # `failure` when the gates ran and failed; `skipped` when a step before them failed,
+      # building them included.
+      gates: ${{ steps.gates.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      # The test build `ci.yml` saves under this key, `target/ci` included, so the run below
+      # reuses it instead of compiling the workspace again. This job only reads it.
+      - name: Cargo cache (dependencies and their build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      # Its own step, so a build that fails reports as a run that never reached the gates, not as
+      # a parity violation. The same profile, package, features and test target as the run below,
+      # which then reuses the build.
+      - name: Build the gate tests
+        run: cargo test --no-run --locked --profile ci -p picket-edge --features picket-edge/testkit --test activation
+
+      # The same cargo profile the cached build used: the gates are the edge's own logic, so one
+      # architecture is enough here, and every pull request runs them at 8 seeds on arm64.
+      - name: Run the gates at their long seed counts
+        id: gates
+        run: scripts/activation-gates-live.sh --cargo-profile ci
+
+  # A scheduled failure opens an issue, or comments on the one this workflow opened before. Its
+  # own job, so issue-write authority goes only to a step that runs no repository code, and only
+  # on the schedule: a manual run's failure is in front of whoever started it.
+  report:
+    name: Report a scheduled failure
+    needs: gates
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the gate issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GATES: ${{ needs.gates.outputs.gates }}
+        run: |
+          title="The weekly activation gates failed"
+          # A failure before the gates ran is a broken run, not a regression the gates found.
+          if [ "$GATES" = failure ]; then
+            body="An activation parity gate failed at its long seed count: $RUN_URL (the failure names every violating seed and phase, and the coverage the run reached)"
+          else
+            body="The weekly activation gate run failed before the gates ran (a setup step, so no parity result this week): $RUN_URL"
+          fi
+          # Only an issue this workflow opened: another issue that happens to carry the same
+          # title is somebody's own, and the notice doesn't belong on it.
+          number=$(gh issue list --state open --author "app/github-actions" \
+            --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
