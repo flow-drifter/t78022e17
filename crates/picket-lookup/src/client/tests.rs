@@ -96,6 +96,7 @@ fn spec(id: &str, cfg: Value, settings: LookupSettings) -> ProviderSpec {
         config: cfg,
         generation: GEN.into(),
         settings,
+        trust_store: None,
     }
 }
 
@@ -111,7 +112,7 @@ fn fixture_with(
     let clock = ManualClock::new(t0());
     let factory_calls = Arc::new(AtomicU64::new(0));
     let fc = factory_calls.clone();
-    let factory: ConnectionFactory = Arc::new(move |_: &str| {
+    let factory: ConnectionFactory = Arc::new(move |_: &crate::client::ProviderSpec| {
         fc.fetch_add(1, AtomicOrdering::SeqCst);
         Connections::none()
     });
@@ -868,7 +869,11 @@ async fn two_providers_from_one_module() {
         LookupClient::new(
             spec(id, cfg, LookupSettings::default()),
             &BTreeMap::new(),
-            ClientOptions::new(Role::Edge, reg.clone(), Arc::new(|_: &str| Connections::none())),
+            ClientOptions::new(
+                Role::Edge,
+                reg.clone(),
+                Arc::new(|_: &crate::client::ProviderSpec| Connections::none()),
+            ),
         )
     };
     let strict = make("strict", json!({"verdict": "block", "reason": "strict-list"}));
@@ -1039,7 +1044,7 @@ async fn unknown_module_and_panics_are_other_errors() {
         ClientOptions::new(
             Role::Edge,
             Arc::new(Registry::empty()),
-            Arc::new(|_: &str| Connections::none()),
+            Arc::new(|_: &crate::client::ProviderSpec| Connections::none()),
         ),
     );
     match sync(&c, "x.example").await.result {

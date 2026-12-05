@@ -11,7 +11,8 @@
 //! `profile` (a client's); `allow`, `block`, `trial`, `forward_zone`, `lookup`, `lookup_scope`,
 //! `upstream_group`, `alert_lookup`, `admits` (a profile's); `member` (a group's upstreams, a
 //! bundle's feeds); `provider` (a feed's); `safety_check` (a feed's or a provider template's
-//! warn bundles); `credential` (a provider's secrets).
+//! warn bundles); `credential` (a provider's secrets); `trust` (the trust store an upstream or a
+//! provider checks certificates against).
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -196,6 +197,14 @@ pub fn edges(m: &Model) -> Vec<Edge> {
                 push(K::Proxy, id, field, "credential", K::Secret, name);
             }
         }
+        if let Some(t) = &proxy.trust_store {
+            push(K::Proxy, id, "trust_store", "trust", K::TrustStore, t);
+        }
+    }
+    for (id, u) in &m.upstreams {
+        if let Some(t) = &u.trust_store {
+            push(K::Upstream, id, "trust_store", "trust", K::TrustStore, t);
+        }
     }
     for (id, g) in &m.upstream_groups {
         for u in &g.upstreams {
@@ -215,6 +224,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
     for (id, p) in &m.feed_providers {
         if let Some(proxy) = &p.proxy {
             push(K::FeedProvider, id, "proxy", "proxy", K::Proxy, proxy);
+        }
+        if let Some(t) = &p.trust_store {
+            push(K::FeedProvider, id, "trust_store", "trust", K::TrustStore, t);
         }
         for (i, f) in p.files.iter().enumerate() {
             let safety_check_against = f
@@ -278,6 +290,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         for name in p.secret_refs() {
             push(K::LookupProvider, id, "config", "credential", K::Secret, &name);
         }
+        if let Some(t) = &p.trust_store {
+            push(K::LookupProvider, id, "trust_store", "trust", K::TrustStore, t);
+        }
         if let Some(g) = super::shared::lookup_group(p) {
             push(
                 K::LookupProvider,
@@ -304,6 +319,7 @@ pub fn name_of(m: &Model, kind: EntityKind, id: &str) -> Option<String> {
         K::Profile => m.profiles.get(id).map(|e| e.name.clone()),
         K::Upstream => m.upstreams.get(id).map(|e| e.name.clone()),
         K::Proxy => m.proxies.get(id).map(|p| p.name.clone()),
+        K::TrustStore => m.trust_stores.get(id).map(|t| t.name.clone()),
         K::UpstreamGroup => m.upstream_groups.get(id).map(|e| e.name.clone()),
         K::ForwardZone => m.forward_zones.get(id).map(|e| e.zone.clone()),
         K::FeedProvider => m.feed_providers.get(id).map(|e| e.name.clone()),

@@ -1184,12 +1184,31 @@ fn a_certificate() -> String {
 fn trust_stores_must_hold_certificates() {
     let mut c = Cfg::new();
     let garbage = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
+    let store = |pem: &str| json!({"id": "ca", "name": "CA", "pem": pem});
+    refused(c.create(EntityKind::TrustStore, store(garbage)), "bad_trust_store");
+    refused(c.create(EntityKind::TrustStore, store("")), "bad_trust_store");
     let up = |ts: &str| {
         json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.9", "port": 853,
                "tls_host": "dns.quad9.net", "operator": "quad9", "trust_store": ts})
     };
-    refused(c.create(EntityKind::Upstream, up(garbage)), "bad_trust_store");
-    c.ok(EntityKind::Upstream, up(&a_certificate()));
+    // An upstream names a store that exists; a plain one names none.
+    refused(c.create(EntityKind::Upstream, up("ca")), "unknown_trust_store");
+    c.ok(EntityKind::TrustStore, store(&a_certificate()));
+    c.ok(EntityKind::Upstream, up("ca"));
+    refused(
+        c.create(
+            EntityKind::Upstream,
+            json!({"id": "lan9", "name": "lan", "protocol": "udp", "ip": "192.168.1.9", "port": 53,
+                   "operator": "lan", "trust_store": "ca"}),
+        ),
+        "trust_store_plain",
+    );
+    // A store's certificates can't become garbage while it is named, and it can't be deleted.
+    refused(c.update(EntityKind::TrustStore, "ca", store(garbage)), "bad_trust_store");
+    match c.apply(EntityKind::TrustStore, Op::Delete("ca".into())) {
+        Err(CoreError::Conflict(m)) => assert!(m.contains("upstream \"q9\""), "{m}"),
+        other => panic!("{other:?}"),
+    }
     // Core's resolver names a shared group (#11): it exists and its members are DoT or DoH;
     // their trust stores are the upstreams' own.
     refused(c.settings(json!({"resolver": {"group": "nope"}})), "unknown_upstream_group");

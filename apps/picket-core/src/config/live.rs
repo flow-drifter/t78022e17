@@ -4,7 +4,7 @@
 //! builds it, and the overrides.
 //!
 //! - **Managed** fields never inherit: `id`, `name`, `module`, `cache_generation`, `preset` (the
-//!   reference itself), `last_self_test`.
+//!   reference itself), `last_self_test`, `trust_store`.
 //! - **Code defaults**: [`LookupSettings`](picket_api::edge_config::LookupSettings)' defaults,
 //!   `category: security` and an empty module config (the module applies its own defaults to
 //!   fields it is not given).
@@ -27,6 +27,8 @@ use super::model::LookupProviderDef;
 
 /// The fields a provider's layers never set.
 /// `proxy` is reserved (#14): it goes to the definition, which refuses any value but null.
+/// `trust_store` is a reference to a shared trust store (`config::trust`), like the provider's
+/// identity: a preset never chooses whom the provider trusts.
 pub const MANAGED: &[&str] = &[
     "id",
     "name",
@@ -35,6 +37,7 @@ pub const MANAGED: &[&str] = &[
     "preset",
     "last_self_test",
     "proxy",
+    "trust_store",
 ];
 
 /// The code defaults (layer 1): the provider settings' defaults, and the module's own defaults

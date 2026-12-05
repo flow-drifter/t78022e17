@@ -501,3 +501,143 @@ async fn a_refused_or_dropped_connect_never_reaches_the_direct_destination() {
         assert!(direct.seen().is_empty());
     }
 }
+
+/// A CA's DER as PEM, a trust store's text.
+fn pem_of(der: &[u8]) -> String {
+    format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", STANDARD.encode(der))
+}
+
+/// Decision record 0220: an HTTPS proxy's own certificate is checked against the proxy's trust
+/// store, the destination's inside the tunnel against the provider's, and neither vouches for the
+/// other hop. A proxy with its own private CA and a destination with another: each store verifies
+/// only its own hop, swapping them fails, and the test hook's extra roots (which trust both CAs)
+/// change nothing once a store is set. A destination with the proxy's own name is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_and_destination_trust_stores_each_verify_only_their_own_hop() {
+    let server = TestServer::start(&[LISTS, NAME], |_| Reply::ok("ok")).await;
+    let direct = TestServer::start(&[LISTS], |_| Reply::status(503)).await;
+    let proxy = Proxy::listen(server.addr, "127.0.0.1:0", Some(NAME), false).await;
+    let proxy_ca = pem_of(proxy.root.as_ref().unwrap());
+    let destination_ca = pem_of(&server.root_der);
+    let send = |proxy_store: Option<&str>, destination_store: Option<&str>| {
+        let mut opts = direct.http_options();
+        // Both CAs among the extra roots: only a store keeps a hop from trusting both.
+        opts.extra_roots.push(server.root_der.clone());
+        opts.extra_roots.extend(proxy.root.clone());
+        opts.trust_store = destination_store.map(str::to_owned);
+        opts.proxy = Some(
+            HttpRoute::connect_proxy(proxy.addr, true, Some(NAME), None)
+                .unwrap()
+                .with_proxy_trust_store(proxy_store.map(str::to_owned))
+                .unwrap(),
+        );
+        let http = Http::new(opts).unwrap();
+        async move { http.send(Req::get(format!("https://{LISTS}/list").parse().unwrap())).await }
+    };
+    // Each store on its own hop.
+    let ok = send(Some(&proxy_ca), Some(&destination_ca)).await.unwrap();
+    assert!(ok.status.is_success());
+    assert_eq!(proxy.tunnels.lock().unwrap().len(), 1);
+    // Swapped: the proxy hop fails, so no tunnel is even asked for.
+    assert!(send(Some(&destination_ca), Some(&proxy_ca)).await.is_err());
+    assert_eq!(proxy.tunnels.lock().unwrap().len(), 1, "no CONNECT past a refused proxy certificate");
+    // The proxy's CA never vouches for the destination...
+    assert!(send(Some(&proxy_ca), Some(&proxy_ca)).await.is_err());
+    assert_eq!(proxy.tunnels.lock().unwrap().len(), 2, "the tunnel opened, the destination refused");
+    // ... nor the destination's for the proxy.
+    assert!(send(Some(&destination_ca), Some(&destination_ca)).await.is_err());
+    assert_eq!(proxy.tunnels.lock().unwrap().len(), 2);
+    // A destination store alone leaves the proxy hop on the public roots (and the extra roots).
+    assert!(send(None, Some(&destination_ca)).await.unwrap().status.is_success());
+    assert!(send(None, Some(&proxy_ca)).await.is_err());
+    // The proxy's own name as a destination is refused before anything connects.
+    let mut opts = direct.http_options();
+    opts.proxy = Some(
+        HttpRoute::connect_proxy(proxy.addr, true, Some(NAME), None)
+            .unwrap()
+            .with_proxy_trust_store(Some(proxy_ca.clone()))
+            .unwrap(),
+    );
+    let tunnels = proxy.tunnels.lock().unwrap().len();
+    let refused = Http::new(opts)
+        .unwrap()
+        .send(Req::get(format!("https://{NAME}/x").parse().unwrap()))
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(proxy.tunnels.lock().unwrap().len(), tunnels);
+    assert!(direct.seen().is_empty());
+    proxy.stop().await;
+}
+
+/// The same separation through core's configuration: an HTTPS proxy names its CA's trust store,
+/// the provider names the destination's, and its downloads go through; with the two stores
+/// swapped on the proxy and the provider, they fail. A plain proxy takes no store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_and_its_provider_each_trust_their_own_store() {
+    let server = TestServer::start(&[LISTS], |_| Reply::ok("a.example\n")).await;
+    let direct = TestServer::start(&[LISTS], |_| Reply::status(503)).await;
+    let proxy = Proxy::listen(server.addr, "127.0.0.1:0", Some(NAME), false).await;
+    // No extra roots: only the stores trust either private CA.
+    let c = common::start_core_with(
+        Some(json!({"web":{"tls":"off"}})),
+        picket_core::run::StartOptions {
+            feed_http: direct.http_options(),
+            ..Default::default()
+        },
+    )
+    .await;
+    for (id, der) in [("proxy-ca", proxy.root.clone().unwrap()), ("lists-ca", server.root_der.clone())] {
+        save_config(&c, Method::POST, "/trust-stores", &json!({"id": id, "name": id, "pem": pem_of(&der)})).await;
+    }
+    let relay = |store: &str| json!({"id":"relay","name":"Relay","protocol":"https","address":proxy.addr,"tls_server_name":NAME,"trust_store":store});
+    save_config(&c, Method::POST, "/proxies", &relay("proxy-ca")).await;
+    let lists = |store: &str| json!({"id":"lists","name":"Lists","module":"http","proxy":"relay","trust_store":store,
+        "config":{"url":format!("https://{LISTS}/a.txt")},"files":[{"match":"response","feed":{"format":"plain"}}]});
+    save_config(&c, Method::POST, "/feed-providers", &lists("lists-ca")).await;
+    let count = |sql: &'static str| {
+        let state = c.state.clone();
+        async move {
+            state
+                .db
+                .read(move |db| Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+                .await
+                .unwrap()
+        }
+    };
+    wait_until("the download through the proxy", || async {
+        count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await >= 1
+    })
+    .await;
+    assert!(proxy.tunnels.lock().unwrap().contains(&format!("{LISTS}:443")));
+    // "Used by" names the proxy as one of the store's users.
+    let (_, refs) = common::bundles::get(&c, "/references?kind=trust_store&id=proxy-ca").await;
+    assert!(refs["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == "proxy" && u["id"] == "relay"), "{refs}");
+    // Swapped: every check fails.
+    wait_until("the first checks settle", || async { !c.state.feeds.is_checking("lists") }).await;
+    let accepted = count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await;
+    save_config(&c, Method::PUT, "/proxies/relay", &relay("lists-ca")).await;
+    save_config(&c, Method::PUT, "/feed-providers/lists", &lists("proxy-ca")).await;
+    let failed = count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await;
+    check_provider(&c, "lists").await;
+    wait_until("the swapped stores' check fails", || async {
+        count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await > failed
+    })
+    .await;
+    wait_until("the swapped stores' checks settle", || async { !c.state.feeds.is_checking("lists") }).await;
+    assert_eq!(
+        count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await,
+        accepted,
+        "nothing was downloaded through the swapped stores"
+    );
+    // A plain HTTP proxy has no certificate of its own to check.
+    let r = ui(&c, Method::POST, "/proxies")
+        .json(&json!({"id":"plain","name":"Plain","protocol":"http","address":proxy.addr,"trust_store":"proxy-ca"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(r.text().await.unwrap().contains("trust_store_not_https"));
+    assert!(direct.seen().is_empty());
+    c.stop.cancel();
+    proxy.stop().await;
+}

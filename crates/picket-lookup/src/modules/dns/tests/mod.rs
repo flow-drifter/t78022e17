@@ -685,7 +685,7 @@ async fn per_server_timeout_fits_a_short_async_timeout() {
             sent: Default::default(),
         });
         let d2 = dns.clone();
-        let factory: crate::ctx::ConnectionFactory = Arc::new(move |_: &str| {
+        let factory: crate::ctx::ConnectionFactory = Arc::new(move |_: &crate::client::ProviderSpec| {
             connections(
                 MockHttp::new(|_| Err(crate::ctx::HttpError::Refused("no".into()))),
                 d2.clone(),
@@ -703,6 +703,7 @@ async fn per_server_timeout_fits_a_short_async_timeout() {
                                                            {"ip": "192.0.2.2", "tls_host": "r.example"}]}),
                 generation: "3f9a0c17d2e84b65".into(),
                 settings,
+                trust_store: None,
             },
             &Default::default(),
             ClientOptions::new(Role::Core, Arc::new(crate::Registry::builtin()), factory),
@@ -1058,12 +1059,13 @@ async fn config_errors_never_show_part_of_a_secret() {
                                    "rules": [{"id": "r", "when": {field: ["${secret:s}"]}, "verdict": "block"}]}),
                     generation: "3f9a0c17d2e84b65".into(),
                     settings: Default::default(),
+                    trust_store: None,
                 },
                 &secrets,
                 ClientOptions::new(
                     Role::Core,
                     Arc::new(crate::Registry::builtin()),
-                    Arc::new(|_: &str| crate::ctx::Connections::none()),
+                    Arc::new(|_: &crate::client::ProviderSpec| crate::ctx::Connections::none()),
                 ),
             );
             match client
@@ -1116,12 +1118,13 @@ async fn config_errors_quote_values_untransformed() {
                 config,
                 generation: "3f9a0c17d2e84b65".into(),
                 settings: Default::default(),
+                trust_store: None,
             },
             &secrets,
             ClientOptions::new(
                 Role::Core,
                 Arc::new(crate::Registry::builtin()),
-                Arc::new(|_: &str| crate::ctx::Connections::none()),
+                Arc::new(|_: &crate::client::ProviderSpec| crate::ctx::Connections::none()),
             ),
         );
         match client

@@ -352,6 +352,8 @@ impl Lookups {
                         .unwrap_or_else(|_| p.config.clone()),
                     generation: p.cache_generation.clone(),
                     settings: p.settings.clone(),
+                    // Its trust store as its certificates: a rotation gives it new connections.
+                    trust_store: crate::config::trust::pem_of(&model, p.trust_store.as_deref()),
                 };
                 let mine: BTreeMap<String, String> = p
                     .secret_refs()

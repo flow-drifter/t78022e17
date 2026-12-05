@@ -935,6 +935,37 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "trust_store_certificate_expiring",
+        O,
+        H,
+        "Trust store certificate expires soon",
+        "A certificate in a trust store that an upstream or a provider uses expires within 30 days. Once it has expired, the \
+         servers it vouches for are refused. The alert names the store, the certificate and what uses the store.",
+        Now(
+            "Checked when core starts, after each configuration change and daily; a certificate's expiry date is its own delay.",
+        ),
+        Condition(
+            None,
+            "Resolved when the certificate leaves the store (replaced), the store is deleted or nothing uses it any more, or the \
+             certificate has expired (trust_store_certificate_expired follows).",
+        ),
+        NotRaised,
+    ),
+    k(
+        "trust_store_certificate_expired",
+        O,
+        H,
+        "Trust store certificate expired",
+        "A certificate in a trust store that an upstream or a provider uses has expired: the servers it vouches for are \
+         refused. The alert names the store, the certificate and what uses the store.",
+        Now("Checked when core starts, after each configuration change and daily."),
+        Condition(
+            None,
+            "Resolved when the certificate leaves the store (replaced), or the store is deleted or nothing uses it any more.",
+        ),
+        NotRaised,
+    ),
+    k(
         "attribution_mismatch",
         O,
         H,

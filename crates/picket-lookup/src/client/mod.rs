@@ -111,6 +111,10 @@ pub struct ProviderSpec {
     pub config: Value,
     pub generation: String,
     pub settings: LookupSettings,
+    /// PEM certificates, the only roots for the provider's HTTPS requests (its trust store);
+    /// `None` = the Mozilla roots. The [`ConnectionFactory`] builds the connections with them, and
+    /// a change gives the provider new connections, as a config change does.
+    pub trust_store: Option<String>,
 }
 
 impl ProviderSpec {
@@ -122,6 +126,7 @@ impl ProviderSpec {
             config: c.config.clone(),
             generation: c.cache_generation.clone(),
             settings: c.settings.clone(),
+            trust_store: c.trust_store.clone(),
         }
     }
 }
@@ -212,6 +217,8 @@ struct Spec {
     module_id: String,
     module: Option<Arc<dyn LookupModule>>,
     raw_config: Value,
+    /// The trust store the connections were built with.
+    trust_store: Option<String>,
     /// The config with secrets resolved, or why it couldn't be (no call is made then).
     resolved: Result<Arc<Value>, Arc<str>>,
     redactor: Arc<Redactor>,
@@ -524,7 +531,10 @@ impl LookupClient {
     pub fn update(&self, spec: ProviderSpec, secrets: &BTreeMap<String, String>) -> UpdateEffect {
         let _serial = lock(&self.inner.update_lock);
         let old = self.inner.spec.load_full();
-        let config_changed = old.module_id != spec.module || old.raw_config != spec.config;
+        // New roots are new connections, as a new config is.
+        let config_changed = old.module_id != spec.module
+            || old.raw_config != spec.config
+            || old.trust_store != spec.trust_store;
         let generation_changed = *old.generation != *spec.generation;
         let opts = ClientOptions {
             role: self.inner.role,
@@ -1381,7 +1391,7 @@ fn build_spec(
     let ctx = keep_ctx.unwrap_or_else(|| {
         Arc::new(LookupCtx::new(
             &spec.id,
-            (opts.connections)(&spec.id),
+            (opts.connections)(spec),
             opts.clock.clone(),
             cancel.child_token(),
         ))
@@ -1394,6 +1404,7 @@ fn build_spec(
         module_id: spec.module.clone(),
         module,
         raw_config: spec.config.clone(),
+        trust_store: spec.trust_store.clone(),
         resolved,
         redactor,
         ctx,

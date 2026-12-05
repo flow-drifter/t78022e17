@@ -82,7 +82,7 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     BundleDef, ClientDef, EdgeDef, FeedDef, FeedProviderDef, ForwardZoneDef, ListenerDef, LookupProviderDef,
-    Model, ProfileDef, ProxyDef, SecretMeta, UpstreamDef, UpstreamGroupDef,
+    Model, ProfileDef, ProxyDef, SecretMeta, TrustStoreDef, UpstreamDef, UpstreamGroupDef,
 };
 use super::{EntityKind, store, validate};
 
@@ -152,6 +152,9 @@ pub struct Configuration {
     pub upstream_groups: Vec<UpstreamGroupDef>,
     #[serde(default)]
     pub proxies: Vec<ProxyDef>,
+    /// Named trust stores (PEM certificates only); upstreams and providers name them by id.
+    #[serde(default)]
+    pub trust_stores: Vec<TrustStoreDef>,
     #[serde(default)]
     pub forward_zones: Vec<ForwardZoneDef>,
     #[serde(default)]
@@ -303,6 +306,7 @@ pub const TABLES: &[(&str, Fate)] = &[
     ("profiles", Fate::Restored),
     ("upstreams", Fate::Restored),
     ("proxies", Fate::Restored),
+    ("trust_stores", Fate::Restored),
     ("upstream_groups", Fate::Restored),
     ("forward_zones", Fate::Restored),
     ("feed_providers", Fate::Restored),
@@ -1055,6 +1059,7 @@ pub fn write_export_checked<W: std::io::Write>(
         profiles: m.profiles.values().cloned().collect(),
         upstreams: m.upstreams.values().cloned().collect(),
         proxies: m.proxies.values().cloned().collect(),
+        trust_stores: m.trust_stores.values().cloned().collect(),
         upstream_groups: m.upstream_groups.values().cloned().collect(),
         forward_zones: m.forward_zones.values().cloned().collect(),
         feed_providers: m
@@ -1264,7 +1269,8 @@ impl From<Refused> for CoreError {
 /// Documents written before #11 name core's resolver (`resolver`) and the cross-check's resolver
 /// (`crosscheck.resolver`) as inline servers. Each becomes a shared upstream and a one-member
 /// `failover` group of its own, which the setting then names (decision record 0220), so such a
-/// document restores to the same servers, trust store and operator. The new ids avoid every id
+/// document restores to the same servers, trust store and operator. An inline trust store (PEM)
+/// becomes a named trust store the upstream references. The new ids avoid every id
 /// the document already uses. Returns what was converted, for the restore's notes.
 pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
     let mut notes = Vec::new();
@@ -1290,6 +1296,19 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
         };
         let up_id = unique(&|id| cfg.upstreams.iter().any(|u| u.id == id))?;
         let group_id = unique(&|id| cfg.upstream_groups.iter().any(|g| g.id == id))?;
+        let trust_store = match ep.get("trust_store").and_then(Value::as_str) {
+            Some(pem) => {
+                let id = unique(&|id| cfg.trust_stores.iter().any(|t| t.id == id))?;
+                cfg.trust_stores.push(TrustStoreDef {
+                    id: id.clone(),
+                    name: name.to_string(),
+                    pem: pem.to_string(),
+                    certificates: vec![],
+                });
+                Some(id)
+            }
+            None => None,
+        };
         let operator = operator
             .filter(|o| super::validate::is_operator(o))
             .or_else(|| super::validate::registrable_domain(&tls_host))
@@ -1308,7 +1327,7 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
                 .unwrap_or(853),
             tls_host: Some(tls_host),
             path: ep.get("path").and_then(Value::as_str).map(str::to_string),
-            trust_store: ep.get("trust_store").and_then(Value::as_str).map(str::to_string),
+            trust_store,
             operator: Some(operator),
         });
         cfg.upstream_groups.push(UpstreamGroupDef {
@@ -1443,6 +1462,16 @@ fn check_head_with(
     unique("listener", &cfg.listeners, |e| e.id.clone(), &mut m.listeners)?;
     unique("profile", &cfg.profiles, |e| e.id.clone(), &mut m.profiles)?;
     unique("proxy", &cfg.proxies, |e| e.id.clone(), &mut m.proxies)?;
+    unique(
+        "trust store",
+        &cfg.trust_stores,
+        |e| e.id.clone(),
+        &mut m.trust_stores,
+    )?;
+    // Read-only: a document's certificate summaries are worked out again, never stored.
+    for t in m.trust_stores.values_mut() {
+        t.certificates.clear();
+    }
     unique("upstream", &cfg.upstreams, |e| e.id.clone(), &mut m.upstreams)?;
     unique(
         "upstream group",
@@ -1537,6 +1566,7 @@ fn check_head_with(
         EntityKind::Profile,
         EntityKind::Upstream,
         EntityKind::Proxy,
+        EntityKind::TrustStore,
         EntityKind::UpstreamGroup,
         EntityKind::ForwardZone,
         EntityKind::FeedProvider,
@@ -1981,6 +2011,9 @@ pub fn restore_in(
     }
     for p in m.proxies.values() {
         store::write_proxy(tx, p)?;
+    }
+    for t in m.trust_stores.values() {
+        store::write_trust_store(tx, t)?;
     }
     for g in m.upstream_groups.values() {
         store::write_group(tx, g)?;
@@ -3139,7 +3172,11 @@ mod tests {
         let up = cfg.upstreams.iter().find(|u| u.id == "core-resolver-1").unwrap();
         assert_eq!(
             (up.port, up.trust_store.as_deref(), up.operator.as_deref()),
-            (443, Some("PEM"), Some("quad9.net"))
+            (443, Some("core-resolver"), Some("quad9.net"))
+        );
+        assert_eq!(
+            (cfg.trust_stores[0].id.as_str(), cfg.trust_stores[0].pem.as_str()),
+            ("core-resolver", "PEM")
         );
         assert_eq!(cfg.upstream_groups[0].upstreams, ["core-resolver-1"]);
         assert_eq!(

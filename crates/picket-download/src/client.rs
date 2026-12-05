@@ -69,6 +69,10 @@ pub struct HttpOptions {
     pub max_redirects: usize,
     /// Extra trusted roots (DER), beside the Mozilla roots (tests).
     pub extra_roots: Vec<Vec<u8>>,
+    /// PEM certificates that replace the roots (a provider's trust store): the only roots, so
+    /// neither the Mozilla roots nor `extra_roots` are trusted. `None`: the Mozilla roots and
+    /// `extra_roots`.
+    pub trust_store: Option<String>,
     /// Host name → address overrides, before any resolver (tests).
     pub resolve: Vec<(String, SocketAddr)>,
     /// Port paired with IPs returned by the configured DNS server in loopback integration tests.
@@ -94,6 +98,7 @@ impl Default for HttpOptions {
             body_deadline: Duration::from_secs(5 * 60),
             max_redirects: 5,
             extra_roots: vec![],
+            trust_store: None,
             resolve: vec![],
             #[cfg(feature = "testkit")]
             test_dns_port: 0,
@@ -363,6 +368,106 @@ impl std::fmt::Debug for Http {
     }
 }
 
+/// The roots `opts` trusts for destinations: its trust store's certificates alone, or the
+/// Mozilla roots and `extra_roots`.
+pub fn roots(opts: &HttpOptions) -> anyhow::Result<rustls::RootCertStore> {
+    match &opts.trust_store {
+        Some(pem) => pem_roots(pem, "the trust store"),
+        None => public_roots(&opts.extra_roots),
+    }
+}
+
+/// A trust store's certificates as roots; at least one.
+fn pem_roots(pem: &str, what: &str) -> anyhow::Result<rustls::RootCertStore> {
+    use rustls_pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        roots
+            .add(c.map_err(|e| anyhow::anyhow!("{what}: {e}"))?)
+            .map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
+    }
+    anyhow::ensure!(!roots.is_empty(), "{what} holds no certificate");
+    Ok(roots)
+}
+
+/// The Mozilla roots and the test hook's extra roots.
+fn public_roots(extra: &[Vec<u8>]) -> anyhow::Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in extra {
+        roots
+            .add(rustls_pki_types::CertificateDer::from(der.clone()))
+            .map_err(|e| anyhow::anyhow!("bad extra root: {e}"))?;
+    }
+    Ok(roots)
+}
+
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+
+/// Two trust configurations in the one TLS configuration reqwest uses for an HTTPS proxy and the
+/// destinations inside its tunnel (decision record 0220): the proxy's own name is checked against
+/// the proxy's roots, every other name against the destinations' roots. A destination with the
+/// proxy's name is refused before any connection (`HttpRoute::validate_http_destination`), so a
+/// proxy's trust store never vouches for a destination, nor a provider's for the proxy.
+#[derive(Debug)]
+struct SplitVerifier {
+    proxy_name: rustls_pki_types::ServerName<'static>,
+    proxy: Arc<WebPkiServerVerifier>,
+    destination: Arc<WebPkiServerVerifier>,
+}
+
+impl SplitVerifier {
+    fn for_name(&self, name: &rustls_pki_types::ServerName<'_>) -> &WebPkiServerVerifier {
+        if picket_proxy::http::same_name(&self.proxy_name, name) {
+            &self.proxy
+        } else {
+            &self.destination
+        }
+    }
+}
+
+impl ServerCertVerifier for SplitVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        server_name: &rustls_pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls_pki_types::UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.for_name(server_name).verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.destination.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.destination.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.destination.supported_verify_schemes()
+    }
+}
+
 /// The generic `User-Agent` (providers.md §2).
 pub fn user_agent() -> String {
     format!("picket/{}", picket_api::release_version())
@@ -393,19 +498,35 @@ impl Http {
         resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
         proxy: Option<reqwest::Proxy>,
     ) -> anyhow::Result<Self> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        for der in &opts.extra_roots {
-            roots
-                .add(rustls_pki_types::CertificateDer::from(der.clone()))
-                .map_err(|e| anyhow::anyhow!("bad extra root: {e}"))?;
-        }
-        let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let roots = roots(&opts)?;
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?;
+        let mut tls = match opts.proxy.as_ref().and_then(HttpRoute::https_proxy) {
+            // reqwest checks the proxy hop and the destinations with this one configuration: the
+            // proxy's own name goes to the proxy's roots, every other name to the destinations'.
+            Some((name, store)) => {
+                let proxy_roots = match store {
+                    Some(pem) => pem_roots(pem, "the proxy's trust store")?,
+                    None => public_roots(&opts.extra_roots)?,
+                };
+                let verifier = SplitVerifier {
+                    proxy_name: name,
+                    proxy: WebPkiServerVerifier::builder_with_provider(
+                        Arc::new(proxy_roots),
+                        provider.clone(),
+                    )
+                    .build()?,
+                    destination: WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                        .build()?,
+                };
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(verifier))
+                    .with_no_client_auth()
+            }
+            None => builder.with_root_certificates(roots).with_no_client_auth(),
+        };
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let mut b = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)

@@ -413,7 +413,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                             port: ud.port,
                             tls_host: ud.tls_host.clone(),
                             path: ud.path.clone(),
-                            trust_store: ud.trust_store.clone(),
+                            trust_store: crate::config::trust::pem_of(model, ud.trust_store.as_deref()),
                             operator: ud
                                 .operator
                                 .as_deref()
@@ -451,6 +451,9 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     config: crate::config::shared::runtime_lookup_config(model, lp)
                         .unwrap_or_else(|_| lp.config.clone()),
                     cache_generation: lp.cache_generation.clone(),
+                    // The provider's trust store as its certificates: an edge restarts without
+                    // core, and a rotation is a new config.
+                    trust_store: crate::config::trust::pem_of(model, lp.trust_store.as_deref()),
                     settings: lp.settings.clone(),
                 },
             );
@@ -1100,6 +1103,47 @@ mod tests {
             "192.0.2.99"
         );
         assert_ne!(r.config_id, before, "a group edit is a new config for the edge");
+    }
+
+    /// #11, decision record 0220: an upstream's and a sync lookup provider's trust stores go to
+    /// the edge as their certificates (it restarts without core); a rotation of the store is a
+    /// new config.
+    #[test]
+    fn trust_stores_go_to_the_edge_as_their_certificates() {
+        use crate::config::model::{TrustStoreDef, UpstreamDef};
+        let mut m = model();
+        let store = |pem: &str| TrustStoreDef {
+            id: "lan-ca".into(),
+            name: "LAN CA".into(),
+            pem: pem.into(),
+            certificates: vec![],
+        };
+        m.trust_stores.insert("lan-ca".into(), store("PEM-1"));
+        let group = m.profiles["adults"].edge.upstream_group.clone();
+        let member = m.upstream_groups[&group].upstreams[0].clone();
+        let u: &mut UpstreamDef = m.upstreams.get_mut(&member).unwrap();
+        u.trust_store = Some("lan-ca".into());
+        m.lookup_providers.get_mut("am-rt").unwrap().trust_store = Some("lan-ca".into());
+        let s = state();
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.upstreams[&member].trust_store.as_deref(), Some("PEM-1"));
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].trust_store.as_deref(),
+            Some("PEM-1")
+        );
+        let before = r.config_id.clone();
+        m.trust_stores.insert("lan-ca".into(), store("PEM-2"));
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.upstreams[&member].trust_store.as_deref(), Some("PEM-2"));
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].trust_store.as_deref(),
+            Some("PEM-2")
+        );
+        assert_ne!(r.config_id, before, "a rotation is a new config");
+        // A provider without a store sends none: the edge keeps the public roots.
+        m.lookup_providers.get_mut("am-rt").unwrap().trust_store = None;
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.lookup_providers["am-rt"].trust_store, None);
     }
 
     #[test]

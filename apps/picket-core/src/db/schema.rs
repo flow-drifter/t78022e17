@@ -69,6 +69,8 @@ pub struct Schema {
 /// the window exists, and records the transition-only rows a checked window still has to delete.
 /// Version 25 stores a lookup provider's intent (`lookup_providers.intent_json`): its typed
 /// columns hold the effective definition, refreshed at each start (#12, decision record 0220).
+/// It also stores named trust stores (`trust_stores`), which upstreams, feed providers and lookup
+/// providers reference by id (`trust_store_id`) instead of holding PEM text (#11).
 pub const CORE: Schema = Schema {
     name: "core.db",
     version: 25,
@@ -245,13 +247,20 @@ CREATE TABLE upstreams (
     port INTEGER NOT NULL,
     tls_host TEXT,
     path TEXT,
-    trust_store_pem TEXT,
+    trust_store_id TEXT,
     operator TEXT
 ) STRICT;
 
 CREATE TABLE proxies (
     id TEXT PRIMARY KEY,
     body_json TEXT NOT NULL
+) STRICT;
+
+-- Named trust stores (#11, decision record 0220): PEM certificates only.
+CREATE TABLE trust_stores (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    pem TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE upstream_groups (
@@ -280,6 +289,7 @@ CREATE TABLE feed_providers (
     trigger_json TEXT NOT NULL,
     files_json TEXT NOT NULL DEFAULT '[]',
     proxy_id TEXT,
+    trust_store_id TEXT,
     exclude_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
@@ -355,7 +365,9 @@ CREATE TABLE lookup_providers (
     -- definition those resolve to (what SQL readers such as verdict retention use), written with
     -- every save and refreshed at each start, so a release's new defaults reach them.
     -- NULL: a row written without one (adopted with every field set here, `config::live`).
-    intent_json TEXT
+    intent_json TEXT,
+    -- The trust store its HTTPS requests trust alone (managed, never in the intent; #11).
+    trust_store_id TEXT
 ) STRICT;
 
 -- value_enc: XChaCha20-Poly1305 when secrets.key exists, else the plain value with a marker
@@ -1884,6 +1896,7 @@ mod tests {
         "temp_allows",
         "tier_dry_runs",
         "trial_pending",
+        "trust_stores",
         "ui_account",
         "upstream_groups",
         "upstreams",
