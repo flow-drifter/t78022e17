@@ -104,7 +104,7 @@ struct ProviderRoute {
 /// its members (#11, `ConfigStore::refs`), so an edit to the group or one of its upstreams is a
 /// route change too.
 pub(super) fn direct_resolver(config: &ConfigStore) -> Option<ResolverGroup> {
-    config.refs().core_resolver.clone()
+    config.core_resolver()
 }
 
 impl ProviderRoute {

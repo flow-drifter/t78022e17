@@ -113,15 +113,31 @@ async fn providers_inherit_from_defaults_and_presets() {
     assert_eq!(v["chain"].as_array().unwrap().len(), 2, "{v}");
     assert_eq!(v["provenance"]["config.servers"]["source"], "override");
     assert_eq!(v["provenance"]["fail_mode"]["source"], "default");
+    // The module's own defaults are resolved on core: the effective config (and so the edge's)
+    // holds them, as defaults.
+    assert_eq!(v["effective"]["config"]["qtype"], "A");
+    assert_eq!(v["effective"]["config"]["transport"], "dot");
+    assert_eq!(v["provenance"]["config.qtype"]["source"], "default");
+    // An unknown setting is refused at any depth, never stored unread.
+    let (st, v) = send(&c, Method::PUT, "/lookup-providers/own", json!({"id": "own", "name": "Own", "module": "dns",
+        "config": {"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]}, "cache": {"api_key": "x"}}))
+    .await;
+    assert!(st.is_client_error() && v.to_string().contains("cache.api_key"), "{st} {v}");
 
     // A draft's view changes nothing.
-    let (st, v) = send(&c, Method::POST, "/lookup-providers/resolve", json!({"module": "dns", "preset": {"id": "nextdns", "params": {"profile": "abc123"}}})).await;
+    let (st, v) = send(&c, Method::POST, "/lookup-modules/dns/resolve", json!({"preset": {"id": "nextdns", "params": {"profile": "abc123"}}})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["effective"]["config"]["servers"][0]["tls_host"], "abc123.dns.nextdns.io");
     assert_eq!(v["effective"]["category"], "mixed");
-    let (st, v) = send(&c, Method::POST, "/lookup-providers/resolve", json!({"module": "dns", "preset": {"id": "nope"}})).await;
+    let (st, v) = send(&c, Method::POST, "/lookup-modules/dns/resolve", json!({"preset": {"id": "nope"}})).await;
     assert_eq!(st, StatusCode::OK);
     assert!(v["preset_problem"].as_str().unwrap().contains("no preset"), "{v}");
+    // A provider may be called `resolve`: the draft view lives outside the providers' ids.
+    ok(&c, Method::POST, "/lookup-providers", json!({"id": "resolve", "name": "R", "module": "dns", "config": {"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]}})).await;
+    let (st, _) = get(&c, "/lookup-providers/resolve").await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(&c, Method::POST, "/lookup-modules/nope/resolve", json!({})).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
     // A preset that doesn't exist or doesn't build is refused on save.
     let (st, v) = send(&c, Method::POST, "/lookup-providers", json!({"id": "bad", "name": "Bad", "module": "dns", "preset": {"id": "nope"},
         "config": {"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]}}))
@@ -208,11 +224,36 @@ async fn export_and_restore_keep_the_intent() {
     assert_eq!(v["stored"]["cache"], json!({"clean_ttl_s": 60}), "{v}");
     assert_eq!(v["provenance"]["config.servers"]["source"], "preset");
 
-    let mut old = doc;
+    let mut old = doc.clone();
     old["configuration"].as_object_mut().unwrap().remove("lookup_provider_intents");
     restore(old).await;
     let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
     assert_eq!(v["provenance"]["config.servers"]["source"], "override", "an older document's fields stay set: {v}");
     assert_eq!(v["provenance"]["cache.block_ttl_s"]["source"], "override");
     assert_eq!(v["effective"]["cache"]["block_ttl_s"], 86_400);
+
+    // An older document's provider that copied a preset and then dropped its rules and its
+    // self-test keeps them dropped: what was left out isn't brought back by the live preset.
+    let mut old = doc;
+    let cfg = old["configuration"].as_object_mut().unwrap();
+    cfg.remove("lookup_provider_intents");
+    for p in cfg["lookup_providers"].as_array_mut().unwrap() {
+        if p["id"] == "q9" {
+            let c = p["config"].as_object_mut().unwrap();
+            c.remove("rules");
+            c.remove("self_test");
+        }
+    }
+    restore(old).await;
+    let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
+    assert_eq!(v["effective"]["config"]["rules"], json!([]), "{v}");
+    assert_eq!(v["effective"]["config"]["self_test"], Value::Null, "{v}");
+    // A document whose intent a save would refuse is refused before anything is replaced.
+    let r = ui(&c, Method::GET, "/config/export").send().await.unwrap();
+    let mut bad: Value = r.json().await.unwrap();
+    bad["configuration"]["lookup_provider_intents"]["q9"] = json!({"before_answer_timeout_ms": "soon"});
+    let r = ui(&c, Method::PUT, "/config/export").json(&bad).send().await.unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
+    let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
+    assert_eq!(v["effective"]["config"]["rules"], json!([]), "unchanged");
 }

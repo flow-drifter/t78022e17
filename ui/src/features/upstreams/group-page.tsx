@@ -170,11 +170,12 @@ export function consumerRefusals(id: string, ids: string[], upstreams: UpstreamD
   return out;
 }
 
-function Impact({ saved, namers }: { saved: UpstreamGroupDef | undefined; namers: GroupNamers }) {
+function Impact({ saved, namers, namersKnown }: { saved: UpstreamGroupDef | undefined; namers: GroupNamers; /** The settings and the lookup providers are read. */ namersKnown: boolean }) {
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
   if (!saved) return <ImpactNote title="What uses this group" lines={["A new group resolves nothing until a profile, a forward zone, core's resolver, the cross-check or a lookup provider chooses it."]} />;
-  if (!profiles.data || !zones.data) return <ImpactNote title="What uses this group" lines={[]} unknown="Which profiles and forward zones use this group is not known yet." />;
+  // Never "nothing uses it" while a part of what could is unread.
+  if (!profiles.data || !zones.data || !namersKnown) return <ImpactNote title="What uses this group" lines={[]} unknown="What uses this group (profiles, forward zones, core's resolver, the cross-check, lookup providers) is not known yet." />;
   const users = groupUsers(saved.id ?? "", profiles.data, zones.data, namers);
   const p = users.filter((c) => c.kind === "Profile");
   const z = users.filter((c) => c.kind === "Forward zone");
@@ -319,7 +320,7 @@ function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; on
             )}
           </SettingField>
         </FormSection>
-        <Impact saved={saved} namers={namers} />
+        <Impact saved={saved} namers={namers} namersKnown={queries.every((q) => q.data !== undefined)} />
       </FormShell>
       {del.dialogs}
     </>

@@ -767,8 +767,13 @@ async fn github_add_by_url_binds_discovery_and_save_to_the_same_direct_resolver(
             json!({"url": "https://raw.githubusercontent.com/o/r/main/x.txt"}),
         )
     };
-    let temporary =
-        json!({"protocol": "dot", "ip": "127.0.0.1", "port": 853, "tls_host": "resolver.example"});
+    // Core's resolver names a shared upstream group (#11).
+    let (status, result) = post(&c, "/upstreams", json!({"id": "tmp-dot", "name": "tmp", "protocol": "dot",
+        "ip": "127.0.0.1", "port": 853, "tls_host": "resolver.example", "operator": "test"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    let (status, result) = post(&c, "/upstream-groups", json!({"id": "tmp", "name": "tmp", "upstreams": ["tmp-dot"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    let temporary = json!({"group": "tmp"});
 
     // Change the resolver after the repository snapshot, before the pool is acquired.
     let (snapshot, resume) = c

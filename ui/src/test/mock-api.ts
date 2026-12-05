@@ -162,7 +162,8 @@ export function mockApi(routes: Route[] = []) {
     // A lookup provider's view (#12) by a core with the captured layers (test/lookup-core.ts):
     // a draft's, and a provider's that a test serves without one, stored with every field it
     // holds (core's adoption of a provider without a recorded intent, decision record 0220).
-    if (req.method === "POST" && path === "/lookup-providers/resolve") return respond(200, resolveIntent((body as Record<string, unknown> | undefined) ?? {}));
+    const draft = /^\/lookup-modules\/([^/]+)\/resolve$/.exec(path);
+    if (req.method === "POST" && draft) return respond(200, resolveIntent({ ...((body as Record<string, unknown> | undefined) ?? {}), module: decodeURIComponent(draft[1]!) }));
     const resolvedOf = req.method === "GET" ? /^\/lookup-providers\/([^/]+)\/resolved$/.exec(path) : null;
     const adopted = resolvedOf ? lookup(`/lookup-providers/${resolvedOf[1]}`) : undefined;
     if (adopted && typeof adopted === "object") return respond(200, resolveIntent(adopted as Record<string, unknown>));
@@ -198,5 +199,5 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
 
 /** The calls that change something: exclude GETs, the read-only listener and interface checks, and a lookup provider draft's view (#12). */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || c.path === "/lookup-providers/resolve" || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || /^\/lookup-modules\/[^/]+\/resolve$/.test(c.path) || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
 }

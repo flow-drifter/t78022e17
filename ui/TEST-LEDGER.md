@@ -12,7 +12,7 @@ Core's resolver, the cross-check and a `dns` lookup provider's servers name shar
 groups instead of an inline endpoint, and a lookup provider stores its intent (its managed fields
 and overrides) and inherits the rest. Lookup provider mocks keep intents and resolve them as core
 does (`test/lookup-core.ts`, with the layers captured from core); `mockApi` answers a draft's
-`POST /lookup-providers/resolve` and a provider served without a view the same way, and
+`POST /lookup-modules/{module}/resolve` and a provider served without a view the same way, and
 `mutations()` leaves out that read-only call.
 
 | Where the test is | What changed |
@@ -30,6 +30,8 @@ does (`test/lookup-core.ts`, with the layers captured from core); `mockApi` answ
 | `features/lookup-providers/pages.test.tsx` › a change saved elsewhere while a setting is edited asks: Load the latest or Save mine over it | The merged body is checked as an intent |
 | `pages/review-fixes-r3.test.tsx` › W1 › keeps a lookup provider's form draft when its page's refetch fails | The provider's resolved view is served, and fails, with it |
 | (PresetCheck: "The preset changed / Take the preset's settings") | Had no test of its own; replaced by the Inherits from panel, tested in › shows the chain it inherits from, and resets the connection to the preset with a save of its own |
+| `features/lookup-providers/pages.test.tsx` › keeps a setting set here when the preset changes under it, and says when the preset does not build (#12) | The problem is worded "Core cannot apply this preset: …" (it also names a preset the module lacks) |
+| `features/lookup-providers/pages.test.tsx` › says why a preset it names is not applied | The mock core's chain has no preset layer for a preset that does not build, as core's: the banner names the preset from the stored reference |
 
 Added: `features/lists/inherit.test.ts` (paths set here, what a save sends, merging intents,
 where an inherited value comes from); in `features/lookup-providers/pages.test.tsx` › live
@@ -43,6 +45,16 @@ refused, › core's resolver sent as a group reference; in `features/upstreams/u
 › core's resolver, the cross-check and dns lookup providers among what uses a group, › the
 warning before saving a group they would refuse, › the group rules and the cross-check's
 independence (units).
+
+Added after the PR reviews: in `features/lists/inherit.test.ts` › comparing intents strictly
+(`sameJson`: an explicit `null` is never a key left out, at any depth; `put` leaves no own
+property behind) and › Save mine over it keeps a null set here apart from a key left out; in
+`features/lookup-providers/pages.test.tsx` › an explicit null reset elsewhere makes a save from
+before it ask first, › a saved provider's preset changed or detached (the draft's view read from
+core), › a preset core cannot apply named by its reference, with Detach, › servers listed here
+set the transport here too, › Discard changes on a new provider puts the module and the preset
+back; in `features/upstreams/upstreams.test.tsx` › never says nothing uses a group while the
+settings or the lookup providers are unread.
 
 ## Interface inventory on the edge page, in the pickers and for saved listeners — #7
 

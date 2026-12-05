@@ -1695,6 +1695,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/lookup-modules/{module}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft provider of the module (its managed fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing */
+        post: operations["resolveLookupProviderDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/lookup-providers": {
         parameters: {
             query?: never;
@@ -1707,23 +1724,6 @@ export interface paths {
         put?: never;
         /** Create one of the lookup providers */
         post: operations["createLookupProviders"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/ui/v1/lookup-providers/resolve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** The same view for a draft provider (managed fields and overrides only); changes nothing */
-        post: operations["resolveLookupProviderDraft"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7431,6 +7431,12 @@ export interface components {
             inherited?: unknown;
             /** @description For an override: the layer `inherited` comes from (`default` or `preset`). */
             inherited_from?: components["schemas"]["Source"] | null;
+            /**
+             * @description Where `inherited` sits, when the override replaced an ancestor of another type (a
+             *     `dns` provider's `servers: {"group": …}` over the preset's server list: the entry for
+             *     `config.servers.group` inherits the list at `config.servers`).
+             */
+            inherited_path?: string | null;
             /** @description The preset's id, when `source` is `preset`. */
             preset?: string | null;
             source: components["schemas"]["Source"];
@@ -9771,7 +9777,7 @@ export interface components {
             next_cursor: string | null;
         };
         /**
-         * @description `GET lookup-providers/{id}/resolved` and `POST lookup-providers/resolve` (#12, UI need A-11):
+         * @description `GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (#12, UI need A-11):
          *     a provider's intent, what it inherits, what it runs with, and where each field comes from.
          *     Credentials typed into a module config are masked throughout, as in any entity the UI reads.
          */
@@ -9789,7 +9795,8 @@ export interface components {
             preset_problem?: string | null;
             /**
              * @description Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists
-             *     are leaves. Managed fields are left out.
+             *     are leaves. A key's `~` is written `~0` and its `.` `~1` (`config.headers.X~1Api~1Key`).
+             *     Managed fields are left out.
              */
             provenance: {
                 [key: string]: components["schemas"]["Provenance"];
@@ -14663,6 +14670,44 @@ export interface operations {
             };
         };
     };
+    resolveLookupProviderDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                module: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LookupProviderDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listLookupProviders: {
         parameters: {
             query?: {
@@ -14720,42 +14765,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Outcome"];
-                };
-            };
-            401: components["responses"]["Unauthenticated"];
-            /** @description Error */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-        };
-    };
-    resolveLookupProviderDraft: {
-        parameters: {
-            query?: never;
-            header: {
-                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["LookupProviderDraft"];
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["View"];
                 };
             };
             401: components["responses"]["Unauthenticated"];

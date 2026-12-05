@@ -62,6 +62,11 @@ pub struct Provenance {
     /// For an override: the layer `inherited` comes from (`default` or `preset`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<Source>,
+    /// Where `inherited` sits, when the override replaced an ancestor of another type (a
+    /// `dns` provider's `servers: {"group": …}` over the preset's server list: the entry for
+    /// `config.servers.group` inherits the list at `config.servers`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherited_path: Option<String>,
 }
 
 /// `over` on top of `under` (module docs: objects key by key, anything else whole).
@@ -82,18 +87,30 @@ pub fn overlay(under: &Value, over: &Value) -> Value {
     }
 }
 
-/// The value at a dotted path, if there is one.
+/// A key as one segment of a dotted path: `~` as `~0` and `.` as `~1` (JSON Pointer's
+/// escaping, with `.` for `/`), so a key holding a dot (an HTTP header such as `X.Api.Key`) is
+/// one segment.
+pub fn segment(key: &str) -> String {
+    key.replace('~', "~0").replace('.', "~1")
+}
+
+/// The keys of a dotted path (see [`segment`]).
+pub fn keys(path: &str) -> impl Iterator<Item = String> + '_ {
+    path.split('.').map(|k| k.replace("~1", ".").replace("~0", "~"))
+}
+
+/// The value at a dotted path (see [`segment`]), if there is one.
 pub fn at<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split('.').try_fold(v, |cur, k| cur.as_object()?.get(k))
+    keys(path).try_fold(v, |cur, k| cur.as_object()?.get(&k))
 }
 
 /// True when `path` or one of its ancestors is set in `layer` (a leaf there covers everything
 /// below it).
 fn covers(layer: &Value, path: &str) -> bool {
     let mut cur = layer;
-    for k in path.split('.') {
+    for k in keys(path) {
         match cur {
-            Value::Object(o) => match o.get(k) {
+            Value::Object(o) => match o.get(&k) {
                 Some(next) => cur = next,
                 None => return false,
             },
@@ -109,7 +126,8 @@ fn leaves(v: &Value, prefix: &str, out: &mut Vec<String>) {
     match v {
         Value::Object(o) if !o.is_empty() => {
             for (k, x) in o {
-                let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                let k = segment(k);
+                let p = if prefix.is_empty() { k } else { format!("{prefix}.{k}") };
                 leaves(x, &p, out);
             }
         }
@@ -140,7 +158,19 @@ pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value)
     let provenance = paths
         .into_iter()
         .map(|p| {
-            let inherited_value = at(&inherited, &p).cloned();
+            // An override that replaced an inherited leaf higher up (another JSON type) inherits
+            // that leaf.
+            let (inherited_value, inherited_path) = match at(&inherited, &p) {
+                Some(v) => (Some(v.clone()), None),
+                None => {
+                    let segments: Vec<&str> = p.split('.').collect();
+                    (1..segments.len())
+                        .rev()
+                        .map(|n| segments[..n].join("."))
+                        .find_map(|q| at(&inherited, &q).filter(|v| !v.is_object()).map(|v| (v.clone(), q)))
+                        .map_or((None, None), |(v, q)| (Some(v), Some(q)))
+                }
+            };
             let prov = if covers(stored, &p) {
                 let from_preset = preset.is_some() && covers(preset_layer, &p);
                 Provenance {
@@ -150,6 +180,7 @@ pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value)
                         .is_some()
                         .then_some(if from_preset { Source::Preset } else { Source::Default }),
                     inherited: inherited_value,
+                    inherited_path,
                 }
             } else if preset.is_some() && covers(preset_layer, &p) {
                 Provenance {
@@ -157,6 +188,7 @@ pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value)
                     preset: preset.map(|(id, _)| id.to_string()),
                     inherited: None,
                     inherited_from: None,
+                    inherited_path: None,
                 }
             } else {
                 Provenance {
@@ -164,6 +196,7 @@ pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value)
                     preset: None,
                     inherited: None,
                     inherited_from: None,
+                    inherited_path: None,
                 }
             };
             (p, prov)
@@ -248,6 +281,9 @@ mod tests {
         assert_eq!(r.effective["config"]["transport"], "dot");
         assert_eq!(r.provenance["n"].source, Source::Override, "equal to the default, still set here");
         assert_eq!(r.provenance["config.servers.group"].source, Source::Override);
+        assert_eq!(r.provenance["config.servers.group"].inherited, Some(json!([{"ip": "9.9.9.9"}])));
+        assert_eq!(r.provenance["config.servers.group"].inherited_path.as_deref(), Some("config.servers"));
+        assert_eq!(r.provenance["config.servers.group"].inherited_from, Some(Source::Preset));
         assert_eq!(r.provenance["recheck.max_per_day"].inherited, Some(json!(100)));
         // A list over a group replaces it the other way too.
         let r = resolve(&json!({}), Some(("p", &json!({"servers": {"group": "g"}}))), &json!({"servers": [1]}));
@@ -263,6 +299,15 @@ mod tests {
         assert_eq!(v2.effective["cache"]["block_ttl_s"], 10, "the new release's default");
         assert_eq!(v2.effective["x"], 2, "the new release's preset");
         assert_eq!(v2.effective["cache"]["clean_ttl_s"], 60, "the override stays");
+    }
+
+    #[test]
+    fn keys_with_dots_are_one_segment() {
+        let stored = json!({"config": {"headers": {"X.Api.Key": "${secret:k}", "a~b": "1"}}});
+        let r = resolve(&json!({"config": {}}), None, &stored);
+        assert_eq!(r.provenance["config.headers.X~1Api~1Key"].source, Source::Override);
+        assert_eq!(r.provenance["config.headers.a~0b"].source, Source::Override);
+        assert_eq!(at(&r.effective, "config.headers.X~1Api~1Key"), Some(&json!("${secret:k}")));
     }
 
     #[test]

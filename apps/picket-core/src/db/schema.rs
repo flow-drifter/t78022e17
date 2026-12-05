@@ -349,7 +349,8 @@ CREATE TABLE lookup_providers (
     -- it inherits from the code defaults and its preset. The columns above hold the effective
     -- definition those resolve to (what SQL readers such as verdict retention use), written with
     -- every save and refreshed at each start, so a release's new defaults reach them.
-    intent_json TEXT NOT NULL DEFAULT '{}'
+    -- NULL: a row written without one (adopted with every field set here, `config::live`).
+    intent_json TEXT
 ) STRICT;
 
 -- value_enc: XChaCha20-Poly1305 when secrets.key exists, else the plain value with a marker

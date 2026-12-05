@@ -125,7 +125,7 @@ export type AlertEventItem = S["AlertEventItem"];
 export type FeedRunEvent = S["FeedRunEvent"];
 export type FeedRunItem = S["FeedRunItem"];
 // #12 (decision record 0220): a lookup provider's intent, what it inherits and from where (A-11).
-/** `GET lookup-providers/{id}/resolved`, `POST lookup-providers/resolve`. */
+/** `GET lookup-providers/{id}/resolved`, `POST lookup-modules/{module}/resolve`. */
 export type ResolvedView = S["View"];
 export type ResolvedLayer = S["Layer"];
 export type FieldProvenance = S["Provenance"];

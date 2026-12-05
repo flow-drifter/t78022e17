@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { W5 } from "@/test/core-w5";
 import type { ResolvedView } from "@/api/types";
-import { LOOKUP_LAYERS, changedLeaves, intentOf, leafPaths, mergeIntents, normalize, originOf, overlay, overridesOf, rebase, storedIntent } from "./inherit";
+import { LOOKUP_LAYERS, at, changedLeaves, intentOf, keysOf, leafPaths, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, segment, storedIntent } from "./inherit";
 
 const VIEW = W5["/lookup-providers/q9/resolved"] as ResolvedView;
 const MANAGED = { id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} } };
@@ -55,7 +55,43 @@ describe("what a save sends", () => {
   });
 });
 
+describe("comparing intents strictly", () => {
+  it("never takes an explicit null for a missing key, at any depth; key order aside", () => {
+    expect(sameJson({ a: 1, b: [1, { c: null }] }, { b: [1, { c: null }], a: 1 })).toBe(true);
+    expect(sameJson({ recheck: { max_per_day: null } }, { recheck: {} })).toBe(false);
+    expect(sameJson({ config: { self_test: null } }, { config: {} })).toBe(false);
+    expect(sameJson([{ port: null }], [{}])).toBe(false);
+    expect(sameJson(null, undefined)).toBe(false);
+    // An own property holding undefined is a key left out, as in JSON.
+    expect(sameJson({ a: undefined }, {})).toBe(true);
+    expect(sameJson([1, 2], { 0: 1, 1: 2 })).toBe(false);
+  });
+
+  it("sets a leaf here when an edit turns a value inside it from null to left out", () => {
+    expect(changedLeaves([{ ip: "1.1.1.1", port: null }], [{ ip: "1.1.1.1" }], "config.servers")).toEqual(["config.servers"]);
+  });
+
+  it("removes a key that goes back to inheriting nothing, leaving no own property behind", () => {
+    const v = put({ config: { extra: "x", qtype: "A" } }, "config.extra", undefined);
+    expect(v).toEqual({ config: { qtype: "A" } });
+    expect(Object.hasOwn(v.config, "extra")).toBe(false);
+  });
+});
+
 describe("Save mine over it, on intents", () => {
+  it("keeps a null set here apart from a key left out, inside the module's settings too", () => {
+    const base = { ...MANAGED, config: { self_test: null } };
+    // Another admin reset the self-test (it inherits the preset's again); the draft changed nothing there.
+    expect(mergeIntents(base, base, { ...MANAGED }, LOOKUP_LAYERS)).toEqual(MANAGED);
+    // The draft turned the preset's self-test off; core still has it inherited.
+    expect(mergeIntents(MANAGED, base, { ...MANAGED, retries: false }, LOOKUP_LAYERS)).toEqual({ ...base, retries: false });
+    // A null inside a list is the list's value, not the same list without it.
+    const list = { ...MANAGED, config: { servers: [{ ip: "1.1.1.1", port: null }] } };
+    const other = { ...MANAGED, config: { servers: [{ ip: "1.1.1.1" }] } };
+    expect(mergeIntents(other, list, other, LOOKUP_LAYERS)).toEqual(list);
+  });
+
+
   it("keeps a path set elsewhere, keeps a path reset elsewhere reset, and mine wins where both changed one", () => {
     const base = { ...MANAGED, limits: { rps: 10 }, retries: false };
     const mine = { ...MANAGED, limits: { rps: 10 }, retries: true, before_answer_timeout_ms: 90 };
@@ -96,5 +132,18 @@ describe("what a form shows over what is inherited", () => {
     Reflect.deleteProperty(set.provenance, "config.servers");
     expect(originOf(set, "config.servers", LOOKUP_LAYERS.presetGives)).toEqual({ source: "preset", preset: "Quad9" });
     expect(originOf({ ...set, preset_problem: "no such preset" }, "config.servers", LOOKUP_LAYERS.presetGives)).toEqual({ source: "default" });
+  });
+});
+
+describe("keys with dots", () => {
+  it("keeps a header named with dots as one segment through a save", () => {
+    const values = { id: "h", name: "H", module: "http_json", preset: null, config: { headers: { "X.Service.Key": "${secret:k}" } } };
+    const paths = leafPaths({ config: values.config });
+    expect(paths).toEqual(["config.headers.X~1Service~1Key"]);
+    expect(at(values, paths[0]!)).toBe("${secret:k}");
+    expect(intentOf(values, paths, LOOKUP_LAYERS)).toEqual({ id: "h", name: "H", module: "http_json", preset: null, config: { headers: { "X.Service.Key": "${secret:k}" } } });
+    expect(changedLeaves({ "a.b": 1 }, { "a.b": 2 }, "config")).toEqual(["config.a~1b"]);
+    expect(keysOf("config.a~1b~0c")).toEqual(["config", "a.b~c"]);
+    expect(segment("a.b~c")).toBe("a~1b~0c");
   });
 });

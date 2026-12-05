@@ -528,7 +528,7 @@ describe("the tabs", () => {
     mockApi([{ method: "GET", path: "/settings", body: withSettings({ resolver: { group: "quad9" } }) }, ...NET]);
     renderApp("/settings?tab=feeds");
     const choice = await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T);
-    expect(choice).toHaveValue("group");
+    expect(choice).toHaveTextContent("A shared upstream group");
     expect(await screen.findByRole("list", { name: "Upstreams of Quad9" }, T)).toHaveTextContent("Quad9 DoT · DNS over TLS · 9.9.9.9:853");
     expect(screen.getByRole("link", { name: "Open the group Quad9" })).toHaveAttribute("href", "/upstream-groups/quad9");
     expect(screen.getByRole("link", { name: "New upstream group" })).toHaveAttribute("href", "/new/upstream-group");
@@ -541,7 +541,8 @@ describe("the tabs", () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
     renderApp("/settings?tab=feeds");
-    await user.selectOptions(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T), "group");
+    await user.click(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T));
+    await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
     await save(user);
     expect(await screen.findByText("Choose the upstream group core asks, or use the host's resolver.", { selector: "[role=alert]" }, T)).toBeInTheDocument();
     await user.click(screen.getByRole("combobox", { name: "Upstream group core asks" }));

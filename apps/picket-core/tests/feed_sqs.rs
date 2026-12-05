@@ -2775,8 +2775,11 @@ async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() 
     def["trigger"] = json!({"kind":"dynamic"});
     save_config(&c, Method::POST, "/feed-providers", &def).await;
     tokio::time::timeout(Duration::from_secs(15), entered.cancelled()).await.unwrap();
-    save_config(&c, Method::PUT, "/settings", &json!({"resolver":{"protocol":"dot","ip":"127.0.0.1",
-        "port":853,"tls_host":"resolver.example"}})).await;
+    // Core's resolver names a shared upstream group (#11).
+    save_config(&c, Method::POST, "/upstreams", &json!({"id":"tmp-dot","name":"tmp","protocol":"dot",
+        "ip":"127.0.0.1","port":853,"tls_host":"resolver.example","operator":"test"})).await;
+    save_config(&c, Method::POST, "/upstream-groups", &json!({"id":"tmp","name":"tmp","upstreams":["tmp-dot"]})).await;
+    save_config(&c, Method::PUT, "/settings", &json!({"resolver":{"group":"tmp"}})).await;
     release.send(()).unwrap();
     wait_until("redirect refused after the resolver edit", || async {
         q_i64(&c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id='q' AND ok=0

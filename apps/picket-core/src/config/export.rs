@@ -1315,15 +1315,18 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
         cfg.settings.insert("resolver".into(), serde_json::json!({"group": g}));
         notes.push(format!("core's inline resolver became upstream group {g:?}"));
     }
+    // An inline resolver that can't be converted stays as it is, so the settings check refuses
+    // the document rather than dropping it.
     if let Some(Value::Object(mut cc)) = cfg.settings.get("crosscheck").cloned()
-        && let Some(Value::Object(ep)) = cc.remove("resolver")
+        && let Some(Value::Object(ep)) = cc.get("resolver").cloned()
     {
         let operator = ep.get("operator").and_then(Value::as_str).map(str::to_string);
         if let Some(g) = take(cfg, "crosscheck", "Cross-check", &ep, operator) {
+            cc.remove("resolver");
             cc.insert("group".into(), Value::String(g.clone()));
             notes.push(format!("the cross-check's inline resolver became upstream group {g:?}"));
+            cfg.settings.insert("crosscheck".into(), Value::Object(cc));
         }
-        cfg.settings.insert("crosscheck".into(), Value::Object(cc));
     }
     notes
 }
@@ -1453,20 +1456,15 @@ fn check_head_with(
     )?;
     // Live defaults (#12): a provider's intent, where the document keeps one, is what it stores,
     // resolved with this release's defaults and presets; one without (a document from before
-    // #12) stores every field it holds, so nothing it set is replaced by a default.
+    // #12) is adopted with every field it holds set, so nothing it set is replaced by a default.
+    // An intent a save would refuse is refused here too, before anything is replaced.
     for (id, p) in m.lookup_providers.iter_mut() {
-        let stored = cfg
-            .lookup_provider_intents
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| super::live::stored_of(p));
-        *p = super::live::refreshed(
-            modules,
-            LookupProviderDef {
-                stored: Some(stored),
-                ..p.clone()
-            },
-        );
+        let def = LookupProviderDef {
+            stored: cfg.lookup_provider_intents.get(id).cloned(),
+            ..p.clone()
+        };
+        *p = super::live::resolve_definition(modules, &def)
+            .map_err(|e| Refused::Invalid(format!("the export's lookup provider {id:?}: {e}")))?;
     }
     let mut clients = BTreeMap::new();
     unique("client", &cfg.clients, |c| c.name.clone(), &mut clients)?;

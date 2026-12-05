@@ -8,7 +8,7 @@
 // scalars and `null` are leaves, replaced whole, as is a value of another JSON type. A missing
 // key inherits; a present key is an override even when it equals the inherited value, and
 // `null` is a value. Lookup providers are the one kind that adopts this so far.
-import { deepEqual, merge3 } from "@/lib/merge";
+import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
 import type { ResolvedView } from "@/api/types";
 
@@ -23,13 +23,19 @@ export function isPlain(v: unknown): v is Record<string, unknown> {
 
 const isBranch = (v: unknown) => isPlain(v) && Object.keys(v).length > 0;
 
+/** A key as one segment of a dotted path: `~` as `~0` and `.` as `~1`, as core writes provenance paths (`config::layers::segment`), so a key holding a dot (a header such as `X.Api.Key`) stays one segment. */
+export const segment = (key: string) => key.replace(/~/g, "~0").replace(/\./g, "~1");
+
+/** The keys of a dotted path (see `segment`). */
+export const keysOf = (path: string) => path.split(".").map((k) => k.replace(/~1/g, ".").replace(/~0/g, "~"));
+
 /** `path` itself, or a path inside it. */
 export const under = (path: string, root: string) => path === root || path.startsWith(`${root}.`);
 
 /** The value at a dotted path; undefined where a step is not an object. */
 export function at(v: unknown, path: string): unknown {
   let cur = v;
-  for (const k of path.split(".")) {
+  for (const k of keysOf(path)) {
     if (!isPlain(cur) || !Object.hasOwn(cur, k)) return undefined;
     cur = cur[k];
   }
@@ -42,7 +48,7 @@ function copy<T>(v: T): T {
 
 /** A copy of `v` with the value at a dotted path replaced (`undefined` removes the key). A step that is not an object becomes one. */
 export function put<T>(v: T, path: string, x: unknown): T {
-  const [head, ...rest] = path.split(".");
+  const [head, ...rest] = keysOf(path);
   if (head === undefined || FORBIDDEN.has(head)) return v;
   const obj: Record<string, unknown> = isPlain(v) ? { ...v } : {};
   if (rest.length === 0) {
@@ -50,7 +56,7 @@ export function put<T>(v: T, path: string, x: unknown): T {
     else obj[head] = x;
     return obj as T;
   }
-  obj[head] = put(obj[head], rest.join("."), x);
+  obj[head] = put(obj[head], rest.map(segment).join("."), x);
   return obj as T;
 }
 
@@ -66,14 +72,32 @@ export function overlay(base: unknown, over: unknown): unknown {
 /** The leaf paths of a value: objects are walked key by key; anything else (a list, a scalar, `null`, an empty object) is one leaf. */
 export function leafPaths(v: unknown, prefix = ""): string[] {
   if (!isBranch(v)) return prefix ? [prefix] : [];
-  return Object.entries(v as Record<string, unknown>).flatMap(([k, x]) => leafPaths(x, prefix ? `${prefix}.${k}` : k));
+  return Object.entries(v as Record<string, unknown>).flatMap(([k, x]) => leafPaths(x, prefix ? `${prefix}.${segment(k)}` : segment(k)));
 }
 
-/** Two values the same for an override: `undefined` (inherit) and `null` (a value) differ at the top; inside a leaf, as `deepEqual` reads them. */
-function same(a: unknown, b: unknown): boolean {
-  if (a === undefined || b === undefined) return a === b;
-  return deepEqual(a, b);
+/**
+ * Whether two JSON values are the same intent: key order aside, and with `null` (a value) never
+ * the same as a missing key or `undefined` (inherit), at any depth. `deepEqual` (lib/merge.ts)
+ * reads those alike, as a settings patch does; an intent must not (`recheck.max_per_day: null`
+ * is no daily cap, set here; left out, it inherits). An own property holding `undefined` is a
+ * missing key, as in JSON.
+ */
+export function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a === undefined || b === undefined || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    const bb = b as unknown[];
+    return a.length === bb.length && a.every((x, i) => sameJson(x, bb[i]));
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const keys = (o: Record<string, unknown>) => Object.keys(o).filter((k) => o[k] !== undefined);
+  const ak = keys(ao);
+  return ak.length === keys(bo).length && ak.every((k) => Object.hasOwn(bo, k) && sameJson(ao[k], bo[k]));
 }
+
+const same = sameJson;
 
 /**
  * The paths an edit at `prefix` changed, from `before` to `after`: each leaf that differs, on
@@ -85,7 +109,7 @@ export function changedLeaves(before: unknown, after: unknown, prefix: string): 
   if (isBranch(before) && isBranch(after)) {
     const b = before as Record<string, unknown>;
     const a = after as Record<string, unknown>;
-    return [...new Set([...Object.keys(b), ...Object.keys(a)])].flatMap((k) => changedLeaves(b[k], a[k], `${prefix}.${k}`));
+    return [...new Set([...Object.keys(b), ...Object.keys(a)])].flatMap((k) => changedLeaves(b[k], a[k], `${prefix}.${segment(k)}`));
   }
   return [...new Set([prefix, ...leafPaths(after, prefix)])];
 }
@@ -167,12 +191,20 @@ function flat(intent: unknown, layers: Layers): Record<string, [unknown]> {
  * set a path inside it (servers as a list against servers from a group), mine wins too.
  */
 export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, layers: Layers): Record<string, unknown> {
+  const b = flat(base, layers);
   const m = flat(mine, layers);
-  const merged = merge3(flat(base, layers), m, flat(theirs, layers));
+  const t = flat(theirs, layers);
+  // Path by path, every value compared strictly (`sameJson`): an explicit `null` set on one side
+  // is a change from a key the other leaves out.
+  const merged: Record<string, [unknown]> = {};
+  for (const p of new Set([...Object.keys(b), ...Object.keys(m), ...Object.keys(t)])) {
+    const v = sameJson(m[p], b[p]) ? t[p] : m[p];
+    if (v !== undefined) merged[p] = v;
+  }
   const paths = Object.keys(merged).sort();
   const keep = paths.filter((p) => {
     const clash = paths.find((q) => q !== p && (under(q, p) || under(p, q)));
-    return clash === undefined || (Object.hasOwn(m, p) && deepEqual(m[p], merged[p]));
+    return clash === undefined || (Object.hasOwn(m, p) && sameJson(m[p], merged[p]));
   });
   let out: Record<string, unknown> = {};
   for (const p of keep) out = put(out, p, copy(merged[p]?.[0]));

@@ -34,7 +34,7 @@ import { DeleteObject, useUses } from "@/features/lists/delete";
 import { EditFrame, LockNote, draftLock, marked } from "@/features/lists/edit-frame";
 import { useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { checkNameId } from "@/features/lists/id-field";
-import { LOOKUP_LAYERS, overridesOf, presetLayer, presetTitle, under } from "@/features/lists/inherit";
+import { LOOKUP_LAYERS, isPlain, keysOf, overridesOf, presetLayer, presetTitle, sameJson, under } from "@/features/lists/inherit";
 import { LookupActivity } from "./activity";
 import { getResolved, lookupFollowKey, profilesAsking, providerWarnings, resetConnection, useDraftResolved, useLookupModules, useResolvedProvider, type LookupModule, type Network } from "./data";
 import { LookupOverview } from "./overview";
@@ -56,7 +56,7 @@ function useConsumers(id: string, effect: (timing: "before_answer" | "after_answ
   };
 }
 
-function LookupImpact({ id, clear, reconnects }: { id: string; clear: boolean; /** The draft changes how the service is reached. */ reconnects: boolean }) {
+function LookupImpact({ id, clear, reconnects, inherits }: { id: string; clear: boolean; /** The draft changes how the service is reached. */ reconnects: boolean; /** The draft names another preset (or none): what it inherits from, in words. */ inherits?: string | null }) {
   const consumers = useConsumers(id, (t) => label(LOOKUP_TIMING, t).toLowerCase());
   return (
     <ImpactNote
@@ -67,6 +67,7 @@ function LookupImpact({ id, clear, reconnects }: { id: string; clear: boolean; /
           (consumers.items.length === 0
             ? "No profile asks this provider, so no query is checked differently."
             : `Asked by ${consumers.items.map((c) => `${c.label} (${c.effect})`).join(", ")}: their lookups use the saved settings.`),
+        inherits && `It inherits from ${inherits} from the save on: every setting not set here follows that, now and when a release changes it.`,
         "Edges use the settings once they apply the change; core uses them at once and runs the self-test.",
         clear
           ? "Cached verdicts are cleared: every edge and core ask the provider again about each name."
@@ -79,7 +80,7 @@ function LookupImpact({ id, clear, reconnects }: { id: string; clear: boolean; /
 /** A setting by its path, in words: its label, or the module's setting under Connection. */
 export function settingLabel(path: string): string {
   if (LOOKUP_LABELS[path] && path !== "config") return LOOKUP_LABELS[path];
-  if (under(path, "config")) return `${LOOKUP_LABELS.config}: ${humanize(path.slice("config.".length).split(".").join(" ")).toLowerCase()}`;
+  if (under(path, "config")) return `${LOOKUP_LABELS.config}: ${humanize(keysOf(path.slice("config.".length)).join(" ")).toLowerCase()}`;
   return humanize(path);
 }
 
@@ -96,7 +97,20 @@ function layerWords(l: ResolvedLayer, set: number): string {
  * A preset's changes in a later release reach the provider on their own, so there is nothing to
  * take from it by hand.
  */
-function InheritsPanel({ view, locked }: { view: ResolvedView; /** Why the connection cannot be reset now (the Settings hold a draft). */ locked: string | null }) {
+function InheritsPanel({
+  view,
+  locked,
+  onDetach,
+  detached,
+}: {
+  view: ResolvedView;
+  /** Why the connection cannot be reset now (the Settings hold a draft). */
+  locked: string | null;
+  /** Takes the preset out of the draft (it is saved with the form). */
+  onDetach?: () => void;
+  /** The draft names no preset any more. */
+  detached?: boolean;
+}) {
   const qc = useQueryClient();
   const action = useOutcome();
   const stored = (view.stored ?? {}) as { id?: unknown };
@@ -105,6 +119,8 @@ function InheritsPanel({ view, locked }: { view: ResolvedView; /** Why the conne
   const inConnection = set.filter((p) => under(p, "config"));
   const preset = presetLayer(view);
   const title = presetTitle(view);
+  // A preset core cannot apply is no layer of the chain: the reference says which it is.
+  const named = presetRefOf(view.stored)?.id ?? null;
   return (
     <Panel
       title="Inherits from"
@@ -124,7 +140,19 @@ function InheritsPanel({ view, locked }: { view: ResolvedView; /** Why the conne
       {view.preset_problem && (
         <AttentionCallout
           className="mt-3"
-          item={{ tone: "critical", title: `The preset ${title ?? ""} is not applied`, effect: `${view.preset_problem}. The provider runs with Picket's defaults and what is set here until the preset builds again.` }}
+          item={{
+            tone: "critical",
+            title: `The preset ${title || named || ""} is not applied`,
+            effect: `${view.preset_problem}. The provider runs with Picket's defaults and what is set here until the preset builds again.`,
+            next: detached ? "Detached in the draft: save to run without a preset." : "Choose its parameters again, or another preset, under Preset below, or detach it.",
+          }}
+          actions={
+            onDetach && (
+              <Button type="button" variant="outline" size="sm" onClick={onDetach} disabled={detached}>
+                Detach the preset
+              </Button>
+            )
+          }
         />
       )}
       {preset && (
@@ -188,7 +216,14 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
   const [clear, setClear] = React.useState(false);
   const module = modules.find((m) => m.id === provider.module);
   const display = React.useMemo(() => moduleDisplay(module), [module]);
-  const inherit = React.useMemo<Inherit>(() => ({ view, layers: LOOKUP_LAYERS, display, read: (x) => getResolved(x) }), [view, display]);
+  // The preset the draft names (it follows the form, Discard included): when it is another than
+  // the saved one, core is asked what the draft would inherit, and the form follows that.
+  const saved = presetRefOf(view.stored);
+  const [preset, setPreset] = React.useState<PresetRef | null>(saved);
+  const changed = !sameJson(preset, saved);
+  const asked = useDraftResolved(changed ? (provider.module ?? undefined) : undefined, preset);
+  const draft = changed && asked.data && sameJson(presetRefOf(asked.data.stored), preset) ? asked.data : undefined;
+  const inherit = React.useMemo<Inherit>(() => ({ view, draft, layers: LOOKUP_LAYERS, display, read: (x) => getResolved(x) }), [view, draft, display]);
   const api: LookupForm = useListsForm({
     kind: "lookup-providers",
     saved: view.effective as LookupProviderDef,
@@ -200,6 +235,8 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
     onSaved: () => setClear(false),
     inherit,
   });
+  const formPreset = presetRefOf(api.v);
+  if (!sameJson(formPreset, preset)) setPreset(formPreset);
   const inv = useInvestigation({ sources: ["metrics"], windowsOnly: true });
   const tabs = [
     { id: "overview", label: "Overview" },
@@ -229,7 +266,7 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
         label="Edit lookup provider"
         saveLabel="Save lookup provider"
         showImpact={clear}
-        impact={<LookupImpact id={id} clear={clear} reconnects={reconnects} />}
+        impact={<LookupImpact id={id} clear={clear} reconnects={reconnects} inherits={changed ? (preset ? `the preset ${module?.presets.find((x) => x.id === preset.id)?.title ?? preset.id}` : "no preset (Picket's defaults only)") : null} />}
         actions={
           <label className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-body">
             <Checkbox checked={clear} onCheckedChange={(on) => setClear(on === true)} /> Clear cached verdicts on save
@@ -240,8 +277,23 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
         }
         fields={
           <>
-            <InheritsPanel view={view} locked={draftLock(api)} />
+            <InheritsPanel view={view} locked={draftLock(api)} onDetach={() => api.set("preset", null)} detached={changed && preset === null} />
             <LookupBasics api={api} />
+            {module && (
+              <PresetChoice
+                module={module}
+                value={preset}
+                onChange={(p) => api.set("preset", p)}
+                problem={changed ? draft?.preset_problem : view.preset_problem}
+                note={
+                  changed
+                    ? preset
+                      ? "Saving makes the provider inherit from this preset: every setting not set here follows it."
+                      : "Without a preset, the settings it gave are no longer inherited: where nothing is set here, Picket's and the module's own defaults apply."
+                    : null
+                }
+              />
+            )}
             <LookupConnection api={api} module={module} />
             <LookupBehaviour api={api} />
             <DeleteProvider provider={provider} api={api} />
@@ -305,12 +357,18 @@ export function LookupProviderPage() {
 /** A preset reference: its id and the parameters it is built from. */
 type PresetRef = { id: string; params: unknown };
 
+/** The preset an intent or a definition names, or null. */
+function presetRefOf(v: unknown): PresetRef | null {
+  const p = isPlain(v) ? v.preset : undefined;
+  return isPlain(p) && typeof p.id === "string" ? { id: p.id, params: p.params ?? {} } : null;
+}
+
 /**
  * A preset the new provider inherits from (#12): only the reference is saved. Core builds its
  * connection settings and category from the parameters, as each release does; what it gives
  * shows in the settings below as "From preset …".
  */
-function PresetChoice({ module, value, onChange, problem }: { module: LookupModule; value: PresetRef | null; onChange: (p: PresetRef | null) => void; problem: string | null | undefined }) {
+function PresetChoice({ module, value, onChange, problem, note }: { module: LookupModule; value: PresetRef | null; onChange: (p: PresetRef | null) => void; problem: string | null | undefined; /** What choosing it changes here (a saved provider's preset changed). */ note?: string | null }) {
   const preset = module.presets.find((p) => p.id === value?.id);
   const schema = preset?.params_schema as SchemaRoot | undefined;
   if (module.presets.length === 0) return null;
@@ -333,9 +391,14 @@ function PresetChoice({ module, value, onChange, problem }: { module: LookupModu
         )}
       </Field>
       {schema && value && <SchemaForm schema={schema} root={schema} value={value.params} onChange={(params) => onChange({ id: value.id, params })} idPrefix="preset" />}
+      {note && (
+        <p className="text-small text-muted-foreground" data-slot="preset-note">
+          {note}
+        </p>
+      )}
       {problem && (
         <p role="alert" className="text-small text-critical-foreground" data-slot="preset-problem">
-          The preset does not build with these parameters: {problem}
+          Core cannot apply this preset: {problem}
         </p>
       )}
     </FormSection>
@@ -347,10 +410,12 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
   const all = useEntities("lookup-providers");
   const taken = React.useMemo(() => (all.data ?? []).map((p) => p.id ?? ""), [all.data]);
   const start = React.useMemo(() => schemaDefault("LookupProviderDef") as LookupProviderDef, []);
-  // The module and the preset, as core is asked what they give (`POST lookup-providers/resolve`).
+  // The module and the preset, as core is asked what they give (`POST lookup-modules/{module}/resolve`).
+  // They follow the form's values (set below), so Discard changes puts them back too.
   const [choice, setChoice] = React.useState<{ module: string; preset: PresetRef | null }>({ module: "", preset: null });
   const draft = useDraftResolved(choice.module || undefined, choice.preset);
-  const drafted = draft.data && (draft.data.stored as { module?: unknown } | null)?.module === choice.module ? draft.data : undefined;
+  // Core's answer for this module and preset (not an earlier choice's, kept while this one is read).
+  const drafted = draft.data && (draft.data.stored as { module?: unknown } | null)?.module === choice.module && sameJson(presetRefOf(draft.data.stored), choice.preset) ? draft.data : undefined;
   const module = modules.find((m) => m.id === choice.module);
   const display = React.useMemo(() => moduleDisplay(module), [module]);
   const inherit = React.useMemo<Inherit>(() => ({ view: drafted, layers: LOOKUP_LAYERS, display, read: (x) => getResolved(x) }), [drafted, display]);
@@ -373,10 +438,9 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
     inherit,
   });
   const f = api.field("module");
-  const setPreset = (preset: PresetRef | null) => {
-    setChoice((c) => ({ ...c, preset }));
-    api.set("preset", preset);
-  };
+  const now = { module: api.v.module ?? "", preset: presetRefOf(api.v) };
+  if (!sameJson(now, choice)) setChoice(now);
+  const setPreset = (preset: PresetRef | null) => api.set("preset", preset);
   return (
     <FormShell form={api.form} unshown={api.unshown} label="New lookup provider" labels={api.labels} saveLabel="Create lookup provider" savingLabel="Creating…" guard={api.guard}>
       {api.held.scope(
@@ -394,7 +458,6 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
                     className="w-full sm:w-80"
                     options={modules.map((m) => ({ value: m.id }))}
                     onChange={(v) => {
-                      setChoice({ module: v ?? "", preset: null });
                       api.set("module", v ?? "");
                       api.set("preset", null);
                       // Another module's settings set here mean nothing to this one.
@@ -406,10 +469,7 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
                     {...control}
                     className="h-9 w-full rounded-md border bg-background px-3 font-mono text-body sm:w-80"
                     value={api.v.module ?? ""}
-                    onChange={(e) => {
-                      setChoice({ module: e.target.value, preset: null });
-                      api.set("module", e.target.value);
-                    }}
+                    onChange={(e) => api.set("module", e.target.value)}
                     placeholder="http_json"
                     autoComplete="off"
                   />

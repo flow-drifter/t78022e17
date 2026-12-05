@@ -179,8 +179,9 @@ pub(super) async fn add(
     {
         return Ok(added);
     }
-    // Core's resolver as it resolves now (#11): the group's members, not the reference.
-    let resolved = crate::config::shared::core_resolver(&model);
+    // Core's resolver as it runs now (#11): the group's members, not the reference (the
+    // feeds' snapshot holds no upstreams). The save checks core.db still resolves to it.
+    let resolved = s.config.core_resolver();
     let default = discover(s, &repo, &url, resolved.as_ref()).await?;
     let direct_resolver = repo
         .first()

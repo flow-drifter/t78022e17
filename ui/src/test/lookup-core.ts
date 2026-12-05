@@ -1,6 +1,6 @@
 // Core's lookup providers with live defaults (#12, decision record 0220), for the tests: each
 // provider stores its intent (managed fields and overrides); reads give the effective definition
-// (`GET lookup-providers/{id}`) or core's view (`/resolved`, `POST lookup-providers/resolve`),
+// (`GET lookup-providers/{id}`) or core's view (`/resolved`, `POST lookup-modules/{module}/resolve`),
 // resolved from the code defaults, the preset and the overrides by core's rules (objects merge
 // key by key; lists, scalars and null are leaves). The layers are captured from a real core
 // (fixtures/w5.json): the defaults are what core answered for a `dns` draft without a preset,
@@ -51,7 +51,8 @@ export function resolveIntent(stored: Rec) {
     provenance,
     chain: [
       { layer: "defaults", revision: "0.1.0" },
-      ...(preset.id !== null ? [{ layer: "preset", id: preset.id, title: preset.id === "quad9" ? "Quad9" : preset.id, revision: "0.1.0+0123456789ab" }] : []),
+      // A preset that does not build is no layer (its problem says why).
+      ...(preset.layer ? [{ layer: "preset", id: preset.id, title: "Quad9", revision: "0.1.0+0123456789ab" }] : []),
       { layer: "provider", ...(typeof stored.id === "string" ? { id: stored.id } : {}) },
     ],
     ...(preset.problem ? { preset_problem: preset.problem } : {}),
@@ -80,7 +81,7 @@ export function lookupCore(initial: Rec[] = [(W5["/lookup-providers/q9/resolved"
     { method: "GET", path: "/lookup-providers", pure: true, body: () => page(items.map((s) => resolveIntent(s).effective)) },
     { method: "GET", path: one, pure: true, body: (c: Call) => effective(idOf(c)) ?? missing() },
     { method: "GET", path: /^\/lookup-providers\/([^/]+)\/resolved$/, pure: true, body: (c: Call) => (find(idOf(c, /^\/lookup-providers\/([^/]+)\/resolved$/)) ? resolveIntent(find(idOf(c, /^\/lookup-providers\/([^/]+)\/resolved$/))!) : missing()) },
-    { method: "POST", path: "/lookup-providers/resolve", body: (c: Call) => resolveIntent((c.body as Rec | undefined) ?? {}) },
+    { method: "POST", path: "/lookup-modules/dns/resolve", body: (c: Call) => resolveIntent({ ...((c.body as Rec | undefined) ?? {}), module: "dns" }) },
     {
       method: "PUT",
       path: one,

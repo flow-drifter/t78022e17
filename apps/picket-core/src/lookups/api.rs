@@ -8,7 +8,7 @@
 //! | `POST lookup-providers/{id}/test` | **Test now**: one self-test on core, in the light lane |
 //! | `GET lookup-providers/{id}/status` | breaker, pause, error rate, latency, queue, verdicts, verdict set, last self-test |
 //! | `GET lookup-providers/{id}/resolved` | its intent, what it inherits, what it runs with, each field's source (#12, A-11) |
-//! | `POST lookup-providers/resolve` | the same for a draft (a new provider, a preset being chosen); changes nothing |
+//! | `POST lookup-modules/{module}/resolve` | the same for a draft provider of that module (a new provider, a preset being chosen); changes nothing |
 //! | `GET temp-allows` | active and recent temporary allows across edges, with their revoke state |
 //! | `GET profiles/{id}/lookup-scopes` | each attachment's scope as core and the edge combine it (A-27) |
 
@@ -780,16 +780,22 @@ async fn resolved(
     Ok(Json(crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored)))
 }
 
-/// `POST lookup-providers/resolve` (#12, A-11): a draft's view, for a form that is creating a
-/// provider or choosing a preset. Changes nothing.
+/// `POST lookup-modules/{module}/resolve` (#12, A-11): a draft provider's view, for a form that
+/// is creating a provider or choosing a preset. Outside the providers' ids, so no provider id is
+/// taken by it. Changes nothing.
 async fn resolve_draft(
     State(s): State<SharedState>,
+    ApiPath(module): ApiPath<String>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<crate::config::live::View>> {
     if !body.is_object() || body.to_string().len() > 256 * 1024 {
         return Err(ApiError::unprocessable("a lookup provider draft is a JSON object of at most 256 KiB"));
     }
-    let (managed, stored) = crate::config::live::split(&body);
+    if !s.config.modules.lookups.contains(&module) {
+        return Err(ApiError::not_found("no such lookup module"));
+    }
+    let (mut managed, stored) = crate::config::live::split(&body);
+    managed.insert("module".into(), Value::String(module));
     Ok(Json(crate::config::live::view(&s.config.modules, &managed, &stored)))
 }
 
@@ -869,9 +875,9 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::post(
-                "/lookup-providers/resolve",
+                "/lookup-modules/{module}/resolve",
                 "resolveLookupProviderDraft",
-                "The same view for a draft provider (managed fields and overrides only); changes nothing",
+                "The view of a draft provider of the module (its managed fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing",
                 "lookups",
             )
             .body_with(provider_draft)

@@ -443,7 +443,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   }
   // What a new lookup provider inherits (#12): core's captured answers for a `dns` draft with the
   // quad9 preset and without one. Saving a provider is not part of the demo.
-  if (method === "POST" && path === "/lookup-providers/resolve") {
+  if (method === "POST" && /^\/lookup-modules\/[^/]+\/resolve$/.test(path)) {
     const preset = (body as { preset?: { id?: string } | null } | undefined)?.preset;
     const key = preset?.id === "quad9" ? "POST /lookup-providers/resolve (quad9)" : "POST /lookup-providers/resolve (dns)";
     const captured = s.fixtures[key] as { body: Record<string, unknown> } | undefined;

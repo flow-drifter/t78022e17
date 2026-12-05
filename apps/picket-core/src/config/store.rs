@@ -419,7 +419,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 last_self_test: r
                     .get::<_, Option<String>>(17)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
-                stored: serde_json::from_str(&r.get::<_, String>(18)?).ok(),
+                stored: r.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?;
         for p in rows {
@@ -1520,7 +1520,8 @@ fn insert(
             // as overrides (a field it leaves out inherits; a full object overrides every
             // field); the definition is resolved from the code defaults, the preset it names and
             // those overrides.
-            let (managed, stored) = super::live::split(&body);
+            let (managed, mut stored) = super::live::split(&body);
+            super::live::pin_coupled(&m.modules, &managed, &mut stored);
             if !body.is_object() {
                 return Err(invalid(format!("a {} must be a JSON object", kind.as_str())));
             }

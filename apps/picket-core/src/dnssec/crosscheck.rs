@@ -186,24 +186,38 @@ impl Runtime {
         self.client.lock().ok()?.clone()
     }
 
-    /// The member the next query goes to: the first in the group's order not passed over since
-    /// it failed, else the first.
-    pub fn pick<'a>(&self, group: &'a CrosscheckGroup) -> Option<&'a CrosscheckMember> {
+    /// The member a query goes to, among those `eligible` allows: from the `attempt`-th in the
+    /// group's order on (an item's retries go to other members in turn), the first not passed
+    /// over since it failed, else the first. `None` when no member is eligible.
+    pub fn pick<'a>(
+        &self,
+        group: &'a CrosscheckGroup,
+        attempt: usize,
+        eligible: impl Fn(&CrosscheckMember) -> bool,
+    ) -> Option<&'a CrosscheckMember> {
         let now = tokio::time::Instant::now();
         let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
         failed.retain(|_, until| *until > now);
-        group
-            .members
+        let ok: Vec<&CrosscheckMember> = group.members.iter().filter(|m| eligible(m)).collect();
+        let n = ok.len();
+        if n == 0 {
+            return None;
+        }
+        let order: Vec<&CrosscheckMember> = (0..n).map(|i| ok[(attempt + i) % n]).collect();
+        order
             .iter()
             .find(|m| !failed.contains_key(&m.upstream))
-            .or_else(|| group.members.first())
+            .or_else(|| order.first())
+            .copied()
     }
 
-    /// Records how a member did: a timeout or transport error passes it over for
-    /// [`SKIP_FAILED`]; any answer clears that.
+    /// Records how a member did: a timeout, a transport error or REFUSED (a member that won't
+    /// answer this core, an access list say) passes it over for [`SKIP_FAILED`]; any other answer
+    /// clears that.
     fn record(&self, member: &CrosscheckMember, asked: &Asked) {
         let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
-        if matches!(asked, Asked::Retry(_)) {
+        let refused = matches!(asked, Asked::NoAnswer(_, Some(a)) if a.rcode == "REFUSED");
+        if matches!(asked, Asked::Retry(_)) || refused {
             failed.insert(member.upstream.clone(), tokio::time::Instant::now() + SKIP_FAILED);
         } else {
             failed.remove(&member.upstream);
@@ -737,12 +751,50 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
             {
                 return Ok(());
             }
+            // Independence at query time too (core.md §8): a record forwarded before an edit
+            // names the group it came through, which may now hold a member of the checker's
+            // group, or share its operator, IP or domain. No such member checks it.
+            let (q, t) = (it.qname.clone(), it.qtype.clone());
+            let ctx = st
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(
+                        c.query_row(
+                            "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
+                            params![q, t],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()?
+                        .map(|c| Context::parse(c.as_deref()))
+                        .unwrap_or_default(),
+                    )
+                })
+                .await?;
+            let refs = st.config.refs();
+            let answered: Vec<&crate::config::shared::Identity> = ctx
+                .groups
+                .iter()
+                .chain(ctx.records.iter().filter_map(|r| r.group.as_ref()))
+                .filter_map(|g| refs.groups.get(g))
+                .flatten()
+                .collect();
+            let independent = |m: &CrosscheckMember| !answered.iter().any(|f| f.shares(&m.identity));
             let rt = &st.dnssec.crosscheck;
-            let Some(member) = rt.pick(&group).cloned() else {
-                return Ok(());
+            let attempt = usize::try_from(it.attempts).unwrap_or(0);
+            let (asked, member) = match rt.pick(&group, attempt, independent).cloned() {
+                Some(member) => {
+                    let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
+                    rt.record(&member, &asked);
+                    (asked, Some(member))
+                }
+                None => (
+                    Asked::NoAnswer(
+                        "no member of the cross-check's group is independent of the upstream group that answered".into(),
+                        None,
+                    ),
+                    None,
+                ),
             };
-            let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
-            rt.record(&member, &asked);
             apply(&st, vec![(it, asked, AskedBy { group: group.id.clone(), member })], generation).await
         });
         let Some(h) = job else {
@@ -771,7 +823,8 @@ pub async fn drain(state: &SharedState) -> anyhow::Result<usize> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskedBy {
     pub group: String,
-    pub member: CrosscheckMember,
+    /// `None` when no member could be asked (none independent of the answering group).
+    pub member: Option<CrosscheckMember>,
 }
 
 /// Applies checks' answers (one check's, as it ends); nothing when a restore committed since the
@@ -855,11 +908,11 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>, genera
                             "upstream": {"rcode": ctx.rcode, "addresses": ctx.addrs},
                             "resolver": {
                                 "rcode": a.rcode, "addresses": a.addrs, "ede": a.ede,
-                                "server": json!({
-                                    "group": by.group, "upstream": by.member.upstream,
-                                    "ip": by.member.server.ip, "port": by.member.server.port,
-                                    "tls_host": by.member.server.tls_host, "operator": by.member.operator,
-                                }),
+                                "server": by.member.as_ref().map(|m| json!({
+                                    "group": by.group, "upstream": m.upstream,
+                                    "ip": m.server.ip, "port": m.server.port,
+                                    "tls_host": m.server.tls_host, "operator": m.operator,
+                                })),
                             },
                             "edges": ctx.edges,
                             "clients": recs.iter().map(|r| r.client.clone()).collect::<Vec<_>>(),
@@ -1000,13 +1053,19 @@ mod tests {
                 trust_store: None,
                 path: None,
             },
+            identity: crate::config::shared::Identity {
+                upstream: id.into(),
+                ip: "192.0.2.1".parse().unwrap(),
+                operator: Some("quad9".into()),
+                domain: None,
+            },
         };
         let group = CrosscheckGroup {
             id: "checker".into(),
             members: vec![member("a"), member("b")],
         };
         let rt = Runtime::default();
-        let pick = |rt: &Runtime| rt.pick(&group).map(|m| m.upstream.clone());
+        let pick = |rt: &Runtime| rt.pick(&group, 0, |_| true).map(|m| m.upstream.clone());
         assert_eq!(pick(&rt).as_deref(), Some("a"));
         rt.record(&group.members[0], &Asked::Retry("timeout".into()));
         assert_eq!(pick(&rt).as_deref(), Some("b"), "a is passed over");
@@ -1016,7 +1075,19 @@ mod tests {
         assert_eq!(pick(&rt).as_deref(), Some("a"), "an answer clears it");
         tokio::time::advance(SKIP_FAILED + Duration::from_secs(1)).await;
         assert_eq!(pick(&rt).as_deref(), Some("a"));
-        assert!(rt.pick(&CrosscheckGroup { id: "empty".into(), members: vec![] }).is_none());
+        assert!(rt.pick(&CrosscheckGroup { id: "empty".into(), members: vec![] }, 0, |_| true).is_none());
+        // An item's retries go to the other members in turn, the failed marker long gone.
+        let rt = Runtime::default();
+        let by_attempt: Vec<String> = (0..3).map(|a| rt.pick(&group, a, |_| true).unwrap().upstream.clone()).collect();
+        assert_eq!(by_attempt, ["a", "b", "a"]);
+        // A member that isn't independent of the answering group is never picked.
+        assert_eq!(rt.pick(&group, 0, |m| m.upstream != "a").unwrap().upstream, "b");
+        assert!(rt.pick(&group, 0, |_| false).is_none());
+        // A member that answers REFUSED is passed over too.
+        let rt = Runtime::default();
+        let refused = ResolverAnswer { rcode: "REFUSED".into(), ..Default::default() };
+        rt.record(&group.members[0], &Asked::NoAnswer("REFUSED".into(), Some(refused)));
+        assert_eq!(rt.pick(&group, 0, |_| true).unwrap().upstream, "b");
     }
 
     #[test]

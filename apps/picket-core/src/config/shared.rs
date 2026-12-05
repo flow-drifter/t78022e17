@@ -120,6 +120,7 @@ pub struct CrosscheckMember {
     pub upstream: String,
     pub operator: String,
     pub server: DnsServer,
+    pub identity: Identity,
 }
 
 /// The cross-check's group as it runs.
@@ -141,6 +142,7 @@ pub fn crosscheck(m: &Model) -> Option<CrosscheckGroup> {
                     upstream: u.id.clone(),
                     operator: u.operator.clone().unwrap_or_default(),
                     server: dns_server(u),
+                    identity: Identity::of(u),
                 })
             })
             .collect()
@@ -155,17 +157,10 @@ pub fn crosscheck(m: &Model) -> Option<CrosscheckGroup> {
 /// every profile's group and of every group a profile's forward zones name (the answers the
 /// cross-check judges come from these).
 pub fn forwarding_upstreams(m: &Model) -> BTreeMap<String, BTreeSet<String>> {
-    let mut groups: BTreeSet<&str> = BTreeSet::new();
-    for p in m.profiles.values() {
-        groups.insert(p.edge.upstream_group.as_str());
-        for z in &p.edge.forward_zones {
-            if let Some(def) = m.forward_zones.get(z) {
-                groups.insert(def.group.as_str());
-            }
-        }
-    }
+    // The groups every edge's config carries for forwarding: the same set the renderer uses.
+    let groups = crate::edges::render::edge_groups(m);
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for g in groups {
+    for g in &groups {
         if let Some(def) = m.upstream_groups.get(g) {
             for u in &def.upstreams {
                 out.entry(u.clone()).or_default().insert(g.to_string());
@@ -239,12 +234,48 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
     Ok(cfg)
 }
 
+/// What tells two upstreams apart for the cross-check's independence (core.md §8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub upstream: String,
+    pub ip: std::net::IpAddr,
+    pub operator: Option<String>,
+    /// The registrable domain of its TLS name.
+    pub domain: Option<String>,
+}
+
+impl Identity {
+    pub fn of(u: &UpstreamDef) -> Self {
+        Self {
+            upstream: u.id.clone(),
+            ip: crate::net::canonical_ip(u.ip),
+            operator: u.operator.as_deref().map(|o| o.trim().to_ascii_lowercase()).filter(|o| !o.is_empty()),
+            domain: u.tls_host.as_deref().and_then(crate::psl::registrable_domain),
+        }
+    }
+
+    /// The same upstream, or one run by the same operator, at the same IP or under the same
+    /// registrable domain.
+    pub fn shares(&self, other: &Identity) -> bool {
+        self.upstream == other.upstream
+            || self.ip == other.ip
+            || (self.operator.is_some() && self.operator == other.operator)
+            || (self.domain.is_some() && self.domain == other.domain)
+    }
+}
+
 /// What the runtime reads of the shared references, published with each commit
 /// ([`super::ConfigStore::refs`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refs {
     pub core_resolver: Option<ResolverGroup>,
     pub crosscheck: Option<CrosscheckGroup>,
+    /// Every group's members, as the cross-check tells a record's group apart from its own
+    /// members at query time (a record forwarded before an edit still names its old group).
+    pub groups: BTreeMap<String, Vec<Identity>>,
+    /// Read from core.db. Until then (`Refs::default()`) core's resolver is a group with no
+    /// member, which builds no client: nothing falls back to the host's resolver.
+    pub loaded: bool,
 }
 
 /// The references of a model that holds at least the settings, upstreams and groups.
@@ -252,6 +283,15 @@ pub fn refs(m: &Model) -> Refs {
     Refs {
         core_resolver: core_resolver(m),
         crosscheck: crosscheck(m),
+        loaded: true,
+        groups: m
+            .upstream_groups
+            .iter()
+            .map(|(id, _)| {
+                let members = group_members(m, id).unwrap_or_default();
+                (id.clone(), members.into_iter().map(Identity::of).collect())
+            })
+            .collect(),
     }
 }
 

@@ -17,7 +17,7 @@ import { renderApp } from "@/test/render";
 import { formatTime } from "@/lib/format";
 import { bundleUses, lookupProviderUses } from "@/features/lists/delete";
 import { scopeRefusal } from "./settings";
-import { forProvider, providerWarnings, selfTestOf, type LookupModule } from "./data";
+import { forProvider, providerWarnings, type LookupModule } from "./data";
 import { selfTestWords } from "./overview";
 import type { BundleDef, FeedProviderDef, ProfileDef } from "@/api/types";
 
@@ -462,8 +462,8 @@ describe("a new lookup provider", () => {
     await user.click(within(form).getByRole("combobox", { name: "Preset" }));
     await user.click(await screen.findByRole("option", { name: "Quad9" }));
     // Core says what the draft inherits; the preset's connection shows as the preset's.
-    await waitFor(() => expect(calls.some((c) => c.path === "/lookup-providers/resolve" && (c.body as Rec).preset !== null)).toBe(true), T);
-    expect(calls.filter((c) => c.path === "/lookup-providers/resolve").at(-1)!.body).toEqual({ module: "dns", preset: { id: "quad9", params: {} } });
+    await waitFor(() => expect(calls.some((c) => c.path === "/lookup-modules/dns/resolve" && (c.body as Rec).preset !== null)).toBe(true), T);
+    expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").at(-1)!.body).toEqual({ preset: { id: "quad9", params: {} } });
     await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.servers"]')).toHaveTextContent("From preset Quad9"), T);
     expect(within(form).getAllByDisplayValue("9.9.9.9")).not.toHaveLength(0);
     expect(within(form).getByLabelText(/^Category/).closest("[data-slot=field]")).toHaveTextContent("From preset Quad9");
@@ -492,11 +492,37 @@ describe("a new lookup provider", () => {
     // Parameters this core's preset does not build: core says why, and the draft keeps its own setting.
     await user.click(within(form).getAllByRole("combobox", { name: /^Transport/ })[0]!);
     await user.click(await screen.findByRole("option", { name: "doh" }));
-    expect(await within(form).findByText(/The preset does not build with these parameters/, undefined, T)).toBeInTheDocument();
+    expect(await within(form).findByText(/Core cannot apply this preset/, undefined, T)).toBeInTheDocument();
     expect(within(form).getByLabelText(/^Time to wait before answering/)).toHaveValue("90");
     await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
     await waitFor(() => expect(mutations(calls).some((c) => c.path === "/lookup-providers")).toBe(true), T);
     expect(mutations(calls).find((c) => c.path === "/lookup-providers")!.body).toEqual({ id: "mine", name: "Mine", module: "dns", preset: { id: "quad9", params: { transport: "doh" } }, before_answer_timeout_ms: 90 });
+  });
+
+  it("puts the module and the preset back on Discard changes, and asks core again without them", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([created]);
+    renderApp("/new/lookup-provider");
+    const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
+    await user.type(name(form), "Quad9");
+    await user.click(within(form).getByRole("combobox", { name: "Module" }));
+    await user.click(await screen.findByRole("option", { name: "dns" }));
+    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
+    await user.click(await screen.findByRole("option", { name: "Quad9" }));
+    await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.transport"]')).toHaveTextContent("From preset Quad9"), T);
+    await user.click(screen.getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(within(form).queryByRole("combobox", { name: "Preset" })).toBeNull(), T);
+    expect(within(form).getByRole("combobox", { name: "Module" })).toHaveTextContent("Choose a module");
+    // What it inherits is no longer the preset's either.
+    const category = within(form).getByLabelText(/^Category/).closest("[data-slot=field]") as HTMLElement;
+    await waitFor(() => expect(category).not.toHaveTextContent("From preset Quad9"), T);
+    expect(within(category).getByText("Default")).toBeInTheDocument();
+    // The same module again: no preset is chosen, and nothing is the preset's.
+    await user.click(within(form).getByRole("combobox", { name: "Module" }));
+    await user.click(await screen.findByRole("option", { name: "dns" }));
+    expect(within(form).getByRole("combobox", { name: "Preset" })).toHaveTextContent("No preset");
+    expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").map((c) => c.body)).toContainEqual({ preset: null });
+    await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.transport"]')).toHaveTextContent("Default"), T);
   });
 
   it("names what is missing before sending anything", async () => {
@@ -628,6 +654,84 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
     await user.click(screen.getByRole("button", { name: "Save mine over it" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, before_answer_timeout_ms: 90, after_answer_max_attempts: 3 });
+  });
+});
+
+describe("live defaults: the preset, null and what a save checks (#12, PR review)", () => {
+  const STORED = (W5["/lookup-providers/q9/resolved"] as { stored: Rec }).stored;
+  const MANAGED = { id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} } };
+  const origin = (form: HTMLElement, path: string) => form.querySelector(`[data-slot=origin][data-path="${path}"]`);
+  const save = () => screen.getByRole("button", { name: "Save lookup provider" });
+
+  it("takes an explicit null set elsewhere as a change: a save from before it asks first", async () => {
+    const user = userEvent.setup();
+    const { calls, providers } = core([], [{ ...STORED, recheck: { max_per_day: null } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    const wait = within(form).getByLabelText(/^Time to wait before answering/);
+    await user.clear(wait);
+    await user.type(wait, "90");
+    // Another admin resets "no daily cap": it inherits null again, so what it runs with is the same.
+    providers.elsewhere("q9", (p) => {
+      const { recheck: _, ...rest } = p;
+      return rest;
+    });
+    await user.click(save());
+    expect(await screen.findByText("Not saved: this was changed elsewhere after you opened it.", undefined, T)).toBeInTheDocument();
+    expect(mutations(calls)).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    // The reset elsewhere stays: the draft never touched the cap.
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, before_answer_timeout_ms: 90 });
+  });
+
+  it("changes or detaches the preset of a saved provider, showing what the draft would inherit", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    expect(origin(form, "config.transport")).toHaveTextContent("From preset Quad9");
+    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
+    await user.click(await screen.findByRole("option", { name: "No preset" }));
+    // Core is asked what the draft inherits without it, and the form follows.
+    await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.path === "/lookup-modules/dns/resolve")).toBe(true), T);
+    expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").at(-1)!.body).toEqual({ preset: null });
+    await waitFor(() => expect(origin(form, "config.transport")).toHaveTextContent("Default"), T);
+    expect(form).toHaveTextContent("Without a preset, the settings it gave are no longer inherited");
+    expect(form).toHaveTextContent("It inherits from no preset (Picket's defaults only) from the save on");
+    await user.click(save());
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, preset: null });
+  });
+
+  it("names a preset core cannot apply by its reference, and offers to detach it", async () => {
+    const user = userEvent.setup();
+    const { calls } = core([], [{ ...STORED, preset: { id: "gone", params: {} } }]);
+    renderApp("/lookup-providers/q9?tab=settings");
+    const banner = (await screen.findByText("The preset gone is not applied", undefined, T)).closest("[data-slot=attention]") as HTMLElement;
+    expect(banner).toHaveTextContent("Choose its parameters again, or another preset, under Preset below, or detach it.");
+    expect(screen.getByText(/Core cannot apply this preset: the module has no preset gone/)).toBeInTheDocument();
+    await user.click(within(banner).getByRole("button", { name: "Detach the preset" }));
+    expect(within(banner).getByRole("button", { name: "Detach the preset" })).toBeDisabled();
+    await user.click(save());
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, preset: null });
+  });
+
+  it("sets the transport here with the servers it lists, so a preset's change cannot change how they are asked", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    const ip = within(form).getAllByDisplayValue("9.9.9.9")[0]!;
+    await user.clear(ip);
+    await user.type(ip, "9.9.9.10");
+    expect(origin(form, "config.transport")).toHaveTextContent("Set here");
+    await user.click(save());
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    const body = mutations(calls)[0]!.body as { config: { transport: string; servers: { ip: string }[] } };
+    expect(body.config.transport).toBe("dot");
+    expect(body.config.servers.map((x) => x.ip)).toEqual(["9.9.9.10", "149.112.112.112", "2620:fe::fe", "2620:fe::9"]);
   });
 });
 

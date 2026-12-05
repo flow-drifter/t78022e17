@@ -77,9 +77,10 @@ export function useResolvedProvider(id: string) {
   return useQuery({ queryKey: resolvedKey(id), queryFn: ({ signal }) => getResolved(id, signal) });
 }
 
-/** `POST lookup-providers/resolve`: the same view for a draft (its managed fields and overrides); changes nothing. */
+/** `POST lookup-modules/{module}/resolve`: the same view for a draft of that module (its managed fields and overrides); changes nothing. */
 export function resolveDraft(draft: Record<string, unknown>): Promise<ResolvedView> {
-  return unwrap(client.POST("/api/ui/v1/lookup-providers/resolve", { body: draft as Record<string, never> }));
+  const { module, ...rest } = draft;
+  return unwrap(client.POST("/api/ui/v1/lookup-modules/{module}/resolve", { params: { path: { module: typeof module === "string" ? module : "" } }, body: rest as Record<string, never> }));
 }
 
 /** What a new provider inherits from its module and the preset it names, as core resolves it. */

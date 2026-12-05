@@ -264,7 +264,8 @@ export function UpstreamsPage() {
   const lookupProviders = useEntities("lookup-providers");
   const resolver = settings.data?.settings.resolver;
   const namers: GroupNamers = { settings: settings.data?.settings, lookupProviders: lookupProviders.data };
-  const known = profiles.data !== undefined && zones.data !== undefined;
+  // What uses a group is known once every list that can name one is read: never "Not used" before.
+  const known = profiles.data !== undefined && zones.data !== undefined && settings.data !== undefined && lookupProviders.data !== undefined;
   return (
     <div className="space-y-4">
       <PageHeader

@@ -587,6 +587,11 @@ pub mod resolver {
 
     /// How long a member that failed is skipped while another works.
     pub const SKIP_FAILED: Duration = Duration::from_secs(30);
+    /// The longest one member gets for one name before the next is asked (README §2 Bounded): a
+    /// member that takes a connection but never answers costs one lookup this long, well inside
+    /// the HTTP client's connect deadline (10 s), and a lookup that deadline ends counts against
+    /// the member being asked, so the next lookup starts with another.
+    pub const MEMBER_TIMEOUT: Duration = Duration::from_millis(2_500);
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "lowercase")]
@@ -683,8 +688,11 @@ pub mod resolver {
         .with_root_certificates(roots)
         .with_no_client_auth();
         let mut b = TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default()).with_tls_config(tls);
-        b.options_mut().timeout = std::time::Duration::from_secs(5);
-        b.options_mut().attempts = 2;
+        // One attempt within the member's own budget: the next member is the retry.
+        b.options_mut().timeout = MEMBER_TIMEOUT;
+        b.options_mut().attempts = 1;
+        // The group answers every name: `/etc/hosts` doesn't stand in for it.
+        b.options_mut().use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
         b.build().map_err(|e| anyhow::anyhow!("core's resolver: {e}"))
     }
 
@@ -749,6 +757,21 @@ pub mod resolver {
         }
     }
 
+    /// Marks the member being asked failed if the lookup is dropped meanwhile.
+    struct Asking<'a> {
+        health: &'a Mutex<Vec<Health>>,
+        index: usize,
+        done: bool,
+    }
+
+    impl Drop for Asking<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                record(self.health, self.index, Err(()), Instant::now());
+            }
+        }
+    }
+
     impl reqwest::dns::Resolve for CoreResolver {
         fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
             let port = self.answer_port;
@@ -763,7 +786,19 @@ pub mod resolver {
                 let mut last = String::new();
                 for (i, r, label) in tries {
                     let started = Instant::now();
-                    match r.lookup_ip(host.as_str()).await {
+                    // Dropped while asking (the HTTP client's deadline ended the lookup): this
+                    // member counts as failed, so the next lookup starts with another.
+                    let mut asking = Asking {
+                        health: &health,
+                        index: i,
+                        done: false,
+                    };
+                    let asked = match tokio::time::timeout(MEMBER_TIMEOUT, r.lookup_ip(host.as_str())).await {
+                        Ok(r) => r.map_err(Some),
+                        Err(_) => Err(None),
+                    };
+                    asking.done = true;
+                    match asked {
                         Ok(ips) => {
                             record(&health, i, Ok(started.elapsed()), Instant::now());
                             let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(ip, port)).collect();
@@ -772,13 +807,16 @@ pub mod resolver {
                         }
                         // A name that doesn't exist (or has no address) is an answer, not a
                         // failed member: asking the next one would only repeat it.
-                        Err(e) if e.is_no_records_found() || e.is_nx_domain() => {
+                        Err(Some(e)) if e.is_no_records_found() || e.is_nx_domain() => {
                             record(&health, i, Ok(started.elapsed()), Instant::now());
                             return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
                         }
                         Err(e) => {
                             record(&health, i, Err(()), Instant::now());
-                            last = format!("{label}: {e}");
+                            last = match e {
+                                Some(e) => format!("{label}: {e}"),
+                                None => format!("{label}: no answer within {} ms", MEMBER_TIMEOUT.as_millis()),
+                            };
                         }
                     }
                 }
@@ -822,6 +860,50 @@ pub mod resolver {
             let g = h.lock().unwrap()[0];
             assert!(g.failed_until.is_none());
             assert_eq!(g.srtt, Some(Duration::from_millis(70)));
+        }
+
+        /// A member that takes the connection and never answers gets [`MEMBER_TIMEOUT`], then
+        /// the next is asked; a lookup dropped while a member is asked counts against it.
+        #[tokio::test]
+        async fn a_silent_member_gives_way_to_the_next() {
+            use reqwest::dns::Resolve;
+            let silent = || async {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = l.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    while let Ok((sock, _)) = l.accept().await {
+                        held.push(sock);
+                    }
+                });
+                ResolverUpstream {
+                    protocol: EncryptedProtocol::Dot,
+                    ip: "127.0.0.1".parse().unwrap(),
+                    port,
+                    tls_host: "silent.example".into(),
+                    path: None,
+                    trust_store: None,
+                }
+            };
+            let g = ResolverGroup {
+                id: "g".into(),
+                order: MemberOrder::Failover,
+                members: vec![silent().await, silent().await],
+            };
+            let r = CoreResolver::new(&g).unwrap();
+            let started = Instant::now();
+            let out = r.resolve("lists.example".parse().unwrap()).await;
+            assert!(out.is_err());
+            let took = started.elapsed();
+            assert!(took >= MEMBER_TIMEOUT && took < MEMBER_TIMEOUT * 2 + Duration::from_secs(2), "{took:?}");
+            assert!(r.health.lock().unwrap().iter().all(|h| h.failed_until.is_some()), "both asked, both failed");
+            // A lookup dropped while the first member is asked counts against that member.
+            let r = CoreResolver::new(&g).unwrap();
+            let fut = r.resolve("lists.example".parse().unwrap());
+            assert!(tokio::time::timeout(Duration::from_millis(200), fut).await.is_err());
+            let h = r.health.lock().unwrap().clone();
+            assert!(h[0].failed_until.is_some() && h[1].failed_until.is_none(), "{h:?}");
+            assert_eq!(r.order(Instant::now()), [1, 0], "the next lookup starts with the other");
         }
 
         #[test]

@@ -29,16 +29,59 @@ use super::model::LookupProviderDef;
 /// `proxy` is reserved (#14): it goes to the definition, which refuses any value but null.
 pub const MANAGED: &[&str] = &["id", "name", "module", "cache_generation", "preset", "last_self_test", "proxy"];
 
-/// The code defaults (layer 1).
-pub fn defaults() -> Value {
+/// The code defaults (layer 1): the provider settings' defaults, and the module's own defaults
+/// for its config's top-level fields, as its schema states them (`transport`, `qtype`, `rules`
+/// for `dns`). Core resolves them itself, so the effective config it shows and sends to edges
+/// doesn't depend on which release reads it, and a release that changes one changes the config
+/// the edges get.
+pub fn defaults(modules: &crate::modules::Catalogues, module: &str) -> Value {
     let mut v = serde_json::to_value(LookupProviderDef::default()).unwrap_or_else(|_| json!({}));
     if let Some(o) = v.as_object_mut() {
         for k in MANAGED {
             o.remove(*k);
         }
-        o.insert("config".into(), json!({}));
+        o.insert("config".into(), module_defaults(modules, module));
     }
     v
+}
+
+/// The defaults a module's config schema states for its top-level fields.
+fn module_defaults(modules: &crate::modules::Catalogues, module: &str) -> Value {
+    let mut out = Map::new();
+    if let Some(m) = modules.lookups.get(module)
+        && let Ok(schema) = serde_json::to_value(m.config_schema())
+        && let Some(props) = schema.get("properties").and_then(Value::as_object)
+    {
+        for (k, p) in props {
+            if let Some(d) = p.get("default") {
+                out.insert(k.clone(), d.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// The first stored field the provider has no such setting for, by dotted path: settings are
+/// checked at every depth (an unknown one would be kept and never read, and stored verbatim);
+/// the module config is the module's to check.
+fn unknown_field(stored: &Value, defaults: &Value, prefix: &str) -> Option<String> {
+    let (Some(s), Some(d)) = (stored.as_object(), defaults.as_object()) else {
+        return None;
+    };
+    for (k, v) in s {
+        let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        match d.get(k) {
+            None => return Some(path),
+            Some(_) if path == "config" => {}
+            Some(dv) if v.is_object() && dv.is_object() => {
+                if let Some(p) = unknown_field(v, dv, &path) {
+                    return Some(p);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    None
 }
 
 /// The preset a provider names, built by this release.
@@ -102,21 +145,21 @@ pub fn split(body: &Value) -> (Map<String, Value>, Value) {
     (managed, Value::Object(stored))
 }
 
-/// Resolves a provider from its managed fields and stored overrides. The preset layer is left
-/// out when it can't be built (validation reports [`preset_layer`]'s error).
+/// Resolves a provider from its managed fields and stored overrides; an error when they don't
+/// resolve (an unknown setting, a value of the wrong type). A named preset that doesn't build is
+/// left out (validation reports it as `bad_preset`; see [`resolve_definition`]).
 pub fn resolve(
     modules: &crate::modules::Catalogues,
     managed: &Map<String, Value>,
     stored: &Value,
 ) -> Result<(LookupProviderDef, Resolved, Option<PresetLayer>), String> {
     let module = managed.get("module").and_then(Value::as_str).unwrap_or_default();
-    let defaults = defaults();
-    // Only inheritable fields are stored: an unknown one would be kept and never read.
-    if let (Some(s), Some(d)) = (stored.as_object(), defaults.as_object())
-        && let Some(k) = s.keys().find(|k| !d.contains_key(k.as_str()))
-    {
+    let defaults = defaults(modules, module);
+    if let Some(k) = unknown_field(stored, &defaults, "") {
         return Err(format!("lookup provider: unknown field {k:?}"));
     }
+    // A preset that is named but doesn't build is left out here, so a save gets validation's
+    // full report (`bad_preset` beside any other problem); `resolve_definition` refuses it.
     let preset = preset_layer(modules, module, managed.get("preset")).ok().flatten();
     let r = layers::resolve(&defaults, preset.as_ref().map(|p| (p.id.as_str(), &p.layer)), stored);
     let mut full = r.effective.clone();
@@ -129,6 +172,29 @@ pub fn resolve(
         serde_json::from_value(full).map_err(|e| format!("lookup provider: {e}"))?;
     def.stored = Some(stored.clone());
     Ok((def, r, preset))
+}
+
+/// Fields that only make sense together move together (decision record 0220): a `dns` provider
+/// that sets its own server list (not a group) also sets its transport, pinned to the transport
+/// in effect when the list is saved, so a preset's later change of transport (DoT to DoH) can't
+/// change how the admin's own servers are asked. Applied to a save's intent.
+pub fn pin_coupled(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, stored: &mut Value) {
+    if managed.get("module").and_then(Value::as_str) != Some(picket_lookup::modules::dns::ID) {
+        return;
+    }
+    let sets_list = stored
+        .get("config")
+        .and_then(Value::as_object)
+        .is_some_and(|c| c.get("servers").is_some_and(Value::is_array) && !c.contains_key("transport"));
+    if !sets_list {
+        return;
+    }
+    if let Ok((def, _, _)) = resolve(modules, managed, stored)
+        && let Some(t) = def.config.get("transport").cloned()
+        && let Some(c) = stored.get_mut("config").and_then(Value::as_object_mut)
+    {
+        c.insert("transport".into(), t);
+    }
 }
 
 /// One layer of a provider's chain, first to last.
@@ -148,7 +214,7 @@ pub struct Layer {
     pub revision: Option<String>,
 }
 
-/// `GET lookup-providers/{id}/resolved` and `POST lookup-providers/resolve` (#12, UI need A-11):
+/// `GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (#12, UI need A-11):
 /// a provider's intent, what it inherits, what it runs with, and where each field comes from.
 /// Credentials typed into a module config are masked throughout, as in any entity the UI reads.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
@@ -163,7 +229,8 @@ pub struct View {
     /// The definition it runs with.
     pub effective: Value,
     /// Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists
-    /// are leaves. Managed fields are left out.
+    /// are leaves. A key's `~` is written `~0` and its `.` `~1` (`config.headers.X~1Api~1Key`).
+    /// Managed fields are left out.
     pub provenance: std::collections::BTreeMap<String, layers::Provenance>,
     /// The layers, first to last.
     pub chain: Vec<Layer>,
@@ -190,7 +257,7 @@ pub fn view(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, 
     let stored_masked = masked_config(stored);
     let preset_masked = preset.as_ref().map(|p| masked_config(&p.layer));
     let r = layers::resolve(
-        &defaults(),
+        &defaults(modules, module),
         preset.as_ref().zip(preset_masked.as_ref()).map(|(p, l)| (p.id.as_str(), l)),
         &stored_masked,
     );
@@ -211,8 +278,9 @@ pub fn view(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, 
         title: None,
         revision: Some(release.clone()),
     }];
-    if let Some(p) = &preset {
-        let digest = blake3::hash(p.layer.to_string().as_bytes()).to_hex();
+    if let (Some(p), Some(masked)) = (&preset, &preset_masked) {
+        // What the preset builds for this provider's parameters, as shown (credentials masked).
+        let digest = blake3::hash(masked.to_string().as_bytes()).to_hex();
         chain.push(Layer {
             layer: "preset".into(),
             id: Some(p.id.clone()),
@@ -251,8 +319,7 @@ pub fn managed_of(p: &LookupProviderDef) -> Map<String, Value> {
 }
 
 /// A provider's stored overrides: its intent when it has one, else every inheritable field of
-/// the definition (a definition from before #12, or from an export without intents: everything
-/// it holds was set, and none of it is silently replaced by a default).
+/// the definition (see [`adopted`]).
 pub fn stored_of(p: &LookupProviderDef) -> Value {
     if let Some(s) = &p.stored {
         return s.clone();
@@ -261,12 +328,51 @@ pub fn stored_of(p: &LookupProviderDef) -> Value {
     stored
 }
 
-/// The definition resolved again from its intent with `modules` (a load: the release's defaults
-/// and presets now). Kept as it is when it can't be resolved.
+/// The intent of a definition that has none (one from before #12, or from an export without
+/// intents): every field it holds, set here, so none of them is silently replaced by a default.
+/// A module config field its preset sets but the definition leaves out was left out on
+/// purpose (rules removed, a self-test turned off), so it is set to what leaving it out meant:
+/// the module's default, or `null`. The definition keeps its old behaviour until the admin
+/// resets fields to inherit.
+pub fn adopted(modules: &crate::modules::Catalogues, p: &LookupProviderDef) -> Value {
+    let mut stored = stored_of(&LookupProviderDef {
+        stored: None,
+        ..p.clone()
+    });
+    let module_defaults = module_defaults(modules, &p.module);
+    if let Ok(Some(preset)) = preset_layer(modules, &p.module, p.preset.as_ref())
+        && let (Some(preset_cfg), Some(cfg)) = (
+            preset.layer.get("config").and_then(Value::as_object),
+            stored.get_mut("config").and_then(Value::as_object_mut),
+        )
+    {
+        for k in preset_cfg.keys() {
+            if !cfg.contains_key(k) {
+                cfg.insert(k.clone(), module_defaults.get(k).cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+    stored
+}
+
+/// The definition resolved from its intent (or, without one, from [`adopted`]) with `modules`:
+/// this release's defaults and presets.
+pub fn resolve_definition(modules: &crate::modules::Catalogues, p: &LookupProviderDef) -> Result<LookupProviderDef, String> {
+    // A named preset that doesn't build (a release without it, parameters it refuses) leaves the
+    // definition unresolvable: a load keeps the one it had (`refreshed`) and a restore refuses
+    // the document, rather than running without the preset's servers and rules.
+    preset_layer(modules, &p.module, p.preset.as_ref())?;
+    let stored = match &p.stored {
+        Some(s) => s.clone(),
+        None => adopted(modules, p),
+    };
+    resolve(modules, &managed_of(p), &stored).map(|(def, _, _)| def)
+}
+
+/// [`resolve_definition`] for a load: kept as it is when it can't be resolved.
 pub fn refreshed(modules: &crate::modules::Catalogues, p: LookupProviderDef) -> LookupProviderDef {
-    let stored = stored_of(&p);
-    match resolve(modules, &managed_of(&p), &stored) {
-        Ok((def, _, _)) => def,
+    match resolve_definition(modules, &p) {
+        Ok(def) => def,
         Err(e) => {
             tracing::warn!(provider = %p.id, error = %e, "a lookup provider's stored intent doesn't resolve; keeping its last definition");
             p
@@ -313,7 +419,39 @@ mod tests {
         let (def, _, preset) = resolve(&modules, &managed(Value::Null), &json!({"config": {"servers": [{"ip": "192.0.2.1", "tls_host": "a.example"}]}})).unwrap();
         assert!(preset.is_none());
         assert_eq!(def.category, crate::config::model::Category::Security);
-        assert!(def.config.get("rules").is_none(), "the module's own default applies");
+        assert_eq!(def.config["rules"], json!([]), "the module's own default, resolved on core");
+        assert_eq!(def.config["qtype"], "A");
+    }
+
+    /// A preset the release can't build leaves the provider unresolvable: a load keeps the
+    /// definition it had, never one without the preset's servers.
+    #[test]
+    fn a_preset_that_no_longer_builds_keeps_the_last_definition() {
+        let modules = crate::modules::Catalogues::default();
+        let (def, _, _) = resolve(&modules, &managed(json!({"id": "quad9", "params": {}})), &json!({})).unwrap();
+        assert_eq!(def.config["servers"].as_array().unwrap().len(), 4);
+        assert!(resolve_definition(&modules, &LookupProviderDef { preset: Some(json!({"id": "gone"})), ..def.clone() }).is_err());
+        let renamed = LookupProviderDef {
+            preset: Some(json!({"id": "gone", "params": {}})),
+            ..def.clone()
+        };
+        assert_eq!(refreshed(&modules, renamed.clone()), renamed, "kept as it was");
+    }
+
+    /// A saved server list pins the transport in effect (decision record 0220, "move together").
+    #[test]
+    fn a_server_list_pins_its_transport() {
+        let modules = crate::modules::Catalogues::default();
+        let m = managed(json!({"id": "quad9", "params": {"transport": "doh"}}));
+        let mut stored = json!({"config": {"servers": [{"ip": "192.0.2.1", "tls_host": "a.example"}]}});
+        pin_coupled(&modules, &m, &mut stored);
+        assert_eq!(stored["config"]["transport"], "doh");
+        let mut group = json!({"config": {"servers": {"group": "g"}}});
+        pin_coupled(&modules, &m, &mut group);
+        assert!(group["config"].get("transport").is_none(), "a group's members keep their own");
+        let mut set = json!({"config": {"servers": [], "transport": "dot"}});
+        pin_coupled(&modules, &m, &mut set);
+        assert_eq!(set["config"]["transport"], "dot");
     }
 
     #[test]

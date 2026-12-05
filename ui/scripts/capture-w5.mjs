@@ -538,7 +538,8 @@ await capture("/query-summary?device=tablet&window=24h", "/query-summary?device=
 // It names its preset and sets nothing itself (#12): the preset is a live reference, so its
 // config is the preset's as this release builds it, not a copy.
 for (const [name, draft] of [["dns", { module: dns.id, preset: null }], [preset?.id, { module: dns.id, preset: preset ? { id: preset.id, params: {} } : null }]]) {
-  const r = await ui("POST", "/lookup-providers/resolve", draft);
+  const { module, ...rest } = draft;
+  const r = await ui("POST", `/lookup-modules/${module}/resolve`, rest);
   keep(`POST /lookup-providers/resolve (${name})`, { status: r.status, body: r.json });
 }
 const lp = await ui("POST", "/lookup-providers", { id: "q9", name: "q9", module: dns.id, preset: preset ? { id: preset.id, params: {} } : null });

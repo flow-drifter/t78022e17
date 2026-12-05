@@ -142,6 +142,21 @@ impl ConfigStore {
         self.refs.load_full()
     }
 
+    /// Core's resolver as it runs now: `None` for the host's. Before the references are read
+    /// (`load_refs`), a group with no member, which builds no client: nothing falls back to the
+    /// host's resolver because the setting wasn't read yet.
+    pub fn core_resolver(&self) -> Option<crate::settings::ResolverGroup> {
+        let r = self.refs();
+        if !r.loaded {
+            return Some(crate::settings::ResolverGroup {
+                id: "(not read yet)".into(),
+                order: picket_download::client::resolver::MemberOrder::Failover,
+                members: vec![],
+            });
+        }
+        r.core_resolver.clone()
+    }
+
     pub fn db(&self) -> &Db {
         &self.db
     }

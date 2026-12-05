@@ -19,7 +19,7 @@ import { BUNDLE_PURPOSE, CATEGORY, LOOKUP_FAIL_MODE, label, options, term } from
 import { escapeControl } from "@/lib/text";
 import type { ListsFormApi } from "@/features/lists/entity-form";
 import { NameIdFields } from "@/features/lists/id-field";
-import { isPlain, under } from "@/features/lists/inherit";
+import { isPlain, keysOf, sameJson, under } from "@/features/lists/inherit";
 import { Choice } from "@/features/network/choice";
 import { MAX_ASKED_MEMBERS, groupTransport, lookupGroupProblem } from "@/features/network/references";
 import { WithSecretPicker } from "@/features/secrets/secret-picker";
@@ -173,7 +173,11 @@ function ServersField({ p, module, origin }: { p: FieldRenderProps; module?: Loo
       <Choice
         legend="Where the questions go"
         options={[
-          { value: "list", label: "Servers listed here", help: `Up to ${MAX_ASKED_MEMBERS} servers by address, tried in order, each over the provider's transport or its own of the same kind.` },
+          {
+            value: "list",
+            label: "Servers listed here",
+            help: `Up to ${MAX_ASKED_MEMBERS} servers by address, tried in order, each over the provider's transport or its own of the same kind. Listing them here sets the transport here too, with the one in effect, so a preset's later change (DoT to DoH, say) cannot change how they are asked; core does the same when it saves.`,
+          },
           { value: "group", label: "A shared upstream group", help: `The members of a group from Upstreams, in the group's order, at most ${MAX_ASKED_MEMBERS}. An edit to the group reaches this provider without a save here.` },
         ]}
         value={group === null ? "list" : "group"}
@@ -216,7 +220,7 @@ function ServersField({ p, module, origin }: { p: FieldRenderProps; module?: Loo
 function ConfigOrigin({ api, path, name }: { api: LookupForm; path: string; name: string }) {
   const prov = api.prov(path, configWords);
   if (!prov) return null;
-  const inside = (api.inheritance?.overrides ?? []).filter((p) => under(p, path) && p !== path).map((p) => humanize(p.slice(path.length + 1).split(".").join(" ")).toLowerCase());
+  const inside = (api.inheritance?.overrides ?? []).filter((p) => under(p, path) && p !== path).map((p) => humanize(keysOf(p.slice(path.length + 1)).join(" ")).toLowerCase());
   return (
     <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground" data-slot="origin" data-path={path}>
       <ProvenanceTag provenance={prov} />
@@ -354,6 +358,17 @@ export function LookupBasics({ api }: { api: LookupForm }) {
 export function LookupConnection({ api, module }: { api: LookupForm; module?: LookupModule }) {
   const live = !!api.inheritance;
   const origin = React.useCallback((key: string, name: string) => <ConfigOrigin api={api} path={`config.${key}`} name={name} />, [api]);
+  const schema = module?.config_schema as SchemaRoot | undefined;
+  const servers = schema ? groupSetting(schema) : null;
+  const transport = schema && (schema as SchemaObject).properties?.transport ? "transport" : null;
+  const onChange = (c: unknown) => {
+    const before = isPlain(api.v.config) ? api.v.config : {};
+    api.set("config", c);
+    // Servers listed here and their transport move together (#12): a list set here keeps the
+    // transport it is asked over, also when the preset changes it later. Core pins it on save too.
+    const list = servers && isPlain(c) ? c[servers] : undefined;
+    if (api.inheritance && servers && transport && Array.isArray(list) && !sameJson(before[servers], list) && !api.inheritance.isSet(`config.${transport}`)) api.inheritance.pin(`config.${transport}`);
+  };
   return (
     <FormSection
       title="Connection"
@@ -365,7 +380,7 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
       }
       errors={api.errorsIn(["config"])}
     >
-      <ConnectionForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} origin={live ? origin : undefined} />
+      <ConnectionForm module={module} value={api.v.config ?? {}} onChange={onChange} origin={live ? origin : undefined} />
       {api.field("config").error && (
         <p role="alert" className="text-small text-critical-foreground">
           {api.field("config").error}

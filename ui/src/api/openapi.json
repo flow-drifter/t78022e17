@@ -13258,6 +13258,13 @@
             ],
             "description": "For an override: the layer `inherited` comes from (`default` or `preset`)."
           },
+          "inherited_path": {
+            "description": "Where `inherited` sits, when the override replaced an ancestor of another type (a\n`dns` provider's `servers: {\"group\": …}` over the preset's server list: the entry for\n`config.servers.group` inherits the list at `config.servers`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "preset": {
             "description": "The preset's id, when `source` is `preset`.",
             "type": [
@@ -19352,7 +19359,7 @@
         "type": "object"
       },
       "View": {
-        "description": "`GET lookup-providers/{id}/resolved` and `POST lookup-providers/resolve` (#12, UI need A-11):\na provider's intent, what it inherits, what it runs with, and where each field comes from.\nCredentials typed into a module config are masked throughout, as in any entity the UI reads.",
+        "description": "`GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (#12, UI need A-11):\na provider's intent, what it inherits, what it runs with, and where each field comes from.\nCredentials typed into a module config are masked throughout, as in any entity the UI reads.",
         "properties": {
           "chain": {
             "description": "The layers, first to last.",
@@ -19378,7 +19385,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/Provenance"
             },
-            "description": "Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists\nare leaves. Managed fields are left out.",
+            "description": "Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists\nare leaves. A key's `~` is written `~0` and its `.` `~1` (`config.headers.X~1Api~1Key`).\nManaged fields are left out.",
             "type": "object"
           },
           "stored": {
@@ -27545,6 +27552,73 @@
         ]
       }
     },
+    "/api/ui/v1/lookup-modules/{module}/resolve": {
+      "post": {
+        "operationId": "resolveLookupProviderDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LookupProviderDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft provider of the module (its managed fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing",
+        "tags": [
+          "lookups"
+        ]
+      }
+    },
     "/api/ui/v1/lookup-providers": {
       "get": {
         "operationId": "listLookupProviders",
@@ -27655,65 +27729,6 @@
         "summary": "Create one of the lookup providers",
         "tags": [
           "lookup-providers"
-        ]
-      }
-    },
-    "/api/ui/v1/lookup-providers/resolve": {
-      "post": {
-        "operationId": "resolveLookupProviderDraft",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LookupProviderDraft"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/View"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "The same view for a draft provider (managed fields and overrides only); changes nothing",
-        "tags": [
-          "lookups"
         ]
       }
     },

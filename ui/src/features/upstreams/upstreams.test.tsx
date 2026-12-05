@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
-import { mockApi, type Call, type Route } from "@/test/mock-api";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
 import { crosscheckConflicts, encryptedGroupProblem, forwardingUpstreams, groupTransport, groupUsers, listenerUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
@@ -255,6 +255,27 @@ describe("an upstream group", () => {
     const form = screen.getByRole("form", { name: "Edit upstream group" });
     expect(form).toHaveTextContent("Core's resolver and Cross-check use the changed upstreams from the save on, on core.");
     expect(form).toHaveTextContent("The lookup provider Cloudflare check asks the changed upstreams once core and the edges have the change");
+  });
+
+  it("never says nothing uses a group while the settings or the lookup providers are unread (#11)", async () => {
+    const busy = () => reply(503, { error: { code: "busy", message: "core is busy" } });
+    const spare = { id: "spare", name: "Spare", strategy: "failover", optimistic: true, upstreams: ["router"] };
+    core([
+      { method: "GET", path: "/settings", refuses: true, body: busy },
+      { method: "GET", path: "/upstream-groups", body: page([...fx["/upstream-groups"]!.items, spare]) },
+      { method: "GET", path: "/upstream-groups/spare", body: spare },
+    ]);
+    const view = renderApp("/upstreams");
+    const table = await screen.findByRole("table", { name: "Upstream groups" }, T);
+    const row = (await within(table).findByRole("link", { name: "Spare" }, T)).closest("tr") as HTMLElement;
+    await waitFor(() => expect(row).toHaveTextContent("Not known yet"), T);
+    expect(row).not.toHaveTextContent("Not used");
+    view.unmount();
+    renderApp("/upstream-groups/spare");
+    expect(await screen.findByText(/What uses it is not known: part of the configuration could not be read/, undefined, T)).toBeInTheDocument();
+    const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
+    expect(form).toHaveTextContent("What uses this group (profiles, forward zones, core's resolver, the cross-check, lookup providers) is not known yet.");
+    expect(form).not.toHaveTextContent("Nothing uses it");
   });
 
   it("warns, before saving, that core's resolver and a lookup provider would refuse a plain member or more than 8 (#11)", async () => {

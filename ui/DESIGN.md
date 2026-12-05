@@ -300,12 +300,19 @@ the paths set here as a sparse nested object, `null` included as a value. "Save 
 merges the stored intents path by path (a path set elsewhere stays set, one reset elsewhere stays
 reset), and a save checks that the stored intent is still the one the draft started from (a
 self-test's result or a flush aside). A new provider names its preset by reference only:
-`POST /lookup-providers/resolve` with `{module, preset}` says what it inherits, and the draft
-follows that under the paths set here. The provider's page shows the chain (Picket's defaults →
-Preset _title_ → this provider), what is set here, a preset that is not applied (`preset_problem`)
-and **Reset the connection to the preset**, which saves the intent without `config` at once. A
-module setting shows where its value comes from under it, with Reset. Nothing is copied from a
-preset, so there is no "take the preset's settings" step: its changes arrive on their own.
+`POST /lookup-modules/{module}/resolve` with `{preset}` says what it inherits, and the draft
+follows that under the paths set here. A saved provider's preset is changed or detached
+(`preset: null`) the same way, in the draft: core is asked what the draft would inherit, the form
+follows it, and the save sends the new reference. The provider's page shows the chain (Picket's
+defaults → Preset _title_ → this provider), what is set here, a preset that is not applied
+(`preset_problem`: named from the stored reference, since it is no layer of the chain, with
+Detach) and **Reset the connection to the preset**, which saves the intent without `config` at
+once. A module setting shows where its value comes from under it, with Reset. Servers listed
+here and the transport they are asked over move together: listing them sets the transport here
+too, with the one in effect, as core does when it saves, so a preset's later change cannot
+change how they are asked. Intents are compared strictly (`sameJson`): an explicit `null` is a
+value set here, never the same as a key left out. Nothing is copied from a preset, so there is
+no "take the preset's settings" step: its changes arrive on their own.
 
 **Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`). The other kinds store a default
 the same way as a value typed in and core does not say which fields the admin set.
