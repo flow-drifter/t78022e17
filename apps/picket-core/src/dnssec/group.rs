@@ -84,7 +84,10 @@ impl GroupClient {
     /// The failures still in force.
     fn current(&self) -> std::sync::MutexGuard<'_, HashMap<Key, (Instant, Failure)>> {
         let now = Instant::now();
-        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut failed = self
+            .failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         failed.retain(|_, (until, _)| *until > now);
         failed
     }
@@ -142,19 +145,28 @@ impl GroupClient {
 
     /// `member` failed as `how`: it is passed over for [`SKIP_FAILED`].
     pub fn failed(&self, member: &CoreMember, how: Failure) {
-        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut failed = self
+            .failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         failed.insert(key(member), (Instant::now() + SKIP_FAILED, how));
     }
 
     /// `member` answered: it is no longer passed over.
     pub fn answered(&self, member: &CoreMember) {
-        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut failed = self
+            .failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         failed.remove(&key(member));
     }
 
     /// Forgets every failure (a restore, on the writer right after its commit).
     pub fn reset(&self) {
-        self.failed.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }
 

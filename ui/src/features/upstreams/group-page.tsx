@@ -155,7 +155,7 @@ function validate(v: GroupValues, isNew: boolean, all: UpstreamDef[] | undefined
  * one's, else the control that adds an upstream (`useListFocus`). What changed is announced once.
  */
 /** "A", "A and B", "A, B and C". */
-const andList = (items: string[]) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`);
+const andList = (items: string[]) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 
 export function Members({ value, onChange, all, strategy, control, kindOf, own }: { value: string[]; onChange: (v: string[]) => void; all: UpstreamDef[]; strategy: Strategy; control: { id: string; "aria-describedby"?: string }; /** The group's kind with the preset's members. */ kindOf?: ReturnType<typeof groupTransport>; /** They come after a preset's members. */ own?: boolean }) {
   const by = new Map(all.map((u) => [u.id ?? "", u]));

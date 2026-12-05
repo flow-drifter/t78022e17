@@ -72,7 +72,7 @@ export function groupUsers(id: string, profiles: ProfileDef[], zones: ForwardZon
       .map((z) => ({ kind: "Forward zone", label: z.zone || z.id || "", to: "/forward-zones/$zoneId" as const, params: { zoneId: z.id ?? "" }, effect: "sends its names to it" })),
     ...(resolverGroupOf(more.settings) === id ? [{ kind: "Setting", label: "Core's resolver", to: "/settings" as const, search: { tab: "feeds" }, effect: "looks up the servers of feeds and lookup providers through it" }] : []),
     ...(cc?.group === id ? [{ kind: "Setting", label: "Cross-check", to: "/settings" as const, search: { tab: "dnssec" }, effect: cc.enabled ? "asks it for a second opinion on answers" : "names it (the cross-check is off)" }] : []),
-    ...(audit && audit.group === id
+    ...(audit?.group === id
       ? [{ kind: "Setting", label: "DNSSEC audit", to: "/settings" as const, search: { tab: "dnssec" }, effect: audit.audit?.enabled === false ? "names it (the audit is off)" : "asks it for the keys that sign audited answers" }]
       : []),
     ...(more.lookupProviders ?? [])
