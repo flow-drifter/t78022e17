@@ -451,10 +451,11 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         });
         let e = Arc::clone(&edge);
         // A kill for memory (#56): `oom_killed` holds for an hour of uptime when this start found
-        // it, and until core has had it.
+        // it, and until core has had it (as it stood before any session could deliver it).
         let found = ended.oom.is_some();
+        let undelivered = state.get().oom_kill.as_ref().is_some_and(|o| !o.delivered);
         sup.spawn("memory", Kind::Background, move || {
-            memory_monitor(Arc::clone(&e), found)
+            memory_monitor(Arc::clone(&e), found, undelivered)
         });
         // UniFi features that fight Picket, checked in files (edge-unifi.md §7).
         if platform == HostPlatform::Unifi {
@@ -657,10 +658,10 @@ impl Running {
 /// `memory_low` while MemAvailable is under 512 MiB (with 32 MiB of hysteresis); `oom_killed`
 /// for the first [`crate::oom::OOM_HOLD`] of uptime when this start (`found`) found a kill for
 /// memory, and until a report carrying it reached core (#56, [`crate::oom::oom_held`]).
-async fn memory_monitor(edge: Arc<Edge>, found: bool) -> Result<()> {
+async fn memory_monitor(edge: Arc<Edge>, found: bool, undelivered: bool) -> Result<()> {
     let mut low = false;
-    // When this run saw the kill delivered (it saw it undelivered first).
-    let mut undelivered = false;
+    // When this run saw the kill delivered: it was undelivered at start, or seen so since.
+    let mut undelivered = undelivered;
     let mut delivered_at: Option<Instant> = None;
     loop {
         let oom = edge.state.get().oom_kill.clone();

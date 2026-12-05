@@ -11400,6 +11400,7 @@ fn seed_killed(d: &Dirs, core: &MockCore, kills: u32, died: bool, served: bool) 
                 cause: cause::OOM_KILL.into(),
                 at: Timestamp::now(),
                 served,
+                version: picket_api::release_version().to_owned(),
             });
         })
         .unwrap();

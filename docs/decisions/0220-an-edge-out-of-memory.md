@@ -1,4 +1,4 @@
-# 0210: An edge out of memory
+# 0220: An edge out of memory
 
 Issue: #56 (split out of #23). Related: the activation plan §3.7 (`docs/plans/153-activation-plan.md`),
 #29 (whether `BATCH_RESERVE` covers accounted memory against RSS).
@@ -55,6 +55,9 @@ The edge learns how its previous run ended from two sources.
   bound its listeners when the run stopped (`ready_version`). It doesn't record the release of
   its own helper, which during an update is already the new one. A mark records the release
   that made the attempt. Either is set aside when another release has bound its listeners since.
+  So is the count of killed attempts, when that other release is neither the one that counted
+  them nor the one now starting. It may have run other targets, which ends the count, without
+  knowing to clear it.
 
 PSI is not a kill signal. `status` shows memory pressure, with the cgroup's `memory.events`, for
 diagnosis.
@@ -104,6 +107,10 @@ used: it changes with every flush request and release offer.
   meanwhile; their count then just ends. A kill in an attempt that *began* with them served is
   the exception: nothing was to change there, so it is counted and held like any other kill. The
   edge doesn't wait while a revert is pending either, because only an attempt retries the revert.
+- **A refusal holds even over a leftover.** A start from disk may serve a leftover, a bundle
+  left out or an older head. A refusal then keeps that leftover until core sends other targets,
+  instead of retrying the targets that killed the edge three times. The leftover is safe for both
+  revisions, labelled, and the refusal is alerted, so the admin decides.
 - **A refusal holds every round.** Not just for the object it was made on: an object core can't
   serve in between doesn't clear it.
 - **Where the hold sits.** The target is known from the manifest, so the hold comes before the

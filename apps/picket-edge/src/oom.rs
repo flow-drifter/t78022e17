@@ -1,4 +1,4 @@
-//! An edge that runs out of memory (#56, decision record 0210).
+//! An edge that runs out of memory (#56, decision record 0220).
 //!
 //! The planner budgets the memory it accounts for (`bundle_budget_mib`, `BATCH_RESERVE`); this
 //! module handles an edge the kernel kills anyway (accounting drift, other processes, the unit's
@@ -200,6 +200,10 @@ pub struct KilledAttempts {
     /// change, so serving them says nothing about what kills it.
     #[serde(default)]
     pub served: bool,
+    /// The release that counted it: a release that ran since (a rollback) may have run other
+    /// targets, which ends the count, without knowing to clear it, so [`at_start`] does.
+    #[serde(default)]
+    pub version: String,
 }
 
 /// The last kill for memory the edge found (`state.json` `oom_kill`).
@@ -326,8 +330,20 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
     let ended = classify(note.as_ref(), mark.as_ref(), &Kernel::read());
     let at = Timestamp::now();
     let e = ended.clone();
+    // A count another release outlived: one that ran since, neither this release nor the one
+    // that counted (a rollback), may have run other targets without knowing to end the count.
+    let outlived = ran
+        .filter(|r| *r != picket_api::release_version())
+        .map(str::to_owned);
     state.update(move |s| {
         s.attempt = None;
+        if let Some(r) = &outlived
+            && s.killed
+                .as_ref()
+                .is_some_and(|k| !k.version.is_empty() && k.version != *r)
+        {
+            s.killed = None;
+        }
         if let Some((m, why)) = &e.attempt {
             let before = s
                 .killed
@@ -342,6 +358,7 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
                 cause: (*why).to_owned(),
                 at,
                 served: m.served,
+                version: m.version.clone(),
             });
         }
         if let Some(source) = e.oom {
@@ -677,6 +694,39 @@ mod tests {
         let e = at_start(&layout, &state, None).unwrap();
         assert_eq!(e.oom, Some("systemd"));
         assert!(e.attempt.is_some());
+    }
+
+    #[test]
+    fn a_kill_count_another_release_outlived_is_set_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(d.path());
+        let state = StateStore::load(&layout.state_json()).unwrap();
+        let seed = |state: &StateStore| {
+            state
+                .update(|s| {
+                    s.killed = Some(KilledAttempts {
+                        target: "t".into(),
+                        object: "o".into(),
+                        config: "c".into(),
+                        kills: 2,
+                        cause: cause::OOM_KILL.into(),
+                        at: Timestamp::now(),
+                        served: false,
+                        version: "1.0.0".into(),
+                    });
+                })
+                .unwrap();
+        };
+        // The release that counted ran last, or this one did, or none bound its listeners: kept.
+        for ran in [Some("1.0.0"), Some(picket_api::release_version()), None] {
+            seed(&state);
+            at_start(&layout, &state, ran).unwrap();
+            assert_eq!(state.get().killed.as_ref().map(|k| k.kills), Some(2), "{ran:?}");
+        }
+        // Another release (rolled back to) ran since: it may have run other targets.
+        seed(&state);
+        at_start(&layout, &state, Some("0.9.0")).unwrap();
+        assert_eq!(state.get().killed, None);
     }
 
     #[test]

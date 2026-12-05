@@ -487,7 +487,7 @@ function Traffic({ edge }: { edge: EdgeView }) {
         />
       </div>
       <Explain>
-        The memory, bundle and lookup budgets set under Settings have no chart of their own yet: core records no series for what they hold. Reference lines are today&apos;s values, also where a chart shows the past.
+        The Memory chart shows what the edge&apos;s bundle budget accounts for (bundles, accounted). The budgets set under Settings have no series of their own: their values aren&apos;t recorded over time. Reference lines are today&apos;s values, also where a chart shows the past.
       </Explain>
     </div>
   );
