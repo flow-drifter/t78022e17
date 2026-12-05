@@ -1278,7 +1278,14 @@ mod tests {
         assert_eq!((dist.n, failed), (0, 0));
 
         let probe = DbProbe::start(&rt, db.clone(), Duration::from_millis(1));
+        let until = Instant::now() + Duration::from_secs(30);
         while rows() < 5 {
+            assert!(
+                Instant::now() < until,
+                "the probe wrote {} rows and failed {} writes in 30s",
+                rows(),
+                probe.failed.load(Ordering::Relaxed)
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         rt.block_on(db.write(|c| {

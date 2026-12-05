@@ -232,6 +232,8 @@ impl SqlCurrent {
         reason = "the two halves are used once, by the caller"
     )]
     fn special_rows(&self, members: &[Member]) -> Result<(HashMap<String, Vec<KeyRow>>, Vec<Rule>)> {
+        // A build's first reads: an expired deadline stops it before them, and a long scan in them.
+        crate::progress::checkpoint()?;
         let mut domain: HashMap<String, Vec<KeyRow>> = HashMap::new();
         let mut rest = Vec::new();
         let mut st = self.c.prepare_cached(
@@ -240,7 +242,9 @@ impl SqlCurrent {
         )?;
         for m in members {
             let mut rows = st.query([&m.name])?;
+            let mut seen = 0u64;
             while let Some(r) = rows.next()? {
+                crate::progress::checkpoint_every(&mut seen)?;
                 let rt = rt_of(r.get_ref(0)?.as_str()?);
                 if rt == 2 {
                     continue;
@@ -514,6 +518,8 @@ impl SqlCurrent {
                  WHERE bundle_id = ?1",
                 [b],
             )?;
+            // No head is published past the deadline: an error here rolls the publication back (#64).
+            crate::progress::checkpoint()?;
             control::put_version(&self.c, b, &v)
         })?;
         self.clear_work(b)?;
@@ -561,7 +567,9 @@ impl SqlCurrent {
                             .c
                             .prepare_cached("INSERT OR IGNORE INTO bundle_build_keys(bundle_id, key) VALUES (?1, ?2)")?;
                         let mut q = st.query([run])?;
+                        let mut seen = 0u64;
                         while let Some(r) = q.next()? {
+                            crate::progress::checkpoint_every(&mut seen)?;
                             let rt = rt_of(r.get_ref(0)?.as_str()?);
                             if rt != 0 {
                                 continue;
@@ -733,6 +741,8 @@ impl SqlCurrent {
                  WHERE bundle_id = ?1 AND new_value IS NOT NULL",
                 [b],
             )?;
+            // No head is published past the deadline: an error here rolls the publication back (#64).
+            crate::progress::checkpoint()?;
             control::put_version(&self.c, b, &v)
         })?;
         self.clear_work(b)?;

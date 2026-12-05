@@ -35,6 +35,9 @@ pub fn prepare(root: &Path, open: Open) -> Result<DataDirLock> {
     if root.as_os_str().is_empty() {
         bail!("--dir must not be empty");
     }
+    // Without trailing separators or `.` components: `link/` and `link/.` stat as the directory
+    // a symlink names, `link` as the symlink, which is refused.
+    let root = &root.components().collect::<std::path::PathBuf>();
     match std::fs::symlink_metadata(root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && open == Open::Fresh => {
             std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
@@ -188,6 +191,19 @@ mod tests {
         assert!(prepare(&other, Open::Fresh).is_err());
         assert_eq!(std::fs::read(other.join("important.txt")).unwrap(), b"keep");
         std::fs::remove_dir_all(&other).unwrap();
+
+        // A symlink to a benchmark directory, however it is spelled.
+        let target = temp("scratch-target");
+        drop(prepare(&target, Open::Fresh).unwrap());
+        std::fs::write(target.join("core.db"), b"keep").unwrap();
+        let link = temp("scratch-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for spelled in [link.clone(), link.join(""), link.join(".")] {
+            assert!(prepare(&spelled, Open::Fresh).is_err(), "{}", spelled.display());
+        }
+        assert_eq!(std::fs::read(target.join("core.db")).unwrap(), b"keep");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir_all(&target).unwrap();
 
         // A missing directory is created only for a fresh store.
         let missing = temp("scratch-missing");

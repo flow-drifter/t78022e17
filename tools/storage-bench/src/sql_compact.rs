@@ -320,6 +320,8 @@ impl SqlCompact {
         reason = "the two halves are used once, by the caller"
     )]
     fn special_rows(&self, members: &[Member]) -> Result<(HashMap<String, Vec<KeyRow>>, Vec<Rule>)> {
+        // A build's first reads: an expired deadline stops it before them, and a long scan in them.
+        crate::progress::checkpoint()?;
         let mut domain: HashMap<String, Vec<KeyRow>> = HashMap::new();
         let mut rest = Vec::new();
         let mut st = self.c.prepare_cached(&format!(
@@ -328,7 +330,9 @@ impl SqlCompact {
         ))?;
         for m in members {
             let mut q = st.query([m.id])?;
+            let mut seen = 0u64;
             while let Some(r) = q.next()? {
+                crate::progress::checkpoint_every(&mut seen)?;
                 let row = read_row(r)?;
                 if row.rt() == 2 {
                     continue;
@@ -537,6 +541,8 @@ impl SqlCompact {
                     "UPDATE bundle_ids SET gen = ?2 WHERE id = ?1",
                     params![bid, gen_new],
                 )?;
+                // No head is published past the deadline: an error here rolls the publication back (#64).
+                crate::progress::checkpoint()?;
                 control::put_version(&self.c, b, &v)
             })?;
             self.delete_gen(bid, gen_now)?;
@@ -549,6 +555,8 @@ impl SqlCompact {
                     "INSERT INTO bundle_keys(bundle, gen, key, value) SELECT ?1, 0, key, value FROM stage.build_fresh ORDER BY key",
                     [bid],
                 )?;
+                // No head is published past the deadline: an error here rolls the publication back (#64).
+                crate::progress::checkpoint()?;
                 control::put_version(&self.c, b, &v)
             })?;
         }
@@ -620,7 +628,9 @@ impl SqlCompact {
                     crate::progress::checkpoint()?;
                     for st in [&mut added, &mut closed] {
                         let mut q = st.query([run])?;
+                        let mut seen = 0u64;
                         while let Some(r) = q.next()? {
+                            crate::progress::checkpoint_every(&mut seen)?;
                             let row = read_row(r)?;
                             if row.rt() != 0 {
                                 continue;
@@ -769,6 +779,8 @@ impl SqlCompact {
                  SELECT ?1, ?2, key, new FROM stage.build_ops WHERE new IS NOT NULL ORDER BY key",
                 params![bid, generation],
             )?;
+            // No head is published past the deadline: an error here rolls the publication back (#64).
+            crate::progress::checkpoint()?;
             control::put_version(&self.c, b, &v)
         })?;
         self.reset_scratch()?;

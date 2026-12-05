@@ -176,6 +176,20 @@ pub fn check_deadlines(phase_deadline: Option<Instant>, run_deadline: Option<Ins
     check_deadlines_at(Instant::now(), phase_deadline, run_deadline)
 }
 
+/// Rows a row loop reads between two [`checkpoint_every`] checks.
+pub const ROWS_PER_CHECK: u64 = 4096;
+
+/// [`checkpoint`] on every [`ROWS_PER_CHECK`]-th call that `count` counts: for loops over rows,
+/// where a check per row would cost more than the row.
+pub fn checkpoint_every(count: &mut u64) -> Result<()> {
+    *count += 1;
+    if count.is_multiple_of(ROWS_PER_CHECK) {
+        checkpoint()
+    } else {
+        Ok(())
+    }
+}
+
 /// Checks the active phase/run deadlines and emits a periodic non-percentage progress snapshot
 /// when `progress_every` has elapsed.
 pub fn checkpoint() -> Result<()> {
