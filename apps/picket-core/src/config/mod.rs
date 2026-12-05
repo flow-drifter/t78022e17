@@ -120,10 +120,9 @@ struct RefsRetry {
 }
 
 impl RefsRetry {
-    /// Starts the retry unless one runs: 1 s, doubling to a minute, until a read succeeds. A read
-    /// is stored only over the unread references it found before reading (a later commit's
-    /// publication may have stored newer ones, or failed again since), then the generation moves
-    /// on, so the runtime follows.
+    /// Starts the retry unless one runs: 1 s, doubling to a minute, until a read succeeds. Each
+    /// read and its store run on the writer, serialized with every commit's publication, then the
+    /// generation moves on, so the runtime follows.
     fn start(
         self: &Arc<Self>,
         db: Db,
@@ -159,39 +158,38 @@ impl RefsRetry {
 
     async fn read_until_loaded(
         db: &Db,
-        refs: &ArcSwap<shared::Refs>,
-        settings: &ArcSwap<Settings>,
-        generation: &watch::Sender<u64>,
+        refs: &Arc<ArcSwap<shared::Refs>>,
+        settings: &Arc<ArcSwap<Settings>>,
+        generation: &Arc<watch::Sender<u64>>,
     ) {
         let mut wait = std::time::Duration::from_secs(1);
         loop {
             tokio::time::sleep(wait).await;
-            // Taken before the read: a publication stored after it is at least as new as the
-            // read, so the read never replaces it.
-            let unread = refs.load_full();
-            if unread.loaded {
+            if refs.load().loaded {
                 return;
             }
+            // On the writer, like a commit's publication: the read is the latest commit's and
+            // nothing publishes between it and the store, so a commit's newer settings or
+            // references are never replaced by an older read.
+            let (r_, s_, g_) = (refs.clone(), settings.clone(), generation.clone());
             let read = db
-                .read(|c| {
+                .write(move |c| {
+                    if r_.load().loaded {
+                        return Ok(());
+                    }
                     let r = shared::load_refs(c).map_err(CoreError::Other)?;
                     let s = crate::settings::load(c).map_err(CoreError::Other)?;
-                    Ok::<_, CoreError>((r, s))
+                    s_.store(Arc::new(s));
+                    r_.store(Arc::new(r));
+                    g_.send_modify(|g| *g = g.wrapping_add(1));
+                    tracing::info!(
+                        "the shared references were read again; core's resolver, the cross-check and the web port's allow lists resume"
+                    );
+                    Ok::<_, CoreError>(())
                 })
                 .await;
             match read {
-                Ok((r, s)) => {
-                    let was = refs.compare_and_swap(&unread, Arc::new(r));
-                    if Arc::ptr_eq(&was, &unread) {
-                        settings.store(Arc::new(s));
-                        generation.send_modify(|g| *g = g.wrapping_add(1));
-                        tracing::info!(
-                            "the shared references were read again; core's resolver, the cross-check and the web port's allow lists resume"
-                        );
-                        return;
-                    }
-                    // A publication came in between: done if it read them, else read again.
-                }
+                Ok(()) => return,
                 Err(e) => {
                     tracing::warn!(error = %e, "reading the shared references again failed; retrying");
                     wait = (wait * 2).min(std::time::Duration::from_secs(60));
@@ -667,6 +665,10 @@ impl Publisher {
     /// fails closed with the references, so the runtime never pairs the commit's references with
     /// the settings from before it; both are read again in the background ([`RefsRetry`]).
     fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+        // Unread references mean an earlier publication failed to read them or its settings: the
+        // settings running may be older than what is committed, so this one reads them too
+        // rather than pairing the committed references with them.
+        let settings = settings.or_else(|| (!self.refs.load().loaded).then(|| crate::settings::load(c)));
         let loaded = match settings {
             None => shared::load_refs(c),
             Some(Ok(s)) => {
@@ -789,6 +791,49 @@ mod tests {
             "the web port admits again: the default allow list names everyone"
         );
         assert!(*c.subscribe().borrow() > generation, "the runtime is told");
+    }
+
+    /// A commit whose settings couldn't be read back leaves the references unread; the next
+    /// publication, even one that changes no setting, reads the committed settings with them, so
+    /// the runtime never keeps the older settings beside loaded references.
+    #[tokio::test]
+    async fn a_later_publication_reads_settings_an_earlier_one_could_not() {
+        let (_d, c) = store();
+        c.load_refs().await.unwrap();
+        let before = c.settings().alerts.evidence_total_mib;
+        let p = c.publisher();
+        c.db()
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO settings(key, value_json) VALUES ('alerts.evidence_total_mib', ?1)",
+                    [(before + 1).to_string()],
+                )?;
+                p.publish_read(db, Some(Err(anyhow::anyhow!("unreadable"))));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(!c.refs().loaded, "fails closed");
+        assert_eq!(
+            c.settings().alerts.evidence_total_mib,
+            before,
+            "the older settings still run"
+        );
+        let p = c.publisher();
+        c.db()
+            .write(move |db| {
+                p.publish(db, None);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(c.refs().loaded);
+        assert_eq!(
+            c.settings().alerts.evidence_total_mib,
+            before + 1,
+            "the committed settings run with the references"
+        );
+        assert_eq!(*c.settings(), stored(&c).await);
     }
 
     #[tokio::test]
