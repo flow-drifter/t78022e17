@@ -34,13 +34,21 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..600 {
+    // A deadline, not a number of polls (whose length grows with the checks' own time). 120 s:
+    // clear of a one-minute pacing interval plus a loaded machine — the former budget of 600
+    // polls was exactly the `min_interval` several tests configure, so a step that waited out
+    // one had no margin at all — and short of nextest's limit, so a stalled step still fails
+    // here with its name.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
         if f().await {
             return;
         }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for {what}");
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("timed out waiting for {what}");
 }
 
 /// The keys of a feed body that belong to its provider, or to core.
