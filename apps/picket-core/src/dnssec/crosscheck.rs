@@ -768,8 +768,14 @@ async fn check_item(
     });
     let (asked, member) = match picked {
         Some(Some(member)) => {
-            // What this query teaches is ignored if a restore resets the client meanwhile.
+            // No work begun before a restore writes into the restored state: one that committed
+            // since the turn began stops the check before its query (a restore moves the
+            // generation on before it resets the client), and what a query in flight when one
+            // commits teaches is ignored (`asking`).
             let asking = gc.asking();
+            if !st.restore.is_current(generation) {
+                return Ok(());
+            }
             let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
             record(gc, asking, &member, &asked);
             (asked, Some(member))

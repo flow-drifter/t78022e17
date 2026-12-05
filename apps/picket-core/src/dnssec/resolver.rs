@@ -114,6 +114,10 @@ impl ChainResolver for GroupResolver {
             ));
         };
         let gc = &state.dnssec.group;
+        // What this query's requests teach is noted against the client as it is now: a restore
+        // that resets it meanwhile ignores it, and stops the query moving on to further members
+        // of a group it may have replaced.
+        let asking = gc.asking();
         let Some(client) = gc.client() else {
             return Err(ResolveError::Unreachable(
                 "core's DNS client isn't built yet".into(),
@@ -150,10 +154,13 @@ impl ChainResolver for GroupResolver {
             // The first request's token is the validator's; each further one takes its own.
             if i > 0 {
                 charge.another().await;
+                if gc.asking() != asking {
+                    return Err(ResolveError::Unreachable(
+                        "a configuration restore reset the audit's client".into(),
+                    ));
+                }
             }
             let at = format!("{} ({}:{})", m.upstream, m.server.ip, m.server.port);
-            // What this request teaches is ignored if a restore resets the client meanwhile.
-            let asking = gc.asking();
             match client.query(&m.server, &query, REQUEST_TIMEOUT).await {
                 Ok(answer) if replies_to(&answer, &query) => match usable(&answer) {
                     Ok(()) => {

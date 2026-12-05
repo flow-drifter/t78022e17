@@ -64,7 +64,7 @@ pub struct GroupClient {
 
 /// What a request's outcome is noted against: the client's epoch when it was sent
 /// ([`GroupClient::asking`]). An outcome from before a reset is ignored.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Asking(u64);
 
 impl GroupClient {
