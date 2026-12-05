@@ -70,6 +70,11 @@ replacement 149 ms — 2.8 times a layered delta on the same 24 MiB budget, whil
 the controls to 414–460 µs with an update in it.
 
 **What it can't show.**
+- *CPU to the millisecond.* The scheduler CPU sums the edge's threads at the window's start and
+  end, so a thread that exits inside the window takes its CPU with it and the figure reads low.
+  The runtime's blocking threads idle out after 10 s, longer than any window here, so this is
+  unlikely to have mattered, but nothing in the run rules it out. The same holds for item 5's
+  activations.
 - *Regression.* The rule compares against `d309166`. No baseline ran — not `d309166` on its own
   format, and not another delta codec on this build — so the window's cost is measured against an
   idle window, which says what an update costs, not whether the format change made it cost more.
@@ -99,7 +104,9 @@ In the in-process check (`heap_verify`, no query traffic) it is the other way ro
 | `adguard_base_tight` | 503,316 | 641,131 | no | 143,338 | yes |
 
 The live heap stays inside the reserve in every case, so the memory the plan accounts for is
-right. What overshoots is RSS — allocator retention — on a delta in one case and a base in
+right. One caveat: `heap_verify` plans each case with the standalone planner and default inputs
+(nothing outside the bundles, no verdict sets), not the inputs the runtime used, and checks only
+that the batch counts agree, so its plan peak could differ from the runtime's. What overshoots is RSS — allocator retention — on a delta in one case and a base in
 another, and in the live window that RSS also carries the cache growth above. arm64 agrees in
 kind (4 of 25 live rows short: three base replacements and one tight delta). The reserve was never
 meant to model allocator retention; whether it should is #88's question, and the figure it would
@@ -231,8 +238,9 @@ checks.
 | 10k custom, unique, PSL entities | 3,037 | 2,426,514 | 14,679,104 | 6.05× | 24.64 [23.87–24.86] | 12,974,950 | 208,517 |
 | 10k custom, unique, no entities | 3,037 | 325,767 | 1,930,432 | 5.93× | 2.87 [2.83–2.90] | 3,105,364 | 21,122 |
 
-Parse as a share of an activation's scheduler CPU, five repeats. The numerator parses and drops
-the segment in a loop of its own; the denominator is an activation of that bundle alone:
+Parse as a share of an activation's scheduler CPU, five repeats. It is an estimate set from two
+measurements, not a breakdown of one activation: the numerator parses and drops the segment in a
+loop of its own, and the denominator is an activation of that bundle alone:
 
 | fixture | delta update | base replacement |
 |---|---:|---:|
@@ -254,8 +262,8 @@ tries is most of it. For the lists without entities, the 11–30% (10–34% on a
 against a standalone 10k-rule bundle whose whole activation is 7–12 ms. Set against the 44–149 ms
 of net activation CPU in item 1, the same 1.0 ms (shared rules) and 3.1 ms (unique rules) are
 0.7–2.3% and 2.1–7.1%: around the 5% line rather than far past it, and past it only beside the
-cheapest delta. Dropping the segment is a fifth of the parse alone for the PSL-entity lists, 7–8%
-for unique rules without entities, and under 1% for shared ones.
+cheapest delta. The numerator includes dropping the segment, which this campaign can't separate
+from the parse: the parse-only figures come from another harness, on fixtures two rules smaller.
 
 Both point at the in-memory representation — `RichRule`'s layout and the entity tries — rather
 than the JSON on the wire, which is #67. A binary `rich` format waits until #67 shows whether the
@@ -349,6 +357,26 @@ For #29, the measurements the method above couldn't make:
   128 and 384 MiB.
 - **Item 7 from deployed edges**, once there are some, and a scripted boot that fires the counters
   that never did (an `answer_rule` taint needs an allow change beside it).
+
+**Harness defects to fix before the next campaign.** A review of the harnesses found these. None
+is fixed here, because the harnesses stay as the recorded runs used them, and each says whether
+it could have touched a recorded figure:
+- The cold probe keeps a round whose `mincore` check finds a resident page, rather than rejecting
+  it, and indexes `mincore` by 4 KiB file page, which is wrong on a kernel with larger pages. Not
+  here: no round found a resident page before it or an extra one after it, which a 64 KiB-page
+  kernel would also have shown.
+- Scheduler CPU misses a thread that exits mid-window (item 1, *CPU to the millisecond*).
+- `heap_verify` plans with default inputs (item 1, `BATCH_RESERVE`). Its per-batch peaks can also
+  land in the next batch when a sample races a batch boundary; only whole-run peaks are quoted
+  here.
+- `heap_verify` can stop capturing before the publisher's last callback runs. That fails the run
+  rather than skewing it, and it didn't fail.
+- The revert check counts fetches of old blobs and of the old target head, not of old companion
+  heads, so "no old blob fetched" covers blobs only.
+- The rich-rule share falls back to wall time when a scheduler figure is missing. Not here: none
+  was.
+- `compaction-ssd` deletes and recreates two fixed directory names under the directory it is
+  given, whatever they held.
 
 `run_campaign.sh` now runs the cold probe on aarch64 and records `lscpu`, and its binary check
 fails closed. `run_unifi_arm.sh`, for the gateway run, predates those fixes: it skips the

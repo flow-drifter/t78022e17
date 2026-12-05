@@ -5,11 +5,21 @@ work=${1:?work directory}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$work/ip" "$work/hagezi_nov"
 
+# A feed lands under its name only once its digest checks out, so an interrupted download is
+# fetched again on the next run rather than kept and failing its check every time.
 fetch() {
     local url=$1 rel=$2 digest=$3
     local dst="$work/$rel"
     if [[ ! -f $dst ]]; then
-        curl -fsSL --retry 3 "$url" -o "$dst"
+        local tmp="$dst.part"
+        rm -f "$tmp"
+        curl -fsSL --retry 3 "$url" -o "$tmp"
+        if ! echo "$digest  $tmp" | sha256sum -c - >/dev/null; then
+            rm -f "$tmp"
+            echo "ERROR: $rel doesn't match its pinned digest" >&2
+            return 1
+        fi
+        mv "$tmp" "$dst"
     fi
     echo "$digest  $dst" | sha256sum -c - >/dev/null
 }
@@ -43,39 +53,49 @@ manifest = json.load(open(sys.argv[1]))
 outdir = sys.argv[2]
 def get(row):
     dst = os.path.join(outdir, row["file"])
-    if not os.path.exists(dst):
+    if os.path.exists(dst):
+        data = open(dst, "rb").read()
+    else:
         url = f"https://raw.githubusercontent.com/{manifest['repo']}/{row['sha']}/{manifest['path']}"
         data = urllib.request.urlopen(url, timeout=30).read()
-        with open(dst, "wb") as f:
-            f.write(data)
-    else:
-        data = open(dst, "rb").read()
     got = hashlib.sha256(data).hexdigest()
     assert got == row["sha256"], f"{row['file']}: expected {row['sha256']} got {got}"
+    if not os.path.exists(dst):
+        # Written whole and verified, then renamed into place.
+        tmp = dst + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dst)
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
     list(ex.map(get, manifest["commits"]))
 print(f"Verified {len(manifest['commits'])} HaGeZi November revisions")
 PY
 fi
 
+# The sorted keys of the `||name^` rules in each input, written whole and renamed into place, so a
+# key file that exists is a complete one.
 keys() {
-    local dst=$1 inputs=$2
+    local dst=$1
+    shift
     if [[ -f $dst ]]; then return; fi
-    python3 -I - "$dst" "$inputs" <<'PY'
-import re, sys
+    python3 -I - "$dst" "$@" <<'PY'
+import os, re, sys
 lab = re.compile(rb'^[a-z0-9_-]{1,63}$')
 out = set()
-for p in sys.argv[2].split(','):
+for p in sys.argv[2:]:
     for line in open(p, 'rb'):
         line = line.strip()
         if line.startswith(b'||') and line.endswith(b'^'):
             parts = line[2:-1].lower().rstrip(b'.').split(b'.')
             if len(b'.'.join(parts)) <= 253 and all(lab.match(x) for x in parts):
                 out.add(b'.'.join(reversed(parts)))
-open(sys.argv[1], 'wb').write(b''.join(k + b'\n' for k in sorted(out)))
+tmp = sys.argv[1] + '.part'
+with open(tmp, 'wb') as f:
+    f.write(b''.join(k + b'\n' for k in sorted(out)))
+os.replace(tmp, sys.argv[1])
 PY
 }
 keys "$work/keys_old.txt" "$work/old.txt"
 keys "$work/keys_new.txt" "$work/new.txt"
-keys "$work/keys_scale1.txt" "$work/tif.txt,$work/old.txt"
+keys "$work/keys_scale1.txt" "$work/tif.txt" "$work/old.txt"
 echo "All pinned feeds verified in $work"
