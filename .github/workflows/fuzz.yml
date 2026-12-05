@@ -28,16 +28,42 @@ env:
   CARGO_NET_RETRY: '5'
   RUST_BACKTRACE: '1'
 jobs:
+  # The shard matrix: every fuzz/* workspace but the canary, as scripts/fuzz.sh lists them, so a
+  # new workspace is fuzzed without editing this file. Only the script and the manifests it globs
+  # are checked out.
+  workspaces:
+    name: Fuzz workspaces
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /scripts/fuzz.sh
+            /fuzz/*/Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - name: List them
+        id: list
+        run: |
+          list=$(scripts/fuzz.sh workspaces | jq -Rnc '[inputs | select(length > 0)]')
+          [ "$list" != '[]' ] || { echo "No fuzz workspaces found" >&2; exit 1; }
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          echo "Workspaces: $list"
+
   shard:
     name: Fuzz ${{ matrix.workspace }}
+    needs: workspaces
     runs-on: ubuntu-latest
     # Build (up to ~20 min for core or edge), the campaign (900 s by default), merges, canary.
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        # Every fuzz/* workspace but the canary; the report job fails if one is missing here.
-        workspace: [bundle, core, edge, helper, lookup, rules, update, wire]
+        workspace: ${{ fromJSON(needs.workspaces.outputs.list) }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/fuzz
       WORKSPACE: ${{ matrix.workspace }}
