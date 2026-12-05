@@ -709,7 +709,7 @@ serves a step state: safe for (O, T), but a **leftover**, and still `reverting`.
   sequence, so it is a normal attempt held to the gate, unless T's was degraded. If it fails, its
   revert continues towards O.
 - An edge out of memory (detection, restarts after a kill mid-attempt, freeing RAM, a controlled
-  reboot): issue #56, decision record 0220.
+  reboot): issue #56, decision record 0230.
 
 **Leftovers.** A leftover is a served state that isn't a complete revision while no attempt or
 revert runs: what a failed revert leaves, or a `start_from_disk` fallback. Every attempt from one,
@@ -740,7 +740,7 @@ heads, serves a leftover, and core judges it (§4). O's config ran before, so a 
 every query; an older stored config runs only when O's can't (today's loop), with the same event.
 A restart after the kernel killed the edge mid-attempt doesn't retry T at once and forever: the
 edge counts attempts on T's config and heads it didn't live through, waits, runs the next step by
-step, and refuses T after three (issue #56, decision record 0220).
+step, and refuses T after three (issue #56, decision record 0230).
 
 **Store retention.** **O's blobs stay on disk until a later revision completes** (a completed
 config swap), as do those of every head a journaled state holds. At d309166 `gc` runs only after a
