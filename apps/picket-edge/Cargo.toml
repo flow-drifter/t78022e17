@@ -20,7 +20,7 @@ workspace = true
 testkit = []
 
 [dependencies]
-picket-api = { workspace = true, features = ["envelope"] }
+picket-api = { workspace = true, features = ["envelope", "roots"] }
 # the DNS data path (edge.md §4–§10): query checks, replies, upstream answers, cache values
 picket-wire.workspace = true
 # rule semantics types the bundle matcher returns (outcomes, rewrites, query context)
@@ -40,7 +40,6 @@ quick_cache.workspace = true
 prefix-trie.workspace = true
 ipnet.workspace = true
 # upstream trust store default: the Mozilla roots (edge.md §6)
-webpki-roots.workspace = true
 smallvec.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

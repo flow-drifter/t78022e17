@@ -281,6 +281,7 @@ impl LookupModule for Module {
                             port: None,
                             tls_host: Some("group.invalid".into()),
                             trust_store: None,
+                            mozilla_roots: false,
                             path: None,
                             upstream: None,
                         }]),

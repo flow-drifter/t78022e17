@@ -1,7 +1,6 @@
-//! Which settings apply (UI need A-10): what each feed format can hold, which of a feed's
-//! settings do something given its format and modes, and which of a system profile's fields
-//! Picket manages. Core says it, so a form shows only the controls that act and renders a
-//! managed field read-only instead of offering an edit core refuses.
+//! Which settings apply (UI need A-10): what each feed format can hold, and which of a feed's
+//! settings do something given its format and modes. Core says it, so a form shows only the
+//! controls that act.
 //!
 //! - **Formats:** `adblock` holds DNS, IP and browser rules, redirects (`$dnsrewrite` with a
 //!   record) and client rules (`$client`, `$ctag`); `hosts` holds DNS rules and redirects (a line
@@ -12,17 +11,13 @@
 //! - **A feed's settings:** a policy option applies where the format can hold what it governs
 //!   and the rule type it governs isn't dropped; a mode applies where the format produces its
 //!   rule type; `domains_as` applies to `plain` only.
-//! - **Profiles:** the `dnssec-validator` profile has no bundles, trials, lookup providers or
-//!   forward zones, keeps `query_log` none and `firewall.add_entries` false, and its `admitted_sources`
-//!   are rendered from core's own addresses (config/validate.rs, edges/render.rs).
 
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::model::{FeedDef, FeedFormat, Mode, ProfileDef, RuleType};
-use super::system;
+use super::model::{FeedDef, FeedFormat, Mode, RuleType};
 
 /// What a format can hold.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -163,44 +158,4 @@ pub fn feed(f: &FeedDef) -> BTreeMap<String, Applies> {
     );
     out.insert("format_options.strict_hostnames".into(), yes());
     out
-}
-
-/// A field Picket manages on a profile.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct Managed {
-    pub path: String,
-    pub reason: String,
-}
-
-/// The fields of profile `id` that Picket manages (module docs); none for an ordinary profile.
-pub fn profile(id: &str, _p: &ProfileDef) -> Vec<Managed> {
-    if id != system::DNSSEC_PROFILE {
-        return Vec::new();
-    }
-    let unfiltered = "The DNSSEC validator sees unfiltered answers, so it has none";
-    [
-        ("allow", unfiltered),
-        ("block", unfiltered),
-        ("trial_bundles", unfiltered),
-        ("lookup_providers", unfiltered),
-        ("forward_zones", unfiltered),
-        (
-            "query_log",
-            "The DNSSEC validator's queries are core's own checks: they are never logged",
-        ),
-        (
-            "firewall.add_entries",
-            "The DNSSEC validator's answers open no firewall entries",
-        ),
-        (
-            "admitted_sources",
-            "Picket admits only core's own addresses to the DNSSEC validator",
-        ),
-    ]
-    .into_iter()
-    .map(|(path, reason)| Managed {
-        path: path.into(),
-        reason: reason.into(),
-    })
-    .collect()
 }

@@ -2,7 +2,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use picket_core::modules::download::{
-    client::{Http, HttpRoute, Req},
+    client::{Http, HttpRoute, ProxyTrust, Req},
     testkit::tls_server,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -525,21 +525,29 @@ async fn proxy_and_destination_trust_stores_each_verify_only_their_own_hop() {
     let proxy = Proxy::listen(server.addr, "127.0.0.1:0", Some(NAME), false).await;
     let proxy_ca = pem_of(proxy.root.as_ref().unwrap());
     let destination_ca = pem_of(&server.root_der);
-    let send = |proxy_store: Option<&str>, destination_store: Option<&str>| {
+    let trust = |pem: &str, mozilla_roots| ProxyTrust {
+        pem: pem.to_owned(),
+        mozilla_roots,
+    };
+    // (proxy hop, destination): whether each store adds the public roots (#73).
+    let send_with = |proxy_store: Option<&str>, destination_store: Option<&str>, (proxy_mozilla, destination_mozilla): (bool, bool)| {
         let mut opts = direct.http_options();
-        // Both CAs among the extra roots: only a store keeps a hop from trusting both.
+        // Both CAs among the extra roots, which stand in for the public roots here: only a store
+        // that replaces them keeps a hop from trusting both.
         opts.extra_roots.push(server.root_der.clone());
         opts.extra_roots.extend(proxy.root.clone());
         opts.trust_store = destination_store.map(str::to_owned);
+        opts.mozilla_roots = destination_mozilla;
         opts.proxy = Some(
             HttpRoute::connect_proxy(proxy.addr, true, Some(NAME), None)
                 .unwrap()
-                .with_proxy_trust_store(proxy_store.map(str::to_owned))
+                .with_proxy_trust_store(proxy_store.map(|p| trust(p, proxy_mozilla)))
                 .unwrap(),
         );
         let http = Http::new(opts).unwrap();
         async move { http.send(Req::get(format!("https://{LISTS}/list").parse().unwrap())).await }
     };
+    let send = |proxy_store, destination_store| send_with(proxy_store, destination_store, (false, false));
     // Each store on its own hop.
     let ok = send(Some(&proxy_ca), Some(&destination_ca)).await.unwrap();
     assert!(ok.status.is_success());
@@ -556,12 +564,24 @@ async fn proxy_and_destination_trust_stores_each_verify_only_their_own_hop() {
     // A destination store alone leaves the proxy hop on the public roots (and the extra roots).
     assert!(send(None, Some(&destination_ca)).await.unwrap().status.is_success());
     assert!(send(None, Some(&proxy_ca)).await.is_err());
+    // #73: a store that adds to the public roots trusts them on its own hop only. Each store holds
+    // the other hop's CA, so a hop succeeds only through the public (here: extra) roots.
+    let tunnels = proxy.tunnels.lock().unwrap().len();
+    assert!(send_with(Some(&destination_ca), Some(&proxy_ca), (true, true)).await.unwrap().status.is_success());
+    assert_eq!(proxy.tunnels.lock().unwrap().len(), tunnels + 1);
+    // The proxy's store adds them, the destination's doesn't: the tunnel opens, the destination
+    // is refused.
+    assert!(send_with(Some(&destination_ca), Some(&proxy_ca), (true, false)).await.is_err());
+    assert_eq!(proxy.tunnels.lock().unwrap().len(), tunnels + 2);
+    // The destination's adds them, the proxy's doesn't: refused at the proxy, no tunnel.
+    assert!(send_with(Some(&destination_ca), Some(&proxy_ca), (false, true)).await.is_err());
+    assert_eq!(proxy.tunnels.lock().unwrap().len(), tunnels + 2, "no CONNECT past a refused proxy certificate");
     // The proxy's own name as a destination is refused before anything connects.
     let mut opts = direct.http_options();
     opts.proxy = Some(
         HttpRoute::connect_proxy(proxy.addr, true, Some(NAME), None)
             .unwrap()
-            .with_proxy_trust_store(Some(proxy_ca.clone()))
+            .with_proxy_trust_store(Some(trust(&proxy_ca, false)))
             .unwrap(),
     );
     let tunnels = proxy.tunnels.lock().unwrap().len();

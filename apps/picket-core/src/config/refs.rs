@@ -5,8 +5,8 @@
 //! feeds, and the secrets a provider's module config and trigger reference (#136); a test checks
 //! that deleting any object makes `unknown_*` errors only where `used_by` says it is named.
 //!
-//! Roles: `default_profile`, `dnssec_listener`, `core_resolver`, `crosscheck` (settings: the
-//! upstream groups core's resolver and the cross-check ask, #11), `allow_list` (settings: the
+//! Roles: `default_profile`, `core_resolver`, `crosscheck`, `dnssec` (settings: the upstream
+//! groups core's resolver, the cross-check and the DNSSEC audit ask, #11, #72), `allow_list` (settings: the
 //! networks the web port admits); `always_reachable`, `firewall_exempt` (an edge's firewall
 //! networks); `verdict_servers` (a `dns`
 //! lookup provider's shared upstream group); `runs_on` (a listener's edges);
@@ -84,16 +84,6 @@ pub fn edges(m: &Model) -> Vec<Edge> {
             p,
         );
     }
-    if let Some(l) = &s.dnssec.listener {
-        push(
-            K::Settings,
-            "settings",
-            "dnssec.listener",
-            "dnssec_listener",
-            K::Listener,
-            l,
-        );
-    }
     if let Some(g) = s.resolver.group() {
         push(
             K::Settings,
@@ -114,6 +104,14 @@ pub fn edges(m: &Model) -> Vec<Edge> {
             g,
         );
     }
+    push(
+        K::Settings,
+        "settings",
+        "dnssec.group",
+        "dnssec",
+        K::UpstreamGroup,
+        &s.dnssec.group,
+    );
     for (field, list) in [
         ("web.allow_networks", &s.web.allow_networks),
         ("lists.allow_networks", &s.lists.allow_networks),

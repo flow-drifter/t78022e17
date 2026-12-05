@@ -7,7 +7,7 @@ import { SafeText } from "@/components/patterns/text";
 import { useDeleteEntity, useEntity } from "@/api/queries";
 import type { TrustStoreDef } from "@/api/types";
 import { UsedBy, useDelete } from "@/features/network/used-by";
-import { certificateCount } from "./certificates";
+import { effectiveRoots } from "./certificates";
 import { CertificateList, TrustStoreForm } from "./trust-store-form";
 import { useTrustStoreConsumers } from "./usage";
 
@@ -42,7 +42,7 @@ export function NewTrustStorePage() {
       <PageHeader
         title="New trust store"
         crumbs={[CRUMB, { label: "New trust store" }]}
-        description="Certificate authorities to trust instead of the public ones. After saving, choose it for an upstream, a provider or an HTTPS proxy."
+        description="Certificate authorities to trust, beside the public ones or in their place. After saving, choose it for an upstream, a provider or an HTTPS proxy."
       />
       <TrustStoreForm onSaved={(t) => void navigate({ to: "/trust-stores/$storeId", params: { storeId: t.id } })} />
     </div>
@@ -68,14 +68,14 @@ export function TrustStorePage() {
         badges={
           t && (
             <PairBadges label="This trust store">
-              <PairBadge k="Certificates">{certificateCount(t.certificates?.length ?? 0)}</PairBadge>
+              <PairBadge k="Trusts">{effectiveRoots(t)}</PairBadge>
               <PairBadge k="Id" mono>
                 {t.id}
               </PairBadge>
             </PairBadges>
           )
         }
-        description="Certificate authorities trusted instead of the public ones by what uses this store. A change reaches them at once: edges get the new certificates with their next configuration."
+        description="Certificate authorities trusted by what uses this store, beside the public ones or in their place. A change reaches them at once: edges get the new certificates with their next configuration."
       />
       <Panel title="Used by">
         <UsedBy label="What uses this trust store" consumers={consumers} none={NONE} />

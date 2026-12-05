@@ -157,6 +157,8 @@ pub struct Endpoint {
     pub port: u16,
     pub tls_host: Option<String>,
     pub trust_store: Option<String>,
+    /// With `trust_store`: the Mozilla roots too (#73).
+    pub mozilla_roots: bool,
     pub path: Option<String>,
 }
 
@@ -168,7 +170,8 @@ impl Transport {
             UpstreamProtocol::Udp => Transport::Udp(UdpTransport::new(addr)),
             UpstreamProtocol::Tcp => Transport::Tcp(StreamTransport::new(addr, None)),
             UpstreamProtocol::Dot => {
-                let config = super::tls::client_config(ep.trust_store.as_deref(), &[], true)?;
+                let config =
+                    super::tls::client_config(ep.trust_store.as_deref(), ep.mozilla_roots, &[], true)?;
                 let name = super::tls::server_name(ep.tls_host.as_deref(), ep.ip)?;
                 Transport::Dot(StreamTransport::new(addr, Some(TlsTarget { config, name })))
             }
@@ -177,6 +180,7 @@ impl Transport {
                 ep.tls_host.as_deref(),
                 ep.path.as_deref().unwrap_or("/dns-query"),
                 ep.trust_store.as_deref(),
+                ep.mozilla_roots,
             )?),
         }))
     }

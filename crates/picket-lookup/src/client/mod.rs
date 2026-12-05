@@ -115,6 +115,8 @@ pub struct ProviderSpec {
     /// `None` = the Mozilla roots. The [`ConnectionFactory`] builds the connections with them, and
     /// a change gives the provider new connections, as a config change does.
     pub trust_store: Option<String>,
+    /// With `trust_store`: Mozilla's roots too (the store's `mozilla_roots`, #73).
+    pub mozilla_roots: bool,
 }
 
 impl ProviderSpec {
@@ -127,6 +129,7 @@ impl ProviderSpec {
             generation: c.cache_generation.clone(),
             settings: c.settings.clone(),
             trust_store: c.trust_store.clone(),
+            mozilla_roots: c.mozilla_roots,
         }
     }
 }
@@ -219,6 +222,7 @@ struct Spec {
     raw_config: Value,
     /// The trust store the connections were built with.
     trust_store: Option<String>,
+    mozilla_roots: bool,
     /// The config with secrets resolved, or why it couldn't be (no call is made then).
     resolved: Result<Arc<Value>, Arc<str>>,
     redactor: Arc<Redactor>,
@@ -534,7 +538,8 @@ impl LookupClient {
         // New roots are new connections, as a new config is.
         let config_changed = old.module_id != spec.module
             || old.raw_config != spec.config
-            || old.trust_store != spec.trust_store;
+            || old.trust_store != spec.trust_store
+            || old.mozilla_roots != spec.mozilla_roots;
         let generation_changed = *old.generation != *spec.generation;
         let opts = ClientOptions {
             role: self.inner.role,
@@ -1405,6 +1410,7 @@ fn build_spec(
         module,
         raw_config: spec.config.clone(),
         trust_store: spec.trust_store.clone(),
+        mozilla_roots: spec.mozilla_roots,
         resolved,
         redactor,
         ctx,

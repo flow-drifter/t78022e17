@@ -17,14 +17,13 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { formatTime } from "@/lib/format";
 import { useIfMounted } from "@/lib/if-mounted";
-import { PUBLIC_ROOTS, certificateCount, earliest, expiryOf } from "./certificates";
+import { PUBLIC_ROOTS, earliest, effectiveRoots, expiryOf } from "./certificates";
 import { TrustStoreForm } from "./trust-store-form";
 
-/** What a store is, in a few words: its certificates and the first expiry. */
+/** What a store is, in a few words: what it trusts (#73) and its first certificate's expiry. */
 function storeWords(t: TrustStoreDef): string {
-  const n = t.certificates?.length ?? 0;
   const first = earliest(t);
-  return first ? `${certificateCount(n)}, first expiry ${formatTime(first.not_after)}` : certificateCount(n);
+  return first ? `${effectiveRoots(t)}, first expiry ${formatTime(first.not_after)}` : effectiveRoots(t);
 }
 
 /** The trigger's words: the chosen store, or the public certificate authorities. */

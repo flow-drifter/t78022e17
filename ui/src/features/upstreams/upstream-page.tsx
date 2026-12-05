@@ -595,14 +595,14 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
             advanced
             inherits
             tally={live.tally(["trust_store"])}
-            description="Which certificate authorities the edge accepts for this upstream."
+            description="Which certificate authorities are accepted for this upstream."
             notes={live.isSet("trust_store") ? [{ label: "Trust store", value: sayField("trust_store", shown.trust_store) }] : []}
             errors={form.field("trust_store").error ? 1 : 0}
           >
             <SettingField
               {...fieldProps("trust_store")}
               label="Trust store"
-              help="The certificate authorities that vouch for this resolver's certificate. Choose a trust store only for a resolver whose certificate comes from your own authority: its certificates are then the only ones trusted."
+              help="The certificate authorities that vouch for this resolver's certificate. Choose a trust store for a resolver whose certificate comes from your own authority: its certificates are trusted beside the public ones, or alone if the store turns those off."
               effective={shown.trust_store === "" ? `${PUBLIC_ROOTS} are trusted.` : undefined}
             >
               {(control) => (
@@ -610,7 +610,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
                   {...control}
                   value={shown.trust_store || null}
                   onChange={(id) => setText("trust_store", id ?? "")}
-                  purpose="The certificate authorities whose certificates the edges accept for this resolver, in place of the public ones."
+                  purpose="The certificate authorities whose certificates are accepted for this resolver, by edges and by core: beside the public ones, or in their place, as the trust store says."
                 />
               )}
             </SettingField>

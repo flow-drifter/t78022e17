@@ -152,26 +152,6 @@ describe("a profile's settings", () => {
     expect(field).toHaveTextContent("Default would be every security lookup provider.");
   });
 
-  it("shows what Picket holds fixed on the DNSSEC validator's profile read-only, with the reason", async () => {
-    core();
-    renderApp("/profiles/dnssec-validator?tab=settings");
-    await screen.findByLabelText("Name", undefined, T);
-    // Core forces these: a control, or a Reset to the schema's default, would be refused.
-    const queryLog = screen.getByRole("group", { name: "Query log" });
-    expect(queryLog).toHaveTextContent("No queries");
-    expect(queryLog).toHaveTextContent("The DNSSEC audit's own lookups are never logged");
-    expect(screen.queryByRole("combobox", { name: "Query log" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Reset Query log" })).toBeNull();
-    // What Picket holds fixed is shown open, not behind "Everything here is at its default".
-    expect(screen.getByRole("group", { name: "Open the firewall for answers" })).toHaveTextContent("The DNSSEC audit's lookups open no firewall entries");
-    expect(screen.queryByRole("switch", { name: "Open the firewall for answers" })).toBeNull();
-    expect(screen.getByRole("group", { name: "Admitted sources" })).toHaveTextContent("The DNSSEC audit's source addresses");
-    // An empty stored list is core's doing here, not "answers no one".
-    expect(screen.queryByText(/No source is admitted/)).toBeNull();
-    expect(screen.getByText(/Blocked replies, temporary allows, traffic alert rules and browser lists are not shown/)).toBeInTheDocument();
-    expect(screen.getByText(/a system profile cannot be deleted/)).toBeInTheDocument();
-  });
-
   it("shows what core warned about on a save that went through", async () => {
     const user = userEvent.setup();
     core(undefined, [
@@ -232,10 +212,10 @@ describe("the limits core checks on every save", () => {
     expect(document.querySelector("[data-slot=error-summary]")).toBeNull();
   });
 
-  it("checks the DNSSEC validator's lifetimes before sending: an empty one is said on its field", async () => {
+  it("checks the lifetimes before sending: an empty one is said on its field", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/profiles/dnssec-validator?tab=settings");
+    renderApp("/profiles/kids?tab=settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(section(/^Answers and resolution/));
     const longest = screen.getByLabelText("Longest answer lifetime");

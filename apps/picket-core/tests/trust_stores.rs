@@ -213,10 +213,11 @@ async fn rotating_a_store_rerenders_the_edges_that_carry_it() {
     assert_eq!(fetched["upstreams"]["lan-dot"]["trust_store"], new.as_str());
 }
 
-/// A provider's HTTP client trusts its store alone: with another CA's store its requests are
-/// refused even though the test server's CA is among the client's extra roots; with the server's
-/// own CA as the store they succeed. For a feed provider's downloads and for a lookup provider on
-/// core, and a rotation of the store reaches the running clients.
+/// A provider's HTTP client trusts its store alone when the store doesn't add Mozilla's roots: with
+/// another CA's store its requests are refused even though the test server's CA is among the
+/// client's extra roots; with the server's own CA as the store they succeed. For a feed provider's
+/// downloads and for a lookup provider on core, and a rotation of the store reaches the running
+/// clients, as does turning `mozilla_roots` on or off (#73).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn providers_trust_only_their_store() {
     let srv = TestServer::start(&[LISTS], |req| {
@@ -237,8 +238,8 @@ async fn providers_trust_only_their_store() {
     )
     .await;
     c.state.clock.pin(true);
-    put_entity(&c, "trust-stores", "elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": other_ca()})).await;
-    put_entity(&c, "trust-stores", "lists-ca", json!({"id": "lists-ca", "name": "Lists CA", "pem": ca_of(&srv)})).await;
+    put_entity(&c, "trust-stores", "elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": other_ca(), "mozilla_roots": false})).await;
+    put_entity(&c, "trust-stores", "lists-ca", json!({"id": "lists-ca", "name": "Lists CA", "pem": ca_of(&srv), "mozilla_roots": false})).await;
 
     // Feed downloads.
     let count = |sql: &'static str| {
@@ -269,7 +270,7 @@ async fn providers_trust_only_their_store() {
     // with the old roots stop and pooled clients are rebuilt.
     let route_gen = || count("SELECT proxy_gen FROM feed_provider_state WHERE provider_id = 'lists'");
     let before = route_gen().await;
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": ca_of(&srv)})).await;
+    let (st, v) = send(&c, Method::PUT, "/trust-stores/elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": ca_of(&srv), "mozilla_roots": false})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(route_gen().await > before, "a rotation renews the provider's route");
     // Check now (past the provider's min_interval since the failed check).
@@ -277,6 +278,24 @@ async fn providers_trust_only_their_store() {
     assert!(
         eventually(|| async { count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await >= 1 }).await,
         "the download trusts the rotated store"
+    );
+    // #73: turning the store's `mozilla_roots` on is a route change for the provider too (its
+    // pooled clients are rebuilt with the public roots beside the store).
+    let before = route_gen().await;
+    let (st, v) = send(&c, Method::PUT, "/trust-stores/elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": other_ca(), "mozilla_roots": true})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(route_gen().await > before, "the flag renews the provider's route");
+    let failed = count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await;
+    let checks = count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists'").await;
+    common::feeds::check_provider(&c, "lists").await;
+    assert!(
+        eventually(|| async { count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists'").await > checks }).await,
+        "another check ran"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await,
+        failed,
+        "another CA's store beside the public (here: extra) roots still trusts the server"
     );
 
     // A lookup provider on core.
@@ -291,7 +310,7 @@ async fn providers_trust_only_their_store() {
     let a = client.lookup_async("one.example", AsyncOptions::default()).await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "trusted: {a:?}");
     // Another CA's store: refused, whatever extra roots the client has.
-    put_entity(&c, "trust-stores", "other", json!({"id": "other", "name": "Other", "pem": other_ca()})).await;
+    put_entity(&c, "trust-stores", "other", json!({"id": "other", "name": "Other", "pem": other_ca(), "mozilla_roots": false})).await;
     let (st, v) = send(&c, Method::PUT, "/lookup-providers/risk", lookup("other")).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
@@ -300,12 +319,28 @@ async fn providers_trust_only_their_store() {
     assert!(!matches!(a.result, AsyncResult::Answer { .. }), "not trusted: {a:?}");
     assert!(!srv.seen().iter().any(|s| s.path == "/risk/two.example"), "no request reached the server");
     // Rotating that store to the server's CA reaches the running client.
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": ca_of(&srv)})).await;
+    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": ca_of(&srv), "mozilla_roots": false})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
     let client = c.state.lookups.client("risk").unwrap();
     let a = client.lookup_async("three.example", AsyncOptions::default()).await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "the rotated store: {a:?}");
+    // #73: another CA's store that adds Mozilla's roots (the extra roots stand in for them here)
+    // trusts the server again; turning the flag off alone reaches the running client too.
+    // One CA for both updates, so the second changes the flag alone.
+    let other = other_ca();
+    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": other, "mozilla_roots": true})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    let client = c.state.lookups.client("risk").unwrap();
+    let a = client.lookup_async("four.example", AsyncOptions::default()).await;
+    assert!(matches!(a.result, AsyncResult::Answer { .. }), "beside Mozilla's roots: {a:?}");
+    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": other, "mozilla_roots": false})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    let client = c.state.lookups.client("risk").unwrap();
+    let a = client.lookup_async("five.example", AsyncOptions::default()).await;
+    assert!(!matches!(a.result, AsyncResult::Answer { .. }), "its certificates alone again: {a:?}");
 }
 
 /// Open trust store certificate alerts: (kind, severity, dedupe key, details).

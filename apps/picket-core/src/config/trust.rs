@@ -1,7 +1,15 @@
-//! Named trust stores (#11, decision record 0220): PEM certificates that are the only roots for
-//! whatever names the store. An upstream (DoT, DoH), a feed provider's downloads and a lookup
-//! provider's HTTPS requests reference a store by id; no store means the public roots (Mozilla's
-//! list, `webpki-roots`).
+//! Named trust stores (#11, decision record 0220): PEM certificates that are roots for whatever
+//! names the store. An upstream (DoT, DoH), a feed provider's downloads, a lookup provider's
+//! HTTPS requests and an HTTPS proxy's own certificate reference a store by id; no store means
+//! the public roots (Mozilla's list as Picket trusts it, `picket_api::roots`).
+//!
+//! **Mozilla's roots** (#73): a store's `mozilla_roots`, on by default, adds them to its
+//! certificates; off, its certificates are the only roots. The setting is the store's, so it
+//! applies to every consumer; one that needs the other policy names a second store. A store with
+//! it on may hold no certificate; one with it off must hold at least one. Edges get the flag
+//! beside the store's PEM, never the Mozilla bundle as PEM (it would exceed
+//! `TRUST_STORE_CERTS`, and edges have the roots compiled in). `TRUST_STORE_CERTS` counts the
+//! store's own certificates only, and expiry alerts cover them only.
 //!
 //! A store holds trust anchors only. [`parse`] reads every PEM section and refuses anything but
 //! `CERTIFICATE` blocks, so a private key or other text pasted with the certificates is never
@@ -9,9 +17,10 @@
 //! root by rustls; the CA flag isn't required (a self-signed server certificate is a valid
 //! anchor).
 //!
-//! References resolve on core ([`pem_of`]): edges and core's clients receive the PEM itself, so an
-//! edit of a store's certificates changes every consumer's effective configuration (rendered edge
-//! configs, the published [`super::shared::Refs`], lookup and feed clients).
+//! References resolve on core ([`roots_of`]): edges and core's clients receive the PEM itself and
+//! the flag, so an edit of a store's certificates or its `mozilla_roots` changes every consumer's
+//! effective configuration (rendered edge configs, the published [`super::shared::Refs`], lookup
+//! and feed clients).
 
 use base64::Engine as _;
 use picket_api::edge_limits;
@@ -80,9 +89,10 @@ pub fn normalized(pem: &str) -> String {
 /// The longest PEM label quoted in an error (labels come from pasted text).
 const MAX_LABEL: usize = 40;
 
-/// Reads a store's PEM (module docs): `CERTIFICATE` blocks and whitespace only, 1 to
-/// [`edge_limits::TRUST_STORE_CERTS`] certificates, at most [`edge_limits::TRUST_STORE_BYTES`].
-/// An error never quotes the pasted content beyond a block's label.
+/// Reads a store's PEM (module docs): `CERTIFICATE` blocks and whitespace only, 0 to
+/// [`edge_limits::TRUST_STORE_CERTS`] certificates, at most [`edge_limits::TRUST_STORE_BYTES`]
+/// (whether none is enough is the store's `mozilla_roots`: [`check`]). An error never quotes the
+/// pasted content beyond a block's label.
 pub fn parse(pem: &str) -> Result<Vec<Parsed>, String> {
     if pem.len() > edge_limits::TRUST_STORE_BYTES {
         return Err(format!(
@@ -147,10 +157,20 @@ pub fn parse(pem: &str) -> Result<Vec<Parsed>, String> {
             "the certificate starting on line {start} isn't closed by -----END CERTIFICATE-----"
         ));
     }
-    if out.is_empty() {
-        return Err("no certificate: paste one or more -----BEGIN CERTIFICATE----- blocks".into());
-    }
     Ok(out)
+}
+
+/// Reads a store's PEM as [`parse`] does, and refuses one with no certificate unless
+/// `mozilla_roots` is on (module docs).
+pub fn check(pem: &str, mozilla_roots: bool) -> Result<Vec<Parsed>, String> {
+    let certs = parse(pem)?;
+    if certs.is_empty() && !mozilla_roots {
+        return Err(
+            "no certificate: paste one or more -----BEGIN CERTIFICATE----- blocks, or trust Mozilla's roots too"
+                .into(),
+        );
+    }
+    Ok(certs)
 }
 
 /// A block's label for an error: printable ASCII, cut short.
@@ -213,13 +233,48 @@ pub fn summaries(pem: &str) -> Vec<CertificateSummary> {
         .unwrap_or_default()
 }
 
-/// What an upstream or provider's `trust_store` reference resolves to: `None` (no store: the
-/// public roots), or the store's PEM. A store that doesn't exist (validation names it) resolves
-/// to no certificate at all, so a client built from it trusts nothing: core never falls back to
-/// the public roots behind the admin's back.
-pub fn pem_of(m: &Model, id: Option<&str>) -> Option<String> {
-    let id = id?;
-    Some(m.trust_stores.get(id).map(|s| s.pem.clone()).unwrap_or_default())
+/// What a `trust_store` reference resolves to (module docs): the certificates a consumer
+/// receives and whether Mozilla's roots are trusted beside them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Roots {
+    /// The store's PEM; `None`: Mozilla's roots alone.
+    pub pem: Option<String>,
+    /// With `pem`: Mozilla's roots too.
+    pub mozilla_roots: bool,
+}
+
+impl Roots {
+    /// A store as a consumer runs it: its PEM and flag, or Mozilla's roots alone (`pem: None`)
+    /// for a store that adds them and holds no certificate. `None` for a store that is gone: then
+    /// nothing is trusted (`pem: ""` without Mozilla's roots).
+    pub fn of_store(pem: Option<&str>, mozilla_roots: bool) -> Self {
+        match pem {
+            None => Self {
+                pem: Some(String::new()),
+                mozilla_roots: false,
+            },
+            Some(p) if mozilla_roots && p.trim().is_empty() => Self::default(),
+            Some(p) => Self {
+                pem: Some(p.to_string()),
+                mozilla_roots,
+            },
+        }
+    }
+}
+
+/// What an upstream's, provider's or proxy's `trust_store` reference resolves to: Mozilla's roots
+/// alone with no reference, else the store as [`Roots::of_store`] gives it. A store that doesn't
+/// exist (validation names it) resolves to no certificate at all, so a client built from it
+/// trusts nothing: core never falls back to the public roots behind the admin's back.
+pub fn roots_of(m: &Model, id: Option<&str>) -> Roots {
+    let Some(id) = id else {
+        return Roots::default();
+    };
+    let store = m.trust_stores.get(id);
+    Roots::of_store(
+        store.map(|s| s.pem.as_str()),
+        store.is_some_and(|s| s.mozilla_roots),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -458,7 +513,9 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("X.509")
         );
-        assert!(parse("  \n\n").unwrap_err().contains("no certificate"));
+        // Nothing at all reads as no certificate; whether that is enough is the store's (`check`).
+        assert!(parse("  \n\n").unwrap().is_empty());
+        assert!(check("  \n\n", false).unwrap_err().contains("no certificate"));
     }
 
     #[test]
@@ -484,6 +541,7 @@ pub(crate) mod tests {
                 id: "lan".into(),
                 name: "LAN CA".into(),
                 pem: format!("{soon}{expired}{fine}"),
+                mozilla_roots: true,
                 certificates: vec![],
             },
         );
@@ -530,20 +588,44 @@ pub(crate) mod tests {
         assert!(!alerts.iter().any(|a| a.kind == EXPIRING_KIND));
     }
 
+    /// #73: a reference resolves to the store's PEM and flag; a store that adds Mozilla's roots
+    /// and holds no certificate is Mozilla's roots alone; a store that is gone trusts nothing.
     #[test]
     fn references_resolve_to_the_pem_or_to_nothing_trusted() {
         let mut m = Model::default();
-        m.trust_stores.insert(
-            "lan".into(),
-            super::super::model::TrustStoreDef {
-                id: "lan".into(),
-                name: "LAN".into(),
-                pem: "PEM".into(),
-                certificates: vec![],
-            },
+        let store = |id: &str, pem: &str, mozilla_roots: bool| super::super::model::TrustStoreDef {
+            id: id.into(),
+            name: id.into(),
+            pem: pem.into(),
+            mozilla_roots,
+            certificates: vec![],
+        };
+        m.trust_stores.insert("lan".into(), store("lan", "PEM", false));
+        m.trust_stores.insert("plus".into(), store("plus", "PEM", true));
+        m.trust_stores.insert("public".into(), store("public", "", true));
+        let r = |pem: Option<&str>, mozilla_roots| Roots {
+            pem: pem.map(str::to_string),
+            mozilla_roots,
+        };
+        assert_eq!(roots_of(&m, None), r(None, false));
+        assert_eq!(roots_of(&m, Some("lan")), r(Some("PEM"), false));
+        assert_eq!(roots_of(&m, Some("plus")), r(Some("PEM"), true));
+        assert_eq!(
+            roots_of(&m, Some("public")),
+            r(None, false),
+            "Mozilla's roots alone"
         );
-        assert_eq!(pem_of(&m, None), None);
-        assert_eq!(pem_of(&m, Some("lan")).as_deref(), Some("PEM"));
-        assert_eq!(pem_of(&m, Some("gone")).as_deref(), Some(""));
+        assert_eq!(roots_of(&m, Some("gone")), r(Some(""), false), "nothing trusted");
+    }
+
+    /// #73: a store may hold no certificate only while it adds Mozilla's roots.
+    #[test]
+    fn an_empty_store_needs_the_mozilla_roots() {
+        assert!(check("", true).unwrap().is_empty());
+        assert!(check("\n  \n", true).unwrap().is_empty());
+        assert!(check("", false).unwrap_err().contains("no certificate"));
+        let one = cert_pem("one", 30);
+        assert_eq!(check(&one, false).unwrap().len(), 1);
+        assert_eq!(check(&one, true).unwrap().len(), 1);
     }
 }

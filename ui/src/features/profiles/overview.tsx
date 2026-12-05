@@ -17,7 +17,7 @@ import { CopyValue } from "./copy";
 import { useReach } from "./data";
 import { useEndpointDevices } from "./data";
 import { endpointLine } from "./impact";
-import { FIELDS, fieldOf, isValidator, profileEndpoints, valuesOf } from "./model";
+import { FIELDS, fieldOf, profileEndpoints, valuesOf } from "./model";
 
 const tabLink = (profileId: string, tab: "protection" | "settings") => (children: React.ReactNode, className: string) => (
   <Link to="/profiles/$profileId" params={{ profileId }} search={{ tab }} className={className}>
@@ -32,7 +32,7 @@ function Attention({ profile }: { profile: ProfileDef }) {
   const { reach } = useReach(id);
   const v = valuesOf(profile);
   const mine = (issues.data ?? []).filter((i) => i.entity === "profile" && i.id === id);
-  const blocksNothing = !isValidator(profile) && v.block.length === 0 && v.lookup_providers.every((a) => a.timing !== "before_answer");
+  const blocksNothing = v.block.length === 0 && v.lookup_providers.every((a) => a.timing !== "before_answer");
   const unused = reach !== null && !reach.isDefault && reach.entries.length === 0;
   return (
     <>
@@ -235,11 +235,7 @@ export function ProfileOverview({ profile, dirty }: { profile: ProfileDef; dirty
       <Attention profile={profile} />
       <WhoGetsIt profile={profile} />
       <Panel title="What it does">
-        {isValidator(profile) ? (
-          <Explain>Picket&apos;s DNSSEC audit resolves through this profile. It filters nothing and logs no queries, by design.</Explain>
-        ) : (
-          <ProfileSummary profile={profile} />
-        )}
+        <ProfileSummary profile={profile} />
       </Panel>
       <BrowserLists profile={profile} />
     </div>

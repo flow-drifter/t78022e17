@@ -374,14 +374,14 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
         <Field
           {...api.field("trust_store")}
           label="Trust store"
-          help="The certificate authorities its HTTPS requests trust, on core and on every edge, in place of the public ones. Set here for this provider only: a preset never chooses it."
+          help="The certificate authorities its HTTPS requests trust, on core and on every edge: beside the public ones, or in their place, as the trust store says. Set here for this provider only: a preset never chooses it."
         >
           {(control) => (
             <TrustStorePicker
               {...control}
               value={api.v.trust_store}
               onChange={(id) => api.set("trust_store", id)}
-              purpose="The certificate authorities this provider's HTTPS requests trust, in place of the public ones."
+              purpose="The certificate authorities this provider's HTTPS requests trust: beside the public ones, or in their place, as the trust store says."
             />
           )}
         </Field>

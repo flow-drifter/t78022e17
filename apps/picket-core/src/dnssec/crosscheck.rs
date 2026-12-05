@@ -19,13 +19,14 @@
 //! - **Resolver** (`crosscheck.group`): a shared upstream group whose members are all DoT or DoH
 //!   (#11, `config::shared::crosscheck`), queried directly from core with the `dns` lookup
 //!   module's client path (core's `DnsServerClient`, picket-wire's query writer and lookup-answer
-//!   check), never through `resolver` or an edge. Each query goes to one member: the first in the
-//!   group's order that hasn't failed in the last [`SKIP_FAILED`], so a member that times out
+//!   check), never through `resolver` or an edge, by the client the DNSSEC audit shares
+//!   ([`super::group`], #72). Each query goes to one member: the first in the group's order that
+//!   hasn't failed in the last 30 s ([`super::group::SKIP_FAILED`]), so a member that times out
 //!   moves the next attempt to the next member, and every query takes one
 //!   `crosscheck.max_per_minute` token. Each member's independence from the upstreams that
 //!   forward queries is checked on save (`config::validate`). The member that answered, and
-//!   the group, go into the alert, from the snapshot the query used: an edit while a query is
-//!   out never relabels its answer.
+//!   the group, go into the alert with the member's route, from the snapshot the query used: an
+//!   edit while a query is out never relabels its answer.
 //! - **No answer, never a disagreement:** a filtering answer (EDE 15, 16 or 17), SERVFAIL or
 //!   REFUSED, an invalid answer, and a timeout or transport error after 3 attempts (backoff 30 s →
 //!   30 min).
@@ -45,7 +46,7 @@
 
 use crate::queues::{Backoff, Capacity, Claims, DropReason, ItemQueue};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_net::proto::op::Message;
@@ -60,19 +61,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::candidate::{ConfigParts, sinkhole_ip};
+use super::group::{Asking, Failure};
 use super::queue::{Answered, Context as DnssecContext, Item as DnssecItem, RecRef};
 use super::validator::Limiter;
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::Model;
-use crate::config::shared::{CrosscheckGroup, CrosscheckMember};
+use crate::config::shared::{CoreGroup, CoreMember};
 use crate::logs::record::Rec;
 use crate::state::SharedState;
 
 /// The queue's cap (README §2 Bounded).
 pub const QUEUE_CAP: i64 = 20_000;
-/// How long a member that failed (a timeout or a transport error) is passed over while another
-/// hasn't.
-pub const SKIP_FAILED: Duration = Duration::from_secs(30);
 /// Attempts of a query that timed out or failed in transport (core.md §8).
 pub const MAX_ATTEMPTS: i64 = 3;
 /// One query's timeout.
@@ -132,12 +131,10 @@ pub fn count(check: &str, result: &str) -> (String, crate::metrics::Labels, i64,
     )
 }
 
-/// The cross-check's runtime state.
+/// The cross-check's runtime state. Its member selection and the member's health are the
+/// shared group client's ([`super::group::GroupClient`], `Dnssec::group`).
 pub struct Runtime {
     pub limiter: Arc<Limiter>,
-    client: Mutex<Option<Arc<dyn DnsServerClient>>>,
-    /// Members that failed recently, by upstream id, until when they are passed over.
-    failed: Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
     turn: tokio::sync::Mutex<()>,
     pub(crate) claims: Arc<Claims<(String, String)>>,
 }
@@ -146,8 +143,6 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             limiter: Arc::new(Limiter::new(60)),
-            client: Mutex::new(None),
-            failed: Default::default(),
             turn: Default::default(),
             claims: Default::default(),
         }
@@ -155,22 +150,6 @@ impl Default for Runtime {
 }
 
 impl Runtime {
-    /// Builds the resolver client (core's `DnsServerClient`) unless a test set one.
-    pub fn init(&self, opts: &crate::modules::download::client::HttpOptions) {
-        if let Ok(mut g) = self.client.lock()
-            && g.is_none()
-        {
-            *g = Some(Arc::new(crate::lookups::clients::CoreDns::new(opts)));
-        }
-    }
-
-    /// Replaces the resolver client (tests).
-    pub fn set_client(&self, c: Arc<dyn DnsServerClient>) {
-        if let Ok(mut g) = self.client.lock() {
-            *g = Some(c);
-        }
-    }
-
     pub fn wake(&self) {
         self.claims.wake.notify_one();
     }
@@ -179,49 +158,19 @@ impl Runtime {
     pub async fn notified(&self) {
         self.claims.wake.notified().await
     }
+}
 
-    pub fn reset(&self) {}
-
-    fn client(&self) -> Option<Arc<dyn DnsServerClient>> {
-        self.client.lock().ok()?.clone()
-    }
-
-    /// The member a query goes to, among those `eligible` allows: from the `attempt`-th in the
-    /// group's order on (an item's retries go to other members in turn), the first not passed
-    /// over since it failed, else the first. `None` when no member is eligible.
-    pub fn pick<'a>(
-        &self,
-        group: &'a CrosscheckGroup,
-        attempt: usize,
-        eligible: impl Fn(&CrosscheckMember) -> bool,
-    ) -> Option<&'a CrosscheckMember> {
-        let now = tokio::time::Instant::now();
-        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
-        failed.retain(|_, until| *until > now);
-        let ok: Vec<&CrosscheckMember> = group.members.iter().filter(|m| eligible(m)).collect();
-        let n = ok.len();
-        if n == 0 {
-            return None;
-        }
-        let order: Vec<&CrosscheckMember> = (0..n).map(|i| ok[(attempt + i) % n]).collect();
-        order
-            .iter()
-            .find(|m| !failed.contains_key(&m.upstream))
-            .or_else(|| order.first())
-            .copied()
-    }
-
-    /// Records how a member did: a timeout, a transport error or REFUSED (a member that won't
-    /// answer this core, an access list say) passes it over for [`SKIP_FAILED`]; any other answer
-    /// clears that.
-    fn record(&self, member: &CrosscheckMember, asked: &Asked) {
-        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
-        let refused = matches!(asked, Asked::NoAnswer(_, Some(a)) if a.rcode == "REFUSED");
-        if matches!(asked, Asked::Retry(_)) || refused {
-            failed.insert(member.upstream.clone(), tokio::time::Instant::now() + SKIP_FAILED);
-        } else {
-            failed.remove(&member.upstream);
-        }
+/// Records how a member did in the shared client, for a query sent at `asking`: one that
+/// couldn't be reached, or a timeout, a transport error or REFUSED (a member that won't answer
+/// this core, an access list say), passes it over for 30 s; an answer clears that. Any other
+/// outcome (SERVFAIL, a filtering or invalid answer: with CD clear they can be the member's verdict
+/// on the name) leaves it as it is, so it never clears a failure the DNSSEC audit noted.
+fn record(gc: &super::group::GroupClient, asking: Asking, member: &CoreMember, asked: &Asked) {
+    match asked {
+        Asked::Retry(_, how) => gc.failed(asking, member, *how),
+        Asked::NoAnswer(_, Some(a)) if a.rcode == "REFUSED" => gc.failed(asking, member, Failure::Request),
+        Asked::Answer(_) => gc.answered(asking, member),
+        Asked::NoAnswer(..) => {}
     }
 }
 
@@ -518,8 +467,9 @@ pub enum Asked {
     Answer(ResolverAnswer),
     /// SERVFAIL, REFUSED, a filtering answer or an invalid one: no answer, never retried.
     NoAnswer(String, Option<ResolverAnswer>),
-    /// A timeout or transport error: retried.
-    Retry(String),
+    /// A member that couldn't be reached, a timeout or a transport error: retried. How it failed
+    /// teaches the shared client ([`super::group::Failure`]).
+    Retry(String, Failure),
 }
 
 /// True when `m` holds an RRset of `qtype` at `qname` or at the end of its CNAME chain.
@@ -565,7 +515,8 @@ pub async fn ask(client: &dyn DnsServerClient, s: &DnsServer, qname: &str, qtype
         Err(DnsClientError::TooLarge) => {
             return Asked::NoAnswer("an answer over the size limit".into(), None);
         }
-        Err(e) => return Asked::Retry(e.to_string()),
+        Err(e @ DnsClientError::Connect(_)) => return Asked::Retry(e.to_string(), Failure::Unreachable),
+        Err(e) => return Asked::Retry(e.to_string(), Failure::Request),
     };
     let sent = SentQuery {
         id,
@@ -624,7 +575,7 @@ pub fn judge(check: Check, asked: &Asked, block_page: &[IpAddr]) -> &'static str
                 }
             }
         },
-        Asked::NoAnswer(..) | Asked::Retry(_) => "no_answer",
+        Asked::NoAnswer(..) | Asked::Retry(..) => "no_answer",
     }
 }
 
@@ -714,7 +665,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     }
     let cc = settings.crosscheck.clone();
     let group = state.config.refs().crosscheck.clone();
-    let (true, Some(group), Some(client)) = (cc.enabled, group, rt.client()) else {
+    let (true, Some(group), Some(client)) = (cc.enabled, group, state.dnssec.group.client()) else {
         return Ok(0);
     };
     // A group that is gone, too large or holds a plain member has no member to ask (validation
@@ -789,7 +740,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
 async fn check_item(
     st: SharedState,
     client: Arc<dyn DnsServerClient>,
-    group: CrosscheckGroup,
+    group: CoreGroup,
     it: Item,
     generation: u64,
 ) -> anyhow::Result<()> {
@@ -801,7 +752,7 @@ async fn check_item(
         return Ok(());
     }
     let ctx = queued_context(&st, &it).await?;
-    let rt = &st.dnssec.crosscheck;
+    let gc = &st.dnssec.group;
     let refs = st.config.refs();
     // The group, or the references, may have changed while the context was read: the item stays
     // queued for the next turn, with no attempt spent.
@@ -810,15 +761,23 @@ async fn check_item(
     }
     let attempt = usize::try_from(it.attempts).unwrap_or(0);
     let picked = ctx.answered.independent_of(&refs).map(|answered| {
-        rt.pick(&group, attempt, |m: &CrosscheckMember| {
+        gc.pick(&group, attempt, |m: &CoreMember| {
             !answered.iter().any(|f| f.shares(&m.identity))
         })
         .cloned()
     });
     let (asked, member) = match picked {
         Some(Some(member)) => {
+            // No work begun before a restore writes into the restored state: one that committed
+            // since the turn began stops the check before its query (a restore moves the
+            // generation on before it resets the client), and what a query in flight when one
+            // commits teaches is ignored (`asking`).
+            let asking = gc.asking();
+            if !st.restore.is_current(generation) {
+                return Ok(());
+            }
             let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
-            rt.record(&member, &asked);
+            record(gc, asking, &member, &asked);
             (asked, Some(member))
         }
         Some(None) => (Asked::NoAnswer(NOT_INDEPENDENT.into(), None), None),
@@ -874,7 +833,7 @@ pub async fn drain(state: &SharedState) -> anyhow::Result<usize> {
 pub struct AskedBy {
     pub group: String,
     /// `None` when no member could be asked (none independent of the answering group).
-    pub member: Option<CrosscheckMember>,
+    pub member: Option<CoreMember>,
 }
 
 /// Applies checks' answers (one check's, as it ends); nothing when a restore committed since the
@@ -909,7 +868,7 @@ async fn apply(
             // changes without a DNSSEC result).
             let mut changed = crate::web::events::DnssecQueuedEvent::default();
             for (it, asked, by) in &results {
-                if let Asked::Retry(_) = asked
+                if let Asked::Retry(..) = asked
                     && let Ok(attempt) = crate::queues::RetryBudget(MAX_ATTEMPTS).after_failure(it.attempts)
                 {
                     let next = crate::util::ts(&(now + jiff::SignedDuration::try_from(backoff(attempt)).unwrap_or_default()));
@@ -951,7 +910,7 @@ async fn apply(
                     params![it.qname, it.qtype],
                 )?;
                 changed.crosscheck_ended += 1;
-                if matches!(asked, Asked::Retry(_)) { counts.push(DropReason::Attempts.metric("crosscheck", now, 1.0)); }
+                if matches!(asked, Asked::Retry(..)) { counts.push(DropReason::Attempts.metric("crosscheck", now, 1.0)); }
                 let result = judge(it.check, asked, &block_page);
                 counts.push(count(it.check.as_str(), result));
                 if result == "disagree"
@@ -1056,6 +1015,7 @@ fn raise_disagreement(
             "group": by.group, "upstream": m.upstream,
             "ip": m.server.ip, "port": m.server.port,
             "tls_host": m.server.tls_host, "operator": m.operator,
+            "route": m.route(),
         })
     });
     // The member that answered is independent of every upstream that answered the item's
@@ -1190,78 +1150,59 @@ async fn flush_counts(state: &SharedState) {
 mod tests {
     use super::*;
 
-    /// #11: a member that timed out is passed over for the next query while another hasn't
-    /// failed; an answer clears it; with every member failed, the group's order applies again.
+    /// #11, #72: what a check's answer teaches the shared client. A timeout, a transport error
+    /// or REFUSED passes the member over (the next query goes to the next member); an answer
+    /// clears it; SERVFAIL changes nothing. The order itself is the shared client's
+    /// (`group::tests`).
     #[tokio::test(start_paused = true)]
     async fn a_failed_member_moves_the_next_query_on() {
-        let member = |id: &str| CrosscheckMember {
-            upstream: id.into(),
-            operator: "quad9".into(),
-            server: DnsServer {
-                transport: picket_api::edge_config::UpstreamProtocol::Dot,
-                ip: "192.0.2.1".parse().unwrap(),
-                port: 853,
-                tls_host: Some("dns.example".into()),
-                trust_store: None,
-                path: None,
-            },
-            identity: crate::config::shared::Identity {
-                upstream: id.into(),
-                ip: "192.0.2.1".parse().unwrap(),
-                operator: Some("quad9".into()),
-                domain: None,
-            },
-        };
-        let group = CrosscheckGroup {
+        use super::super::group::{GroupClient, tests::member};
+        let group = CoreGroup {
             id: "checker".into(),
             members: vec![member("a"), member("b")],
         };
-        let rt = Runtime::default();
-        let pick = |rt: &Runtime| rt.pick(&group, 0, |_| true).map(|m| m.upstream.clone());
-        assert_eq!(pick(&rt).as_deref(), Some("a"));
-        rt.record(&group.members[0], &Asked::Retry("timeout".into()));
-        assert_eq!(pick(&rt).as_deref(), Some("b"), "a is passed over");
-        rt.record(&group.members[1], &Asked::Retry("timeout".into()));
-        assert_eq!(
-            pick(&rt).as_deref(),
-            Some("a"),
-            "every member failed: the group's order"
+        let gc = GroupClient::default();
+        let pick = |gc: &GroupClient| gc.pick(&group, 0, |_| true).map(|m| m.upstream.clone());
+        assert_eq!(pick(&gc).as_deref(), Some("a"));
+        record(
+            &gc,
+            gc.asking(),
+            &group.members[0],
+            &Asked::Retry("timeout".into(), Failure::Request),
         );
-        rt.record(&group.members[0], &Asked::NoAnswer("SERVFAIL".into(), None));
-        assert_eq!(pick(&rt).as_deref(), Some("a"), "an answer clears it");
-        tokio::time::advance(SKIP_FAILED + Duration::from_secs(1)).await;
-        assert_eq!(pick(&rt).as_deref(), Some("a"));
-        assert!(
-            rt.pick(
-                &CrosscheckGroup {
-                    id: "empty".into(),
-                    members: vec![]
-                },
-                0,
-                |_| true
-            )
-            .is_none()
+        assert_eq!(pick(&gc).as_deref(), Some("b"), "a is passed over");
+        // SERVFAIL can be the member's verdict on the name: it clears nothing.
+        record(
+            &gc,
+            gc.asking(),
+            &group.members[0],
+            &Asked::NoAnswer("SERVFAIL".into(), None),
         );
-        // An item's retries go to the other members in turn, the failed marker long gone.
-        let rt = Runtime::default();
-        let by_attempt: Vec<String> = (0..3)
-            .map(|a| rt.pick(&group, a, |_| true).unwrap().upstream.clone())
-            .collect();
-        assert_eq!(by_attempt, ["a", "b", "a"]);
-        // A member that isn't independent of the answering group is never picked.
-        assert_eq!(rt.pick(&group, 0, |m| m.upstream != "a").unwrap().upstream, "b");
-        assert!(rt.pick(&group, 0, |_| false).is_none());
-        // A member that answers REFUSED is passed over too.
-        let rt = Runtime::default();
+        assert_eq!(pick(&gc).as_deref(), Some("b"), "SERVFAIL clears nothing");
+        record(
+            &gc,
+            gc.asking(),
+            &group.members[0],
+            &Asked::Answer(ResolverAnswer::default()),
+        );
+        assert_eq!(pick(&gc).as_deref(), Some("a"), "an answer clears it");
         let refused = ResolverAnswer {
             rcode: "REFUSED".into(),
             ..Default::default()
         };
-        rt.record(
+        record(
+            &gc,
+            gc.asking(),
             &group.members[0],
             &Asked::NoAnswer("REFUSED".into(), Some(refused)),
         );
-        assert_eq!(rt.pick(&group, 0, |_| true).unwrap().upstream, "b");
+        assert_eq!(pick(&gc).as_deref(), Some("b"), "REFUSED passes it over too");
+        // An item's retries go to the other members in turn.
+        let gc = GroupClient::default();
+        let by_attempt: Vec<String> = (0..3)
+            .map(|a| gc.pick(&group, a, |_| true).unwrap().upstream.clone())
+            .collect();
+        assert_eq!(by_attempt, ["a", "b", "a"]);
     }
 
     #[test]

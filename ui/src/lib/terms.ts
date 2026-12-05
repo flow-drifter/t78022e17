@@ -24,7 +24,7 @@ type Terms = Record<string, Term>;
 export const QUEUE_WAIT = {
   rate_limited: { label: "Provider rate limited" },
   circuit_open: { label: "Provider circuit open" },
-  edge_offline: { label: "Waiting for an edge" },
+  upstream_unreachable: { label: "Waiting for a reachable upstream" },
   clock_unsynchronised: { label: "Clock not synchronised" },
   scheduled: { label: "Scheduled" },
   retry_backoff: { label: "Waiting to retry" },
