@@ -124,8 +124,12 @@ pub fn read_range_input(input: DeltaInput<'_>) -> Result<RangeDelta, DeltaError>
     let mut header: Option<DeltaHeader> = None;
     let mut ops = Vec::new();
     if let Some(listed) = input.reference.map(|r| r.ops) {
+        let count = usize::try_from(listed).map_err(|_| DeltaError::TooManyOps)?;
+        if count > MAX_OPS {
+            return Err(DeltaError::TooManyOps);
+        }
         input.admit(crate::alloc::range_ops_bytes(u64::from(listed)))?;
-        ops.reserve_exact(usize::try_from(listed).map_err(|_| DeltaError::TooManyOps)?);
+        ops.reserve_exact(count);
     }
     read_lines(input, |n, line| {
         let Some(h) = &header else {
@@ -168,6 +172,8 @@ pub fn read_range_input(input: DeltaInput<'_>) -> Result<RangeDelta, DeltaError>
                 RangeOp::Delete { first, last }
             }
         };
+        let next = u64::try_from(ops.len().saturating_add(1)).unwrap_or(u64::MAX);
+        input.admit(crate::alloc::range_ops_bytes(next))?;
         ops.push(op);
         Ok(())
     })?;
