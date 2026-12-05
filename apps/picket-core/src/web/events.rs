@@ -158,7 +158,11 @@ async fn pump(state: SharedState, mut socket: WebSocket, key: session::Key) {
     let shutdown = state.shutdown.clone();
     // On core's clock, which measures the session's age too (a test drives both).
     let mut next_ping = state.clock.instant() + PING;
-    let session_ended = loop {
+    // The upgrade checked the session before the handshake, but `ended` only reports what ends
+    // from here on: a sign-out between the two (the browser's 101 arrives first) would leave the
+    // socket open until the next ping. So the session is checked once more now that it's
+    // subscribed.
+    let session_ended = !session_current(&state, &key) || loop {
         tokio::select! {
             _ = shutdown.cancelled() => break false,
             ev = rx.recv() => match ev {
