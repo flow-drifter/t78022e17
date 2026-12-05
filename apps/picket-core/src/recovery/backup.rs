@@ -246,9 +246,9 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
 }
 
 /// Refuses, before anything is linked, files a recovery would refuse (`archive::within_limits`),
-/// with the listed files that are always there counted too.
+/// with every listed file counted too (the optional ones as if there).
 fn linkable(sized: &[archive::Sized], limits: &archive::Limits) -> Result<()> {
-    let n = (sized.len() + archive::REQUIRED.len()) as u64;
+    let n = (sized.len() + archive::REQUIRED.len() + archive::OPTIONAL.len()) as u64;
     if n >= limits.entries {
         return Err(anyhow!(
             "the instance holds at least {n} files; a backup holds at most {}",
@@ -309,7 +309,7 @@ fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<BlobRow>, Vec<Link>)
     c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
     // An instance with more files than a backup holds is refused before any is listed: each row
     // names at least one file (a blob up to two, its plain and gzip forms), so the lists are
-    // within twice the bound, and `linkable` counts the forms before any is linked.
+    // within twice the bound, and `linkable` counts every file before any is linked.
     let files: i64 = c.query_row(
         "SELECT (SELECT count(*) FROM blobs)
               + (SELECT count(*) FROM feed_segments s JOIN feed_store f ON f.dir = s.dir WHERE f.damaged IS NULL)
@@ -428,7 +428,7 @@ mod tests {
                 ]
             })
             .collect();
-        let at = (sized.len() + archive::REQUIRED.len()) as u64;
+        let at = (sized.len() + archive::REQUIRED.len() + archive::OPTIONAL.len()) as u64;
         let limits = |entries| archive::Limits {
             entries,
             ..archive::Limits::default()

@@ -1039,6 +1039,34 @@ mod tests {
         }
     }
 
+    /// A park that can't make its directory (here: `recovery/previous` is a dangling link) moved
+    /// nothing: the rollback ends at once, and core starts with the state it had.
+    #[test]
+    fn a_park_that_moved_nothing_rolls_back_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let previous = dir(d.path()).join("previous");
+        std::os::unix::fs::symlink(d.path().join("nowhere"), &previous).unwrap();
+        let at = at_start(d.path()).unwrap();
+        assert!(at.unconfirmed.is_none());
+        assert_eq!(tag_of(d.path()), "old");
+        assert_eq!(file(d.path(), "feeds/x"), "old");
+        assert_eq!(
+            crate::instance::read_marker(d.path())
+                .unwrap()
+                .unwrap()
+                .instance_id,
+            "i-old"
+        );
+        let st = read_state(d.path()).unwrap();
+        assert!(st.current.is_none());
+        assert_eq!(st.recent[0].id, id);
+        assert_eq!(st.recent[0].phase, Phase::Failed);
+        fs::remove_file(&previous).unwrap();
+        assert!(at_start(d.path()).unwrap().unconfirmed.is_none());
+        assert_eq!(file(d.path(), "feeds/x"), "old");
+    }
+
     /// Refused uploads after a recovery never shorten its parked instance's window.
     #[test]
     fn later_refusals_keep_the_parked_instance() {

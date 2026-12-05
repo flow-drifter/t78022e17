@@ -171,11 +171,14 @@ pub fn roll_back(
         op.step = Some(Step::Unpark);
         persist(op)?;
     }
+    // A park that failed before it made its directory moved nothing, and one that stopped before
+    // it kept the marker left the live marker: either way only what was parked comes back.
     if op.step == Some(Step::Unpark) {
-        move_items(&prev, data_dir)?;
-        // A park that stopped before it kept the marker moved nothing, and the live marker stayed.
-        if exists(&prev.join(MARKER))? {
-            put_marker(&prev, data_dir)?;
+        if exists(&prev)? {
+            move_items(&prev, data_dir)?;
+            if exists(&prev.join(MARKER))? {
+                put_marker(&prev, data_dir)?;
+            }
         }
         op.step = None;
         op.dataset = None;
