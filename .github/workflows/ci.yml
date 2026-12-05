@@ -1472,6 +1472,7 @@ jobs:
       # A job that cancels the run on a PR shows as cancelled, like the jobs it stopped: name each
       # job with a failed step, on the check and in the run's annotations.
       - name: Name the failed jobs
+        shell: bash  # pipefail: a failed request warns instead of listing nothing
         env:
           GH_TOKEN: ${{ github.token }}
           JOBS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
