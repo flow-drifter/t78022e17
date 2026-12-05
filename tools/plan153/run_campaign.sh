@@ -5,17 +5,18 @@
 # `testkit` features/symbols before any test harnesses are compiled in `target-tests`.
 set -euo pipefail
 
-# A run's results stand alone: the output directory must not exist yet, and the run claims it
-# with a plain mkdir, which only one run can win.
 out_arg=${1:?output directory, which must not exist yet}
+work_dir=$(mkdir -p "${2:?scratch directory}" && cd "$2" && pwd)
+# One run at a time in a work directory: its cargo targets, feeds and their temporary files are
+# shared by whatever runs there, so a second run waits for none of it and fails at once, before
+# it claims anything.
+exec 9>"$work_dir/.plan153.lock"
+flock -n 9 || { echo "ERROR: another run holds $work_dir" >&2; exit 1; }
+# A run's results stand alone: the output directory must not exist yet, and the run claims it
+# with a plain mkdir, which only one run can win. It stays empty until the run ends (below).
 mkdir -p "$(dirname "$out_arg")"
 mkdir "$out_arg" || { echo "ERROR: $out_arg exists; give each run a directory of its own" >&2; exit 1; }
 out_dir=$(cd "$out_arg" && pwd)
-work_dir=$(mkdir -p "${2:?scratch directory}" && cd "$2" && pwd)
-# One run at a time in a work directory: its cargo targets, feeds and their temporary files are
-# shared by whatever runs there, so a second run waits for none of it and fails at once.
-exec 9>"$work_dir/.plan153.lock"
-flock -n 9 || { echo "ERROR: another run holds $work_dir" >&2; exit 1; }
 repo=$(git rev-parse --show-toplevel)
 scripts="$repo/tools/plan153"
 
@@ -27,6 +28,9 @@ checkout=$(mktemp -d "$work_dir/checkout.XXXXXX")
 # This run's own scratch: the verified binary and every SSD and probe directory. Removed on exit,
 # so the run deletes nothing it didn't create, and runs sharing a work directory stay apart.
 scratch=$(mktemp -d "$work_dir/run.XXXXXX")
+# Results are written here and published to the output directory only once every step is done.
+stage="$scratch/out"
+mkdir "$stage"
 git worktree add --detach "$checkout" HEAD
 trap 'git -C "$repo" worktree remove --force "$checkout"; rm -rf "$scratch"' EXIT
 
@@ -134,7 +138,7 @@ echo "=== Machine metadata (nodename-free) ==="
   echo "cgroup_cpu_max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo none)"
   echo "cgroup_memory_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo none)"
   free -m || true
-} | tee "$out_dir/machine.txt"
+} | tee "$stage/machine.txt"
 
 export PLAN153_FEEDS="$work_dir/feeds"
 export PLAN153_PSL="$repo/apps/picket-core/data/public_suffix_list.dat"
@@ -144,41 +148,45 @@ export PLAN153_EDGE_FEATURES="default_none_verified_no_testkit"
 export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
 
 echo "=== Step 3: Item 4 (IP range deltas, 15 rounds) ==="
-"$BUNDLE_BIN" ip-deltas "$work_dir/feeds/ip" --rounds 15 > "$out_dir/ip_deltas.json"
+"$BUNDLE_BIN" ip-deltas "$work_dir/feeds/ip" --rounds 15 > "$stage/ip_deltas.json"
 
 echo "=== Step 4: Item 5 & 6a (Rich rules & overrides.bin, 15 rounds) ==="
-"$BUNDLE_BIN" rich-rules "$work_dir/feeds/adguard_filter.txt" "$PLAN153_PSL" "$work_dir/feeds/old.txt" --rounds 15 > "$out_dir/rich_and_overrides.json"
+"$BUNDLE_BIN" rich-rules "$work_dir/feeds/adguard_filter.txt" "$PLAN153_PSL" "$work_dir/feeds/old.txt" --rounds 15 > "$stage/rich_and_overrides.json"
 
 echo "=== Step 5: Item 2 (69-rev HaGeZi compaction & disk writes, production distinct-key carry-forward) ==="
-"$BUNDLE_BIN" compaction-ssd "$scripts/hagezi_nov_history.json" "$work_dir/feeds" "$scratch/ssd_x86" --write-ssd 1 > "$out_dir/compaction_ssd_x86.json"
+"$BUNDLE_BIN" compaction-ssd "$scripts/hagezi_nov_history.json" "$work_dir/feeds" "$scratch/ssd_x86" --write-ssd 1 > "$stage/compaction_ssd_x86.json"
 rm -rf "$scratch/ssd_x86"
 
 echo "=== Step 6: Item 5b (Rich-rule parse CPU % of activation CPU, 5 repeats) ==="
-"$LIVE_BIN" rich_activation_cpu --exact --nocapture --test-threads=1 | tee "$out_dir/rich_activation_cpu.log"
+"$LIVE_BIN" rich_activation_cpu --exact --nocapture --test-threads=1 | tee "$stage/rich_activation_cpu.log"
 
 echo "=== Step 7a: Item 1b & 6b (Exact ObjectPlan, layer verification, per-batch boundary heap/RSS) ==="
-"$HEAP_BIN" verify_layers_batches_and_reserve --exact --nocapture --test-threads=1 | tee "$out_dir/heap_verify.log"
+"$HEAP_BIN" verify_layers_batches_and_reserve --exact --nocapture --test-threads=1 | tee "$stage/heap_verify.log"
 
 echo "=== Step 7b: Item 6c (In-process exact revert publications & unconditional 0 old-object fetches) ==="
-"$HEAP_BIN" verify_revert_publications --exact --nocapture --test-threads=1 | tee "$out_dir/revert_verify.log"
+"$HEAP_BIN" verify_revert_publications --exact --nocapture --test-threads=1 | tee "$stage/revert_verify.log"
 
 echo "=== Step 8: Item 1 (Live update window: paired variants & matched controls x 5 repeats) ==="
-"$LIVE_BIN" live_window --exact --nocapture --test-threads=1 | tee "$out_dir/live_window.log"
+"$LIVE_BIN" live_window --exact --nocapture --test-threads=1 | tee "$stage/live_window.log"
 
 echo "=== Step 9: Item 6 (Overrides, per-batch peaks, tight + 384 MiB revert from store x 5 repeats) ==="
-"$LIVE_BIN" overrides_batches_and_revert --exact --nocapture --test-threads=1 | tee "$out_dir/overrides_revert.log"
+"$LIVE_BIN" overrides_batches_and_revert --exact --nocapture --test-threads=1 | tee "$stage/overrides_revert.log"
 
 echo "=== Step 10: Item 7 (status.activations counts: routine vs injected fault boots) ==="
-"$LIVE_BIN" activations_counts_campaign --exact --nocapture --test-threads=1 | tee "$out_dir/activations_counts.log"
+"$LIVE_BIN" activations_counts_campaign --exact --nocapture --test-threads=1 | tee "$stage/activations_counts.log"
 
 # Item 3 is an ARM measurement: on aarch64 the cold probe runs too, on the same pinned keys.
 if [[ $(uname -m) == aarch64 ]]; then
   echo "=== Step 11: Item 3 (cold probe, legacy against front-coded pages) ==="
   "$BUNDLE_BIN" arm-cold-probe \
     "$work_dir/feeds/keys_scale1.txt" "$work_dir/feeds/keys_old.txt" "$scratch/probe" \
-    --inpage-rounds 15 --cold-rounds 8 > "$out_dir/arm_cold_probe.json"
+    --inpage-rounds 15 --cold-rounds 8 > "$stage/arm_cold_probe.json"
   rm -rf "$scratch/probe"
 fi
 
+# Published whole, machine.txt last: summarise.py admits a run by it, so it never reads a run
+# whose files are still being written or that stopped part way.
+find "$stage" -maxdepth 1 -type f ! -name machine.txt -exec mv -t "$out_dir" {} +
+mv "$stage/machine.txt" "$out_dir/"
 echo "=== Campaign complete! Files in $out_dir ==="
 ls -lh "$out_dir"

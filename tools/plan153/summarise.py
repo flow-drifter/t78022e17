@@ -234,7 +234,7 @@ def item4(d):
 
 
 def item5(d):
-    c = json.load(open(d / "rich_and_overrides.json"))
+    c = json.load(open(d / RICH))
     print(f"#### Item 5 - rich rules ({c['rounds']} rounds)\n")
     table(["fixture", "rich rules", "rich.json B", "charged B", "charged / json", "parse wall ms",
            "peak live alloc B", "allocations"], [
@@ -260,7 +260,7 @@ def item5(d):
 
 
 def item6(d):
-    c = json.load(open(d / "rich_and_overrides.json"))
+    c = json.load(open(d / RICH))
     print("#### Item 6 - overrides.bin and the layer\n")
     table(["bundle", "compiled keys", "overrides.bin B", "layer RAM B", "override keys",
            "pattern cost B"], [
@@ -307,10 +307,12 @@ def item7(d):
 
 
 RESULTS = Path(__file__).resolve().parent / "results"
+MACHINE = "machine.txt"
+RICH = "rich_and_overrides.json"
 # The files a complete hosted run writes; an aarch64 run writes the cold probe's too.
 REQUIRED = (
-    "machine.txt", "live_window.log", "heap_verify.log", "compaction_ssd_x86.json",
-    "ip_deltas.json", "rich_and_overrides.json", "rich_activation_cpu.log",
+    MACHINE, "live_window.log", "heap_verify.log", "compaction_ssd_x86.json",
+    "ip_deltas.json", RICH, "rich_activation_cpu.log",
     "overrides_revert.log", "revert_verify.log", "activations_counts.log",
 )
 
@@ -318,7 +320,7 @@ REQUIRED = (
 def missing(d):
     """The files a complete run would have written that `d` lacks."""
     need = list(REQUIRED)
-    if "aarch64" in (d / "machine.txt").read_text():
+    if "aarch64" in (d / MACHINE).read_text():
         need.append("arm_cold_probe.json")
     return [f for f in need if not (d / f).exists()]
 
@@ -329,16 +331,20 @@ def main():
     # its files aren't read here.
     runs = sorted(
         p for p in RESULTS.iterdir()
-        if p.is_dir() and (p / "machine.txt").exists() and (not wanted or p.name in wanted)
+        if p.is_dir() and (p / MACHINE).exists() and (not wanted or p.name in wanted)
     )
     absent = wanted - {p.name for p in runs}
     if absent:
         sys.exit(f"no run directory under {RESULTS.name}/ named: {', '.join(sorted(absent))}")
     # A run that stopped early (or is still going) has machine.txt and not the rest: it is named
     # on stderr and left out, not summarised without its missing items.
+    # A run named on the command line must be complete: leaving it out would print a summary
+    # without the evidence asked for.
     complete = []
     for d in runs:
         lacks = missing(d)
+        if lacks and d.name in wanted:
+            sys.exit(f"{d.name} is incomplete: no {', '.join(lacks)}")
         if lacks:
             print(f"skipping {d.name}: incomplete, no {', '.join(lacks)}", file=sys.stderr)
         else:
@@ -349,7 +355,7 @@ def main():
     print("# The campaign's figures, from the raw output\n")
     for d in runs:
         print(f"## {d.name}\n")
-        print("```\n" + (d / "machine.txt").read_text().strip() + "\n```\n")
+        print("```\n" + (d / MACHINE).read_text().strip() + "\n```\n")
         for f in (item1, item2, item3, item4, item5, item6, item7):
             f(d)
 
