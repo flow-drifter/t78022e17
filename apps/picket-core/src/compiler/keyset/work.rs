@@ -102,11 +102,12 @@ fn part_idx(p: Part) -> usize {
     }
 }
 
-/// True when `anc` could still be a strict dotted ancestor of `key` or of any lexicographically
-/// greater key. In ASCII, `'-'` (0x2D) sorts before `'.'` (0x2E), so `"com.a-b"` lies between
-/// `"com.a"` and `"com.a.z"`; `"com.a"` can only be evicted once keys reach `"com.a/"` (`0x2F`).
-pub(crate) fn is_potential_ancestor(anc: &str, key: &str) -> bool {
-    key.starts_with(anc) && key.as_bytes().get(anc.len()).is_none_or(|&b| b <= b'.')
+/// True when `ancestor` could still be a strict dotted ancestor of `key` or of any
+/// lexicographically greater key. In ASCII, `'-'` (0x2D) sorts before `'.'` (0x2E), so
+/// `"com.a-b"` lies between `"com.a"` and `"com.a.z"`; `"com.a"` can only be evicted once keys
+/// reach `"com.a/"` (`0x2F`).
+pub(crate) fn is_potential_ancestor(ancestor: &str, key: &str) -> bool {
+    key.starts_with(ancestor) && key.as_bytes().get(ancestor.len()).is_none_or(|&b| b <= b'.')
 }
 
 /// Result of querying an [`AncestorWindow`].
