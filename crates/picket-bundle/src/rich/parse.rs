@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use picket_rules::Flags;
 use picket_rules::entity::{
@@ -128,17 +128,17 @@ impl EntityCache {
     /// Bytes currently held by the cache's own lookup maps and retained prefix metadata (bounded
     /// by `MAX_CACHE_META_BYTES`).
     pub fn metadata_bytes(&self) -> usize {
-        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.meta_bytes()
     }
 
     fn get_list(&self, hash: &[u8; 32]) -> Option<Arc<PublicSuffixTrie>> {
-        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.by_rules_hash.get(hash).and_then(Weak::upgrade)
     }
 
     fn insert_list(&self, hash: [u8; 32], list: &Arc<PublicSuffixTrie>) {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.prune_dead();
         let adding = !g.by_rules_hash.contains_key(&hash);
         let projected = g
@@ -175,7 +175,7 @@ impl EntityCache {
         let start = RAW_ENTITIES_PREFIX.len();
         let mut candidate_end: Option<usize> = None;
         {
-            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if g.by_raw_section.is_empty() {
                 return None;
             }
@@ -198,7 +198,7 @@ impl EntityCache {
         let end = candidate_end?;
         let slice = data.get(start..end)?;
         let hash = *blake3::hash(slice).as_bytes();
-        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let entries = g.by_raw_section.get(&(slice.len(), hash))?;
         let mut slots = EntitySlotBuf::new();
         for (prefix, weak) in entries {
@@ -220,7 +220,7 @@ impl EntityCache {
         if entry_meta > MAX_SINGLE_SECTION_META_BYTES {
             return;
         }
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.prune_dead();
         let key = (len, hash);
         let adding = !g.by_raw_section.contains_key(&key);
@@ -422,6 +422,131 @@ fn skip_json_ws(mut s: &[u8]) -> &[u8] {
 /// Parses the remaining top-level fields of `rich.json` directly from the zero-copy slice after a
 /// validated cached `"entities":[...]` prefix, avoiding both copying the tail and `from_reader`'s
 /// internal string-token scratch buffering.
+/// Returns the maximum raw byte length of any backslash-escaped JSON string inside the single
+/// JSON value at the start of `s` (0 when no string needs unescaping), without allocating.
+fn max_escaped_string_in_value(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut max_escaped = 0usize;
+    while let Some(&b) = s.get(i) {
+        match b {
+            b'"' => {
+                let start = i;
+                i = i.saturating_add(1);
+                let mut has_escape = false;
+                let mut escaped = false;
+                while let Some(&c) = s.get(i) {
+                    i = i.saturating_add(1);
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        has_escape = true;
+                        escaped = true;
+                    } else if c == b'"' {
+                        break;
+                    }
+                }
+                if has_escape {
+                    max_escaped = max_escaped.max(i.saturating_sub(start));
+                }
+                if depth == 0 {
+                    return max_escaped;
+                }
+            }
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                i = i.saturating_add(1);
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return max_escaped;
+                }
+                depth = depth.saturating_sub(1);
+                i = i.saturating_add(1);
+                if depth == 0 {
+                    return max_escaped;
+                }
+            }
+            b',' | b':' if depth == 0 => return max_escaped,
+            _ => i = i.saturating_add(1),
+        }
+    }
+    max_escaped
+}
+
+fn deserialize_warm_key<'a>(rest: &'a [u8], budget: &Budget) -> Result<(FileField, &'a [u8]), RichError> {
+    if rest.first().copied() != Some(b'"') {
+        return Err(RichError::Json(serde_json::Error::custom(
+            "expected field name in rich.json object",
+        )));
+    }
+    let scratch = vec_bytes::<u8>(max_escaped_string_in_value(rest));
+    if scratch > 0 {
+        budget
+            .charge::<serde_json::Error>(scratch)
+            .map_err(|_| RichError::Limits)?;
+    }
+    let res = (|| -> Result<(FileField, &'a [u8]), RichError> {
+        let mut key_de = serde_json::Deserializer::from_slice(rest);
+        let field = FileField::deserialize(&mut key_de)?;
+        let key_off = key_de.into_iter::<de::IgnoredAny>().byte_offset();
+        Ok((field, skip_json_ws(rest.get(key_off..).unwrap_or(&[]))))
+    })();
+    if scratch > 0 {
+        budget.refund(scratch);
+    }
+    res
+}
+
+fn deserialize_warm_value<'a>(
+    field: FileField,
+    rest: &'a [u8],
+    entities: &[EntitySlot],
+    entity_used: &mut [bool; MAX_ENTITIES_PER_BUNDLE],
+    rules: &mut Option<ParsedRules>,
+    sets: &mut Option<(usize, Vec<u32>, Vec<u32>)>,
+    budget: &Budget,
+) -> Result<&'a [u8], RichError> {
+    let scratch = vec_bytes::<u8>(max_escaped_string_in_value(rest));
+    if scratch > 0 {
+        budget
+            .charge::<serde_json::Error>(scratch)
+            .map_err(|_| RichError::Limits)?;
+    }
+    let res = (|| -> Result<&'a [u8], RichError> {
+        let mut val_de = serde_json::Deserializer::from_slice(rest);
+        match field {
+            FileField::Rules if rules.is_none() => {
+                *rules = Some(
+                    RulesSeed {
+                        budget,
+                        entities,
+                        entity_used,
+                    }
+                    .deserialize(&mut val_de)?,
+                );
+            }
+            FileField::Sets if sets.is_none() => {
+                *sets = Some(SetsSeed(budget).deserialize(&mut val_de)?);
+            }
+            FileField::Other => {
+                let _ = de::IgnoredAny::deserialize(&mut val_de)?;
+            }
+            _ => {
+                return Err(RichError::Json(serde_json::Error::custom(
+                    "rich.json repeats a field",
+                )));
+            }
+        }
+        let val_off = val_de.into_iter::<de::IgnoredAny>().byte_offset();
+        Ok(skip_json_ws(rest.get(val_off..).unwrap_or(&[])))
+    })();
+    if scratch > 0 {
+        budget.refund(scratch);
+    }
+    res
+}
+
 fn parse_warm_tail(tail: &[u8], entities: EntitySlotBuf, budget: &Budget) -> Result<ParsedFile, RichError> {
     let mut rest = skip_json_ws(tail);
     let mut rules: Option<ParsedRules> = None;
@@ -441,47 +566,22 @@ fn parse_warm_tail(tail: &[u8], entities: EntitySlotBuf, budget: &Budget) -> Res
             }
             Some(b',') => {
                 rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
-                if rest.first().copied() != Some(b'"') {
-                    return Err(RichError::Json(serde_json::Error::custom(
-                        "expected field name in rich.json object",
-                    )));
-                }
-                let mut key_de = serde_json::Deserializer::from_slice(rest);
-                let field = FileField::deserialize(&mut key_de)?;
-                let key_off = key_de.into_iter::<de::IgnoredAny>().byte_offset();
-                rest = skip_json_ws(rest.get(key_off..).unwrap_or(&[]));
-                if rest.first().copied() != Some(b':') {
+                let (field, after_key) = deserialize_warm_key(rest, budget)?;
+                if after_key.first().copied() != Some(b':') {
                     return Err(RichError::Json(serde_json::Error::custom(
                         "expected ':' after field name in rich.json",
                     )));
                 }
-                rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
-                let mut val_de = serde_json::Deserializer::from_slice(rest);
-                match field {
-                    FileField::Rules if rules.is_none() => {
-                        rules = Some(
-                            RulesSeed {
-                                budget,
-                                entities: &entities,
-                                entity_used: &mut entity_used,
-                            }
-                            .deserialize(&mut val_de)?,
-                        );
-                    }
-                    FileField::Sets if sets.is_none() => {
-                        sets = Some(SetsSeed(budget).deserialize(&mut val_de)?);
-                    }
-                    FileField::Other => {
-                        let _ = de::IgnoredAny::deserialize(&mut val_de)?;
-                    }
-                    _ => {
-                        return Err(RichError::Json(serde_json::Error::custom(
-                            "rich.json repeats a field",
-                        )));
-                    }
-                }
-                let val_off = val_de.into_iter::<de::IgnoredAny>().byte_offset();
-                rest = skip_json_ws(rest.get(val_off..).unwrap_or(&[]));
+                rest = skip_json_ws(after_key.get(1..).unwrap_or(&[]));
+                rest = deserialize_warm_value(
+                    field,
+                    rest,
+                    &entities,
+                    &mut entity_used,
+                    &mut rules,
+                    &mut sets,
+                    budget,
+                )?;
             }
             _ => {
                 return Err(RichError::Json(serde_json::Error::custom(
@@ -507,6 +607,119 @@ fn parse_warm_tail(tail: &[u8], entities: EntitySlotBuf, budget: &Budget) -> Res
         entity_used,
         needs_relink: false,
     })
+}
+
+fn maybe_cache_raw_section(
+    data: &[u8],
+    entities: &[EntitySlot],
+    raw_cache_hit: bool,
+    keep_rules: bool,
+    cache: Option<&EntityCache>,
+) {
+    if raw_cache_hit || keep_rules || entities.is_empty() {
+        return;
+    }
+    let Some(c) = cache else {
+        return;
+    };
+    if !data.starts_with(RAW_ENTITIES_ARRAY_PREFIX) {
+        return;
+    }
+    if let Some(end) = find_validated_array_end(data, RAW_ENTITIES_PREFIX.len())
+        && let Some(slice) = data.get(RAW_ENTITIES_PREFIX.len()..end)
+    {
+        let hash = *blake3::hash(slice).as_bytes();
+        c.insert_raw_section(slice.len(), hash, entities);
+    }
+}
+
+/// Drops entities no rule referenced in-place using stack arrays (zero heap allocations).
+/// When `keep_rules` is true, `parsed.table` still owns every parsed trie, so only the dropped
+/// slot array / `Arc<str>` prefix overhead is refunded.
+fn prune_unused_entities(
+    entities: &mut EntitySlotBuf,
+    used: &[bool; MAX_ENTITIES_PER_BUNDLE],
+    rule_data: &mut [u8],
+    rule_offsets: &[u32],
+    rule_count: usize,
+    keep_rules: bool,
+    budget: &Budget,
+) {
+    let ent_len = entities.len();
+    let Some(used_slice) = used.get(..ent_len) else {
+        return;
+    };
+    if ent_len == 0 || used_slice.iter().all(|&x| x) {
+        return;
+    }
+    let measure = |s: &[EntitySlot]| {
+        if keep_rules {
+            entity_slots_own_memory(s)
+        } else {
+            entity_slots_memory(s)
+        }
+    };
+    let before_ent_mem = measure(entities);
+    if used_slice.iter().all(|&x| !x) {
+        entities.clear();
+    } else {
+        let mut remap = [UNLINKED_SLOT; MAX_ENTITIES_PER_BUNDLE];
+        let mut next_idx = 0u16;
+        for (old, &is_used) in used_slice.iter().enumerate() {
+            if is_used {
+                if let Some(r) = remap.get_mut(old) {
+                    *r = next_idx;
+                }
+                next_idx = next_idx.saturating_add(1);
+            }
+        }
+        remap_entity_slots_in_place(rule_data, rule_offsets, rule_count, &remap);
+        let mut idx = 0usize;
+        entities.retain(|_| {
+            let keep = used.get(idx).copied().unwrap_or(false);
+            idx = idx.saturating_add(1);
+            keep
+        });
+    }
+    let after_ent_mem = measure(entities);
+    budget.refund(before_ent_mem.saturating_sub(after_ent_mem));
+}
+
+/// Packs `rule_offsets`, `set_ends` and `set_elems` into one contiguous `Box<[u32]>`.
+fn pack_index(
+    rule_offsets: Vec<u32>,
+    set_ends: Vec<u32>,
+    set_elems: Vec<u32>,
+    budget: &Budget,
+) -> Result<Box<[u32]>, RichError> {
+    let old_mem = vec_bytes::<u32>(rule_offsets.capacity())
+        .saturating_add(vec_bytes::<u32>(set_ends.capacity()))
+        .saturating_add(vec_bytes::<u32>(set_elems.capacity()));
+    let total_index = rule_offsets
+        .len()
+        .saturating_add(set_ends.len())
+        .saturating_add(set_elems.len());
+    if total_index == 0 {
+        drop(rule_offsets);
+        drop(set_ends);
+        drop(set_elems);
+        budget.refund(old_mem);
+        return Ok(Box::default());
+    }
+    let idx_bytes = vec_bytes::<u32>(total_index);
+    budget
+        .charge::<serde_json::Error>(idx_bytes)
+        .map_err(|_| RichError::Limits)?;
+    let mut idx_vec = Vec::new();
+    idx_vec.reserve_exact(total_index);
+    idx_vec.extend_from_slice(&rule_offsets);
+    idx_vec.extend_from_slice(&set_ends);
+    idx_vec.extend_from_slice(&set_elems);
+    drop(rule_offsets);
+    drop(set_ends);
+    drop(set_elems);
+    budget.refund(old_mem);
+    Ok(idx_vec.into_boxed_slice())
 }
 
 /// Parses, checks, links and measures a `rich.json` segment.
@@ -570,56 +783,17 @@ pub(super) fn load(
 
     // Record the raw entities section in the cache BEFORE pruning unused entries (all entries must
     // stay live for a later raw-section hit; unused ones naturally become dead Weak pointers).
-    if !raw_cache_hit
-        && !keep_rules
-        && !entities.is_empty()
-        && let Some(c) = cache
-        && data.starts_with(RAW_ENTITIES_ARRAY_PREFIX)
-        && let Some(end) = find_validated_array_end(data, RAW_ENTITIES_PREFIX.len())
-        && let Some(slice) = data.get(RAW_ENTITIES_PREFIX.len()..end)
-    {
-        let hash = *blake3::hash(slice).as_bytes();
-        c.insert_raw_section(slice.len(), hash, &entities);
-    }
+    maybe_cache_raw_section(data, &entities, raw_cache_hit, keep_rules, cache);
 
-    // Drop any entity no rule referenced in-place using stack arrays (zero heap allocations).
-    // When `keep_rules` is true, `parsed.table` still owns every parsed trie, so only the dropped
-    // slot array / `Arc<str>` prefix overhead is refunded.
-    let ent_len = entities.len();
-    if ent_len > 0 && used.get(..ent_len).is_some_and(|u| u.iter().any(|&x| !x)) {
-        let before_ent_mem = if keep_rules {
-            entity_slots_own_memory(&entities)
-        } else {
-            entity_slots_memory(&entities)
-        };
-        if used.get(..ent_len).is_some_and(|u| u.iter().all(|&x| !x)) {
-            entities.clear();
-        } else {
-            let mut remap = [UNLINKED_SLOT; MAX_ENTITIES_PER_BUNDLE];
-            let mut next_idx = 0u16;
-            for (old, &is_used) in used.iter().take(ent_len).enumerate() {
-                if is_used {
-                    if let Some(r) = remap.get_mut(old) {
-                        *r = next_idx;
-                    }
-                    next_idx = next_idx.saturating_add(1);
-                }
-            }
-            remap_entity_slots_in_place(&mut rule_data, &rule_offsets, parsed.rule_count, &remap);
-            let mut idx = 0usize;
-            entities.retain(|_| {
-                let keep = used.get(idx).copied().unwrap_or(false);
-                idx = idx.saturating_add(1);
-                keep
-            });
-        }
-        let after_ent_mem = if keep_rules {
-            entity_slots_own_memory(&entities)
-        } else {
-            entity_slots_memory(&entities)
-        };
-        budget.refund(before_ent_mem.saturating_sub(after_ent_mem));
-    }
+    prune_unused_entities(
+        &mut entities,
+        &used,
+        &mut rule_data,
+        &rule_offsets,
+        parsed.rule_count,
+        keep_rules,
+        &budget,
+    );
 
     let is_non_empty = parsed.rule_count > 0 || parsed.set_count > 0 || !entities.is_empty();
     if is_non_empty {
@@ -628,42 +802,7 @@ pub(super) fn load(
             .map_err(|_| RichError::Limits)?;
     }
 
-    // Pack rule_offsets + set_ends + set_elems into one contiguous `Box<[u32]>`.
-    let set_ends = parsed.set_ends;
-    let set_elems = parsed.set_elems;
-    let total_index = rule_offsets
-        .len()
-        .saturating_add(set_ends.len())
-        .saturating_add(set_elems.len());
-    let index = if total_index == 0 {
-        let old_mem = vec_bytes::<u32>(rule_offsets.capacity())
-            .saturating_add(vec_bytes::<u32>(set_ends.capacity()))
-            .saturating_add(vec_bytes::<u32>(set_elems.capacity()));
-        drop(rule_offsets);
-        drop(set_ends);
-        drop(set_elems);
-        budget.refund(old_mem);
-        Box::default()
-    } else {
-        let idx_bytes = vec_bytes::<u32>(total_index);
-        budget
-            .charge::<serde_json::Error>(idx_bytes)
-            .map_err(|_| RichError::Limits)?;
-        let mut idx_vec = Vec::new();
-        idx_vec.reserve_exact(total_index);
-        idx_vec.extend_from_slice(&rule_offsets);
-        idx_vec.extend_from_slice(&set_ends);
-        idx_vec.extend_from_slice(&set_elems);
-        let old_mem = vec_bytes::<u32>(rule_offsets.capacity())
-            .saturating_add(vec_bytes::<u32>(set_ends.capacity()))
-            .saturating_add(vec_bytes::<u32>(set_elems.capacity()));
-        drop(rule_offsets);
-        drop(set_ends);
-        drop(set_elems);
-        budget.refund(old_mem);
-        idx_vec.into_boxed_slice()
-    };
-
+    let index = pack_index(rule_offsets, parsed.set_ends, parsed.set_elems, &budget)?;
     let rule_data = into_boxed_charged(rule_data, &budget)?;
     let entities_box: Box<[EntitySlot]> = if entities.is_empty() {
         Box::default()
@@ -964,11 +1103,18 @@ impl<'de> Visitor<'de> for EntitiesSeed<'_> {
                 b.charge::<A::Error>(list_arc_shell)?;
                 let list = Arc::new(PublicSuffixList::from_parts(rules, Arc::clone(&trie)));
                 if let Some(t) = table.as_mut() {
-                    let entry_bytes = string_bytes(&prefix, prefix.len()).saturating_add(alloc_bytes(
-                        64usize.saturating_add(std::mem::size_of::<(String, Arc<PublicSuffixList>)>()),
+                    // `EntityTable::insert` clones `prefix` into both the `BTreeMap` key and the
+                    // stored `EntityExpansion` while the temporary `EntityExpansion` is still live.
+                    let prefix_buf = string_bytes(&prefix, prefix.len());
+                    let btree_node = alloc_bytes(128usize.saturating_add(
+                        12usize.saturating_mul(std::mem::size_of::<(String, EntityExpansion)>()),
                     ));
-                    b.charge::<A::Error>(entry_bytes)?;
-                    t.insert(&EntityExpansion::from_list(prefix.to_string(), list));
+                    let peak_bytes = prefix_buf.saturating_mul(3).saturating_add(btree_node);
+                    b.charge::<A::Error>(peak_bytes)?;
+                    let tmp = EntityExpansion::from_list(prefix.to_string(), list);
+                    t.insert(&tmp);
+                    drop(tmp);
+                    b.refund(prefix_buf);
                 }
                 trie
             } else if let Some((_, shared)) = seen_lists.iter().find(|(h, _)| *h == rules_hash) {
@@ -2092,7 +2238,10 @@ impl<'de> Visitor<'de> for RuleNameItemSeed<'_, '_> {
             self.out.count = self.out.count.saturating_add(1);
             return Ok(());
         }
-        let temp_charge = alloc_bytes(v.len().saturating_mul(2).max(512));
+        let label_count = v.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']).count();
+        let label_vecs = vec_bytes::<&str>(label_count.max(1).next_power_of_two()).saturating_mul(2);
+        let str_scratch = alloc_bytes(v.len().saturating_mul(4).max(512));
+        let temp_charge = label_vecs.saturating_add(str_scratch);
         self.budget.charge::<E>(temp_charge)?;
         let res = (|| -> Result<(), E> {
             let norm = RuleName::parse_cow(v).map_err(de::Error::custom)?;

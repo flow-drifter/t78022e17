@@ -67,7 +67,8 @@ use smallvec::SmallVec;
 use self::codec::{
     BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,
     BIT_HOSTS_V6, BIT_UNEXPANDED_OWN, BIT_UNEXPANDED_UNLESS, EntitySlot, conditions_match, decode_rich_rule,
-    for_each_entity_prefix, read_dnsrewrite, read_header, read_hosts_ip, read_order, rules_eq,
+    decoded_rich_rule_heap_bytes, for_each_entity_prefix, read_dnsrewrite, read_header, read_hosts_ip,
+    read_order, rules_eq,
 };
 pub use self::parse::EntityCache;
 use crate::charge::LIMITS;
@@ -233,6 +234,48 @@ fn rich_rule_heap_bytes(r: &RichRule) -> usize {
     total
 }
 
+fn insert_free_slot(
+    free: &mut BTreeSet<u32>,
+    idx: u32,
+    budget: &crate::charge::Budget,
+) -> Result<(), RichError> {
+    // Rust `BTreeSet<u32>` allocates a ~160 B leaf node on first insert and splits at ~6 entries.
+    let node_charge = if free.is_empty() { alloc_bytes(160) } else { 32 };
+    budget
+        .charge::<serde_json::Error>(node_charge)
+        .map_err(|_| RichError::Limits)?;
+    free.insert(idx);
+    Ok(())
+}
+
+fn charge_map_insert<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    val: V,
+    map_charged: &mut usize,
+    budget: &crate::charge::Budget,
+) -> Result<(), RichError> {
+    let next_map = parse::projected_hash_map_bytes(map, true);
+    if next_map > *map_charged {
+        budget
+            .charge::<serde_json::Error>(next_map)
+            .map_err(|_| RichError::Limits)?;
+        budget.refund(*map_charged);
+        *map_charged = next_map;
+    }
+    map.insert(key, val);
+    let actual_map = hash_map_bytes(map);
+    if actual_map > *map_charged {
+        budget
+            .charge::<serde_json::Error>(actual_map.saturating_sub(*map_charged))
+            .map_err(|_| RichError::Limits)?;
+    } else {
+        budget.refund(map_charged.saturating_sub(actual_map));
+    }
+    *map_charged = actual_map;
+    Ok(())
+}
+
 impl RichBuilder {
     /// A builder for a whole-bundle build, where every part is rebuilt in the same head (a new
     /// bundle, or a format change): indices start from zero.
@@ -281,38 +324,25 @@ impl RichBuilder {
         for i in 0..rule_count {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
             let rr = seg.rule(idx);
-            let pre_est = rr.map_or(0, |v| v.bytes.len());
-            charge(pre_est)?;
+            let pre_heap = rr
+                .and_then(|v| decoded_rich_rule_heap_bytes(v.bytes, v.entities))
+                .unwrap_or(0);
+            charge(pre_heap)?;
             let r = rr
                 .and_then(|v| v.to_rich_rule_with_table(&b.entities))
                 .unwrap_or_default();
-            let heap = rich_rule_heap_bytes(&r);
-            if heap > pre_est {
-                charge(heap.saturating_sub(pre_est))?;
+            let actual_heap = rich_rule_heap_bytes(&r);
+            if actual_heap > pre_heap {
+                charge(actual_heap.saturating_sub(pre_heap))?;
             } else {
-                budget.refund(pre_est.saturating_sub(heap));
+                budget.refund(pre_heap.saturating_sub(actual_heap));
             }
             let is_named = named.get(i).copied().unwrap_or(false);
             if r == RichRule::default() && !is_named {
-                charge(8)?;
-                b.free_rules.insert(idx);
+                insert_free_slot(&mut b.free_rules, idx, &budget)?;
             } else if !b.rule_index.contains_key(&r) {
-                charge(heap)?;
-                let next_map = parse::projected_hash_map_bytes(&b.rule_index, true);
-                if next_map > rule_map_charged {
-                    charge(next_map)?;
-                    budget.refund(rule_map_charged);
-                    rule_map_charged = next_map;
-                }
-                b.rule_index.insert(r.clone(), idx);
-                let actual_map = hash_map_bytes(&b.rule_index);
-                if actual_map > rule_map_charged {
-                    charge(actual_map.saturating_sub(rule_map_charged))?;
-                    rule_map_charged = actual_map;
-                } else {
-                    budget.refund(rule_map_charged.saturating_sub(actual_map));
-                    rule_map_charged = actual_map;
-                }
+                charge(actual_heap)?;
+                charge_map_insert(&mut b.rule_index, r.clone(), idx, &mut rule_map_charged, &budget)?;
             }
             b.rules.push(r);
         }
@@ -332,28 +362,13 @@ impl RichBuilder {
             s.reserve_exact(slice.len());
             s.extend_from_slice(slice);
             if s.is_empty() {
-                charge(8)?;
-                b.free_sets.insert(idx);
+                insert_free_slot(&mut b.free_sets, idx, &budget)?;
             } else if !b.set_index.contains_key(&s) {
                 charge(s_bytes)?;
-                let next_map = parse::projected_hash_map_bytes(&b.set_index, true);
-                if next_map > set_map_charged {
-                    charge(next_map)?;
-                    budget.refund(set_map_charged);
-                    set_map_charged = next_map;
-                }
                 let mut cloned = Vec::new();
                 cloned.reserve_exact(s.len());
                 cloned.extend_from_slice(&s);
-                b.set_index.insert(cloned, idx);
-                let actual_map = hash_map_bytes(&b.set_index);
-                if actual_map > set_map_charged {
-                    charge(actual_map.saturating_sub(set_map_charged))?;
-                    set_map_charged = actual_map;
-                } else {
-                    budget.refund(set_map_charged.saturating_sub(actual_map));
-                    set_map_charged = actual_map;
-                }
+                charge_map_insert(&mut b.set_index, cloned, idx, &mut set_map_charged, &budget)?;
             }
             b.sets.push(s);
         }

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use picket_rules::Flags;
 use picket_rules::entity::{EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, entity_covers_trie};
 use picket_rules::ip::{canonical_ip, is_go_ip_string};
+use picket_rules::mem::{string_bytes, vec_bytes};
 use picket_rules::modifiers::{
     ClientCond, ClientSet, DnsTypeCond, NameSemantics, QueryCtx, TagCond, client_net_matches,
 };
@@ -748,6 +749,159 @@ fn visit_entity_list<'a>(
     Some(())
 }
 
+fn decoded_dnstype_bytes(c: &mut Cursor<'_>) -> Option<usize> {
+    let p = c.varint()?;
+    let r = c.varint()?;
+    let _ = c.slice(p.checked_add(r)?.checked_mul(2)?)?;
+    Some(vec_bytes::<u16>(p).saturating_add(vec_bytes::<u16>(r)))
+}
+
+fn decoded_str_vec_bytes(c: &mut Cursor<'_>, n: usize) -> Option<usize> {
+    let mut total = vec_bytes::<String>(n);
+    for _ in 0..n {
+        let s = c.str()?;
+        total = total.saturating_add(string_bytes(s, s.len()));
+    }
+    Some(total)
+}
+
+fn decoded_denyallow_bytes(c: &mut Cursor<'_>) -> Option<usize> {
+    let n = c.varint()?;
+    let mut total = vec_bytes::<RuleName>(n);
+    for _ in 0..n {
+        let s = c.str()?;
+        total = total.saturating_add(string_bytes(s, s.len()));
+    }
+    Some(total)
+}
+
+fn decoded_entities_bytes(c: &mut Cursor<'_>, entities: &[EntitySlot]) -> Option<usize> {
+    let n = c.varint()?;
+    let mut total = vec_bytes::<EntityExpansion>(n);
+    for _ in 0..n {
+        let slot = c.u16()?;
+        let prefix = if slot == UNLINKED_SLOT {
+            c.str()?
+        } else {
+            &entities.get(usize::from(slot))?.prefix
+        };
+        total = total.saturating_add(string_bytes(prefix, prefix.len()));
+    }
+    Some(total)
+}
+
+fn decoded_dnsrewrite_bytes(c: &mut Cursor<'_>) -> Option<usize> {
+    let _ = c.u16()?;
+    let _ = c.u16()?;
+    let rw_flags = c.u8()?;
+    let mut total = match rw_flags & RW_KIND_MASK {
+        RW_NONE => 0,
+        RW_IPV4 => {
+            let _ = c.slice(4)?;
+            0
+        }
+        RW_IPV6 => {
+            let _ = c.slice(16)?;
+            0
+        }
+        RW_TEXT | RW_PTR => {
+            let s = c.str()?;
+            string_bytes(s, s.len())
+        }
+        RW_MX => {
+            let _ = c.u16()?;
+            let s = c.str()?;
+            string_bytes(s, s.len())
+        }
+        RW_SRV => {
+            let _ = c.slice(6)?;
+            let s = c.str()?;
+            string_bytes(s, s.len())
+        }
+        RW_SVCB => {
+            let _ = c.u16()?;
+            let target = c.str()?;
+            let n = c.varint()?;
+            let mut m = string_bytes(target, target.len()).saturating_add(vec_bytes::<(String, String)>(n));
+            for _ in 0..n {
+                let k = c.str()?;
+                let v = c.str()?;
+                m = m
+                    .saturating_add(string_bytes(k, k.len()))
+                    .saturating_add(string_bytes(v, v.len()));
+            }
+            m
+        }
+        _ => return None,
+    };
+    if rw_flags & RW_HAS_CNAME != 0 {
+        let s = c.str()?;
+        total = total.saturating_add(string_bytes(s, s.len()));
+    }
+    Some(total)
+}
+
+fn decoded_unless_bytes(c: &mut Cursor<'_>, entities: &[EntitySlot]) -> Option<usize> {
+    let n = c.varint()?;
+    let mut total = vec_bytes::<Suppressor>(n);
+    for _ in 0..n {
+        let mask = c.u8()?;
+        if mask & SUPP_DNSTYPE != 0 {
+            total = total.saturating_add(decoded_dnstype_bytes(c)?);
+        }
+        if mask & SUPP_DENYALLOW != 0 {
+            total = total.saturating_add(decoded_denyallow_bytes(c)?);
+        }
+        if mask & SUPP_ENTITIES != 0 {
+            total = total.saturating_add(decoded_entities_bytes(c, entities)?);
+        }
+    }
+    Some(total)
+}
+
+/// Exact heap bytes that [`decode_rich_rule`] will allocate for one encoded rule (zero heap
+/// allocations), so [`super::RichBuilder::from_previous`] can charge the full materialized size
+/// before decoding.
+pub(super) fn decoded_rich_rule_heap_bytes(bytes: &[u8], entities: &[EntitySlot]) -> Option<usize> {
+    let (_, present) = read_header(bytes);
+    let mut c = cursor_at_conditions(bytes, present)?;
+    let mut total = 0usize;
+    if present & BIT_DNSTYPE != 0 {
+        total = total.saturating_add(decoded_dnstype_bytes(&mut c)?);
+    }
+    if present & BIT_CTAG != 0 {
+        let p = c.varint()?;
+        let r = c.varint()?;
+        total = total
+            .saturating_add(decoded_str_vec_bytes(&mut c, p)?)
+            .saturating_add(decoded_str_vec_bytes(&mut c, r)?);
+    }
+    if present & BIT_CLIENT != 0 {
+        let pn = c.varint()?;
+        let pr = c.varint()?;
+        let rn = c.varint()?;
+        let rr = c.varint()?;
+        total = total
+            .saturating_add(decoded_str_vec_bytes(&mut c, pn)?)
+            .saturating_add(decoded_str_vec_bytes(&mut c, pr)?)
+            .saturating_add(decoded_str_vec_bytes(&mut c, rn)?)
+            .saturating_add(decoded_str_vec_bytes(&mut c, rr)?);
+    }
+    if present & BIT_DENYALLOW != 0 {
+        total = total.saturating_add(decoded_denyallow_bytes(&mut c)?);
+    }
+    if present & BIT_ENTITIES != 0 {
+        total = total.saturating_add(decoded_entities_bytes(&mut c, entities)?);
+    }
+    if present & BIT_UNLESS != 0 {
+        total = total.saturating_add(decoded_unless_bytes(&mut c, entities)?);
+    }
+    if present & BIT_DNSREWRITE != 0 {
+        total = total.saturating_add(decoded_dnsrewrite_bytes(&mut c)?);
+    }
+    Some(total)
+}
+
 fn decode_dnstype(c: &mut Cursor<'_>) -> Option<DnsTypeCond> {
     let p = c.varint()?;
     let r = c.varint()?;
@@ -1077,6 +1231,109 @@ fn remap_entity_list_in_place(buf: &mut [u8], pos: usize, remap: &[u16]) -> Opti
     Some(cur)
 }
 
+fn copy_slice_within(buf: &mut [u8], src_start: usize, src_end: usize, dst: usize) -> usize {
+    if dst != src_start && src_start < src_end {
+        buf.copy_within(src_start..src_end, dst);
+    }
+    dst.saturating_add(src_end.saturating_sub(src_start))
+}
+
+fn relink_suppressors_in_place(
+    buf: &mut [u8],
+    mut r: usize,
+    end: usize,
+    mut w: usize,
+    entities: &[EntitySlot],
+    used: &mut [bool],
+) -> (usize, usize, bool) {
+    let Some((n, next_r)) = read_varint_at(buf, r, end) else {
+        return (r, w, false);
+    };
+    w = copy_slice_within(buf, r, next_r, w);
+    r = next_r;
+    let mut had_unexp = false;
+    for _ in 0..n {
+        let Some(&mask) = buf.get(r) else {
+            break;
+        };
+        if let Some(dst) = buf.get_mut(w) {
+            *dst = mask;
+        }
+        r = r.saturating_add(1);
+        w = w.saturating_add(1);
+        let Some(after_conds) = ({
+            let mut c = Cursor {
+                bytes: buf.get(r..end).unwrap_or(&[]),
+                pos: 0,
+            };
+            skip_supp_pre_entities(&mut c, mask).map(|()| r.saturating_add(c.pos))
+        }) else {
+            break;
+        };
+        w = copy_slice_within(buf, r, after_conds, w);
+        r = after_conds;
+        if mask & SUPP_ENTITIES != 0 {
+            let (new_r, new_w, unexp) = relink_entity_list_in_place(buf, r, end, w, entities, used);
+            r = new_r;
+            w = new_w;
+            had_unexp |= unexp;
+        }
+    }
+    (r, w, had_unexp)
+}
+
+fn relink_one_rule_in_place(
+    buf: &mut [u8],
+    start: usize,
+    end: usize,
+    mut w: usize,
+    entities: &[EntitySlot],
+    used: &mut [bool],
+) -> (usize, bool) {
+    let Some(slice) = buf.get(start..end) else {
+        return (w, false);
+    };
+    let (flags, present) = read_header(slice);
+    if present & (BIT_ENTITIES | BIT_UNLESS) == 0 {
+        return (copy_slice_within(buf, start, end, w), false);
+    }
+    let Some(prefix_end_rel) = cursor_at_entities(slice, present).map(|c| c.pos) else {
+        return (copy_slice_within(buf, start, end, w), false);
+    };
+    let header_at = w;
+    let mut new_present = present & !(BIT_UNEXPANDED_OWN | BIT_UNEXPANDED_UNLESS);
+    let prefix_end = start.saturating_add(prefix_end_rel);
+    w = copy_slice_within(buf, start, prefix_end, w);
+    let mut r = prefix_end;
+    let mut rule_unlinked = false;
+    if present & BIT_ENTITIES != 0 {
+        let (new_r, new_w, had_unexp) = relink_entity_list_in_place(buf, r, end, w, entities, used);
+        r = new_r;
+        w = new_w;
+        if had_unexp {
+            new_present |= BIT_UNEXPANDED_OWN;
+            rule_unlinked = true;
+        }
+    }
+    if present & BIT_UNLESS != 0 {
+        let (new_r, new_w, had_unexp) = relink_suppressors_in_place(buf, r, end, w, entities, used);
+        r = new_r;
+        w = new_w;
+        if had_unexp {
+            new_present |= BIT_UNEXPANDED_UNLESS;
+            rule_unlinked = true;
+        }
+    }
+    w = copy_slice_within(buf, r, end, w);
+    if let Some(dst) = buf.get_mut(header_at..header_at.saturating_add(2)) {
+        dst.copy_from_slice(&flags.bits().to_le_bytes());
+    }
+    if let Some(dst) = buf.get_mut(header_at.saturating_add(2)..header_at.saturating_add(HEADER_LEN)) {
+        dst.copy_from_slice(&new_present.to_le_bytes());
+    }
+    (w, rule_unlinked)
+}
+
 /// Re-encodes rules whose `"rules"` array appeared before `"entities"` in JSON so inline unlinked
 /// entity references resolve against `entities`. Rewrites `rule_data` in place (relinking only
 /// replaces `[UNLINKED_SLOT][len][prefix]` with `[slot]`, so each rule stays `<=` its input size).
@@ -1105,105 +1362,8 @@ pub(super) fn relink_out_of_order(
         {
             *slot = u32::try_from(w).unwrap_or(u32::MAX);
         }
-        let Some(slice) = rule_data.get(start..end) else {
-            continue;
-        };
-        let (flags, present) = read_header(slice);
-        if present & (BIT_ENTITIES | BIT_UNLESS) == 0 {
-            let len = end.saturating_sub(start);
-            if w != start {
-                rule_data.copy_within(start..end, w);
-            }
-            w = w.saturating_add(len);
-            continue;
-        }
-        let Some(prefix_end_rel) = cursor_at_entities(slice, present).map(|c| c.pos) else {
-            let len = end.saturating_sub(start);
-            if w != start {
-                rule_data.copy_within(start..end, w);
-            }
-            w = w.saturating_add(len);
-            continue;
-        };
-        let header_at = w;
-        let mut new_present = present & !(BIT_UNEXPANDED_OWN | BIT_UNEXPANDED_UNLESS);
-        let prefix_end = start.saturating_add(prefix_end_rel);
-        if w != start {
-            rule_data.copy_within(start..prefix_end, w);
-        }
-        w = w.saturating_add(prefix_end_rel);
-        let mut r = prefix_end;
-        let mut rule_unlinked = false;
-        if present & BIT_ENTITIES != 0 {
-            let (new_r, new_w, had_unexp) =
-                relink_entity_list_in_place(rule_data, r, end, w, entities, &mut used);
-            r = new_r;
-            w = new_w;
-            if had_unexp {
-                new_present |= BIT_UNEXPANDED_OWN;
-                rule_unlinked = true;
-            }
-        }
-        if present & BIT_UNLESS != 0
-            && let Some((n, next_r)) = read_varint_at(rule_data, r, end)
-        {
-            if w != r {
-                rule_data.copy_within(r..next_r, w);
-            }
-            w = w.saturating_add(next_r.saturating_sub(r));
-            r = next_r;
-            for _ in 0..n {
-                let Some(&mask) = rule_data.get(r) else {
-                    break;
-                };
-                if let Some(dst) = rule_data.get_mut(w) {
-                    *dst = mask;
-                }
-                r = r.saturating_add(1);
-                w = w.saturating_add(1);
-                let after_conds = {
-                    let mut c = Cursor {
-                        bytes: rule_data.get(r..end).unwrap_or(&[]),
-                        pos: 0,
-                    };
-                    let ok = (mask & SUPP_DNSTYPE == 0 || c.skip_dnstype().is_some())
-                        && (mask & SUPP_DENYALLOW == 0 || c.skip_denyallow().is_some());
-                    if !ok {
-                        break;
-                    }
-                    r.saturating_add(c.pos)
-                };
-                if w != r {
-                    rule_data.copy_within(r..after_conds, w);
-                }
-                w = w.saturating_add(after_conds.saturating_sub(r));
-                r = after_conds;
-                if mask & SUPP_ENTITIES != 0 {
-                    let (new_r, new_w, had_unexp) =
-                        relink_entity_list_in_place(rule_data, r, end, w, entities, &mut used);
-                    r = new_r;
-                    w = new_w;
-                    if had_unexp {
-                        new_present |= BIT_UNEXPANDED_UNLESS;
-                        rule_unlinked = true;
-                    }
-                }
-            }
-        }
-        if r < end {
-            if w != r {
-                rule_data.copy_within(r..end, w);
-            }
-            w = w.saturating_add(end.saturating_sub(r));
-        }
-        if let Some(dst) = rule_data.get_mut(header_at..header_at.saturating_add(2)) {
-            dst.copy_from_slice(&flags.bits().to_le_bytes());
-        }
-        if let Some(dst) =
-            rule_data.get_mut(header_at.saturating_add(2)..header_at.saturating_add(HEADER_LEN))
-        {
-            dst.copy_from_slice(&new_present.to_le_bytes());
-        }
+        let (next_w, rule_unlinked) = relink_one_rule_in_place(rule_data, start, end, w, entities, &mut used);
+        w = next_w;
         if rule_unlinked {
             unlinked = unlinked.saturating_add(1);
         }
