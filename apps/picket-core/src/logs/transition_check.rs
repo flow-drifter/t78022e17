@@ -771,7 +771,9 @@ fn merge_leftover_sources(
 
 /// Resets persisted replay cursor and accumulated counters when out-of-order events fill in a
 /// previously missing `prev_object_id`/`target_object_id` or change `start_from_disk` semantics
-/// on an already-scanned window.
+/// on an already-scanned window. Not once the window's transition-only rows were set to go
+/// (`transition_dropped`, decision record 0043): a replay from the start would miss them, so the
+/// verdicts the window reached while final stand.
 fn reset_window_scan_in(tx: &Transaction<'_>, edge: &str, attempt_id: &str) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE activation_windows
@@ -790,7 +792,7 @@ fn reset_window_scan_in(tx: &Transaction<'_>, edge: &str, attempt_id: &str) -> r
              mixed_state = 0,
              mixed_state_revisions_json = '[]',
              transition_drop_json = NULL
-         WHERE edge_id = ?1 AND attempt_id = ?2",
+         WHERE edge_id = ?1 AND attempt_id = ?2 AND transition_dropped = 0",
         params![edge, attempt_id],
     )?;
     Ok(())
@@ -2299,7 +2301,7 @@ async fn check_window_records(
                     .collect();
                 if checked && window_is_final(&w) && !to_drop.is_empty() {
                     tx.execute(
-                        "UPDATE activation_windows SET transition_drop_json = ?3
+                        "UPDATE activation_windows SET transition_drop_json = ?3, transition_dropped = 1
                          WHERE edge_id = ?1 AND attempt_id = ?2",
                         params![
                             w.edge_id,
@@ -2441,11 +2443,12 @@ async fn check_window_records(
     Ok(())
 }
 
-/// True when no later event can reset `w`'s scan, so the transition-only rows it checked are
-/// never needed again: its start was seen and its previous and target revisions are known. An
-/// event that fills in a missing endpoint, or that changes the kind, resets the scan and replays
-/// every record from the start ([`reset_window_scan_in`]), so a window short of these keeps its
-/// rows until retention: a `start_from_disk` window too, which has no target.
+/// True when the transition-only rows `w` checked can go: its start was seen and its previous and
+/// target revisions are known, so no expected event resets its scan. An event that fills in a
+/// missing endpoint, or that changes the kind, resets the scan and replays every record from the
+/// start ([`reset_window_scan_in`]), so a window short of these keeps its rows until retention: a
+/// `start_from_disk` window too, which has no target. Once its rows are set to go, the window
+/// takes no reset at all (`transition_dropped`), so an unexpected one can't replay without them.
 fn window_is_final(w: &WindowRow) -> bool {
     w.start_seen
         && w.prev_object_id.is_some()

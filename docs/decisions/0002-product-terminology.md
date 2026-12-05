@@ -131,7 +131,8 @@ doesn't decide which checks run: after-answer lookups, re-checks, retries and th
 a lookup provider marks bad take the queries they need under every choice (decision record 0042,
 #21), and the check of a rule update takes every query served during it (decision record 0043,
 #32). Checks are processing, not logging. The field's help says so: "Checks always receive what
-they need, including every query during a rule update. Anything the log doesn't keep is dropped
+they need, including every query during a rule update (of those the log doesn't keep, up to
+100,000 per update; the check reports the rest as not kept). Anything the log doesn't keep is dropped
 once checked, at the latest with the query log retention, except the copies an alert keeps as
 evidence until the alert is deleted."
 

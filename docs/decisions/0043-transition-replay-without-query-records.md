@@ -52,7 +52,9 @@ it only for the check.
   previous and target revisions known (so never a `start_from_disk` window, which has no target).
   Short of that, a later event can fill in an endpoint or change the kind and reset the scan, which
   replays every record from the start, so the rows stay; a reset also cancels a deletion still
-  pending. The deletion is recorded in the transaction that marks the window
+  pending. Once a window's rows are set to go (`transition_dropped`), its scan is never reset:
+  an unexpected event that would (a late `start_from_disk` unstaged event naming it, say) leaves
+  the verdicts it reached while final standing, rather than replaying without the rows. The deletion is recorded in the transaction that marks the window
   checked (`activation_windows.transition_drop_json`, the cursor's `+t` entries), done on the log
   writer, and cleared once every partition is done; a failure or a restart leaves it for the next
   turn, windows picked at random so ones whose deletes keep failing can't hold back the others. It
@@ -69,12 +71,14 @@ it only for the check.
   `activation_query_bounds` before the window exists; an edge's batches are stored one at a time)
   and gives the writer the room left per attempt. The writer recognises a duplicate first, so a
   batch sent again takes no room. Past the room it keeps only the record's key, marked not kept.
-  The counts come from those keys: after each write the writer reads the partition's totals for
-  the attempt, kept and not kept, and the window keeps them per partition hour
-  (`transition_counts_json`, merged by the larger value, summed into `transition_only_count` and
-  `transition_only_not_kept`). Being totals, not increments, they count each record once even when
-  core.db fails after the partition commit and the edge sends the batch again. A partition
-  without the table records no keys: its records count as not kept, at least once. The alert
+  The counts come from those keys: the partition counts them per attempt in the transaction that
+  adds each new key (`transition_only_totals`), after each write the writer reads that row, and
+  the window keeps the totals per partition hour (`transition_counts_json`, merged by the larger
+  value, summed into `transition_only_count` and `transition_only_not_kept`). Being totals, not
+  increments, they count each record once even when core.db fails after the partition commit and
+  the edge sends the batch again. A partition from before log schema 7 (one made in the hour core
+  was upgraded) has no tables to record them: its records count as not kept, but per hour only as
+  many as the largest batch written there, so that hour can under-report. The alert
   details report `not_kept` apart from `checked`, `determined` and `indeterminate`, which count
   what was replayed, and the title says "N not kept"; core logs a warning for each write with
   records not kept.
@@ -82,7 +86,8 @@ it only for the check.
   gone from `activation_windows` (core.db schema 24), the alert details and the UI, with the "no
   allow-side coverage" wording.
 - **Help.** The field's help ends: "Checks always receive what they need, including every query
-  during a rule update. Anything the log doesn't keep is dropped once checked, at the latest with
+  during a rule update (of those the log doesn't keep, up to 100,000 per update; the check reports
+  the rest as not kept). Anything the log doesn't keep is dropped once checked, at the latest with
   the query log retention, except the copies an alert keeps as evidence until the alert is
   deleted." The alert kinds say the replay checks up to 100,000 of a window's queries the log
   doesn't keep, and counts the rest as not kept. The

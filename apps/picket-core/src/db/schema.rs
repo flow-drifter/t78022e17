@@ -781,6 +781,8 @@ CREATE UNIQUE INDEX edge_events_result ON edge_events(edge_id, result_id) WHERE 
 -- so a batch counted again after a failure changes nothing.
 -- transition_drop_json: the cursor (`<hour>+t` keys) of the transition-only rows a checked window
 -- still has to delete; NULL once deleted (retried after a failure or a restart).
+-- transition_dropped: 1 once a checked window set its transition-only rows to go; its scan is
+-- never reset after that, since a replay from the start would miss them.
 CREATE TABLE activation_windows (
     edge_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
@@ -819,6 +821,7 @@ CREATE TABLE activation_windows (
     transition_only_not_kept INTEGER NOT NULL DEFAULT 0,
     transition_counts_json TEXT NOT NULL DEFAULT '{}',
     transition_drop_json TEXT,
+    transition_dropped INTEGER NOT NULL DEFAULT 0,
     checked_at TEXT,
     PRIMARY KEY (edge_id, attempt_id)
 ) STRICT, WITHOUT ROWID;

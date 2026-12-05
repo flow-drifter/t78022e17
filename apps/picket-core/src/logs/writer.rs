@@ -118,7 +118,8 @@ pub struct StoreOutcome {
     /// has no table for them (made by an older release). By index into the job's rows.
     pub not_kept: Vec<usize>,
     /// Per attempt of the job's transition-only rows: how many of its records this partition
-    /// holds, kept and not kept (`transition_only_seen`), whatever this job added. The window's
+    /// holds, kept and not kept (`transition_only_totals`, kept with each new key), whatever this
+    /// job added. The window's
     /// counts are these per hour, so a batch sent again after core.db failed to count it still
     /// counts once (decision record 0043). A partition without the table: this job's rows.
     pub totals: std::collections::BTreeMap<String, (i64, i64)>,
@@ -484,7 +485,10 @@ fn insert_transition_row(
     room: &mut HashMap<String, i64>,
 ) -> rusqlite::Result<RowOutcome> {
     use super::partition::TRANSITION_ONLY;
-    if !o.part.has_table(TRANSITION_ONLY) || !o.part.has_table("transition_only_seen") {
+    if !o.part.has_table(TRANSITION_ONLY)
+        || !o.part.has_table("transition_only_seen")
+        || !o.part.has_table("transition_only_totals")
+    {
         return Ok(RowOutcome::NotKept);
     }
     let Some(attempt_id) = row.attempt_id.as_deref() else {
@@ -511,6 +515,16 @@ fn insert_transition_row(
     {
         return Ok(RowOutcome::Duplicate { traced: false });
     }
+    o.part
+        .conn
+        .prepare_cached(
+            "INSERT INTO transition_only_totals (edge_id, attempt_id, kept, not_kept)
+             VALUES (?1, ?2, ?3, 1 - ?3)
+             ON CONFLICT (edge_id, attempt_id) DO UPDATE SET
+                 kept = kept + excluded.kept,
+                 not_kept = not_kept + excluded.not_kept",
+        )?
+        .execute(rusqlite::params![row.edge_id, attempt_id, i64::from(has_room)])?;
     match room.get_mut(attempt_id) {
         Some(n) if *n > 0 => *n -= 1,
         _ => return Ok(RowOutcome::NotKept),
@@ -722,7 +736,7 @@ fn transition_totals(
     if attempts.is_empty() {
         return Ok(totals);
     }
-    if !part.has_table("transition_only_seen") {
+    if !part.has_table("transition_only_totals") {
         // Nothing records them here: what this job brought, not kept.
         for &i in &out.not_kept {
             if let Some(aid) = rows.get(i).and_then(|r| r.attempt_id.clone()) {
@@ -732,11 +746,13 @@ fn transition_totals(
         return Ok(totals);
     }
     let mut st = part.conn.prepare_cached(
-        "SELECT coalesce(sum(kept), 0), count(*) - coalesce(sum(kept), 0)
-         FROM transition_only_seen WHERE edge_id = ?1 AND attempt_id = ?2",
+        "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
     )?;
     for (edge, aid) in attempts {
-        let n = st.query_row(rusqlite::params![edge, aid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let n = st
+            .query_row(rusqlite::params![edge, aid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or((0, 0));
         totals.insert(aid.to_string(), n);
     }
     Ok(totals)

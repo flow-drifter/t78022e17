@@ -1694,6 +1694,43 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
     assert_eq!(w["false_allows"], 1, "{w}");
 }
 
+/// #32: once a final window's transition-only rows are set to go, its scan is never reset, so an
+/// unexpected event that would reset it (a `start_from_disk` unstaged event naming it) can't
+/// replay it without them and undo the alert it raised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_whose_records_went_keeps_its_verdicts() {
+    let s = Setup::new(None).await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let t0 = in_one_hour();
+    let aid = "9999999999999999";
+    let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
+    let [start, end] = window_events("boot-1", 90, 92, t0, aid, &obj_o, &obj_t);
+    s.post(vec![
+        start,
+        t_only(&s, "boot-1", 91, ms(4), "p-none", "ads.example", "allow", Value::Null, aid),
+        end,
+    ])
+    .await;
+    s.drain().await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["false_allows"], 1, "{w}");
+    assert_eq!(part_rows(&s, t0, "transition_only", aid), 0, "dropped");
+
+    s.post(vec![ev(
+        "boot-1",
+        93,
+        ms(60),
+        "activation_unstaged",
+        json!({"reason": "start_from_disk", "attempt_id": aid, "previous_object": obj_o, "leftover_objects": [], "seq_start": 90}),
+    )])
+    .await;
+    s.drain().await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["checked_count"], 1, "not replayed from the start: {w}");
+    assert_eq!(w["false_allows"], 1, "{w}");
+    assert_eq!(alerts_of_kind(&s, "transition_false_allow").await.len(), 1);
+}
+
 /// 12. When a client's profile assignment changes between `O` and `T`, each endpoint replays the
 /// query under the profile `O` or `T` actually selects for that client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
