@@ -13,7 +13,7 @@ import { QUERY_LOG, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { ConfigRollout } from "@/features/rollout/rollout";
-import { isValidator, reachOf, reachWords } from "./model";
+import { reachOf, reachWords } from "./model";
 
 /** The key a change to the profile list as a whole (a deleted profile) is followed under. */
 export const PROFILES_FOLLOW = "profiles:list";
@@ -62,15 +62,12 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
       header: "Blocks with",
       priority: "detail",
       from: "md",
-      cell: (p) =>
-        isValidator(p) ? (
-          <span className="text-muted-foreground">Nothing, by design</span>
-        ) : (
-          <BundleIds
-            ids={p.block ?? []}
-            none={(p.lookup_providers ?? []).some((a) => a.timing === "before_answer") ? <span className="text-muted-foreground">No bundle; a lookup before answering</span> : <StatusText tone="attention">Nothing</StatusText>}
-          />
-        ),
+      cell: (p) => (
+        <BundleIds
+          ids={p.block ?? []}
+          none={(p.lookup_providers ?? []).some((a) => a.timing === "before_answer") ? <span className="text-muted-foreground">No bundle; a lookup before answering</span> : <StatusText tone="attention">Nothing</StatusText>}
+        />
+      ),
     },
     {
       id: "trial",

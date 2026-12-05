@@ -303,6 +303,7 @@ fn client(http: Arc<MockHttp>, settings: LookupSettings) -> LookupClient {
             generation: "3f9a0c17d2e84b65".into(),
             settings,
             trust_store: None,
+            mozilla_roots: false,
         },
         &secrets,
         ClientOptions::new(Role::Edge, Arc::new(Registry::builtin()), factory),

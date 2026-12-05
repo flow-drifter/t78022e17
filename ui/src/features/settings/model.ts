@@ -131,8 +131,7 @@ export const SETTINGS: SettingDef[] = [
   { key: "alerts.evidence_total_mib", tab: "alerts", label: "Evidence storage limit", help: "The most disk space all alert evidence may use. When it is full, new alerts keep no evidence, and an alert says so.", control: { kind: "int", unit: "MiB", min: 1, max: 65_536 } },
   // Audits
   { key: "dnssec.audit.enabled", tab: "dnssec", label: "DNSSEC audit", help: "Core checks the DNSSEC signatures of answers devices already received, and alerts when one fails. It never delays or changes an answer.", control: { kind: "custom" } },
-  { key: "dnssec.listener", tab: "dnssec", label: "Listener used for audit lookups", help: "The DoH listener of an edge that core sends its own audit lookups through.", control: { kind: "custom" } },
-  { key: "dnssec.source_ips", tab: "dnssec", label: "Addresses core's lookups come from", help: "The addresses edges see core's audit lookups arrive from. Set this when there is address translation between core and the edges; otherwise the audit fails without saying why until its alert opens.", control: { kind: "custom" } },
+  { key: "dnssec.group", tab: "dnssec", label: "Upstream group that answers the audit", help: "Core asks this group's upstreams itself for the keys that sign each audited answer, over DNS over TLS or DNS over HTTPS. No edge is involved.", control: { kind: "custom" } },
   { key: "dnssec.dedupe_window", tab: "dnssec", label: "Audit the same answer again after", help: "An answer already audited is not audited again within this time.", control: WINDOW },
   { key: "dnssec.max_per_minute", tab: "dnssec", label: "Audit lookup limit", help: "The most lookups per minute the audit may make. Answers beyond it wait in the queue.", control: RATE },
   { key: "crosscheck", tab: "dnssec", label: "Cross-check", help: "DNSSEC cannot prove answers in unsigned zones. With the cross-check on, core asks an independent resolver about answers that look like an upstream blocking or redirecting a name, and alerts when the two disagree.", control: { kind: "custom" } },
@@ -227,8 +226,7 @@ export function valueWords(key: string, value: unknown): string | undefined {
 export function defaultWords(key: string): string | undefined {
   if (!SETTING[key]) return undefined;
   if (key === "web.tls") return "a certificate from the LAN CA";
-  if (key === "dnssec.listener") return "the first DoH listener of a connected edge";
-  if (key === "dnssec.source_ips") return "core's own addresses";
+  if (key === "dnssec.group") return "the Cloudflare group";
   if (key === "resolver") return "the host's resolver";
   return valueWords(key, defaultOf(key));
 }
@@ -304,9 +302,6 @@ function isUnicast(text: string): boolean {
   return !/^[0:]+$/.test(t) && !/^ff[0-9a-f]{2}:/.test(t);
 }
 
-/** Core's most entries in a list of ranges (settings.rs `check_cidrs`) and of addresses (config/validate.rs `MAX_LIST`). */
-const MAX_RANGES = 1024;
-
 /** A UniFi OS version as core reads it: numbers joined by dots, a leading `v` allowed (settings.rs `parse_firmware_version`). */
 export function firmwareVersion(text: string): number[] | null {
   const t = text.trim().replace(/^v+/, "");
@@ -347,12 +342,8 @@ export function validate(v: Values): Record<string, string> {
   }
   const [idle, life] = [parseDuration(v["web.session_idle"] as string), parseDuration(v["web.session_lifetime"] as string)];
   if (idle !== null && life !== null && life < idle && !bad["web.session_lifetime"]) bad["web.session_lifetime"] = "The longest sign-in cannot be shorter than the inactivity time.";
-  const src = v["dnssec.source_ips"];
-  if (Array.isArray(src)) {
-    if (src.length === 0) bad["dnssec.source_ips"] = "Enter at least one address, or choose core's own addresses.";
-    else if (src.some((r) => !isAddressOrRange(String(r)))) bad["dnssec.source_ips"] = "Every entry must be an IP address or a range.";
-    else if (src.length > MAX_RANGES) bad["dnssec.source_ips"] = `At most ${MAX_RANGES.toLocaleString("en-US")} entries.`;
-  }
+  // settings.rs `validate`: the audit names its group.
+  if (typeof v["dnssec.group"] === "string" && v["dnssec.group"].trim() === "") bad["dnssec.group"] = "Choose the upstream group that answers the audit.";
   const cc = v.crosscheck as Crosscheck | undefined;
   if (cc) {
     const problems: string[] = [];

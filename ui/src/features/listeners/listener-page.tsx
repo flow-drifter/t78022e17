@@ -381,7 +381,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
   useReadAgainWhenSilent(v.edges.map((e) => statuses.statuses.get(e)));
   // Names the configuration already uses: offered while typing, and not a report from any edge.
   const known = [...new Set([...others.flatMap((l) => l.interfaces ?? []), ...edges.flatMap((e) => (e.firewall?.interfaces ?? []).map((i) => i.name ?? ""))].filter(Boolean))];
-  const users = consumersFrom([listeners, edgeList, settings], () => (saved ? listenerUsers(saved, others, edges, settings.data?.settings) : []));
+  const users = consumersFrom([listeners, edgeList], () => (saved ? listenerUsers(saved, others, edges) : []));
   const assigned = edges.filter((e) => (saved?.edges ?? []).includes(e.id ?? "")).map((e) => e.name || e.id);
   const del = useDelete({
     what: "listener",
@@ -656,10 +656,9 @@ export function ListenerPage() {
   const listener = useEntity("listeners", listenerId);
   const listeners = useEntities("listeners");
   const edges = useEdges();
-  const settings = useSettings();
   const l = listener.data;
   const on = useListenerOnEdges(l, listenerFollowKey(listenerId));
-  const users = consumersFrom([listener, listeners, edges, settings], () => (l ? listenerUsers(l, listeners.data ?? [], edges.data ?? [], settings.data?.settings) : []));
+  const users = consumersFrom([listener, listeners, edges], () => (l ? listenerUsers(l, listeners.data ?? [], edges.data ?? []) : []));
   return (
     <div className="space-y-4">
       <PageHeader

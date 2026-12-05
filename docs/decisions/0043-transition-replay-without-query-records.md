@@ -117,7 +117,6 @@ What the operator is told, in the choices' help (decision record 0002):
   rows until the alert is deleted. There is still no standing evidence rule.
 - **Traffic.** One more query record per query the log doesn't keep (with its answer, beside any
   `check` record), only while an attempt's snapshot serves: during an update under `none`, about
-  what `all` sends. The `dnssec-validator` profile's own lookups are among them while an attempt
-  runs, and are replayed like any other.
+  what `all` sends.
 
 Not done: a series counting transition-only records, as `log_checks` counts `check` records.

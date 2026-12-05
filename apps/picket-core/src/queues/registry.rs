@@ -154,7 +154,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
     let group = if lookup { "provider_id" } else { "''" };
     let stamped = if lookup { "1" } else { "stamped" };
     let offline = if table == "dnssec_queue" {
-        "waiting_edge"
+        "waiting_upstream"
     } else {
         "0"
     };

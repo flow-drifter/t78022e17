@@ -505,19 +505,31 @@ mod proxy_secret {
 }
 
 /// A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
-/// the only roots for whatever names it (an upstream, a feed provider's downloads, a lookup
-/// provider's HTTPS requests). Trust anchors only: never a key or other secret.
+/// roots for whatever names it (an upstream, a feed provider's downloads, a lookup provider's
+/// HTTPS requests, an HTTPS proxy's own certificate), beside Mozilla's roots unless
+/// `mozilla_roots` is off (#73). Trust anchors only: never a key or other secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrustStoreDef {
     pub id: String,
     pub name: String,
-    /// `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,
-    /// at most 64 KiB. The CA flag isn't required.
+    /// `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): up to 256
+    /// certificates, at most 64 KiB; at least one unless `mozilla_roots` is on. The CA flag isn't
+    /// required.
+    #[serde(default)]
     pub pem: String,
+    /// Mozilla's roots are trusted too (on by default): what names the store trusts Mozilla's
+    /// roots plus its certificates. Off: its certificates only. It applies to every consumer of
+    /// the store; one that needs the other policy names a second store.
+    #[serde(default = "mozilla_roots_default")]
+    pub mozilla_roots: bool,
     /// Each certificate as parsed: subject, issuer, validity (read-only; ignored on save).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<super::trust::CertificateSummary>,
+}
+
+fn mozilla_roots_default() -> bool {
+    true
 }
 
 /// One resolver endpoint (#11), with live defaults (#12, `config::net_live`): it may name an

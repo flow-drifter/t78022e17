@@ -33,7 +33,7 @@ import {
   type ProfileValues,
 } from "./model";
 
-const ctx = { creating: false, existingIds: [], validator: false };
+const ctx = { creating: false, existingIds: [] };
 const base = (over: Partial<ProfileDef> = {}): ProfileValues => valuesOf({ id: "kids", name: "Kids", ...over });
 
 describe("a profile's values", () => {
@@ -71,21 +71,11 @@ describe("where a setting's value comes from", () => {
     // The upstream group "cloudflare" is a reference to a system object, not a setting's default.
     for (const f of ["name", "id", "upstream_group", "block", "allow", "trial_bundles", "lookup_providers", "forward_zones"]) expect(provenanceOf(f, base())).toBeUndefined();
   });
-
-  it("says what Picket holds fixed on the DNSSEC validator, over any derived provenance", () => {
-    const validator = { id: "dnssec-validator", system: true };
-    const v = valuesOf({ ...validator, query_log: "none", firewall: { add_entries: false }, admitted_sources: [] });
-    // These differ from the defaults; shown as Set here they would offer a Reset core refuses.
-    for (const f of ["query_log", "firewall.add_entries", "admitted_sources"]) expect(provenanceOf(f, v, validator)?.source).toBe("managed");
-    expect(provenanceOf("ttl.max", v, validator)).toEqual({ source: "default" });
-    // Another system profile is not the validator.
-    expect(provenanceOf("query_log", v, { id: "other", system: true })?.source).toBe("override");
-  });
 });
 
 describe("the form's own checks", () => {
   it("checks a new profile's id as core does", () => {
-    const check = (id: string) => validateProfile({ ...base(), id }, { creating: true, existingIds: ["default"], validator: false }).id;
+    const check = (id: string) => validateProfile({ ...base(), id }, { creating: true, existingIds: ["default"] }).id;
     expect(check("")).toMatch(/Give the profile an id/);
     expect(check("Kids")).toMatch(/DNS label/);
     expect(check("kids-all")).toMatch(/not ending in -all/);
@@ -115,18 +105,6 @@ describe("the form's own checks", () => {
     expect(validateProfile(base({ ttl: { min: 600, max: 300 } }), ctx)["ttl.max"]).toMatch(/cannot be shorter/);
   });
 
-  it("checks the lifetimes of the DNSSEC validator's profile too: its form shows them and core checks them", () => {
-    const validator = { ...ctx, validator: true };
-    const v = base();
-    expect(validateProfile(v, validator)).toEqual({});
-    expect(validateProfile({ ...v, ttl: { min: null, max: 300 } }, validator)["ttl.min"]).toMatch(/0 to 604,800/);
-    expect(validateProfile({ ...v, ttl: { min: 0, max: null } }, validator)["ttl.max"]).toMatch(/0 to 604,800/);
-    expect(validateProfile({ ...v, ttl: { min: 0, max: 700_000 } }, validator)["ttl.max"]).toMatch(/0 to 604,800/);
-    expect(validateProfile({ ...v, ttl: { min: 600, max: 300 } }, validator)["ttl.max"]).toMatch(/cannot be shorter/);
-    // What its form does not show is not a problem to report there: a save sends a sound value.
-    expect(validateProfile({ ...v, block_response: { ...v.block_response, ttl: null }, temporary_allows: { ...v.temporary_allows, self_service: true, max_active: null } }, validator)).toEqual({});
-  });
-
   it("checks every limit of a field the form shows, an empty one included", () => {
     const shown = base({ lookup_providers: [{ provider: "q9", timing: "before_answer" }], temporary_allows: { self_service: true }, firewall: { add_entries: true } });
     const empty: ProfileValues = {
@@ -145,19 +123,16 @@ describe("the form's own checks", () => {
 
   it("says why the form shows no control for a field, by the choice that would show it", () => {
     const v = base();
-    expect(hiddenWhy("before_answer_budget_ms", v, false)).toBe("not shown while no lookup provider is asked before answering");
-    expect(hiddenWhy("before_answer_budget_ms", base({ lookup_providers: [{ provider: "q9", timing: "before_answer" }] }), false)).toBeNull();
-    expect(hiddenWhy("block_response.ipv4", v, false)).toBe("not shown while Blocked reply is not Custom address");
-    expect(hiddenWhy("temporary_allows.max_active", v, false)).toBe("not shown while Temporary allows is not Self-service");
-    expect(hiddenWhy("temporary_allows.max_active", base({ temporary_allows: { self_service: true } }), false)).toBeNull();
-    expect(hiddenWhy("firewall.grace_s", base({ firewall: { add_entries: false } }), false)).toBe("not shown while Open the firewall for answers is off");
-    expect(hiddenWhy("firewall.grace_s", v, false)).toBeNull();
-    expect(hiddenWhy("firewall.confirm_before_answer", base({ firewall: { add_entries: false } }), false)).toBe("not shown while Open the firewall for answers is off");
-    expect(hiddenWhy("firewall.confirm_before_answer", v, false)).toBeNull();
-    expect(hiddenWhy("ttl.min", v, false)).toBeNull();
-    // The validator's profile shows a fixed few.
-    expect(hiddenWhy("ttl.min", v, true)).toBeNull();
-    expect(hiddenWhy("block_response.ttl", v, true)).toBe("not shown for the DNSSEC validator profile, which blocks nothing");
+    expect(hiddenWhy("before_answer_budget_ms", v)).toBe("not shown while no lookup provider is asked before answering");
+    expect(hiddenWhy("before_answer_budget_ms", base({ lookup_providers: [{ provider: "q9", timing: "before_answer" }] }))).toBeNull();
+    expect(hiddenWhy("block_response.ipv4", v)).toBe("not shown while Blocked reply is not Custom address");
+    expect(hiddenWhy("temporary_allows.max_active", v)).toBe("not shown while Temporary allows is not Self-service");
+    expect(hiddenWhy("temporary_allows.max_active", base({ temporary_allows: { self_service: true } }))).toBeNull();
+    expect(hiddenWhy("firewall.grace_s", base({ firewall: { add_entries: false } }))).toBe("not shown while Open the firewall for answers is off");
+    expect(hiddenWhy("firewall.grace_s", v)).toBeNull();
+    expect(hiddenWhy("firewall.confirm_before_answer", base({ firewall: { add_entries: false } }))).toBe("not shown while Open the firewall for answers is off");
+    expect(hiddenWhy("firewall.confirm_before_answer", v)).toBeNull();
+    expect(hiddenWhy("ttl.min", v)).toBeNull();
   });
 });
 
@@ -210,11 +185,11 @@ describe("confirming the firewall before answering", () => {
 
   it("warns, as core does, when the grace is shorter than the longest answer lifetime", () => {
     const on = valuesOf({ id: "p", name: "P", ttl: { min: 0, max: 300 }, firewall: { confirm_before_answer: true, grace_s: 299 } });
-    expect(profileWarnings(on, false).firewall).toMatch(/A grace of 300 seconds or more avoids the wait/);
-    expect(profileWarnings({ ...on, firewall: { ...on.firewall, grace_s: 300 } }, false).firewall).toBeUndefined();
+    expect(profileWarnings(on).firewall).toMatch(/A grace of 300 seconds or more avoids the wait/);
+    expect(profileWarnings({ ...on, firewall: { ...on.firewall, grace_s: 300 } }).firewall).toBeUndefined();
     // Not asked for, or nothing to confirm: no warning whatever the grace.
-    expect(profileWarnings({ ...on, firewall: { ...on.firewall, confirm_before_answer: false } }, false).firewall).toBeUndefined();
-    expect(profileWarnings({ ...on, firewall: { ...on.firewall, add_entries: false } }, false).firewall).toBeUndefined();
+    expect(profileWarnings({ ...on, firewall: { ...on.firewall, confirm_before_answer: false } }).firewall).toBeUndefined();
+    expect(profileWarnings({ ...on, firewall: { ...on.firewall, add_entries: false } }).firewall).toBeUndefined();
   });
 });
 

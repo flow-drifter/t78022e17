@@ -48,7 +48,7 @@ export function resolverGroupOf(settings: Settings | undefined): string | null {
   return r && typeof r === "object" ? r.group : null;
 }
 
-/** What else names an upstream group (#11): core's resolver, the cross-check and `dns` lookup providers. Read with the profiles and forward zones. */
+/** What else names an upstream group (#11, #72): core's resolver, the cross-check, the DNSSEC audit and `dns` lookup providers. Read with the profiles and forward zones. */
 export interface GroupNamers {
   settings?: Settings;
   lookupProviders?: LookupProviderDef[];
@@ -56,11 +56,13 @@ export interface GroupNamers {
 
 /**
  * What names an upstream group: the profiles that resolve through it, the forward zones that send
- * their names to it, core's own resolver, the cross-check, and the `dns` lookup providers whose
- * verdict queries go to its members. Core refuses to delete a group any of these names.
+ * their names to it, core's own resolver, the cross-check, the DNSSEC audit, and the `dns` lookup
+ * providers whose verdict queries go to its members. Core refuses to delete a group any of these
+ * names.
  */
 export function groupUsers(id: string, profiles: ProfileDef[], zones: ForwardZoneDef[], more: GroupNamers = {}): Consumer[] {
   const cc = more.settings?.crosscheck;
+  const audit = more.settings?.dnssec;
   return [
     ...profiles
       .filter((p) => p.upstream_group === id)
@@ -70,21 +72,24 @@ export function groupUsers(id: string, profiles: ProfileDef[], zones: ForwardZon
       .map((z) => ({ kind: "Forward zone", label: z.zone || z.id || "", to: "/forward-zones/$zoneId" as const, params: { zoneId: z.id ?? "" }, effect: "sends its names to it" })),
     ...(resolverGroupOf(more.settings) === id ? [{ kind: "Setting", label: "Core's resolver", to: "/settings" as const, search: { tab: "feeds" }, effect: "looks up the servers of feeds and lookup providers through it" }] : []),
     ...(cc?.group === id ? [{ kind: "Setting", label: "Cross-check", to: "/settings" as const, search: { tab: "dnssec" }, effect: cc.enabled ? "asks it for a second opinion on answers" : "names it (the cross-check is off)" }] : []),
+    ...(audit && audit.group === id
+      ? [{ kind: "Setting", label: "DNSSEC audit", to: "/settings" as const, search: { tab: "dnssec" }, effect: audit.audit?.enabled === false ? "names it (the audit is off)" : "asks it for the keys that sign audited answers" }]
+      : []),
     ...(more.lookupProviders ?? [])
       .filter((p) => lookupGroupOf(p) === id)
       .map((p) => ({ kind: "Lookup provider", label: p.name || p.id || "", to: "/lookup-providers/$providerId" as const, params: { providerId: p.id ?? "" }, effect: "sends its verdict queries to it" })),
   ];
 }
 
-/** The most members a group core's resolver, the cross-check or a `dns` lookup provider takes: each is tried in turn before a name fails (decision record 0220). */
+/** The most members a group core's resolver, the cross-check, the DNSSEC audit or a `dns` lookup provider takes: each is tried in turn before a name fails (decision record 0220). */
 export const MAX_ASKED_MEMBERS = 8;
 
 /** How many members a group has, in words. */
 const members = (n: number) => `${n} ${n === 1 ? "upstream" : "upstreams"}`;
 
 /**
- * Why core's resolver or the cross-check cannot use a group, or null: they take 1 to 8
- * members, all DNS over TLS or DNS over HTTPS (config/validate.rs `core_group_rules`).
+ * Why core's resolver, the cross-check or the DNSSEC audit cannot use a group, or null: they take
+ * 1 to 8 members, all DNS over TLS or DNS over HTTPS (config/validate.rs `core_group_rules`).
  */
 export function encryptedGroupProblem(ids: string[], upstreams: UpstreamDef[]): string | null {
   if (ids.length === 0) return "it has no upstreams";
@@ -195,15 +200,11 @@ export function zoneUsers(id: string, profiles: ProfileDef[]): Consumer[] {
 }
 
 /**
- * What depends on a listener existing: the DNSSEC audit when it is told to fetch through this
- * listener, and each UniFi edge whose port-53 redirect needs a plain-DNS listener on the edge
- * that accepts the redirected networks, when this is the only one that does.
+ * What depends on a listener existing: each UniFi edge whose port-53 redirect needs a plain-DNS
+ * listener on the edge that accepts the redirected networks, when this is the only one that does.
  */
-export function listenerUsers(l: ListenerDef, listeners: ListenerDef[], edges: EdgeView[], settings: Settings | undefined): Consumer[] {
+export function listenerUsers(l: ListenerDef, listeners: ListenerDef[], edges: EdgeView[]): Consumer[] {
   const out: Consumer[] = [];
-  if (settings?.dnssec?.listener && settings.dnssec.listener === l.id) {
-    out.push({ kind: "Setting", label: "DNSSEC audit", to: "/settings" as const, effect: "fetches signature chains through this listener" });
-  }
   for (const e of edges) {
     const nets = e.unifi?.redirect?.interfaces ?? [];
     if (nets.length === 0) continue;

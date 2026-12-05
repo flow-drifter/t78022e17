@@ -5,7 +5,7 @@
 //! default. The UI API reads the whole nested [`Settings`] and writes a partial nested object;
 //! `null` at a setting key resets it to its default.
 //!
-//! Cross-entity rules (`default_profile`, `dnssec.listener`, `web.names` under `lanca.zones`,
+//! Cross-entity rules (`default_profile`, `dnssec.group`, `web.names` under `lanca.zones`,
 //! the cross-check resolver's independence from the upstreams) are checked with the whole model
 //! in `config::validate`.
 
@@ -64,8 +64,7 @@ pub const KEYS: &[&str] = &[
     "feeds.max_per_provider",
     "lookups.verdict_delta_s",
     "dnssec.audit.enabled",
-    "dnssec.listener",
-    "dnssec.source_ips",
+    "dnssec.group",
     "dnssec.dedupe_window",
     "dnssec.max_per_minute",
     "crosscheck",
@@ -364,11 +363,11 @@ impl Default for LookupsSettings {
 #[serde(default)]
 pub struct DnssecSettings {
     pub audit: DnssecAudit,
-    /// The edge DoH listener chains are fetched through; null = the first DoH listener on a
-    /// connected edge.
-    pub listener: Option<String>,
-    /// The addresses edges see core's traffic come from; null = core's own addresses (README §3).
-    pub source_ips: Option<Vec<String>>,
+    /// The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH
+    /// members, asked in the group's order (#72). It sees every audited name unfiltered. By
+    /// default the system `cloudflare` group.
+    #[schemars(extend("x-picket-ref" = "upstream_group"))]
+    pub group: String,
     pub dedupe_window: DurationStr,
     /// Network requests per minute (chain lookups and fallback queries).
     pub max_per_minute: u32,
@@ -390,8 +389,7 @@ impl Default for DnssecSettings {
     fn default() -> Self {
         Self {
             audit: DnssecAudit::default(),
-            listener: None,
-            source_ips: None,
+            group: crate::config::system::CLOUDFLARE_GROUP.into(),
             dedupe_window: DurationStr::hours(24),
             max_per_minute: 120,
         }
@@ -544,7 +542,8 @@ pub fn release_keys() -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 // Storage
 
-/// Keys an earlier build had and this one replaced (decision record 0220): a restore refuses a
+/// Keys an earlier build had and this one replaced (decision record 0220; `dnssec.listener` and
+/// `dnssec.source_ips` went with the edge listener path, #72): a restore refuses a
 /// document that holds one, since skipping it would restore its replacement's default (the web
 /// port open to everyone for `web.allow_cidrs`). Other unknown keys (a newer release's) are
 /// skipped as before.
@@ -554,6 +553,8 @@ pub const RETIRED: &[&str] = &[
     "metrics.allow_cidrs",
     "crosscheck.block_page_ips",
     "crosscheck.resolver",
+    "dnssec.listener",
+    "dnssec.source_ips",
 ];
 
 /// Settings whose default is more open than what an admin may have set: who may reach the web
@@ -920,14 +921,8 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     if !(10..=86_400).contains(&s.lookups.verdict_delta_s) {
         err("lookups.verdict_delta_s", "must be between 10 and 86400".into());
     }
-    if let Some(ips) = &s.dnssec.source_ips {
-        check_cidrs("dnssec.source_ips", ips, &mut err);
-        if ips.is_empty() {
-            err(
-                "dnssec.source_ips",
-                "set at least one address, or null for core's own".into(),
-            );
-        }
+    if s.dnssec.group.trim().is_empty() {
+        err("dnssec.group", "name the upstream group".into());
     }
     check_window("dnssec.dedupe_window", s.dnssec.dedupe_window, &mut err);
     if !(1..=100_000).contains(&s.dnssec.max_per_minute) {
@@ -993,17 +988,6 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     }
     // A target left out keeps its compiled-in minimum (`EdgesSettings::effective_min_firmware`).
     out
-}
-
-fn check_cidrs(key: &str, list: &[String], err: &mut impl FnMut(&str, String)) {
-    if list.len() > 1024 {
-        err(key, "at most 1024 ranges".into());
-    }
-    for c in list {
-        if crate::net::parse_net(c).is_none() {
-            err(key, format!("{c:?} is not an address range"));
-        }
-    }
 }
 
 fn check_window(key: &str, d: DurationStr, err: &mut impl FnMut(&str, String)) {

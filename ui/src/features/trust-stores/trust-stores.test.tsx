@@ -1,7 +1,8 @@
-// Trust stores (#11, decision record 0220): the list under Network with each store's certificates,
-// first expiry and what uses it; a store's pages (a PEM form, then the certificates as core read
-// them); deletes refused while something uses the store; and the picker on an upstream, a feed
-// provider, a lookup provider and an HTTPS proxy, with a store made where it is needed.
+// Trust stores (#11, decision record 0220): the list under Network with what each store trusts
+// (Mozilla's roots and its certificates, or its certificates only, #73), first expiry and what uses
+// it; a store's pages (a PEM form, then the certificates as core read them); deletes refused while
+// something uses the store; and the picker on an upstream, a feed provider, a lookup provider and
+// an HTTPS proxy, with a store made where it is needed.
 import { afterEach, describe, expect, it } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -11,7 +12,7 @@ import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
 import { LOOKUP_LAYERS, intentOf } from "@/features/lists/inherit";
-import { earliest, expiryOf, pemProblem, trustStoreUsers } from "./certificates";
+import { earliest, effectiveRoots, expiryOf, pemProblem, trustStoreUsers } from "./certificates";
 
 afterEach(() => clearFollows());
 
@@ -25,7 +26,7 @@ const at = (days: number) => new Date(Date.now() + days * DAY).toISOString();
 const PEM = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ2E=\n-----END CERTIFICATE-----\n";
 const KEY = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg\n-----END PRIVATE KEY-----\n";
 const cert = (subject: string, days: number) => ({ subject, issuer: subject, not_before: at(-30), not_after: at(days), ca: true });
-const HOME = { id: "home-ca", name: "Home CA", pem: PEM + PEM, certificates: [cert("CN=Home CA 2027", 700), cert("CN=Home CA", 12)] };
+const HOME = { id: "home-ca", name: "Home CA", pem: PEM + PEM, mozilla_roots: false, certificates: [cert("CN=Home CA 2027", 700), cert("CN=Home CA", 12)] };
 const LAB = { id: "lab-ca", name: "Lab CA", pem: PEM, certificates: [cert("CN=Lab CA", 400)] };
 const LAN_DOT = { id: "lan-dot", name: "LAN DoT", protocol: "dot" as const, ip: "192.168.1.53", port: 853, tls_host: "dns.home.arpa", path: null, operator: "lan", trust_store: "home-ca" };
 
@@ -78,18 +79,24 @@ describe("trust store helpers", () => {
     expect(expiryOf(at(-1))).toBe("expired");
     expect(expiryOf(at(10))).toBe("soon");
     expect(expiryOf(at(90))).toBe("valid");
-    expect(pemProblem(PEM)).toBeNull();
-    expect(pemProblem(PEM + KEY)).toMatch(/never paste a key/);
-    expect(pemProblem("Subject: x\n" + PEM)).toMatch(/outside/);
-    expect(pemProblem("-----BEGIN CERTIFICATE-----\nAAAA\n")).toMatch(/not closed/);
-    expect(pemProblem("")).toMatch(/Paste one or more/);
+    expect(pemProblem(PEM, false)).toBeNull();
+    expect(pemProblem(PEM + KEY, true)).toMatch(/never paste a key/);
+    expect(pemProblem("Subject: x\n" + PEM, false)).toMatch(/outside/);
+    expect(pemProblem("-----BEGIN CERTIFICATE-----\nAAAA\n", false)).toMatch(/not closed/);
+    // #73: none is fine while the store trusts Mozilla's roots too.
+    expect(pemProblem("", false)).toMatch(/Paste one or more/);
+    expect(pemProblem("  \n", true)).toBeNull();
+    // #73: what a store trusts, in words; a store that doesn't say trusts Mozilla's roots too.
+    expect(effectiveRoots(HOME)).toBe("2 certificates only");
+    expect(effectiveRoots(LAB)).toBe("Mozilla's roots + 1 certificate");
+    expect(effectiveRoots({ mozilla_roots: true, certificates: [] })).toBe("Mozilla's roots");
     const users = trustStoreUsers("home-ca", [LAN_DOT], [{ id: "lists", name: "Lists", trust_store: "home-ca" }], [], [{ id: "relay", name: "Relay", address: "192.0.2.1:443", trust_store: "home-ca" }]);
     expect(users.map((u) => `${u.kind}:${u.label}`)).toEqual(["Upstream:LAN DoT", "Feed provider:Lists", "Proxy:Relay"]);
   });
 });
 
 describe("the Trust stores page", () => {
-  it("lists each store with its certificates, first expiry and what uses it, under Network", async () => {
+  it("lists each store with what it trusts, first expiry and what uses it, under Network", async () => {
     mockApi([
       ...stores([HOME, LAB]).routes,
       { method: "GET", path: "/upstreams", body: page([...fx["/upstreams"]!.items, LAN_DOT]) },
@@ -97,10 +104,11 @@ describe("the Trust stores page", () => {
     renderApp("/trust-stores");
     const table = await screen.findByRole("table", { name: "Trust stores" }, T);
     const home = within(table).getByRole("link", { name: "Home CA" }).closest("tr")!;
-    expect(within(home).getByText("2 certificates")).toBeVisible();
+    expect(within(home).getByText("2 certificates only")).toBeVisible();
     expect(within(home).getByText("Within 30 days")).toBeVisible();
     expect(within(home).getByRole("link", { name: "LAN DoT" })).toHaveAttribute("href", "/upstreams/lan-dot");
     const lab = within(table).getByRole("link", { name: "Lab CA" }).closest("tr")!;
+    expect(within(lab).getByText("Mozilla's roots + 1 certificate")).toBeVisible();
     expect(within(lab).getByText("Unused")).toBeVisible();
     const nav = screen.getByRole("navigation");
     expect(within(nav).getByRole("link", { name: /Trust stores/ })).toHaveAttribute("href", "/trust-stores");
@@ -124,11 +132,34 @@ describe("the Trust stores page", () => {
     await user.paste(PEM);
     await user.click(screen.getByRole("button", { name: "Create trust store" }));
     await waitFor(() => expect(s.list()).toHaveLength(1));
-    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ id: "pasted-ca", name: "Pasted CA", pem: PEM });
+    // #73: Mozilla's roots too, by default.
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ id: "pasted-ca", name: "Pasted CA", mozilla_roots: true, pem: PEM });
     const certs = await screen.findByRole("list", { name: "Certificates" }, T);
     // Its subject, and as the issuer of a self-signed certificate.
     expect(within(certs).getAllByText("CN=Pasted CA")).toHaveLength(2);
-    expect(screen.getByText(/1 certificate, as core read them/)).toBeVisible();
+    expect(screen.getByText(/1 certificate, as core read them when they were saved. It trusts Mozilla's roots \+ 1 certificate./)).toBeVisible();
+  });
+
+  it("makes a store of its certificates only, or of Mozilla's roots alone; an empty store needs Mozilla's roots (#73)", async () => {
+    const user = userEvent.setup();
+    const s = stores([]);
+    const { calls } = mockApi(s.routes);
+    renderApp("/new/trust-store");
+    await user.type(await screen.findByLabelText(/^Name/, undefined, T), "Only mine");
+    const mozilla = screen.getByRole("switch", { name: /Trust Mozilla's roots too/ });
+    expect(mozilla).toBeChecked();
+    expect(document.querySelector("[data-slot=effective-roots]")).toHaveTextContent("Trusts Mozilla's roots.");
+    await user.click(mozilla);
+    expect(document.querySelector("[data-slot=effective-roots]")).toHaveTextContent("Trusts nothing.");
+    await user.click(screen.getByRole("button", { name: "Create trust store" }));
+    expect(await screen.findAllByText(/or trust Mozilla's roots too/)).not.toHaveLength(0);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    await user.click(screen.getByLabelText(/^Certificates/));
+    await user.paste(PEM);
+    expect(document.querySelector("[data-slot=effective-roots]")).toHaveTextContent("Trusts 1 certificate only.");
+    await user.click(screen.getByRole("button", { name: "Create trust store" }));
+    await waitFor(() => expect(s.list()).toHaveLength(1));
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ id: "only-mine", name: "Only mine", mozilla_roots: false, pem: PEM });
   });
 
   it("says what uses a store and refuses to delete it until nothing does", async () => {
@@ -162,7 +193,7 @@ describe("the trust store picker", () => {
     await user.type(dialog.getByLabelText("Search trust stores"), "lab");
     expect(dialog.queryByRole("button", { name: /Public certificate authorities/ })).toBeNull();
     await user.click(dialog.getByRole("button", { name: /Lab CA/ }));
-    expect(screen.getByRole("button", { name: /^Trust store/ })).toHaveTextContent("Lab CA · 1 certificate");
+    expect(screen.getByRole("button", { name: /^Trust store/ })).toHaveTextContent("Lab CA · Mozilla's roots + 1 certificate");
     // A store made in place is the one chosen, and the upstream's form is not submitted by it.
     await user.click(screen.getByRole("button", { name: /^Trust store/ }));
     dialog = within(screen.getByRole("dialog"));

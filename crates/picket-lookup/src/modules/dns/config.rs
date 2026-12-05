@@ -118,6 +118,9 @@ pub struct RawServer {
     /// PEM text (`dot`, `doh`); none: the Mozilla roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
+    /// With `trust_store`: Mozilla's roots too (the store's `mozilla_roots`, #73).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mozilla_roots: bool,
     /// The DoH path, default `/dns-query`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -468,6 +471,7 @@ fn server(top: UpstreamProtocol, s: &RawServer) -> Result<Server, String> {
             ip: s.ip,
             port,
             tls_host,
+            mozilla_roots: s.mozilla_roots && trust_store.is_some(),
             trust_store,
             path,
         },

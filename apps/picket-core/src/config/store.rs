@@ -291,12 +291,13 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         }
     }
     if want(EntityKind::TrustStore) {
-        let mut st = conn.prepare("SELECT id, name, pem FROM trust_stores")?;
+        let mut st = conn.prepare("SELECT id, name, pem, mozilla_roots FROM trust_stores")?;
         let rows = st.query_map([], |r| {
             Ok(TrustStoreDef {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 pem: r.get(2)?,
+                mozilla_roots: r.get::<_, i64>(3)? != 0,
                 certificates: vec![],
             })
         })?;
@@ -668,9 +669,10 @@ pub fn write_proxy(tx: &Transaction<'_>, p: &ProxyDef) -> Result<()> {
 
 pub fn write_trust_store(tx: &Transaction<'_>, t: &TrustStoreDef) -> Result<()> {
     tx.execute(
-        "INSERT INTO trust_stores(id, name, pem) VALUES (?1, ?2, ?3)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, pem = excluded.pem",
-        params![t.id, t.name, t.pem],
+        "INSERT INTO trust_stores(id, name, pem, mozilla_roots) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, pem = excluded.pem,
+             mozilla_roots = excluded.mozilla_roots",
+        params![t.id, t.name, t.pem, i64::from(t.mozilla_roots)],
     )?;
     Ok(())
 }
@@ -1857,7 +1859,7 @@ fn persist(tx: &Transaction<'_>, before: &Model, after: &Model, kind: EntityKind
             if before
                 .trust_stores
                 .get(id)
-                .is_some_and(|old| old.pem != store.pem)
+                .is_some_and(|old| old.pem != store.pem || old.mozilla_roots != store.mozilla_roots)
             {
                 invalidate_trust_store_consumers(tx, after, id)?;
             }

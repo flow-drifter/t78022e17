@@ -68,13 +68,12 @@ planned, disruptive maintenance: nothing waits for edges or devices, and nothing
 the next change up (#160, `docs/decisions/0041-lan-ca-rotation-without-a-previous-root.md`).
 
 - The rotation commits the new root with the settings and replaces the old one: core keeps no
-  previous root and trusts the current one alone, for its own TLS to edge DoH listeners (the
-  DNSSEC validator).
+  previous root and trusts the current one alone. (Core's DNSSEC audit no longer reaches edge
+  listeners: it resolves through `dnssec.group` from core, #72, so a rotation doesn't touch it.)
 - Each edge replaces its managed listener certificates from the new root: an online edge within
   moments, an offline one when it reconnects, straight from the root current then, however many
-  rotations it missed. Until a listener has re-issued, core can't reach it (a TLS failure counts
-  as unreachable: validation items wait, they don't fail) and clients that trust only the new root
-  reject it.
+  rotations it missed. Until a listener has re-issued, clients that trust only the new root reject
+  it.
 - Each edge reports what each managed listener serves (`cert_roots` in `hello` and every
   heartbeat). Core keeps the last report in memory and shows each assigned managed listener as
   `current`, `other_root`, `none` or `offline` (`GET settings` `lanca.listeners`; `lanca_served`

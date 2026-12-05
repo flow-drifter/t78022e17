@@ -3886,13 +3886,11 @@
             "$ref": "#/components/schemas/Duration",
             "default": "1d"
           },
-          "listener": {
-            "default": null,
-            "description": "The edge DoH listener chains are fetched through; null = the first DoH listener on a\nconnected edge.",
-            "type": [
-              "string",
-              "null"
-            ]
+          "group": {
+            "default": "cloudflare",
+            "description": "The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH\nmembers, asked in the group's order (#72). It sees every audited name unfiltered. By\ndefault the system `cloudflare` group.",
+            "type": "string",
+            "x-picket-ref": "upstream_group"
           },
           "max_per_minute": {
             "default": 120,
@@ -3900,17 +3898,6 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
-          },
-          "source_ips": {
-            "default": null,
-            "description": "The addresses edges see core's traffic come from; null = core's own addresses (README §3).",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
           }
         },
         "type": "object"
@@ -9722,22 +9709,6 @@
         ],
         "type": "string"
       },
-      "Managed": {
-        "description": "A field Picket manages on a profile.",
-        "properties": {
-          "path": {
-            "type": "string"
-          },
-          "reason": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "path",
-          "reason"
-        ],
-        "type": "object"
-      },
       "ManualFileExport": {
         "description": "One manual feed's file.",
         "properties": {
@@ -13300,26 +13271,6 @@
         ],
         "type": "object"
       },
-      "ProfileManaged": {
-        "description": "`GET profiles/{id}/managed` (A-10).",
-        "properties": {
-          "managed": {
-            "description": "The fields Picket manages, each with why: render them read-only. Empty for an ordinary\nprofile.",
-            "items": {
-              "$ref": "#/components/schemas/Managed"
-            },
-            "type": "array"
-          },
-          "profile": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "profile",
-          "managed"
-        ],
-        "type": "object"
-      },
       "ProfileSelection": {
         "description": "How the edge chose the record's profile (A-4's `selected`).",
         "properties": {
@@ -16745,9 +16696,8 @@
                 "enabled": true
               },
               "dedupe_window": "1d",
-              "listener": null,
-              "max_per_minute": 120,
-              "source_ips": null
+              "group": "cloudflare",
+              "max_per_minute": 120
             }
           },
           "edge_api": {
@@ -16981,21 +16931,19 @@
                 ],
                 "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
               },
-              "listener": {
+              "group": {
                 "anyOf": [
                   {
-                    "default": null,
-                    "description": "The edge DoH listener chains are fetched through; null = the first DoH listener on a\nconnected edge.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
+                    "default": "cloudflare",
+                    "description": "The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH\nmembers, asked in the group's order (#72). It sees every audited name unfiltered. By\ndefault the system `cloudflare` group.",
+                    "type": "string",
+                    "x-picket-ref": "upstream_group"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "The edge DoH listener chains are fetched through; null = the first DoH listener on a\nconnected edge."
+                "description": "The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH\nmembers, asked in the group's order (#72). It sees every audited name unfiltered. By\ndefault the system `cloudflare` group."
               },
               "max_per_minute": {
                 "anyOf": [
@@ -17011,25 +16959,6 @@
                   }
                 ],
                 "description": "Network requests per minute (chain lookups and fallback queries)."
-              },
-              "source_ips": {
-                "anyOf": [
-                  {
-                    "default": null,
-                    "description": "The addresses edges see core's traffic come from; null = core's own addresses (README §3).",
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": [
-                      "array",
-                      "null"
-                    ]
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The addresses edges see core's traffic come from; null = core's own addresses (README §3)."
               }
             },
             "type": "object"
@@ -18802,7 +18731,7 @@
       },
       "TrustStoreDef": {
         "additionalProperties": false,
-        "description": "A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are\nthe only roots for whatever names it (an upstream, a feed provider's downloads, a lookup\nprovider's HTTPS requests). Trust anchors only: never a key or other secret.",
+        "description": "A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are\nroots for whatever names it (an upstream, a feed provider's downloads, a lookup provider's\nHTTPS requests, an HTTPS proxy's own certificate), beside Mozilla's roots unless\n`mozilla_roots` is off (#73). Trust anchors only: never a key or other secret.",
         "properties": {
           "certificates": {
             "description": "Each certificate as parsed: subject, issuer, validity (read-only; ignored on save).",
@@ -18814,18 +18743,23 @@
           "id": {
             "type": "string"
           },
+          "mozilla_roots": {
+            "default": true,
+            "description": "Mozilla's roots are trusted too (on by default): what names the store trusts Mozilla's\nroots plus its certificates. Off: its certificates only. It applies to every consumer of\nthe store; one that needs the other policy names a second store.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
           "pem": {
-            "description": "`-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,\nat most 64 KiB. The CA flag isn't required.",
+            "default": "",
+            "description": "`-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): up to 256\ncertificates, at most 64 KiB; at least one unless `mozilla_roots` is on. The CA flag isn't\nrequired.",
             "type": "string"
           }
         },
         "required": [
           "id",
-          "name",
-          "pem"
+          "name"
         ],
         "type": "object"
       },
@@ -29265,50 +29199,6 @@
           }
         },
         "summary": "Each lookup provider the profile attaches, with the scope core and the edge combine from the provider's and the attachment's",
-        "tags": [
-          "profiles"
-        ]
-      }
-    },
-    "/api/ui/v1/profiles/{id}/managed": {
-      "get": {
-        "operationId": "getProfileManaged",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProfileManaged"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "The profile's fields Picket manages, each with why (the DNSSEC validator's), so a form renders them read-only (A-10)",
         "tags": [
           "profiles"
         ]

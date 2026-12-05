@@ -249,9 +249,10 @@ impl LanCa {
         picket_api::ids::cert_fingerprint(&self.cert_der)
     }
 
-    /// The root core's own TLS clients of edge listeners trust (core.md §8): the current one
-    /// alone (#160). A listener still serving a certificate from an older root is unreachable to
-    /// core until its edge re-issues (`rotation::ListenerCertState::OtherRoot`).
+    /// The root a client of edge listeners trusts: the current one alone (#160). A listener still
+    /// serving a certificate from an older root is refused by such a client until its edge
+    /// re-issues (`rotation::ListenerCertState::OtherRoot`). Core itself no longer connects to
+    /// listeners: its DNSSEC audit resolves through `dnssec.group` (#72).
     pub fn trust_pem(&self) -> String {
         self.cert_pem.clone()
     }

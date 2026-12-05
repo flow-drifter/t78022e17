@@ -78,8 +78,9 @@ impl DohTransport {
         tls_host: Option<&str>,
         path: &str,
         trust_store: Option<&str>,
+        mozilla_roots: bool,
     ) -> Result<Self> {
-        Self::with_keep_alive(addr, tls_host, path, trust_store, KEEP_ALIVE)
+        Self::with_keep_alive(addr, tls_host, path, trust_store, mozilla_roots, KEEP_ALIVE)
     }
 
     fn with_keep_alive(
@@ -87,9 +88,10 @@ impl DohTransport {
         tls_host: Option<&str>,
         path: &str,
         trust_store: Option<&str>,
+        mozilla_roots: bool,
         keep_alive: KeepAlive,
     ) -> Result<Self> {
-        let config = super::tls::client_config(trust_store, &[b"h2"], true)?;
+        let config = super::tls::client_config(trust_store, mozilla_roots, &[b"h2"], true)?;
         let name = super::tls::server_name(tls_host, addr.ip())?;
         // core's client sends the same path (picket_api::edge_config::is_doh_path).
         if !picket_api::edge_config::is_doh_path(path) {
@@ -324,12 +326,18 @@ mod tests {
         assert_eq!(a(None, "192.0.2.1:853"), "192.0.2.1:853");
         assert_eq!(a(None, "[fd00::1]:443"), "[fd00::1]");
         assert_eq!(a(Some("fd00::53"), "[fd00::53]:8443"), "[fd00::53]:8443");
-        let t =
-            DohTransport::new("192.0.2.1:8443".parse().unwrap(), Some("dns.example"), "/q", None).unwrap();
+        let t = DohTransport::new(
+            "192.0.2.1:8443".parse().unwrap(),
+            Some("dns.example"),
+            "/q",
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(t.uri.to_string(), "https://dns.example:8443/q");
         for bad in ["/a/../q", "/q#x", "/q q", "q"] {
             assert!(
-                DohTransport::new("192.0.2.1:443".parse().unwrap(), None, bad, None).is_err(),
+                DohTransport::new("192.0.2.1:443".parse().unwrap(), None, bad, None, false).is_err(),
                 "{bad}"
             );
         }
@@ -426,7 +434,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timed_out_connection_is_replaced() {
         let (addr, pem, accepts) = server(|n| n > 0).await;
-        let t = DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem)).unwrap();
+        let t = DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap();
         let q = query();
         let first = t.query(&q, Duration::from_millis(500)).await;
         assert_eq!(first, Err(TxError::Timeout));
@@ -494,7 +502,7 @@ mod tests {
             interval: Duration::from_millis(300),
             timeout: Duration::from_millis(200),
         };
-        let t = DohTransport::with_keep_alive(via, Some(NAME), "/dns-query", Some(&pem), ka).unwrap();
+        let t = DohTransport::with_keep_alive(via, Some(NAME), "/dns-query", Some(&pem), false, ka).unwrap();
         let q = query();
         assert!(t.query(&q, Duration::from_secs(2)).await.is_ok());
         epoch.fetch_add(1, SeqCst);

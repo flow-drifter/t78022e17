@@ -9,8 +9,8 @@
 //!   next request, keeping the provider's breaker, pause and token bucket.
 //!
 //! - **HTTP** ([`CoreHttp`]): `reqwest` over rustls with the Mozilla roots, or the provider's
-//!   trust store alone (its own roots: one provider's store never vouches for another's
-//!   servers), HTTPS only, HTTP/2
+//!   trust store, alone or beside them as the store says (#73; one provider's store never vouches
+//!   for another's servers), HTTPS only, HTTP/2
 //!   where the server offers it, **no redirect followed** (a 3xx comes back as a response, so
 //!   credentials never cross a redirect, README §2 Secrets), host names resolved by core's
 //!   `resolver` (core.md §11). `timeout` bounds the whole exchange and the body is read up to
@@ -43,27 +43,16 @@ const MAX_DNS: usize = 65_535;
 /// DoH clients one provider keeps (one per server it names; README §2 Bounded).
 const MAX_DOH_CLIENTS: usize = 16;
 
-/// The roots a connection trusts: a trust store's certificates and nothing else (replace
-/// semantics, decision record 0220), or the Mozilla roots plus the test hook's extra roots.
-fn roots(extra: &[Vec<u8>], pem: Option<&str>) -> anyhow::Result<rustls::RootCertStore> {
-    let mut roots = rustls::RootCertStore::empty();
-    if let Some(pem) = pem {
-        use rustls_pki_types::pem::PemObject;
-        for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
-            roots
-                .add(c.map_err(|e| anyhow::anyhow!("trust_store: {e}"))?)
-                .map_err(|e| anyhow::anyhow!("trust_store: {e}"))?;
-        }
-        anyhow::ensure!(!roots.is_empty(), "trust_store holds no certificate");
-        return Ok(roots);
-    }
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for der in extra {
-        roots
-            .add(rustls_pki_types::CertificateDer::from(der.clone()))
-            .map_err(|e| anyhow::anyhow!("bad extra root: {e}"))?;
-    }
-    Ok(roots)
+/// The roots a DNS server's connection trusts: its trust store's certificates, alone or beside
+/// the Mozilla roots (and the test hook's extra roots) as the store says (#73), or the Mozilla
+/// roots and the extra roots without a store.
+fn roots(extra: &[Vec<u8>], s: &DnsServer) -> anyhow::Result<rustls::RootCertStore> {
+    crate::modules::download::client::store_roots(
+        s.trust_store.as_deref(),
+        s.mozilla_roots,
+        extra,
+        "trust_store",
+    )
 }
 
 fn tls_config(roots: rustls::RootCertStore, alpn: &[&[u8]]) -> anyhow::Result<rustls::ClientConfig> {
@@ -178,6 +167,7 @@ fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
         && a.resolve == b.resolve
         && a.extra_roots == b.extra_roots
         && a.trust_store == b.trust_store
+        && a.mozilla_roots == b.mozilla_roots
         && a.connect_timeout == b.connect_timeout
         && a.max_redirects == b.max_redirects
 }
@@ -186,20 +176,24 @@ fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
 /// and rebuilt when they change.
 pub struct CoreHttp {
     live: Option<Arc<LiveOptions>>,
-    /// The provider's trust store (PEM): the only roots its requests trust; `None` for the
-    /// Mozilla roots. A new store gives the provider a new client (`ProviderSpec::trust_store`).
+    /// The provider's trust store (PEM): the only roots its requests trust, or beside the Mozilla
+    /// roots with `mozilla_roots`; `None` for the Mozilla roots. A new store gives the provider a
+    /// new client (`ProviderSpec::trust_store`).
     trust_store: Option<String>,
+    mozilla_roots: bool,
     built: Mutex<(u64, Result<reqwest::Client, String>)>,
 }
 
 impl CoreHttp {
-    /// A client that follows `live` (module docs), trusting `trust_store` alone when set.
-    pub fn following(live: Arc<LiveOptions>, trust_store: Option<String>) -> Self {
+    /// A client that follows `live` (module docs), trusting `trust_store` when set: alone, or
+    /// beside the Mozilla roots with `mozilla_roots`.
+    pub fn following(live: Arc<LiveOptions>, trust_store: Option<String>, mozilla_roots: bool) -> Self {
         let (v, opts) = live.get();
-        let built = build_http(&with_roots(&opts, &trust_store)).map_err(|e| format!("{e:#}"));
+        let built = build_http(&with_roots(&opts, &trust_store, mozilla_roots)).map_err(|e| format!("{e:#}"));
         Self {
             live: Some(live),
             trust_store,
+            mozilla_roots,
             built: Mutex::new((v, built)),
         }
     }
@@ -209,6 +203,7 @@ impl CoreHttp {
         Ok(Self {
             live: None,
             trust_store: opts.trust_store.clone(),
+            mozilla_roots: opts.mozilla_roots,
             built: Mutex::new((0, Ok(build_http(opts)?))),
         })
     }
@@ -221,7 +216,8 @@ impl CoreHttp {
             if v != g.0 {
                 *g = (
                     v,
-                    build_http(&with_roots(&opts, &self.trust_store)).map_err(|e| format!("{e:#}")),
+                    build_http(&with_roots(&opts, &self.trust_store, self.mozilla_roots))
+                        .map_err(|e| format!("{e:#}")),
                 );
             }
         }
@@ -231,9 +227,10 @@ impl CoreHttp {
 }
 
 /// Core's options with a provider's own roots.
-fn with_roots(opts: &HttpOptions, trust_store: &Option<String>) -> HttpOptions {
+fn with_roots(opts: &HttpOptions, trust_store: &Option<String>, mozilla_roots: bool) -> HttpOptions {
     HttpOptions {
         trust_store: trust_store.clone(),
+        mozilla_roots,
         ..opts.clone()
     }
 }
@@ -351,8 +348,7 @@ impl CoreDns {
             .clone()
             .ok_or_else(|| DnsClientError::Connect("a DoH server needs tls_host".into()))?;
         let tls = tls_config(
-            roots(&self.extra_roots, s.trust_store.as_deref())
-                .map_err(|e| DnsClientError::Connect(e.to_string()))?,
+            roots(&self.extra_roots, s).map_err(|e| DnsClientError::Connect(e.to_string()))?,
             &[b"h2", b"http/1.1"],
         )
         .map_err(|e| DnsClientError::Connect(e.to_string()))?;
@@ -423,8 +419,7 @@ impl CoreDns {
             .clone()
             .ok_or_else(|| DnsClientError::Connect("a DoT server needs tls_host".into()))?;
         let tls = tls_config(
-            roots(&self.extra_roots, s.trust_store.as_deref())
-                .map_err(|e| DnsClientError::Connect(e.to_string()))?,
+            roots(&self.extra_roots, s).map_err(|e| DnsClientError::Connect(e.to_string()))?,
             &[b"dot"],
         )
         .map_err(|e| DnsClientError::Connect(e.to_string()))?;
@@ -554,7 +549,7 @@ impl DnsServerClient for CoreDns {
 pub fn factory(live: Arc<LiveOptions>) -> picket_lookup::ConnectionFactory {
     Arc::new(move |spec: &picket_lookup::ProviderSpec| {
         let provider = spec.id.as_str();
-        let http = CoreHttp::following(live.clone(), spec.trust_store.clone());
+        let http = CoreHttp::following(live.clone(), spec.trust_store.clone(), spec.mozilla_roots);
         if let Ok(g) = http.built.lock()
             && let Err(e) = &g.1
         {
@@ -684,6 +679,7 @@ mod tests {
             port: addr.port(),
             tls_host: None,
             trust_store: None,
+            mozilla_roots: false,
             path: None,
         };
         assert_eq!(
@@ -720,6 +716,7 @@ mod tests {
             port: addr.port(),
             tls_host: None,
             trust_store: None,
+            mozilla_roots: false,
             path: None,
         };
         let c = CoreDns::new(&HttpOptions::default());
@@ -758,7 +755,7 @@ mod tests {
             ..HttpOptions::default()
         };
         let live = Arc::new(LiveOptions::new(opts("127.0.0.1")));
-        let h = CoreHttp::following(live.clone(), None);
+        let h = CoreHttp::following(live.clone(), None, false);
         let req = || HttpRequest {
             method: http::Method::GET,
             url: url::Url::parse(&format!("https://lookup.example:{port}/")).unwrap(),

@@ -1959,23 +1959,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/ui/v1/profiles/{id}/managed": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** The profile's fields Picket manages, each with why (the DNSSEC validator's), so a form renders them read-only (A-10) */
-        get: operations["getProfileManaged"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/ui/v1/profiles/{id}/reach": {
         parameters: {
             query?: never;
@@ -4108,22 +4091,18 @@ export interface components {
             /** @default 1d */
             dedupe_window?: components["schemas"]["Duration"];
             /**
-             * @description The edge DoH listener chains are fetched through; null = the first DoH listener on a
-             *     connected edge.
-             * @default null
+             * @description The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH
+             *     members, asked in the group's order (#72). It sees every audited name unfiltered. By
+             *     default the system `cloudflare` group.
+             * @default cloudflare
              */
-            listener?: string | null;
+            group?: string;
             /**
              * Format: uint32
              * @description Network requests per minute (chain lookups and fallback queries).
              * @default 120
              */
             max_per_minute?: number;
-            /**
-             * @description The addresses edges see core's traffic come from; null = core's own addresses (README §3).
-             * @default null
-             */
-            source_ips?: string[] | null;
         };
         DomainsAs: "exact" | "subdomains";
         Dropped: {
@@ -6795,11 +6774,6 @@ export interface components {
         };
         /** @enum {string} */
         MacFrom: "device_key" | "client_first_mac" | "unknown";
-        /** @description A field Picket manages on a profile. */
-        Managed: {
-            path: string;
-            reason: string;
-        };
         /** @description One manual feed's file. */
         ManualFileExport: {
             /**
@@ -7669,15 +7643,6 @@ export interface components {
         ProfileLookupScopes: {
             /** @description In the profile's attachment order. */
             items: components["schemas"]["LookupScopeItem"][];
-            profile: string;
-        };
-        /** @description `GET profiles/{id}/managed` (A-10). */
-        ProfileManaged: {
-            /**
-             * @description The fields Picket manages, each with why: render them read-only. Empty for an ordinary
-             *     profile.
-             */
-            managed: components["schemas"]["Managed"][];
             profile: string;
         };
         /** @description How the edge chose the record's profile (A-4's `selected`). */
@@ -8986,9 +8951,8 @@ export interface components {
              *         "enabled": true
              *       },
              *       "dedupe_window": "1d",
-             *       "listener": null,
-             *       "max_per_minute": 120,
-             *       "source_ips": null
+             *       "group": "cloudflare",
+             *       "max_per_minute": 120
              *     }
              */
             dnssec?: components["schemas"]["DnssecSettings"];
@@ -9128,14 +9092,13 @@ export interface components {
                 /** @description A duration such as 30s, 2m, 24h, 7d or 1w */
                 dedupe_window?: components["schemas"]["Duration"] | null;
                 /**
-                 * @description The edge DoH listener chains are fetched through; null = the first DoH listener on a
-                 *     connected edge.
+                 * @description The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH
+                 *     members, asked in the group's order (#72). It sees every audited name unfiltered. By
+                 *     default the system `cloudflare` group.
                  */
-                listener?: (string | null) | null;
+                group?: string | null;
                 /** @description Network requests per minute (chain lookups and fallback queries). */
                 max_per_minute?: number | null;
-                /** @description The addresses edges see core's traffic come from; null = core's own addresses (README §3). */
-                source_ips?: (string[] | null) | null;
             };
             edge_api?: {
                 /** @description The edge API port (mTLS). */
@@ -9753,19 +9716,29 @@ export interface components {
         };
         /**
          * @description A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
-         *     the only roots for whatever names it (an upstream, a feed provider's downloads, a lookup
-         *     provider's HTTPS requests). Trust anchors only: never a key or other secret.
+         *     roots for whatever names it (an upstream, a feed provider's downloads, a lookup provider's
+         *     HTTPS requests, an HTTPS proxy's own certificate), beside Mozilla's roots unless
+         *     `mozilla_roots` is off (#73). Trust anchors only: never a key or other secret.
          */
         TrustStoreDef: {
             /** @description Each certificate as parsed: subject, issuer, validity (read-only; ignored on save). */
             certificates?: components["schemas"]["CertificateSummary"][];
             id: string;
+            /**
+             * @description Mozilla's roots are trusted too (on by default): what names the store trusts Mozilla's
+             *     roots plus its certificates. Off: its certificates only. It applies to every consumer of
+             *     the store; one that needs the other policy names a second store.
+             * @default true
+             */
+            mozilla_roots?: boolean;
             name: string;
             /**
-             * @description `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): 1–256 certificates,
-             *     at most 64 KiB. The CA flag isn't required.
+             * @description `-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): up to 256
+             *     certificates, at most 64 KiB; at least one unless `mozilla_roots` is on. The CA flag isn't
+             *     required.
+             * @default
              */
-            pem: string;
+            pem?: string;
         };
         /** @description A page of TrustStoreDef items (cursor pagination). */
         TrustStoreDefPage: {
@@ -15946,38 +15919,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProfileLookupScopes"];
-                };
-            };
-            401: components["responses"]["Unauthenticated"];
-            /** @description Error */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-        };
-    };
-    getProfileManaged: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProfileManaged"];
                 };
             };
             401: components["responses"]["Unauthenticated"];

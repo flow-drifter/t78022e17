@@ -41,6 +41,9 @@ previous root, and show what each listener serves instead of waiting for it.
   connector), so DNSSEC items wait instead of spending attempts towards `Indeterminate`, and the
   resolver tries listeners whose edge reports the current root first, before its four-target
   cut. `dnssec_unavailable`'s hint names the certificate state and lists the DoH listeners'.
+  (Superseded by #72: the DNSSEC audit resolves from core through `dnssec.group` and no longer
+  reaches edge listeners or trusts the LAN CA, so a rotation has nothing to coordinate with it;
+  decision record 0040, "Vantage point".)
 - **An alert for the stuck case.** `lanca_listener_other_root` (delayed, default 10 min, in the
   alert-kind catalogue) is raised for an online edge whose managed listener serves another root
   or none, resolved when none does or the edge goes offline (`edge_offline` covers offline). Its

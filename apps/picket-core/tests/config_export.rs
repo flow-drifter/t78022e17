@@ -374,7 +374,8 @@ async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
     let mut params = rcgen::CertificateParams::new(vec!["lan-ca.example".to_string()]).unwrap();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let pem = params.self_signed(&key).unwrap().pem();
-    doc["configuration"]["trust_stores"] = json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem}]);
+    // #73: the flag goes with the store; this one trusts its certificate alone.
+    doc["configuration"]["trust_stores"] = json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem, "mozilla_roots": false}]);
     doc["configuration"]["upstreams"].as_array_mut().unwrap().push(json!({"id": "lan-dot", "name": "LAN DoT",
         "protocol": "dot", "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan",
         "trust_store": "lan-ca"}));
@@ -386,7 +387,7 @@ async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
     let (_, exported) = export(&c).await;
     assert_eq!(
         exported["configuration"]["trust_stores"],
-        json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem}]),
+        json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem, "mozilla_roots": false}]),
         "the entity as stored, without the read-only summaries"
     );
     let up = exported["configuration"]["upstreams"]
@@ -402,6 +403,8 @@ async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
         ("/configuration/trust_stores/0/pem", json!(format!("{pem}{private}"))),
         ("/configuration/feed_providers/0/trust_store", json!("absent")),
         ("/configuration/trust_stores", json!([])),
+        // No certificate is refused while the store doesn't add Mozilla's roots.
+        ("/configuration/trust_stores/0/pem", json!("")),
     ] {
         let mut bad = exported.clone();
         *bad.pointer_mut(path).unwrap() = invalid;
@@ -876,10 +879,6 @@ async fn an_older_document_restores_with_defaults() {
         1
     );
     // System objects are created again (core.md §2).
-    assert_eq!(
-        q_i64(&b, "SELECT count(*) FROM profiles WHERE id = 'dnssec-validator'").await,
-        1
-    );
     assert_eq!(
         q_i64(&b, "SELECT count(*) FROM feeds WHERE id = 'manual-block'").await,
         1

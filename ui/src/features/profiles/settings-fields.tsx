@@ -159,8 +159,8 @@ export function BasicsFields({ api }: { api: ProfileFormApi }) {
 export function AdvancedFields({ api }: { api: ProfileFormApi }) {
   const zones = useEntities("forward-zones");
   const providers = useEntities("lookup-providers");
-  const { v, validator } = api;
-  const warn = profileWarnings(v, validator);
+  const { v } = api;
+  const warn = profileWarnings(v);
   // Which of these the form shows is one rule, shared with its checks (model.ts `hiddenWhy`).
   const custom = api.shown("block_response.ipv4");
   const selfService = api.shown("temporary_allows.max_duration");
@@ -172,7 +172,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
       description="How long answers are kept, which answers are checked, and where special names are resolved."
       advanced
       errors={api.errorsIn("answers")}
-      notes={api.notesIn(["ttl.min", "ttl.max", "response_checks", "private_reverse", ...(validator ? [] : ["forward_zones"])])}
+      notes={api.notesIn(["ttl.min", "ttl.max", "response_checks", "private_reverse", "forward_zones"])}
     >
       <Setting api={api} path="ttl.min" help="Answers that would expire sooner are given this lifetime, in seconds. 0 leaves short lifetimes as they are.">
         {(control) => <NumberInput {...control} value={v.ttl.min} onChange={(n) => api.set("ttl.min", n)} unit="seconds" />}
@@ -182,8 +182,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
       </Setting>
       <Choice api={api} path="response_checks" terms={RESPONSE_CHECKS} help="Whether the names and addresses inside an answer are checked against the block bundles when an allow rule matched the question." />
       <Choice api={api} path="private_reverse" terms={PRIVATE_REVERSE} help="What a reverse lookup of a private address gets when no forward zone of this profile covers it." />
-      {!validator && (
-        <Field
+      <Field
           label="Forward zones"
           help={
             <>
@@ -209,14 +208,13 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
             />
           )}
         </Field>
-      )}
     </FormSection>
   );
   const sources = (
     <FormSection
       title="Admitted sources"
       description="Who may use this profile at all. A query from elsewhere is refused before any rule is looked at."
-      advanced={!validator}
+      advanced
       errors={api.errorsIn("sources")}
       notes={api.notesIn(["admitted_sources"])}
       warning={warn.sources}
@@ -225,41 +223,22 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
         api={api}
         path="admitted_sources"
         help="Networks and client entries admitted to this profile. By default everyone is."
-        effective={validator ? "The DNSSEC audit's source addresses" : undefined}
       >
-        {(control) =>
-          validator ? (
-            <p id={control.id} className="text-body text-muted-foreground">
-              Core&apos;s own addresses
-            </p>
-          ) : (
-            <NetworkPicker
-              {...control}
-              allowClients
-              label="Admitted sources"
-              title="Admit networks and clients"
-              purpose="Devices on these networks, and the devices of these client entries, may use this profile. A query from anywhere else is refused before any rule is looked at."
-              empty="No one: this profile answers no one"
-              value={v.admitted_sources}
-              onChange={(x) => api.set("admitted_sources", x)}
-            />
-          )
-        }
+        {(control) => (
+          <NetworkPicker
+            {...control}
+            allowClients
+            label="Admitted sources"
+            title="Admit networks and clients"
+            purpose="Devices on these networks, and the devices of these client entries, may use this profile. A query from anywhere else is refused before any rule is looked at."
+            empty="No one: this profile answers no one"
+            value={v.admitted_sources}
+            onChange={(x) => api.set("admitted_sources", x)}
+          />
+        )}
       </Setting>
     </FormSection>
   );
-  if (validator)
-    return (
-      <>
-        {answers}
-        {/* What Picket holds fixed is shown open: a closed section would call it "at its default", which it is not. */}
-        <FormSection title="Edge firewall">
-          <Toggle api={api} path="firewall.add_entries" help="Whether an answer opens the edge's firewall for the addresses in it." on="On" off="Off" />
-        </FormSection>
-        {sources}
-        <Explain>Blocked replies, temporary allows, traffic alert rules and browser lists are not shown: this profile blocks nothing, so they have nothing to act on.</Explain>
-      </>
-    );
   return (
     <>
       <FormSection

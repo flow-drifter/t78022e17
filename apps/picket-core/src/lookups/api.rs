@@ -465,30 +465,6 @@ pub struct ProfileLookupScopes {
     pub items: Vec<LookupScopeItem>,
 }
 
-/// `GET profiles/{id}/managed` (A-10).
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct ProfileManaged {
-    pub profile: String,
-    /// The fields Picket manages, each with why: render them read-only. Empty for an ordinary
-    /// profile.
-    pub managed: Vec<crate::config::applies::Managed>,
-}
-
-async fn profile_managed(
-    State(s): State<SharedState>,
-    ApiPath(id): ApiPath<String>,
-) -> ApiResult<Json<ProfileManaged>> {
-    let m = s.config.model_of(crate::config::EntityKind::Profile).await?;
-    let p = m
-        .profiles
-        .get(&id)
-        .ok_or_else(|| ApiError::not_found(format!("no profile {id:?}")))?;
-    Ok(Json(ProfileManaged {
-        managed: crate::config::applies::profile(&id, p),
-        profile: id,
-    }))
-}
-
 /// The effective scope of `att` with the provider `p` (module docs of `lookups::scope`).
 pub fn effective_scope(
     p: &crate::config::model::LookupProviderDef,
@@ -924,16 +900,6 @@ pub fn routes() -> Routes {
             )
             .ok::<ProfileLookupScopes>(),
             lookup_scopes,
-        )
-        .route(
-            Op::get(
-                "/profiles/{id}/managed",
-                "getProfileManaged",
-                "The profile's fields Picket manages, each with why (the DNSSEC validator's), so a form renders them read-only (A-10)",
-                "profiles",
-            )
-            .ok::<ProfileManaged>(),
-            profile_managed,
         )
 }
 
