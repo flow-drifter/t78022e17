@@ -1085,9 +1085,10 @@ fn oracle_entries(c: &Core) -> (usize, String, String) {
     )
 }
 
-/// Saves `feed` and takes away the builds its run asks for of `bundles` (debounced, so they have
-/// not started), so the test's own job is their only build.
+/// Saves `feed` with automatic debounced dispatch suspended, then clears pending dirty marks for
+/// `bundles` before restoring the sink, so the test's own job is their only build.
 async fn save_only(c: &Core, feed: &str, text: &str, bundles: &[&str]) {
+    let _suppress = c.state.feeds.dirty().suppress_dispatch();
     save(c, feed, text).await;
     common::idle(c).await;
     for b in bundles {
@@ -1263,9 +1264,57 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
     assert_eq!(heads[0], heads[1], "one after the other, then interleaved");
 }
 
+fn staging_scratch_flags(staging: &std::path::Path) -> (bool, bool) {
+    let mut saw_spill = false;
+    let mut saw_ip_spill = false;
+    for entry in std::fs::read_dir(staging).unwrap().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("keyset-scratch-ip") {
+            saw_ip_spill = true;
+        } else if name.starts_with("keyset-scratch") {
+            saw_spill = true;
+        }
+    }
+    (saw_spill, saw_ip_spill)
+}
+
+async fn step_manual_build_until_spill(c: &Core, bundle: &str, force_spills: bool) {
+    let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), bundle);
+    let mut saw_work = false;
+    let mut saw_spill = false;
+    let mut saw_ip_spill = false;
+    for _ in 0..64 {
+        let _ = job.step().await.unwrap();
+        assert_ne!(
+            job.phase_name(),
+            "done",
+            "expected manual BuildJob to remain active before interruption"
+        );
+        saw_work |= c.state.keys.work_files() > 0;
+        let (sp, ip_sp) = staging_scratch_flags(&c.dir.path().join("staging"));
+        saw_spill |= sp;
+        saw_ip_spill |= ip_sp;
+        if saw_work && (!force_spills || (saw_spill && saw_ip_spill)) {
+            break;
+        }
+    }
+    assert!(saw_work, "expected BuildJob to open BuildWork before drop");
+    if force_spills {
+        assert!(
+            saw_spill,
+            "expected forced-spill BuildJob to create key/op scratch files before drop"
+        );
+        assert!(
+            saw_ip_spill,
+            "expected forced-spill BuildJob to create keyset-scratch-ip files before drop"
+        );
+    }
+}
+
 /// Production `BuildJob` end-to-end with forced key/op/IP-run spills: exercises mixed rules
 /// (`$badfilter`, `$dnsrewrite`, `$denyallow` entities, patterns, regex, host mappings, hyphen
-/// ancestors across chunk boundaries, IPv4 & IPv6 `::/0`, hot + cold tiers, duplicate feed
+/// ancestors across spill boundaries, IPv4 & IPv6 `::/0`, hot + cold tiers, duplicate feed
 /// membership, non-edge warn bundles, cold drop, and cancelled-build cleanup), asserting byte-for-byte
 /// identical head IDs and decisions against the default unspilled build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1420,43 +1469,22 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         let h3 = build(&c, "m-edge").await.unwrap();
 
         // 4. Interrupted mid-build recovery: suppress debounced auto-dispatch via `save_only` so
-        //    the manual BuildJob owns the bundle guard, drive it until BuildWork (and spilled
-        //    scratch files under forced limits) exist on disk while still active, drop the job,
-        //    then run production `compiler::recover` + settle (no manual `end_build`).
+        //    the manual BuildJob owns the bundle guard, drive it until BuildWork (and spilled key,
+        //    op, and IP-run scratch files under forced limits) exist on disk while still active,
+        //    drop the job, then run production `compiler::recover` + settle (no manual `end_build`).
         let mut cancel_hosts = String::new();
         for i in 0..80 {
             cancel_hosts.push_str(&format!("0.0.0.0 cancel{i:03}.example\n"));
         }
         save_only(&c, "m-hosts", &cancel_hosts, &["m-edge"]).await;
-        let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "m-edge");
-        let mut saw_work = false;
-        let mut saw_spill = false;
-        for _ in 0..24 {
-            let _ = job.step().await.unwrap();
-            assert_ne!(
-                job.phase_name(),
-                "done",
-                "expected manual BuildJob to remain active before interruption"
-            );
-            if c.state.keys.work_files() > 0 {
-                saw_work = true;
-            }
-            if std::fs::read_dir(c.dir.path().join("staging"))
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("keyset-scratch"))
-            {
-                saw_spill = true;
-            }
-            if saw_work && (saw_spill || !force_spills) {
-                break;
-            }
-        }
-        assert!(saw_work, "expected BuildJob to open BuildWork before drop");
-        if force_spills {
-            assert!(saw_spill, "expected forced-spill BuildJob to create scratch files before drop");
-        }
-        drop(job);
+        save_only(
+            &c,
+            "m-ips",
+            "10.0.0.0/24\n10.0.2.0/24\n10.0.4.0/24\n10.0.6.0/24\n10.0.8.0/24\n10.0.10.0/24\n192.0.2.0/24\n198.51.100.0/24\n203.0.113.0/24\n2001:db8::/48\n2001:db8:2::/48\n2001:db8:4::/48\n::/0\n",
+            &["m-edge"],
+        )
+        .await;
+        step_manual_build_until_spill(&c, "m-edge", force_spills).await;
         let recovered = picket_core::compiler::recover(&c.state).await.unwrap();
         assert!(recovered >= 1, "expected recover to schedule interrupted bundle");
         let h4 = settle(&c, "m-edge").await.unwrap();

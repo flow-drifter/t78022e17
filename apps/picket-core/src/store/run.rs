@@ -3020,7 +3020,7 @@ mod tests {
         r1: RunRef,
         r2: RunRef,
         allow_stream: bool,
-    ) -> (u64, Vec<Rec>) {
+    ) -> (u64, bool, Vec<Rec>) {
         let mut store = Store::new();
         let mut rng = Rng(99);
         let staging = Path::new("/d/staging");
@@ -3053,7 +3053,8 @@ mod tests {
         let head_bytes: u64 = store.view.segs.iter().map(|s| s.meta().bytes).sum();
         let collapse = s2.finish().unwrap();
         let plan = full_replace_plan(r2);
-        let (staged_set, j2) = if allow_stream && collapse.should_stream_for_head(head_bytes) {
+        let streamed = allow_stream && collapse.should_stream_for_head(head_bytes);
+        let (staged_set, j2) = if streamed {
             let stream = collapse.try_into_stream().ok().unwrap();
             let join = Join::start_streaming(&store.fs, staging, store.view.clone(), stream, plan).unwrap();
             (None, join)
@@ -3066,15 +3067,15 @@ mod tests {
         drop(staged_set);
         store.publish(d2, r2, &mut rng);
         let peak_delta = store.mem.peak_bytes().saturating_sub(baseline);
-        (peak_delta, store.records())
+        (peak_delta, streamed, store.records())
     }
 
     #[test]
     fn replacement_ingest_peak_scratch_never_exceeds_materialized_path() {
         // Large `a*.example` listing replaced by a shuffled `z*.example` listing across multiple
         // spilled sort runs: verify full-ingest peak bytes (including segment write) on both a
-        // 0-dup replacement and a 5x duplicate-heavy replacement never exceed the materialized
-        // Collapse + Join path.
+        // 0-dup replacement (streams) and a 5x duplicate-heavy replacement (falls back to
+        // materialized collapse) never exceed the materialized Collapse + Join path.
         let r1 = RunRef {
             id: 1,
             at: 10_000_000,
@@ -3087,12 +3088,18 @@ mod tests {
             .map(|i| host(&format!("a{i:05}.example"), r1.at))
             .collect();
 
-        for (label, z_lines) in [
-            ("zero-dup", shuffled_z_staged(6_000, 1, r2.at)),
-            ("dup-heavy-5x", shuffled_z_staged(1_200, 5, r2.at)),
+        for (label, z_lines, expect_stream) in [
+            ("zero-dup", shuffled_z_staged(6_000, 1, r2.at), true),
+            ("dup-heavy-5x", shuffled_z_staged(1_200, 5, r2.at), false),
         ] {
-            let (mat_peak, mat_recs) = run_replacement_ingest(&seed_a, &z_lines, r1, r2, false);
-            let (gated_peak, gated_recs) = run_replacement_ingest(&seed_a, &z_lines, r1, r2, true);
+            let (mat_peak, mat_streamed, mat_recs) = run_replacement_ingest(&seed_a, &z_lines, r1, r2, false);
+            let (gated_peak, gated_streamed, gated_recs) =
+                run_replacement_ingest(&seed_a, &z_lines, r1, r2, true);
+            assert!(!mat_streamed);
+            assert_eq!(
+                gated_streamed, expect_stream,
+                "{label}: unexpected streaming gate choice"
+            );
             assert_eq!(mat_recs, gated_recs, "{label}: committed records must match");
             assert!(
                 gated_peak <= mat_peak,

@@ -798,11 +798,10 @@ async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
     s.c.state.keys.set_test_limits(512, 512);
     let before = key_seen(&s).await;
 
-    // 1. Tight quota derived from MemFs's own node accounting (including unlinked nodes) forces
-    //    ENOSPC during spilled build scratch writes.
+    // 1. Tight quota derived from MemFs's live+open-handle allocation accounting forces ENOSPC
+    //    specifically on spilled build scratch writes.
     let used_now = s.mem.used_bytes();
-    s.mem.count_only(&[Op::Create, Op::Write]);
-    let log_before = s.mem.log().len();
+    let qf_before = s.mem.quota_failures().len();
     s.mem.set_quota(Some(used_now + 256));
     assert!(
         !perform_build(&s, Build::Routine, false).await,
@@ -810,10 +809,11 @@ async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
     );
     s.mem.set_quota(None);
     assert!(
-        s.mem.log()[log_before..]
+        s.mem.quota_failures()[qf_before..]
             .iter()
-            .any(|(op, p)| *op == Op::Write && p.to_string_lossy().contains("keyset-scratch")),
-        "expected quota failure to occur during spilled keyset-scratch writes"
+            .any(|p| p.to_string_lossy().contains("keyset-scratch")),
+        "expected StorageFull quota failure on keyset-scratch writes, got {:?}",
+        &s.mem.quota_failures()[qf_before..]
     );
     let build_err: Option<String> = s
         .c

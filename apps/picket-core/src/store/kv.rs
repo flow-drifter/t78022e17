@@ -1264,28 +1264,44 @@ pub(crate) mod tests {
         let recs = sample(400);
         let meta = write_kv(&fs, "/d/staging/a.kv", KvKind::Base, &recs);
         let good = m.read(Path::new("/d/staging/a.kv")).unwrap();
+        let bad_path = Path::new("/d/staging/bad.kv");
+        {
+            let mut w = fs.create(bad_path).unwrap();
+            w.write_all(&good).unwrap();
+            w.sync().unwrap();
+        }
         for i in 0..good.len() {
             let mut bad = good.clone();
             bad[i] ^= 0x41;
-            let p = Path::new("/d/staging/bad.kv");
-            m.overwrite(p, &bad);
-            // Only the stored hash may change without the walk seeing it; the scrub sees it.
-            match read_all(&fs, p) {
+            m.overwrite(bad_path, &bad);
+            // Only the stored hash (or unwalked filter) may change without the walk seeing it;
+            // the full-file verify catches every byte.
+            match read_all(&fs, bad_path) {
                 Ok(got) => {
                     assert_eq!(got, recs, "byte {i}");
-                    let f = KvFile::open(&fs, p, None).unwrap();
+                    let f = KvFile::open(&fs, bad_path, None).unwrap();
                     assert!(f.verify(&meta.blake3).is_err(), "byte {i}");
                 }
                 Err(e) => assert!(
-                    e.is_damage() || matches!(e, StoreError::Unsupported(_)),
+                    e.is_corrupt() || matches!(e, StoreError::Unsupported(_)),
                     "byte {i}: {e}"
                 ),
             }
         }
         // Cut short anywhere.
+        let short_path = Path::new("/d/staging/short.kv");
+        {
+            let mut w = fs.create(short_path).unwrap();
+            w.write_all(&good).unwrap();
+            w.sync().unwrap();
+        }
         for n in (0..good.len()).step_by(37) {
-            m.overwrite(Path::new("/d/staging/short.kv"), &good[..n]);
-            assert!(read_all(&fs, Path::new("/d/staging/short.kv")).is_err());
+            m.overwrite(short_path, &good[..n]);
+            let e = read_all(&fs, short_path).unwrap_err();
+            assert!(
+                e.is_corrupt() || matches!(e, StoreError::Unsupported(_)),
+                "len {n}: {e}"
+            );
         }
     }
 

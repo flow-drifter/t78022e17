@@ -240,6 +240,8 @@ mod mem {
         quota: Option<u64>,
         /// High-water mark of `used()` since the last `reset_peak()`.
         peak_used: u64,
+        /// Paths whose write failed with `StorageFull` due to `quota`.
+        quota_failures: Vec<PathBuf>,
         log: Vec<(Op, PathBuf)>,
     }
 
@@ -344,6 +346,11 @@ mod mem {
             lock(&self.mem).log.clone()
         }
 
+        /// Paths whose `write_all` failed with `StorageFull` because of `quota`, in order.
+        pub fn quota_failures(&self) -> Vec<PathBuf> {
+            lock(&self.mem).quota_failures.clone()
+        }
+
         /// Total bytes currently allocated across files reachable by live paths or open handles
         /// (excluding nodes retained solely for crash simulation), matching quota accounting.
         pub fn used_bytes(&self) -> u64 {
@@ -399,6 +406,7 @@ mod mem {
                 out.live.insert(path.clone(), id);
                 out.durable.insert(path.clone(), id);
             }
+            out.peak_used = out.used();
             MemFs {
                 mem: Arc::new(Mutex::new(out)),
             }
@@ -447,6 +455,7 @@ mod mem {
             if let Some(q) = m.quota
                 && m.used().saturating_add(buf.len() as u64) > q
             {
+                m.quota_failures.push(self.path.clone());
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
                     "injected: no space left",
@@ -783,6 +792,7 @@ mod mem {
             f.write_all(b"1234").unwrap();
             let e = f.write_all(b"5678").unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(fs.quota_failures(), vec![p("/d/x")]);
             fs.unlink(&p("/d/x")).unwrap();
         }
 
@@ -809,7 +819,13 @@ mod mem {
             assert_eq!(fs.used_bytes(), 100);
             drop(r);
             assert_eq!(fs.used_bytes(), 0);
-            assert_eq!(fs.crash_image().read(&p("/d/a")).unwrap().len(), 100);
+            let recovered = fs.crash_image();
+            assert_eq!(recovered.read(&p("/d/a")).unwrap().len(), 100);
+            // Unlinking a restored file before any reset_peak/peak_bytes read keeps the restored
+            // allocation reflected in peak_bytes().
+            recovered.unlink(&p("/d/a")).unwrap();
+            assert_eq!(recovered.used_bytes(), 0);
+            assert_eq!(recovered.peak_bytes(), 100);
 
             // Writing a second sequential 100-byte file reports peak == 100, not 200.
             {
