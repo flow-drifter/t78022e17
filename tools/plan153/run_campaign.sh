@@ -146,6 +146,9 @@ export PLAN153_EDGE_BIN="$EDGE_BIN"
 export PLAN153_EDGE_SHA256="$EDGE_PROD_SHA256"
 export PLAN153_EDGE_FEATURES="default_none_verified_no_testkit"
 export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
+# The live-edge harnesses' storage, in this run's scratch: never a directory the caller's
+# environment names, which the harness would write into and then delete.
+export PLAN153_SSD_DIR="$scratch/edge_ssd"
 
 echo "=== Step 3: Item 4 (IP range deltas, 15 rounds) ==="
 "$BUNDLE_BIN" ip-deltas "$work_dir/feeds/ip" --rounds 15 > "$stage/ip_deltas.json"

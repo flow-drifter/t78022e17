@@ -395,7 +395,7 @@ it could have touched a recorded figure:
 - The rich-rule share falls back to wall time when a scheduler figure is missing. Not here: none
   was.
 - `compaction-ssd` deletes and recreates two fixed directory names under the directory it is
-  given, whatever they held. Both runners now hand it a directory inside their own per-run scratch,
+  given, whatever they held, and `arm-cold-probe` overwrites fixed page-file names under its own. Both runners now hand it a directory inside their own per-run scratch,
   so that can't reach anything else; run on its own, it still can.
 
 `run_campaign.sh` now runs the cold probe on aarch64 and records `lscpu`, and its binary check

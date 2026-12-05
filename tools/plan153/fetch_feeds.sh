@@ -84,12 +84,12 @@ print(f"Verified {len(manifest['commits'])} HaGeZi November revisions")
 PY
 fi
 
-# The sorted keys of the `||name^` rules in each input, written whole and renamed into place, so a
-# key file that exists is a complete one.
+# The sorted keys of the `||name^` rules in each input, derived again on every run from the feeds
+# just verified (a key file left from another run, or edited, is never reused), written whole and
+# renamed into place.
 keys() {
     local dst=$1
     shift
-    if [[ -f $dst ]]; then return; fi
     python3 -I - "$dst" "$@" <<'PY'
 import os, re, sys
 lab = re.compile(rb'^[a-z0-9_-]{1,63}$')
