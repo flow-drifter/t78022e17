@@ -215,7 +215,7 @@ pub struct View {
 
 fn parse_nets(v: &[String]) -> Vec<IpNet> {
     v.iter()
-        .take(4096)
+        .take(picket_api::edge_limits::FIREWALL_NETS)
         .filter_map(|s| crate::dns::profiles::parse_range(s))
         .collect()
 }

@@ -8,7 +8,8 @@ import { mockApi } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { recordDetail, recordId } from "@/test/core-w5";
 import fixtures from "@/test/fixtures/core.json";
-import type { ClientDef, ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
+import type { ClientDef, ConfigChange, LookupProviderDef, NetworkDef, ProfileDef, SourceRef } from "@/api/types";
+import { entryKind } from "@/features/networks/model";
 import { chooseProfile } from "./chooser";
 import { bundlesOfProfile, profileChangesSince, versionAgainstHead } from "./context";
 
@@ -75,54 +76,61 @@ describe("a profile's changes since a record (unit)", () => {
 
 describe("the profile the client list gives a source, in the edge's order (unit)", () => {
   const client = (name: string, macs: string[], source_ips: string[], profile: string | null): ClientDef => ({ name, macs, source_ips, profile, tags: [] });
-  const profile = (id: string, admitted_sources?: string[]): ProfileDef => ({ id, ...(admitted_sources ? { admitted_sources } : {}) });
+  // A profile's admitted sources as references: its ranges and MACs as a network of its own, its client names as client entries.
+  const NETS: NetworkDef[] = [{ id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true }];
+  const profile = (id: string, sources?: string[]): ProfileDef => {
+    if (!sources) return { id };
+    NETS.push({ id: `n-${id}-${NETS.length}`, name: id, entries: sources.filter((s) => entryKind(s) !== null), system: false });
+    const refs: SourceRef[] = [{ network: NETS[NETS.length - 1]!.id }, ...sources.filter((s) => entryKind(s) === null).map((client) => ({ client }))];
+    return { id, admitted_sources: refs };
+  };
   const profiles = [profile("kids"), profile("adults"), profile("tv"), profile("lan-profile"), profile("fallback")];
 
   it("a device the edge named by an entry that lists MACs gets that entry's profile, not a range entry's", () => {
     // The record holds the entry's name, not the MAC: the entry is found by its name.
     const clients = [client("lan", [], ["192.168.1.0/24"], "lan-profile"), client("kids-tablet", ["aa:bb:cc:dd:ee:02"], [], "kids")];
-    expect(chooseProfile({ device: "kids-tablet", address: "192.168.1.50" }, clients, profiles, "fallback")).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" }, passedOver: [] });
+    expect(chooseProfile({ device: "kids-tablet", address: "192.168.1.50" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" }, passedOver: [] });
     // Another device at the same address, named by the range entry.
-    expect(chooseProfile({ device: "lan", address: "192.168.1.50" }, clients, profiles, "fallback")).toMatchObject({ profileId: "lan-profile", through: { kind: "range_entry", entry: "lan", range: "192.168.1.0/24" } });
+    expect(chooseProfile({ device: "lan", address: "192.168.1.50" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "lan-profile", through: { kind: "range_entry", entry: "lan", range: "192.168.1.0/24" } });
     // A MAC the edge logged, which an entry lists now.
-    expect(chooseProfile({ device: "AA-BB-CC-DD-EE-02", address: "10.9.9.9" }, clients, profiles, null)).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" } });
+    expect(chooseProfile({ device: "AA-BB-CC-DD-EE-02", address: "10.9.9.9" }, clients, profiles, null, NETS)).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" } });
   });
 
   it("a MAC entry without a profile falls through to the range entries, the most specific range first, then to the default", () => {
     const clients = [client("named-only", ["aa:bb:cc:dd:ee:09"], [], null), client("kids-network", [], ["192.168.1.128/25"], "kids"), client("tv-room", [], ["192.168.1.192/26"], "tv")];
-    expect(chooseProfile({ device: "named-only", address: "192.168.1.200" }, clients, profiles, "fallback")).toMatchObject({
+    expect(chooseProfile({ device: "named-only", address: "192.168.1.200" }, clients, profiles, "fallback", NETS)).toMatchObject({
       profileId: "tv",
       through: { kind: "range_entry", entry: "tv-room", range: "192.168.1.192/26" },
       passedOver: [{ entry: "named-only", why: "no_profile" }],
     });
     // List order decides between ranges of the same length only.
-    expect(chooseProfile({ device: null, address: "192.168.1.130" }, clients, profiles, "fallback")).toMatchObject({ profileId: "kids", through: { kind: "range_entry", entry: "kids-network" } });
-    expect(chooseProfile({ device: "named-only", address: "10.0.0.1" }, clients, profiles, "fallback")).toMatchObject({ profileId: "fallback", through: { kind: "default" }, passedOver: [{ entry: "named-only", why: "no_profile" }] });
-    expect(chooseProfile({ device: null, address: "10.0.0.1" }, clients, profiles, null)).toMatchObject({ profileId: null, through: { kind: "none" }, passedOver: [] });
+    expect(chooseProfile({ device: null, address: "192.168.1.130" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "kids", through: { kind: "range_entry", entry: "kids-network" } });
+    expect(chooseProfile({ device: "named-only", address: "10.0.0.1" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "fallback", through: { kind: "default" }, passedOver: [{ entry: "named-only", why: "no_profile" }] });
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, clients, profiles, null, NETS)).toMatchObject({ profileId: null, through: { kind: "none" }, passedOver: [] });
   });
 
   it("passes over a profile that does not admit the source, or does not exist, at each step", () => {
     const admitted = [profile("kids", ["192.168.1.128/25"]), profile("tv", ["tv-room"]), profile("adults", ["aa:bb:cc:dd:ee:01"]), profile("fallback", ["10.0.0.0/8"])];
     const clients = [client("office-pc", ["aa:bb:cc:dd:ee:01"], [], "adults"), client("tv-room", [], ["192.168.1.192/26"], "tv"), client("kids-network", [], ["192.168.1.128/25"], "kids"), client("stale", [], ["192.168.1.0/24"], "gone")];
     // Admitted by a MAC the entry lists, by an entry's name, by a range.
-    expect(chooseProfile({ device: "office-pc", address: "192.168.1.7" }, clients, admitted, "fallback").profileId).toBe("adults");
-    expect(chooseProfile({ device: "tv-room", address: "192.168.1.200" }, clients, admitted, "fallback").profileId).toBe("tv");
-    expect(chooseProfile({ device: "kids-network", address: "192.168.1.130" }, clients, admitted, "fallback").profileId).toBe("kids");
+    expect(chooseProfile({ device: "office-pc", address: "192.168.1.7" }, clients, admitted, "fallback", NETS).profileId).toBe("adults");
+    expect(chooseProfile({ device: "tv-room", address: "192.168.1.200" }, clients, admitted, "fallback", NETS).profileId).toBe("tv");
+    expect(chooseProfile({ device: "kids-network", address: "192.168.1.130" }, clients, admitted, "fallback", NETS).profileId).toBe("kids");
     // A profile that does not exist is passed over; the default does not admit this address: refused.
-    expect(chooseProfile({ device: "stale", address: "192.168.1.7" }, clients, admitted, "fallback")).toMatchObject({
+    expect(chooseProfile({ device: "stale", address: "192.168.1.7" }, clients, admitted, "fallback", NETS)).toMatchObject({
       profileId: null,
       passedOver: [{ entry: "stale", why: "profile_missing", profile: "gone" }],
       defaultPassedOver: "not_admitted",
     });
     // A range entry whose profile admits another range only.
     const moved = [client("kids-network", [], ["192.168.1.0/24"], "kids")];
-    expect(chooseProfile({ device: "kids-network", address: "192.168.1.7" }, moved, admitted, null)).toMatchObject({ profileId: null, passedOver: [{ entry: "kids-network", why: "not_admitted", profile: "kids" }] });
+    expect(chooseProfile({ device: "kids-network", address: "192.168.1.7" }, moved, admitted, null, NETS)).toMatchObject({ profileId: null, passedOver: [{ entry: "kids-network", why: "not_admitted", profile: "kids" }] });
   });
 
   it("says when the answer depends on a MAC the record does not hold", () => {
     const clients = [client("two-macs", ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"], [], "adults")];
     const some = [profile("adults", ["aa:bb:cc:dd:ee:01"])];
-    expect(chooseProfile({ device: "two-macs", address: "192.168.1.7" }, clients, some, null)).toMatchObject({ profileId: null, dependsOnMac: { profile: "adults", entry: "two-macs" } });
+    expect(chooseProfile({ device: "two-macs", address: "192.168.1.7" }, clients, some, null, NETS)).toMatchObject({ profileId: null, dependsOnMac: { profile: "adults", entry: "two-macs" } });
   });
 });
 

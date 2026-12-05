@@ -628,17 +628,38 @@ fn references_clients_and_settings() {
         ),
         "duplicate_mac",
     );
-    // admitted_sources may name clients; an unknown name is refused.
-    c.ok(EntityKind::Profile, json!({"id": "adults", "name": "A", "admitted_sources": ["pc", "192.168.1.0/24", "aa:bb:cc:dd:ee:02"]}));
+    // admitted_sources names networks and client entries; a name of nothing is refused.
+    c.ok(
+        EntityKind::Network,
+        json!({"id": "office", "name": "Office", "entries": ["192.168.1.0/24", "AA-BB-CC-DD-EE-02"]}),
+    );
+    c.ok(
+        EntityKind::Profile,
+        json!({"id": "adults", "name": "A", "admitted_sources": [{"client": "pc"}, {"network": "office"}, {"network": "private"}]}),
+    );
     refused(
         c.create(
             EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": ["nobody"]}),
+            json!({"id": "x", "name": "x", "admitted_sources": [{"client": "nobody"}]}),
         ),
-        "bad_source",
+        "unknown_client",
+    );
+    refused(
+        c.create(
+            EntityKind::Profile,
+            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "nowhere"}]}),
+        ),
+        "unknown_network",
+    );
+    refused(
+        c.create(
+            EntityKind::Profile,
+            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "office"}, {"network": "office"}]}),
+        ),
+        "duplicate",
     );
     // Deleting a referenced client or profile is refused.
-    refused(c.apply(EntityKind::Client, Op::Delete("pc".into())), "bad_source");
+    refused(c.apply(EntityKind::Client, Op::Delete("pc".into())), "unknown_client");
     refused(
         c.apply(EntityKind::Profile, Op::Delete("default".into())),
         "unknown_profile",
@@ -864,6 +885,22 @@ fn core_accepts_exactly_what_an_edge_runs() {
 
     fn at_limits() -> Model {
         let mut m = Model::default();
+        // Networks of 256 entries each, as many as the longest list an edge takes needs.
+        let per = picket_core::config::networks::MAX_ENTRIES;
+        assert_eq!(lim::PROFILE_SOURCES, lim::FIREWALL_NETS);
+        let nets: Vec<Value> = (0..lim::PROFILE_SOURCES / per)
+            .map(|n| {
+                let id = format!("n{n:02}");
+                let entries: Vec<String> = (n * per..(n + 1) * per)
+                    .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
+                    .collect();
+                m.networks.insert(
+                    id.clone(),
+                    serde_json::from_value(json!({"id": id, "name": id, "entries": entries})).unwrap(),
+                );
+                json!({"network": id})
+            })
+            .collect();
         let fw: Vec<Value> = (0..lim::FIREWALL_INTERFACES)
             .map(|i| json!({"name": format!("eth{i}"), "mode": "enforce"}))
             .collect();
@@ -876,7 +913,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 "limits": {"client_qps": lim::CLIENT_QPS.end(), "client_inflight": lim::CLIENT_INFLIGHT.end()},
                 "logging": {"spool_after_s": lim::LOG_SPOOL_AFTER_S.end(), "spool_max_mib": lim::LOG_SPOOL_MIB.end(),
                     "batch_max": lim::LOG_BATCH_MAX.end()},
-                "firewall": {"interfaces": fw}}))
+                "firewall": {"interfaces": fw, "always_reachable": nets, "exempt_sources": nets}}))
             .unwrap(),
         );
         for i in 0..lim::LISTENERS {
@@ -938,13 +975,10 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 serde_json::from_value(json!({"id": id, "name": id, "module": "dns", "config": {}})).unwrap(),
             );
         }
-        let allowed: Vec<String> = (0..lim::PROFILE_SOURCES)
-            .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
-            .collect();
         m.profiles.insert(
             "p".into(),
             serde_json::from_value(json!({"id": "p", "name": "p", "upstream_group": "g0",
-                "admitted_sources": allowed, "forward_zones": zones, "lookup_providers": sync,
+                "admitted_sources": nets, "forward_zones": zones, "lookup_providers": sync,
                 "ttl": {"min": 0, "max": lim::TTL_MAX_S},
                 "temporary_allows": {"self_service": true, "max_duration": format!("{}s", lim::BYPASS_MAX_DURATION_S)}}))
             .unwrap(),
@@ -957,6 +991,14 @@ fn core_accepts_exactly_what_an_edge_runs() {
             .unwrap(),
         );
         m
+    }
+    /// One more network, of one address, to name past a bound.
+    fn one_more(m: &mut Model) -> String {
+        m.networks.insert(
+            "n99".into(),
+            serde_json::from_value(json!({"id": "n99", "name": "n99", "entries": ["10.3.0.2/32"]})).unwrap(),
+        );
+        "n99".into()
     }
     /// One more client of its own, the `n`th.
     fn client(n: usize) -> picket_core::config::model::ClientDef {
@@ -982,7 +1024,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     };
 
     type Change = fn(&mut Model);
-    let past: [(&str, Option<&str>, &str, Change); 26] = [
+    let past: [(&str, Option<&str>, &str, Change); 28] = [
         ("edge", None, "too_many_listeners", |m| {
             let mut l = m.listeners["l01"].clone();
             l.id = "l99".into();
@@ -1010,7 +1052,19 @@ fn core_accepts_exactly_what_an_edge_runs() {
             m.clients[0].source_ips.push("10.3.0.1/32".into());
         }),
         ("profile", Some("admitted_sources"), "too_many", |m| {
-            m.profiles.get_mut("p").unwrap().edge.admitted_sources.push("10.3.0.2/32".into());
+            let n = one_more(m);
+            let p = m.profiles.get_mut("p").unwrap();
+            p.admitted_sources.push(picket_core::config::model::SourceRef::Network(n));
+        }),
+        ("edge", Some("firewall.always_reachable"), "too_many", |m| {
+            let n = one_more(m);
+            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
+            fw.always_reachable.push(picket_core::config::model::NetworkRef::new(n));
+        }),
+        ("edge", Some("firewall.exempt_sources"), "too_many", |m| {
+            let n = one_more(m);
+            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
+            fw.exempt_sources.push(picket_core::config::model::NetworkRef::new(n));
         }),
         ("profile", Some("ttl"), "range", |m| m.profiles.get_mut("p").unwrap().edge.ttl.max += 1),
         ("profile", Some("forward_zones"), "too_many", |m| {

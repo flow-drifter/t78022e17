@@ -11,7 +11,6 @@ import { Explain } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { SettingField } from "@/components/patterns/setting-field";
 import { ModeBadge } from "@/components/patterns/status";
-import { TagInput } from "@/components/patterns/tag-input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -19,6 +18,7 @@ import { useEntities } from "@/api/queries";
 import { profileIdFromName } from "@/lib/ids";
 import { BLOCK_RESPONSE, BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS, CATEGORY, FW_CONFIRM, FW_CONFIRM_LIMITS, FW_GRANULARITY, FW_ON_FULL, PRIVATE_REVERSE, QUERY_LOG, RESPONSE_CHECKS, label, options, term, type Term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { NetworkPicker } from "@/features/networks/network-picker";
 import { FIELDS, profileWarnings } from "./model";
 import { OrderedIdList } from "./ordered-list";
 import type { ProfileFormApi } from "./profile-form";
@@ -229,10 +229,27 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
       <Setting
         api={api}
         path="admitted_sources"
-        help="Address ranges, MAC addresses and client names admitted to this profile. By default everyone is."
+        help="Networks and client entries admitted to this profile. By default everyone is."
         effective={validator ? "The DNSSEC audit's source addresses" : undefined}
       >
-        {(control) => <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={v.admitted_sources} onChange={(x) => api.set("admitted_sources", x)} placeholder="192.168.1.0/24" />}
+        {(control) =>
+          validator ? (
+            <p id={control.id} className="text-body text-muted-foreground">
+              Core&apos;s own addresses
+            </p>
+          ) : (
+            <NetworkPicker
+              {...control}
+              allowClients
+              label="Admitted sources"
+              title="Admit networks and clients"
+              purpose="Devices on these networks, and the devices of these client entries, may use this profile. A query from anywhere else is refused before any rule is looked at."
+              empty="No one: this profile answers no one"
+              value={v.admitted_sources}
+              onChange={(x) => api.set("admitted_sources", x)}
+            />
+          )
+        }
       </Setting>
     </FormSection>
   );

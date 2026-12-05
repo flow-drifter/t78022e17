@@ -156,7 +156,8 @@ describe("an edge's settings, checked before saving", () => {
     expect(bad["logging.batch_max"]).toBe("A whole number from 1 to 1,000 records.");
     expect(Object.keys(bad).sort()).toEqual(["bundle_budget_mib", "cache.size_mib", "firewall.ack_wait_ms", "key", "limits.client_qps", "logging.batch_max", "name", "overlay_budget_mib"]);
     expect(validateEdge(values({ "firewall.interfaces": [{ name: "br0", mode: "enforce" }, { name: "br0", mode: "off" }] }), EDGE_ID, [])["firewall.interfaces"]).toBe("An interface is listed twice.");
-    expect(validateEdge(values({ "firewall.always_reachable": ["10.0.0.0/8", "nope"] }), EDGE_ID, [])["firewall.always_reachable"]).toBe("Not an address or a range: nope.");
+    // The firewall's lists name networks: what they hold is checked on the network (core refuses a name of nothing).
+    expect(validateEdge(values({ "firewall.always_reachable": [{ network: "private" }] }), EDGE_ID, [])).toEqual({});
   });
 
   it("the port-53 redirect check needs a firewall network and a plain-DNS listener that accepts its networks", () => {

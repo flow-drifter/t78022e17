@@ -1,4 +1,4 @@
-//! The browser extension downloads (core.md §1 `web`, §11 `lists.allow_cidrs`, §12 "Browser
+//! The browser extension downloads (core.md §1 `web`, §11 `lists.allow_networks`, §12 "Browser
 //! extension"; browser-extension.md §1; build-and-test.md §3).
 //!
 //! The core package carries the CI-built extension under `/usr/share/picket-core/browser-extension/`
@@ -14,7 +14,7 @@
 //!   runtime worker. Released files never change while core runs. Newest version first per
 //!   browser, versions compared part by part, numbers as numbers (`0.10` after `0.9`).
 //! - `GET /browser-extension/<file>` streams a listed build (never read whole into memory), open under
-//!   `lists.allow_cidrs` without a session (devices and browsers fetch it without credentials,
+//!   `lists.allow_networks` without a session (devices and browsers fetch it without credentials,
 //!   core.md §12); any other name is `404`, so no path outside the listing is ever read.
 //! - `GET /api/ui/v1/browser-extension` lists the builds: browser, version, file, download path, size
 //!   and SHA-256.

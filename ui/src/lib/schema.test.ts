@@ -58,7 +58,7 @@ describe("defaultValue", () => {
     expect(p.query_log).toBe("all");
     expect(p.block_response).toEqual({ ttl: 10, type: "null_ip" });
     expect(p.trial_bundles).toEqual([]);
-    expect(p.admitted_sources).toEqual(["0.0.0.0/0", "::/0"]);
+    expect(p.admitted_sources).toEqual([{ network: "everyone" }]);
     expect("system" in p).toBe(false); // read-only fields are core's to set
   });
 

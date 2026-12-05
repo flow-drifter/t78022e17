@@ -3,7 +3,7 @@
 mod pipeline;
 
 use crate::common;
-use common::bundles::{get, load, manual_feed, put_entity, ui};
+use common::bundles::{get, load, manual_feed, network, put_entity, ui};
 use common::edge::FakeEdge;
 use common::{Core, FileSave};
 use picket_core::clock::ManualTime;
@@ -662,7 +662,7 @@ async fn source_overrides_and_unknown_admission_do_not_claim_a_refusal() {
         "{r}"
     );
     let mut p = profile();
-    p["admitted_sources"] = json!(["192.0.2.0/24"]);
+    p["admitted_sources"] = network(&c, "doc-net", &["192.0.2.0/24"]).await;
     put_entity(&c, "profiles", "preview-profile", p).await;
     common::settled(&c).await;
     let mut b = body(&edge, "clean.preview.demo");
@@ -960,7 +960,7 @@ async fn sample_grants_use_the_first_scrubbed_duplicate_ttl() {
 async fn inferred_source_belongs_to_the_newest_observed_event() {
     let (c, edge) = setup().await;
     let mut p = profile();
-    p["admitted_sources"] = json!(["192.0.2.10/32"]);
+    p["admitted_sources"] = network(&c, "one-host", &["192.0.2.10/32"]).await;
     put_entity(&c, "profiles", "preview-profile", p).await;
     common::settled(&c).await;
     let now = c.state.clock.now();
@@ -1021,13 +1021,14 @@ async fn missing_address_cannot_make_a_skipped_mac_profile_look_definitive() {
     let (c, edge) = setup().await;
     let mac = "02:00:00:00:00:9b";
     let mut assigned = profile();
-    assigned["admitted_sources"] = json!(["192.0.2.0/24"]);
+    assigned["admitted_sources"] = network(&c, "doc-net", &["192.0.2.0/24"]).await;
     put_entity(&c, "profiles", "preview-profile", assigned).await;
+    let by_mac = network(&c, "by-mac", &[mac]).await;
     put_entity(
         &c,
         "profiles",
         "preview-fallback",
-        json!({"id":"preview-fallback","name":"Fallback","admitted_sources":[mac]}),
+        json!({"id":"preview-fallback","name":"Fallback","admitted_sources":by_mac}),
     )
     .await;
     put_entity(
@@ -1061,7 +1062,7 @@ async fn missing_address_cannot_make_a_skipped_mac_profile_look_definitive() {
         "preview-fallback"
     );
     let mut assigned = profile();
-    assigned["admitted_sources"] = json!([mac]);
+    assigned["admitted_sources"] = by_mac;
     put_entity(&c, "profiles", "preview-profile", assigned).await;
     common::settled(&c).await;
     b.as_object_mut().unwrap().remove("address");
@@ -1076,7 +1077,7 @@ async fn missing_address_leaves_client_range_rules_undecided() {
     let (c, edge) = setup().await;
     let mac = "02:00:00:00:00:99";
     let mut p = profile();
-    p["admitted_sources"] = json!([mac]);
+    p["admitted_sources"] = network(&c, "by-mac", &[mac]).await;
     put_entity(&c, "profiles", "preview-profile", p).await;
     let client_rules = "||client.preview.demo^$client=192.0.2.0/24\n||notclient.preview.demo^$client=~192.0.2.0/24\n";
     save(&c, &format!("{RULES}{client_rules}")).await;
@@ -1623,7 +1624,7 @@ async fn duplicate_source_prefixes_keep_the_edges_first_owner() {
         &c,
         "profiles",
         "preview-denied",
-        json!({"id":"preview-denied","name":"Denied","admitted_sources":["198.51.100.0/24"]}),
+        json!({"id":"preview-denied","name":"Denied","admitted_sources":network(&c, "test-net-2", &["198.51.100.0/24"]).await}),
     )
     .await;
     let response = ui(&c, Method::PUT, "/settings")

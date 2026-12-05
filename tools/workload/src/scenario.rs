@@ -745,7 +745,7 @@ fn compatible_field(entity: &Value, current: &'static str, previous: &'static st
 /// two bundles over them, the default profile, and each edge's limits and listener.
 async fn configure(inst: &Instance) -> Result<()> {
     let a = &inst.api;
-    a.put_settings(json!({"metrics": {"allow_cidrs": ["127.0.0.0/8"]}}))
+    a.put_settings(json!({"metrics": {"allow_networks": [{"network": "this-machine"}]}}))
         .await?;
     a.put_entity(
         "upstreams",

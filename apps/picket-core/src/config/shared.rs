@@ -333,6 +333,8 @@ pub struct Refs {
     pub upstreams: BTreeMap<String, Identity>,
     /// Every upstream's block page addresses ([`block_page_ips`]).
     pub block_page_ips: Vec<std::net::IpAddr>,
+    /// The web port's allow lists, expanded from the networks they name (`config::networks`).
+    pub allow: super::networks::AllowLists,
     /// Read from core.db. Until then (`Refs::default()`) core's resolver is a group with no
     /// member, which builds no client: nothing falls back to the host's resolver.
     pub loaded: bool,
@@ -343,6 +345,7 @@ pub fn refs(m: &Model) -> Refs {
     Refs {
         core_resolver: core_resolver(m),
         crosscheck: crosscheck(m),
+        allow: super::networks::allow_lists(m),
         loaded: true,
         upstreams: m
             .upstreams
@@ -361,7 +364,7 @@ pub fn refs(m: &Model) -> Refs {
     }
 }
 
-/// Reads what [`refs`] needs (settings, upstreams, groups and trust stores only).
+/// Reads what [`refs`] needs (settings, upstreams, groups, trust stores and networks only).
 pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     use super::model::EntityKind;
     let mut m = super::store::load_selected(c, Some(EntityKind::Upstream), &Default::default())?;
@@ -369,6 +372,7 @@ pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
         super::store::load_selected(c, Some(EntityKind::UpstreamGroup), &Default::default())?.upstream_groups;
     m.trust_stores =
         super::store::load_selected(c, Some(EntityKind::TrustStore), &Default::default())?.trust_stores;
+    m.networks = super::store::load_selected(c, Some(EntityKind::Network), &Default::default())?.networks;
     Ok(refs(&m))
 }
 

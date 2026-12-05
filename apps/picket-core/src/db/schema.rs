@@ -70,7 +70,8 @@ pub struct Schema {
 /// Version 25 stores a lookup provider's intent (`lookup_providers.intent_json`): its typed
 /// columns hold the effective definition, refreshed at each start (#12, decision record 0220).
 /// It also stores named trust stores (`trust_stores`), which upstreams, feed providers and lookup
-/// providers reference by id (`trust_store_id`) instead of holding PEM text (#11).
+/// providers reference by id (`trust_store_id`) instead of holding PEM text (#11), and the
+/// admin's networks (`networks`), which profiles, edges and settings refer to.
 pub const CORE: Schema = Schema {
     name: "core.db",
     version: 25,
@@ -264,6 +265,11 @@ CREATE TABLE trust_stores (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     pem TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE networks (
+    id TEXT PRIMARY KEY,
+    body_json TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE upstream_groups (
@@ -1884,6 +1890,7 @@ mod tests {
         "lookup_verdicts",
         "manual_files",
         "metric_outbox",
+        "networks",
         "policy_drops",
         "preset_pending",
         "profiles",

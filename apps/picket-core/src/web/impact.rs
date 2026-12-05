@@ -166,6 +166,7 @@ fn changed(before: &Model, after: &Model) -> BTreeSet<(EntityKind, String)> {
         keys(&before.trust_stores),
         keys(&after.trust_stores),
     );
+    ids(K::Network, keys(&before.networks), keys(&after.networks));
     ids(K::Profile, keys(&before.profiles), keys(&after.profiles));
     ids(K::Upstream, keys(&before.upstreams), keys(&after.upstreams));
     ids(

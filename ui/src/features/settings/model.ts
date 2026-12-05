@@ -10,12 +10,13 @@
 // stored value: it sends `null` for the key, and the setting then follows core's default, also
 // when a later version changes it. A value typed in that happens to equal the default is sent as
 // typed.
-import type { Issue, SettingsView } from "@/api/types";
+import type { Issue, SettingsView, SourceRef } from "@/api/types";
 import { ApiError } from "@/api/errors";
 import { formatSeconds, parseDuration } from "@/lib/format";
 import { deepEqual } from "@/lib/merge";
 import { isSchemaDefault, schemaDefault } from "@/lib/provenance";
 import { isAddressOrRange } from "@/components/patterns/inputs";
+import { refWords } from "@/features/profiles/model";
 import { delayLabel } from "./alert-delays";
 
 export type Settings = SettingsView["settings"];
@@ -60,7 +61,8 @@ export type Control =
   /** `maxS` null: core sets no upper bound. */
   | { kind: "duration"; units: readonly ("s" | "m" | "h" | "d")[]; minS: number; maxS: number | null; range: string }
   | { kind: "int"; unit: string; min: number; max: number }
-  | { kind: "ranges"; placeholder?: string }
+  /** References to networks (decision record 0220, "Networks"); `empty` says what none means. */
+  | { kind: "networks"; empty: string; purpose: string }
   /** IP addresses as literals, no ranges (settings.rs `normalize_web_addresses`). */
   | { kind: "addresses"; placeholder?: string }
   | { kind: "names"; placeholder?: string }
@@ -95,9 +97,9 @@ export const SETTINGS: SettingDef[] = [
   { key: "web.names", tab: "web", label: "Names of this server", help: "DNS names people open this page by. They must be under one of the LAN CA's zones. The managed certificate is issued for them, and requests for any other name are refused.", control: { kind: "names", placeholder: "picket.home.arpa" } },
   { key: "web.addresses", tab: "web", label: "Extra addresses of this server", help: "IP addresses this server is reached at that it does not have itself, such as a forwarded or translated address. Private addresses are also put into the managed certificate; a public address needs a certificate file or a name.", control: { kind: "addresses", placeholder: "192.168.1.10" } },
   { key: "web.http_port", tab: "web", label: "Plain HTTP port for lists", help: "An extra port without encryption that serves only browser lists and the LAN CA certificate, for devices that do not trust the LAN CA yet. Leave empty to have none.", control: { kind: "optional-port" }, applies: "restart" },
-  { key: "web.allow_cidrs", tab: "web", label: "Who may open this page", help: "Addresses and ranges allowed to reach this page, the API and the health check. Everything else is refused.", control: { kind: "ranges" } },
-  { key: "lists.allow_cidrs", tab: "web", label: "Who may download lists", help: "Addresses and ranges allowed to download browser lists, the LAN CA certificate and the browser extension.", control: { kind: "ranges" } },
-  { key: "metrics.allow_cidrs", tab: "web", label: "Who may read the metrics export", help: "Addresses and ranges allowed to read the metrics export for monitoring systems (/metrics). With none, the export is off.", control: { kind: "ranges" } },
+  { key: "web.allow_networks", tab: "web", label: "Who may open this page", help: "Networks allowed to reach this page, the API and the health check. Everything else is refused.", control: { kind: "networks", empty: "Nobody: every request is refused", purpose: "Requests from these networks' addresses may reach this page, the API and the health check. Everything else is refused, this browser included if it is not on one of them." } },
+  { key: "lists.allow_networks", tab: "web", label: "Who may download lists", help: "Networks allowed to download browser lists, the LAN CA certificate and the browser extension.", control: { kind: "networks", empty: "Nobody: downloads are refused", purpose: "Devices on these networks may download browser lists, the LAN CA certificate and the browser extension." } },
+  { key: "metrics.allow_networks", tab: "web", label: "Who may read the metrics export", help: "Networks allowed to read the metrics export for monitoring systems (/metrics). With none, the export is off.", control: { kind: "networks", empty: "Nobody: the export is off", purpose: "Monitoring systems on these networks may read /metrics. With none, the export is off." } },
   { key: "web.session_idle", tab: "web", label: "Sign out after inactivity", help: "A sign-in ends this long after its last request from any open tab. Live updates do not count as activity.", control: { kind: "duration", units: ["m", "h", "d"], minS: 300, maxS: 7 * 86_400, range: "between 5 minutes and 7 days" }, applies: "sessions" },
   { key: "web.session_lifetime", tab: "web", label: "Longest sign-in", help: "A sign-in ends this long after it began, however active it is. At least the inactivity time.", control: { kind: "duration", units: ["m", "h", "d"], minS: 300, maxS: 30 * 86_400, range: "at least the inactivity time and at most 30 days" }, applies: "sessions" },
   { key: "edge_api.port", tab: "web", label: "Edge port", help: "The port edges connect to. Edges that are already set up keep using the port they were given: change it only together with them.", control: { kind: "port" }, applies: "restart" },
@@ -214,7 +216,8 @@ export function valueWords(key: string, value: unknown): string | undefined {
   if (c.kind === "int") return `${Number(value).toLocaleString("en-US")} ${c.unit}`;
   if (c.kind === "port") return typeof value === "number" || typeof value === "string" ? String(value) : "";
   if (c.kind === "optional-port") return value === null ? "no port" : typeof value === "number" || typeof value === "string" ? String(value) : "";
-  if (c.kind === "ranges" || c.kind === "addresses" || c.kind === "names") return Array.isArray(value) && value.length > 0 ? value.join(", ") : "none";
+  if (c.kind === "networks") return Array.isArray(value) && value.length > 0 ? (value as SourceRef[]).map(refWords).join(", ") : "none";
+  if (c.kind === "addresses" || c.kind === "names") return Array.isArray(value) && value.length > 0 ? value.join(", ") : "none";
   if (c.kind === "path") return value === null ? "none" : typeof value === "string" ? value : "";
   if (typeof value === "boolean") return value ? "on" : "off";
   return undefined;
@@ -327,10 +330,6 @@ export function validate(v: Values): Record<string, string> {
       const secs = parseDuration(x as string);
       if (secs === null || secs < c.minS || (c.maxS !== null && secs > c.maxS)) bad[s.key] = `Enter a time ${c.range}.`;
     }
-    if (c.kind === "ranges" && Array.isArray(x)) {
-      if (x.some((r) => !isAddressOrRange(String(r)))) bad[s.key] = "Every entry must be an IP address or a range such as 192.168.1.0/24.";
-      else if (x.length > MAX_RANGES) bad[s.key] = `At most ${MAX_RANGES.toLocaleString("en-US")} entries.`;
-    }
     if (c.kind === "addresses" && Array.isArray(x)) {
       const notAddress = x.map(String).filter((r) => !isAddress(r));
       const notUnicast = x.map(String).filter((r) => isAddress(r) && !isUnicast(r));
@@ -363,7 +362,6 @@ export function validate(v: Values): Record<string, string> {
     if (!(Number.isInteger(cc.max_per_minute) && cc.max_per_minute >= 1 && cc.max_per_minute <= 100_000)) problems.push("the lookup limit must be from 1 to 100,000 per minute");
     const w = parseDuration(cc.dedupe_window);
     if (w === null || w < WINDOW_S.min || w > WINDOW_S.max) problems.push("the repeat time must be between 1 minute and 30 days");
-    if (cc.block_page_ips.some((r) => !isAddress(r))) problems.push("every block page address must be one IP address, not a range");
     if (problems.length > 0) bad.crosscheck = `${problems.join("; ")}.`.replace(/^./, (c) => c.toUpperCase());
   }
   const r = v.resolver as ResolverValue | undefined;
@@ -388,7 +386,6 @@ export type Crosscheck = NonNullable<Settings["crosscheck"]> & {
   sinkhole: boolean;
   dedupe_window: string;
   max_per_minute: number;
-  block_page_ips: string[];
   group?: string | null;
 };
 export type ResolverValue = NonNullable<Settings["resolver"]>;

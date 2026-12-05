@@ -113,17 +113,56 @@ fn selection_model(current: &Model, cfg: &EdgeConfig) -> Model {
         })
         .collect();
     m.profiles.clear();
+    m.networks.clear();
     for (id, p) in &cfg.profiles {
+        let admitted_sources = published_sources(&mut m, id, &p.admitted_sources);
         m.profiles.insert(
             id.clone(),
             crate::config::model::ProfileDef {
                 id: id.clone(),
+                admitted_sources,
                 edge: p.clone(),
                 ..Default::default()
             },
         );
     }
     m
+}
+
+/// A published profile's admitted sources as references again, as far as the edge reads them
+/// (`Clients::admission`, at most [`picket_api::edge_limits::PROFILE_SOURCES`]): its ranges and
+/// MACs as a network of its own (an id no stored network can have), its client names as client
+/// entries, and anything else left out, as the edge leaves it out.
+fn published_sources(
+    m: &mut Model,
+    profile: &str,
+    sources: &[String],
+) -> Vec<crate::config::model::SourceRef> {
+    use crate::config::model::{NetworkDef, SourceRef};
+    let sources = &sources[..sources.len().min(picket_api::edge_limits::PROFILE_SOURCES)];
+    let id = format!("published:{profile}");
+    let mut refs = Vec::new();
+    let mut entries = Vec::new();
+    for s in sources {
+        if crate::config::networks::parse_entry(s).is_some() {
+            entries.push(s.clone());
+        } else if m.clients.iter().any(|c| &c.name == s) {
+            refs.push(SourceRef::Client(s.clone()));
+        }
+    }
+    if !entries.is_empty() {
+        m.networks.insert(
+            id.clone(),
+            NetworkDef {
+                id: id.clone(),
+                name: id.clone(),
+                entries,
+                system: false,
+            },
+        );
+        refs.insert(0, SourceRef::Network(id));
+    }
+    refs
 }
 
 fn unavailable(message: impl Into<String>) -> ApiError {
@@ -860,9 +899,7 @@ fn evaluate(
             client.source_ips.truncate(lim::CLIENT_SOURCES);
             client.tags.truncate(lim::CLIENT_TAGS);
         }
-        for profile in model.profiles.values_mut() {
-            profile.edge.admitted_sources.truncate(lim::PROFILE_SOURCES);
-        }
+        // A profile's admitted sources were cut to what the edge reads in `selection_model`.
     }
     let mut selected = protection::configured(&model, mac, ip);
     if let Some(id) = &b.profile {

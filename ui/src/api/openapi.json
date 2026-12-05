@@ -2824,6 +2824,14 @@
             },
             "type": "array"
           },
+          "networks": {
+            "default": [],
+            "description": "The admin's networks; the built-in ones come with the release.",
+            "items": {
+              "$ref": "#/components/schemas/NetworkDef"
+            },
+            "type": "array"
+          },
           "profiles": {
             "default": [],
             "items": {
@@ -4114,7 +4122,7 @@
             ]
           },
           "firewall": {
-            "$ref": "#/components/schemas/FirewallConfig",
+            "$ref": "#/components/schemas/EdgeFirewall",
             "default": {
               "ack_wait_ms": 20,
               "always_reachable": [],
@@ -4184,6 +4192,42 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "EdgeFirewall": {
+        "description": "An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references\nto networks. Rendering an edge's config expands them to the networks' address ranges\n(`config::networks`), so the edge receives the same strings as before.",
+        "properties": {
+          "ack_wait_ms": {
+            "default": 20,
+            "description": "How long an answer waits for the firewall to let its addresses through, in ms (0–2000).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "always_reachable": {
+            "default": [],
+            "description": "Networks every device may reach without a DNS answer, such as a local server reached by\naddress. Their address ranges apply; MAC addresses don't.",
+            "items": {
+              "$ref": "#/components/schemas/NetworkRef"
+            },
+            "type": "array"
+          },
+          "exempt_sources": {
+            "default": [],
+            "description": "Networks whose devices' connections the firewall lets through unchecked; their DNS\nqueries are still filtered. Their address ranges apply; MAC addresses don't.",
+            "items": {
+              "$ref": "#/components/schemas/NetworkRef"
+            },
+            "type": "array"
+          },
+          "interfaces": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/FwInterface"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -4580,7 +4624,7 @@
             ]
           },
           "firewall": {
-            "$ref": "#/components/schemas/FirewallConfig",
+            "$ref": "#/components/schemas/EdgeFirewall",
             "default": {
               "ack_wait_ms": 20,
               "always_reachable": [],
@@ -4791,6 +4835,7 @@
           "upstream_group",
           "proxy",
           "trust_store",
+          "network",
           "forward_zone",
           "feed_provider",
           "feed",
@@ -5533,6 +5578,7 @@
               "forward_zones": [],
               "listeners": [],
               "lookup_providers": [],
+              "networks": [],
               "profiles": [],
               "proxies": [],
               "secrets": [],
@@ -6472,38 +6518,6 @@
         "required": [
           "match"
         ],
-        "type": "object"
-      },
-      "FirewallConfig": {
-        "properties": {
-          "ack_wait_ms": {
-            "default": 20,
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "always_reachable": {
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "exempt_sources": {
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "interfaces": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/FwInterface"
-            },
-            "type": "array"
-          }
-        },
         "type": "object"
       },
       "FirmwareMin": {
@@ -8469,14 +8483,15 @@
       },
       "ListsSettings": {
         "properties": {
-          "allow_cidrs": {
+          "allow_networks": {
             "default": [
-              "0.0.0.0/0",
-              "::/0"
+              {
+                "network": "everyone"
+              }
             ],
-            "description": "Who may fetch browser lists, the LAN CA root and the extension downloads.",
+            "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NetworkRef"
             },
             "type": "array"
           },
@@ -11222,11 +11237,11 @@
       },
       "MetricsSettings": {
         "properties": {
-          "allow_cidrs": {
+          "allow_networks": {
             "default": [],
-            "description": "Ranges that may read `GET /metrics`; empty turns the export off.",
+            "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't).",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NetworkRef"
             },
             "type": "array"
           }
@@ -11402,6 +11417,75 @@
           "named_at",
           "lag_s",
           "state"
+        ],
+        "type": "object"
+      },
+      "NetworkDef": {
+        "additionalProperties": false,
+        "description": "A named set of address ranges and MAC addresses that profiles, edges and settings refer to\nby id. The built-in ones (`everyone`, `private`, `this-machine`) come from code: they are\nlisted with `system: true` and can't be edited or deleted.",
+        "properties": {
+          "entries": {
+            "description": "Address ranges (CIDR), single addresses and MAC addresses (`aa:bb:cc:dd:ee:ff`): 1 to\n256, each once. A MAC address matches only on an edge that sees the device on its own\nnetwork, and only where a consumer matches devices by MAC (a profile's admitted sources).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Stable id (`[a-z0-9-_]`); the built-in networks' ids are reserved.",
+            "type": "string"
+          },
+          "name": {
+            "description": "How pickers list the network.",
+            "type": "string"
+          },
+          "system": {
+            "default": false,
+            "description": "Built in (read-only).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "NetworkDefPage": {
+        "description": "A page of NetworkDef items (cursor pagination).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkDef"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "NetworkRef": {
+        "additionalProperties": false,
+        "description": "One entry of a list of networks only, such as an allow list: `{\"network\": \"<id>\"}`.",
+        "properties": {
+          "network": {
+            "description": "A network's id, built in or the admin's.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "network"
         ],
         "type": "object"
       },
@@ -12996,12 +13080,13 @@
         "properties": {
           "admitted_sources": {
             "default": [
-              "0.0.0.0/0",
-              "::/0"
+              {
+                "network": "everyone"
+              }
             ],
-            "description": "Address ranges, MACs and client names admitted; default everyone.",
+            "description": "Networks and client entries admitted to this profile; by default everyone\n(`[{\"network\": \"everyone\"}]`). A query from elsewhere is refused before any rule is looked\nat. Edges receive the networks' ranges and MAC addresses and the client entries' names.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/SourceRef"
             },
             "type": "array"
           },
@@ -16692,9 +16777,10 @@
           "lists": {
             "$ref": "#/components/schemas/ListsSettings",
             "default": {
-              "allow_cidrs": [
-                "0.0.0.0/0",
-                "::/0"
+              "allow_networks": [
+                {
+                  "network": "everyone"
+                }
               ],
               "profile_recheck_interval": "30m"
             }
@@ -16708,7 +16794,7 @@
           "metrics": {
             "$ref": "#/components/schemas/MetricsSettings",
             "default": {
-              "allow_cidrs": []
+              "allow_networks": []
             }
           },
           "resolver": {
@@ -16739,9 +16825,10 @@
             "$ref": "#/components/schemas/WebSettings",
             "default": {
               "addresses": [],
-              "allow_cidrs": [
-                "0.0.0.0/0",
-                "::/0"
+              "allow_networks": [
+                {
+                  "network": "everyone"
+                }
               ],
               "cert_file": null,
               "http_port": null,
@@ -17056,16 +17143,17 @@
           },
           "lists": {
             "properties": {
-              "allow_cidrs": {
+              "allow_networks": {
                 "anyOf": [
                   {
                     "default": [
-                      "0.0.0.0/0",
-                      "::/0"
+                      {
+                        "network": "everyone"
+                      }
                     ],
-                    "description": "Who may fetch browser lists, the LAN CA root and the extension downloads.",
+                    "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone.",
                     "items": {
-                      "type": "string"
+                      "$ref": "#/components/schemas/NetworkRef"
                     },
                     "type": "array"
                   },
@@ -17073,7 +17161,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Who may fetch browser lists, the LAN CA root and the extension downloads."
+                "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone."
               },
               "profile_recheck_interval": {
                 "anyOf": [
@@ -17113,13 +17201,13 @@
           },
           "metrics": {
             "properties": {
-              "allow_cidrs": {
+              "allow_networks": {
                 "anyOf": [
                   {
                     "default": [],
-                    "description": "Ranges that may read `GET /metrics`; empty turns the export off.",
+                    "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't).",
                     "items": {
-                      "type": "string"
+                      "$ref": "#/components/schemas/NetworkRef"
                     },
                     "type": "array"
                   },
@@ -17127,7 +17215,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Ranges that may read `GET /metrics`; empty turns the export off."
+                "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't)."
               }
             },
             "type": "object"
@@ -17346,16 +17434,17 @@
                 ],
                 "description": "Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter\nthe managed certificate; other addresses need a file certificate or a configured DNS name\nfor verified HTTPS. This does not change binding or client access."
               },
-              "allow_cidrs": {
+              "allow_networks": {
                 "anyOf": [
                   {
                     "default": [
-                      "0.0.0.0/0",
-                      "::/0"
+                      {
+                        "network": "everyone"
+                      }
                     ],
-                    "description": "Who may reach the UI, the UI API and `/healthz`.",
+                    "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone.",
                     "items": {
-                      "type": "string"
+                      "$ref": "#/components/schemas/NetworkRef"
                     },
                     "type": "array"
                   },
@@ -17363,7 +17452,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Who may reach the UI, the UI API and `/healthz`."
+                "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone."
               },
               "cert_file": {
                 "anyOf": [
@@ -17823,6 +17912,37 @@
             "const": "managed",
             "description": "Set by core, never inherited (identity, relationships, runtime state).",
             "type": "string"
+          }
+        ]
+      },
+      "SourceRef": {
+        "description": "One entry of a list of networks and client entries, such as a profile's admitted sources:\n`{\"network\": \"<id>\"}` or `{\"client\": \"<name>\"}`.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A network's id, built in or the admin's.",
+            "properties": {
+              "network": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "network"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A client entry's name: its MACs and address ranges.",
+            "properties": {
+              "client": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "client"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -19699,14 +19819,15 @@
             },
             "type": "array"
           },
-          "allow_cidrs": {
+          "allow_networks": {
             "default": [
-              "0.0.0.0/0",
-              "::/0"
+              {
+                "network": "everyone"
+              }
             ],
-            "description": "Who may reach the UI, the UI API and `/healthz`.",
+            "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NetworkRef"
             },
             "type": "array"
           },
@@ -28398,6 +28519,283 @@
         ]
       }
     },
+    "/api/ui/v1/networks": {
+      "get": {
+        "operationId": "listNetworks",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkDefPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List networks",
+        "tags": [
+          "networks"
+        ]
+      },
+      "post": {
+        "operationId": "createNetworks",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetworkDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Create one of the networks",
+        "tags": [
+          "networks"
+        ]
+      }
+    },
+    "/api/ui/v1/networks/{id}": {
+      "delete": {
+        "operationId": "deleteNetworks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Delete one of the networks",
+        "tags": [
+          "networks"
+        ]
+      },
+      "get": {
+        "operationId": "getNetworks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkDef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get one of the networks",
+        "tags": [
+          "networks"
+        ]
+      },
+      "put": {
+        "operationId": "putNetworks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetworkDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Replace one of the networks",
+        "tags": [
+          "networks"
+        ]
+      }
+    },
     "/api/ui/v1/openapi.json": {
       "get": {
         "operationId": "getOpenApi",
@@ -29506,6 +29904,7 @@
                 "upstream_group",
                 "proxy",
                 "trust_store",
+                "network",
                 "forward_zone",
                 "feed_provider",
                 "feed",
