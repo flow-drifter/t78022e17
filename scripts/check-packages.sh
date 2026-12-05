@@ -517,8 +517,8 @@ core_tls() {
 core_curl() { core_tls && PICKET_CORE_TLS=$work/core-tls "$root/scripts/core-curl.sh" "$@"; }
 
 # package-transitions.py with core's address, session cookie, LAN CA root, certificate name and
-# certificate. A long call (wait-applied) keeps the certificate it started with: if core re-issued
-# it meanwhile, the call fails rather than trust another.
+# certificate. The certificate is a copy (core's files are root's): a long call (wait-applied)
+# keeps the one it started with, and fails if core re-issues it meanwhile.
 e2_at() { # core base URL, package-transitions.py arguments
 	e2_base=$1
 	shift
@@ -1536,7 +1536,10 @@ prepare_reboot_rootfs() {
 	as_root cp -R "$out/ui/dist" "$rootfs/root/picket-check/ui-dist" || return 1
 	as_root install -m 0755 "$root/scripts/package-transitions.py" "$rootfs/root/picket-check/package-transitions.py" || return 1
 	as_root install -m 0755 "$root/scripts/core-curl.sh" "$rootfs/root/picket-check/core-curl.sh" || return 1
-	# package-transitions.py with the guest core's address, session, LAN CA root and certificate name.
+	# package-transitions.py with the guest core's address, session, LAN CA root, certificate name and
+	# certificate. As root it reads core's own files on every connection, so a certificate core
+	# re-issues during a long call (still from its root, for the same name) is accepted: only core
+	# writes those files.
 	cat <<EOF | as_root tee "$rootfs/root/picket-check/e2" >/dev/null || return 1
 #!/bin/sh
 set -eu
