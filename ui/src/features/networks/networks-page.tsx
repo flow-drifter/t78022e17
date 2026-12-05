@@ -35,14 +35,9 @@ function Users({ users }: { users: Consumer[] | null }) {
   );
 }
 
-export function NetworksPage() {
-  const networks = useEntities("networks");
-  const profiles = useEntities("profiles");
-  const edges = useEdges();
-  const settings = useSettings();
-  // Never "Not used" while a part of what could use it is unread.
-  const usersOf = (n: NetworkDef) => (profiles.data && edges.data && settings.data ? networkUsers(n.id, profiles.data, edges.data, settings.data.settings) : null);
-  const columns: Column<NetworkDef>[] = [
+/** The networks table's columns; `usersOf` says what uses a network, or null while that is not known. */
+function networkColumns(usersOf: (n: NetworkDef) => ReturnType<typeof networkUsers> | null): Column<NetworkDef>[] {
+  return [
     {
       id: "name",
       header: "Name",
@@ -61,6 +56,16 @@ export function NetworksPage() {
     { id: "preview", header: "Addresses", priority: "detail", cell: (n) => <Mono className="text-small">{entrySummary(n.entries)}</Mono> },
     { id: "users", header: "Used by", priority: "detail", from: "md", cell: (n) => <Users users={usersOf(n)} /> },
   ];
+}
+
+export function NetworksPage() {
+  const networks = useEntities("networks");
+  const profiles = useEntities("profiles");
+  const edges = useEdges();
+  const settings = useSettings();
+  // Never "Not used" while a part of what could use it is unread.
+  const usersOf = (n: NetworkDef) => (profiles.data && edges.data && settings.data ? networkUsers(n.id, profiles.data, edges.data, settings.data.settings) : null);
+  const columns = networkColumns(usersOf);
   return (
     <div className="space-y-4">
       <PageHeader

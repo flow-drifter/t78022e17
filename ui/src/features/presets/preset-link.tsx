@@ -1,6 +1,7 @@
 // "Preset: Quad9 (`quad9`)" wherever an object names a preset, linking to the preset's entry on the
 // Presets page (every preset the release ships, by kind: features/presets/presets-page.tsx).
 import { Link } from "@tanstack/react-router";
+import type { ResolvedLayer } from "@/api/types";
 import { PresetName } from "@/features/lists/live";
 import { cn } from "@/lib/utils";
 
@@ -27,4 +28,9 @@ export function PresetLink({ kind, title, id, module, badge, className }: { kind
       <PresetName title={title} id={id} />
     </Link>
   );
+}
+
+/** A preset layer of an inherits chain as a link to the preset, for `InheritsPanel`'s `preset`. */
+export function presetLayerLink(kind: PresetKind, module?: string) {
+  return (l: ResolvedLayer) => <PresetLink kind={kind} module={module} title={l.title || l.id || ""} id={l.id ?? ""} />;
 }

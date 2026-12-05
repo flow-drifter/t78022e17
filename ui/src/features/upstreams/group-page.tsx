@@ -39,7 +39,7 @@ import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
 import { MAX_ASKED_MEMBERS, consumersFrom, encryptedGroupProblem, groupTransport, groupUsers, isPlainUpstream, lookupGroupOf, lookupGroupProblem, resolverGroupOf, type GroupNamers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
 import { MAX_PRESET_GROUP_ID, OWNED_SEP, getGroupResolved, resolveGroupDraft, useDraftView, useGroupPresets, useGroupResolved, usePresetMembers, type PresetMember } from "./data";
-import { PresetLink } from "@/features/presets/preset-link";
+import { PresetLink, presetLayerLink } from "@/features/presets/preset-link";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
 
 export const groupFollowKey = (id: string) => `upstream-group:${id}`;
@@ -277,13 +277,20 @@ function PresetMemberRow({ m, linked, onToggle }: { m: PresetMember; linked: boo
   );
 }
 
+/** "4 of 5 asked · 1 left out": how many of a preset's members the group asks; nothing without members. */
+function membersTally(total: number, left: number): string | undefined {
+  if (total === 0) return undefined;
+  const out = left > 0 ? ` · ${left} left out` : "";
+  return `${total - left} of ${total} asked${out}`;
+}
+
 /** The members a preset gives the group, in the preset's order, each with Leave out / Include (`exclude`). */
 function PresetMembers({ members, reading, problem, presetTitle, presetId, linked, onToggle, field }: { members: PresetMember[]; reading: boolean; problem: string | null; presetTitle: string; presetId: string; linked: boolean; onToggle: (slot: string) => void; field: { id: string; error: string | null } }) {
   const left = members.filter((m) => m.excluded).length;
   return (
     <FormSection
       title="Members from the preset"
-      tally={members.length > 0 ? `${members.length - left} of ${members.length} asked${left > 0 ? ` · ${left} left out` : ""}` : undefined}
+      tally={membersTally(members.length, left)}
       description={
         <>
           The upstreams this group gets from <PresetLink kind="group" title={presetTitle} id={presetId} />, in the preset&apos;s order. Picket builds them on every read, so a release that changes the service&apos;s addresses changes them with no save here. They take no settings of their own; leave one out to stop asking it.
@@ -295,9 +302,9 @@ function PresetMembers({ members, reading, problem, presetTitle, presetId, linke
         <p role="alert" className="text-small text-critical-foreground">
           Core cannot build the preset: {problem}
         </p>
-      ) : members.length === 0 ? (
-        <p className="text-small text-muted-foreground">{reading ? "Asking core which members the preset gives…" : "The preset gives no members."}</p>
-      ) : (
+      ) : null}
+      {!problem && members.length === 0 && <p className="text-small text-muted-foreground">{reading ? "Asking core which members the preset gives…" : "The preset gives no members."}</p>}
+      {!problem && members.length > 0 && (
         <ol aria-label="Members from the preset" className="divide-y rounded-md border" id={field.id} tabIndex={-1}>
           {members.map((m) => (
             <PresetMemberRow key={m.id} m={m} linked={linked} onToggle={() => onToggle(m.slot)} />
@@ -440,6 +447,25 @@ function suggestedName(presets: PresetInfo[] | undefined, p: PresetRef | null): 
   return profile ? `${title} ${profile}` : title;
 }
 
+/** Under the change-preset preview: how many members the group has now, and how many the preset gives. */
+function membersChange(kept: number, excluding: boolean) {
+  return (draft: ResolvedView | undefined) => {
+    const ids = (draft?.effective as { members?: string[] } | undefined)?.members ?? [];
+    return (
+      <p className="text-small" data-slot="preset-members-change">
+        Members: {kept} now → {ids.length} from this preset{excluding ? " (the members left out now are included again)" : ""}.
+      </p>
+    );
+  };
+}
+
+/** What becomes of the group's own upstreams when its preset goes. */
+function ownUpstreamsWords(n: number): string {
+  if (n === 0) return " The group has no upstreams of its own, so add one before saving.";
+  const stay = n === 1 ? "upstream stays" : `${n} upstreams stay`;
+  return ` Its own ${stay}.`;
+}
+
 /** Change preset… and Remove preset on a saved group's "Inherits from". */
 function PresetActions({ presets, v, view, source, members, onPreset, isSet }: { presets: PresetInfo[]; v: GroupValues; view: ResolvedView; source: ResolvedView | undefined; members: PresetMember[]; onPreset: (p: PresetRef | null) => void; isSet: (k: string) => boolean }) {
   const [open, setOpen] = React.useState<"change" | "remove" | null>(null);
@@ -466,14 +492,7 @@ function PresetActions({ presets, v, view, source, members, onPreset, isSet }: {
           queryKey={["upstream-group-draft", "change", v.id]}
           fields={PRESET_FIELDS}
           isSet={isSet}
-          extra={(draft) => {
-            const ids = (draft?.effective as { members?: string[] } | undefined)?.members ?? [];
-            return (
-              <p className="text-small" data-slot="preset-members-change">
-                Members: {kept.length} now → {ids.length} from this preset{v.exclude.length > 0 ? " (the members left out now are included again)" : ""}.
-              </p>
-            );
-          }}
+          extra={membersChange(kept.length, v.exclude.length > 0)}
           onApply={(p) => {
             onPreset(p);
             setOpen(null);
@@ -493,7 +512,7 @@ function PresetActions({ presets, v, view, source, members, onPreset, isSet }: {
             <p className="text-small font-medium text-critical-foreground" data-slot="members-go">
               {kept.length === 1 ? "Its 1 member from the preset goes with it" : `Its ${kept.length} members from the preset go with it`}
               {kept.length > 0 ? `: ${kept.map((m) => m.def?.name || m.id).join(", ")}.` : "."}
-              {v.upstreams.length === 0 ? " The group has no upstreams of its own, so add one before saving." : ` Its own ${v.upstreams.length === 1 ? "upstream stays" : `${v.upstreams.length} upstreams stay`}.`}
+              {ownUpstreamsWords(v.upstreams.length)}
             </p>
           }
           onApply={() => {
@@ -579,7 +598,7 @@ function GroupInherits({ v, view, source, isSet, children }: { v: GroupValues; v
       own="This group"
       what="group"
       setLabels={(["strategy", "optimistic"] as const).filter((k) => isSet(k)).map((k) => LABELS[k])}
-      preset={(l) => <PresetLink kind="group" title={l.title || l.id || ""} id={l.id ?? ""} />}
+      preset={presetLayerLink("group")}
       problem={
         problem ? (
           <p role="alert" className="text-small text-critical-foreground">

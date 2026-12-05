@@ -164,13 +164,23 @@ function choicesOf(s: SchemaObject, root: SchemaRoot): { value: string; label?: 
   });
 }
 
+/** What a parameter's value must look like, in words: a profile name, or the pattern its schema gives. */
+const patternWords = (key: string, pattern: string) => (key === "profile" ? "letters and digits only, up to 32." : `not in the form ${pattern}.`);
+
+/** A parameter's chosen value: set here, else its default, else its first choice. */
+function currentChoice(value: unknown, fallback: unknown, first: string | undefined): string {
+  if (typeof value === "string") return value;
+  if (typeof fallback === "string") return fallback;
+  return first ?? "";
+}
+
 /** Why parameters do not build, as far as their schema tells (a required one missing, a pattern not matched), or null. */
 export function paramsProblem(schema: unknown, value: unknown): string | null {
   const v = isPlain(value) ? value : {};
   for (const p of paramsOf(schema)) {
     const x = v[p.key];
     if (p.required && (x === undefined || x === null || x === "")) return `${p.label} is needed.`;
-    if (typeof x === "string" && x !== "" && p.schema.pattern && !new RegExp(p.schema.pattern).test(x)) return `${p.label}: ${p.key === "profile" ? "letters and digits only, up to 32." : `not in the form ${p.schema.pattern}.`}`;
+    if (typeof x === "string" && x !== "" && p.schema.pattern && !new RegExp(p.schema.pattern).test(x)) return `${p.label}: ${patternWords(p.key, p.schema.pattern)}`;
   }
   return null;
 }
@@ -198,7 +208,7 @@ export function PresetParams({ schema, value, onChange, idPrefix }: { schema: un
       {params.map((p) => {
         const id = `${idPrefix}-${p.key}`;
         if (p.choices.length > 0) {
-          const current = typeof v[p.key] === "string" ? (v[p.key] as string) : typeof p.schema.default === "string" ? p.schema.default : (p.choices[0]?.value ?? "");
+          const current = currentChoice(v[p.key], p.schema.default, p.choices[0]?.value);
           const choices = p.choices.map((o) => ({ value: o.value, label: VALUE_WORDS[o.value] ?? o.label ?? o.value }));
           const choose = (x: string | null) => set(p.key, x === null || x === p.schema.default ? undefined : x);
           if (choices.length <= 2) return <Choice key={p.key} legend={p.label} help={p.help} options={choices} value={current} onChange={choose} field={{ id, error: null }} />;
@@ -234,7 +244,12 @@ export interface PresetField {
   say?: (v: unknown) => string;
 }
 
-const sayDefault = (v: unknown) => (v === null || v === undefined || v === "" ? "none" : typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : Array.isArray(v) ? (v.length === 0 ? "none" : `${v.length} entries`) : JSON.stringify(v));
+function sayDefault(v: unknown): string {
+  if (v === null || v === undefined || v === "") return "none";
+  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
+  if (Array.isArray(v)) return v.length === 0 ? "none" : `${v.length} entries`;
+  return JSON.stringify(v);
+}
 
 /** What a draft view changes against the current one, field by field: inherited values only (a value set here keeps its value). */
 function changesOf(fields: PresetField[], now: ResolvedView | undefined, next: ResolvedView | undefined, isSet: (path: string) => boolean) {
@@ -249,6 +264,19 @@ function changesOf(fields: PresetField[], now: ResolvedView | undefined, next: R
 }
 
 /** The fields a draft changes, as a list; nothing to say when none changes. */
+/** What removing the preset changes: core's preview failed, the changes, or core still being asked. */
+function PreviewChanges({ error, ready, changes }: { error: unknown; ready: boolean; changes: ReturnType<typeof changesOf> }) {
+  if (error) {
+    return (
+      <p role="alert" className="text-small text-critical-foreground">
+        Core could not preview it: {errorMessage(error)}
+      </p>
+    );
+  }
+  if (ready) return <ChangeList changes={changes} empty="No value it inherits changes." />;
+  return <output className="text-small text-muted-foreground">Asking core…</output>;
+}
+
 function ChangeList({ changes, empty }: { changes: ReturnType<typeof changesOf>; empty: string }) {
   if (changes.length === 0) return <p className="text-small text-muted-foreground">{empty}</p>;
   return (
@@ -407,15 +435,7 @@ export function RemovePresetDialog({
         </DialogHeader>
         <section aria-label="What stops being inherited" className="space-y-1.5">
           <h3 className="text-body font-medium">What stops being inherited</h3>
-          {draft.error ? (
-            <p role="alert" className="text-small text-critical-foreground">
-              Core could not preview it: {errorMessage(draft.error)}
-            </p>
-          ) : draft.data ? (
-            <ChangeList changes={changes} empty="No value it inherits changes." />
-          ) : (
-            <output className="text-small text-muted-foreground">Asking core…</output>
-          )}
+          <PreviewChanges error={draft.error} ready={!!draft.data} changes={changes} />
           {extra}
         </section>
         <DialogFooter>

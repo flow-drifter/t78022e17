@@ -851,6 +851,12 @@ export function ObjectArrayItems({
   );
 }
 
+/** A map value's scope for a stored secret (its field, the field's description and its key), or none: the same object while they stay the same. */
+function MapValueScope({ on, field, description, valueKey, children }: { on: boolean; field: string; description?: string; valueKey: string; children: React.ReactNode }) {
+  const scope = React.useMemo(() => (on ? { field, description, key: valueKey } : null), [on, field, description, valueKey]);
+  return <SecretScope.Provider value={scope}>{children}</SecretScope.Provider>;
+}
+
 function MapControl(p: ControlProps) {
   const ctx = useCtx();
   const { c, id, value, onChange, disabled } = p;
@@ -884,9 +890,9 @@ function MapControl(p: ControlProps) {
                 {displayValue(k)}
               </code>
             </label>
-            <SecretScope.Provider value={secretValues ? { field: p.label, description: c.schema.description, key: k } : null}>
+            <MapValueScope on={secretValues} field={p.label} description={c.schema.description} valueKey={k}>
               <Field schema={vs} name="" path={path} value={v} required depth={p.depth + 1} onChange={(nv) => onChange({ ...obj, [k]: nv })} />
-            </SecretScope.Provider>
+            </MapValueScope>
             {!disabled && (
               <Button
                 variant="ghost"

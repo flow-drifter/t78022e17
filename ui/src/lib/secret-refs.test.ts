@@ -29,10 +29,22 @@ describe("secret references", () => {
 
   it("put core's descriptions in the UI's words, without the reference syntax", () => {
     expect(withoutSecretSyntax("A read-only GitHub token, as `${secret:name}`; sent to GitHub only.")).toBe("A read-only GitHub token from a stored secret; sent to GitHub only.");
+    expect(withoutSecretSyntax("A token ,  as `${secret:a}` or, as `${secret:b}`.")).toBe("A token from a stored secret or from a stored secret.");
     expect(withoutSecretSyntax("Request headers; values may reference secrets as `${secret:name}`.")).toBe("Request headers; may use stored secrets.");
     expect(withoutSecretSyntax("Any header but `Accept` takes only `${secret:name}` references; headers go to the URL's host only.")).toBe("Any header but `Accept` takes only stored secrets; headers go to the URL's host only.");
     expect(withoutSecretSyntax("`${secret:name}`.")).toBe("A stored secret.");
     expect(withoutSecretSyntax("The AWS keys take only `${secret:name}` references.")).toBe("The AWS keys take only stored secrets.");
     expect(withoutSecretSyntax("Plain words.")).toBe("Plain words.");
+  });
+
+  it("reads a long hostile description in linear time", () => {
+    // A run of spaces not followed by "as": a pattern that starts with optional spaces would try
+    // again from every one of them.
+    const spaces = " ".repeat(100_000);
+    const commas = ",".repeat(50_000);
+    const started = performance.now();
+    expect(withoutSecretSyntax("x" + spaces + "${secret")).toBe("x ${secret");
+    expect(withoutSecretSyntax(commas + spaces + "as `${secret:n}`")).toBe(commas.slice(1) + " from a stored secret");
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 });

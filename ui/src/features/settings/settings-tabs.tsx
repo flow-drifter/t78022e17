@@ -53,6 +53,13 @@ function useLifetimeWarning(lifetime: unknown): string | null {
   return lasted > secs ? `This browser has been signed in for ${formatSeconds(Math.floor(lasted))}, longer than that: saving signs it out at its next request.` : null;
 }
 
+
+/** A setting's value in words, for a closed section's notes: a list joined, a scalar as it is, else none. */
+function noteWords(val: unknown): string {
+  if (Array.isArray(val)) return val.join(", ") || "none";
+  if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") return String(val);
+  return "none";
+}
 export function AccessTab({ api }: { api: SettingsFormApi }) {
   const tls = String(api.v["web.tls"]);
   const lifetime = useLifetimeWarning(api.v["web.session_lifetime"]);
@@ -90,8 +97,7 @@ export function AccessTab({ api }: { api: SettingsFormApi }) {
           .map((k) => {
             const val = api.v[k];
             const words = SETTING[k]?.control.kind === "networks" ? valueWords(k, val) : undefined;
-            const text = words ?? (Array.isArray(val) ? val.join(", ") || "none" : typeof val === "string" || typeof val === "number" || typeof val === "boolean" ? String(val) : "none");
-            return { label: SETTING[k]?.label ?? k, value: text };
+            return { label: SETTING[k]?.label ?? k, value: words ?? noteWords(val) };
           })}
       >
         {advanced.map((k) => (

@@ -37,7 +37,10 @@ export function netCore(upstreams: Rec[], groups: Rec[]) {
   const idOf = (c: Call, re: RegExp) => decodeURIComponent(re.exec(c.path)?.[1] ?? "");
   const crud = (kind: Kind, base: "upstreams" | "upstream-groups"): Route[] => {
     const list = () => (kind === "upstream" ? store.upstreams : store.groups);
-    const set = (next: Rec[]) => (kind === "upstream" ? (store.upstreams = next) : (store.groups = next));
+    const set = (next: Rec[]) => {
+      if (kind === "upstream") store.upstreams = next;
+      else store.groups = next;
+    };
     const what = kind === "upstream" ? "upstream" : "upstream group";
     const effective = (id: string) => (kind === "upstream" ? store.upstream(id) : store.group(id));
     return [

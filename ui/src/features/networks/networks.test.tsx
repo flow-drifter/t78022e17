@@ -140,13 +140,13 @@ describe("the network picker", () => {
     expect(within(chosen).getByText("Everyone")).toBeInTheDocument();
     await user.click(within(field).getByRole("button", { name: "Add to Admitted sources" }));
     const dialog = await screen.findByRole("dialog", { name: "Admit networks and clients" }, T);
-    // Three groups: the built-in networks, the admin's and the client entries.
-    for (const g of ["Built-in networks", "Your networks", "Clients"]) expect(within(dialog).getByRole("group", { name: g })).toBeInTheDocument();
+    // Three lists: the built-in networks, the admin's and the client entries.
+    for (const g of ["Built-in networks", "Your networks", "Clients"]) expect(within(dialog).getByRole("list", { name: g })).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: /Everyone/, pressed: true })).toBeInTheDocument();
-    expect(within(within(dialog).getByRole("group", { name: "Clients" })).getByText("Client entry · 1 address, 1 MAC")).toBeInTheDocument();
+    expect(within(within(dialog).getByRole("list", { name: "Clients" })).getByText("Client entry · 1 address, 1 MAC")).toBeInTheDocument();
     // A search narrows every group.
     await user.type(within(dialog).getByRole("textbox", { name: "Search networks and clients" }), "192.168.40");
-    expect(within(dialog).queryByRole("group", { name: "Built-in networks" })).toBeNull();
+    expect(within(dialog).queryByRole("list", { name: "Built-in networks" })).toBeNull();
     await user.click(within(dialog).getByRole("button", { name: /IoT devices/ }));
     await user.clear(within(dialog).getByRole("textbox", { name: "Search networks and clients" }));
     await user.click(within(dialog).getByRole("button", { name: /emma-tablet/ }));

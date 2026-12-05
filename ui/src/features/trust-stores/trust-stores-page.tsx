@@ -62,10 +62,9 @@ function UsedByCell({ users }: { users: Consumer[] | null }) {
   );
 }
 
-export function TrustStoresPage() {
-  const stores = useEntities("trust-stores");
-  const usersOf = useTrustStoreUsers();
-  const columns: Column<TrustStoreDef>[] = [
+/** The trust stores table's columns; `usersOf` says what uses a store. */
+function trustStoreColumns(usersOf: ReturnType<typeof useTrustStoreUsers>): Column<TrustStoreDef>[] {
+  return [
     {
       id: "name",
       header: "Name",
@@ -81,6 +80,12 @@ export function TrustStoresPage() {
     { id: "expiry", header: "Earliest expiry", priority: "detail", sort: (a, b) => timeOrder(earliest(a)?.not_after, earliest(b)?.not_after), cell: (t) => <EarliestExpiry store={t} /> },
     { id: "users", header: "Used by", priority: "detail", cell: (t) => <UsedByCell users={usersOf(t.id)} /> },
   ];
+}
+
+export function TrustStoresPage() {
+  const stores = useEntities("trust-stores");
+  const usersOf = useTrustStoreUsers();
+  const columns = trustStoreColumns(usersOf);
   return (
     <div className="space-y-4">
       <PageHeader

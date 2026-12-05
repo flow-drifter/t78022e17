@@ -49,14 +49,16 @@ const SHORT = 40;
  */
 function resetWords(p: Extract<Provenance, { source: "override" }>): string {
   if (p.inherited === undefined || p.inherited.length > SHORT) return "Reset";
-  return `Reset to ${p.inherited} ${p.inheritedFrom ? `from ${lowerFirst(p.inheritedFrom)}` : "(default)"}`;
+  const from = p.inheritedFrom ? `from ${lowerFirst(p.inheritedFrom)}` : "(default)";
+  return `Reset to ${p.inherited} ${from}`;
 }
 
-const lowerFirst = (s: string) => (/^The /.test(s) ? `t${s.slice(1)}` : s);
+const lowerFirst = (s: string) => (s.startsWith("The ") ? `t${s.slice(1)}` : s);
 
 /** Where a live setting's value comes from (#12), as `data-live` and the classes that mark it: an override with an accent bar, an inherited value muted. */
 export function liveState(live: boolean | undefined, provenance: Provenance | undefined): "inherited" | "override" | undefined {
-  return live && provenance && provenance.source !== "managed" ? (provenance.source === "override" ? "override" : "inherited") : undefined;
+  if (!live || !provenance || provenance.source === "managed") return undefined;
+  return provenance.source === "override" ? "override" : "inherited";
 }
 
 export function liveClass(state: "inherited" | "override" | undefined): string | undefined {

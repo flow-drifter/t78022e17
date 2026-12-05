@@ -31,7 +31,7 @@ import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
 import { consumersFrom, groupUsers, isPlainUpstream, upstreamUsers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
-import { PresetLink } from "@/features/presets/preset-link";
+import { PresetLink, presetLayerLink } from "@/features/presets/preset-link";
 import { PUBLIC_ROOTS } from "@/features/trust-stores/certificates";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { OWNED_SEP, getUpstreamResolved, ownerOf, resolveUpstreamDraft, useDraftView, useUpstreamPresets, useUpstreamResolved } from "./data";
@@ -360,7 +360,7 @@ function UpstreamInherits({ v, view, source, presets, isSet, setPreset }: { v: U
       own="This upstream"
       what="upstream"
       setLabels={LIVE.filter((k) => isSet(k)).map((k) => LABELS[k] ?? k)}
-      preset={(l) => <PresetLink kind="upstream" title={l.title || l.id || ""} id={l.id ?? ""} />}
+      preset={presetLayerLink("upstream")}
       problem={
         problem ? (
           <p role="alert" className="text-small text-critical-foreground">

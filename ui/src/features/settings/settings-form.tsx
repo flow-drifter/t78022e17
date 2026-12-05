@@ -10,7 +10,7 @@ import { SettingField, type Provenance } from "@/components/patterns/setting-fie
 import { TagInput } from "@/components/patterns/tag-input";
 import { Input } from "@/components/ui/input";
 import { NetworkPicker } from "@/features/networks/network-picker";
-import { APPLIES_TEXT, RESET, SETTING, changedKeys, changesOf, defaultOf, defaultWords, isDefault, patchOf, resetKeys, sameValue, settingsRefusal, validate, valueWords, valuesOf, type Settings, type Values } from "./model";
+import { APPLIES_TEXT, RESET, SETTING, changedKeys, changesOf, defaultOf, defaultWords, isDefault, patchOf, resetKeys, sameValue, settingsRefusal, validate, valueWords, valuesOf, type Control, type Settings, type Values } from "./model";
 
 /** A setting another tab or admin changed since the draft was started. */
 export interface MovedSetting {
@@ -141,6 +141,29 @@ export function NumberInput({ value, onChange, unit, min, max, placeholder, ...c
   );
 }
 
+
+/** The control a setting's registry entry names; none for one its tab draws itself. */
+function SettingControl({ c, label, control, value, set }: { c: Control; label: string; control: ControlProps; value: unknown; set: (x: unknown) => void }) {
+  switch (c.kind) {
+    case "port":
+    case "optional-port":
+      return <NumberInput {...control} value={value as number | null} onChange={set} min={1} max={65_535} placeholder={c.kind === "optional-port" ? "None" : undefined} />;
+    case "int":
+      return <NumberInput {...control} value={value as number | null} onChange={set} unit={c.unit} min={c.min} max={c.max} />;
+    case "duration":
+      return <DurationInput {...control} value={value as string | null} onChange={set} units={c.units} unitLabel={`${label}, unit`} />;
+    case "networks":
+      return <NetworkPicker {...control} addressOnly title={label} label={label} purpose={c.purpose} empty={c.empty} value={(value as NetworkRef[] | null) ?? []} onChange={set} />;
+    case "names":
+    case "addresses":
+      // An address that is not one is named by the form's own check, under the field.
+      return <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={(value as string[] | null) ?? []} onChange={set} placeholder={c.placeholder} />;
+    case "path":
+      return <Input {...control} className="max-w-xl font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value === "" ? null : e.target.value)} placeholder="/etc/picket/…" />;
+    case "custom":
+      return null;
+  }
+}
 /**
  * One setting by its key: label, help, when a change takes effect, where the value comes from
  * and Reset, from the registry. `children` draws the control when the registry's kind is `custom`.
@@ -183,24 +206,7 @@ export function Setting({
       onReset={() => api.reset(k)}
       effective={effective}
     >
-      {(control) =>
-        children ? (
-          children(control)
-        ) : c.kind === "port" || c.kind === "optional-port" ? (
-          <NumberInput {...control} value={value as number | null} onChange={set} min={1} max={65_535} placeholder={c.kind === "optional-port" ? "None" : undefined} />
-        ) : c.kind === "int" ? (
-          <NumberInput {...control} value={value as number | null} onChange={set} unit={c.unit} min={c.min} max={c.max} />
-        ) : c.kind === "duration" ? (
-          <DurationInput {...control} value={value as string | null} onChange={set} units={c.units} unitLabel={`${def.label}, unit`} />
-        ) : c.kind === "networks" ? (
-          <NetworkPicker {...control} addressOnly title={def.label} label={def.label} purpose={c.purpose} empty={c.empty} value={(value as NetworkRef[] | null) ?? []} onChange={set} />
-        ) : c.kind === "names" || c.kind === "addresses" ? (
-          // An address that is not one is named by the form's own check, under the field.
-          <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={(value as string[] | null) ?? []} onChange={set} placeholder={c.placeholder} />
-        ) : c.kind === "path" ? (
-          <Input {...control} className="max-w-xl font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value === "" ? null : e.target.value)} placeholder="/etc/picket/…" />
-        ) : null
-      }
+      {(control) => (children ? children(control) : <SettingControl c={c} label={def.label} control={control} value={value} set={set} />)}
     </SettingField>
   );
 }

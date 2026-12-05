@@ -63,7 +63,7 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
   return (
     <section aria-label={title} className="space-y-1">
       <h3 className="px-1 text-caption font-medium text-muted-foreground">{title}</h3>
-      <ul role="group" aria-label={title} className="space-y-0.5">
+      <ul aria-label={title} className="space-y-0.5">
         {children}
       </ul>
     </section>

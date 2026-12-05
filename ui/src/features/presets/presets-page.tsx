@@ -120,20 +120,7 @@ function GroupPreset({ p, groups }: { p: PresetInfo; groups: { data?: { id?: str
             "What it sets",
             <div key="sets" className="space-y-1.5">
               {ask}
-              {needs ? (
-                <p className="text-small text-muted-foreground">Type a profile ID to see the members it gives.</p>
-              ) : problem ? (
-                <p role="alert" className="text-small text-critical-foreground">
-                  {problem}
-                </p>
-              ) : (
-                <>
-                  <p className="text-small">
-                    {inherited ? `${label(GROUP_STRATEGY, str(at(inherited, "strategy")))}; answers from an expired cache entry while refreshing: ${at(inherited, "optimistic") ? "on" : "off"}.` : "Asking core…"}
-                  </p>
-                  <MemberList members={members} reading={reading} />
-                </>
-              )}
+              <GroupSets needs={needs} problem={problem} inherited={inherited} members={members} reading={reading} />
             </div>,
           ],
           [
@@ -158,6 +145,30 @@ function GroupPreset({ p, groups }: { p: PresetInfo; groups: { data?: { id?: str
 }
 
 /** The members a group preset gives, by slot, with what each is. */
+/** A group preset's strategy and whether it answers from an expired cache entry, in words. */
+function groupSettingsWords(inherited: unknown): string {
+  const optimistic = at(inherited, "optimistic") ? "on" : "off";
+  return `${label(GROUP_STRATEGY, str(at(inherited, "strategy")))}; answers from an expired cache entry while refreshing: ${optimistic}.`;
+}
+
+/** What a group preset sets: a profile ID to type first, why it does not build, or its settings and members. */
+function GroupSets({ needs, problem, inherited, members, reading }: { needs: boolean; problem: string | null; inherited: unknown; members: React.ComponentProps<typeof MemberList>["members"]; reading: boolean }) {
+  if (needs) return <p className="text-small text-muted-foreground">Type a profile ID to see the members it gives.</p>;
+  if (problem) {
+    return (
+      <p role="alert" className="text-small text-critical-foreground">
+        {problem}
+      </p>
+    );
+  }
+  return (
+    <>
+      <p className="text-small">{inherited ? groupSettingsWords(inherited) : "Asking core…"}</p>
+      <MemberList members={members} reading={reading} />
+    </>
+  );
+}
+
 function MemberList({ members, reading }: { members: { id: string; slot: string; def?: UpstreamDef }[]; reading: boolean }) {
   if (members.length === 0) return <p className="text-small text-muted-foreground">{reading ? "Asking core which members it gives…" : "No members."}</p>;
   return (
@@ -187,6 +198,42 @@ function MemberList({ members, reading }: { members: { id: string; slot: string;
 const UPSTREAM_FIELDS = ["protocol", "ip", "port", "tls_host", "path", "operator", "block_page_ips"] as const;
 const UPSTREAM_LABELS: Record<string, string> = { protocol: "Protocol", ip: "IP address", port: "Port", tls_host: "TLS name", path: "DNS-over-HTTPS path", operator: "Operator", block_page_ips: "Block page addresses" };
 
+/** An upstream preset's field in words: its protocol by name, a list joined, a value as it is, else none. */
+function sayUpstream(k: string, v: unknown): string {
+  if (k === "protocol") return label(UPSTREAM_PROTOCOL, str(v));
+  if (Array.isArray(v)) return v.join(", ") || "none";
+  if (typeof v === "string" || typeof v === "number") return String(v) || "none";
+  return "none";
+}
+
+/** What an upstream preset sets: a profile ID to type first, why it does not build, its fields, a failed read, or core still being asked. */
+function UpstreamSets({ needs, problem, effective, error, onRetry }: { needs: boolean; problem?: string | null; effective: unknown; error: unknown; onRetry: () => void }) {
+  if (needs) return <p className="text-small text-muted-foreground">Type a profile ID to see what it sets.</p>;
+  if (problem) {
+    return (
+      <p role="alert" className="text-small text-critical-foreground">
+        {problem}
+      </p>
+    );
+  }
+  if (effective) {
+    return (
+      <>
+        <p className="text-small text-muted-foreground">With its default parameters:</p>
+        <ul className="text-small" data-slot="preset-sets">
+          {UPSTREAM_FIELDS.map((k) => (
+            <li key={k}>
+              {UPSTREAM_LABELS[k]}: {k === "protocol" || k === "operator" ? sayUpstream(k, at(effective, k)) : <Mono>{sayUpstream(k, at(effective, k))}</Mono>}
+            </li>
+          ))}
+        </ul>
+      </>
+    );
+  }
+  if (error) return <ErrorState error={error} onRetry={onRetry} />;
+  return <output className="text-small text-muted-foreground">Asking core…</output>;
+}
+
 function UpstreamPreset({ p, upstreams }: { p: PresetInfo; upstreams: { data?: UpstreamDef[] } }) {
   const [profile, ask] = useProfile(p.params_schema);
   const needs = ask !== null && profile === "";
@@ -196,7 +243,6 @@ function UpstreamPreset({ p, upstreams }: { p: PresetInfo; upstreams: { data?: U
   const own = (upstreams.data ?? []).filter((u) => presetRefOf(u)?.id === p.id);
   const standalone = own.filter((u) => !u.owner);
   const members = own.length - standalone.length;
-  const say = (k: string, v: unknown) => (k === "protocol" ? label(UPSTREAM_PROTOCOL, str(v)) : Array.isArray(v) ? v.join(", ") || "none" : typeof v === "string" || typeof v === "number" ? String(v) || "none" : "none");
   return (
     <Entry kind="upstream" id={p.id} title={p.title}>
       <Facts
@@ -207,28 +253,7 @@ function UpstreamPreset({ p, upstreams }: { p: PresetInfo; upstreams: { data?: U
             "What it sets",
             <div key="sets" className="space-y-1.5">
               {ask}
-              {needs ? (
-                <p className="text-small text-muted-foreground">Type a profile ID to see what it sets.</p>
-              ) : draft.data?.preset_problem ? (
-                <p role="alert" className="text-small text-critical-foreground">
-                  {draft.data.preset_problem}
-                </p>
-              ) : eff ? (
-                <>
-                  <p className="text-small text-muted-foreground">With its default parameters:</p>
-                  <ul className="text-small" data-slot="preset-sets">
-                    {UPSTREAM_FIELDS.map((k) => (
-                      <li key={k}>
-                        {UPSTREAM_LABELS[k]}: {k === "protocol" || k === "operator" ? say(k, at(eff, k)) : <Mono>{say(k, at(eff, k))}</Mono>}
-                      </li>
-                    ))}
-                  </ul>
-                </>
-              ) : draft.error ? (
-                <ErrorState error={draft.error} onRetry={() => void draft.refetch()} />
-              ) : (
-                <output className="text-small text-muted-foreground">Asking core…</output>
-              )}
+              <UpstreamSets needs={needs} problem={draft.data?.preset_problem} effective={eff} error={draft.error} onRetry={() => void draft.refetch()} />
             </div>,
           ],
           [
@@ -442,6 +467,20 @@ function UpstreamPresets() {
   );
 }
 
+/** The presets of one tab. */
+function TabPresets({ tab }: { tab: (typeof TABS)[number]["id"] }) {
+  switch (tab) {
+    case "groups":
+      return <GroupPresets />;
+    case "upstreams":
+      return <UpstreamPresets />;
+    case "lookup":
+      return <LookupPresets />;
+    default:
+      return <FeedPresets />;
+  }
+}
+
 const TAB_NOTE: Record<(typeof TABS)[number]["id"], string> = {
   groups: "A group that names one of these gets its members (upstreams the group owns) and its strategy from it, and follows the preset's later changes; it can leave members out, add upstreams of its own and set any setting itself.",
   upstreams: "An upstream that names one of these inherits the endpoint of one of the service's addresses (protocol, address, port, TLS name, path, operator) and follows the preset's later changes, except where it sets a field itself.",
@@ -457,7 +496,7 @@ export function PresetsPage() {
       <ObjectTabs tabs={TABS} value={tab} label="Presets" />
       <div {...tabPanelProps(tab)} className="space-y-3">
         <p className="max-w-3xl text-small text-muted-foreground">{TAB_NOTE[tab]}</p>
-        {tab === "groups" ? <GroupPresets /> : tab === "upstreams" ? <UpstreamPresets /> : tab === "lookup" ? <LookupPresets /> : <FeedPresets />}
+        <TabPresets tab={tab} />
       </div>
     </div>
   );

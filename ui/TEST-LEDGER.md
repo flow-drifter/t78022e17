@@ -6,6 +6,19 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Sonar major code smells in the UI
+
+The network picker's three sections (Built-in networks, Your networks, Clients) are named lists
+instead of lists with `role="group"` (Sonar S6819); the section around each keeps the same name.
+`withoutSecretSyntax` finds ", as `${secret:…}`" without a pattern that backtracks (S8786).
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/networks/networks.test.tsx` › shows the profile's admitted sources as chips, Everyone by default, and saves references | Queries each section as a `list` by its name instead of a `group` |
+
+Added: `lib/secret-refs.test.ts` › reads a long hostile description in linear time (100,000
+spaces, which the old pattern took seconds over), and a case with a comma and spaces before "as".
+
 ## A forward zone's and a profile's upstream group in the group picker
 
 A forward zone's group and a profile's upstream group are chosen with the group picker

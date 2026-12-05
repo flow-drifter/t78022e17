@@ -86,6 +86,27 @@ export function fieldSecretKind(description: string | undefined): SecretKind {
   return /\bor `?\$\{secret|\bmay (?:reference|use|hold)\b/i.test(description ?? "") ? "text-or-secret" : "secret";
 }
 
+/** "as `${secret:…}`": what a description says after the value it takes from a secret. */
+const AS_REFERENCE = /as\s+`\$\{secret:[^`]*\}`/g;
+
+/**
+ * Each "as `${secret:…}`", with the comma and the spaces before it (both optional), as " from a
+ * stored secret". The comma and the spaces are found by walking back from "as", not by the
+ * pattern: one that starts with optional spaces is tried again from every space of a long run.
+ */
+function asReferencesInWords(text: string): string {
+  let out = "";
+  let last = 0;
+  for (const m of text.matchAll(AS_REFERENCE)) {
+    let start = m.index;
+    while (start > last && /\s/.test(text.charAt(start - 1))) start--;
+    if (start > last && text.charAt(start - 1) === ",") start--;
+    out += `${text.slice(last, start)} from a stored secret`;
+    last = m.index + m[0].length;
+  }
+  return out + text.slice(last);
+}
+
 /**
  * A description from core's schema in the UI's words: the reference syntax is the API's, so a
  * description says "a stored secret" instead.
@@ -94,9 +115,7 @@ export function withoutSecretSyntax(text: string): string;
 export function withoutSecretSyntax(text: string | undefined): string | undefined;
 export function withoutSecretSyntax(text: string | undefined): string | undefined {
   if (text === undefined || !text.includes("${secret")) return text;
-  return text
-    .replace(/(?:values )?may reference secrets as `\$\{secret:[^`]*\}`/gi, "may use stored secrets")
-    .replace(/,?\s*as\s+`\$\{secret:[^`]*\}`/g, " from a stored secret")
+  return asReferencesInWords(text.replace(/(?:values )?may reference secrets as `\$\{secret:[^`]*\}`/gi, "may use stored secrets"))
     .replace(/`\$\{secret:[^`]*\}`\s+references?/g, "stored secrets")
     .replace(/a\s+`\$\{secret:[^`]*\}`\s+reference/g, "a stored secret")
     .replace(/^`\$\{secret:[^`]*\}`[:.]?\s*/g, "A stored secret. ")
