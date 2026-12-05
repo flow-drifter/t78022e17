@@ -630,15 +630,10 @@ pub fn forget_counted_in(tx: &Transaction<'_>, cut: &str, holds: &ScanHolds) -> 
 
 /// One pass over unclaimed Blocks; true when more may wait.
 pub async fn pass(state: &AppState) -> anyhow::Result<bool> {
-    let gate = state.restore.clone();
-    let (restore_generation, blocks): (u64, Vec<(BlockInfo, String, bool)>) = state
+    let blocks: Vec<(BlockInfo, String, bool)> = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            // Read on the writer, with the claim (core.md §2): a restore that committed before
-            // this transaction is in it (its Blocks are claimed under its generation), and one
-            // that commits after ends this pass's writes.
-            let restore_generation = gate.generation();
             // A Block of a generation that is no longer its provider's is claimed and marked done
             // without a scan (providers.md §4: an old generation is never used).
             let rows: Vec<(BlockInfo, String, bool)> = {
@@ -674,7 +669,7 @@ pub async fn pass(state: &AppState) -> anyhow::Result<bool> {
                 )?;
             }
             tx.commit()?;
-            Ok::<_, anyhow::Error>((restore_generation, rows))
+            Ok::<_, anyhow::Error>(rows)
         })
         .await?;
     if blocks.is_empty() {
@@ -688,7 +683,7 @@ pub async fn pass(state: &AppState) -> anyhow::Result<bool> {
         .collect();
     // The claims this pass hasn't finished: given back whatever ends it (module docs).
     let mut unfinished: Vec<i64> = blocks.iter().map(|(b, _)| b.id).collect();
-    let checked = check_claimed(state, restore_generation, blocks, &mut unfinished).await;
+    let checked = check_claimed(state, blocks, &mut unfinished).await;
     let released = !unfinished.is_empty();
     if released {
         let ids = std::mem::take(&mut unfinished);
@@ -719,7 +714,6 @@ pub async fn pass(state: &AppState) -> anyhow::Result<bool> {
 /// result is committed.
 async fn check_claimed(
     state: &AppState,
-    restore_generation: u64,
     blocks: Vec<(BlockInfo, String)>,
     unfinished: &mut Vec<i64>,
 ) -> anyhow::Result<()> {
@@ -747,7 +741,6 @@ async fn check_claimed(
             hold.read(answers.iter().map(AnswerKey::of).min());
             let holds = state.lookups.scan_holds.clone();
             let me = state.alerts.clone();
-            let gate = state.restore.clone();
             let m2 = model.clone();
             let id = b.id;
             let (ch, made_rule, done) = state
@@ -755,10 +748,9 @@ async fn check_claimed(
                 .write(move |c| {
                     let tx = c.transaction()?;
                     let mut ch = Changes::default();
-                    // The Block must still be the one claimed, of its provider's current generation,
-                    // with no restore since the claim (module docs); otherwise nothing is written.
-                    let still: bool = gate.is_current(restore_generation)
-                        && tx
+                    // The Block must still be the one claimed, of its provider's current generation
+                    // (module docs); otherwise nothing is written.
+                    let still: bool = tx
                             .query_row(
                                 "SELECT 1 FROM lookup_blocks b JOIN lookup_providers p
                                ON p.id = b.provider_id AND p.cache_generation = b.generation

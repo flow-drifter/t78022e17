@@ -27,8 +27,7 @@
 //!   the copied records. A record that takes a known Bogus result joins that alert's names,
 //!   edges, clients and groups. While candidates wait and none is validated (Secure, Insecure or
 //!   Bogus) for an hour, `dnssec_unavailable`.
-//! - **Restores:** work that began before a config restore stores nothing after it
-//!   ([`crate::config::export::RestoreGate`]), and a result needs its queue item to still exist.
+//! - A result needs its queue item to still exist.
 //! - **Cross-check** ([`crosscheck`]): the negative check of Insecure answers and the sinkhole
 //!   check, through a second resolver, raising `upstream_disagrees`.
 //! - **UI** ([`api`]): `GET dnssec/queue`, `GET dnssec/results`. Results stored send the
@@ -185,17 +184,7 @@ impl Dnssec {
         self.cap.store(cap.max(1), Ordering::Relaxed);
     }
 
-    /// Forgets every cached chain answer and verdict, and takes only those of restore
-    /// generation `generation` from now on (a restore, on the writer right after its commit:
-    /// a validation that began before it caches nothing after it, core.md §2).
-    pub fn reset_to(&self, generation: u64) {
-        self.cache.reset_to(generation);
-        self.memo.reset_to(generation);
-        self.parts.clear();
-        self.crosscheck.reset();
-    }
-
-    fn shared(&self, generation: u64) -> Option<Shared> {
+    fn shared(&self) -> Option<Shared> {
         let resolver = self.resolver.lock().ok()?.clone()?;
         let anchors = self
             .anchors
@@ -208,7 +197,6 @@ impl Dnssec {
             cache: self.cache.clone(),
             limiter: self.limiter.clone(),
             anchors,
-            generation,
         })
     }
 }
@@ -314,15 +302,13 @@ pub async fn admitted(state: &SharedState, a: Admission) {
 
 /// Admits the DNSSEC and cross-check candidates among `recs`, records the analysis just
 /// passed over (core.md §8), and counts `dnssec_answers` and the coverage classes known now.
-/// `generation`: the restore generation when the records were read; after a restore nothing is
-/// admitted (they are pre-restore records, core.md §2).
-pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow::Result<Admission> {
+pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admission> {
     let relevant: Vec<Rec> = recs
         .iter()
         .filter(|r| r.decision == "allow" || r.decision == "servfail")
         .cloned()
         .collect();
-    if relevant.is_empty() || !state.restore.is_current(generation) {
+    if relevant.is_empty() {
         return Ok(Admission::default());
     }
     let settings = state.settings();
@@ -376,16 +362,12 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
         .map(|(r, (c, s))| (r, c, s))
         .collect();
     let alerts = state.alerts.clone();
-    let gate = state.restore.clone();
     let group = validator_group(&model);
     let clock = state.clock.clone();
     let coalesced = state.events.coalesced().clone();
     let (woke, keys, ch, new_alerts) = state
         .db
         .write(move |c| {
-            if !gate.is_current(generation) {
-                return Ok((false, Vec::new(), Changes::default(), Vec::new()));
-            }
             let tx = c.transaction()?;
             let mut sizes = queue::Sizes::load(&tx, cap)?;
             let mut cc_sizes = crosscheck::Sizes::load(&tx)?;
@@ -544,7 +526,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
         state.dnssec.unstamped.store(true, Ordering::SeqCst);
     }
     state.alerts.announce(ch);
-    start_evidence(state, generation, new_alerts);
+    start_evidence(state, new_alerts);
     if woke {
         state.dnssec.wake();
         state.dnssec.crosscheck.wake();
@@ -554,7 +536,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
 
 /// Starts (or resumes) the evidence capture of `dnssec_bogus` alerts just raised: their rules
 /// went in with the raise.
-fn start_evidence(state: &SharedState, generation: u64, alerts: Vec<(i64, String)>) {
+fn start_evidence(state: &SharedState, alerts: Vec<(i64, String)>) {
     for (id, zone) in alerts {
         let st = state.clone();
         tokio::spawn(async move {
@@ -562,7 +544,7 @@ fn start_evidence(state: &SharedState, generation: u64, alerts: Vec<(i64, String
                 domain: zone,
                 ..Default::default()
             };
-            if let Err(e) = crate::logs::evidence::start_since(&st, generation, id, rule).await {
+            if let Err(e) = crate::logs::evidence::start(&st, id, rule).await {
                 tracing::warn!(error = %format!("{e:#}"), alert = id, "dnssec_bogus evidence capture failed to start");
             }
         });
@@ -627,13 +609,12 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     if !state.clock.synced() {
         return Ok(0);
     }
-    let generation = state.restore.generation();
     restamp(state).await?;
     drop_old(state).await?;
     if !settings.dnssec.audit.enabled || state.scheduler.light.is_full() {
         return Ok(0);
     }
-    let Some(shared) = state.dnssec.shared(generation) else {
+    let Some(shared) = state.dnssec.shared() else {
         return Ok(0);
     };
     let now_s = state.clock.now_ts();
@@ -665,7 +646,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                 )
             })
             .collect();
-        apply(state, held, generation).await?;
+        apply(state, held).await?;
         if ready.is_empty() {
             return Ok(0);
         }
@@ -678,7 +659,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
         return Ok(0);
     };
     let job = claim.spawn(&state.scheduler.light, &["dnssec"], move |_| async move {
-        if !st.clock.synced() || !st.restore.is_current(generation) || !st.settings().dnssec.audit.enabled {
+        if !st.clock.synced() || !st.settings().dnssec.audit.enabled {
             return Ok(0);
         }
         // Results are stored as validations end, a few at a time (core.md §8); no validation
@@ -690,10 +671,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                 let shared = shared.clone();
                 let st = st.clone();
                 async move {
-                    if !st.clock.synced()
-                        || !st.restore.is_current(generation)
-                        || !st.settings().dnssec.audit.enabled
-                    {
+                    if !st.clock.synced() || !st.settings().dnssec.audit.enabled {
                         return None;
                     }
                     let mut claim = st.dnssec.claims.claim(it.id, limit).ok()?;
@@ -712,7 +690,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                 .map(|(item, verdict, claim)| ((item, verdict), claim))
                 .unzip();
             n += results.len();
-            apply(&st, results, generation).await?;
+            apply(&st, results).await?;
             drop(claims);
         }
         Ok::<_, anyhow::Error>(n)
@@ -776,7 +754,7 @@ async fn check(state: &AppState, shared: &Shared, it: &Item) -> Verdict {
                 return v;
             }
             let v = validator::validate(shared, Subject::Logged { query, wire }, t).await;
-            state.dnssec.memo.put(shared.generation, id, &v);
+            state.dnssec.memo.put(id, &v);
             v
         }
         _ => {
@@ -795,9 +773,8 @@ fn validator_group(model: &crate::config::Model) -> Option<String> {
         .filter(|g| !g.is_empty())
 }
 
-/// Applies a turn's verdicts; nothing when a restore committed since the turn began (core.md
-/// §2).
-async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>, generation: u64) -> anyhow::Result<()> {
+/// Applies a turn's verdicts.
+async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>) -> anyhow::Result<()> {
     let model = state.analysis.model(state).await?;
     let group = validator_group(&model);
     let now = state.clock.now();
@@ -812,9 +789,6 @@ async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>, generation: u
     let (new_alerts, ch) = state
         .db
         .write(move |c| {
-            if !st.restore.is_current(generation) {
-                return Ok((Vec::new(), Changes::default()));
-            }
             let tx = c.transaction()?;
             let mut ch = Changes::default();
             let mut counts: Vec<Count> = Vec::new();
@@ -933,7 +907,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>, generation: u
         .await?;
     state.alerts.announce(ch);
     flush_counts(state).await;
-    start_evidence(state, generation, new_alerts);
+    start_evidence(state, new_alerts);
     state.dnssec.crosscheck.wake();
     Ok(())
 }

@@ -26,7 +26,6 @@ test_modules!(
     bundles,
     compiler,
     compiler_lifecycle,
-    config_export,
     core_extras,
     datadir,
     dnssec,

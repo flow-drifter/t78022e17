@@ -332,7 +332,6 @@ async fn open_after_recovery(
             browser_extension: Arc::new(crate::web::browser_extension::Builds::new(
                 opts.browser_extension_dir.clone(),
             )),
-            restore: Arc::default(),
             recovery: Arc::new(crate::recovery::Runtime::new(dataset, at)),
             shutdown,
             metrics_db,
@@ -431,30 +430,15 @@ async fn start_opened(
     crate::edges::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the edge runtime: {e:#}")))?;
-    // A config restore that stopped before its manual feeds' applied blobs ran (core.md §2): those
-    // feeds start busy, so each blob runs before the feed's saved file.
-    let restore_applied = crate::config::export::pending_applied(&state)
-        .await
-        .map_err(|e| failed(format!("cannot read the config restore's pending runs: {e:#}")))?;
-    if !restore_applied.is_empty() {
-        let busy: Vec<String> = restore_applied.iter().map(|(f, _, _, _)| f.clone()).collect();
-        state.feeds.forget_for_restore(&busy);
-    }
     crate::feeds::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the feeds runtime: {e:#}")))?;
-    crate::config::export::resume_applied(&state, &restore_applied).await;
     crate::compiler::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the bundle compiler: {e:#}")))?;
     crate::lists::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the browser lists: {e:#}")))?;
-    // A config restore that stopped before emptying the logs and metrics finishes now (core.md
-    // §2), before anything reads them.
-    crate::config::export::finish_pending(&state)
-        .await
-        .map_err(|e| failed(format!("cannot finish the config restore: {e:#}")))?;
     crate::logs::analysis::start(&state);
     crate::lookups::start(&state)
         .await

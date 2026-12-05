@@ -1552,21 +1552,6 @@ mod tooltip_tests {
                 Some("started_at"),
                 format!("{} minutes", crate::compiler::tier::DRY_RUN_HOLD.as_secs() / 60),
             ),
-            (
-                "ExportDocument",
-                Some("format_version"),
-                format!("writes {}", crate::config::export::FORMAT_VERSION),
-            ),
-            (
-                "RestoreResult",
-                Some("warnings"),
-                format!("at most {}", crate::config::export::MAX_RESTORE_WARNINGS),
-            ),
-            (
-                "B64File",
-                None,
-                format!("at most {} bytes", crate::config::export::CHUNK_BYTES),
-            ),
         ] {
             let t = desc(schema, field);
             assert!(t.contains(&text), "{schema}.{field:?} ({text}): {t}");

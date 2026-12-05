@@ -102,22 +102,7 @@ pub fn resolve(
     sizes: &BTreeMap<String, HeadSize>,
     parts: &BTreeMap<String, Vec<(String, u64)>>,
 ) -> Resolved {
-    resolve_with_restore(budgets, needed, current, named, sizes, parts, None)
-}
-
-/// A restore keeps selected heads until their downloaded feeds have run. Include those
-/// exact heads in both budgets. They stay pinned even if the current version gets compacted.
-pub fn resolve_with_restore(
-    budgets: &Budgets,
-    needed: &BTreeSet<String>,
-    current: &BTreeMap<String, String>,
-    named: Option<&BTreeMap<String, String>>,
-    sizes: &BTreeMap<String, HeadSize>,
-    parts: &BTreeMap<String, Vec<(String, u64)>>,
-    restored: Option<&BTreeMap<String, String>>,
-) -> Resolved {
-    let pinned = |bundle: &String| restored.and_then(|pins| pins.get(bundle));
-    let wanted = |bundle: &String| pinned(bundle).or_else(|| current.get(bundle));
+    let wanted = |bundle: &String| current.get(bundle);
     let size = |h: &str| sizes.get(h).map_or(0, HeadSize::total);
     let ov = |h: &str| sizes.get(h).map_or(0, |s| s.overlay_bytes);
     let total = |heads: &BTreeMap<String, String>| {
@@ -153,7 +138,6 @@ pub fn resolve_with_restore(
         // (bytes, the bundle or None for a verdict set, the part id or the provider)
         let mut cands: Vec<(u64, Option<&String>, &String)> = heads
             .keys()
-            .filter(|b| pinned(b).is_none())
             .flat_map(|b| {
                 parts
                     .get(b)
@@ -211,7 +195,6 @@ pub fn resolve_with_restore(
     if let Some(n) = named {
         let mut grown: Vec<(u64, String)> = heads
             .iter()
-            .filter(|(b, _)| pinned(b).is_none())
             .filter_map(|(b, h)| {
                 let old = n.get(b).filter(|o| *o != h)?;
                 Some((excess(&heads, h, Some(old)), b.clone()))
@@ -266,7 +249,6 @@ pub fn resolve_with_restore(
         }
         let worst = heads
             .iter()
-            .filter(|(b, _)| pinned(b).is_none())
             .map(|(b, h)| (excess(&heads, h, None), b.clone()))
             .max_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)));
         let Some((_, b)) = worst else {
@@ -416,43 +398,6 @@ mod tests {
         let r = resolve(&b(16), &needed, &current, Some(&named), &sizes, &none);
         assert_eq!(r.hold.as_deref(), Some("a"));
         assert_eq!(r.kept, vec![("a".into(), "a2".into(), "a2".into())]);
-    }
-
-    #[test]
-    fn restore_pins_and_verdict_directories_must_fit_together() {
-        let current = BTreeMap::from([("rules".into(), "small".into())]);
-        let restore = BTreeMap::from([("rules".into(), "restored".into())]);
-        let needed = BTreeSet::from(["rules".into()]);
-        let sizes = BTreeMap::from([("small".into(), sz(4)), ("restored".into(), ovl(10, 4))]);
-        let mut budgets = b(16);
-        budgets.verdict_directories = 3 * MIB;
-        for named in [None, Some(&current)] {
-            let check = |budgets: &Budgets| {
-                resolve_with_restore(
-                    budgets,
-                    &needed,
-                    &current,
-                    named,
-                    &sizes,
-                    &BTreeMap::new(),
-                    Some(&restore),
-                )
-            };
-            let held = check(&budgets);
-            assert_eq!(held.hold.as_deref(), Some("rules"));
-            assert_eq!(held.heads, restore);
-            assert_eq!(held.total, 17 * MIB);
-            let mut exact = budgets.clone();
-            exact.bundle = held.total;
-            let fits = check(&exact);
-            assert!(fits.hold.is_none());
-            assert_eq!(fits.heads, restore);
-            exact.overlay -= 1;
-            let held = check(&exact);
-            assert_eq!(held.hold.as_deref(), Some("rules"));
-            assert_eq!(held.overlay, 4 * MIB);
-            assert_eq!(held.heads, restore);
-        }
     }
 
     #[test]

@@ -34,16 +34,7 @@
 //! 6. **Ack** only after every write above is durable (`synchronous=FULL`). A failure that isn't
 //!    a record's own gets `503`.
 //!
-//! **Config restores.** A batch takes the restore generation when it starts
-//! ([`crate::config::export::RestoreGate`]) and each step that commits checks it again inside its
-//! serialized writer operation, ordered with the restore's commit and cleanup there: the boots,
-//! events and lookup transactions on the `core.db` writer, each partition write on the log
-//! writer (with `logs_pending`), the metric increments on the `metrics.db` writer. Once a restore
-//! committed since the batch started, the step commits nothing and the batch gets the usual
-//! retryable `503` ([`RestoreOvertook`]), never an ack, so no pre-restore work lands in restored
-//! state and reports success. What a batch committed before the restore is pre-restore state,
-//! kept or dropped by the restore like any; the edge's retry, under the new generation, stores
-//! the batch again, deduplicated on (edge, boot, seq) against whatever the restore kept. Analysis never delays the ack: the wire check, attribution,
+//! Analysis never delays the ack: the wire check, attribution,
 //!    retro-match, trial checks and lookups find their work in the partitions (`wire_check` and
 //!    `trial_check` null, no `attribution` row) and are woken through [`IngestSeams`].
 //!
@@ -138,12 +129,6 @@ impl Default for IngestSeams {
         }
     }
 }
-
-/// A config restore committed after the batch started (module docs): the step refused, nothing
-/// of it committed; the edge retries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a config restore replaced the configuration while the batch was stored; retry")]
-pub struct RestoreOvertook;
 
 /// Tests: the places a batch can be held ([`Ingest::pause_at`]), each after one step committed.
 #[doc(hidden)]
@@ -287,9 +272,6 @@ impl Ingest {
         body: Bytes,
         gzip: bool,
     ) -> Result<IngestReport, IngestError> {
-        // The restore generation, before the slot wait and the settings the decode reads: a
-        // restore committing meanwhile then refuses every write of this batch (module docs).
-        let generation = state.restore.generation();
         let _shared = tokio::time::timeout(self.admit_wait(), self.slots.clone().acquire_owned())
             .await
             .map_err(|_| IngestError::Busy)?
@@ -305,7 +287,7 @@ impl Ingest {
             tokio::task::spawn_blocking(move || decode::decode_body(&body, gzip, &ctx, &decode::LIMITS))
                 .await
                 .map_err(|e| IngestError::Unavailable(format!("decode task: {e}")))??;
-        self.store_batch_under(state, edge, key, batch, generation).await
+        self.store_batch(state, edge, key, batch).await
     }
 
     /// Stores a decoded batch (steps 3–6 of the module docs) from `edge`, sent with the key
@@ -319,8 +301,7 @@ impl Ingest {
         key: &str,
         batch: Batch,
     ) -> Result<IngestReport, IngestError> {
-        let generation = state.restore.generation();
-        self.store_batch_under(state, edge, key, batch, generation).await
+        self.store_batch_inner(state, edge, key, batch).await
     }
 
     #[cfg(feature = "testkit")]
@@ -329,29 +310,18 @@ impl Ingest {
         self.deliveries.drain().await
     }
 
-    /// [`Self::store_batch`] for a batch that began under restore generation `generation`.
-    async fn store_batch_under(
+    async fn store_batch_inner(
         &self,
         state: &AppState,
         edge: &str,
         key: &str,
         mut batch: Batch,
-        generation: u64,
     ) -> Result<IngestReport, IngestError> {
         let ack = batch.ack();
         let mut report = IngestReport {
             ack,
             ..Default::default()
         };
-        // The restore generation the batch works under, checked again in each step's writer
-        // together with `logs_pending` (module docs): `stale` is true once a restore committed
-        // since, or while one empties the logs.
-        let gate = state.restore.clone();
-        let stale: crate::lookups::ingest::Stale = {
-            let g = gate.clone();
-            Arc::new(move || g.logs_pending() || !g.is_current(generation))
-        };
-        let overtook = || IngestError::Unavailable(RestoreOvertook.to_string());
 
         // 3. Boots: register those core never heard a hello from, up to the edge's share. Past
         // it, records are stored anyway (release `unknown` either way).
@@ -362,18 +332,11 @@ impl Ingest {
             .map(|r| r.header().boot.clone())
             .collect();
         let (edge_s, key_s) = (edge.to_string(), key.to_string());
-        let st = Arc::clone(&stale);
         let unregistered = state
             .db
-            .write(move |c| {
-                if st() {
-                    return Ok(Err(RestoreOvertook));
-                }
-                register_boots(c, &edge_s, &key_s, &boots).map(Ok)
-            })
+            .write(move |c| register_boots(c, &edge_s, &key_s, &boots))
             .await
             .map_err(|e| unavailable(&e))?
-            .map_err(|_| overtook())?
             .ok_or(IngestError::KeyGone)?;
         if unregistered > 0 {
             tracing::debug!(
@@ -387,7 +350,7 @@ impl Ingest {
 
         // 4a. Records clamped from a later hour keep their first attempt's hour (core.md §6:
         // dedupe on (edge, boot, seq), whatever the clamp).
-        pin_clamped_hours(state, edge, &mut batch, Arc::clone(&stale)).await?;
+        pin_clamped_hours(state, edge, &mut batch).await?;
 
         // 4. Query records into their partitions, with their answers.
         let mut answers: HashMap<String, Vec<u8>> = HashMap::new();
@@ -472,30 +435,18 @@ impl Ingest {
         let answers = Arc::new(answers);
         let mut stored_hours = Vec::new();
         let mut stored_attempts: BTreeMap<String, super::transition_check::AttemptQueries> = BTreeMap::new();
-        // While a config restore empties the partitions of pre-restore records, or once one
-        // committed after the batch started, the log writer refuses each write (`503`, the edge
-        // retries): checked on the writer thread, so it is ordered with the restore's deletions
-        // (core.md §2; `config::export::RestoreGate`).
-        let st = Arc::clone(&stale);
-        let refuse: super::writer::Refuse = Arc::new(move || st());
         for (hour, rows) in by_hour {
             let n = rows.len();
             let out = self
                 .writer
-                .write_unless(
-                    StoreJob {
-                        hour,
-                        rows,
-                        answers: answers.clone(),
-                        room: HashMap::new(),
-                    },
-                    refuse.clone(),
-                )
+                .write(StoreJob {
+                    hour,
+                    rows,
+                    answers: answers.clone(),
+                    room: HashMap::new(),
+                })
                 .await
-                .map_err(|e| match e {
-                    StoreError::System(e) => IngestError::Unavailable(e),
-                    e @ StoreError::Refused => IngestError::Unavailable(e.to_string()),
-                })?;
+                .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
             report.stored += out.stored.len();
             report.duplicates += out.duplicates;
             report.answer_missing += out.answer_missing;
@@ -568,20 +519,14 @@ impl Ingest {
                     .collect();
                 let out = self
                     .writer
-                    .write_unless(
-                        StoreJob {
-                            hour,
-                            rows,
-                            answers: answers.clone(),
-                            room: room.clone(),
-                        },
-                        refuse.clone(),
-                    )
+                    .write(StoreJob {
+                        hour,
+                        rows,
+                        answers: answers.clone(),
+                        room: room.clone(),
+                    })
                     .await
-                    .map_err(|e| match e {
-                        StoreError::System(e) => IngestError::Unavailable(e),
-                        e @ StoreError::Refused => IngestError::Unavailable(e.to_string()),
-                    })?;
+                    .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
                 report.transition_only += out.stored.len();
                 report.duplicates += out.duplicates;
                 if out.failed > 0 {
@@ -630,18 +575,11 @@ impl Ingest {
 
         // 5. Events, conditions and allows into core.db, with their alert effects.
         let ctx = OthersCtx::new(state, edge, key, &others, stored_attempts, batch_boots).await;
-        let st = Arc::clone(&stale);
         let mut effects = state
             .db
-            .write(move |c| {
-                if st() {
-                    return Ok(Err(RestoreOvertook));
-                }
-                store_others(c, &ctx, others).map(Ok)
-            })
+            .write(move |c| store_others(c, &ctx, others))
             .await
             .map_err(|e| unavailable(&e))?
-            .map_err(|_| overtook())?
             .ok_or(IngestError::KeyGone)?;
         report.events = effects.stored;
         if effects.failed > 0 {
@@ -658,22 +596,18 @@ impl Ingest {
         // deadlines and answers checked against Blocks, in core.db before the ack.
         let lookup_records: Vec<LookupRecord> = lookups.iter().map(|(_, l)| l.clone()).collect();
         // `log_checks` counts the `check` records applied now, not a resent batch's again.
-        let applied = crate::lookups::ingest::apply_within(
+        let applied = crate::lookups::ingest::apply(
             state,
             edge,
             lookup_q.into_values().flatten().chain(checks).collect(),
             lookup_records,
-            Some(Arc::clone(&stale)),
         )
         .await
-        .map_err(|e| match e.downcast_ref::<RestoreOvertook>() {
-            Some(_) => overtook(),
-            None => unavailable(&e),
-        })?;
+        .map_err(|e| unavailable(&e))?;
         let check_count = applied.checks;
 
         self.paused_at(IngestPoint::AfterLookups).await;
-        let dropped = self.deliveries.enqueue(state, edge, key, deliveries, &stale);
+        let dropped = self.deliveries.enqueue(state, edge, key, deliveries);
         if dropped > 0 {
             *batch.dropped.entry(DropReason::StoreFailed).or_default() += dropped as u64;
         }
@@ -746,15 +680,7 @@ impl Ingest {
                 effects.tls_unlogged as f64,
             ));
         }
-        let st = Arc::clone(&stale);
-        let current: crate::metrics::store::WriteGuard = Arc::new(move || !st());
-        if !state
-            .metrics
-            .count_if(&state.metrics_db, items, Some(current))
-            .await
-        {
-            return Err(overtook());
-        }
+        state.metrics.count(&state.metrics_db, items).await;
         report.dropped = batch
             .dropped
             .iter()
@@ -1024,7 +950,6 @@ async fn pin_clamped_hours(
     state: &AppState,
     edge: &str,
     batch: &mut Batch,
-    stale: crate::lookups::ingest::Stale,
 ) -> Result<(), IngestError> {
     let mut wanted: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     let mut fresh: BTreeMap<(String, String), BTreeSet<i64>> = BTreeMap::new();
@@ -1051,10 +976,6 @@ async fn pin_clamped_hours(
         state
             .db
             .write(move |c| {
-                // A restore since the batch began clears `log_clamped`: pin nothing into it.
-                if stale() {
-                    return Err(RestoreOvertook.into());
-                }
                 let tx = c.transaction()?;
                 let mut pinned = pinned_hours(&tx, &edge_s, &wanted)?;
                 let unpinned = pin_fresh(&tx, &edge_s, &fresh, &mut pinned)?;
@@ -1063,13 +984,7 @@ async fn pin_clamped_hours(
             })
             .await
     }
-    .map_err(|e| {
-        if e.downcast_ref::<RestoreOvertook>().is_some() {
-            IngestError::Unavailable(RestoreOvertook.to_string())
-        } else {
-            unavailable(&e)
-        }
-    })?;
+    .map_err(|e| unavailable(&e))?;
     if unpinned > 0 {
         tracing::warn!(
             edge,

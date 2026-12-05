@@ -32,8 +32,6 @@ enum Ended {
     /// The version is in: the alerts it changed, the head it published (if new), and the keys
     /// it changed (when few enough to list).
     Committed(Changes, Option<String>, Option<Vec<String>>),
-    /// A config restore committed since the build's setup.
-    Restored,
     /// The bundle is no longer defined, or was created again since the build's setup.
     Deleted,
 }
@@ -181,11 +179,9 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     let touched_ip = ctx.touched.ip;
     let changed_keys =
         ctx.stats.keys_added + ctx.stats.keys_deleted + ctx.stats.keys_changed + ctx.stats.moves;
-    let generation = ctx.generation;
     let incarnation = ctx.incarnation;
-    let gate = state.restore.clone();
-    // Tests: a restore that commits here, after the step checked the generation, is caught by
-    // the check inside the write.
+    // Tests: a change that commits here, after the step read its state, is caught by the checks
+    // inside the write.
     if let Some(pause) = state.compiler.take_commit_pause() {
         pause.await;
     }
@@ -218,13 +214,6 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
             // One publication (decision 0003): the key set's files are placed already; the
             // transaction names them and the view is swapped right after its commit.
             let p = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
-            // A config restore committed since the build read its feeds (core.md §2): nothing of
-            // it is committed, only its work rows go. Checked on the writer, so it is ordered
-            // with the restore's own commit.
-            if !gate.is_current(generation) {
-                let work = store::clear_work(tx, &b)?;
-                return Ok(Decision::Drop(Outcome(Ended::Restored, work)));
-            }
             // The bundle was deleted while it built (#168), and perhaps created again with its
             // id (another incarnation): its retirement may have run already, so nothing of it is
             // committed and it is retired again below; a bundle created again builds afresh.
@@ -438,11 +427,6 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     state.retention.note_build_work(state.clock.instant(), work);
     let (ch, published, changed) = match committed {
         Ended::Committed(ch, published, changed) => (ch, published, changed),
-        Ended::Restored => {
-            tracing::info!(bundle = %bundle, "bundle build ended by a config restore; it builds again");
-            super::rebuild_after_restore(state, bundle);
-            return Ok(());
-        }
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");
             return super::retire(state, bundle).await;

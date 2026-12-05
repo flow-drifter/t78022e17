@@ -104,8 +104,6 @@ pub enum BuildEvent {
     },
     /// The build failed; the previous version stays and a retry is scheduled.
     Failed { bundle: String, error: String },
-    /// A config restore ended the build without a commit; the bundle builds again.
-    Restarted { bundle: String },
     /// The bundle was deleted and its compiled state retired.
     Retired { bundle: String },
     /// The build found nothing to do (its feeds' runs, definition and state are those of its
@@ -118,7 +116,6 @@ impl BuildEvent {
         match self {
             Self::Built { bundle, .. }
             | Self::Failed { bundle, .. }
-            | Self::Restarted { bundle }
             | Self::Retired { bundle }
             | Self::UpToDate { bundle } => bundle,
         }
@@ -542,23 +539,6 @@ impl Drop for RunGuard {
         }
         state.compiler.touch();
     }
-}
-
-/// Asks for a build of `bundle` after one that a config restore ended (it runs once that build's
-/// mark is cleared, core.md §2).
-pub(crate) fn rebuild_after_restore(state: &SharedState, bundle: &str) {
-    state.compiler.announce(BuildEvent::Restarted {
-        bundle: bundle.to_string(),
-    });
-    state.compiler.request(
-        state,
-        bundle,
-        Request {
-            reasons: ["config restore".to_string()].into(),
-            ..Request::default()
-        },
-        Priority::P0,
-    );
 }
 
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work

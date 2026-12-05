@@ -1792,30 +1792,6 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::get(
-                "/config/export",
-                "exportConfig",
-                "Export the configuration: one JSON document (core.md §2); secrets by name only (422 past 1 GiB or a part the restore wouldn't read; 409 while another export runs; 507 without room on the data disk; a download that stalls for 60 s is ended)",
-                "settings",
-            )
-            .ok::<crate::config::export::ExportDocument>(),
-            crate::config::export::api_get,
-        )
-        .route_with(
-            Op::put(
-                "/config/export",
-                "restoreConfig",
-                "Restore an export: replaces all current data (422 for a malformed document, a bad reference or other lanca.zones; 413 past 1 GiB; 408 when the upload stalls for 60 s; 409 while another restore runs; 507 without room on the data disk). The response's generation is the one the restore's `restore` UI event carries",
-                "settings",
-            )
-            .body::<crate::config::export::ExportDocument>()
-            .ok::<crate::config::export::RestoreResult>(),
-            crate::config::export::api_put,
-            // The restore streams its body into staging/ with its own bound (`MAX_DOCUMENT_BYTES`,
-            // 413 past it).
-            |m| m.layer(axum::extract::DefaultBodyLimit::disable()),
-        )
-        .route(
-            Op::get(
                 "/config-changes",
                 "listConfigChanges",
                 "The change journal, newest first; of one object with entity and entity_id, in a range with from and to",

@@ -18,31 +18,24 @@
 //! newest report always reaches the UI.
 //!
 //! **Other events** (api.md §7 names the union; the spec is silent on the new ones, so they
-//! follow the `job` events' style): `restore` once a config restore has committed and core has
-//! reloaded from it ([`RestoreEvent`]: every open tab resyncs); `temp_allow` when temporary
+//! follow the `job` events' style): `temp_allow` when temporary
 //! allows change ([`TempAllowEvent`]: allow records ingested from an edge's log, a revoke
 //! requested or acknowledged by the edge, a reported expiry passed); `dnssec` when DNSSEC
 //! results are stored ([`DnssecEvent`]) and `dnssec_queued` when DNSSEC validations or
 //! cross-checks are queued ([`DnssecQueuedEvent`]); `lanca` when the LAN CA's roots change
 //! (`lanca::rotation::LancaEvent`) and `lanca_served` when an edge's session starts or ends, or
 //! its report of the roots its managed listeners serve changes ([`LancaServedEvent`]: the UI sees
-//! edges re-issue after a rotation, go offline and come back, without polling). All but
-//! `restore` and `lanca` are coalesced ([`Coalesced`]): each type is sent at most once per
+//! edges re-issue after a rotation, go offline and come back, without polling). All but `lanca`
+//! are coalesced ([`Coalesced`]): each type is sent at most once per
 //! [`COALESCE_GAP`], carrying the counts since its previous event, so a burst costs one event a
 //! second (README §2 Bounded). The union with every type's data is the OpenAPI schema
 //! `UiEventFrame` ([`frame_schema`]).
 //!
-//! **Commit order and the restore boundary** (core.md §2: a restore "looks atomic to the user").
-//! A change is noted on the core.db writer right after the commit that made it (as the alert
-//! open-set cache follows `alerts`), so notes come in commit order: an alert's latest note is its
-//! state, and a run or a deletion committed before a restore is noted before it. The restore's
-//! commit then sends every coalesced event waiting, at once, on the writer
-//! ([`crate::state::UiEvents::flush_coalesced`], under the same ordering lock as the forwarder):
-//! what changed before the restore goes out before its `restore` event (sent once core has
-//! reloaded), and nothing from before it is merged into an event after it. The sole note not made
-//! on the writer is the expiry watch's (`temp_allow` `expired`, from a read: a refetch hint
-//! only). A restore costs at most one extra event of each type (README §2 Bounded: one restore
-//! runs at a time).
+//! **Commit order.** A change is noted on the core.db writer right after the commit that made it
+//! (as the alert open-set cache follows `alerts`), so notes come in commit order: an alert's
+//! latest note is its state. The sole note not made on the writer is the expiry watch's
+//! (`temp_allow` `expired`, from a read: a refetch hint only). An instance recovery restarts core
+//! (decision record 0240): every socket ends, and a reconnecting page reads everything again.
 //!
 //! **`alert` and `feed_run`** (api.md §7 names both; their data is core's, in the same coalesced
 //! style): a bulk delete, a provider check ingesting many feeds or many records raising alerts
@@ -355,22 +348,8 @@ pub fn forward_jobs(state: &SharedState) {
     });
 }
 
-/// A `restore` event's data (api.md §7): a config restore committed and core reloaded from it
-/// (core.md §2). Every open tab refetches what it shows.
-#[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
-pub struct RestoreEvent {
-    /// When the restore finished.
-    pub at: String,
-    /// The restore generation: one more with every restore since core started. The restore's own
-    /// `PUT config/export` response carries the same value, so the tab that restored knows its
-    /// event. This event goes out (after the commit) before that response, so the tab re-reads
-    /// once, on whichever of the two comes first; and the generation starts again at 0 when core
-    /// restarts (a tab forgets the generations it knows when this WebSocket reconnects).
-    pub generation: u64,
-}
-
 /// A `temp_allow` event's data (api.md §7): temporary allows changed since the previous
-/// `temp_allow` event (coalesced: at most one a second, plus one when a restore commits). Refetch `GET temp-allows` (and a
+/// `temp_allow` event (coalesced: at most one a second). Refetch `GET temp-allows` (and a
 /// device's or profile's `query-summary`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct TempAllowEvent {
@@ -403,7 +382,7 @@ pub enum AllowChange {
 }
 
 /// A `dnssec` event's data (api.md §7): DNSSEC validation results stored since the previous
-/// `dnssec` event (coalesced: at most one a second, plus one when a restore commits). Refetch the DNSSEC queue and results.
+/// `dnssec` event (coalesced: at most one a second). Refetch the DNSSEC queue and results.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct DnssecEvent {
     pub results: u64,
@@ -412,7 +391,7 @@ pub struct DnssecEvent {
 }
 
 /// A `dnssec_queued` event's data (api.md §7): the DNSSEC validation and cross-check queues
-/// changed since the previous `dnssec_queued` event (coalesced: at most one a second, plus one when a restore commits). Refetch
+/// changed since the previous `dnssec_queued` event (coalesced: at most one a second). Refetch
 /// the DNSSEC queue (`GET dnssec/queue`). Every change to what it shows sends one, except a
 /// validation result stored, which sends `dnssec` instead (the item leaves the queue then), and
 /// a restore, which sends `restore`.
@@ -496,7 +475,7 @@ pub struct BundleVersionEvent {
 }
 
 /// A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event
-/// (coalesced: at most one a second, plus one when a restore commits). Refetch the feeds' and providers' statuses and runs;
+/// (coalesced: at most one a second). Refetch the feeds' and providers' statuses and runs;
 /// `GET feeds/{id}/runs/{run}` has each run's counts, errors and samples. A run stored before a
 /// config restore is listed in an event sent before the `restore` event, never after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
@@ -535,7 +514,7 @@ pub struct FeedRunItem {
 }
 
 /// An `alert` event's data (api.md §7): alerts raised, repeated, updated, resolved or deleted,
-/// or whose evidence changed, since the previous `alert` event (coalesced: at most one a second, plus one when a restore commits).
+/// or whose evidence changed, since the previous `alert` event (coalesced: at most one a second).
 /// Refetch the alert lists (and an alert's evidence that is shown, when `alerts` lists it not
 /// deleted, or is truncated). Changes made before a config restore go out in an event sent
 /// before the `restore` event, never after it.
@@ -607,7 +586,6 @@ pub const FRAME_TYPES: &[(&str, SchemaFn)] = &[
     ("job", schema::<JobEvent>),
     ("feed_run", schema::<FeedRunEvent>),
     ("bundle_version", schema::<BundleVersionEvent>),
-    ("restore", schema::<RestoreEvent>),
     ("temp_allow", schema::<TempAllowEvent>),
     ("dnssec", schema::<DnssecEvent>),
     ("dnssec_queued", schema::<DnssecQueuedEvent>),
@@ -854,9 +832,8 @@ impl Coalesced {
     }
 
     /// Sends each type's waiting event now, if any, under [`Coalesced::send_order`] (a slot's lock
-    /// is held only to take its event, [`send_slot`]). True when one was sent. The forwarder calls it once per gap; a restore's
-    /// commit calls it on the writer ([`crate::state::UiEvents::flush_coalesced`]), so everything
-    /// noted before the restore goes out before its `restore` event (module docs).
+    /// is held only to take its event, [`send_slot`]). True when one was sent. The forwarder calls
+    /// it once per gap.
     pub(crate) fn send_waiting(&self, events: &crate::state::UiEvents) -> bool {
         let _order = self.send_order.lock().unwrap_or_else(|p| p.into_inner());
         // Each in turn, never two slot locks at once.
@@ -876,7 +853,7 @@ impl Coalesced {
         std::time::Duration::from_millis(self.gap_ms.load(Ordering::Relaxed))
     }
 
-    /// Changes [`Coalesced::gap`] (tests: a wide gap keeps a change waiting while a restore runs);
+    /// Changes [`Coalesced::gap`] (tests: a wide gap keeps a change waiting);
     /// it applies from the forwarder's next wait.
     #[doc(hidden)]
     pub fn set_gap(&self, d: std::time::Duration) {
@@ -1182,7 +1159,7 @@ mod tests {
     }
 
     /// K1 (api.md §7; core.md §2): notes come in commit order, so an alert's latest note is its
-    /// state: a raise after its deletion (a restore brought it back) lists it live.
+    /// state: a raise after its deletion lists it live.
     #[test]
     fn a_raise_after_a_deletion_lists_the_alert_live() {
         use crate::alerts::AlertState::Open;
@@ -1192,9 +1169,8 @@ mod tests {
         assert_eq!(c.take().alert.unwrap().alerts, vec![alert_item(2, Open, 2)]);
     }
 
-    /// K1 (core.md §2 "It looks atomic to the user"; api.md §7): a flush sends every type's
-    /// waiting event at once, in the order the forwarder does, and leaves nothing waiting, so
-    /// what is noted after it (after a restore's commit) goes in later events only.
+    /// api.md §7: a flush sends every type's waiting event at once, in the order the forwarder
+    /// does, and leaves nothing waiting, so what is noted after it goes in later events only.
     #[test]
     fn a_flush_sends_everything_waiting_and_starts_afresh() {
         use crate::alerts::AlertState::Open;
@@ -1211,7 +1187,7 @@ mod tests {
             ..Default::default()
         });
         c.lanca_served("e1");
-        events.flush_coalesced();
+        c.send_waiting(&events);
         let kinds: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|e| e.kind)
             .collect();

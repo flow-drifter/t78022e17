@@ -183,10 +183,6 @@ impl Request {
 
 /// Everything a build carries between steps.
 pub struct Ctx {
-    /// The restore generation when the setup read the feeds (core.md §2 "the old state until it
-    /// completes, then only the new one"): once a config restore commits, the build stops, and
-    /// its commit writes nothing ([`crate::config::export::RestoreGate`]).
-    pub generation: u64,
     /// The bundle's incarnation when the setup read it (`store::incarnation`): a bundle deleted
     /// and created again since is another one, whose build this isn't (#168).
     pub incarnation: i64,
@@ -371,12 +367,6 @@ impl BuildJob {
     }
 
     async fn run_step(&mut self) -> Result<Step> {
-        if let Some(ctx) = self.ctx.as_deref()
-            && !self.state.restore.is_current(ctx.generation)
-        {
-            self.restored().await?;
-            return Ok(Step::Done);
-        }
         let phase = std::mem::replace(&mut self.phase, Phase::Done);
         self.phase = match phase {
             Phase::Setup => match self.setup().await? {
@@ -497,26 +487,6 @@ impl BuildJob {
             .map_or(true, |now| now == Some(incarnation))
     }
 
-    /// A config restore committed since the setup (core.md §2): the build read pre-restore
-    /// entries, so it ends without a commit, its work rows go, and the bundle builds again from
-    /// the restored state once this build's mark is cleared.
-    async fn restored(&mut self) -> Result<()> {
-        self.ctx = None;
-        self.phase = Phase::Done;
-        let bundle = self.bundle.clone();
-        let cleared = self
-            .state
-            .db
-            .write(move |c| Ok::<_, anyhow::Error>(store::clear_work(c, &bundle)?))
-            .await;
-        // The work file goes whether or not its rows in `core.db` could be cleared.
-        self.state.keys.end_build(&self.bundle);
-        cleared?;
-        tracing::info!(bundle = %self.bundle, "bundle build ended by a config restore; it builds again");
-        super::rebuild_after_restore(&self.state, &self.bundle);
-        Ok(())
-    }
-
     /// Reads the definition, snapshot and previous state; decides the mode. `None`: nothing to
     /// build (or another build of the bundle runs: it takes the request when it ends).
     async fn setup(&mut self) -> Result<Option<Phase>> {
@@ -525,8 +495,6 @@ impl BuildJob {
             // requests made meanwhile, whose build announces its own.
             return Ok(None);
         };
-        // Taken before anything is read: a restore committing from here on ends the build.
-        let generation = self.state.restore.generation();
         guard.attach(&self.state);
         self.guard = Some(guard);
         let request = self.state.compiler.take_request(&self.bundle);
@@ -711,7 +679,6 @@ impl BuildJob {
         let now = self.state.compiler.now(&self.state.clock);
         let purpose = Action(spec.rules_action());
         self.ctx = Some(Box::new(Ctx {
-            generation,
             incarnation,
             last_digest,
             order: None,
@@ -1969,18 +1936,6 @@ impl HeavyJob for BuildJob {
         Box::pin(async move {
             match self.run_step().await {
                 Ok(s) => Ok(s),
-                // A step that failed because a config restore took its rows away: the build
-                // ends as one a restore ended, not as a failure (core.md §2).
-                Err(e)
-                    if self
-                        .ctx
-                        .as_deref()
-                        .is_some_and(|c| !self.state.restore.is_current(c.generation)) =>
-                {
-                    tracing::info!(bundle = %self.bundle, error = %format!("{e:#}"), "a build step failed after a config restore");
-                    self.restored().await?;
-                    Ok(Step::Done)
-                }
                 // A step that failed because the bundle was deleted meanwhile, or created again
                 // (its retirement took the work rows): it retires, raising nothing and retrying
                 // nothing (#168).

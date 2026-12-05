@@ -650,44 +650,6 @@ async fn retro_steps_are_capped_by_work_and_count_every_match() {
 
 // S8 ------------------------------------------------------------------------------------------
 
-/// A flush that read the outbox before a restore writes nothing into the restored metrics
-/// (core.md §2: only the new state after a restore).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_flush_cut_by_a_restore_writes_no_old_increments() {
-    let s = Setup::new(None).await;
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
-    s.post(vec![s.block("b-1", 1, now, "ads.example", "ads.example")])
-        .await;
-    // The batch commits its effects and stops before moving its increments.
-    s.c.state.analysis.fail_at(FailPoint::AnalysisAfterEffects);
-    assert!(analysis::drain(&s.c.state).await.is_err());
-    assert!(
-        s.scalar_core::<i64>("SELECT count(*) FROM metric_outbox").await > 0,
-        "the increments wait in the outbox"
-    );
-    let pause = s.c.state.analysis.pause_at(FailPoint::OutboxAfterRead);
-    let st = s.c.state.clone();
-    let flush = tokio::spawn(async move { picket_core::metrics::outbox::flush(&st).await });
-    pause.reached.notified().await;
-    let dir = s.c.state.data_dir.clone();
-    let doc =
-        s.c.state
-            .db
-            .read(move |c| picket_core::config::export::export(c, &dir))
-            .await
-            .unwrap();
-    picket_core::config::export::restore(&s.c.state, doc, None)
-        .await
-        .unwrap();
-    pause.resume.notify_one();
-    flush.await.unwrap().unwrap();
-    assert_eq!(
-        s.metric_total("feed_hits", "").await,
-        0.0,
-        "no increment read before the restore reached the restored metrics"
-    );
-}
-
 /// While metrics.db takes nothing, the outbox stays within its bounds: the oldest rows go and
 /// are counted (README §2 Bounded).
 #[test]
@@ -760,59 +722,6 @@ fn the_trial_retry_never_scans_the_waiting_rows() {
 }
 
 // S10 -----------------------------------------------------------------------------------------
-
-/// A restore keeps the split each bundle's builds last applied, so a restored bundle builds with
-/// it until its next dry run reports (bundles.md §2 Tiering), and drops the rows of bundles it
-/// doesn't restore.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_keeps_the_split_last_applied() {
-    let s = Setup::new(None).await;
-    // b1's own first build (and any dry run it waits for) must be done before the row below is
-    // written, or its finishing job overwrites released_json (seen in a parallel root run).
-    common::bundles::settle(&s.c, "b1").await;
-    // The row below proposes another split than b1's definition, so a dry run is due once it is
-    // restored; when that reports, b1's next build applies the definition's split. Held until
-    // the restored value is read (seen under load in the 5d53a3f gate).
-    s.c.state.compiler.set_dry_runs_paused(true);
-    let released = json!({"hot_max_mib": null, "tiers": {"f-sec": "cold", "f-priv": "hot"}}).to_string();
-    let r2 = released.clone();
-    s.c.state
-        .db
-        .write(move |c| {
-            for b in ["b1", "gone"] {
-                c.execute(
-                    "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, released_json)
-                     VALUES (?1, 'h', ?2, 'done', '2026-11-24T00:00:00Z', ?2)",
-                    rusqlite::params![b, r2],
-                )?;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    let dir = s.c.state.data_dir.clone();
-    let doc =
-        s.c.state
-            .db
-            .read(move |c| picket_core::config::export::export(c, &dir))
-            .await
-            .unwrap();
-    picket_core::config::export::restore(&s.c.state, doc, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        s.scalar_core::<String>("SELECT released_json FROM tier_dry_runs WHERE bundle_id = 'b1'")
-            .await,
-        released
-    );
-    s.c.state.compiler.set_dry_runs_paused(false);
-    picket_core::compiler::tier::submit_dry_runs(&s.c.state).await;
-    assert_eq!(
-        s.scalar_core::<i64>("SELECT count(*) FROM tier_dry_runs WHERE bundle_id = 'gone'")
-            .await,
-        0
-    );
-}
 
 /// A tiering dry-run pause holds even when it is set while submit_dry_runs is suspended right
 /// before registering a due proposal: nothing is registered, run or released after it (the

@@ -1704,9 +1704,6 @@ impl PartitionCache {
 /// [`PAGE_LIMIT`] unevaluated records); returns how many window steps succeeded. Errors on one
 /// window are isolated, logged and backed off so later windows still run in the same turn.
 pub async fn run_pending(state: &AppState) -> Result<usize> {
-    if state.restore.logs_pending() {
-        return Ok(0);
-    }
     // Deletions a failure or a restart left (decision record 0043).
     drop_pending_transition_only(state, None).await;
     let now_s = crate::util::ts(&state.clock.now());
@@ -2040,7 +2037,6 @@ async fn check_window(
     if let Some(lcursor) = w.leftover_cursor.clone() {
         return reclassify_window_leftovers(state, cache, w, lcursor).await;
     }
-    let generation = state.restore.generation();
     let model = match state.config.model().await {
         Ok(m) => m,
         Err(e) => return (Some(cache), Err(e.into())),
@@ -2067,13 +2063,12 @@ async fn check_window(
         Err(e) => return (Some(cache), Err(e)),
     };
 
-    let res = check_window_records(state, generation, model, w, page).await;
+    let res = check_window_records(state, model, w, page).await;
     (Some(cache), res)
 }
 
 async fn check_window_records(
     state: &AppState,
-    generation: u64,
     model: Model,
     w: WindowRow,
     page: WindowPage,
@@ -2115,7 +2110,6 @@ async fn check_window_records(
         .unwrap_or_else(|| w.edge_id.clone());
     let alerts = state.alerts.clone();
     let an = state.analysis.clone();
-    let restore = state.restore.clone();
     let now_s = crate::util::now_ts();
 
     let edge_id = w.edge_id.clone();
@@ -2123,9 +2117,6 @@ async fn check_window_records(
     let (ch, drop_after) = state
         .db
         .write(move |c| {
-            if restore.logs_pending() || !restore.is_current(generation) {
-                return Ok::<_, anyhow::Error>((Changes::default(), false));
-            }
             let tx = c.transaction()?;
             // Guard against concurrent deletion, cursor reset, or revision/leftover metadata
             // updates while we were replaying.
@@ -2491,11 +2482,8 @@ const DROP_WINDOWS: i64 = 32;
 /// hold back the others), and clears the record once every partition is done. A row a late
 /// record added past the cursor stays for the re-check it dirtied; a partition retention already
 /// deleted holds none. On a failure the record stays and the next turn tries again; nothing else
-/// reads the rows meanwhile. Each delete runs on the log writer, ordered with a config restore's
-/// deletions, and does nothing once a restore has begun or committed since: the restore deletes
-/// the windows, and a recreated partition's rowids mean nothing to the old cursor.
+/// reads the rows meanwhile. Each delete runs on the log writer.
 pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, &str)>) {
-    let generation = state.restore.generation();
     let only = only.map(|(e, a)| (e.to_string(), a.to_string()));
     let pending: Vec<(String, String, String, bool)> = match state
         .db
@@ -2534,14 +2522,11 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
             else {
                 continue;
             };
-            let (edge, attempt, gate) = (edge_id.clone(), attempt_id.clone(), state.restore.clone());
+            let (edge, attempt) = (edge_id.clone(), attempt_id.clone());
             let res = state
                 .logs
                 .writer()
                 .with_partition(hour, move |p| {
-                    if gate.logs_pending() || !gate.is_current(generation) {
-                        return Ok(false);
-                    }
                     if p.has_table(super::partition::TRANSITION_ONLY) {
                         p.conn.execute(
                             "DELETE FROM transition_only
@@ -2571,19 +2556,15 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
         if !done {
             continue;
         }
-        let gate = state.restore.clone();
         let res = state
             .db
             .write(move |c| {
-                if gate.logs_pending() || !gate.is_current(generation) {
-                    return Ok::<_, anyhow::Error>(());
-                }
                 c.execute(
                     "UPDATE activation_windows SET transition_drop_json = NULL
                      WHERE edge_id = ?1 AND attempt_id = ?2 AND transition_drop_json = ?3",
                     params![edge_id, attempt_id, json],
                 )?;
-                Ok(())
+                Ok::<_, anyhow::Error>(())
             })
             .await;
         if let Err(e) = res {
@@ -2610,7 +2591,6 @@ async fn reclassify_window_leftovers(
     w: WindowRow,
     lcursor: BTreeMap<String, i64>,
 ) -> (Option<PartitionCache>, Result<()>) {
-    let generation = state.restore.generation();
     let model = match state.config.model().await {
         Ok(m) => m,
         Err(e) => return (Some(cache), Err(e.into())),
@@ -2644,13 +2624,12 @@ async fn reclassify_window_leftovers(
         Ok(p) => p,
         Err(e) => return (Some(cache), Err(e)),
     };
-    let res = reclassify_window_records(state, generation, model, w, lcursor, page).await;
+    let res = reclassify_window_records(state, model, w, lcursor, page).await;
     (Some(cache), res)
 }
 
 async fn reclassify_window_records(
     state: &AppState,
-    generation: u64,
     model: Model,
     w: WindowRow,
     lcursor: BTreeMap<String, i64>,
@@ -2685,18 +2664,14 @@ async fn reclassify_window_records(
         .name_of(&w.edge_id)
         .unwrap_or_else(|| w.edge_id.clone());
     let alerts = state.alerts.clone();
-    let restore = state.restore.clone();
     let now_s = crate::util::now_ts();
 
     let ch = state
         .db
         .write(move |c| {
-            if restore.logs_pending() || !restore.is_current(generation) {
-                return Ok::<_, anyhow::Error>(Changes::default());
-            }
             let tx = c.transaction()?;
             if !window_snapshot_unchanged(&tx, &w)? {
-                return Ok(Changes::default());
+                return Ok::<_, anyhow::Error>(Changes::default());
             }
             let mut ch = Changes::default();
 

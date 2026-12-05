@@ -5,9 +5,10 @@
 //! version isn't the one this binary was built with is refused before core opens it: exit 78,
 //! naming the file and both versions. Core never changes a file's schema in place. A release that
 //! changes a schema bumps its version, so a data directory from before it is refused; it is
-//! replaced by a new one (`picket-core init`) and a configuration export restored into that
-//! (`PUT config/export`). A missing `metrics.db` is created empty: it only holds chart data, which
-//! a restore empties too.
+//! replaced by a new one (`picket-core init`). An instance backup restores only into a release of
+//! its own schema version (decision record 0240); moving a configuration across versions is #82's.
+//! A missing `metrics.db` is created empty: it only holds chart data, which a recovery leaves out
+//! too.
 //!
 //! **Changing a schema:** edit [`CORE`]'s or [`METRICS`]'s SQL and bump its version. Tables are
 //! `STRICT` (a test checks it), and `tests` lists every table, so a table added or dropped shows
@@ -133,7 +134,7 @@ pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
         return Err(ExitError::config(format!(
             "{} has schema version {found}; this picket-core ({}) reads version {} only and never \
              migrates a database. Run the release that wrote it, or make a new data directory with \
-             `picket-core init` and restore a configuration export into it",
+             `picket-core init`",
             opts.path.display(),
             picket_api::release_version(),
             s.version
@@ -1675,33 +1676,6 @@ CREATE TABLE dataset (
     source TEXT NOT NULL
 ) STRICT;
 
--- The config restore (core.md §2): the bundle heads each edge ran when it happened, which core
--- keeps naming (and keeps the files of) until the bundle's enabled downloaded member feeds have
--- applied runs or failed their first checks; and a marker that the log partitions and metrics.db
--- still need emptying (finished at the next start if core stopped first).
-CREATE TABLE restore_holds (
-    edge_id TEXT NOT NULL,
-    bundle_id TEXT NOT NULL,
-    head_id TEXT NOT NULL,
-    restored_at TEXT NOT NULL,
-    PRIMARY KEY (edge_id, bundle_id)
-) STRICT, WITHOUT ROWID;
-CREATE TABLE restore_pending (
-    at TEXT NOT NULL
-) STRICT;
--- Manual feeds whose applied blob a restore applies before their saved file runs (core.md §2):
--- written in the restore's transaction, so a stop before that run finishes it at the next start;
--- done once a run of that blob is stored. attempts and next_at pace and bound the retries of a
--- run the heavy queue refused.
-CREATE TABLE restore_applied (
-    feed_id TEXT PRIMARY KEY,
-    blob TEXT NOT NULL,
-    version TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_at TEXT
-) STRICT;
-
 -- DNSSEC admission (core.md §8): the q records admitted whose analysis hasn't marked them done
 -- yet, so a batch that runs again admits, counts and joins each record once. Deleted once the
 -- analysis is done with them; a key a stop left behind goes with the log retention window.
@@ -1910,9 +1884,6 @@ mod tests {
         "profiles",
         "proxies",
         "rate_limit_pauses",
-        "restore_applied",
-        "restore_holds",
-        "restore_pending",
         "retro_progress",
         "retro_runs",
         "retro_values",

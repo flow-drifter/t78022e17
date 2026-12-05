@@ -180,8 +180,6 @@ impl Runtime {
         self.claims.wake.notified().await
     }
 
-    pub fn reset(&self) {}
-
     fn client(&self) -> Option<Arc<dyn DnsServerClient>> {
         self.client.lock().ok()?.clone()
     }
@@ -658,7 +656,6 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     let rt = &state.dnssec.crosscheck;
     let _turn = rt.turn.lock().await;
     rt.limiter.set_rate(cc.max_per_minute);
-    let generation = state.restore.generation();
     let synced = state.clock.synced();
     // Items admitted before the clock was synchronised are stamped first (README §2 Clocks), so
     // they are due in this turn.
@@ -756,11 +753,11 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     // work beyond it waits): its token is taken outside the light lane, so a wait holds no slot
     // and `job_ms` measures the query and its store, not the wait (core.md §3); then the query
     // and the store of its result, as one light-lane job. No check starts after the turn's
-    // budget or once a restore committed; the items left wait for the next turn.
+    // budget; the items left wait for the next turn.
     let started = tokio::time::Instant::now();
     let mut done = 0;
     for it in items {
-        if started.elapsed() >= TURN_BUDGET || !state.restore.is_current(generation) {
+        if started.elapsed() >= TURN_BUDGET {
             break;
         }
         tokio::select! {
@@ -772,7 +769,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
             break;
         };
         let job = claim.spawn(&state.scheduler.light, &["crosscheck"], move |_| {
-            check_item(st, client, group, it, generation)
+            check_item(st, client, group, it)
         });
         let Some(h) = job else {
             break;
@@ -784,17 +781,15 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
 }
 
 /// One check of a turn, in the light lane: asks an independent member of the group and stores
-/// the result. Nothing when the clock, a restore, the setting or the group changed since the turn
+/// the result. Nothing when the clock, the setting or the group changed since the turn
 /// began (the next turn uses the new members).
 async fn check_item(
     st: SharedState,
     client: Arc<dyn DnsServerClient>,
     group: CrosscheckGroup,
     it: Item,
-    generation: u64,
 ) -> anyhow::Result<()> {
     if !st.clock.synced()
-        || !st.restore.is_current(generation)
         || !st.settings().crosscheck.enabled
         || st.config.refs().crosscheck.as_ref() != Some(&group)
     {
@@ -828,7 +823,7 @@ async fn check_item(
         group: group.id.clone(),
         member,
     };
-    apply(&st, vec![(it, asked, by)], generation).await
+    apply(&st, vec![(it, asked, by)]).await
 }
 
 /// The item's gathered context as queued now (empty when it is no longer queued).
@@ -877,14 +872,9 @@ pub struct AskedBy {
     pub member: Option<CrosscheckMember>,
 }
 
-/// Applies checks' answers (one check's, as it ends); nothing when a restore committed since the
-/// turn began (core.md §2). Each answer names the member that gave it, from the snapshot its
-/// query used.
-async fn apply(
-    state: &SharedState,
-    results: Vec<(Item, Asked, AskedBy)>,
-    generation: u64,
-) -> anyhow::Result<()> {
+/// Applies checks' answers (one check's, as it ends). Each answer names the member that gave it,
+/// from the snapshot its query used.
+async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> anyhow::Result<()> {
     let settings = state.settings();
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let now = state.clock.now();
@@ -893,9 +883,6 @@ async fn apply(
     let (new, ch) = state
         .db
         .write(move |c| {
-            if !st.restore.is_current(generation) {
-                return Ok((Vec::new(), Changes::default()));
-            }
             let tx = c.transaction()?;
             // The references as of this commit (on the writer, after any config commit that
             // came first): an edit that committed while the result waited is judged too.
@@ -979,7 +966,7 @@ async fn apply(
                 domain,
                 ..Default::default()
             };
-            if let Err(e) = crate::logs::evidence::start_since(&st, generation, id, rule).await {
+            if let Err(e) = crate::logs::evidence::start(&st, id, rule).await {
                 tracing::warn!(error = %format!("{e:#}"), alert = id, "upstream_disagrees evidence capture failed to start");
             }
         });

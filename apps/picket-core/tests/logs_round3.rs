@@ -32,8 +32,7 @@ async fn a_rule_raised_mid_batch_captures_the_batchs_earlier_records() {
     let key = picket_core::alerts::category_blocked_key("tablet", "ads.example");
     let a = s.alert(&key).await.expect("raised");
     let id = a["id"].as_i64().unwrap();
-    let g = s.c.state.restore.generation();
-    picket_core::logs::evidence::run_backfill(&s.c.state, g, id)
+    picket_core::logs::evidence::run_backfill(&s.c.state, id)
         .await
         .unwrap();
     let copies = s
