@@ -1294,9 +1294,16 @@ Still not in the gate, and to add as the executor grows:
   the attempt swapped away from both the store and core — the crafted setup
   `unrecoverable_revert` has, not something the random draw arranges.
   `core_going_back_to_o_finishes_a_pending_revert` still covers O's own object arriving then.
-- **A restart mid-attempt and mid-revert**, held to the gate's assertion.
-  `restart_mid_activation_then_an_offline_start_from_disk` covers a restart as a focused test
-  outside the gate.
+- **A restart mid-attempt and mid-revert**, held to the gate's assertion. Cutting an attempt
+  short is easy — `Running::shutdown` waits only for the log shipper, not for the activation — but
+  making the cut land *inside* an attempt needs a hold point that stops the publisher. The gate's
+  observer runs on the publisher's thread while the activation holds its lock, so holding there
+  parks the publisher rather than stopping it: a second edge started on the same data directory
+  while the first attempt is parked would race it, and releasing the hold first lets the cut
+  attempt carry on beside the new edge. Without such a point the restart lands wherever timing
+  puts it, and a coverage counter for "it landed mid-attempt" would fail on the seeds where it
+  didn't. `restart_mid_activation_then_an_offline_start_from_disk` covers a restart as a focused
+  test outside the gate.
 - **A whole-step undo over a mixed version** (item 11): reaching it needs a hash-seed change,
   which this format never produces for a running bundle, or the undo of an evicted mixed version
   that neither config names.
