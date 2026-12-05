@@ -172,8 +172,13 @@ pub fn read_range_input(input: DeltaInput<'_>) -> Result<RangeDelta, DeltaError>
                 RangeOp::Delete { first, last }
             }
         };
-        let next = u64::try_from(ops.len().saturating_add(1)).unwrap_or(u64::MAX);
-        input.admit(crate::alloc::range_ops_bytes(next))?;
+        if ops.len() == ops.capacity() {
+            let grown = ops.capacity().saturating_mul(2).max(4);
+            input.admit(crate::alloc::range_ops_bytes(
+                u64::try_from(grown).unwrap_or(u64::MAX),
+            ))?;
+            ops.reserve_exact(grown.saturating_sub(ops.len()));
+        }
         ops.push(op);
         Ok(())
     })?;
