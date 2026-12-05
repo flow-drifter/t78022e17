@@ -347,15 +347,23 @@ def main():
 
 
 def render(wanted):
-    # A hosted run's directory holds machine.txt; a gateway run's (run_unifi_arm.sh) doesn't, and
-    # its files aren't read here.
-    runs = sorted(
-        p for p in RESULTS.iterdir()
-        if p.is_dir() and (p / MACHINE).exists() and (not wanted or p.name in wanted)
-    )
-    absent = wanted - {p.name for p in runs}
+    # A hosted run's directory holds machine.txt once it's complete (run_campaign.sh publishes it
+    # last). A gateway run's (run_unifi_arm.sh) holds machine_arm.txt instead, and isn't read here.
+    dirs = sorted(p for p in RESULTS.iterdir() if p.is_dir() and (not wanted or p.name in wanted))
+    absent = wanted - {p.name for p in dirs}
     if absent:
         sys.exit(f"no run directory under {RESULTS.name}/ named: {', '.join(sorted(absent))}")
+    runs = []
+    for d in dirs:
+        if (d / MACHINE).exists():
+            runs.append(d)
+        elif (d / "machine_arm.txt").exists():
+            if d.name in wanted:
+                sys.exit(f"{d.name} is a gateway run, which this doesn't summarise")
+        elif d.name in wanted:
+            sys.exit(f"{d.name} has no {MACHINE}: the run is still going or stopped part way")
+        else:
+            print(f"skipping {d.name}: no {MACHINE}, so not a complete hosted run", file=sys.stderr)
     # A run that stopped early (or is still going) has machine.txt and not the rest: it is named
     # on stderr and left out, not summarised without its missing items.
     # A run named on the command line must be complete: leaving it out would print a summary

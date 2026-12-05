@@ -186,7 +186,10 @@ fi
 
 # Published whole, machine.txt last: summarise.py admits a run by it, so it never reads a run
 # whose files are still being written or that stopped part way.
+# machine.txt is copied in under a temporary name and renamed there: a rename within one directory
+# is atomic, a move from another filesystem isn't.
 find "$stage" -maxdepth 1 -type f ! -name machine.txt -exec mv -t "$out_dir" {} +
-mv "$stage/machine.txt" "$out_dir/"
+cp "$stage/machine.txt" "$out_dir/.machine.txt.part"
+mv "$out_dir/.machine.txt.part" "$out_dir/machine.txt"
 echo "=== Campaign complete! Files in $out_dir ==="
 ls -lh "$out_dir"
