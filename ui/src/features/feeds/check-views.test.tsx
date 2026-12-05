@@ -81,8 +81,8 @@ describe("a feed's check-derived views read again on every feed_run", () => {
     await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
     const n = gets(calls, "/feeds/hagezi-pro/checks").length;
     act(() => socket().emit(feedRunFrame([{ feed: "hagezi-tif", run: 60 }])));
-    await waitFor(() => expect(gets(calls, "/feeds/hagezi-pro/checks").length).toBe(n + 1), T);
+    await waitFor(() => expect(gets(calls, "/feeds/hagezi-pro/checks")).toHaveLength(n + 1), T);
     await pause(200);
-    expect(gets(calls, "/feeds/hagezi-pro/checks").length).toBe(n + 1);
+    expect(gets(calls, "/feeds/hagezi-pro/checks")).toHaveLength(n + 1);
   });
 });

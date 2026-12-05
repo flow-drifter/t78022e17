@@ -132,7 +132,7 @@ describe("a recovery", () => {
     renderApp("/settings?tab=export");
     await chooseAndConfirm(user, backupFile());
     expect(await screen.findByText("The backup was refused. Nothing changed.", undefined, T)).toBeInTheDocument();
-    expect(screen.getByText(/schema version 25/)).toBeInTheDocument();
+    expect(screen.getByText(/schema version 26/)).toBeInTheDocument();
     // Its end is the last thing read: nothing is read again every second once it ended.
     const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/instance/recovery").length;
     const n = reads();

@@ -95,7 +95,7 @@ describe("paged lists keep their rows on an error", () => {
     act(() => void queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
     let n = gets(calls, "/logs").length;
     refocus();
-    await waitFor(() => expect(gets(calls, "/logs").length).toBe(n + 1), T);
+    await waitFor(() => expect(gets(calls, "/logs")).toHaveLength(n + 1), T);
     await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
     await user.click(screen.getByRole("button", { name: "Load older records" }));
     expect(await screen.findByText("ads.example", undefined, T)).toBeInTheDocument();

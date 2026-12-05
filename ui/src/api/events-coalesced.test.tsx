@@ -33,7 +33,7 @@ describe("the coalesced alert event", () => {
     // Another of the captured events: some alerts, all listed.
     const first = capturedEvent("alert");
     expect(first.data.alerts_truncated).toBe(false);
-    expect(first.data.alerts.length).toBe(first.data.changes);
+    expect(first.data.alerts).toHaveLength(first.data.changes);
   });
 
   it("reads each alert list shown once per event, however many alerts it lists", async () => {

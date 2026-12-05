@@ -35,7 +35,7 @@ describe("a banner when core's version isn't the one the page loaded with", () =
       const { queryClient } = renderApp("/");
       await screen.findByText("core 0.1.0", undefined, T);
       act(() => socket().open());
-      await waitFor(() => expect(gets(calls, "/identity").length).toBe(2), T);
+      await waitFor(() => expect(gets(calls, "/identity")).toHaveLength(2), T);
       await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
       expect(screen.queryByText(BANNER)).toBeNull();
       // Core restarts upgraded: the socket closes and reconnects; the page reads the identity again.
@@ -97,7 +97,7 @@ describe("a dataset another than the one the page read (an instance recovery)", 
       const { queryClient } = renderApp("/");
       await screen.findByText("core 0.1.0", undefined, T);
       act(() => socket().open());
-      await waitFor(() => expect(gets(calls, "/identity").length).toBe(2), T);
+      await waitFor(() => expect(gets(calls, "/identity")).toHaveLength(2), T);
       await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
       expect(screen.queryByText(BANNER)).toBeNull();
       // Core restarts with the backup's data: the page sees the new dataset when it reconnects.

@@ -464,7 +464,7 @@ impl Ingest {
         &self,
         by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
         answers: &Arc<HashMap<String, Vec<u8>>>,
-        q: QueryMeta<'_>,
+        mut q: QueryMeta<'_>,
         report: &mut IngestReport,
         dropped: &mut BTreeMap<DropReason, u64>,
     ) -> Result<QueriesStored, IngestError> {
@@ -487,36 +487,7 @@ impl Ingest {
             if out.failed > 0 {
                 *dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
             }
-            if !out.stored.is_empty() {
-                stored.hours.push(hour);
-            }
-            if let Some(aids) = q.attempts.get(&hour) {
-                // Include already-persisted duplicates so a retry after a crash or failed core.db
-                // write still re-dirties the window; transition replay is cursor-idempotent and
-                // skips rows already evaluated.
-                for i in out.stored.iter().chain(out.duplicate_indices.iter()) {
-                    if let Some(Some((aid, q_ts))) = aids.get(*i) {
-                        stored.attempts.entry(aid.clone()).or_default().note(q_ts);
-                    }
-                }
-            }
-            if let Some(qs) = q.lookup_q.get_mut(&hour) {
-                for &i in &out.retained_traces {
-                    qs[i].waterfall = true;
-                }
-                for i in &out.stored {
-                    if let Some(q) = qs.get_mut(*i) {
-                        q.stored = true;
-                    }
-                }
-            }
-            if let Some(meta) = q.meta.get(&hour) {
-                for i in &out.stored {
-                    if let Some((t, ms)) = meta.get(*i).filter(|_| *i < n) {
-                        *stored.transports.entry((t.clone(), *ms)).or_insert(0) += 1;
-                    }
-                }
-            }
+            stored.note(hour, n, &out, &mut q);
         }
         Ok(stored)
     }
@@ -1025,6 +996,42 @@ struct QueriesStored {
     attempts: BTreeMap<String, super::transition_check::AttemptQueries>,
     /// Stored queries by transport and time (`queries_by_transport`).
     transports: BTreeMap<(String, i64), u64>,
+}
+
+impl QueriesStored {
+    /// Notes what an hour's `n` query records stored (`out`) mean beside their partition.
+    fn note(&mut self, hour: Timestamp, n: usize, out: &super::writer::StoreOutcome, q: &mut QueryMeta<'_>) {
+        if !out.stored.is_empty() {
+            self.hours.push(hour);
+        }
+        if let Some(aids) = q.attempts.get(&hour) {
+            // Include already-persisted duplicates so a retry after a crash or failed core.db
+            // write still re-dirties the window; transition replay is cursor-idempotent and skips
+            // rows already evaluated.
+            for i in out.stored.iter().chain(out.duplicate_indices.iter()) {
+                if let Some(Some((aid, q_ts))) = aids.get(*i) {
+                    self.attempts.entry(aid.clone()).or_default().note(q_ts);
+                }
+            }
+        }
+        if let Some(qs) = q.lookup_q.get_mut(&hour) {
+            for &i in &out.retained_traces {
+                qs[i].waterfall = true;
+            }
+            for i in &out.stored {
+                if let Some(q) = qs.get_mut(*i) {
+                    q.stored = true;
+                }
+            }
+        }
+        if let Some(meta) = q.meta.get(&hour) {
+            for i in out.stored.iter().filter(|i| **i < n) {
+                if let Some((t, ms)) = meta.get(*i) {
+                    *self.transports.entry((t.clone(), *ms)).or_insert(0) += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Notes what one hour's transition-only records did: each row dirties its window, a duplicate

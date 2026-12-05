@@ -131,7 +131,7 @@ describe("a paged list past its first page still shows new rows, reading only it
     act(() => void queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
     const n = gets(calls, "/logs").length;
     refocus();
-    await waitFor(() => expect(gets(calls, "/logs").length).toBe(n + 1), T);
+    await waitFor(() => expect(gets(calls, "/logs")).toHaveLength(n + 1), T);
     expect(gets(calls, "/logs").slice(n).map((c) => [c.query.get("cursor"), c.query.get("decision")])).toEqual([[null, "block"]]);
   });
 
