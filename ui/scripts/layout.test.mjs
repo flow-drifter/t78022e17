@@ -247,6 +247,50 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   await dialog.getByRole("radio", { name: "Quad9 (quad9)" }).waitFor();
   const box = await dialog.boundingBox();
   assert.ok(box.x >= 0 && box.x + box.width <= 400, "the new-group dialog stays in the viewport");
+  // A preset's two-value parameter is the app's radio group, as the preset itself is chosen: rows
+  // of the same height and border, inside the dialog.
+  await dialog.getByRole("radio", { name: "Quad9 (quad9)" }).check();
+  const transport = dialog.getByRole("group", { name: "Transport" });
+  await transport.getByRole("radio", { name: "DNS over TLS" }).waitFor();
+  const rows = async group => group.evaluate(el => [...el.querySelectorAll("input[type=radio]")].map(r => {
+    const row = r.parentElement;
+    const cs = getComputedStyle(row);
+    return { height: Math.round(row.getBoundingClientRect().height), border: cs.borderTopWidth, radius: cs.borderTopLeftRadius, right: row.getBoundingClientRect().right };
+  }));
+  const params = await rows(transport);
+  const presets = await rows(dialog.getByRole("group", { name: "Start from" }));
+  assert.equal(params.length, 2);
+  assert.ok(params.every(r => r.border === presets[0].border && r.radius === presets[0].radius), "the same border as the preset's choice");
+  assert.ok(params.every(r => r.right <= box.x + box.width), "the parameter's rows stay inside the dialog");
+  assert.equal(await transport.locator("[data-slot=segmented]").count(), 0);
+  await page.close();
+});
+
+test("the secret picker is a dialog on a desktop and a full-height sheet at phone width, its long list scrolling (#122)", async () => {
+  let page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
+  await page.goto("/feed-providers/hagezi?tab=settings");
+  await page.getByRole("button", { name: "Change the secret for Token" }).click();
+  let dialog = page.getByRole("dialog", { name: "Choose a secret" });
+  await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
+  let box = await dialog.boundingBox();
+  assert.ok(box.width <= 520 && box.x > 300 && box.y > 0, "a centred dialog on a desktop");
+  assert.ok(await dialog.getByRole("textbox", { name: "Search secrets" }).evaluate(el => el === document.activeElement), "the search box has the focus");
+  await page.close();
+  page = await browser.newPage({ baseURL, viewport: { width: 400, height: 800 } });
+  await page.goto("/feed-providers/hagezi?tab=settings");
+  await page.getByRole("button", { name: "Change the secret for Token" }).click();
+  dialog = page.getByRole("dialog", { name: "Choose a secret" });
+  await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
+  // Once it has opened (its zoom-in is over).
+  await page.waitForTimeout(400);
+  box = await dialog.boundingBox();
+  assert.deepEqual([box.x, box.y, box.width, box.height].map(Math.round), [0, 0, 400, 800], "a sheet the screen's full height");
+  const list = dialog.getByRole("list", { name: "Secrets" });
+  const scrolls = await list.evaluate(el => el.scrollHeight > el.clientHeight && el.getBoundingClientRect().bottom <= window.innerHeight);
+  assert.ok(scrolls, "the 50 secrets scroll inside the sheet");
+  const add = await dialog.getByRole("button", { name: "New secret" }).boundingBox();
+  assert.ok(add.y + add.height <= 800, "New secret stays in view");
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), "nothing in the sheet is wider than the screen");
   await page.close();
 });
 

@@ -15,6 +15,7 @@ import { RichText } from "@/components/common/text";
 import { TagInput } from "@/components/common/tag-input";
 import { useDraft } from "@/components/common/drafts";
 import { humanize } from "@/lib/format";
+import { CREDENTIAL_HEADERS, fieldSecretKind, headerSecretKind, withoutSecretSyntax, type SecretKind } from "@/lib/secret-refs";
 import { displayValue } from "@/lib/text";
 import { deepEqual } from "@/lib/merge";
 import { cn } from "@/lib/utils";
@@ -62,40 +63,42 @@ export type FieldOverride = ((p: FieldRenderProps) => React.ReactNode) & { block
 /** An override that renders a group of controls (labelled by the field's name, not `for` one control). */
 export const blockOverride = (render: (p: FieldRenderProps) => React.ReactNode): FieldOverride => Object.assign(render, { block: true });
 
-/** What a field that takes a `${secret:name}` reference shows beside its input (`features/secrets`). */
-export interface SecretPickerProps {
-  /** The field's input. */
+/**
+ * A field that takes a stored secret, as the page shows it (`features/secrets`): always a secret
+ * (`secret`), or typed text with a secret as the other choice (`text-or-secret`). The value is
+ * what the setting stores; the page maps a chosen secret to it.
+ */
+export interface SecretControlProps {
+  /** The control's id: the field's label points at it. */
   id: string;
-  /** The field's label, for the picker's own. */
+  /** The field's name, for the picker's own words. */
   label: string;
   value: string;
-  /** Puts a reference into the field ([`insertReference`]). */
-  onPick: (reference: string) => void;
+  /** The value to store; null clears it. */
+  onChange: (v: string | null) => void;
+  kind: SecretKind;
+  /** The field may be empty. */
+  optional: boolean;
   disabled: boolean;
+  invalid: boolean;
+  describedBy?: string;
+  placeholder?: string;
+  maxLength?: number;
+  /** Why the field takes only a secret, under it. */
+  note?: string;
 }
 
 /**
- * The picker a form's secret fields show, given by the page (a form without one shows none).
- * A field takes a secret when its description says so (`${secret:…}`), as does each value of a
- * map whose description says so (request headers).
+ * The secret fields a form shows, given by the page (a form without them shows text boxes). A
+ * field takes a secret when its description names a secret reference, as does each value of a
+ * map whose description does (request headers); `lib/secret-refs` says which kind.
  */
-export const SecretPickerContext = React.createContext<((p: SecretPickerProps) => React.ReactNode) | null>(null);
+export const SecretControlContext = React.createContext<((p: SecretControlProps) => React.ReactNode) | null>(null);
 
-/** A value of a map whose values take secret references: the map's label and the value's key. */
-const SecretScope = React.createContext<{ field: string; key: string } | null>(null);
+/** A value of a map whose values take secrets: the map's label and description, and the value's key. */
+const SecretScope = React.createContext<SecretScopeValue | null>(null);
 
 const takesSecret = (s: SchemaObject | undefined) => /\$\{secret/.test(s?.description ?? "");
-
-/**
- * `current` with `reference` in it: in place of the reference it has, after it when it ends in a
- * space (`Bearer `), in place of it otherwise.
- */
-export function insertReference(current: string, reference: string): string {
-  const refs = [...current.matchAll(/\$\{secret:[^}]*\}/g)];
-  const first = refs[0];
-  if (refs.length === 1 && first) return current.replace(first[0], () => reference);
-  return /\s$/.test(current) ? current + reference : reference;
-}
 
 function scalarText(v: unknown): string {
   if (typeof v === "string") return v;
@@ -392,7 +395,7 @@ export function FieldShell({
         </span>
       )}
       {name && name !== label && <code className="font-mono text-caption text-muted-foreground">{name}</code>}
-      <InfoTip text={description} label={`About ${label}`} />
+      <InfoTip text={withoutSecretSyntax(description)} label={`About ${label}`} />
     </div>
   );
   return (
@@ -453,17 +456,25 @@ function Control(p: ControlProps) {
   return <BaseControl {...p} />;
 }
 
-/** A nullable complex value: unset (null) until "Set" is ticked. */
+/**
+ * A nullable complex value (a block of settings that may be off, such as a `dns` provider's self
+ * test), switched as every on/off setting is: the switch is named by the field's label, says
+ * "On: …" or "Off", and shows the block's fields while on. Off is `null`, which a page that
+ * inherits values keeps as set here (over a preset's block), with its provenance and Reset.
+ */
 function NullableControl(p: ControlProps) {
   const ctx = useCtx();
   const isSet = p.value !== null && p.value !== undefined;
+  // The block's label names the switch (a nameless value, an array item, says what it is).
+  const named = p.name ? { "aria-labelledby": `${p.id}-label` } : { "aria-label": p.label || "Value" };
   return (
-    <div className="space-y-2">
-      <label className="flex items-center gap-2 text-xs text-muted-foreground">
-        <Checkbox
+    <div className="space-y-2" data-slot="optional-block">
+      <span className="flex items-center gap-2 text-body">
+        <Switch
+          {...named}
+          aria-describedby={`${p.id}-state`}
           checked={isSet}
           disabled={p.disabled}
-          aria-label={`Set ${p.name || "value"}`}
           onCheckedChange={(on) => {
             if (on) {
               const d = defaultValue({ ...p.c.schema, nullable: false, default: undefined }, ctx.root);
@@ -471,8 +482,8 @@ function NullableControl(p: ControlProps) {
             } else p.onChange(null);
           }}
         />
-        {isSet ? "Set" : "Not set (core's default)"}
-      </label>
+        <span id={`${p.id}-state`}>{isSet ? "On: with the settings below" : "Off"}</span>
+      </span>
       {isSet && <BaseControl {...p} />}
     </div>
   );
@@ -550,30 +561,71 @@ function EnumControl({ c, id, value, onChange, disabled, error }: ControlProps) 
       </Select>
       {selected?.description && (
         <p className="text-xs text-muted-foreground">
-          <RichText text={selected.description} />
+          <RichText text={withoutSecretSyntax(selected.description)} />
         </p>
       )}
     </div>
   );
 }
 
-function StringControl({ c, id, name, label, path, value, onChange, disabled, error }: ControlProps) {
+type SecretScopeValue = { field: string; description?: string; key: string };
+
+/** How a text field takes a stored secret, if it does: a map's value by its key (a header), another field by its description. */
+function secretKindOf(scope: SecretScopeValue | null, s: SchemaObject): SecretKind | null {
+  if (scope) return headerSecretKind(scope.key, scope.description);
+  return takesSecret(s) ? fieldSecretKind(s.description) : null;
+}
+
+/** Why a header's value is always a stored secret: it carries a credential, or the module sends no other header in clear. */
+function headerNote(scope: SecretScopeValue | null, kind: SecretKind): string | undefined {
+  if (!scope || kind !== "secret") return undefined;
+  const key = displayValue(scope.key);
+  if ((CREDENTIAL_HEADERS as readonly string[]).includes(scope.key.trim().toLowerCase())) return `${key} carries a credential, so its value is always a stored secret.`;
+  return `This module sends ${key} only with a stored secret as its value.`;
+}
+
+/** A text field's placeholder: the page's, "Not set" for a nullable one without a default, its first example, or a duration's form. */
+function placeholderOf(c: Classified, given: string | undefined): string | undefined {
+  const s = c.schema;
+  if (given !== undefined) return given;
+  if (c.nullable && s.default === undefined) return "Not set";
+  if (s.examples?.[0] !== undefined) return scalarText(s.examples[0]);
+  return s.__ref === "#/components/schemas/Duration" ? "e.g. 30s, 5m, 24h, 7d" : undefined;
+}
+
+/** What an emptied text field stores: null where null is allowed, nothing where it was not given, else the empty text. */
+function emptied(c: Classified, value: unknown): string | null | undefined {
+  if (c.nullable) return null;
+  return value === undefined || value === null ? undefined : "";
+}
+
+function StringControl({ c, id, name, label, path, value, onChange, required, disabled, error }: ControlProps) {
   const s = c.schema;
   const { placeholders } = useCtx();
   const given = Object.hasOwn(placeholders, path) ? placeholders[path] : undefined;
-  const picker = React.useContext(SecretPickerContext);
+  const secretControl = React.useContext(SecretControlContext);
   const mapValue = React.useContext(SecretScope);
   const str = scalarText(value);
-  const set = (v: string) => onChange(v === "" && (c.nullable || value === undefined || value === null) ? (c.nullable ? null : undefined) : v);
-  const placeholder =
-    given ??
-    (c.nullable && s.default === undefined
-      ? "Not set"
-      : s.examples?.[0] !== undefined
-        ? scalarText(s.examples[0])
-        : s.__ref === "#/components/schemas/Duration"
-          ? "e.g. 30s, 5m, 24h, 7d"
-          : undefined);
+  const set = (v: string) => onChange(v === "" ? emptied(c, value) : v);
+  const placeholder = placeholderOf(c, given);
+  const kind = secretKindOf(mapValue, s);
+  if (secretControl && kind) {
+    const scoped = mapValue ? `${mapValue.field}: ${displayValue(mapValue.key)}` : humanize(name);
+    return secretControl({
+      id,
+      label: label || scoped,
+      value: str,
+      onChange: (v) => set(v ?? ""),
+      kind,
+      optional: c.nullable || (!required && s.default === undefined),
+      disabled,
+      invalid: !!error,
+      describedBy: error ? `${id}-error` : undefined,
+      placeholder,
+      maxLength: s.maxLength,
+      note: headerNote(mapValue, kind),
+    });
+  }
   if (isMultiline(name, s)) {
     return (
       <Textarea
@@ -600,17 +652,11 @@ function StringControl({ c, id, name, label, path, value, onChange, disabled, er
       aria-describedby={error ? `${id}-error` : undefined}
       spellCheck={false}
       autoComplete="off"
-      type={/password|secret/i.test(name) && !takesSecret(s) ? "password" : "text"}
+      type={/password|secret/i.test(name) && !kind ? "password" : "text"}
       onChange={(e) => set(e.target.value)}
     />
   );
-  if (!picker || !(takesSecret(s) || mapValue)) return input;
-  return (
-    <div className="flex items-start gap-2">
-      <div className="min-w-0 flex-1">{input}</div>
-      {picker({ id, label: label || (mapValue ? `${mapValue.field}: ${displayValue(mapValue.key)}` : humanize(name)), value: str, onPick: (ref) => set(insertReference(str, ref)), disabled })}
-    </div>
-  );
+  return input;
 }
 
 function NumberControl({ c, id, value, onChange, disabled, error }: ControlProps) {
@@ -814,10 +860,18 @@ function MapControl(p: ControlProps) {
   const [newKey, setNewKey] = React.useState("");
   // A key typed but not added is a draft (components/common/drafts.tsx).
   useDraft(newKey.trim() !== "");
+  // Request headers: each a name and a value that takes a stored secret (`lib/secret-refs`).
   const secretValues = takesSecret(c.schema);
   return (
     <div className="space-y-2 rounded-md border p-3" role="group" aria-labelledby={`${id}-label`}>
       {entries.length === 0 && <p className="text-xs text-muted-foreground">None.</p>}
+      {secretValues && entries.length > 0 && (
+        <div aria-hidden className="grid grid-cols-[minmax(6rem,12rem)_1fr_auto] gap-2 text-caption text-muted-foreground" data-slot="map-heads">
+          <span>Name</span>
+          <span>Value</span>
+          <span className="w-8" />
+        </div>
+      )}
       {entries.map(([k, v]) => {
         const path = joinPath(p.path, k);
         const vid = fieldId(ctx.idPrefix, path);
@@ -830,7 +884,7 @@ function MapControl(p: ControlProps) {
                 {displayValue(k)}
               </code>
             </label>
-            <SecretScope.Provider value={secretValues ? { field: p.label, key: k } : null}>
+            <SecretScope.Provider value={secretValues ? { field: p.label, description: c.schema.description, key: k } : null}>
               <Field schema={vs} name="" path={path} value={v} required depth={p.depth + 1} onChange={(nv) => onChange({ ...obj, [k]: nv })} />
             </SecretScope.Provider>
             {!disabled && (
@@ -854,8 +908,8 @@ function MapControl(p: ControlProps) {
         <div className="flex gap-2">
           <Input
             value={newKey}
-            placeholder="New key"
-            aria-label="New key"
+            placeholder={secretValues ? "New header" : "New key"}
+            aria-label={secretValues ? "New header" : "New key"}
             className="max-w-xs"
             onChange={(e) => setNewKey(e.target.value)}
             onKeyDown={(e) => {
@@ -920,7 +974,7 @@ function UnionControl(p: ControlProps) {
       </Select>
       {v?.description && (
         <p className="text-xs text-muted-foreground">
-          <RichText text={v.description} />
+          <RichText text={withoutSecretSyntax(v.description)} />
         </p>
       )}
       {v && !isScalarVariant && (

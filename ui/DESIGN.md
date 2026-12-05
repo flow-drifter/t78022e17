@@ -284,6 +284,13 @@ of showing a schema default. A collapsed form section lists the consequential se
 that are set here (or differ from the default, below), and any warning or validation error inside
 it, so a section explains behaviour without being opened.
 
+A block of settings that may be off (an optional object in a module's schema, such as a `dns`
+provider's Self test) is switched like every on/off setting: the app's Switch, named by the
+block's label and saying "On: with the settings below" or "Off", the block's fields shown while on.
+Off stores null, which over a preset's block is a value set here, with its provenance and Reset
+for the whole block. A choice of a few values is `Choice` (radio rows, as a protocol or a
+strategy), a preset's two-value parameter included.
+
 **Live defaults (A-11: lookup providers, upstreams, upstream groups)** (`features/lists/inherit.ts`,
 `features/lists/live.tsx`; `useListsForm`'s `inherit` for lookup providers, `liveFields` for the
 upstream and group forms). An entity that adopts live defaults stores its intent (#12, decision
@@ -940,8 +947,8 @@ gone). Its screens are taken by `rework/ui-shots-lists.cjs` into `rework/ui-scre
 
 The System area's module is `demo/system.ts`: settings kept per stored key as core keeps them
 (a save is applied, `null` resets, a port out of range is refused with the issue at its key),
-secrets that can be stored and deleted (a delete is refused while the GitHub provider names the
-secret), the export download and a restore that replaces the settings and the secrets' names and
+secrets that can be stored and deleted (52 of them, so the secret picker shows the many-secrets
+case, one without a value; a delete is refused while the GitHub provider names the secret), the export download and a restore that replaces the settings and the secrets' names and
 says in its warning that the demo restores no more than that, the password change (the current
 password "wrong" is refused), the job queues, and plausible series for core's own resources so
 the evidence limit has a value beside it. Its screens are taken by `rework/ui-shots-system.cjs`
@@ -1010,7 +1017,9 @@ keeps `useWindowState` for the old pages that still import it).
   `lanca.zones` is not in the form (it is a new root: the LAN CA page), nor is the default
   profile (an assignment: Devices). Core's own resolver and the cross-check name a shared
   upstream group (#11, decision record 0220; `features/upstreams/group-picker.tsx`): as the
-  proxy picker (#38), a searchable dialog (by name, id or an upstream's address or TLS name) that
+  proxy picker (#38), the chosen group shown read-only (name, id in mono, its upstreams' count
+  and kind, its preset badge) with Change, never a select, opening a searchable dialog (by name,
+  id or an upstream's address or TLS name) that
   lists every group and offers only those core takes (DNS over TLS or DNS over HTTPS, at most 8
   upstreams), the others with why, and makes a new group at the point of use with the group
   page's own form; under it, the chosen group's upstreams in order (the cross-check's with their
@@ -1039,7 +1048,23 @@ keeps `useWindowState` for the old pages that still import it).
   the field takes them (a profile's admitted sources; not the firewall's or Settings' lists, which
   core matches by address), and "New network…", made in place with the network page's own form
   and then chosen. A field that sees addresses only says which chosen networks hold MAC addresses
-  it leaves out. The same picker is a profile's Admitted sources and an edge's two firewall lists. Password and Backup and restore sit after a divider in the
+  it leaves out. The same picker is a profile's Admitted sources and an edge's two firewall lists.
+  A stored secret (#122,
+  `features/secrets/secret-fields.tsx`) is chosen with one pair of fields everywhere a setting
+  takes one, and the reference syntax is never shown or typed (descriptions from core's schema
+  are put in the UI's words, `lib/secret-refs.ts`). A field that always takes a secret (a proxy
+  password, the GitHub token, the SQS secret access key, a credential header such as
+  Authorization, Cookie, X-Api-Key or Proxy-Authorization, and an http feed's headers other than
+  the six it sends in clear) shows the chosen secret read-only, `🔒 github_token`, with Change, or
+  "Choose a secret…" while empty; one that may be empty also has Remove. Never a chip with ×, never
+  a dropdown. A field that takes text or a secret (a proxy username, another header's value, the
+  SQS access key id) is a text box with "Use a secret"; a chosen secret replaces the box, with
+  Change and "Type a value instead". Both open the "Choose a secret" dialog, as the group and
+  proxy pickers: a search box (focused), the secrets filtered as typed, each with "No value"
+  when it has none and how many places use it (counted as the Secrets page counts), "No secret"
+  only for a field that may be empty, and "+ New secret", a name and a value written once that is
+  stored and chosen in place. At phone width the dialog is a sheet the screen's full height, its
+  list taking the room left. Password and Backup and restore sit after a divider in the
   tab row and outside the save bar. At phone width the tabs are one row that scrolls.
 - **Delay before alerting** (Settings → Alerts) offers a typed duration for the kinds that honour
   one, with the default and Reset; see API-NEEDS A-9 for how the kinds are known today.

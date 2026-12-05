@@ -175,31 +175,11 @@ export function paramsProblem(schema: unknown, value: unknown): string | null {
   return null;
 }
 
-/** Choosing one of a few values: buttons side by side, one pressed. */
-function Segmented({ id, options, value, onChange }: { id: string; options: { value: string; label: string }[]; value: string; onChange: (v: string) => void }) {
-  return (
-    <div role="radiogroup" aria-labelledby={`${id}-label`} id={id} className="inline-flex flex-wrap rounded-md border p-0.5" data-slot="segmented">
-      {options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          role="radio"
-          aria-checked={o.value === value}
-          aria-label={o.label}
-          onClick={() => onChange(o.value)}
-          className={cn("rounded px-3 py-1 text-body", o.value === value ? "bg-primary text-primary-foreground" : "hover:bg-accent")}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 /**
- * A preset's parameters (#12): a choice of a few values as buttons, text as a field, each with
- * words for people (the schema's are a developer's); a parameter of another kind falls back to
- * the schema form. A parameter left as its default is not written.
+ * A preset's parameters (#12): a choice of two values as the app's radio group (`Choice`, as a
+ * protocol or a strategy is chosen), of more as a select, text as a field, each with words for
+ * people (the schema's are a developer's); a parameter of another kind falls back to the schema
+ * form. A parameter left as its default is not written.
  */
 export function PresetParams({ schema, value, onChange, idPrefix }: { schema: unknown; value: unknown; onChange: (params: Record<string, unknown>) => void; idPrefix: string }) {
   const params = paramsOf(schema);
@@ -221,9 +201,10 @@ export function PresetParams({ schema, value, onChange, idPrefix }: { schema: un
           const current = typeof v[p.key] === "string" ? (v[p.key] as string) : typeof p.schema.default === "string" ? p.schema.default : (p.choices[0]?.value ?? "");
           const choices = p.choices.map((o) => ({ value: o.value, label: VALUE_WORDS[o.value] ?? o.label ?? o.value }));
           const choose = (x: string | null) => set(p.key, x === null || x === p.schema.default ? undefined : x);
+          if (choices.length <= 2) return <Choice key={p.key} legend={p.label} help={p.help} options={choices} value={current} onChange={choose} field={{ id, error: null }} />;
           return (
             <Field key={p.key} id={id} label={p.label} help={p.help} required={p.required}>
-              {(control) => (choices.length <= 2 ? <Segmented id={id} value={current} options={choices} onChange={choose} /> : <IdSelect {...control} value={current} onChange={choose} options={choices} className="w-full sm:w-64" />)}
+              {(control) => <IdSelect {...control} value={current} onChange={choose} options={choices} className="w-full sm:w-64" />}
             </Field>
           );
         }
@@ -280,6 +261,31 @@ function ChangeList({ changes, empty }: { changes: ReturnType<typeof changesOf>;
       ))}
     </ul>
   );
+}
+
+/** Whether core's view of the draft is read and applies its preset. */
+const previewed = (draft: ResolvedView | undefined): draft is ResolvedView => !!draft && !draft.preset_problem;
+
+/**
+ * What a preset choice changes, once core has previewed it: the parameters' problem, core's
+ * refusal, the preview being read, or `children` (the changes).
+ */
+function DraftPreview({ problem, error, draft, children }: { problem: string | null; error: unknown; draft: ResolvedView | undefined; children: React.ReactNode }) {
+  if (problem) return <p className="text-small text-muted-foreground">{problem}</p>;
+  if (error)
+    return (
+      <p role="alert" className="text-small text-critical-foreground">
+        Core could not preview it: {errorMessage(error)}
+      </p>
+    );
+  if (!draft) return <output className="text-small text-muted-foreground">Asking core what it gives…</output>;
+  if (draft.preset_problem)
+    return (
+      <p role="alert" className="text-small text-critical-foreground">
+        Core cannot apply it: {draft.preset_problem}
+      </p>
+    );
+  return <>{children}</>;
 }
 
 /**
@@ -342,30 +348,16 @@ export function ChangePresetDialog({
         {info && <PresetParams schema={info.params_schema} value={choice.params} onChange={(params) => setChoice({ id: choice.id, params })} idPrefix="change-preset" />}
         <section aria-label="What changes" className="space-y-1.5 rounded-md border bg-muted/30 p-3">
           <h3 className="text-body font-medium">What changes</h3>
-          {problem ? (
-            <p className="text-small text-muted-foreground">{problem}</p>
-          ) : draft.error ? (
-            <p role="alert" className="text-small text-critical-foreground">
-              Core could not preview it: {errorMessage(draft.error)}
-            </p>
-          ) : !view2 ? (
-            <output className="text-small text-muted-foreground">Asking core what it gives…</output>
-          ) : view2.preset_problem ? (
-            <p role="alert" className="text-small text-critical-foreground">
-              Core cannot apply it: {view2.preset_problem}
-            </p>
-          ) : (
-            <>
-              <ChangeList changes={changes} empty={same ? "This is the preset it has now." : "No inherited value changes."} />
-              {extra?.(view2, choice)}
-            </>
-          )}
+          <DraftPreview problem={problem} error={draft.error} draft={view2}>
+            <ChangeList changes={changes} empty={same ? "This is the preset it has now." : "No inherited value changes."} />
+            {view2 && extra?.(view2, choice)}
+          </DraftPreview>
         </section>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="button" disabled={same || problem !== null || !view2 || !!view2.preset_problem} onClick={() => onApply(choice)}>
+          <Button type="button" disabled={same || problem !== null || !previewed(view2)} onClick={() => onApply(choice)}>
             {applyLabel}
           </Button>
         </DialogFooter>

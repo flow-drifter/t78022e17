@@ -53,6 +53,35 @@ export function covers(layer: unknown, path: string): boolean {
   return true;
 }
 
+/**
+ * What an override of `path` replaced: the inherited leaf, or, when the override replaced an
+ * inherited leaf higher up (another JSON type), that leaf and its path.
+ */
+function inheritedBehind(inherited: Rec, path: string): { back: unknown; backPath?: string } {
+  const back = at(inherited, path);
+  if (back !== undefined) return { back };
+  const segments = path.split(".");
+  for (let n = segments.length - 1; n >= 1; n -= 1) {
+    const q = segments.slice(0, n).join(".");
+    const v = at(inherited, q);
+    if (v !== undefined && !isPlain(v)) return { back: v, backPath: q };
+  }
+  return { back: undefined };
+}
+
+/** An override's provenance: the preset under it, and what it replaced, from where. */
+function overrideProv(inherited: Rec, path: string, presetId: string | null): Prov {
+  const { back, backPath } = inheritedBehind(inherited, path);
+  const prov: Prov = { source: "override" };
+  if (presetId !== null) prov.preset = presetId;
+  if (back !== undefined) {
+    prov.inherited = back;
+    prov.inherited_from = presetId === null ? "default" : "preset";
+  }
+  if (backPath) prov.inherited_path = backPath;
+  return prov;
+}
+
 /** The layers resolved: what is inherited (defaults, then the preset), what is in effect, and each leaf's provenance. */
 export function resolveLayers(defaults: unknown, preset: { id: string; layer: unknown } | null, stored: unknown): { inherited: Rec; effective: Rec; provenance: Record<string, Prov> } {
   const presetLayer = preset?.layer ?? {};
@@ -60,30 +89,10 @@ export function resolveLayers(defaults: unknown, preset: { id: string; layer: un
   const effective = overlay(inherited, stored) as Rec;
   const provenance: Record<string, Prov> = {};
   for (const p of leafPaths(effective)) {
-    // An override that replaced an inherited leaf higher up (another JSON type) inherits that leaf.
-    let back = at(inherited, p);
-    let backPath: string | undefined;
-    if (back === undefined) {
-      const segments = p.split(".");
-      for (let n = segments.length - 1; n >= 1; n -= 1) {
-        const q = segments.slice(0, n).join(".");
-        const v = at(inherited, q);
-        if (v !== undefined && !isPlain(v)) {
-          back = v;
-          backPath = q;
-          break;
-        }
-      }
-    }
-    if (covers(stored, p)) {
-      const fromPreset = !!preset && covers(presetLayer, p);
-      provenance[p] = {
-        source: "override",
-        ...(fromPreset ? { preset: preset.id } : {}),
-        ...(back !== undefined ? { inherited: back, inherited_from: fromPreset ? "preset" : "default" } : {}),
-        ...(backPath ? { inherited_path: backPath } : {}),
-      };
-    } else if (preset && covers(presetLayer, p)) provenance[p] = { source: "preset", preset: preset.id };
+    // The preset that gives this leaf, if one does.
+    const presetId = preset && covers(presetLayer, p) ? preset.id : null;
+    if (covers(stored, p)) provenance[p] = overrideProv(inherited, p, presetId);
+    else if (presetId !== null) provenance[p] = { source: "preset", preset: presetId };
     else provenance[p] = { source: "default" };
   }
   return { inherited, effective, provenance };

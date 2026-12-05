@@ -59,6 +59,19 @@ export function trustStoreUsers(id: string, upstreams: UpstreamDef[], feedProvid
   ];
 }
 
+/** One line of pasted PEM read: whether a certificate block is open after it, or what is wrong with it. */
+function readPemLine(line: string, open: boolean): { open: boolean; problem?: string } {
+  if (open) {
+    if (line === "-----END CERTIFICATE-----") return { open: false };
+    return line.startsWith("-----") ? { open, problem: "A certificate block is not closed by -----END CERTIFICATE-----." } : { open };
+  }
+  if (line === "") return { open };
+  const label = /^-----BEGIN (.*)-----$/.exec(line)?.[1];
+  if (label === undefined) return { open, problem: "Only certificates can be pasted here: remove the text outside the -----BEGIN CERTIFICATE----- blocks." };
+  if (label !== "CERTIFICATE") return { open, problem: `A ${label.slice(0, 40)} block is not a certificate. A trust store holds certificates only: never paste a key here.` };
+  return { open: true };
+}
+
 /**
  * The form's own first look at pasted PEM: core reads every section and refuses anything but
  * certificate blocks (a private key above all), so the form says the same before sending it.
@@ -70,19 +83,10 @@ export function pemProblem(pem: string): string | null {
   let open = false;
   let blocks = 0;
   for (const raw of pem.split("\n")) {
-    const line = raw.trim();
-    if (!open) {
-      if (line === "") continue;
-      const label = /^-----BEGIN (.*)-----$/.exec(line)?.[1];
-      if (label === undefined) return "Only certificates can be pasted here: remove the text outside the -----BEGIN CERTIFICATE----- blocks.";
-      if (label !== "CERTIFICATE") return `A ${label.slice(0, 40)} block is not a certificate. A trust store holds certificates only: never paste a key here.`;
-      open = true;
-    } else if (line === "-----END CERTIFICATE-----") {
-      open = false;
-      blocks += 1;
-    } else if (line.startsWith("-----")) {
-      return "A certificate block is not closed by -----END CERTIFICATE-----.";
-    }
+    const read = readPemLine(raw.trim(), open);
+    if (read.problem) return read.problem;
+    if (open && !read.open) blocks += 1;
+    open = read.open;
   }
   if (open) return "The last certificate block is not closed by -----END CERTIFICATE-----.";
   return blocks === 0 ? "Paste at least one certificate." : null;

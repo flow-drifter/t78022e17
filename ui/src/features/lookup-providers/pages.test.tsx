@@ -512,7 +512,7 @@ describe("a new lookup provider", () => {
     await user.click(make.getByRole("button", { name: "Create and choose" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
     expect(mutations(calls).find((c) => c.path === "/upstream-groups")!.body).toEqual({ id: "quad9-doh", name: "Quad9 DoH", preset: { id: "quad9", params: { transport: "doh" } } });
-    await waitFor(() => expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveTextContent("Quad9 DoH (quad9-doh) · 4 upstreams, encrypted"), T);
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveAccessibleDescription(/^Quad9 DoH quad9-doh\s*4 upstreams, encrypted/), T);
     await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
     await waitFor(() => expect(mutations(calls).some((c) => c.path === "/lookup-providers")).toBe(true), T);
     expect(mutations(calls).find((c) => c.path === "/lookup-providers")!.body).toEqual({ id: "quad9-check", name: "Quad9 check", module: "dns", preset: { id: "quad9", params: {} }, config: { servers: { group: "quad9-doh" } } });
@@ -657,6 +657,27 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
     expect(mutations(calls)[1]!.body).toEqual(MANAGED);
   });
 
+  it("turns the preset's self test off with its switch, as a setting of its own with Reset (null over the preset's)", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/lookup-providers/q9?tab=settings");
+    const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
+    const toggle = within(form).getByRole("switch", { name: "Self test" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toHaveAccessibleDescription("On: with the settings below");
+    expect(origin(form, "config.self_test")).toHaveTextContent("From preset Quad9");
+    await user.click(toggle);
+    expect(toggle).toHaveAccessibleDescription("Off");
+    expect(origin(form, "config.self_test")).toHaveTextContent(/Set here/);
+    await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, config: { servers: { group: "quad9" }, self_test: null } });
+    await waitFor(() => expect(tab(/^Settings/)).not.toHaveTextContent("unsaved"), T);
+    await user.click(within(form).getByRole("button", { name: /^Reset Self test/ }));
+    expect(within(form).getByRole("switch", { name: "Self test" })).toBeChecked();
+    expect(origin(form, "config.self_test")).toHaveTextContent("From preset Quad9");
+  });
+
   it("shows the chain it inherits from, and resets the connection to the preset with a save of its own", async () => {
     const user = userEvent.setup();
     const { calls, providers } = core([], [{ ...STORED, category: "privacy", config: { servers: { group: "quad9" }, qtype: "AAAA", self_test: null } }]);
@@ -798,11 +819,14 @@ describe("a dns provider's servers: an upstream group, and only that (#11, #12)"
     expect(within(form).queryByRole("group", { name: "Where the questions go" })).toBeNull();
     expect(document.getElementById("lcfg-dns-transport")).toBeNull();
     expect(form).not.toHaveTextContent("${secret:");
-    const picker = within(form).getByRole("button", { name: "Upstream group" });
-    await waitFor(() => expect(picker).toHaveTextContent("Quad9 (quad9) · 4 upstreams, encrypted"), T);
+    const picker = () => within(form).getByRole("button", { name: "Upstream group" });
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveAccessibleDescription(/^Quad9 quad9\s*4 upstreams, encrypted\s*Preset: Quad9 \(quad9\)/), T);
+    // The chosen group is shown, with Change; never a dropdown.
+    expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveTextContent("Change");
+    expect(within(form).queryByRole("combobox", { name: "Upstream group" })).toBeNull();
     // The chosen group's preset by title and id, linking to its entry on the Presets page.
     expect(within(form.querySelector("[data-slot=group-picker]") as HTMLElement).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/presets?tab=groups#group-quad9");
-    await user.click(picker);
+    await user.click(picker());
     const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
     // Each group by name and id, how many upstreams of which kind, and its preset.
     await waitFor(() => expect(dialog.getByRole("button", { name: /^Many many 9 upstreams, encrypted · not taken: it has 9 upstreams; at most 8 are taken/ })).toBeDisabled(), T);
@@ -843,7 +867,7 @@ describe("a dns provider's servers: an upstream group, and only that (#11, #12)"
     await user.click(make.getByRole("button", { name: "Create and choose" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
     expect(mutations(calls).find((c) => c.path === "/upstream-groups")!.body).toEqual({ id: "nextdns-abc123", name: "NextDNS abc123", preset: { id: "nextdns", params: { profile: "abc123" } } });
-    await waitFor(() => expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveTextContent("NextDNS abc123 (nextdns-abc123) · 4 upstreams, encrypted"), T);
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveAccessibleDescription(/^NextDNS abc123 nextdns-abc123\s*4 upstreams, encrypted/), T);
     await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
     await waitFor(() => expect(mutations(calls).filter((c) => c.path === "/lookup-providers/q9")).toHaveLength(1), T);
     expect(mutations(calls).find((c) => c.path === "/lookup-providers/q9")!.body).toEqual({ ...MANAGED, preset: { id: "nextdns", params: {} }, config: { servers: { group: "nextdns-abc123" } } });

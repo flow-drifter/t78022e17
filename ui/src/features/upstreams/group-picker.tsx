@@ -7,7 +7,7 @@
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { CheckIcon, ChevronsUpDownIcon, PlusIcon } from "lucide-react";
+import { CheckIcon, PlusIcon } from "lucide-react";
 import { qk, useEntities } from "@/api/queries";
 import type { UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { Field } from "@/components/patterns/field";
@@ -91,10 +91,9 @@ function groupText(g: UpstreamGroupDef, by: Map<string, UpstreamDef>): string[] 
   return [g.id ?? "", g.name ?? "", ...members];
 }
 
-/** The trigger's words: the chosen group, or what choosing one means while none is. */
-function chosenWords(value: string | null, chosen: UpstreamGroupDef | undefined, all: UpstreamDef[], reading: boolean, noneLabel: string): string {
-  if (chosen) return `${chosen.name || chosen.id} (${chosen.id}) · ${groupWords(chosen, all)}`;
-  if (!value) return noneLabel;
+/** The button's words while no group is shown: what choosing one means, or the stored id being read or not found. */
+function emptyWords(value: string | null, reading: boolean, noneLabel: string): string {
+  if (!value) return `${noneLabel}…`;
   return reading ? value : `${value} (not found)`;
 }
 
@@ -236,16 +235,27 @@ function ReadingNote({ failed }: { failed: boolean }) {
   return <p className="text-small text-muted-foreground">{failed ? "The upstream groups could not be read, so only the stored choice is shown." : "Reading the upstream groups…"}</p>;
 }
 
+/** The chosen group in words, read-only: its name, its id, how many upstreams of which kind, and its preset. */
+function ChosenSummary({ id, group, upstreams, preset }: { id: string; group: UpstreamGroupDef; upstreams: UpstreamDef[]; preset: { id: string; title: string } | null }) {
+  return (
+    <span id={id} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1" data-slot="chosen-group">
+      <span className="min-w-0">
+        <span className="font-medium">
+          <SafeText>{group.name || group.id}</SafeText>
+        </span>{" "}
+        <Mono className="text-small text-muted-foreground">{group.id}</Mono>
+        <span className="block text-small text-muted-foreground">{groupWords(group, upstreams)}</span>
+      </span>
+      {preset && <PresetLink kind="group" title={preset.title} id={preset.id} badge />}
+    </span>
+  );
+}
+
 /** The chosen group: why this use refuses it, if it does, its upstreams in order, what the use says about them, and a link to open it. */
-function ChosenGroup({ group, upstreams, preset, why, operators, children }: { group: UpstreamGroupDef; upstreams: UpstreamDef[]; preset: { id: string; title: string } | null; why: string | null; operators?: boolean; children?: React.ReactNode }) {
+function ChosenGroup({ group, upstreams, why, operators, children }: { group: UpstreamGroupDef; upstreams: UpstreamDef[]; why: string | null; operators?: boolean; children?: React.ReactNode }) {
   const name = group.name || group.id;
   return (
     <>
-      {preset && (
-        <p className="text-small text-muted-foreground">
-          <PresetLink kind="group" title={preset.title} id={preset.id} badge />
-        </p>
-      )}
       {why && (
         <p role="alert" className="text-small text-critical-foreground" data-slot="group-refused">
           Core refuses this group here: {why}.
@@ -264,11 +274,13 @@ function ChosenGroup({ group, upstreams, preset, why, operators, children }: { g
 }
 
 /**
- * A group picker: a button with the chosen group that opens the searchable dialog (the groups
- * this use takes, the others listed with why, and a new group made in place), the chosen
- * group's upstreams below, and a link to open it. `children` gets the chosen group and its
- * upstreams, for what this use says about them (a warning). `field.id` is the trigger's, so the
- * error summary lands on it.
+ * A group picker: the chosen group, read-only (name, id, how many upstreams of which kind, its
+ * preset), with Change, which opens the searchable dialog (the groups this use takes, the others
+ * listed with why, and a new group made in place); "Choose an upstream group…" while none is.
+ * Never a dropdown: the list grows, and a dialog works at phone width. The chosen group's
+ * upstreams are below, with a link to open it. `children` gets the chosen group and its
+ * upstreams, for what this use says about them (a warning). `field.id` is the button's (named by
+ * the field's label), so the error summary lands on it.
  */
 export function GroupPicker({
   label: name,
@@ -310,16 +322,24 @@ export function GroupPicker({
   return (
     <div className="space-y-2 rounded-md border p-3" data-slot="group-picker">
       <Field label={name} help={help} id={field.id} error={field.error} after={reading && <ReadingNote failed={!!unread} />}>
-        {(control) => (
-          <Button {...control} type="button" variant="outline" className="w-full justify-between sm:w-96" onClick={() => setOpen(true)}>
-            <SafeText>{chosenWords(value, chosen, all, reading, noneLabel)}</SafeText>
-            <ChevronsUpDownIcon />
-          </Button>
-        )}
+        {(control) =>
+          chosen && !reading ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <ChosenSummary id={`${field.id}-chosen`} group={chosen} upstreams={all} preset={presetOf(chosen, presets.data)} />
+              <Button {...control} aria-describedby={[`${field.id}-chosen`, control["aria-describedby"]].filter(Boolean).join(" ")} type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
+                Change
+              </Button>
+            </div>
+          ) : (
+            <Button {...control} type="button" variant="outline" className="w-full justify-start font-normal sm:w-96" onClick={() => setOpen(true)}>
+              <SafeText>{emptyWords(value, reading, noneLabel)}</SafeText>
+            </Button>
+          )
+        }
       </Field>
       {value && !reading && !chosen && <p className="text-small text-critical-foreground">No upstream group has the id {value}: choose another one.</p>}
-      {chosen && (
-        <ChosenGroup group={chosen} upstreams={all} preset={presetOf(chosen, presets.data)} why={upstreams.data ? problem(chosen.upstreams ?? [], all) : null} operators={operators}>
+      {chosen && !reading && (
+        <ChosenGroup group={chosen} upstreams={all} why={problem(chosen.upstreams ?? [], all)} operators={operators}>
           {children?.(chosen, all)}
         </ChosenGroup>
       )}

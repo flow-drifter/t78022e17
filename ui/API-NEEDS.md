@@ -50,7 +50,7 @@ fallback, which later streams can replace.
 | A-21 | Session endpoints and expiry signalling | #142 | Built (F1) | — |
 | A-22 | Queues registry | #121 | P2 | System → Queues |
 | A-23 | Application logs, operation outcomes, component status | #130 | P1 | None |
-| A-24 | Secrets: used-by, create at point of use | #122, #136 | P1 | Name list |
+| A-24 | Secrets: used-by, create at point of use | #122, #136 | P1 | Name list; created at the point of use; used-by counted in the UI |
 | A-25 | Staged import/backup operations and dataset identity | #143 | P2 | Live restore page |
 | A-26 | Create a temporary allow from core | #123 | P1 | **Served** (core, see A-26); the UI still uses its fallback: only revoke; the record and the Temporary allows page say where allows are made |
 | A-27 | Effective lookup scope per profile attachment; limit scope | #132, #123 | P2 | **Served** (core, see A-27); the UI still uses its fallback: the UI computes scope; limits labelled by rule |
@@ -1149,12 +1149,19 @@ and this page's own connection to core. There is no application log page.
 `writable`. Fields that take a secret reference are marked in the schema
 (`x-picket.secret_ref: true`, A-12) so the form offers the picker and "Create secret" in place.
 
-**Until then:** the Secrets page works out what uses each secret the way core does before it
-refuses a delete (`config/model.rs` `collect_secret_refs`): `${secret:name}` anywhere in a feed
-provider's settings or change notifications, or in a lookup provider's settings. Delete is
-disabled for a secret that is used, with links to what uses it; when the providers cannot be read
-it says "not known" and leaves the refusal to core (`409`). Names that are used but not stored are
-listed as "Not stored". A secret is created on the Secrets page, not yet at the point of use.
+**Until then:** the Secrets page and the secret picker work out what uses each secret the way
+core does before it refuses a delete (`config/model.rs` `collect_secret_refs`): a reference
+anywhere in a feed provider's settings or change notifications, in a lookup provider's settings,
+or in a proxy's sign-in (`lib/secret-refs.ts` `secretUsers`). Delete is disabled for a secret
+that is used, with links to what uses it; when the providers cannot be read it says "not known"
+and leaves the refusal to core (`409`), and the picker leaves the counts out. Names that are used
+but not stored are listed as "Not stored". A secret is created on the Secrets page or at the point
+of use, in the "Choose a secret" dialog. Which fields take a secret, and of which kind, the UI
+reads from each field's description (a reference named in it; "… or `${secret:name}`" for text
+or a secret) and, for headers, from the header's name (credential headers, and an http feed's
+headers but the six it sends in clear): the schema marker above would replace that. The SQS
+trigger's access key id is typed or a secret (core accepts a literal id of 16 to 128 letters and
+digits); its secret access key is always a secret.
 
 ## A-25 Import, backup, recovery — P2
 

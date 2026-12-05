@@ -20,7 +20,7 @@ import type { ListsFormApi } from "@/features/lists/entity-form";
 import { NameIdFields } from "@/features/lists/id-field";
 import { isPlain, keysOf, under } from "@/features/lists/inherit";
 import { MAX_ASKED_MEMBERS, groupTransport, lookupGroupProblem } from "@/features/network/references";
-import { WithSecretPicker } from "@/features/secrets/secret-picker";
+import { WithSecretFields } from "@/features/secrets/secret-fields";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { Field } from "@/components/patterns/field";
@@ -262,9 +262,9 @@ export function ConnectionForm({ module, value, onChange, origin, suggest }: { m
     // The transport follows the group's members (`transport_from_group`): no control for it.
     const hidden = servers ? ["transport"] : [];
     return (
-      <WithSecretPicker>
+      <WithSecretFields>
         <SchemaForm schema={schema} root={schema} value={value} onChange={onChange} overrides={overrides} hidden={hidden} idPrefix={`lcfg-${module.id}`} />
-      </WithSecretPicker>
+      </WithSecretFields>
     );
   }
   return <SchemaForm schema={{ description: "The module's settings as JSON." }} value={value} onChange={onChange} idPrefix="lcfg-json" />;
@@ -357,8 +357,7 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
           </>
         ) : (
           <>
-            How the <span className="font-mono">{escapeControl(api.v.module ?? "")}</span> module reaches the service and reads its answers, and the name it tests itself with. A value written as{" "}
-            <span className="font-mono">{"${secret:name}"}</span> is taken from a stored secret.
+            How the <span className="font-mono">{escapeControl(api.v.module ?? "")}</span> module reaches the service and reads its answers, and the name it tests itself with. A credential, such as an API key in a header, is chosen from the stored secrets.
           </>
         )
       }

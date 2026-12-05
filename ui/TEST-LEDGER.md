@@ -14,6 +14,48 @@ Core dropped the setting `crosscheck.block_page_ips`: each upstream states its o
 only addresses, not ranges, as the cross-check's block page addresses is deleted: core checks an
 upstream's addresses as it parses them (a list of `IpAddr`).
 
+## Optional blocks switch, the group picker shows its group, preset parameters as a radio group
+
+An optional block of a schema form (a `dns` provider's Self test) is switched with the app's
+Switch (named by its label, "On: with the settings below" / "Off") instead of a "Set" checkbox;
+the group picker shows the chosen group read-only (name, id, its upstreams' count and kind, its
+preset) with Change, and "Choose an upstream group…" while none is, in place of a select-like
+button; a preset's two-value parameter (Transport) is `Choice`, and the ad-hoc `Segmented` is gone.
+
+| Where the test is | What changed |
+| --- | --- |
+| `components/schema-form/schema-form.test.tsx` › toggles a nullable object between unset (null) and its defaults | Renamed "switches a nullable object, named by its label and saying On or Off, between null and its defaults": a switch, and Off is null again |
+| `features/settings/settings.test.tsx` › the resolver's group picker tests | The chosen group is the button's description ("Quad9 quad9 · 1 upstream, encrypted"), the button says Change; none chosen reads "Choose an upstream group…" |
+| `features/lookup-providers/pages.test.tsx` › the servers group picker tests | As above; also checks there is no combobox |
+
+Added: in `features/lookup-providers/pages.test.tsx` › turns the preset's self test off with its
+switch (null over the preset's, Set here, Reset); `scripts/layout.test.mjs` checks the Transport
+parameter's rows against the preset choice's in the new-group dialog at phone width.
+
+## Secret fields everywhere, no reference syntax — #122
+
+Every setting that takes a stored secret uses `SecretField` (always a secret) or
+`TextOrSecretField` (text or a secret) with the "Choose a secret" dialog
+(`features/secrets/secret-fields.tsx`); the menu beside a text box (`secret-picker.tsx`), the
+proxy's secret dropdowns, the Secrets page's "Copy the reference" and every mention of the
+reference syntax are gone. Schema forms hand secret fields to the page through
+`SecretControlContext` instead of `SecretPickerContext`, and `insertReference` (a reference put
+after typed text) went with it: a secret field holds exactly one reference.
+
+| Where the test is | What changed |
+| --- | --- |
+| `features/secrets/secret-picker.test.tsx` (3 tests) | Moved to `secret-fields.test.tsx`: the dialog (search over 55 secrets, "No value", uses, "No secret" only when optional, a new secret stored and chosen, a refused one), each field kind, and the places: an http_json provider's headers, the GitHub token, the SQS trigger, an http feed's headers |
+| `components/schema-form/schema-form.test.tsx` › shows the page's picker beside a field… / › shows no picker… / › puts a reference in place… | Replaced by › hands the page each field whose description names a secret…, › asks for text or a secret where the description offers both…, › shows text boxes where the page gives no secret fields; `insertReference` deleted |
+| `features/proxies/proxies.test.tsx` › switches an existing proxy between a literal username and a global secret | Renamed "…typed username and a stored secret, and keeps the password a secret": Change, "Type a value instead" and "Use a secret" in place of the dropdowns and "Enter as text" |
+| `features/proxies/proxies.test.tsx` › disables inline creation when the list of global secrets cannot be read | Replaced by › says the secrets cannot be read in the picker, with Retry, and keeps the chosen ones |
+| `features/proxies/proxies.test.tsx` › creates global secrets from both required credential fields | Renamed "stores new secrets from both credential fields and chooses them", through the dialog's "+ New secret" |
+| `features/secrets/secrets.test.tsx` › says where each value comes from, copies a reference… | Renamed "…never the reference syntax…": no Copy button, no syntax on the page |
+| `demo/system.test.ts` › lists metadata for seeded… secrets | The demo seeds 52 secrets (`DEMO_SECRETS`) |
+
+Added: `lib/secret-refs.test.ts` (references, which headers and fields always take a secret, core's
+descriptions without the syntax). Core: an SQS trigger's access key id may be typed
+(`tests/validation.rs`). `scripts/layout.test.mjs` covers the dialog at phone width.
+
 ## Named trust stores — #11 (decision record 0220)
 
 An upstream's trust store is a reference to a named store chosen with a picker, no longer PEM

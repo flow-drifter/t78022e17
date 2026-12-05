@@ -772,12 +772,13 @@ pub enum Trigger {
         min_interval: DurationStr,
     },
     /// When a message arrives on an AWS SQS queue, and at least every `backstop`
-    /// (feed-scheduling.md §7). The AWS keys take only `${secret:name}` references.
+    /// (feed-scheduling.md §7). The secret access key takes only a `${secret:name}` reference;
+    /// the access key id, an identifier rather than a credential, is typed or a reference.
     Sqs {
         /// `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`.
         queue_url: String,
-        /// `${secret:name}`: an access key id allowed `sqs:ReceiveMessage` and
-        /// `sqs:DeleteMessage` on that queue only.
+        /// An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue
+        /// only: 16 to 128 letters and digits, or `${secret:name}`.
         access_key_id: String,
         /// `${secret:name}`.
         secret_access_key: String,

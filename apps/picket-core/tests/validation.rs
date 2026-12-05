@@ -1763,7 +1763,8 @@ fn feed_provider_rules() {
         "{:?}",
         out.warnings
     );
-    // sqs: the queue URL's form, its keys as secrets, one provider per queue.
+    // sqs: the queue URL's form, its secret key as a secret (its key id typed or a secret), one
+    // provider per queue.
     let sqs = |id: &str, url: &str, key: &str| {
         let mut p = fp(id, "http", json!({"url": "https://sqs-lists.example/l.txt"}));
         p["trigger"] = json!({"kind": "sqs", "queue_url": url, "access_key_id": key, "secret_access_key": "${secret:aws_key}"});
@@ -1786,10 +1787,40 @@ fn feed_provider_rules() {
             sqs(
                 "q1",
                 "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
-                "AKIDLITERAL",
+                "AKID LITERAL",
             ),
         ),
+        "bad_access_key_id",
+    );
+    refused(
+        c.create(
+            EntityKind::FeedProvider,
+            sqs(
+                "q1",
+                "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
+                "Bearer ${secret:aws_id}",
+            ),
+        ),
+        "bad_access_key_id",
+    );
+    let mut literal_key = sqs(
+        "q1",
+        "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
+        "AKIAIOSFODNN7EXAMPLE",
+    );
+    literal_key["trigger"]["secret_access_key"] = json!("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+    refused(
+        c.create(EntityKind::FeedProvider, literal_key),
         "secret_required",
+    );
+    // A typed access key id is taken.
+    c.ok(
+        EntityKind::FeedProvider,
+        sqs(
+            "q0",
+            "https://sqs.eu-west-1.amazonaws.com/123456789012/typed",
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
     );
     c.ok(
         EntityKind::FeedProvider,
