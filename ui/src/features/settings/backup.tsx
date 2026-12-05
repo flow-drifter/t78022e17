@@ -157,7 +157,7 @@ export function phaseText(op: RecoveryOperation, restarting: boolean): string {
     case "completed":
       return "This instance was recovered from the backup.";
     case "failed":
-      return "The recovered instance didn't start, so core went back to the state it had before. Nothing of the backup was kept.";
+      return "The recovered instance didn't start, so core went back to the state it had before. What it installed is kept on the server for 7 days (recovery/failed/), then removed.";
     default:
       return "Core is installing the backup.";
   }

@@ -34,6 +34,25 @@ async fn core_with(srv: &TestServer) -> Core {
     common::start_core_with(Some(json!({"web": {"tls": "off"}})), opts(srv)).await
 }
 
+/// `edge_named`'s rows: (edge, kind, target, id, named_at, active_at).
+type Named = (String, String, String, String, String, Option<String>);
+
+async fn edge_named(c: &Core) -> Vec<Named> {
+    c.state
+        .db
+        .read(|db| {
+            let mut st = db.prepare(
+                "SELECT edge_id, kind, target, id, named_at, active_at FROM edge_named ORDER BY edge_id, kind, target",
+            )?;
+            let rows = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+                .collect::<rusqlite::Result<Vec<Named>>>()?;
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await
+        .unwrap()
+}
+
 async fn q_i64(c: &Core, sql: &str) -> i64 {
     let s = sql.to_string();
     c.state
@@ -197,6 +216,22 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
     let dataset_before = a.state.recovery.dataset.clone();
     let segments = q_i64(&a, "SELECT count(*) FROM feed_segments").await;
     assert!(segments > 0);
+    // What the edge was served (its publish names it) and runs (its report activates it).
+    a.state.edges.publisher.trigger(Some(&edge.id));
+    wait_until("the edge's config is named", || async {
+        q_i64(&a, "SELECT count(*) FROM edge_named WHERE kind = 'config'").await > 0
+    })
+    .await;
+    a.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE edge_named SET active_at = named_at", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let named_before = edge_named(&a).await;
+    assert!(!named_before.is_empty());
     let bytes = backup_bytes(&a).await;
 
     // Changes after the backup: some to be undone by the recovery, some that stay local.
@@ -320,7 +355,17 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
         "a revocation made after the backup stays pending"
     );
     // No edge is reported converged on what the recovered instance names until it reports.
-    assert_eq!(q_i64(&b, "SELECT count(*) FROM edge_named WHERE active_at IS NOT NULL").await, 0);
+    // Every row the backup held is named again, with no activation, until its edge reports.
+    let named_after = edge_named(&b).await;
+    for (edge, kind, target, id, named_at, _) in &named_before {
+        let row = named_after
+            .iter()
+            .find(|r| (&r.0, &r.1, &r.2) == (edge, kind, target))
+            .unwrap_or_else(|| panic!("{edge} {kind} {target} is no longer named: {named_after:?}"));
+        assert_eq!(&row.3, id, "{row:?}");
+        assert!(row.4 > *named_at, "named again: {row:?}");
+        assert!(row.5.is_none(), "not active until the edge reports: {row:?}");
+    }
     // Logs and metrics start empty.
     assert_eq!(q_i64(&b, "SELECT count(*) FROM log_progress").await, 0);
     let logs: Vec<_> = std::fs::read_dir(b.dir.path().join("logs")).unwrap().collect();
@@ -604,6 +649,16 @@ async fn uploads_and_downloads_are_bounded() {
     });
     let r = upload(&a, vec![0u8; 100]).await;
     assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // Streamed with no declared length: the bound holds as the bytes arrive.
+    let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..5).map(|_| Ok(vec![0u8; 4])).collect();
+    let r = ui(&a, Method::POST, "/instance/recovery")
+        .header("content-type", "application/zstd")
+        .body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(recovery_view(&a).await["current"].is_null(), "nothing recorded");
     a.state.recovery.set_limits(archive::Limits::default());
     a.state.recovery.set_margins(u64::MAX / 4, u64::MAX / 4);
     let r = upload(&a, vec![0u8; 100]).await;

@@ -120,14 +120,16 @@ fn stream(snap: super::backup::Snapshot, slot: super::Slot, idle: std::time::Dur
             w.flush()?;
             Ok(n)
         });
-        drop(w);
-        match r {
+        // The outcome is stored while `w` still holds the channel open: the body reads the slot
+        // only once the channel closed, so it never ends clean after a failure.
+        match &r {
             Ok(n) => tracing::info!(bytes = n, "a backup was downloaded"),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "a backup's download ended early");
                 *failed_w.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{e:#}"));
             }
         }
+        drop(w);
         drop(snap);
     });
     let chunks = futures_util::stream::unfold(Some(rx), move |rx| {
@@ -329,6 +331,11 @@ pub async fn post_recovery(
             }
             w.write_all(&chunk).await.map_err(|e| other(e.into()))?;
         }
+        // The reserve holds once what is still buffered is written too.
+        let m = super::margin_for(n, margins);
+        if !super::has_room(&s.data_dir, w.buffer().len() as u64, m) {
+            return Err(no_room("backup", m));
+        }
         w.flush().await.map_err(|e| other(e.into()))?;
         w.into_inner().sync_all().await.map_err(|e| other(e.into()))?;
         let d = dir.clone();
@@ -355,6 +362,7 @@ async fn record_upload(s: SharedState, op: Operation, mut guard: UploadGuard) ->
     let _g = s.recovery.state_lock.lock().await;
     let dir = s.data_dir.clone();
     let rec = op.clone();
+    let id = op.id.clone();
     let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let mut st = super::read_state(&dir)?;
         if st.current.as_ref().is_some_and(|c| !c.phase.is_final()) {
@@ -362,8 +370,18 @@ async fn record_upload(s: SharedState, op: Operation, mut guard: UploadGuard) ->
         }
         st.settle();
         st.current = Some(rec);
-        super::write_state(&dir, &st)?;
-        Ok(true)
+        // The data directory too: the `recovery/` entry a first backup or upload created is
+        // durable before the 202.
+        match super::write_state(&dir, &st).and_then(|()| crate::util::fsync_dir(&dir)) {
+            Ok(()) => Ok(true),
+            // A failure after `state.json` was renamed in leaves the operation recorded: it is
+            // validated, never left without its upload.
+            Err(e) if super::read_state(&dir).is_ok_and(|now| now.current.is_some_and(|c| c.id == id)) => {
+                tracing::warn!(error = %format!("{e:#}"), "the upload's record may not be durable yet; validating it");
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     })
     .await
     .map_err(|e| other(anyhow::anyhow!("{e}")))?

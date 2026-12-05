@@ -148,10 +148,16 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             .context("snapshot core.db")?;
     }
     let (blob_files, mut links) = named_files(&db, &from.store_root)?;
+    // What the backup unpacks to, as a recovery counts it (`archive::read_entries`): each file
+    // at its size, a blob's gzip form at its text's (the row's `size`).
+    let mut logical: u64 = links.iter().map(|l| l.2).sum();
     // A blob is in the store as its plain file, a feed file's gzip form, or both (`blobs`
     // module docs): each form that is there goes, and one must be.
-    for b3 in blob_files {
-        links.extend(blob_forms(&from.data_dir, &b3)?);
+    for (b3, text) in blob_files {
+        for form in blob_forms(&from.data_dir, &b3)? {
+            logical = logical.saturating_add(if form.0.ends_with(".gz") { text } else { form.2 });
+            links.push(form);
+        }
     }
     let (mut blobs, mut segments, mut key_files) = (0u64, 0u64, 0u64);
     for (rel, src, size) in links {
@@ -204,6 +210,15 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             size,
         });
     }
+    logical = logical.saturating_add(files.iter().map(|f| f.size).sum::<u64>());
+    let limit = archive::Limits::default().unpacked;
+    if logical > limit {
+        return Err(anyhow!(
+            "the instance unpacks to {} MiB; a backup recovers at most {} MiB",
+            logical >> 20,
+            limit >> 20
+        ));
+    }
     let marker: crate::instance::Marker =
         serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?)
             .context("the marker is unreadable")?;
@@ -251,9 +266,12 @@ fn same_lanca_root(db: &Path, fingerprint: &str) -> Result<()> {
 /// A file the snapshot names: its path in the backup, where it is, and the size its row records.
 type Link = (String, PathBuf, u64);
 
+/// A blob the snapshot names: its hash and its row's size (a feed file's text's).
+type BlobRow = (String, u64);
+
 /// Clears the snapshot's progress tables ([`CLEARED`], [`RESET`]) and reads what it names: its blobs, and
 /// the files of its feed and key-set stores that aren't damaged.
-fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<String>, Vec<Link>)> {
+fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<BlobRow>, Vec<Link>)> {
     let c = rusqlite::Connection::open(db)?;
     for t in CLEARED {
         c.execute(&format!("DELETE FROM \"{t}\""), [])
@@ -277,9 +295,9 @@ fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<String>, Vec<Link>)>
     // One file, no journal beside it.
     c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
     let blobs = c
-        .prepare("SELECT blake3 FROM blobs")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
+        .prepare("SELECT blake3, size FROM blobs")?
+        .query_map([], |r| Ok((r.get(0)?, crate::util::nonneg(r.get(1)?))))?
+        .collect::<rusqlite::Result<Vec<BlobRow>>>()?;
     // A damaged store's files may be missing: its row makes the recovered instance rebuild
     // it, as this one does.
     let mut links = c

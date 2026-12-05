@@ -185,11 +185,20 @@ fn validate_in(
     let key = crate::config::SecretsKey::load(&data)
         .map_err(|e| invalid(format!("the backup's secrets.key is unusable: {e:#}")))?;
     {
-        let mut st = c.prepare("SELECT name, value_enc FROM secrets")?;
-        let mut rows = st.query([])?;
+        // At most what core stores for its longest value (a format byte, a 24-byte nonce, the
+        // value and a 16-byte tag), checked before the value is read.
+        let max = i64::try_from(crate::config::secrets::MAX_SECRET_LEN + 1 + 24 + 16).unwrap_or(i64::MAX);
+        let mut st = c.prepare("SELECT name, length(value_enc), CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM secrets")?;
+        let mut rows = st.query([max])?;
         while let Some(r) = rows.next()? {
             let name: String = r.get(0)?;
-            let stored: Vec<u8> = r.get(1)?;
+            let len: Option<i64> = r.get(1)?;
+            if len.is_some_and(|n| n > max) {
+                return Err(invalid(format!(
+                    "the backup's secret {name} is larger than core stores one"
+                )));
+            }
+            let stored: Vec<u8> = r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default();
             crate::config::secrets::open(key.as_ref(), &name, &stored).map_err(|_| {
                 invalid(format!(
                     "the backup's secret {name} doesn't open with its secrets.key: the key isn't the one the secrets were stored with"
