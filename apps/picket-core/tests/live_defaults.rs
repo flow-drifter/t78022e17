@@ -307,6 +307,19 @@ async fn a_release_update_changes_inherited_values_only() {
     assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
     let client = c.state.lookups.client("q9").expect("core runs the provider");
     assert_eq!(client.settings().cache.block_ttl_s, 86_400);
+    // A release without the preset keeps the last definition running, and the view shows it.
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE lookup_providers SET preset_json = '{\"id\": \"gone\"}' WHERE id = 'q9'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restarted(c).await;
+    let (_, v) = get(&c, "/lookup-providers/q9/resolved").await;
+    assert!(v["preset_problem"].is_string(), "{v}");
+    assert_eq!(v["effective"]["config"]["rules"].as_array().unwrap().len(), 4, "the definition core runs: {v}");
 }
 
 /// The config export keeps each provider's, upstream's and group's intent beside its effective

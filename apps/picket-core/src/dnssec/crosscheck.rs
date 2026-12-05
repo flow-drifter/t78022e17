@@ -885,7 +885,6 @@ async fn apply(
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let now = state.clock.now();
     let alerts = state.alerts.clone();
-    let refs = state.config.refs();
     let st = state.clone();
     let (new, ch) = state
         .db
@@ -894,6 +893,9 @@ async fn apply(
                 return Ok((Vec::new(), Changes::default()));
             }
             let tx = c.transaction()?;
+            // The references as of this commit (on the writer, after any config commit that
+            // came first): an edit that committed while the result waited is judged too.
+            let refs = st.config.refs();
             let mut ch = Changes::default();
             let mut counts = Vec::new();
             let mut new: Vec<(i64, String)> = Vec::new();

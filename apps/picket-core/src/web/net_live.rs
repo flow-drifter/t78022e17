@@ -38,11 +38,17 @@ async fn upstream_resolved(
         .upstreams
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such upstream"))?;
-    let mut managed = net_live::managed_of_upstream(u);
-    let mut v = net_live::view(Kind::Upstream, &managed, &net_live::stored_of_upstream(u));
+    let mut v = net_live::view(
+        Kind::Upstream,
+        &net_live::managed_of_upstream(u),
+        &net_live::stored_of_upstream(u),
+    );
+    // A preset that no longer builds leaves the last definition running: `effective` shows it.
+    if v.preset_problem.is_some() {
+        v.effective = serde_json::to_value(u).unwrap_or_default();
+    }
     // An owned member says so (it is read-only).
     if let Some(owner) = &u.owner {
-        managed.insert("owner".into(), Value::String(owner.clone()));
         for x in [&mut v.stored, &mut v.effective] {
             if let Some(o) = x.as_object_mut() {
                 o.insert("owner".into(), Value::String(owner.clone()));
@@ -58,11 +64,16 @@ async fn group_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<Strin
         .upstream_groups
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such upstream group"))?;
-    Ok(Json(net_live::view(
+    let mut v = net_live::view(
         Kind::Group,
         &net_live::managed_of_group(g),
         &net_live::stored_of_group(g),
-    )))
+    );
+    // A preset that no longer builds leaves the last definition running: `effective` shows it.
+    if v.preset_problem.is_some() {
+        v.effective = serde_json::to_value(g).unwrap_or_default();
+    }
+    Ok(Json(v))
 }
 
 fn draft(body: &Value, what: &str) -> ApiResult<()> {

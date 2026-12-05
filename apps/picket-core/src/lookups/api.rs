@@ -780,11 +780,17 @@ async fn resolved(
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such lookup provider"))?;
     let stored = crate::config::live::stored_of(p);
-    Ok(Json(crate::config::live::view(
-        &m.modules,
-        &crate::config::live::managed_of(p),
-        &stored,
-    )))
+    let mut v = crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored);
+    // A preset that no longer builds leaves core running the last definition it resolved: that
+    // is what `effective` shows, beside the problem.
+    if v.preset_problem.is_some() {
+        let def = crate::config::store::for_ui(
+            crate::config::EntityKind::LookupProvider,
+            serde_json::to_value(p).unwrap_or_default(),
+        );
+        v.effective = def;
+    }
+    Ok(Json(v))
 }
 
 /// `POST lookup-modules/{module}/resolve` (#12, A-11): a draft provider's view, for a form that
