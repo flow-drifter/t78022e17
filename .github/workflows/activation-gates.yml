@@ -10,8 +10,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# One group per trigger. Within a group a waiting run is replaced by a newer one, and only a
+# scheduled run reports its failure, so a manual dispatch must never be the run that replaces it.
 concurrency:
-  group: activation-gates
+  group: activation-gates-${{ github.event_name }}
   cancel-in-progress: false
 defaults:
   run:
@@ -30,6 +32,9 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+    outputs:
+      # `failure` when the gates ran and failed; `skipped` when a step before them failed.
+      gates: ${{ steps.gates.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -56,6 +61,7 @@ jobs:
       # The same cargo profile the cached build used: the gates are the edge's own logic, so one
       # architecture is enough here, and every pull request runs them at 8 seeds on arm64.
       - name: Run the gates at their long seed counts
+        id: gates
         run: scripts/activation-gates-live.sh --cargo-profile ci
 
   # A scheduled failure opens an issue, or comments on the one this workflow opened before. Its
@@ -75,9 +81,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GATES: ${{ needs.gates.outputs.gates }}
         run: |
           title="The weekly activation gates failed"
-          body="An activation parity gate failed at its long seed count: $RUN_URL (the failure names every violating seed and phase, and the coverage the run reached)"
+          # A failure before the gates ran is a broken run, not a regression the gates found.
+          if [ "$GATES" = failure ]; then
+            body="An activation parity gate failed at its long seed count: $RUN_URL (the failure names every violating seed and phase, and the coverage the run reached)"
+          else
+            body="The weekly activation gate run failed before the gates ran (a setup step, so no parity result this week): $RUN_URL"
+          fi
           # Only an issue this workflow opened: another issue that happens to carry the same
           # title is somebody's own, and the notice doesn't belong on it.
           number=$(gh issue list --state open --author "app/github-actions" \
