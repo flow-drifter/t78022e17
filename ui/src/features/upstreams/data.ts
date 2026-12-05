@@ -1,7 +1,7 @@
 // What the upstream and group pages read beyond the entities (#12, decision record 0220 "Upstreams
 // and groups"): the presets, an entity's view (`/resolved`), a draft's view, and what a group's
-// preset members are (slot, address, transport, TLS name).
-import { keepPreviousData, useQuery, useQueries } from "@tanstack/react-query";
+// preset members are (core's `preset_members`).
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { qk } from "@/api/queries";
 import type { ResolvedView, UpstreamDef } from "@/api/types";
@@ -81,25 +81,13 @@ export function useDraftView(kind: "upstream" | "group", draft: Record<string, u
 /** The separator of an owned member's id (`<group>--<slot>`); core keeps it out of every other id. */
 export const OWNED_SEP = "--";
 
-/** A member's slot, from its id and its group's. */
-export const slotOf = (group: string, member: string) => (member.startsWith(`${group}${OWNED_SEP}`) ? member.slice(group.length + OWNED_SEP.length) : member);
-
 /** The longest id of a group that names a preset: its members' ids (`<group>--<slot>`) must fit 64 bytes. */
 export const MAX_PRESET_GROUP_ID = 64 - OWNED_SEP.length - 8;
 
 /** The group a view or a definition names as its owner (an owned member), or null. */
 export const ownerOf = (v: unknown): string | null => (isPlain(v) && typeof v.owner === "string" && v.owner ? v.owner : null);
 
-/** The group preset's members, by slot, as preset references of the upstream presets (core's convention: `v4a`, or `dot-v4a` with the transport first). */
-export function memberPreset(group: PresetRef, slot: string): PresetRef | null {
-  const m = /^(?:(dot|doh)-)?(v4a|v4b|v6a|v6b)$/.exec(slot);
-  if (!m) return null;
-  const params = isPlain(group.params) ? group.params : {};
-  const transport = m[1] ?? (typeof params.transport === "string" ? params.transport : "dot");
-  return { id: group.id, params: { transport, address: m[2], ...(typeof params.profile === "string" ? { profile: params.profile } : {}) } };
-}
-
-/** One member a group's preset gives it: its slot and id, what it is (when known), and whether the group leaves it out. */
+/** One member a group's preset gives it: its slot and id, what it is (when core could build it), and whether the group leaves it out. */
 export interface PresetMember {
   id: string;
   slot: string;
@@ -107,42 +95,31 @@ export interface PresetMember {
   excluded: boolean;
 }
 
+/** One entry of a group view's `effective.preset_members` (core's `net_live::view`). */
+interface PresetMemberView {
+  slot?: string;
+  id?: string;
+  left_out?: boolean;
+  upstream?: UpstreamDef | null;
+}
+
 /**
- * Every member a group's preset gives it, the ones it leaves out included: the ids come from core's
- * view of the group without `exclude` (`POST upstream-group-drafts/resolve`), each member's
- * definition from the upstreams core serves (an owned member that is in the group) or, for one
- * left out or a draft's, from core's view of its upstream preset (the API gives a group's members
- * by id only: API-NEEDS A-12).
+ * Every member a group's preset gives it, the ones it leaves out included, as core's view of the
+ * group's draft (`POST upstream-group-drafts/resolve` with its preset and `exclude`) lists them in
+ * `effective.preset_members`: each with its slot, id and the upstream it is. Whether one is left
+ * out follows the form's `exclude` at once (core's `left_out` says the same once it is read).
  */
-export function usePresetMembers(group: { id: string; preset: PresetRef | null; exclude: string[] }, upstreams: UpstreamDef[] | undefined): { members: PresetMember[]; reading: boolean; problem: string | null } {
+export function usePresetMembers(group: { id: string; preset: PresetRef | null; exclude: string[] }): { members: PresetMember[]; reading: boolean; problem: string | null } {
   const id = group.id || "draft";
-  const all = useDraftView("group", group.preset ? { id, name: id, preset: group.preset } : null);
-  const ids = group.preset && all.data && sameJson(presetRefOf(all.data.stored), group.preset) ? ((all.data.effective as { members?: string[] }).members ?? []) : [];
-  const by = new Map((upstreams ?? []).map((u) => [u.id ?? "", u]));
-  const missing = ids.filter((m) => !by.has(m) || by.get(m)?.owner !== group.id);
-  const views = useQueries({
-    queries: missing.map((m) => {
-      const ref = group.preset ? memberPreset(group.preset, slotOf(id, m)) : null;
-      const draft = { id: "member", name: "member", preset: ref };
-      return { queryKey: ["upstream-draft", draft], queryFn: () => resolveUpstreamDraft(draft), enabled: ref !== null, staleTime: Infinity, retry: false };
-    }),
-  });
-  // A member core has not built yet is named as core names the members it builds: the service, DoT or DoH, and the address.
-  const derived = new Map(
-    missing.map((m, i) => {
-      const v = views[i]?.data;
-      const def = v?.effective as UpstreamDef | undefined;
-      const title = v?.chain.find((l) => l.layer === "preset")?.title;
-      return [m, def ? { ...def, id: m, name: title ? `${title} ${def.protocol === "doh" ? "DoH" : "DoT"} ${def.ip ?? ""}` : m } : undefined];
-    }),
-  );
+  const view = useDraftView("group", group.preset ? { id, name: id, preset: group.preset, exclude: group.exclude } : null);
+  const current = group.preset && view.data && sameJson(presetRefOf(view.data.stored), group.preset) ? view.data : undefined;
+  const listed = isPlain(current?.effective) && Array.isArray(current.effective.preset_members) ? (current.effective.preset_members as PresetMemberView[]) : [];
   return {
-    members: ids.map((m) => {
-      const slot = slotOf(id, m);
-      const own = by.get(m);
-      return { id: m, slot, def: own?.owner === group.id ? own : derived.get(m), excluded: group.exclude.includes(slot) };
+    members: listed.map((m) => {
+      const slot = m.slot ?? "";
+      return { id: m.id ?? `${id}${OWNED_SEP}${slot}`, slot, def: m.upstream ?? undefined, excluded: group.exclude.includes(slot) };
     }),
-    reading: !!group.preset && (all.isPending || views.some((v) => v.isPending && v.fetchStatus !== "idle")),
-    problem: all.data?.preset_problem ?? null,
+    reading: !!group.preset && view.isPending,
+    problem: view.data?.preset_problem ?? null,
   };
 }

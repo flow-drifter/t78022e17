@@ -26,6 +26,15 @@ describe("the mock cores' layers", () => {
     const g = viewOf("group", { id: "q9", name: "Q9", preset: { id: "quad9", params: { transport: "doh" } }, exclude: ["v6a", "v6b"], upstreams: ["mine"] });
     expect(g.effective.members).toEqual(["q9--v4a", "q9--v4b"]);
     expect(g.effective.upstreams).toEqual(["q9--v4a", "q9--v4b", "mine"]);
+    // Every member the preset offers, the ones left out included, each with the upstream it is.
+    const offered = g.effective.preset_members as { slot: string; id: string; left_out: boolean; upstream: Record<string, unknown> }[];
+    expect(offered.map((m) => [m.slot, m.id, m.left_out])).toEqual([
+      ["v4a", "q9--v4a", false],
+      ["v4b", "q9--v4b", false],
+      ["v6a", "q9--v6a", true],
+      ["v6b", "q9--v6b", true],
+    ]);
+    expect(offered[2]?.upstream).toMatchObject({ id: "q9--v6a", owner: "q9", protocol: "doh", ip: "2620:fe::fe" });
     const u = viewOf("upstream", { id: "x", name: "X", preset: { id: "quad9", params: { address: "v4b" } }, port: 8853 });
     expect(u.effective).toMatchObject({ ip: "149.112.112.112", tls_host: "dns.quad9.net", port: 8853, block_page_ips: [] });
     expect(u.provenance.port).toEqual({ source: "override", preset: "quad9", inherited: 853, inherited_from: "preset" });

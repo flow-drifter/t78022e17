@@ -575,7 +575,7 @@ export function GroupForm({
   });
   const v = form.values;
   if (!sameJson(v.preset, preset)) setPreset(v.preset);
-  const { members, reading, problem } = usePresetMembers({ id: saved?.id ?? "draft", preset: v.preset, exclude: v.exclude }, all);
+  const { members, reading, problem } = usePresetMembers({ id: saved?.id ?? "draft", preset: v.preset, exclude: v.exclude });
   React.useLayoutEffect(() => {
     membersRef.current = members;
   });

@@ -105,9 +105,9 @@ function GroupPreset({ p, groups }: { p: PresetInfo; groups: { data?: { id?: str
   const [profile, ask] = useProfile(p.params_schema);
   const needs = ask !== null && profile === "";
   const ref = needs ? null : previewRef(p.id, profile);
-  const upstreams = useEntities("upstreams");
-  const { members, reading, problem } = usePresetMembers({ id: "example", preset: ref, exclude: [] }, upstreams.data);
-  const view = useDraftView("group", ref ? { id: "example", name: "example", preset: ref } : null);
+  const { members, reading, problem } = usePresetMembers({ id: "example", preset: ref, exclude: [] });
+  // The same draft as the members' (one request).
+  const view = useDraftView("group", ref ? { id: "example", name: "example", preset: ref, exclude: [] } : null);
   const inherited = view.data?.inherited;
   const users = (groups.data ?? []).filter((g) => presetRefOf(g)?.id === p.id);
   return (

@@ -685,12 +685,10 @@ upstream-drafts/resolve` and `POST upstream-group-drafts/resolve` answer the sam
 `inherited_from` on overrides; `GET upstream-presets` and `GET upstream-group-presets` list the
 presets (`{id, title, params_schema}`). The upstream and group forms send the stored form (`id`,
 `name`, `preset`, the overrides; for a group its own `upstreams` and the slots it `exclude`s) and
-preview a preset choice through the draft endpoints. **Still needed:** a group's view names its
-preset's members by id only (`effective.members`). The UI describes a member core has not built (a
-draft group's, one the group leaves out) by asking `upstream-drafts/resolve` for the upstream preset
-it guesses from the slot (`v4a`, or `dot-v4a` with the transport first) and naming it as core names
-members. Wanted: `members` as `[{slot, id, preset, effective}]` for every slot the preset gives,
-the excluded ones marked, so no slot convention is copied into the UI.
+preview a preset choice through the draft endpoints. A group's view gives every member its preset
+offers in `effective.preset_members` (`[{slot, id, preset, left_out, upstream}]`, the ones left out
+included); the group form and the Presets page read them from the group's draft view, so no slot
+convention is copied into the UI.
 
 ## A-12 Presentation metadata — P1
 

@@ -148,6 +148,8 @@ export function viewOf(kind: Kind, body: unknown) {
     const members = (preset?.members ?? []).filter((m) => !exclude.includes(m.slot)).map((m) => ownedId(id, m.slot));
     effective.upstreams = [...members, ...((effective.upstreams as string[] | undefined) ?? [])];
     effective.members = members;
+    // Every member the preset offers, the ones left out included, each with the upstream it is (a view's only).
+    effective.preset_members = (preset?.members ?? []).map((m) => ({ slot: m.slot, id: ownedId(id, m.slot), preset: m.preset, left_out: exclude.includes(m.slot), upstream: memberOf(id, m) }));
   }
   return {
     stored: { ...stored, ...managed },
@@ -159,19 +161,29 @@ export function viewOf(kind: Kind, body: unknown) {
   };
 }
 
+/** One member of a group's preset as the upstream it is (`net_live::build_member`), or null when its preset does not build. */
+function memberOf(group: string, m: Member): Rec | null {
+  const b = buildUpstream(m.preset.id, m.preset.params);
+  if ("error" in b) return null;
+  return { ...viewOf("upstream", { id: ownedId(group, m.slot), name: b.ok.name, preset: m.preset }).effective, owner: group };
+}
+
 /** The upstreams a group owns, built from its preset (`net_live::owned`). */
 export function ownedOf(group: Rec): Rec[] {
   const p = presetLayer("group", group.preset);
   if (!("ok" in p) || !p.ok) return [];
   const id = typeof group.id === "string" ? group.id : "";
   const exclude = (split("group", group).stored.exclude as string[] | undefined) ?? [];
-  return p.ok.members
-    .filter((m) => !exclude.includes(m.slot))
-    .flatMap((m) => {
-      const b = buildUpstream(m.preset.id, m.preset.params);
-      if ("error" in b) return [];
-      return [{ ...viewOf("upstream", { id: ownedId(id, m.slot), name: b.ok.name, preset: m.preset }).effective, owner: id }];
+  return p.ok.members.filter((m) => !exclude.includes(m.slot)).flatMap((m): Rec[] => {
+      const u = memberOf(id, m);
+      return u ? [u] : [];
     });
+}
+
+/** A group as an entity read serves it: its view's effective definition, without what only a view gives. */
+function entityOf(group: Rec): Rec {
+  const { preset_members: _, ...rest } = viewOf("group", group).effective;
+  return rest;
 }
 
 /** Upstreams and groups kept as intents, with owned members built on every read. */
@@ -187,14 +199,14 @@ export class NetStore {
     return [...this.upstreams.map((u) => viewOf("upstream", u).effective), ...this.groups.flatMap(ownedOf)];
   }
   allGroups(): Rec[] {
-    return this.groups.map((g) => viewOf("group", g).effective);
+    return this.groups.map(entityOf);
   }
   upstream(id: string): Rec | undefined {
     return this.allUpstreams().find((u) => u.id === id);
   }
   group(id: string): Rec | undefined {
     const g = this.groups.find((x) => x.id === id);
-    return g ? viewOf("group", g).effective : undefined;
+    return g ? entityOf(g) : undefined;
   }
   /** `GET upstreams/{id}/resolved`: an owned member carries `owner`. */
   upstreamView(id: string) {
