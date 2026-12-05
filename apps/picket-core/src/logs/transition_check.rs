@@ -2082,6 +2082,7 @@ async fn check_window_records(
         records,
         has_more,
         next_scan_hour,
+        totals,
     } = page;
     // 2. Replay on a read connection against O, T (and leftover revisions).
     let an = state.analysis.clone();
@@ -2130,6 +2131,25 @@ async fn check_window_records(
             // updates while we were replaying.
             if !window_snapshot_unchanged(&tx, &w)? {
                 return Ok((Changes::default(), false));
+            }
+            // The partitions' transition-only totals for the hours this page visited: counts an
+            // earlier batch's core.db write lost come back here (decision record 0043).
+            let mut w = w;
+            if !totals.is_empty() {
+                let cur: String = tx.query_row(
+                    "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+                    params![w.edge_id, w.attempt_id],
+                    |r| r.get(0),
+                )?;
+                let (json, kept, not_kept) = merge_transition_counts(&cur, &totals);
+                tx.execute(
+                    "UPDATE activation_windows
+                     SET transition_counts_json = ?3, transition_only_count = ?4,
+                         transition_only_not_kept = ?5
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    params![w.edge_id, w.attempt_id, json, kept, not_kept],
+                )?;
+                w.not_kept = not_kept;
             }
 
             let mut ch = Changes::default();
@@ -2985,6 +3005,10 @@ struct WindowPage {
     /// into `activation_windows.scan_hour` so sparse multi-day windows make forward progress across
     /// empty partitions without rescanning them on the next page.
     next_scan_hour: Option<String>,
+    /// Per partition hour visited, the window's transition-only totals there
+    /// (`transition_only_totals`, decision record 0043): merged into the window's counts with the
+    /// page, so an hour whose counts core.db failed to record is reconciled by the next check.
+    totals: BTreeMap<String, (i64, i64)>,
 }
 
 /// Computes the inclusive `[lo_hour, hi_hour]` partition bounds for `w` from its boundary and
@@ -3038,6 +3062,7 @@ fn load_window_page(
     let mut has_more = false;
     let mut visited = 0usize;
     let mut last_completed_hour = w.scan_hour.clone();
+    let mut totals = BTreeMap::new();
     let (lo_hour, hi_hour) = window_hour_bounds(w);
     let hours: Vec<Timestamp> = cache.hours.iter().map(|(h, _)| *h).collect();
     'hours: for hour in hours {
@@ -3061,6 +3086,17 @@ fn load_window_page(
             last_completed_hour = Some(hour_key);
             continue;
         };
+        if part.has_table("transition_only_totals")
+            && let Some(t) = part
+                .conn
+                .prepare_cached(
+                    "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .query_row(params![w.edge_id, w.attempt_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+        {
+            totals.insert(hour_key.clone(), t);
+        }
         // The query log's records, then those only the replay takes (decision record 0043),
         // each after its own cursor.
         for &(table, transition) in SOURCES {
@@ -3092,6 +3128,7 @@ fn load_window_page(
         records: out,
         has_more,
         next_scan_hour,
+        totals,
     })
 }
 

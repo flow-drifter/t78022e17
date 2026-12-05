@@ -1731,6 +1731,61 @@ async fn a_window_whose_records_went_keeps_its_verdicts() {
     assert_eq!(alerts_of_kind(&s, "transition_false_allow").await.len(), 1);
 }
 
+/// #32: the check reads the partitions' transition-only totals for every hour it visits, so counts
+/// core.db failed to record for an hour no later batch writes to come back with the window's check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_check() {
+    let s = Setup::new(None).await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let h2 = in_one_hour();
+    let h1 = h2 - jiff::SignedDuration::from_hours(1);
+    let aid = "aaaaaaaaaaaa0001";
+    let at = |t: Timestamp, n: i64| t + jiff::SignedDuration::from_millis(n);
+    let trigger = |on: bool| {
+        let sql = if on {
+            format!(
+                "CREATE TRIGGER refuse_bounds BEFORE INSERT ON activation_query_bounds WHEN NEW.attempt_id = '{aid}'
+                 BEGIN SELECT RAISE(ABORT, 'core.db refuses the counts'); END;"
+            )
+        } else {
+            "DROP TRIGGER refuse_bounds".to_string()
+        };
+        let db = s.c.state.db.clone();
+        async move {
+            db.write(move |c| {
+                c.execute_batch(&sql)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap()
+        }
+    };
+    // Hour 1: stored, acked, but core.db counts nothing.
+    trigger(true).await;
+    s.post(vec![
+        t_only(&s, "boot-1", 101, at(h1, 1), "p-none", "ads.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 102, at(h1, 2), "p-none", "fine.example", "allow", Value::Null, aid),
+    ])
+    .await;
+    trigger(false).await;
+    assert_eq!(part_rows(&s, h1, "transition_only", aid), 2);
+    // Hour 2: the window and two more records; nothing is written to hour 1 again.
+    s.post(vec![
+        ev("boot-1", 100, h1, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100})),
+        t_only(&s, "boot-1", 103, at(h2, 1), "p-none", "more.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 104, at(h2, 2), "p-none", "last.example", "allow", Value::Null, aid),
+        ev("boot-1", 105, at(h2, 3), "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100, "seq_end": 105})),
+    ])
+    .await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["transition_only"], 2, "before the check, hour 2 only: {w}");
+    s.drain().await;
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["transition_only"], 4, "hour 1 reconciled by the check: {w}");
+    assert_eq!(w["checked_count"], 4, "{w}");
+    assert_eq!(w["false_allows"], 1, "{w}");
+}
+
 /// 12. When a client's profile assignment changes between `O` and `T`, each endpoint replays the
 /// query under the profile `O` or `T` actually selects for that client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

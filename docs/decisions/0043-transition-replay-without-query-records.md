@@ -76,7 +76,9 @@ it only for the check.
   the window keeps the totals per partition hour (`transition_counts_json`, merged by the larger
   value, summed into `transition_only_count` and `transition_only_not_kept`). Being totals, not
   increments, they count each record once even when core.db fails after the partition commit and
-  the edge sends the batch again. A partition from before log schema 7 (one made in the hour core
+  the edge sends the batch again; and the check reads them too, for every partition hour it
+  visits, so an hour whose counts core.db lost (the batch acked, nothing written there since) is
+  reconciled by the window's next check. A partition from before log schema 7 (one made in the hour core
   was upgraded) has no tables to record them: its records count as not kept, but per hour only as
   many as the largest batch written there, so that hour can under-report. The alert
   details report `not_kept` apart from `checked`, `determined` and `indeterminate`, which count
