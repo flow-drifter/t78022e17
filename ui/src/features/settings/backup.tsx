@@ -141,7 +141,9 @@ function BackupPanel() {
 }
 
 /** The phases an operation passes through while core serves (the others last only while it is down). */
-const UNDER_WAY: ReadonlySet<string> = new Set(["validating", "accepted"]);
+/** The phases an operation ends in: any other is under way (`starting` too, until confirmed). */
+const ENDED: ReadonlySet<string> = new Set(["rejected", "completed", "failed"]);
+const underWayPhase = (phase: string) => !ENDED.has(phase);
 
 /** What an operation's phase means, in words. */
 export function phaseText(op: RecoveryOperation, restarting: boolean): string {
@@ -178,11 +180,11 @@ const LOST_FOLLOW_MS = 30_000;
  */
 function following(v: RecoveryView | undefined, readAt: number, sentId: string | null, lostAt: number | null): boolean {
   const current = v?.current ?? null;
-  if (current !== null && UNDER_WAY.has(current.phase)) return true;
+  if (current !== null && underWayPhase(current.phase)) return true;
   if (lostAt !== null && (readAt <= lostAt || Date.now() - lostAt < LOST_FOLLOW_MS)) return true;
   if (sentId === null) return false;
   const ops = [...(current ? [current] : []), ...(v?.recent ?? [])];
-  return !ops.some((o) => o.id === sentId && !UNDER_WAY.has(o.phase));
+  return !ops.some((o) => o.id === sentId && !underWayPhase(o.phase));
 }
 
 /** A read that failed on its way (core restarting): worth asking again; a refusal isn't. */
@@ -267,15 +269,23 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
       setLostAt(Date.now());
       void qc.invalidateQueries({ queryKey: qk.recovery });
     },
-    onSuccess: (op) => {
+    onSuccess: (op: RecoveryOperation | null) => {
+      // No operation in the answer: as good as lost, so follow core's operations.
+      if (op === null || typeof op.id !== "string") {
+        setLostAt(Date.now());
+        void qc.invalidateQueries({ queryKey: qk.recovery });
+        return;
+      }
       setSentId(op.id);
       setFile(null);
       if (input.current) input.current.value = "";
       void qc.invalidateQueries({ queryKey: qk.recovery });
     },
   });
-  // Nothing is offered while core's operations are unknown: one may be under way.
-  const underWay = data === undefined || (current !== null && UNDER_WAY.has(current.phase));
+  // Nothing is offered while core's operations are unknown (not read, the last read failed, or
+  // not read since a send whose answer was lost): one may be under way.
+  const unresolved = lostAt !== null && status.dataUpdatedAt <= lostAt;
+  const underWay = data === undefined || status.isError || unresolved || (current !== null && underWayPhase(current.phase));
   // The restart: core asked for it, or the connection went once the backup was accepted.
   const restarting = !!data?.restarting || (current?.phase === "accepted" && connection !== "open");
   return (
@@ -293,8 +303,9 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
               start empty.
             </li>
             <li>
-              The administrator password stays the one you use now. What each edge reported, and the requests and temporary allows waiting for it, stay too:
-              the edges don't go back in time with core.
+              The administrator password stays the one you use now. For each edge the backup knows with the same key, what it reported and the requests and
+              temporary allows waiting for it stay too: the edges don't go back in time with core. An edge added or paired again since the backup keeps none
+              of that.
             </li>
             <li>Core restarts: every open page loses its connection and asks for the password again. Pages that read the old data reload.</li>
             <li>

@@ -163,7 +163,13 @@ export async function request<T = unknown>(method: string, path: string, opts: R
     throw toApiError(r, body, path.split("?")[0]);
   }
   if (opts.raw) return r as unknown as T;
-  return (await readBody(r)) as T;
+  // An answer whose body never arrived whole is a lost answer, as a fetch that failed is: what
+  // core did is unknown.
+  try {
+    return (await readBody(r)) as T;
+  } catch (e) {
+    throw networkError(e);
+  }
 }
 
 export interface DownloadOptions {

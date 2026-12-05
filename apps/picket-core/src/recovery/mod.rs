@@ -379,8 +379,11 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                             op.set(Phase::Starting);
                             op.step = None;
                         } else {
+                            // Recorded before anything moves back: a stop meanwhile resumes the
+                            // rollback, never the install.
                             op.set(Phase::RollingBack);
                             op.step = Some(Step::Unpark);
+                            persist(&op).map_err(fail)?;
                         }
                         install::roll_back(data_dir, &mut op, &mut persist).map_err(fail)?;
                     }

@@ -251,4 +251,6 @@ compressible configuration history, and 2 GiB of incompressible blobs (512 files
 | Offline validation | 26 s | 41 MiB or less | the 2.2 GB upload and a 3.8 GB candidate |
 
 Compression is single-threaded, at about 100 MB/s of instance data. Memory doesn't grow with the
-instance: files are streamed, and the bounds in `archive::Limits` hold the decoder's window.
+instance's bytes: files are streamed, and the bounds in `archive::Limits` hold the decoder's
+window. The backup's list of files grows with their number (a few hundred bytes each), within
+`Limits::entries`; an instance with more files is refused before any is linked.

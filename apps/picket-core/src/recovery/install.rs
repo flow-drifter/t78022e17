@@ -63,11 +63,6 @@ pub const EDGE_TABLES: &[&str] = &[
 /// step this module didn't run could have put it there.
 fn move_items(from: &Path, to: &Path) -> Result<()> {
     ensure_private_dir(to)?;
-    // Its name and its parents' too (`recovery/previous/<op>`, `recovery/failed/<op>`), also when
-    // an interrupted step had made them: the step recorded next depends on them.
-    for p in to.ancestors().skip(1).take(3) {
-        crate::util::fsync_dir(p)?;
-    }
     for item in ITEMS {
         let a = from.join(item);
         if !exists(&a)? {
@@ -85,6 +80,18 @@ fn move_items(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Rewrites the data directory's marker with the one in `from` (a copy: `from` keeps it).
+/// Creates a parked or failed instance's directory (`recovery/previous/<op>`,
+/// `recovery/failed/<op>`) and makes its name durable up to the data directory, also when an
+/// interrupted step had made it: the step recorded next depends on it.
+fn durable_dir(data_dir: &Path, dir: &Path) -> Result<()> {
+    ensure_private_dir(dir)?;
+    if let Some(kind) = dir.parent() {
+        crate::util::fsync_dir(kind)?;
+    }
+    crate::util::fsync_dir(&super::dir(data_dir))?;
+    crate::util::fsync_dir(data_dir)
+}
+
 fn put_marker(from: &Path, data_dir: &Path) -> Result<()> {
     let bytes =
         fs::read(from.join(MARKER)).with_context(|| format!("read {}", from.join(MARKER).display()))?;
@@ -123,7 +130,7 @@ pub fn install(
         persist(op)?;
     }
     if op.step == Some(Step::Park) {
-        ensure_private_dir(&prev)?;
+        durable_dir(data_dir, &prev)?;
         keep_marker(data_dir, &prev)?;
         move_items(data_dir, &prev)?;
         op.step = Some(Step::Place);
@@ -157,7 +164,7 @@ pub fn roll_back(
         persist(op)?;
     }
     if op.step == Some(Step::Unplace) {
-        ensure_private_dir(&failed)?;
+        durable_dir(data_dir, &failed)?;
         keep_marker(data_dir, &failed)?;
         move_items(data_dir, &failed)?;
         op.step = Some(Step::Unpark);
@@ -165,7 +172,10 @@ pub fn roll_back(
     }
     if op.step == Some(Step::Unpark) {
         move_items(&prev, data_dir)?;
-        put_marker(&prev, data_dir)?;
+        // A park that stopped before it kept the marker moved nothing, and the live marker stayed.
+        if exists(&prev.join(MARKER))? {
+            put_marker(&prev, data_dir)?;
+        }
         op.step = None;
         op.dataset = None;
         op.set(Phase::Failed);
@@ -180,20 +190,41 @@ pub fn roll_back(
 /// Copies what stays local from the attached current database (`cur`): its admin account, when it
 /// has one, and the edges' own state for edges whose id and key match (module docs).
 fn carry_local(c: &rusqlite::Connection) -> Result<()> {
+    // 1. Read what stays local from `cur` into temporary tables: an error here is the current
+    //    core.db that can't be read, and nothing is carried.
+    let read = || -> Result<()> {
+        c.execute_batch(
+            "DROP TABLE IF EXISTS temp.carried_account;
+             CREATE TEMP TABLE carried_account AS SELECT * FROM cur.ui_account;
+             DROP TABLE IF EXISTS temp.carried_edges;
+             CREATE TEMP TABLE carried_edges AS
+                 SELECT m.id AS id FROM main.edges m JOIN cur.edges c ON c.id = m.id AND c.key_sha256 = m.key_sha256;",
+        )?;
+        for t in EDGE_TABLES {
+            c.execute_batch(&format!(
+                "DROP TABLE IF EXISTS temp.\"carried_{t}\";
+                 CREATE TEMP TABLE \"carried_{t}\" AS
+                     SELECT * FROM cur.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);"
+            ))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = read() {
+        tracing::warn!(error = %format!("{e:#}"), "the current core.db can't be read; nothing is carried into the recovered instance");
+        return Ok(());
+    }
+    // 2. Write them into the candidate: an error here fails the install (nothing moved yet).
     c.execute_batch(
-        "DELETE FROM main.ui_account WHERE EXISTS (SELECT 1 FROM cur.ui_account);
-         INSERT INTO main.ui_account SELECT * FROM cur.ui_account;
-         DROP TABLE IF EXISTS temp.carried_edges;
-         CREATE TEMP TABLE carried_edges AS
-             SELECT m.id AS id FROM main.edges m JOIN cur.edges c ON c.id = m.id AND c.key_sha256 = m.key_sha256;",
+        "DELETE FROM main.ui_account WHERE EXISTS (SELECT 1 FROM temp.carried_account);
+         INSERT INTO main.ui_account SELECT * FROM temp.carried_account;",
     )
-    .context("carry the admin account")?;
+    .context("carry the admin account into the candidate")?;
     for t in EDGE_TABLES {
         c.execute_batch(&format!(
             "DELETE FROM main.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);
-             INSERT INTO main.\"{t}\" SELECT * FROM cur.\"{t}\" WHERE edge_id IN (SELECT id FROM temp.carried_edges);"
+             INSERT INTO main.\"{t}\" SELECT * FROM temp.\"carried_{t}\";"
         ))
-        .with_context(|| format!("carry {t}"))?;
+        .with_context(|| format!("carry {t} into the candidate"))?;
     }
     Ok(())
 }
@@ -237,18 +268,12 @@ pub fn carry(data_dir: &Path, cand_db: &Path) -> Result<String> {
         };
     let now = crate::util::now_ts();
     let dataset = super::new_dataset_id();
-    let mut tx = c.transaction()?;
+    let tx = c.transaction()?;
     if attached {
-        // All or nothing: a current core.db that can't be read past its first page (the damage a
-        // recovery may be the remedy for) carries nothing, and the recovery goes on.
-        let sp = tx.savepoint()?;
-        match carry_local(&sp) {
-            Ok(()) => sp.commit()?,
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "the current core.db can't be read; nothing is carried into the recovered instance");
-                drop(sp);
-            }
-        }
+        // A current core.db that can't be read past its first page (the damage a recovery may be
+        // the remedy for) carries nothing, and the recovery goes on; a failed write to the
+        // candidate fails the install before anything moved.
+        carry_local(&tx)?;
     }
     tx.execute("UPDATE edge_named SET active_at = NULL, named_at = ?1", [&now])?;
     tx.execute("DELETE FROM dataset", [])?;

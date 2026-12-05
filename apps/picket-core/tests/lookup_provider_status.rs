@@ -200,7 +200,13 @@ async fn a_provider_save_clears_cached_verdicts_only_when_asked() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let generation = || async { get(&c, "/lookup-providers/p1/status").await.1["cache_generation"].clone() };
+    let generation = || async {
+        let (st, s) = get(&c, "/lookup-providers/p1/status").await;
+        assert_eq!(st, StatusCode::OK, "{s}");
+        let g = s["cache_generation"].clone();
+        assert!(g.is_string(), "{s}");
+        g
+    };
     let mut threshold = 6;
     let mut save = |query: &'static str| {
         let mut body = http_json("p1");

@@ -232,22 +232,32 @@ function useCoreUpdate(version: string | undefined): { from: string; to: string 
 /**
  * Reads the page made before it knew its dataset, after core's identity failed, may be of another
  * one (an instance recovery meanwhile, decision record 0240): once the dataset is known they are
- * all read again, and the page takes input when that is done. True while they are read.
+ * all read again, and the page takes input only when every one it shows was read again (`failed`
+ * with Retry otherwise).
  */
-function useReadAgainOnceKnown(known: boolean, identityFailed: boolean): boolean {
+function useReadAgainOnceKnown(known: boolean, identityFailed: boolean) {
   const qc = useQueryClient();
   const failedBefore = React.useRef(false);
-  const [refreshing, setRefreshing] = React.useState(false);
+  const [state, setState] = React.useState<"idle" | "reading" | "failed">("idle");
+  const readAgain = React.useCallback(() => {
+    setState("reading");
+    void qc.invalidateQueries().then(() => {
+      const failed = qc
+        .getQueryCache()
+        .getAll()
+        .some((q) => q.getObserversCount() > 0 && q.state.status === "error");
+      setState(failed ? "failed" : "idle");
+    });
+  }, [qc]);
   React.useEffect(() => {
     if (identityFailed && !known) failedBefore.current = true;
   }, [identityFailed, known]);
   React.useEffect(() => {
     if (!known || !failedBefore.current) return;
     failedBefore.current = false;
-    setRefreshing(true);
-    void qc.invalidateQueries().finally(() => setRefreshing(false));
-  }, [known, qc]);
-  return refreshing;
+    readAgain();
+  }, [known, readAgain]);
+  return { blocked: state !== "idle", failed: state === "failed", retry: readAgain };
 }
 
 function useDatasetReplaced(dataset: string | undefined): { known: boolean; replaced: boolean } {
@@ -269,7 +279,7 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
   const identity = useIdentity();
   const update = useCoreUpdate(identity.data?.version);
   const { known, replaced } = useDatasetReplaced(identity.data?.dataset);
-  const refreshing = useReadAgainOnceKnown(known, identity.isError);
+  const reread = useReadAgainOnceKnown(known, identity.isError);
   const attention = useAttention();
   return (
     <div className="flex min-h-screen">
@@ -354,7 +364,15 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
         )}
         {/* Out of reach until the page knows which dataset it reads (decision record 0240): every
             change carries that dataset, so no draft is made before it is known. */}
-        <main id="main" inert={!known || refreshing} className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
+        {reread.failed && (
+          <div className="px-3 pt-3 sm:px-5">
+            <ErrorState
+              error={new Error("What this page read before core's identity answered couldn't all be read again, so it takes no input yet.")}
+              onRetry={reread.retry}
+            />
+          </div>
+        )}
+        <main id="main" inert={!known || reread.blocked} className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
           {children ?? <Outlet />}
         </main>
       </div>

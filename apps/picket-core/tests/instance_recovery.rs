@@ -650,6 +650,9 @@ async fn nothing_is_taken_until_the_install_is_confirmed() {
     let r = edge.post_logs_once(std::slice::from_ref(&line)).await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(r.headers().contains_key("retry-after"));
+    // Refused before anything was taken.
+    assert_eq!(q_i64(&a, "SELECT count(*) FROM secrets WHERE name = 'held'").await, 0);
+    assert_eq!(q_i64(&a, "SELECT count(*) FROM edge_boots WHERE boot = 'b-held'").await, 0);
     a.state.recovery.set_confirmed_for_tests(true);
     let r = ui(&a, Method::PUT, "/secrets/held")
         .json(&json!({"value": "v"}))
@@ -659,6 +662,8 @@ async fn nothing_is_taken_until_the_install_is_confirmed() {
     assert!(r.status().is_success(), "{}", r.status());
     let r = edge.post_logs(&[line]).await;
     assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(q_i64(&a, "SELECT count(*) FROM secrets WHERE name = 'held'").await, 1);
+    assert_eq!(q_i64(&a, "SELECT count(*) FROM edge_boots WHERE boot = 'b-held'").await, 1);
 }
 
 /// README §2 Bounded: one upload at a time, within the archive's bound, with room on the disk,

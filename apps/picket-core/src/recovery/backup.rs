@@ -293,6 +293,22 @@ fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<BlobRow>, Vec<Link>)
     .context("drop the blobs nothing names from the snapshot")?;
     // One file, no journal beside it.
     c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+    // An instance with more files than a backup holds is refused before any is listed or linked
+    // (the list grows with the files, a few hundred bytes each, within that bound).
+    let files: i64 = c.query_row(
+        "SELECT (SELECT count(*) FROM blobs)
+              + (SELECT count(*) FROM feed_segments s JOIN feed_store f ON f.dir = s.dir WHERE f.damaged IS NULL)
+              + (SELECT coalesce(sum(json_array_length(files_json)), 0) FROM bundle_store WHERE damaged IS NULL)",
+        [],
+        |r| r.get(0),
+    )?;
+    let most = archive::Limits::default().entries;
+    if crate::util::nonneg(files) >= most {
+        return Err(anyhow!(
+            "the instance holds {files} files; a backup holds at most {}",
+            most.saturating_sub(1)
+        ));
+    }
     let blobs = c
         .prepare("SELECT blake3, size FROM blobs")?
         .query_map([], |r| Ok((r.get(0)?, crate::util::nonneg(r.get(1)?))))?

@@ -164,6 +164,37 @@ describe("a dataset another than the one the page read (an instance recovery)", 
     await waitFor(() => expect(document.getElementById("main")).not.toHaveAttribute("inert"), T);
   });
 
+  it("takes no input while what it read before core's identity answered can't be read again, until Retry reads it", async () => {
+    const user = userEvent.setup();
+    let identityFails = true;
+    let secretsFail = false;
+    const { calls, fixtures } = mockApi([
+      {
+        method: "GET",
+        path: "/identity",
+        body: () => (identityFails ? reply(503, { error: { code: "unavailable", message: "core's identity can't be read now" } }) : fixtures["/identity"]),
+      },
+      {
+        method: "GET",
+        path: "/secrets",
+        body: () => (secretsFail ? reply(503, { error: { code: "unavailable", message: "the secrets can't be read now" } }) : fixtures["/secrets"]),
+      },
+    ]);
+    renderApp("/secrets");
+    expect(await screen.findByText("core's identity can't be read now", undefined, T)).toBeInTheDocument();
+    await waitFor(() => expect(gets(calls, "/secrets").length).toBeGreaterThan(0), T);
+    identityFails = false;
+    secretsFail = true;
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/couldn't all be read again, so it takes no input yet/, undefined, T)).toBeInTheDocument();
+    expect(document.getElementById("main")).toHaveAttribute("inert");
+    secretsFail = false;
+    const banner = screen.getAllByRole("button", { name: "Retry" }).find((b) => !document.getElementById("main")?.contains(b));
+    await user.click(banner!);
+    await waitFor(() => expect(document.getElementById("main")).not.toHaveAttribute("inert"), T);
+    expect(screen.queryByText(/couldn't all be read again/)).toBeNull();
+  });
+
   it("a page's changes carry the dataset it loaded with, not a later one", () => {
     expect(notePageDataset(undefined)).toBeNull();
     expect(notePageDataset("d-aaaaaaaaaaaaaaaa")).toBe("d-aaaaaaaaaaaaaaaa");

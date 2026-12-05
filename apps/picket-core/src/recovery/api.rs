@@ -512,7 +512,16 @@ async fn finish_validation(
             tracing::warn!(error = %format!("{e:#}"), "cannot remove a refused candidate; the next start does");
         }
         st.settle();
-        super::write_state(&dir, &st)?;
+        // Written again once when it fails; a write that failed after `state.json` was renamed
+        // in still recorded the outcome, and an accepted backup is then installed as recorded.
+        if let Err(e) = super::write_state(&dir, &st).or_else(|_| super::write_state(&dir, &st)) {
+            let recorded = super::read_state(&dir)?;
+            let latest = recorded.latest().filter(|o| o.id == id2).map(|o| o.phase);
+            if !matches!(latest, Some(Phase::Accepted | Phase::Rejected)) {
+                return Err(e.context("record the validation's outcome"));
+            }
+            tracing::warn!(error = %format!("{e:#}"), "recording the validation's outcome reported an error after it was recorded");
+        }
         let upload = super::upload_path(&dir, &id2);
         if let Err(e) = super::remove_any(&upload) {
             tracing::warn!(path = %upload.display(), error = %format!("{e:#}"), "cannot remove a validated upload");
