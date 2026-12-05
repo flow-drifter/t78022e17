@@ -419,7 +419,9 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 last_self_test: r
                     .get::<_, Option<String>>(17)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
-                stored: r.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str(&s).ok()),
+                stored: r
+                    .get::<_, Option<String>>(18)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?;
         for p in rows {

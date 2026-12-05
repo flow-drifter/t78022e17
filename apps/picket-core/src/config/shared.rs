@@ -81,7 +81,8 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     };
     let (order, members) = match (m.upstream_groups.get(&r.group), group_members(m, &r.group)) {
         (Some(g), Some(members)) => {
-            let resolved: Option<Vec<ResolverUpstream>> = members.into_iter().map(resolver_upstream).collect();
+            let resolved: Option<Vec<ResolverUpstream>> =
+                members.into_iter().map(resolver_upstream).collect();
             let order = match g.strategy {
                 GroupStrategy::Fastest => MemberOrder::Fastest,
                 GroupStrategy::Failover => MemberOrder::Failover,
@@ -91,7 +92,11 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
         // Gone: no member, so no client builds (no silent fall back to the host's resolver).
         _ => (MemberOrder::Failover, vec![]),
     };
-    let members = if members.len() > MAX_CORE_GROUP_MEMBERS { vec![] } else { members };
+    let members = if members.len() > MAX_CORE_GROUP_MEMBERS {
+        vec![]
+    } else {
+        members
+    };
     Some(ResolverGroup {
         id: r.group.clone(),
         order,
@@ -189,7 +194,9 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
     let members = group_members(m, group).ok_or_else(|| format!("upstream group {group:?} doesn't exist"))?;
     let def = m.upstream_groups.get(group);
     if members.is_empty() || def.is_some_and(|d| d.upstreams.len() != members.len()) {
-        return Err(format!("upstream group {group:?} has a member that doesn't exist, or none"));
+        return Err(format!(
+            "upstream group {group:?} has a member that doesn't exist, or none"
+        ));
     }
     if members.len() > MAX_CORE_GROUP_MEMBERS {
         return Err(format!(
@@ -198,8 +205,13 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
         ));
     }
     let first = members[0].protocol;
-    if members.iter().any(|u| u.protocol.is_encrypted() != first.is_encrypted()) {
-        return Err(format!("upstream group {group:?} mixes plain and encrypted upstreams"));
+    if members
+        .iter()
+        .any(|u| u.protocol.is_encrypted() != first.is_encrypted())
+    {
+        return Err(format!(
+            "upstream group {group:?} mixes plain and encrypted upstreams"
+        ));
     }
     let servers: Vec<Value> = members
         .iter()
@@ -249,7 +261,11 @@ impl Identity {
         Self {
             upstream: u.id.clone(),
             ip: crate::net::canonical_ip(u.ip),
-            operator: u.operator.as_deref().map(|o| o.trim().to_ascii_lowercase()).filter(|o| !o.is_empty()),
+            operator: u
+                .operator
+                .as_deref()
+                .map(|o| o.trim().to_ascii_lowercase())
+                .filter(|o| !o.is_empty()),
             domain: u.tls_host.as_deref().and_then(crate::psl::registrable_domain),
         }
     }
@@ -363,7 +379,9 @@ mod tests {
         assert_eq!(r.members[0].path.as_deref(), Some("/dns-query"));
         assert_eq!(r.members[1].path, None);
         // A plain member or a missing group leaves no member: the client refuses to build.
-        m.settings.resolver = Resolver::Group(GroupRef { group: "plain".into() });
+        m.settings.resolver = Resolver::Group(GroupRef {
+            group: "plain".into(),
+        });
         assert!(core_resolver(&m).unwrap().members.is_empty());
         m.settings.resolver = Resolver::Group(GroupRef { group: "gone".into() });
         assert!(core_resolver(&m).unwrap().members.is_empty());
@@ -380,7 +398,10 @@ mod tests {
         };
         assert_eq!(lookup_group(&p), Some("enc"));
         let cfg = runtime_lookup_config(&m, &p).unwrap();
-        assert_eq!(cfg["transport"], "doh", "the members' kind, not the inherited transport");
+        assert_eq!(
+            cfg["transport"], "doh",
+            "the members' kind, not the inherited transport"
+        );
         assert_eq!(cfg["group"], "enc");
         assert_eq!(cfg["servers"][0]["upstream"], "b");
         assert_eq!(cfg["servers"][0]["transport"], "doh");
@@ -412,7 +433,10 @@ mod tests {
         assert_eq!(f.keys().collect::<Vec<_>>(), ["p"]);
         m.settings.crosscheck.group = Some("enc".into());
         let c = crosscheck(&m).unwrap();
-        assert_eq!(c.members.iter().map(|x| x.upstream.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        assert_eq!(
+            c.members.iter().map(|x| x.upstream.as_str()).collect::<Vec<_>>(),
+            ["b", "a"]
+        );
         assert_eq!(c.members[0].operator, "op-b");
     }
 }

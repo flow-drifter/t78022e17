@@ -544,7 +544,9 @@ impl Publisher {
                 }
             }
             // The commit stands; the runtime keeps the references it had until the next one.
-            Err(e) => tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed"),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed")
+            }
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }

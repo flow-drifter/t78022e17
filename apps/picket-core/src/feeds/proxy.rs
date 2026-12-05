@@ -169,7 +169,8 @@ impl ProviderRoute {
                         )?)
                     })
                     .await;
-                let resolver_matches = !direct || expected_resolver.as_deref() == direct_resolver(&config).as_ref();
+                let resolver_matches =
+                    !direct || expected_resolver.as_deref() == direct_resolver(&config).as_ref();
                 match current {
                     Ok(true) if resolver_matches => Ok(()),
                     Ok(_) => Err(HttpError::RouteChanged),

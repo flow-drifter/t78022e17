@@ -27,7 +27,15 @@ use super::model::LookupProviderDef;
 
 /// The fields a provider's layers never set.
 /// `proxy` is reserved (#14): it goes to the definition, which refuses any value but null.
-pub const MANAGED: &[&str] = &["id", "name", "module", "cache_generation", "preset", "last_self_test", "proxy"];
+pub const MANAGED: &[&str] = &[
+    "id",
+    "name",
+    "module",
+    "cache_generation",
+    "preset",
+    "last_self_test",
+    "proxy",
+];
 
 /// The code defaults (layer 1): the provider settings' defaults, and the module's own defaults
 /// for its config's top-level fields, as its schema states them (`transport`, `qtype`, `rules`
@@ -69,7 +77,11 @@ fn unknown_field(stored: &Value, defaults: &Value, prefix: &str) -> Option<Strin
         return None;
     };
     for (k, v) in s {
-        let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        let path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
         match d.get(k) {
             None => return Some(path),
             Some(_) if path == "config" => {}
@@ -114,8 +126,12 @@ pub fn preset_layer(
         .find(|x| x.id == id)
         .ok_or_else(|| format!("module {module:?} has no preset {id:?}"))?;
     let params = p.get("params").cloned().unwrap_or(Value::Null);
-    let (config, category) =
-        (found.build)(&params).map_err(|e| format!("preset {id:?}: {}", crate::util::sanitize_for_message(&format!("{e:#}"), 300)))?;
+    let (config, category) = (found.build)(&params).map_err(|e| {
+        format!(
+            "preset {id:?}: {}",
+            crate::util::sanitize_for_message(&format!("{e:#}"), 300)
+        )
+    })?;
     let mut layer = Map::new();
     layer.insert("config".into(), config);
     if let Some(c) = category {
@@ -160,8 +176,14 @@ pub fn resolve(
     }
     // A preset that is named but doesn't build is left out here, so a save gets validation's
     // full report (`bad_preset` beside any other problem); `resolve_definition` refuses it.
-    let preset = preset_layer(modules, module, managed.get("preset")).ok().flatten();
-    let r = layers::resolve(&defaults, preset.as_ref().map(|p| (p.id.as_str(), &p.layer)), stored);
+    let preset = preset_layer(modules, module, managed.get("preset"))
+        .ok()
+        .flatten();
+    let r = layers::resolve(
+        &defaults,
+        preset.as_ref().map(|p| (p.id.as_str(), &p.layer)),
+        stored,
+    );
     let mut full = r.effective.clone();
     if let Some(o) = full.as_object_mut() {
         for (k, v) in managed {
@@ -258,14 +280,21 @@ pub fn view(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, 
     let preset_masked = preset.as_ref().map(|p| masked_config(&p.layer));
     let r = layers::resolve(
         &defaults(modules, module),
-        preset.as_ref().zip(preset_masked.as_ref()).map(|(p, l)| (p.id.as_str(), l)),
+        preset
+            .as_ref()
+            .zip(preset_masked.as_ref())
+            .map(|(p, l)| (p.id.as_str(), l)),
         &stored_masked,
     );
     let with_managed = |v: &Value| {
         let mut v = v.clone();
         if let Some(o) = v.as_object_mut() {
             for (k, x) in managed {
-                let x = if k == "preset" { super::credentials::mask(x) } else { x.clone() };
+                let x = if k == "preset" {
+                    super::credentials::mask(x)
+                } else {
+                    x.clone()
+                };
                 o.insert(k.clone(), x);
             }
         }
@@ -357,7 +386,10 @@ pub fn adopted(modules: &crate::modules::Catalogues, p: &LookupProviderDef) -> V
 
 /// The definition resolved from its intent (or, without one, from [`adopted`]) with `modules`:
 /// this release's defaults and presets.
-pub fn resolve_definition(modules: &crate::modules::Catalogues, p: &LookupProviderDef) -> Result<LookupProviderDef, String> {
+pub fn resolve_definition(
+    modules: &crate::modules::Catalogues,
+    p: &LookupProviderDef,
+) -> Result<LookupProviderDef, String> {
     // A named preset that doesn't build (a release without it, parameters it refuses) leaves the
     // definition unresolvable: a load keeps the one it had (`refreshed`) and a restore refuses
     // the document, rather than running without the preset's servers and rules.
@@ -413,13 +445,34 @@ mod tests {
         assert_eq!(r.provenance["config.servers"].source, layers::Source::Preset);
         assert_eq!(r.provenance["cache.block_ttl_s"].source, layers::Source::Default);
         assert_eq!(r.provenance["cache.clean_ttl_s"].source, layers::Source::Override);
-        assert_eq!(r.provenance["config.rules"].inherited.as_ref().unwrap().as_array().unwrap().len(), 4);
-        assert_eq!(def.stored, Some(json!({"cache": {"clean_ttl_s": 60}, "config": {"rules": []}})));
+        assert_eq!(
+            r.provenance["config.rules"]
+                .inherited
+                .as_ref()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            def.stored,
+            Some(json!({"cache": {"clean_ttl_s": 60}, "config": {"rules": []}}))
+        );
         // Without a preset: the code defaults and the overrides.
-        let (def, _, preset) = resolve(&modules, &managed(Value::Null), &json!({"config": {"servers": [{"ip": "192.0.2.1", "tls_host": "a.example"}]}})).unwrap();
+        let (def, _, preset) = resolve(
+            &modules,
+            &managed(Value::Null),
+            &json!({"config": {"servers": [{"ip": "192.0.2.1", "tls_host": "a.example"}]}}),
+        )
+        .unwrap();
         assert!(preset.is_none());
         assert_eq!(def.category, crate::config::model::Category::Security);
-        assert_eq!(def.config["rules"], json!([]), "the module's own default, resolved on core");
+        assert_eq!(
+            def.config["rules"],
+            json!([]),
+            "the module's own default, resolved on core"
+        );
         assert_eq!(def.config["qtype"], "A");
     }
 
@@ -428,9 +481,23 @@ mod tests {
     #[test]
     fn a_preset_that_no_longer_builds_keeps_the_last_definition() {
         let modules = crate::modules::Catalogues::default();
-        let (def, _, _) = resolve(&modules, &managed(json!({"id": "quad9", "params": {}})), &json!({})).unwrap();
+        let (def, _, _) = resolve(
+            &modules,
+            &managed(json!({"id": "quad9", "params": {}})),
+            &json!({}),
+        )
+        .unwrap();
         assert_eq!(def.config["servers"].as_array().unwrap().len(), 4);
-        assert!(resolve_definition(&modules, &LookupProviderDef { preset: Some(json!({"id": "gone"})), ..def.clone() }).is_err());
+        assert!(
+            resolve_definition(
+                &modules,
+                &LookupProviderDef {
+                    preset: Some(json!({"id": "gone"})),
+                    ..def.clone()
+                }
+            )
+            .is_err()
+        );
         let renamed = LookupProviderDef {
             preset: Some(json!({"id": "gone", "params": {}})),
             ..def.clone()
@@ -448,7 +515,10 @@ mod tests {
         assert_eq!(stored["config"]["transport"], "doh");
         let mut group = json!({"config": {"servers": {"group": "g"}}});
         pin_coupled(&modules, &m, &mut group);
-        assert!(group["config"].get("transport").is_none(), "a group's members keep their own");
+        assert!(
+            group["config"].get("transport").is_none(),
+            "a group's members keep their own"
+        );
         let mut set = json!({"config": {"servers": [], "transport": "dot"}});
         pin_coupled(&modules, &m, &mut set);
         assert_eq!(set["config"]["transport"], "dot");
@@ -463,7 +533,10 @@ mod tests {
             ..Default::default()
         };
         let s = stored_of(&p);
-        assert_eq!(s["before_answer_timeout_ms"], 150, "a materialised default stays set");
+        assert_eq!(
+            s["before_answer_timeout_ms"], 150,
+            "a materialised default stays set"
+        );
         assert!(s.get("id").is_none() && s.get("cache_generation").is_none());
     }
 }

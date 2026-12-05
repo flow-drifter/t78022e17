@@ -959,7 +959,10 @@ fn schema_warns_about_plain_dns() {
     assert_eq!(servers[0]["maxItems"], 8);
     assert_eq!(servers[0]["minItems"], 1);
     assert_eq!(servers[1]["$ref"], "#/$defs/GroupRef");
-    assert_eq!(schema["$defs"]["GroupRef"]["properties"]["group"]["x-picket-ref"], "upstream_group");
+    assert_eq!(
+        schema["$defs"]["GroupRef"]["properties"]["group"]["x-picket-ref"],
+        "upstream_group"
+    );
     assert_eq!(schema["properties"]["rules"]["maxItems"], 32);
 }
 
@@ -1166,16 +1169,26 @@ fn servers_keep_their_own_protocol_within_one_kind() {
     ]}))
     .unwrap();
     assert_eq!(c.servers[0].dns.transport, UpstreamProtocol::Dot);
-    assert_eq!((c.servers[0].dns.port, c.servers[0].dns.path.as_deref()), (853, None));
+    assert_eq!(
+        (c.servers[0].dns.port, c.servers[0].dns.path.as_deref()),
+        (853, None)
+    );
     assert_eq!(c.servers[1].dns.transport, UpstreamProtocol::Doh);
-    assert_eq!((c.servers[1].dns.port, c.servers[1].dns.path.as_deref()), (443, Some("/dns-query")));
+    assert_eq!(
+        (c.servers[1].dns.port, c.servers[1].dns.path.as_deref()),
+        (443, Some("/dns-query"))
+    );
     for (top, other) in [("dot", "udp"), ("doh", "tcp"), ("udp", "dot"), ("tcp", "doh")] {
         let e = check(json!({"transport": top, "servers": [
             {"transport": other, "ip": "192.168.1.1", "tls_host": "dns.example"}
         ]}))
         .unwrap_err();
-        assert!(e.contains("plain and encrypted servers don't mix"), "{top}/{other}: {e}");
+        assert!(
+            e.contains("plain and encrypted servers don't mix"),
+            "{top}/{other}: {e}"
+        );
     }
-    let c = check(json!({"transport": "udp", "servers": [{"transport": "tcp", "ip": "192.168.1.1"}]})).unwrap();
+    let c =
+        check(json!({"transport": "udp", "servers": [{"transport": "tcp", "ip": "192.168.1.1"}]})).unwrap();
     assert_eq!(c.servers[0].dns.transport, UpstreamProtocol::Tcp);
 }

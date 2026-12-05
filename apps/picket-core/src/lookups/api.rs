@@ -771,13 +771,20 @@ async fn resolved(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<crate::config::live::View>> {
-    let m = s.config.model_of(crate::config::EntityKind::LookupProvider).await?;
+    let m = s
+        .config
+        .model_of(crate::config::EntityKind::LookupProvider)
+        .await?;
     let p = m
         .lookup_providers
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such lookup provider"))?;
     let stored = crate::config::live::stored_of(p);
-    Ok(Json(crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored)))
+    Ok(Json(crate::config::live::view(
+        &m.modules,
+        &crate::config::live::managed_of(p),
+        &stored,
+    )))
 }
 
 /// `POST lookup-modules/{module}/resolve` (#12, A-11): a draft provider's view, for a form that
@@ -789,14 +796,20 @@ async fn resolve_draft(
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<crate::config::live::View>> {
     if !body.is_object() || body.to_string().len() > 256 * 1024 {
-        return Err(ApiError::unprocessable("a lookup provider draft is a JSON object of at most 256 KiB"));
+        return Err(ApiError::unprocessable(
+            "a lookup provider draft is a JSON object of at most 256 KiB",
+        ));
     }
     if !s.config.modules.lookups.contains(&module) {
         return Err(ApiError::not_found("no such lookup module"));
     }
     let (mut managed, stored) = crate::config::live::split(&body);
     managed.insert("module".into(), Value::String(module));
-    Ok(Json(crate::config::live::view(&s.config.modules, &managed, &stored)))
+    Ok(Json(crate::config::live::view(
+        &s.config.modules,
+        &managed,
+        &stored,
+    )))
 }
 
 /// `LookupProviderDraft`: what [`resolve_draft`] reads.

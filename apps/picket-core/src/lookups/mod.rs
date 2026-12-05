@@ -348,7 +348,8 @@ impl Lookups {
                     module: p.module.clone(),
                     // As it runs: a shared upstream group as its members (#11), so an edit to the
                     // group or one of its upstreams is a new config here too.
-                    config: crate::config::shared::runtime_lookup_config(&model, p).unwrap_or_else(|_| p.config.clone()),
+                    config: crate::config::shared::runtime_lookup_config(&model, p)
+                        .unwrap_or_else(|_| p.config.clone()),
                     generation: p.cache_generation.clone(),
                     settings: p.settings.clone(),
                 };

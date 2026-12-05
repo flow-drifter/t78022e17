@@ -73,11 +73,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
+use picket_api::edge_config::UpstreamProtocol;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use picket_api::edge_config::UpstreamProtocol;
 use serde_json::{Map, Value, json};
 
 use super::model::{
@@ -1268,13 +1268,24 @@ impl From<Refused> for CoreError {
 /// the document already uses. Returns what was converted, for the restore's notes.
 pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
     let mut notes = Vec::new();
-    let take = |cfg: &mut Configuration, base: &str, name: &str, ep: &Map<String, Value>, operator: Option<String>| -> Option<String> {
+    let take = |cfg: &mut Configuration,
+                base: &str,
+                name: &str,
+                ep: &Map<String, Value>,
+                operator: Option<String>|
+     -> Option<String> {
         let protocol: UpstreamProtocol = serde_json::from_value(ep.get("protocol")?.clone()).ok()?;
         let ip = serde_json::from_value(ep.get("ip")?.clone()).ok()?;
         let tls_host = ep.get("tls_host")?.as_str()?.to_string();
         let unique = |used: &dyn Fn(&str) -> bool| {
             (0..1000)
-                .map(|n| if n == 0 { base.to_string() } else { format!("{base}-{n}") })
+                .map(|n| {
+                    if n == 0 {
+                        base.to_string()
+                    } else {
+                        format!("{base}-{n}")
+                    }
+                })
                 .find(|id| !used(id))
         };
         let up_id = unique(&|id| cfg.upstreams.iter().any(|u| u.id == id))?;
@@ -1289,10 +1300,14 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
             name: name.to_string(),
             protocol,
             ip,
-            port: ep.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or(match protocol {
-                UpstreamProtocol::Doh => 443,
-                _ => 853,
-            }),
+            port: ep
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(match protocol {
+                    UpstreamProtocol::Doh => 443,
+                    _ => 853,
+                }),
             tls_host: Some(tls_host),
             path: ep.get("path").and_then(Value::as_str).map(str::to_string),
             trust_store: ep.get("trust_store").and_then(Value::as_str).map(str::to_string),
@@ -1312,7 +1327,8 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
         && !ep.contains_key("group")
         && let Some(g) = take(cfg, "core-resolver", "Core resolver", &ep, None)
     {
-        cfg.settings.insert("resolver".into(), serde_json::json!({"group": g}));
+        cfg.settings
+            .insert("resolver".into(), serde_json::json!({"group": g}));
         notes.push(format!("core's inline resolver became upstream group {g:?}"));
     }
     // An inline resolver that can't be converted stays as it is, so the settings check refuses
@@ -1324,7 +1340,9 @@ pub fn upgrade_inline_endpoints(cfg: &mut Configuration) -> Vec<String> {
         if let Some(g) = take(cfg, "crosscheck", "Cross-check", &ep, operator) {
             cc.remove("resolver");
             cc.insert("group".into(), Value::String(g.clone()));
-            notes.push(format!("the cross-check's inline resolver became upstream group {g:?}"));
+            notes.push(format!(
+                "the cross-check's inline resolver became upstream group {g:?}"
+            ));
             cfg.settings.insert("crosscheck".into(), Value::Object(cc));
         }
     }
@@ -3106,9 +3124,15 @@ mod tests {
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert_eq!(cfg.settings["resolver"], json!({"group": "core-resolver"}));
         let up = cfg.upstreams.iter().find(|u| u.id == "core-resolver-1").unwrap();
-        assert_eq!((up.port, up.trust_store.as_deref(), up.operator.as_deref()), (443, Some("PEM"), Some("quad9.net")));
+        assert_eq!(
+            (up.port, up.trust_store.as_deref(), up.operator.as_deref()),
+            (443, Some("PEM"), Some("quad9.net"))
+        );
         assert_eq!(cfg.upstream_groups[0].upstreams, ["core-resolver-1"]);
-        assert_eq!(cfg.settings["crosscheck"], json!({"enabled": true, "group": "crosscheck", "max_per_minute": 30}));
+        assert_eq!(
+            cfg.settings["crosscheck"],
+            json!({"enabled": true, "group": "crosscheck", "max_per_minute": 30})
+        );
         let cc = cfg.upstreams.iter().find(|u| u.id == "crosscheck").unwrap();
         assert_eq!((cc.port, cc.operator.as_deref()), (853, Some("quad9")));
         // The new forms are left as they are.

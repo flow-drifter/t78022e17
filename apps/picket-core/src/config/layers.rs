@@ -127,7 +127,11 @@ fn leaves(v: &Value, prefix: &str, out: &mut Vec<String>) {
         Value::Object(o) if !o.is_empty() => {
             for (k, x) in o {
                 let k = segment(k);
-                let p = if prefix.is_empty() { k } else { format!("{prefix}.{k}") };
+                let p = if prefix.is_empty() {
+                    k
+                } else {
+                    format!("{prefix}.{k}")
+                };
                 leaves(x, &p, out);
             }
         }
@@ -167,7 +171,11 @@ pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value)
                     (1..segments.len())
                         .rev()
                         .map(|n| segments[..n].join("."))
-                        .find_map(|q| at(&inherited, &q).filter(|v| !v.is_object()).map(|v| (v.clone(), q)))
+                        .find_map(|q| {
+                            at(&inherited, &q)
+                                .filter(|v| !v.is_object())
+                                .map(|v| (v.clone(), q))
+                        })
                         .map_or((None, None), |(v, q)| (Some(v), Some(q)))
                 }
             };
@@ -175,10 +183,14 @@ pub fn resolve(defaults: &Value, preset: Option<(&str, &Value)>, stored: &Value)
                 let from_preset = preset.is_some() && covers(preset_layer, &p);
                 Provenance {
                     source: Source::Override,
-                    preset: from_preset.then(|| preset.map(|(id, _)| id.to_string())).flatten(),
-                    inherited_from: inherited_value
-                        .is_some()
-                        .then_some(if from_preset { Source::Preset } else { Source::Default }),
+                    preset: from_preset
+                        .then(|| preset.map(|(id, _)| id.to_string()))
+                        .flatten(),
+                    inherited_from: inherited_value.is_some().then_some(if from_preset {
+                        Source::Preset
+                    } else {
+                        Source::Default
+                    }),
                     inherited: inherited_value,
                     inherited_path,
                 }
@@ -246,8 +258,14 @@ mod tests {
         let preset = json!({"config": {"servers": [1, 2], "rules": ["a"], "self_test": {"name": "x", "cron": "0 * * * *"}}});
         let stored = json!({"cache": {"clean_ttl_s": 60}, "config": {"self_test": {"name": "y"}}});
         let r = resolve(&defaults, Some(("quad9", &preset)), &stored);
-        assert_eq!(r.effective["cache"], json!({"block_ttl_s": 86400, "clean_ttl_s": 60}));
-        assert_eq!(r.effective["config"]["self_test"], json!({"name": "y", "cron": "0 * * * *"}));
+        assert_eq!(
+            r.effective["cache"],
+            json!({"block_ttl_s": 86400, "clean_ttl_s": 60})
+        );
+        assert_eq!(
+            r.effective["config"]["self_test"],
+            json!({"name": "y", "cron": "0 * * * *"})
+        );
         let p = |k: &str| r.provenance[k].clone();
         assert_eq!(p("cache.block_ttl_s").source, Source::Default);
         assert_eq!(p("cache.clean_ttl_s").source, Source::Override);
@@ -265,7 +283,8 @@ mod tests {
 
     #[test]
     fn leaves_replace_whole_and_meaningful_values_stay_overrides() {
-        let defaults = json!({"recheck": {"max_per_day": 100, "after": ["24h", "48h"]}, "retries": true, "n": 5});
+        let defaults =
+            json!({"recheck": {"max_per_day": 100, "after": ["24h", "48h"]}, "retries": true, "n": 5});
         let preset = json!({"config": {"servers": [{"ip": "9.9.9.9"}], "transport": "dot"}});
         let stored = json!({
             "recheck": {"max_per_day": null, "after": []},
@@ -274,29 +293,69 @@ mod tests {
             "config": {"servers": {"group": "mine"}}
         });
         let r = resolve(&defaults, Some(("quad9", &preset)), &stored);
-        assert_eq!(r.effective["recheck"]["max_per_day"], Value::Null, "null is a value");
-        assert_eq!(r.effective["recheck"]["after"], json!([]), "an empty list replaces");
+        assert_eq!(
+            r.effective["recheck"]["max_per_day"],
+            Value::Null,
+            "null is a value"
+        );
+        assert_eq!(
+            r.effective["recheck"]["after"],
+            json!([]),
+            "an empty list replaces"
+        );
         assert_eq!(r.effective["retries"], false);
-        assert_eq!(r.effective["config"]["servers"], json!({"group": "mine"}), "a group replaces the list whole");
+        assert_eq!(
+            r.effective["config"]["servers"],
+            json!({"group": "mine"}),
+            "a group replaces the list whole"
+        );
         assert_eq!(r.effective["config"]["transport"], "dot");
-        assert_eq!(r.provenance["n"].source, Source::Override, "equal to the default, still set here");
+        assert_eq!(
+            r.provenance["n"].source,
+            Source::Override,
+            "equal to the default, still set here"
+        );
         assert_eq!(r.provenance["config.servers.group"].source, Source::Override);
-        assert_eq!(r.provenance["config.servers.group"].inherited, Some(json!([{"ip": "9.9.9.9"}])));
-        assert_eq!(r.provenance["config.servers.group"].inherited_path.as_deref(), Some("config.servers"));
-        assert_eq!(r.provenance["config.servers.group"].inherited_from, Some(Source::Preset));
+        assert_eq!(
+            r.provenance["config.servers.group"].inherited,
+            Some(json!([{"ip": "9.9.9.9"}]))
+        );
+        assert_eq!(
+            r.provenance["config.servers.group"].inherited_path.as_deref(),
+            Some("config.servers")
+        );
+        assert_eq!(
+            r.provenance["config.servers.group"].inherited_from,
+            Some(Source::Preset)
+        );
         assert_eq!(r.provenance["recheck.max_per_day"].inherited, Some(json!(100)));
         // A list over a group replaces it the other way too.
-        let r = resolve(&json!({}), Some(("p", &json!({"servers": {"group": "g"}}))), &json!({"servers": [1]}));
+        let r = resolve(
+            &json!({}),
+            Some(("p", &json!({"servers": {"group": "g"}}))),
+            &json!({"servers": [1]}),
+        );
         assert_eq!(r.effective["servers"], json!([1]));
     }
 
     #[test]
     fn a_changed_default_or_preset_reaches_inherited_fields_only() {
         let stored = json!({"cache": {"clean_ttl_s": 60}});
-        let v1 = resolve(&json!({"cache": {"block_ttl_s": 1, "clean_ttl_s": 2}}), Some(("p", &json!({"x": 1}))), &stored);
-        let v2 = resolve(&json!({"cache": {"block_ttl_s": 10, "clean_ttl_s": 20}}), Some(("p", &json!({"x": 2}))), &stored);
+        let v1 = resolve(
+            &json!({"cache": {"block_ttl_s": 1, "clean_ttl_s": 2}}),
+            Some(("p", &json!({"x": 1}))),
+            &stored,
+        );
+        let v2 = resolve(
+            &json!({"cache": {"block_ttl_s": 10, "clean_ttl_s": 20}}),
+            Some(("p", &json!({"x": 2}))),
+            &stored,
+        );
         assert_eq!(v1.effective["cache"]["block_ttl_s"], 1);
-        assert_eq!(v2.effective["cache"]["block_ttl_s"], 10, "the new release's default");
+        assert_eq!(
+            v2.effective["cache"]["block_ttl_s"], 10,
+            "the new release's default"
+        );
         assert_eq!(v2.effective["x"], 2, "the new release's preset");
         assert_eq!(v2.effective["cache"]["clean_ttl_s"], 60, "the override stays");
     }
@@ -305,9 +364,15 @@ mod tests {
     fn keys_with_dots_are_one_segment() {
         let stored = json!({"config": {"headers": {"X.Api.Key": "${secret:k}", "a~b": "1"}}});
         let r = resolve(&json!({"config": {}}), None, &stored);
-        assert_eq!(r.provenance["config.headers.X~1Api~1Key"].source, Source::Override);
+        assert_eq!(
+            r.provenance["config.headers.X~1Api~1Key"].source,
+            Source::Override
+        );
         assert_eq!(r.provenance["config.headers.a~0b"].source, Source::Override);
-        assert_eq!(at(&r.effective, "config.headers.X~1Api~1Key"), Some(&json!("${secret:k}")));
+        assert_eq!(
+            at(&r.effective, "config.headers.X~1Api~1Key"),
+            Some(&json!("${secret:k}"))
+        );
     }
 
     #[test]

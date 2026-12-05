@@ -687,7 +687,8 @@ pub mod resolver {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let mut b = TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default()).with_tls_config(tls);
+        let mut b =
+            TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default()).with_tls_config(tls);
         // One attempt within the member's own budget: the next member is the retry.
         b.options_mut().timeout = MEMBER_TIMEOUT;
         b.options_mut().attempts = 1;
@@ -727,12 +728,21 @@ pub mod resolver {
 
         /// Member indexes in the order to ask them (module docs).
         fn order(&self, now: Instant) -> Vec<usize> {
-            order(&self.health.lock().unwrap_or_else(|p| p.into_inner()), self.order, now)
+            order(
+                &self.health.lock().unwrap_or_else(|p| p.into_inner()),
+                self.order,
+                now,
+            )
         }
     }
 
     fn order(health: &[Health], order: MemberOrder, now: Instant) -> Vec<usize> {
-        let skipped = |i: usize| health.get(i).and_then(|h| h.failed_until).is_some_and(|t| now < t);
+        let skipped = |i: usize| {
+            health
+                .get(i)
+                .and_then(|h| h.failed_until)
+                .is_some_and(|t| now < t)
+        };
         let mut ok: Vec<usize> = (0..health.len()).filter(|&i| !skipped(i)).collect();
         if order == MemberOrder::Fastest {
             // Stable: ties (members not measured yet) keep the group's order.
@@ -801,7 +811,8 @@ pub mod resolver {
                     match asked {
                         Ok(ips) => {
                             record(&health, i, Ok(started.elapsed()), Instant::now());
-                            let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(ip, port)).collect();
+                            let addrs: Vec<SocketAddr> =
+                                ips.iter().map(|ip| SocketAddr::new(ip, port)).collect();
                             let it: reqwest::dns::Addrs = Box::new(addrs.into_iter());
                             return Ok(it);
                         }
@@ -815,7 +826,9 @@ pub mod resolver {
                             record(&health, i, Err(()), Instant::now());
                             last = match e {
                                 Some(e) => format!("{label}: {e}"),
-                                None => format!("{label}: no answer within {} ms", MEMBER_TIMEOUT.as_millis()),
+                                None => {
+                                    format!("{label}: no answer within {} ms", MEMBER_TIMEOUT.as_millis())
+                                }
                             };
                         }
                     }
@@ -837,16 +850,32 @@ pub mod resolver {
             let ms = Duration::from_millis;
             let mut h = vec![Health::default(); 3];
             assert_eq!(order(&h, MemberOrder::Failover, now), [0, 1, 2]);
-            assert_eq!(order(&h, MemberOrder::Fastest, now), [0, 1, 2], "unmeasured keep the group's order");
+            assert_eq!(
+                order(&h, MemberOrder::Fastest, now),
+                [0, 1, 2],
+                "unmeasured keep the group's order"
+            );
             h[0].srtt = Some(ms(40));
             h[1].srtt = Some(ms(10));
-            assert_eq!(order(&h, MemberOrder::Fastest, now), [2, 1, 0], "unmeasured first, then fastest");
+            assert_eq!(
+                order(&h, MemberOrder::Fastest, now),
+                [2, 1, 0],
+                "unmeasured first, then fastest"
+            );
             assert_eq!(order(&h, MemberOrder::Failover, now), [0, 1, 2]);
             h[2].srtt = Some(ms(20));
             h[1].failed_until = Some(now + ms(1));
-            assert_eq!(order(&h, MemberOrder::Fastest, now), [2, 0, 1], "a failed member goes last");
+            assert_eq!(
+                order(&h, MemberOrder::Fastest, now),
+                [2, 0, 1],
+                "a failed member goes last"
+            );
             assert_eq!(order(&h, MemberOrder::Failover, now), [0, 2, 1]);
-            assert_eq!(order(&h, MemberOrder::Failover, now + ms(2)), [0, 1, 2], "skipped only for a while");
+            assert_eq!(
+                order(&h, MemberOrder::Failover, now + ms(2)),
+                [0, 1, 2],
+                "skipped only for a while"
+            );
         }
 
         #[test]
@@ -895,15 +924,32 @@ pub mod resolver {
             let out = r.resolve("lists.example".parse().unwrap()).await;
             assert!(out.is_err());
             let took = started.elapsed();
-            assert!(took >= MEMBER_TIMEOUT && took < MEMBER_TIMEOUT * 2 + Duration::from_secs(2), "{took:?}");
-            assert!(r.health.lock().unwrap().iter().all(|h| h.failed_until.is_some()), "both asked, both failed");
+            assert!(
+                took >= MEMBER_TIMEOUT && took < MEMBER_TIMEOUT * 2 + Duration::from_secs(2),
+                "{took:?}"
+            );
+            assert!(
+                r.health.lock().unwrap().iter().all(|h| h.failed_until.is_some()),
+                "both asked, both failed"
+            );
             // A lookup dropped while the first member is asked counts against that member.
             let r = CoreResolver::new(&g).unwrap();
             let fut = r.resolve("lists.example".parse().unwrap());
-            assert!(tokio::time::timeout(Duration::from_millis(200), fut).await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), fut)
+                    .await
+                    .is_err()
+            );
             let h = r.health.lock().unwrap().clone();
-            assert!(h[0].failed_until.is_some() && h[1].failed_until.is_none(), "{h:?}");
-            assert_eq!(r.order(Instant::now()), [1, 0], "the next lookup starts with the other");
+            assert!(
+                h[0].failed_until.is_some() && h[1].failed_until.is_none(),
+                "{h:?}"
+            );
+            assert_eq!(
+                r.order(Instant::now()),
+                [1, 0],
+                "the next lookup starts with the other"
+            );
         }
 
         #[test]

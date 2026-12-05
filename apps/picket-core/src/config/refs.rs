@@ -92,7 +92,14 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         );
     }
     if let Some(g) = s.resolver.group() {
-        push(K::Settings, "settings", "resolver", "core_resolver", K::UpstreamGroup, g);
+        push(
+            K::Settings,
+            "settings",
+            "resolver",
+            "core_resolver",
+            K::UpstreamGroup,
+            g,
+        );
     }
     if let Some(g) = &s.crosscheck.group {
         push(

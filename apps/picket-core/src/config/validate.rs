@@ -692,8 +692,16 @@ fn crosscheck_independence(m: &Model, o: &mut Out, group: &str) {
                     format!("cross-check upstream {:?} is run by {c_op:?}, who also runs forwarding upstream {:?} (group {via}); pick one run by another operator", c.id, f.id));
             }
             if crate::net::canonical_ip(f.ip) == crate::net::canonical_ip(c.ip) {
-                o.err("settings", "crosscheck", Some("group"), "crosscheck_ip",
-                    format!("cross-check upstream {:?} has the IP {} of forwarding upstream {:?} (group {via})", c.id, c.ip, f.id));
+                o.err(
+                    "settings",
+                    "crosscheck",
+                    Some("group"),
+                    "crosscheck_ip",
+                    format!(
+                        "cross-check upstream {:?} has the IP {} of forwarding upstream {:?} (group {via})",
+                        c.id, c.ip, f.id
+                    ),
+                );
             }
             if let (Some(h), Some(cd)) = (&f.tls_host, &c_domain)
                 && registrable_domain(h).as_ref() == Some(cd)

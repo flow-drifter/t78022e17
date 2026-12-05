@@ -443,7 +443,8 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     // never resolves a reference, and restarts without core. Validation refuses
                     // a group that can't be resolved, so the fallback only keeps an invalid
                     // stored config from stopping the render.
-                    config: crate::config::shared::runtime_lookup_config(model, lp).unwrap_or_else(|_| lp.config.clone()),
+                    config: crate::config::shared::runtime_lookup_config(model, lp)
+                        .unwrap_or_else(|_| lp.config.clone()),
                     cache_generation: lp.cache_generation.clone(),
                     settings: lp.settings.clone(),
                 },
@@ -1076,7 +1077,12 @@ mod tests {
         let r = render(&m, "e-01", &s).unwrap();
         let cfg = &r.config.lookup_providers["am-rt"].config;
         assert_eq!(cfg["group"], serde_json::json!(group), "{cfg}");
-        let ids: Vec<&str> = cfg["servers"].as_array().unwrap().iter().map(|x| x["upstream"].as_str().unwrap()).collect();
+        let ids: Vec<&str> = cfg["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["upstream"].as_str().unwrap())
+            .collect();
         assert_eq!(ids, members.iter().map(String::as_str).collect::<Vec<_>>());
         let first = &m.upstreams[&members[0]];
         assert_eq!(cfg["servers"][0]["ip"], serde_json::json!(first.ip));
@@ -1084,7 +1090,10 @@ mod tests {
         let id = members[0].clone();
         m.upstreams.get_mut(&id).unwrap().ip = "192.0.2.99".parse().unwrap();
         let r = render(&m, "e-01", &s).unwrap();
-        assert_eq!(r.config.lookup_providers["am-rt"].config["servers"][0]["ip"], "192.0.2.99");
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].config["servers"][0]["ip"],
+            "192.0.2.99"
+        );
         assert_ne!(r.config_id, before, "a group edit is a new config for the edge");
     }
 

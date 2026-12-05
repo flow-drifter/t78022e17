@@ -64,8 +64,8 @@ use super::queue::{Context as DnssecContext, Item as DnssecItem, RecRef};
 use super::validator::Limiter;
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::Model;
-use crate::logs::record::Rec;
 use crate::config::shared::{CrosscheckGroup, CrosscheckMember};
+use crate::logs::record::Rec;
 use crate::state::SharedState;
 
 /// The queue's cap (README §2 Bounded).
@@ -830,7 +830,11 @@ pub struct AskedBy {
 /// Applies checks' answers (one check's, as it ends); nothing when a restore committed since the
 /// turn began (core.md §2). Each answer names the member that gave it, from the snapshot its
 /// query used.
-async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>, generation: u64) -> anyhow::Result<()> {
+async fn apply(
+    state: &SharedState,
+    results: Vec<(Item, Asked, AskedBy)>,
+    generation: u64,
+) -> anyhow::Result<()> {
     let settings = state.settings();
     let block_page = settings.crosscheck.block_page_ips.clone();
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
@@ -1070,23 +1074,45 @@ mod tests {
         rt.record(&group.members[0], &Asked::Retry("timeout".into()));
         assert_eq!(pick(&rt).as_deref(), Some("b"), "a is passed over");
         rt.record(&group.members[1], &Asked::Retry("timeout".into()));
-        assert_eq!(pick(&rt).as_deref(), Some("a"), "every member failed: the group's order");
+        assert_eq!(
+            pick(&rt).as_deref(),
+            Some("a"),
+            "every member failed: the group's order"
+        );
         rt.record(&group.members[0], &Asked::NoAnswer("SERVFAIL".into(), None));
         assert_eq!(pick(&rt).as_deref(), Some("a"), "an answer clears it");
         tokio::time::advance(SKIP_FAILED + Duration::from_secs(1)).await;
         assert_eq!(pick(&rt).as_deref(), Some("a"));
-        assert!(rt.pick(&CrosscheckGroup { id: "empty".into(), members: vec![] }, 0, |_| true).is_none());
+        assert!(
+            rt.pick(
+                &CrosscheckGroup {
+                    id: "empty".into(),
+                    members: vec![]
+                },
+                0,
+                |_| true
+            )
+            .is_none()
+        );
         // An item's retries go to the other members in turn, the failed marker long gone.
         let rt = Runtime::default();
-        let by_attempt: Vec<String> = (0..3).map(|a| rt.pick(&group, a, |_| true).unwrap().upstream.clone()).collect();
+        let by_attempt: Vec<String> = (0..3)
+            .map(|a| rt.pick(&group, a, |_| true).unwrap().upstream.clone())
+            .collect();
         assert_eq!(by_attempt, ["a", "b", "a"]);
         // A member that isn't independent of the answering group is never picked.
         assert_eq!(rt.pick(&group, 0, |m| m.upstream != "a").unwrap().upstream, "b");
         assert!(rt.pick(&group, 0, |_| false).is_none());
         // A member that answers REFUSED is passed over too.
         let rt = Runtime::default();
-        let refused = ResolverAnswer { rcode: "REFUSED".into(), ..Default::default() };
-        rt.record(&group.members[0], &Asked::NoAnswer("REFUSED".into(), Some(refused)));
+        let refused = ResolverAnswer {
+            rcode: "REFUSED".into(),
+            ..Default::default()
+        };
+        rt.record(
+            &group.members[0],
+            &Asked::NoAnswer("REFUSED".into(), Some(refused)),
+        );
         assert_eq!(rt.pick(&group, 0, |_| true).unwrap().upstream, "b");
     }
 

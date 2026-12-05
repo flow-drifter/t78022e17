@@ -273,19 +273,21 @@ impl LookupModule for Module {
             Err(_) => serde_json::from_value::<RawConfig>(cfg.clone())
                 .ok()
                 .filter(|r| r.servers.group().is_some())
-                .and_then(|r| Config::try_from(RawConfig {
-                    servers: config::RawServers::List(vec![config::RawServer {
-                        transport: None,
-                        ip: std::net::IpAddr::from([192, 0, 2, 1]),
-                        port: None,
-                        tls_host: Some("group.invalid".into()),
-                        trust_store: None,
-                        path: None,
-                    }]),
-                    transport: picket_api::edge_config::UpstreamProtocol::Dot,
-                    ..r
+                .and_then(|r| {
+                    Config::try_from(RawConfig {
+                        servers: config::RawServers::List(vec![config::RawServer {
+                            transport: None,
+                            ip: std::net::IpAddr::from([192, 0, 2, 1]),
+                            port: None,
+                            tls_host: Some("group.invalid".into()),
+                            trust_store: None,
+                            path: None,
+                        }]),
+                        transport: picket_api::edge_config::UpstreamProtocol::Dot,
+                        ..r
+                    })
+                    .ok()
                 })
-                .ok())
                 .and_then(|c| c.self_test),
         }
     }

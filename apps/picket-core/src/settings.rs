@@ -1092,7 +1092,11 @@ mod tests {
         assert_eq!(s4.crosscheck.group.as_deref(), Some("quad9-10"));
         assert!(validate(&s4).is_empty());
         let (s5, _) = apply_patch(&s, &serde_json::json!({"crosscheck": {"enabled": true}}), false).unwrap();
-        assert!(validate(&s5).iter().any(|(k, m)| k == "crosscheck" && m.contains("upstream group")));
+        assert!(
+            validate(&s5)
+                .iter()
+                .any(|(k, m)| k == "crosscheck" && m.contains("upstream group"))
+        );
     }
 
     #[test]
