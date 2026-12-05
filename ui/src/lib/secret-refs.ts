@@ -15,6 +15,23 @@ export function secretNameOf(value: unknown): string | null {
   return m?.[1] ?? null;
 }
 
+/** Headers whose value is an authentication scheme then a credential (`Bearer …`, `Basic …`). */
+export const SCHEME_HEADERS = ["authorization", "proxy-authorization"] as const;
+
+/** A credential header's value: an optional scheme word (`Bearer`), then exactly one reference; null for anything else. */
+export function schemedSecretOf(value: unknown): { scheme: string; name: string } | null {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  const space = text.indexOf(" ");
+  const scheme = space < 0 ? "" : text.slice(0, space);
+  const name = secretNameOf(space < 0 ? text : text.slice(space + 1));
+  if (name === null || (scheme !== "" && !/^[A-Za-z][A-Za-z0-9._-]{0,31}$/.test(scheme))) return null;
+  return { scheme, name };
+}
+
+/** What a credential header stores: its scheme word, if any, then the reference. */
+export const schemedReference = (scheme: string, name: string) => (scheme.trim() ? `${scheme.trim()} ${secretReference(name)}` : secretReference(name));
+
 /** The secret names a value refers to, anywhere inside it (config/model.rs `collect_secret_refs`). */
 export function secretRefs(value: unknown, out = new Set<string>()): Set<string> {
   if (typeof value === "string") {

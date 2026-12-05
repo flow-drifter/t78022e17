@@ -18,7 +18,7 @@ import { SecretControlContext, type SecretControlProps } from "@/components/sche
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { SECRET_NAME, secretNameOf, secretReference, secretUsers } from "@/lib/secret-refs";
+import { SECRET_NAME, schemedReference, schemedSecretOf, secretNameOf, secretReference, secretUsers } from "@/lib/secret-refs";
 import { cn } from "@/lib/utils";
 
 /** How many places use each secret, read as the Secrets page reads it; null until the providers and proxies are read. */
@@ -229,16 +229,35 @@ export interface SecretFieldProps {
   disabled?: boolean;
   /** Why the field takes a secret, under it. */
   note?: React.ReactNode;
+  /** A credential header: a scheme word (`Bearer`, `Basic`) may come before the secret. */
+  scheme?: boolean;
 }
 
 /** A field that always takes a stored secret: the chosen one with Change (and Remove when it may be empty), or "Choose a secret…". */
-export function SecretField({ control, label, value, onChange, optional, disabled, note }: SecretFieldProps) {
+export function SecretField({ control, label, value, onChange, optional, disabled, note, scheme }: SecretFieldProps) {
   const [open, setOpen] = React.useState(false);
-  const name = secretNameOf(value);
+  const schemed = scheme ? schemedSecretOf(value) : null;
+  const name = schemed?.name ?? secretNameOf(value);
+  const [word, setWord] = React.useState(schemed?.scheme ?? "");
+  const store = (w: string, n: string | null) => onChange(n === null ? null : schemedReference(scheme ? w : "", n));
   // Text a setting holds that is not one reference (written before this field, or by hand in an import).
   const other = name === null && typeof value === "string" && value.trim() !== "";
   return (
     <div className="space-y-1" data-slot="secret-field">
+      {scheme && (
+        <Input
+          aria-label={`${label} scheme`}
+          className="w-full sm:w-40"
+          placeholder="Scheme, e.g. Bearer"
+          value={word}
+          disabled={disabled}
+          maxLength={32}
+          onChange={(e) => {
+            setWord(e.target.value);
+            if (name) store(e.target.value, name);
+          }}
+        />
+      )}
       {name ? (
         <ChosenSecret id={control.id} name={name} label={label} disabled={disabled} control={control} onChange={() => setOpen(true)}>
           {optional && (
@@ -262,7 +281,7 @@ export function SecretField({ control, label, value, onChange, optional, disable
           optional={optional}
           onClose={() => setOpen(false)}
           onChoose={(n) => {
-            onChange(n === null ? null : secretReference(n));
+            store(word, n);
             setOpen(false);
           }}
         />
@@ -324,7 +343,7 @@ function schemaSecretControl(p: SecretControlProps) {
   if (p.describedBy) control["aria-describedby"] = p.describedBy;
   if (p.invalid) control["aria-invalid"] = true;
   const common = { control, label: p.label, value: p.value, onChange: p.onChange, optional: p.optional, disabled: p.disabled, note: p.note };
-  return p.kind === "secret" ? <SecretField {...common} /> : <TextOrSecretField {...common} placeholder={p.placeholder} maxLength={p.maxLength} />;
+  return p.kind === "secret" ? <SecretField {...common} scheme={p.scheme} /> : <TextOrSecretField {...common} placeholder={p.placeholder} maxLength={p.maxLength} />;
 }
 
 /** Shows the secret fields in the schema forms inside (a form without it shows plain text boxes). */

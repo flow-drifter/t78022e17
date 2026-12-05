@@ -15,7 +15,7 @@ import { RichText } from "@/components/common/text";
 import { TagInput } from "@/components/common/tag-input";
 import { useDraft } from "@/components/common/drafts";
 import { humanize } from "@/lib/format";
-import { CREDENTIAL_HEADERS, fieldSecretKind, headerSecretKind, withoutSecretSyntax, type SecretKind } from "@/lib/secret-refs";
+import { CREDENTIAL_HEADERS, SCHEME_HEADERS, fieldSecretKind, headerSecretKind, withoutSecretSyntax, type SecretKind } from "@/lib/secret-refs";
 import { displayValue } from "@/lib/text";
 import { deepEqual } from "@/lib/merge";
 import { cn } from "@/lib/utils";
@@ -84,6 +84,8 @@ export interface SecretControlProps {
   describedBy?: string;
   placeholder?: string;
   maxLength?: number;
+  /** A credential header: a scheme word (`Bearer`) may come before the secret. */
+  scheme?: boolean;
   /** Why the field takes only a secret, under it. */
   note?: string;
 }
@@ -624,6 +626,7 @@ function StringControl({ c, id, name, label, path, value, onChange, required, di
       placeholder,
       maxLength: s.maxLength,
       note: headerNote(mapValue, kind),
+      scheme: kind === "secret" && !!mapValue && (SCHEME_HEADERS as readonly string[]).includes(mapValue.key.trim().toLowerCase()),
     });
   }
   if (isMultiline(name, s)) {
