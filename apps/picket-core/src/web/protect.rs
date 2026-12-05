@@ -138,6 +138,9 @@ pub fn host_allowed(state: &SharedState, req: &Request) -> bool {
     }
 }
 
+/// The header a page sends its dataset id in (`GET identity`'s `dataset`) with each change.
+pub const DATASET_HEADER: &str = "x-picket-dataset";
+
 /// Whether a request must carry `X-Picket-UI: 1` (step 4 of [`guard`]; the OpenAPI document's
 /// `ui` security scheme marks the same operations).
 pub(crate) fn is_mutating(m: &Method) -> bool {
@@ -201,6 +204,18 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
             if !origin_allowed(Some(origin.to_str().unwrap_or("")), host.as_deref(), tls) {
                 return ApiError::forbidden("the request's Origin isn't this page's").into_response();
             }
+        }
+        // A page that read another dataset (decision record 0240): an instance recovery replaced
+        // what its change was made from.
+        if let Some(d) = req.headers().get(DATASET_HEADER)
+            && d.as_bytes() != state.recovery.dataset.as_bytes()
+        {
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                "dataset_replaced",
+                "an instance recovery replaced the data this page read; reload it and make the change again",
+            )
+            .into_response();
         }
     }
 

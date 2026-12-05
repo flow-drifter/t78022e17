@@ -43,6 +43,7 @@ test_modules!(
     feed_stale,
     feed_transfer,
     feeds,
+    instance_recovery,
     lanca_rotation,
     lists,
     live_defaults,

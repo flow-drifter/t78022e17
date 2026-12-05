@@ -72,9 +72,12 @@ pub struct Schema {
 /// It also stores named trust stores (`trust_stores`), which upstreams, feed providers and lookup
 /// providers reference by id (`trust_store_id`) instead of holding PEM text (#11), and the
 /// admin's networks (`networks`), which profiles, edges and settings refer to.
+/// Version 26: instance backups and restart-based recovery replace the live config restore
+/// (decision record 0240), so `dataset` names the dataset the file holds, and `restore_holds`,
+/// `restore_pending` and `restore_applied` are gone.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 25,
+    version: 26,
     sql: CORE_SQL,
 };
 
@@ -1663,6 +1666,15 @@ CREATE TABLE verdict_set_blobs (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX verdict_set_blobs_blob ON verdict_set_blobs(blake3);
 
+-- The dataset this file holds (decision record 0240): one row, made at the first start and
+-- replaced by each instance recovery, so a UI tab that read another dataset can tell (GET
+-- identity) and its changes are refused (409 dataset_replaced).
+CREATE TABLE dataset (
+    id TEXT NOT NULL,
+    since TEXT NOT NULL,
+    source TEXT NOT NULL
+) STRICT;
+
 -- The config restore (core.md §2): the bundle heads each edge ran when it happened, which core
 -- keeps naming (and keeps the files of) until the bundle's enabled downloaded member feeds have
 -- applied runs or failed their first checks; and a marker that the log partitions and metrics.db
@@ -1840,6 +1852,7 @@ mod tests {
         "config_changes",
         "crosscheck_queue",
         "crosscheck_seen",
+        "dataset",
         "dnssec_admitted",
         "dnssec_queue",
         "dnssec_results",

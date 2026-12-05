@@ -166,6 +166,22 @@ pub async fn open_headless_locked(
     dir_lock: instance::DataDirLock,
 ) -> Result<Headless, ExitError> {
     instance::verify_held_lock(&dir_lock, data_dir)?;
+    instance::require_marker(data_dir)?;
+    // An instance recovery installs, finishes or rolls back before anything opens a database
+    // (decision record 0240).
+    let at = crate::recovery::at_start(data_dir)?;
+    open_after_recovery(data_dir, shutdown, opts, dir_lock, at.clone())
+        .await
+        .map_err(|e| crate::recovery::start_failed(data_dir, &at, e))
+}
+
+async fn open_after_recovery(
+    data_dir: &Path,
+    shutdown: CancellationToken,
+    opts: StartOptions,
+    dir_lock: instance::DataDirLock,
+    at: crate::recovery::AtStart,
+) -> Result<Headless, ExitError> {
     let marker = instance::require_marker(data_dir)?;
     instance::clean_at_start(data_dir)
         .map_err(|e| failed(format!("cannot clean {}: {e:#}", data_dir.display())))?;
@@ -220,6 +236,10 @@ pub async fn open_headless_locked(
         .read(crate::settings::load)
         .await
         .map_err(|e| failed(format!("cannot read settings: {e:#}")))?;
+    let dataset = db
+        .write(|c| crate::recovery::dataset(c))
+        .await
+        .map_err(|e| failed(format!("cannot read the dataset id: {e:#}")))?;
     if lanca.zones()
         != crate::lanca::normalize_zones(&settings.lanca.zones)
             .unwrap_or_default()
@@ -313,6 +333,7 @@ pub async fn open_headless_locked(
                 opts.browser_extension_dir.clone(),
             )),
             restore: Arc::default(),
+            recovery: Arc::new(crate::recovery::Runtime::new(dataset, at)),
             shutdown,
             metrics_db,
             db,
@@ -329,6 +350,30 @@ pub async fn start_with(
 ) -> Result<(SharedState, RunInfo), ExitError> {
     // Until the heavy lane's worker starts, a failed start closes the lane as it drops.
     let headless = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
+    let state = headless.state().clone();
+    let started = start_opened(headless, data_dir, shutdown, opts)
+        .await
+        .map_err(|e| crate::recovery::start_failed(data_dir, &state.recovery.at_start, e))?;
+    // The recovered instance started: the install is confirmed (decision record 0240).
+    let dir = data_dir.to_path_buf();
+    let at = state.recovery.at_start.clone();
+    tokio::task::spawn_blocking(move || crate::recovery::confirm_start(&dir, &at))
+        .await
+        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
+        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
+    if let Some(id) = state.recovery.at_start.validate.clone() {
+        tracing::info!(operation = %id, "validating the backup a stop interrupted");
+        crate::recovery::api::spawn_validation(state.clone(), id);
+    }
+    Ok((state, started))
+}
+
+async fn start_opened(
+    headless: Headless,
+    data_dir: &Path,
+    shutdown: CancellationToken,
+    opts: StartOptions,
+) -> Result<RunInfo, ExitError> {
     let state = headless.state().clone();
 
     // `job` UI events from the first job on, and the coalesced ones (api.md §7).
@@ -433,7 +478,7 @@ pub async fn start_with(
         data_dir = %data_dir.display(),
         "picket-core started"
     );
-    Ok((state, info))
+    Ok(info)
 }
 
 /// Core's addresses change (DHCP, interfaces): re-read them every minute, and keep the managed
@@ -573,12 +618,35 @@ pub async fn run_with_modules(
         modules,
         ..StartOptions::default()
     };
-    let (_state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
-    wait_for_signal().await;
-    tracing::info!("stopping");
+    let (state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
+    let restart = tokio::select! {
+        () = wait_for_signal() => false,
+        () = state.recovery.restart.requested() => true,
+    };
+    tracing::info!(restart, "stopping");
     shutdown.cancel();
     tokio::time::sleep(Duration::from_millis(200)).await;
+    if restart {
+        // A planned restart (an instance recovery, decision record 0240): the process re-executes
+        // itself in place, so no thread, task or open file of this one outlives it and the
+        // supervisor never sees core stop. If that fails, exit 1: the unit's `Restart=on-failure`
+        // (and the container's restart policy) start it again.
+        return Err(reexec());
+    }
     Ok(())
+}
+
+/// Replaces this process with a new run of the same command line; returns only on failure.
+fn reexec() -> ExitError {
+    use std::os::unix::process::CommandExt;
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return failed(format!("cannot restart: current_exe: {e}")),
+    };
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    failed(format!("cannot restart in place ({err}); exiting so the supervisor starts core again"))
 }
 
 async fn wait_for_signal() {

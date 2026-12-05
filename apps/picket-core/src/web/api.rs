@@ -1186,6 +1186,17 @@ async fn put_settings(
     Ok(Json(settings_view(&s, new).await?))
 }
 
+/// A backup file's schema (`instance/backup`, `instance/recovery`).
+fn backup_file_schema(c: &mut super::openapi::Components) -> serde_json::Value {
+    c.define("BackupFile", |_| {
+        serde_json::json!({
+            "type": "string",
+            "format": "binary",
+            "description": "An instance backup: a tar archive compressed as one zstd frame (decision record 0240). Its first entry is manifest.json; core restores a backup made by a release with the same core.db schema version."
+        })
+    })
+}
+
 /// Core's identity and LAN CA (Settings → Identity).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct IdentityInfo {
@@ -1208,6 +1219,10 @@ pub struct IdentityInfo {
     /// When this core process started (A-51): no delay that core counts itself (an edge
     /// offline, a condition it watches) is counted from before it.
     pub started_at: String,
+    /// The dataset core serves: a new id after each instance recovery (decision record 0240).
+    /// A page that read another one discards what it read; its changes, sent with
+    /// `X-Picket-Dataset`, are refused (`409 dataset_replaced`).
+    pub dataset: String,
 }
 
 async fn identity(
@@ -1226,6 +1241,7 @@ async fn identity(
         lanca_download: "/lanca/ca.crt".into(),
         ui_embedded: super::assets::embedded(),
         plain_http: !tls,
+        dataset: s.recovery.dataset.clone(),
     })
 }
 
@@ -1626,6 +1642,40 @@ pub fn routes() -> Routes {
         .route(
             Op::get("/identity", "getIdentity", "Core's identity fingerprint and LAN CA", "system").ok::<IdentityInfo>(),
             identity,
+        )
+        .route(
+            Op::get(
+                "/instance/backup",
+                "downloadBackup",
+                "A backup of the instance (decision record 0240): a .tar.zst archive of a snapshot of core.db and the files it names, with core's identity, the LAN CA and secrets.key, streamed as it is written. It holds key material: keep it as private as the data directory. 409 while another backup is downloaded; 507 without room on the data disk for the snapshot; a download that takes no data for 60 s is ended and fails",
+                "settings",
+            )
+            .ok_raw(crate::recovery::api::MEDIA, backup_file_schema),
+            crate::recovery::api::get_backup,
+        )
+        .route(
+            Op::get(
+                "/instance/recovery",
+                "getRecovery",
+                "The instance recovery under way, if any, and the last ones (decision record 0240)",
+                "settings",
+            )
+            .ok::<crate::recovery::api::RecoveryView>(),
+            crate::recovery::api::get_recovery,
+        )
+        .route_with(
+            Op::post(
+                "/instance/recovery",
+                "startRecovery",
+                "Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls for 60 s; 415 for another media type; 507 without room on the data disk",
+                "settings",
+            )
+            .body_raw(crate::recovery::api::MEDIA, backup_file_schema)
+            .ok::<crate::recovery::Operation>()
+            .status("202"),
+            crate::recovery::api::post_recovery,
+            // The upload streams into recovery/uploads/ with its own bound.
+            |m| m.layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(
             Op::get("/settings", "getSettings", "All settings", "settings").ok::<SettingsView>(),

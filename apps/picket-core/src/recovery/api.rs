@@ -1,0 +1,412 @@
+//! The UI API of instance backup and recovery (decision record 0240): `GET instance/backup`,
+//! `POST instance/recovery`, `GET instance/recovery`; and the background validation.
+
+use std::sync::Arc;
+
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use super::{Operation, Phase, archive};
+use crate::error::CoreError;
+use crate::state::SharedState;
+use crate::web::error::ApiError;
+
+/// The media types a backup is sent and received as.
+pub const MEDIA: &[&str] = &["application/zstd", "application/octet-stream"];
+
+const BACKUP_BUSY: &str = "another backup is being downloaded; wait for it to finish";
+
+fn no_room(what: &str, margin: u64) -> ApiError {
+    ApiError::new(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "no_room",
+        format!(
+            "the data disk has too little free space for the {what} (at least {} MiB must stay free besides it)",
+            margin >> 20
+        ),
+    )
+}
+
+fn other(e: anyhow::Error) -> ApiError {
+    ApiError::from(CoreError::Other(e))
+}
+
+/// `GET instance/backup`: a backup of the instance, streamed as it is written (module docs of
+/// [`super::backup`]). `409` while another one is downloaded; `507` without room on the data
+/// disk for the snapshot's copy of `core.db` and the margin. A download that takes no chunk for
+/// [`super::STREAM_IDLE`] is ended, and the response then fails rather than ending short.
+pub async fn get_backup(
+    axum::extract::State(s): axum::extract::State<SharedState>,
+) -> Result<axum::response::Response, ApiError> {
+    let slot = s
+        .recovery
+        .begin_backup()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "busy", BACKUP_BUSY))?;
+    let db_bytes = std::fs::metadata(s.data_dir.join("core.db")).map_or(0, |m| m.len());
+    let margin = super::margin_for(db_bytes, s.recovery.margins());
+    if !super::has_room(&s.data_dir, db_bytes, margin) {
+        return Err(no_room("backup's snapshot", margin));
+    }
+    let origin = super::backup::Origin {
+        data_dir: s.data_dir.clone(),
+        store_root: s.entries.registry().root().to_path_buf(),
+        core: Some(s.clone()),
+    };
+    let snap = {
+        // A rotation commits its root and renames its files together: none runs meanwhile.
+        let _rotation = s.lanca_rt.hold().await;
+        tokio::task::spawn_blocking(move || super::backup::snapshot(&origin))
+            .await
+            .map_err(|e| other(anyhow::anyhow!("the backup's snapshot stopped: {e}")))?
+            .map_err(other)?
+    };
+    let name = format!(
+        "picket-backup-{}-{}.tar.zst",
+        picket_api::ids::short_id(&s.marker.instance_id),
+        jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")
+    );
+    let body = stream(snap, slot, s.recovery.stream_idle());
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zstd".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// The compressed archive as a response body: written on a blocking thread into a channel of
+/// chunks. The thread ends when the archive is written, when the response is gone, or when the
+/// response takes no chunk for `idle`; the snapshot and the slot go with it. A failure sends an
+/// error, so the client sees a failed download, never a short archive.
+fn stream(snap: super::backup::Snapshot, slot: super::Slot, idle: std::time::Duration) -> axum::body::Body {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
+    let handle = tokio::runtime::Handle::current();
+    let err_tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let w = ChannelWriter {
+            tx,
+            handle: handle.clone(),
+            idle,
+            buf: Vec::with_capacity(CHUNK),
+        };
+        let mut w = std::io::BufWriter::with_capacity(CHUNK, w);
+        let r = snap.write(&mut w).and_then(|n| {
+            use std::io::Write;
+            w.flush()?;
+            Ok(n)
+        });
+        drop(w);
+        match r {
+            Ok(n) => tracing::info!(bytes = n, "a backup was downloaded"),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "a backup's download ended early");
+                #[expect(clippy::let_underscore_must_use, reason = "the response may be gone already")]
+                let _ = handle.block_on(err_tx.send(Err(std::io::Error::other(format!("{e:#}")))));
+            }
+        }
+        drop(snap);
+    });
+    let chunks = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) });
+    axum::body::Body::from_stream(chunks)
+}
+
+const CHUNK: usize = 256 * 1024;
+
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
+    handle: tokio::runtime::Handle,
+    idle: std::time::Duration,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        if self.buf.len() >= CHUNK {
+            self.flush()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = bytes::Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK)));
+        match self
+            .handle
+            .block_on(tokio::time::timeout(self.idle, self.tx.send(Ok(chunk))))
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(std::io::Error::other("the download's client went away")),
+            Err(_) => Err(std::io::Error::other(format!(
+                "the download took no data for {} s",
+                self.idle.as_secs()
+            ))),
+        }
+    }
+}
+
+/// `GET instance/recovery`: the recovery under way, if any, and the last ones.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct RecoveryView {
+    /// The operation under way (`validating` or `accepted`; the others only last while core
+    /// isn't serving).
+    pub current: Option<Operation>,
+    /// The last operations that ended, newest first (at most 5).
+    pub recent: Vec<Operation>,
+    /// Core is about to restart to install `current`.
+    pub restarting: bool,
+    /// The dataset this core serves: a new one after each recovery.
+    pub dataset: String,
+}
+
+pub async fn get_recovery(
+    axum::extract::State(s): axum::extract::State<SharedState>,
+) -> Result<axum::Json<RecoveryView>, ApiError> {
+    let dir = s.data_dir.clone();
+    let st = tokio::task::spawn_blocking(move || super::read_state(&dir))
+        .await
+        .map_err(|e| other(anyhow::anyhow!("{e}")))?
+        .map_err(other)?;
+    Ok(axum::Json(RecoveryView {
+        current: st.current,
+        recent: st.recent,
+        restarting: s.recovery.restart.is_requested(),
+        dataset: s.recovery.dataset.clone(),
+    }))
+}
+
+/// `POST instance/recovery`: receives a backup to recover the instance from (decision record
+/// 0240). The body streams into `recovery/uploads/` (`413` past the archive bound, `408` when it
+/// stalls, `507` without room); the operation is recorded before the answer (`202`), and its
+/// validation runs whether or not the client stays. `409` while another upload or recovery runs.
+pub async fn post_recovery(
+    axum::extract::State(s): axum::extract::State<SharedState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> Result<(StatusCode, axum::Json<Operation>), ApiError> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let media = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+    if !media.as_deref().is_some_and(|m| MEDIA.contains(&m)) {
+        return Err(crate::web::media::unsupported(
+            "a backup file (Content-Type: application/zstd or application/octet-stream)",
+        ));
+    }
+    let _slot = s.recovery.begin_upload().ok_or_else(|| {
+        ApiError::new(StatusCode::CONFLICT, "busy", "another backup is being uploaded")
+    })?;
+    if let Some(op) = current(&s).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "recovery_running",
+            format!("a recovery is under way ({:?}); wait for it to end", op.phase).to_lowercase(),
+        ));
+    }
+    let limits = s.recovery.limits();
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let too_large = || {
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            format!("a backup is at most {} MiB", limits.compressed >> 20),
+        )
+    };
+    if declared > limits.compressed {
+        return Err(too_large());
+    }
+    let margins = s.recovery.margins();
+    if !super::has_room(&s.data_dir, declared, super::margin_for(declared, margins)) {
+        return Err(no_room("backup", super::margin_for(declared, margins)));
+    }
+    let id = super::new_id();
+    let path = super::upload_path(&s.data_dir, &id);
+    let dir = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    super::ensure_private_dir(&dir).map_err(other)?;
+    let idle = s.recovery.stream_idle();
+    let received = async {
+        let f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .await
+            .map_err(|e| other(e.into()))?;
+        let mut w = tokio::io::BufWriter::with_capacity(256 * 1024, f);
+        let mut stream = body.into_data_stream();
+        let mut n: u64 = 0;
+        let mut checked: u64 = 0;
+        loop {
+            let Ok(next) = tokio::time::timeout(idle, stream.next()).await else {
+                return Err(ApiError::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timeout",
+                    format!("the upload stalled for {} s; send the backup again", idle.as_secs()),
+                ));
+            };
+            let Some(chunk) = next else { break };
+            let chunk = chunk.map_err(|e| ApiError::bad_request(format!("the upload was cut off: {e}")))?;
+            n += chunk.len() as u64;
+            if n > limits.compressed {
+                return Err(too_large());
+            }
+            if n - checked >= 32 << 20 {
+                checked = n;
+                let m = super::margin_for(n, margins);
+                if !super::has_room(&s.data_dir, 0, m) {
+                    return Err(no_room("backup", m));
+                }
+            }
+            w.write_all(&chunk).await.map_err(|e| other(e.into()))?;
+        }
+        w.flush().await.map_err(|e| other(e.into()))?;
+        w.into_inner().sync_all().await.map_err(|e| other(e.into()))?;
+        Ok(n)
+    }
+    .await;
+    let n = match received {
+        Ok(n) => n,
+        Err(e) => {
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort removal of a partial upload")]
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(e);
+        }
+    };
+    let op = Operation::new(id.clone(), "upload", n);
+    {
+        let _g = s.recovery.state_lock.lock().await;
+        let dir = s.data_dir.clone();
+        let rec = op.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut st = super::read_state(&dir)?;
+            if st.current.as_ref().is_some_and(|c| !c.phase.is_final()) {
+                anyhow::bail!("a recovery started meanwhile");
+            }
+            st.settle();
+            st.current = Some(rec);
+            super::write_state(&dir, &st)
+        })
+        .await
+        .map_err(|e| other(anyhow::anyhow!("{e}")))?
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, "recovery_running", format!("{e:#}")))?;
+    }
+    tracing::info!(operation = %id, bytes = n, "received a backup to recover from; validating it");
+    spawn_validation(s.clone(), id);
+    Ok((StatusCode::ACCEPTED, axum::Json(op)))
+}
+
+/// The operation under way, if any.
+async fn current(s: &SharedState) -> Result<Option<Operation>, ApiError> {
+    let dir = s.data_dir.clone();
+    let st = tokio::task::spawn_blocking(move || super::read_state(&dir))
+        .await
+        .map_err(|e| other(anyhow::anyhow!("{e}")))?
+        .map_err(other)?;
+    Ok(st.current.filter(|o| !o.phase.is_final()))
+}
+
+/// How long core waits after accepting a candidate before it restarts, so a page polling the
+/// operation sees it accepted (policy choice).
+pub const RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Validates operation `id`'s archive in the background ([`super::candidate`]), then records
+/// the outcome: `accepted` (and a restart), or `rejected` with why. A stop meanwhile leaves the
+/// operation `validating`, and the next start validates it again.
+pub fn spawn_validation(s: SharedState, id: String) {
+    tokio::spawn(async move {
+        let archive_path = super::upload_path(&s.data_dir, &id);
+        let out = super::candidate_dir(&s.data_dir, &id);
+        let limits = s.recovery.limits();
+        let modules = s.config.modules.clone();
+        let data_dir = s.data_dir.clone();
+        let margins = s.recovery.margins();
+        let r = tokio::task::spawn_blocking(move || {
+            let mut room = |more: u64| -> Result<(), archive::Refusal> {
+                let m = super::margin_for(more, margins);
+                if super::has_room(&data_dir, more, m) {
+                    Ok(())
+                } else {
+                    Err(archive::Refusal::Disk(m >> 20))
+                }
+            };
+            super::candidate::validate(&archive_path, &out, &limits, &modules, &mut room)
+        })
+        .await;
+        let outcome = match r {
+            Ok(r) => r,
+            Err(e) => Err(archive::Refusal::Other(anyhow::anyhow!("the validation stopped: {e}"))),
+        };
+        if let Err(e) = finish_validation(&s, &id, outcome).await {
+            tracing::error!(operation = %id, error = %format!("{e:#}"), "cannot record the backup's validation");
+        }
+    });
+}
+
+async fn finish_validation(
+    s: &SharedState,
+    id: &str,
+    outcome: Result<archive::Manifest, archive::Refusal>,
+) -> anyhow::Result<()> {
+    let _g = s.recovery.state_lock.lock().await;
+    let dir = s.data_dir.clone();
+    let id2 = id.to_string();
+    let accepted = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let mut st = super::read_state(&dir)?;
+        let Some(op) = st.current.as_mut().filter(|o| o.id == id2 && o.phase == Phase::Validating) else {
+            return Ok(false);
+        };
+        let accepted = match outcome {
+            Ok(m) => {
+                op.backup = Some(super::BackupInfo {
+                    created_at: m.created_at,
+                    core_version: m.core_version,
+                    instance_id: m.instance_id,
+                    fingerprint: m.fingerprint,
+                    files: m.entries,
+                    bytes: m.bytes,
+                });
+                op.accepted_at = Some(crate::util::now_ts());
+                op.set(Phase::Accepted);
+                true
+            }
+            Err(e) => {
+                op.error = Some(e.to_string());
+                op.set(Phase::Rejected);
+                false
+            }
+        };
+        if !accepted {
+            super::remove_any(&super::candidate_dir(&dir, &id2))?;
+        }
+        super::remove_any(&super::upload_path(&dir, &id2))?;
+        st.settle();
+        super::write_state(&dir, &st)?;
+        Ok(accepted)
+    })
+    .await??;
+    if accepted {
+        tracing::info!(operation = %id, "the backup was accepted; core restarts to install it");
+        let s = Arc::clone(s);
+        tokio::spawn(async move {
+            tokio::time::sleep(RESTART_DELAY).await;
+            s.recovery.restart.request();
+        });
+    } else {
+        tracing::warn!(operation = %id, "the backup was refused");
+    }
+    Ok(())
+}

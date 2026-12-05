@@ -143,6 +143,9 @@ pub struct AppState {
     /// The config restore's generation: work that began before a restore never commits after
     /// it (core.md §2).
     pub restore: Arc<crate::config::export::RestoreGate>,
+    /// Instance backups and recovery: the planned restart, the dataset id (decision record
+    /// 0240).
+    pub recovery: Arc<crate::recovery::Runtime>,
     pub shutdown: CancellationToken,
 }
 
