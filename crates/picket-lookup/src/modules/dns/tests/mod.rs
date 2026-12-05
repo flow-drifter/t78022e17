@@ -1199,6 +1199,10 @@ fn servers_keep_their_own_protocol_within_one_kind() {
 fn preset_parameters_state_their_defaults() {
     for p in Module.presets() {
         let schema = serde_json::to_value(&p.params_schema).unwrap();
-        assert_eq!(schema["properties"]["transport"]["default"], "dot", "{}: {schema}", p.id);
+        assert_eq!(
+            schema["properties"]["transport"]["default"], "dot",
+            "{}: {schema}",
+            p.id
+        );
     }
 }
