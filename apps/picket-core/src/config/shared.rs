@@ -302,8 +302,8 @@ pub fn refs(m: &Model) -> Refs {
         loaded: true,
         groups: m
             .upstream_groups
-            .iter()
-            .map(|(id, _)| {
+            .keys()
+            .map(|id| {
                 let members = group_members(m, id).unwrap_or_default();
                 (id.clone(), members.into_iter().map(Identity::of).collect())
             })
