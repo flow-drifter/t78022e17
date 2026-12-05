@@ -112,19 +112,23 @@ async fn serve(
         .filter_map(|l| l.split_once(':'))
         .find(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
         .map(|(_, v)| v.trim());
+    // A client that hangs up first (a provider's route rebuilt mid-request) ends the
+    // connection: a broken pipe here is the client's choice, not a proxy fault.
     if authorization != expected.as_deref() {
-        stream
+        let _ = stream
             .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
+            .await;
         return;
     }
     tunnels.lock().unwrap().push(authority.to_string());
     let mut destination = TcpStream::connect(target).await.unwrap();
-    stream
+    if stream
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
-        .unwrap();
+        .is_err()
+    {
+        return;
+    }
     // Client cancellation during shutdown or after a certificate refusal closes the tunnel.
     let _result = tokio::io::copy_bidirectional(&mut stream, &mut destination).await;
 }
