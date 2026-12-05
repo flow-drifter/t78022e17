@@ -13,7 +13,7 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 |---|---|---|
 | 4. IP range deltas | JSON lines against binary | **Settled**: codec 2 (#69) wins on wire, decode time and allocations. |
 | 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. Physical writes, journal included, and fixed partitions: open. |
-| 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
+| 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
 | 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired. Which taints to narrow needs real deployments. |
 | 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Not settled.** No baseline ran, and the window p99 of an update isn't comparable with its control's. `BATCH_RESERVE`: #88. |
