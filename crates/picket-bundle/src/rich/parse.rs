@@ -55,7 +55,7 @@ type CachedSection = Vec<(Arc<str>, Weak<PublicSuffixTrie>)>;
 ///
 /// Entries hold only [`Weak`] trie pointers: once every [`RichSegment`] referencing an entity
 /// drops, its trie is freed immediately and stale entries are pruned on the next insert. Cache
-/// metadata is strictly bounded by [`MAX_CACHE_META_BYTES`] and reported via
+/// metadata is strictly bounded by `MAX_CACHE_META_BYTES` and reported via
 /// [`EntityCache::metadata_bytes`].
 #[derive(Debug, Default)]
 pub struct EntityCache {

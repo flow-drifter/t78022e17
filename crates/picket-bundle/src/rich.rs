@@ -17,7 +17,7 @@
 //!
 //! **In-memory layout (#67):** a loaded [`RichSegment`] stores all rules in one flat byte arena
 //! (`rule_data` + `rule_offsets`), all sets in a flat CSR array (`set_ends` + `set_elems`), and
-//! only the distinct [`PublicSuffixList`] lookup tries referenced by at least one rule. Evaluation
+//! only the distinct [`PublicSuffixTrie`] lookup tries referenced by at least one rule. Evaluation
 //! ([`RichRuleRef::conditions_match`]) reads directly from the byte arena without heap
 //! allocations. Across `rich.json` updates, an optional [`EntityCache`] reuses live entity tries
 //! (and skips re-parsing unchanged `"entities"` sections) via weak references.
