@@ -691,7 +691,7 @@ mod tests {
             resolve_provider(
                 &modules,
                 &managed(json!({"id": "x", "module": "github"})),
-                &json!({"cnfig": {}}),
+                &json!({"configuration": {}}),
             )
             .unwrap_err()
             .contains("unknown field")
@@ -838,7 +838,7 @@ mod tests {
         let modules = crate::modules::Catalogues::default();
         let m = managed(json!({"id": "x", "module": "github"}));
         for bad in [
-            json!({"trigger": {"kind": "dynamic", "min_intervl": "5m"}}),
+            json!({"trigger": {"kind": "dynamic", "min_spacing": "5m"}}),
             json!({"trigger": {"kind": "dynamic", "cron": "0 * * * *"}}),
             json!({"config": 1}),
         ] {
