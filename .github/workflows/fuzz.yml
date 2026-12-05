@@ -57,7 +57,7 @@ jobs:
   shard:
     name: Fuzz ${{ matrix.workspace }}
     needs: workspaces
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Build (up to ~20 min for core or edge), the campaign (900 s by default), merges, canary.
     timeout-minutes: 90
     strategy:
@@ -138,7 +138,7 @@ jobs:
     name: Fuzz report
     needs: shard
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read

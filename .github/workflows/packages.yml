@@ -353,7 +353,7 @@ jobs:
     name: Report a failure on main or the weekly run
     needs: [assemble, core, edge, edge-arm64, transitions]
     if: failure() && (github.event_name == 'push' || github.event_name == 'schedule')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       issues: write
