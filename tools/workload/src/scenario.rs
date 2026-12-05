@@ -747,8 +747,7 @@ async fn configure(inst: &Instance) -> Result<()> {
     let a = &inst.api;
     // Builds before shared networks (decision record 0220) take address ranges instead; the
     // harness also measures those baselines.
-    if a
-        .put_settings(json!({"metrics": {"allow_networks": [{"network": "this-machine"}]}}))
+    if a.put_settings(json!({"metrics": {"allow_networks": [{"network": "this-machine"}]}}))
         .await
         .is_err()
     {
