@@ -423,6 +423,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
                     client: client_of(r),
                     group: up.as_ref().and_then(|u| u.group.clone()),
                     profile: r.profile.clone(),
+                    answered: up.as_ref().and_then(candidate::UpstreamRef::answered),
                 };
                 let kind = match class {
                     Class::NotAnswer => continue,
@@ -509,6 +510,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec], generation: u64) -> anyhow
                             rcode: &r.rcode,
                             addrs: addrs.clone(),
                             rec: rec.clone(),
+                            carried: None,
                         },
                         &now_s,
                         cc_from.as_deref(),

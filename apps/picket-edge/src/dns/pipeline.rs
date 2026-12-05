@@ -1019,6 +1019,37 @@ impl<'a> Ctx<'a> {
         got
     }
 
+    /// A record's `upstream` for an answer from `entry`: the group, the upstream that answered and
+    /// its identity as the query's snapshot holds it (IP, TLS name, operator). The cache key carries
+    /// the group's generation, so a cached entry's upstream still has these settings (core.md §8:
+    /// the cross-check stays independent of who answered).
+    fn answered_by(
+        &self,
+        group: &Arc<str>,
+        entry: &Entry,
+        ms: u32,
+        cached: bool,
+        stale: Option<&str>,
+    ) -> UpstreamInfo {
+        let cfg = self
+            .active
+            .services
+            .group(group)
+            .and_then(|g| g.upstreams.iter().find(|u| *u.id == *entry.upstream))
+            .map(|u| &u.cfg);
+        UpstreamInfo {
+            group: group.to_string(),
+            upstream: Some(entry.upstream.to_string()),
+            ms,
+            cached,
+            stale: stale.is_some(),
+            cause: stale.map(str::to_owned),
+            ip: cfg.map(|c| c.ip),
+            tls_host: cfg.and_then(|c| c.tls_host.clone()),
+            operator: cfg.and_then(|c| c.operator.clone()),
+        }
+    }
+
     async fn get_answer(&self, group: &Arc<str>, via_zone: bool) -> Got {
         self.fetch_name(group, self.q.qname().as_name(), via_zone).await
     }
@@ -1174,11 +1205,7 @@ impl<'a> Ctx<'a> {
                 if log.records() {
                     log.rec.upstream = Some(UpstreamInfo {
                         group: group.to_string(),
-                        upstream: None,
-                        ms: 0,
-                        cached: false,
-                        stale: false,
-                        cause: None,
+                        ..Default::default()
                     });
                 }
                 let c = cause.as_str();
@@ -1223,14 +1250,7 @@ impl<'a> Ctx<'a> {
                 if log.records() {
                     log.answer(&entry, age);
                     log.preview(facts, None, None);
-                    log.rec.upstream = Some(UpstreamInfo {
-                        group: group.to_string(),
-                        upstream: Some(entry.upstream.to_string()),
-                        ms,
-                        cached,
-                        stale: stale.is_some(),
-                        cause: stale.map(str::to_owned),
-                    });
+                    log.rec.upstream = Some(self.answered_by(&group, &entry, ms, cached, stale));
                 }
                 if let Some(why) = refused {
                     return self.fw_servfail(log, why);
@@ -1481,14 +1501,7 @@ impl<'a> Ctx<'a> {
                     let mut chain = vec![tname.log_text()];
                     chain.append(&mut log.rec.cname);
                     log.rec.cname = chain;
-                    log.rec.upstream = Some(UpstreamInfo {
-                        group: group.to_string(),
-                        upstream: Some(entry.upstream.to_string()),
-                        ms,
-                        cached,
-                        stale: stale.is_some(),
-                        cause: stale.map(str::to_owned),
-                    });
+                    log.rec.upstream = Some(self.answered_by(&group, &entry, ms, cached, stale));
                 }
                 // The target's addresses go to the firewall like any rewrite's (edge.md
                 // §9), each with the TTL the client got for it: its record's remaining

@@ -214,6 +214,54 @@ pub struct UpstreamInfo {
     /// Not yet in api.md §5 (owner to add).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "cause_token")]
     pub cause: Option<String>,
+    /// The answering upstream as the edge's configuration held it when the answer was fetched
+    /// (the cache key carries the group's generation, so a cached answer's upstream still has
+    /// these settings): its IP, TLS name and operator. Core's cross-check stays independent of
+    /// who actually answered, even when the edge's configuration lags core's (core.md §8). Left
+    /// out without an answering upstream. Bounded: an unparsable IP, a TLS name over 253 bytes
+    /// or an operator that isn't 1–64 of `a-z`, `0-9`, `.`, `_`, `-` reads as `None`.
+    ///
+    /// Not yet in api.md §5 (owner to add).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_ip")]
+    pub ip: Option<std::net::IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "tls_name")]
+    pub tls_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "operator_token")]
+    pub operator: Option<String>,
+}
+
+/// Longest `upstream.tls_host` read from a record.
+pub const MAX_TLS_NAME: usize = 253;
+/// Longest `upstream.operator` read from a record.
+pub const MAX_OPERATOR: usize = 64;
+
+/// True when `s` is an operator name: 1–64 of `a-z`, `0-9`, `.`, `_`, `-`.
+pub fn is_operator_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_OPERATOR
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn lenient_ip<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<std::net::IpAddr>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| v.as_str().and_then(|s| s.parse().ok())))
+}
+
+fn tls_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| match v {
+        serde_json::Value::String(s) if !s.is_empty() && s.len() <= MAX_TLS_NAME && s.is_ascii() => Some(s),
+        _ => None,
+    }))
+}
+
+fn operator_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| match v {
+        serde_json::Value::String(s) if is_operator_token(&s) => Some(s),
+        _ => None,
+    }))
 }
 
 /// Longest `upstream.cause` read from a record ([`UpstreamInfo::cause`]).

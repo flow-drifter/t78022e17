@@ -247,7 +247,7 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
 }
 
 /// What tells two upstreams apart for the cross-check's independence (core.md §8).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
     pub upstream: String,
     pub ip: std::net::IpAddr,
@@ -270,6 +270,24 @@ impl Identity {
         }
     }
 
+    /// The upstream that answered a record, as its edge logged it (`upstream.ip`, `tls_host`,
+    /// `operator`): who answered as the edge's configuration held it, which may lag core's.
+    pub fn logged(
+        upstream: &str,
+        ip: std::net::IpAddr,
+        tls_host: Option<&str>,
+        operator: Option<&str>,
+    ) -> Self {
+        Self {
+            upstream: upstream.to_string(),
+            ip: crate::net::canonical_ip(ip),
+            operator: operator
+                .map(|o| o.trim().to_ascii_lowercase())
+                .filter(|o| !o.is_empty()),
+            domain: tls_host.and_then(crate::psl::registrable_domain),
+        }
+    }
+
     /// The same upstream, or one run by the same operator, at the same IP or under the same
     /// registrable domain.
     pub fn shares(&self, other: &Identity) -> bool {
@@ -289,6 +307,9 @@ pub struct Refs {
     /// Every group's members, as the cross-check tells a record's group apart from its own
     /// members at query time (a record forwarded before an edit still names its old group).
     pub groups: BTreeMap<String, Vec<Identity>>,
+    /// Every upstream as it is now, by id: a record's answering upstream is also judged as core
+    /// holds it now (an edit since may have moved it to the checker's operator).
+    pub upstreams: BTreeMap<String, Identity>,
     /// Read from core.db. Until then (`Refs::default()`) core's resolver is a group with no
     /// member, which builds no client: nothing falls back to the host's resolver.
     pub loaded: bool,
@@ -300,6 +321,11 @@ pub fn refs(m: &Model) -> Refs {
         core_resolver: core_resolver(m),
         crosscheck: crosscheck(m),
         loaded: true,
+        upstreams: m
+            .upstreams
+            .values()
+            .map(|u| (u.id.clone(), Identity::of(u)))
+            .collect(),
         groups: m
             .upstream_groups
             .keys()

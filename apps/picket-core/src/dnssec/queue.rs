@@ -15,6 +15,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::validator::Outcome;
+use crate::config::shared::{Identity, Refs};
 
 /// The queue's cap (README §2 Bounded).
 pub const QUEUE_CAP: i64 = 50_000;
@@ -71,6 +72,90 @@ pub struct RecRef {
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The upstream that answered it, as its edge logged it (`None` when the record doesn't say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Identity>,
+}
+
+/// Who answered an item's records (core.md §8 "Cross-check of unsigned answers"): kept apart
+/// from the example records, so every record that joins counts, however many there are.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answered {
+    /// The answering upstreams, as their edges logged them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by: Vec<Identity>,
+    /// The groups of records that didn't say which upstream answered: judged by the groups'
+    /// members as they are now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// More answering upstreams or groups than an item keeps ([`MAX_NAMED`]): who answered isn't
+    /// known in full, so the cross-check gives no answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+}
+
+impl Answered {
+    /// Adds one record's answering upstream (or, without one, its group).
+    pub fn join(&mut self, r: &RecRef) {
+        match (&r.answered, &r.group) {
+            (Some(a), _) => self.add(a),
+            (None, Some(g)) => self.add_group(g),
+            (None, None) => {}
+        }
+    }
+
+    /// Adds everything `other` holds.
+    pub fn absorb(&mut self, other: &Answered) {
+        for a in &other.by {
+            self.add(a);
+        }
+        for g in &other.groups {
+            self.add_group(g);
+        }
+        self.incomplete |= other.incomplete;
+    }
+
+    fn add(&mut self, a: &Identity) {
+        if self.by.contains(a) {
+            return;
+        }
+        if self.by.len() < MAX_NAMED {
+            self.by.push(a.clone());
+        } else {
+            self.incomplete = true;
+        }
+    }
+
+    fn add_group(&mut self, g: &str) {
+        if g.is_empty() || self.groups.iter().any(|x| x == g) {
+            return;
+        }
+        if self.groups.len() < MAX_NAMED {
+            self.groups.push(g.to_string());
+        } else {
+            self.incomplete = true;
+        }
+    }
+
+    /// Everyone a checker must be independent of: each answering upstream as its edge logged it
+    /// and as core holds it now, and the current members of each group whose records didn't
+    /// say. `None` when that isn't known in full (too many to keep, or a group that is gone).
+    pub fn independent_of(&self, refs: &Refs) -> Option<Vec<Identity>> {
+        if self.incomplete {
+            return None;
+        }
+        let mut v = self.by.clone();
+        v.extend(
+            self.by
+                .iter()
+                .filter_map(|a| refs.upstreams.get(&a.upstream))
+                .cloned(),
+        );
+        for g in &self.groups {
+            v.extend(refs.groups.get(g)?.iter().cloned());
+        }
+        Some(v)
+    }
 }
 
 /// What an item gathers from the records that share its check (core.md §8: "A queued item
@@ -97,6 +182,9 @@ pub struct Context {
     /// Records that joined.
     #[serde(default)]
     pub n: u64,
+    /// Who answered them (the negative cross-check carries it over, [`super::crosscheck`]).
+    #[serde(default)]
+    pub answered: Answered,
 }
 
 fn push_named(v: &mut Vec<String>, s: &str) {
@@ -120,6 +208,7 @@ impl Context {
         if let Some(g) = &r.group {
             push_named(&mut self.groups, g);
         }
+        self.answered.join(r);
         if self.records.len() < MAX_RECORDS {
             self.records.push(r.clone());
         }
@@ -450,7 +539,51 @@ mod tests {
             client: format!("10.0.0.{seq}"),
             group: Some("cloudflare".into()),
             profile: None,
+            answered: None,
         }
+    }
+
+    fn ident(upstream: &str, ip: &str, operator: &str) -> Identity {
+        Identity::logged(upstream, ip.parse().unwrap(), None, Some(operator))
+    }
+
+    #[test]
+    fn who_answered_counts_every_record_and_fails_closed() {
+        let mut a = Answered::default();
+        let by = |u: &str, ip: &str| RecRef {
+            answered: Some(ident(u, ip, "lan")),
+            ..rec("e1", 1)
+        };
+        a.join(&by("u1", "10.0.0.1"));
+        a.join(&by("u1", "10.0.0.1"));
+        // A record that doesn't say who answered counts its group.
+        a.join(&rec("e1", 2));
+        assert_eq!(a.by.len(), 1);
+        assert_eq!(a.groups, vec!["cloudflare"]);
+        let mut refs = Refs::default();
+        refs.groups
+            .insert("cloudflare".into(), vec![ident("cf", "1.1.1.1", "cloudflare")]);
+        // Each answering upstream also counts as core holds it now (an edit since moved it).
+        refs.upstreams
+            .insert("u1".into(), ident("u1", "10.0.0.9", "other"));
+        let v = a.independent_of(&refs).unwrap();
+        assert!(v.contains(&ident("u1", "10.0.0.1", "lan")));
+        assert!(v.contains(&ident("u1", "10.0.0.9", "other")));
+        assert!(v.contains(&ident("cf", "1.1.1.1", "cloudflare")));
+        // A group that is gone can't be judged.
+        refs.groups.clear();
+        assert_eq!(a.independent_of(&refs), None);
+        // Past the cap, who answered isn't known in full.
+        let mut full = Answered::default();
+        for i in 0..=MAX_NAMED {
+            full.join(&by(&format!("u{i}"), &format!("10.1.{}.{}", i / 250, i % 250)));
+        }
+        assert!(full.incomplete);
+        assert_eq!(full.independent_of(&Refs::default()), None);
+        // It carries over whole.
+        let mut c = Answered::default();
+        c.absorb(&a);
+        assert_eq!(c, a);
     }
 
     #[test]

@@ -404,7 +404,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             );
             for u in &def.upstreams {
                 if let Some(ud) = model.upstreams.get(u) {
-                    // `operator` is core-only and isn't rendered (edge.md §6).
+                    // `operator` goes too: the edge logs who answered (core.md §8).
                     cfg.upstreams.insert(
                         u.clone(),
                         Upstream {
@@ -414,6 +414,11 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                             tls_host: ud.tls_host.clone(),
                             path: ud.path.clone(),
                             trust_store: ud.trust_store.clone(),
+                            operator: ud
+                                .operator
+                                .as_deref()
+                                .map(|o| o.trim().to_ascii_lowercase())
+                                .filter(|o| picket_api::logs::is_operator_token(o)),
                         },
                     );
                 }

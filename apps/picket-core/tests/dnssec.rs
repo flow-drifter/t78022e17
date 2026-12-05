@@ -951,6 +951,55 @@ async fn a_false_nxdomain_for_an_unsigned_name_raises_upstream_disagrees() {
     assert_eq!(f.asked.lock().unwrap().len(), 1);
 }
 
+/// The cross-check judges who actually answered, as the edge logged it (core.md §8): an edge
+/// whose configuration lags core's can name an upstream core no longer holds as it was. A record
+/// answered by the checker's own operator gets no answer; one answered by an independent
+/// upstream is checked; one past the cap of who answered gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cross_check_stays_independent_of_the_upstream_that_answered() {
+    let (s, f) = crosscheck_setup(true).await;
+    // The lookup-exclude bundle's feed is ingested at start (the sinkhole check reads it).
+    assert!(
+        common::edge::eventually(|| async {
+            s.sql::<i64>(
+                "SELECT count(*) FROM feed_runs WHERE feed_id = 'lookup-exclude' AND status = 'accepted'",
+            )
+            .await
+                > 0
+        })
+        .await
+    );
+    {
+        let mut a = f.answers.lock().unwrap();
+        for n in ["same.example.com", "other.example.com"] {
+            a.insert(n.into(), (0, vec![Ipv4Addr::new(93, 184, 216, 34)], None, None));
+        }
+    }
+    // As core holds it, `cf-dot-1` is Cloudflare's; the edge says Quad9's 9.9.9.10 answered.
+    let same = json!({"upstream": {"group": "cloudflare", "upstream": "cf-dot-1", "ms": 3, "cached": false,
+        "stale": false, "ip": "9.9.9.10", "tls_host": "dns10.quad9.net", "operator": "quad9"}});
+    let other = json!({"upstream": {"group": "cloudflare", "upstream": "cf-dot-1", "ms": 3, "cached": true,
+        "stale": false, "ip": "1.1.1.1", "tls_host": "one.one.one.one", "operator": "cloudflare"}});
+    s.post(vec![
+        s.q("same.example.com", "A", "NOERROR", "allow", None, &["0.0.0.0"], same),
+        s.q("other.example.com", "A", "NOERROR", "allow", None, &["0.0.0.0"], other),
+    ])
+    .await;
+    run_all(&s).await;
+    let asked = f.asked.lock().unwrap().clone();
+    assert_eq!(asked, ["other.example.com"], "the checker's own operator answered the first");
+    assert_eq!(
+        s.metric("crosscheck", &[("check", "sinkhole"), ("result", "no_answer")])
+            .await,
+        1.0
+    );
+    // The answering upstream's identity is kept with the queued item, not only its group.
+    let ctx: String = s
+        .sql("SELECT coalesce(max(context_json), '') FROM crosscheck_queue")
+        .await;
+    assert_eq!(ctx, "", "both checks ended");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sinkhole_answers_are_checked_and_filtering_answers_never_disagree() {
     let (s, f) = crosscheck_setup(true).await;
