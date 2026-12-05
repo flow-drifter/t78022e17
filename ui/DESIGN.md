@@ -967,11 +967,14 @@ keeps `useWindowState` for the old pages that still import it).
   profile, the LAN CA's zones), the save is sent again on the new version without asking.
   `lanca.zones` is not in the form (it is a new root: the LAN CA page), nor is the default
   profile (an assignment: Devices). Core's own resolver and the cross-check name a shared
-  upstream group (#11, decision record 0220; `features/upstreams/group-picker.tsx`): the picker
+  upstream group (#11, decision record 0220; `features/upstreams/group-picker.tsx`): as the
+  proxy picker (#38), a searchable dialog (by name, id or an upstream's address or TLS name) that
   lists every group and offers only those core takes (DNS over TLS or DNS over HTTPS, at most 8
-  upstreams), the others with why, shows the chosen group's upstreams in order (the cross-check's
-  with their operators, beside the independence rule in words and the conflicts the page can see
-  from the forwarding groups), and links to open the group or make a new one. The endpoints are
+  upstreams), the others with why, and makes a new group at the point of use with the group
+  page's own form; under it, the chosen group's upstreams in order (the cross-check's with their
+  operators, beside the independence rule in words and the conflicts the page can see from the
+  forwarding groups) and a link to open it. As for every choice with a field under it, the error
+  summary's link lands on the group picker. The endpoints are
   the group's: none is typed in Settings any more. A `dns` lookup provider's servers are its own
   list or such a group (plain or encrypted, at most 8, with the plain-DNS warning for a plain one;
   its `transport` does not apply then and is not shown), and an upstream group's page lists core's

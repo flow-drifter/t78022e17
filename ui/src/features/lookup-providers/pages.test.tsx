@@ -762,10 +762,11 @@ describe("a dns provider's servers from a shared upstream group (#11)", () => {
     await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
     expect(await screen.findAllByText("Choose the upstream group the provider asks, or list its servers here.", undefined, T)).not.toHaveLength(0);
     expect(mutations(calls)).toHaveLength(0);
-    await user.click(within(form).getByRole("combobox", { name: "Upstream group" }));
-    expect(await screen.findByRole("option", { name: /^Many \(9 upstreams, encrypted\): not taken, it has 9 upstreams; at most 8 are taken/ }, T)).toHaveAttribute("aria-disabled", "true");
-    expect(screen.getByRole("option", { name: /^Home router \(1 upstream, plain DNS\)$/ })).not.toHaveAttribute("aria-disabled", "true");
-    await user.click(screen.getByRole("option", { name: /^Cloudflare/ }));
+    await user.click(within(form).getByRole("button", { name: "Upstream group" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    expect(dialog.getByRole("button", { name: /^Many 9 upstreams, encrypted · not taken: it has 9 upstreams; at most 8 are taken/ })).toBeDisabled();
+    expect(dialog.getByRole("button", { name: /^Home router 1 upstream, plain DNS$/ })).toBeEnabled();
+    await user.click(dialog.getByRole("button", { name: /^Cloudflare/ }));
     expect(within(form).getByRole("list", { name: "Upstreams of Cloudflare" })).toHaveTextContent("Cloudflare DoH 1.1.1.1 · DNS over HTTPS · 1.1.1.1:443");
     expect(origin(form, "config.servers")).toHaveTextContent(/Set here.*The preset Quad9 would be 4 servers \(9\.9\.9\.9, 149\.112\.112\.112, 2620:fe::fe, 2620:fe::9\)\./);
     await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));

@@ -203,6 +203,12 @@ export function AlertsTab({ api }: { api: SettingsFormApi }) {
 const INDEPENDENT =
   "Each of its upstreams must be independent of the upstreams that forward your devices' queries (those of every profile's upstream group and of the groups its forward zones use): not one of them, and run by another operator, at another IP address and under another registrable TLS domain. Upstreams that only sit under Upstreams, in no such group, don't count. Core refuses a group that breaks this, naming the upstreams.";
 
+/** The cross-check's conflicts in words: the first few, and how many more. */
+function conflictWords(conflicts: string[], shown = 5): string {
+  const rest = conflicts.length - shown;
+  return rest > 0 ? `${conflicts.slice(0, shown).join("; ")}; and ${rest} more` : conflicts.join("; ");
+}
+
 function CrosscheckFields({ api }: { api: SettingsFormApi }) {
   const cc = api.v.crosscheck as Crosscheck;
   const set = (patch: Partial<Crosscheck>) => api.set("crosscheck", { ...cc, ...patch });
@@ -217,7 +223,8 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
   const onOff = (v: boolean) => (v ? "on" : "off");
   return (
     <FormSection title="Cross-check" description="A second opinion on answers DNSSEC cannot check. What it finds opens an alert.">
-      <Setting api={api} k="crosscheck" effective={cc.enabled ? "On." : "Off: no name is sent to another resolver."}>
+      {/* While it is on, a problem of the cross-check is about its group mostly: the summary's link lands on the group (46a3f83's convention). */}
+      <Setting api={api} k="crosscheck" controlId={cc.enabled ? `${id}-switch` : undefined} effective={cc.enabled ? "On." : "Off: no name is sent to another resolver."}>
         {(control) => <Switch {...control} checked={cc.enabled} onCheckedChange={(enabled) => set({ enabled })} />}
       </Setting>
       {/* Core checks the cross-check's values whether it is on or off; while it is off they are not shown. */}
@@ -241,7 +248,8 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
               Core asks its upstreams in the group&apos;s order, all over DNS over TLS or DNS over HTTPS, at most {MAX_ASKED_MEMBERS} of them; one that timed out is passed over for 30 s. {INDEPENDENT}
             </>
           }
-          field={{ id: `${id}-group`, error: null }}
+          purpose={`The cross-check asks its upstreams for a second opinion. Only groups of DNS over TLS or DNS over HTTPS upstreams, at most ${MAX_ASKED_MEMBERS}, are offered; each upstream must also be independent of the ones that forward your devices' queries.`}
+          field={{ id, error: null }}
           value={cc.group ?? null}
           onChange={(group) => set({ group })}
           problem={encryptedGroupProblem}
@@ -250,7 +258,7 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
           {(g, upstreams) => {
             const conflicts = forwarding ? crosscheckConflicts(g.upstreams ?? [], upstreams, forwarding) : [];
             return conflicts.length > 0 ? (
-              <AttentionCallout item={{ tone: "critical", title: "Core refuses this group for the cross-check", effect: `Its upstreams are not independent of the ones that forward queries: ${conflicts.join("; ")}.` }} />
+              <AttentionCallout item={{ tone: "critical", title: "Core refuses this group for the cross-check", effect: `Its upstreams are not independent of the ones that forward queries: ${conflictWords(conflicts)}.` }} />
             ) : null;
           }}
         </GroupPicker>
@@ -353,6 +361,7 @@ export function DownloadsTab({ api }: { api: SettingsFormApi }) {
         <Setting
           api={api}
           k="resolver"
+          controlId={`${id}-mode`}
           effective={
             group !== null
               ? `Core asks the group's upstreams directly, encrypted: in the group's order (In order) or the fastest first (Fastest), skipping one that failed for 30 s. When none answers, the lookup fails: core never falls back to the host's resolver.`
@@ -360,27 +369,32 @@ export function DownloadsTab({ api }: { api: SettingsFormApi }) {
           }
         >
           {(control) => (
-            <Choice
-              {...control}
-              value={group !== null ? "group" : "system"}
-              onChange={(m) => api.set("resolver", m === "system" ? "system" : ({ group: group ?? "" } satisfies ResolverGroup))}
-              options={[
-                { value: "system", label: "The host's resolver" },
-                { value: "group", label: "A shared upstream group" },
-              ]}
-            />
+            <div className="space-y-2">
+              <Choice
+                {...control}
+                aria-invalid={undefined}
+                value={group !== null ? "group" : "system"}
+                onChange={(m) => api.set("resolver", m === "system" ? "system" : ({ group: group ?? "" } satisfies ResolverGroup))}
+                options={[
+                  { value: "system", label: "The host's resolver" },
+                  { value: "group", label: "A shared upstream group" },
+                ]}
+              />
+              {group !== null && (
+                // The error summary lands here (46a3f83's convention for a choice with a field under it).
+                <GroupPicker
+                  label="Upstream group core asks"
+                  help={`Only a group of DNS over TLS or DNS over HTTPS upstreams, at most ${MAX_ASKED_MEMBERS} of them, is taken: core never sends these names in clear. A change to the group's upstreams reaches core's lookups at once.`}
+                  purpose={`Core looks up the servers of feeds and lookup providers through it. Only groups of DNS over TLS or DNS over HTTPS upstreams, at most ${MAX_ASKED_MEMBERS}, are offered.`}
+                  field={{ id, error: null }}
+                  value={group || null}
+                  onChange={(g) => api.set("resolver", { group: g ?? "" } satisfies ResolverGroup)}
+                  problem={encryptedGroupProblem}
+                />
+              )}
+            </div>
           )}
         </Setting>
-        {group !== null && (
-          <GroupPicker
-            label="Upstream group core asks"
-            help={`Only a group of DNS over TLS or DNS over HTTPS upstreams, at most ${MAX_ASKED_MEMBERS} of them, is taken: core never sends these names in clear. A change to the group's upstreams reaches core's lookups at once.`}
-            field={{ id: `${id}-group`, error: null }}
-            value={group || null}
-            onChange={(g) => api.set("resolver", { group: g ?? "" } satisfies ResolverGroup)}
-            problem={encryptedGroupProblem}
-          />
-        )}
       </FormSection>
       <FormSection title="Feeds">
         <Setting api={api} k="feeds.max_download_mib" />

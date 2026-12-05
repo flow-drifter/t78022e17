@@ -74,8 +74,9 @@ const NET: Route[] = [
 
 /** Picks an upstream group in a group picker (`features/upstreams/group-picker.tsx`) by its label's start. */
 async function pickGroup(user: ReturnType<typeof userEvent.setup>, picker: string, group: RegExp) {
-  await user.click(screen.getByRole("combobox", { name: picker }));
-  await user.click(await screen.findByRole("option", { name: group }, T));
+  await user.click(screen.getByRole("button", { name: picker }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+  await user.click(dialog.getByRole("button", { name: group }));
 }
 
 async function retype(user: ReturnType<typeof userEvent.setup>, label: string, text: string) {
@@ -483,7 +484,7 @@ describe("the tabs", () => {
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
     renderApp("/settings?tab=dnssec");
     const on = await screen.findByLabelText("Cross-check", undefined, T);
-    expect(screen.queryByRole("combobox", { name: "Upstream group that answers the cross-check" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Upstream group that answers the cross-check" })).toBeNull();
     await user.click(on);
     expect(screen.getByText("The cross-check's upstreams see every name it checks")).toBeInTheDocument();
     // The independence rule, in words: core refuses a group that breaks it.
@@ -492,10 +493,16 @@ describe("the tabs", () => {
     expect(await screen.findByText("The cross-check needs an upstream group.", { selector: "[role=alert]" }, T)).toBeInTheDocument();
     expect(puts(calls)).toHaveLength(0);
     // Plain DNS and more than 8 upstreams are listed, not offered.
-    await user.click(screen.getByRole("combobox", { name: "Upstream group that answers the cross-check" }));
-    expect(await screen.findByRole("option", { name: /^Home router \(1 upstream, plain DNS\): not taken, it holds plain DNS upstreams/ }, T)).toHaveAttribute("aria-disabled", "true");
-    expect(screen.getByRole("option", { name: /^Many \(9 upstreams, encrypted\): not taken, it has 9 upstreams; at most 8/ })).toHaveAttribute("aria-disabled", "true");
-    await user.click(screen.getByRole("option", { name: /^Quad9/ }));
+    // The summary's link for the cross-check lands on its group while it is on.
+    expect(within(document.querySelector("[data-slot=error-summary]") as HTMLElement).getByRole("link", { name: /Cross-check/ })).toHaveAttribute("href", `#${screen.getByRole("button", { name: "Upstream group that answers the cross-check" }).id}`);
+    await user.click(screen.getByRole("button", { name: "Upstream group that answers the cross-check" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    expect(dialog.getByRole("button", { name: /^Home router 1 upstream, plain DNS · not taken: it holds plain DNS upstreams/ })).toBeDisabled();
+    expect(dialog.getByRole("button", { name: /^Many 9 upstreams, encrypted · not taken: it has 9 upstreams; at most 8/ })).toBeDisabled();
+    // Searched by an upstream's address, too.
+    await user.type(dialog.getByLabelText("Search upstream groups"), "9.9.9.9");
+    expect(dialog.queryByRole("button", { name: /^Home router/ })).toBeNull();
+    await user.click(dialog.getByRole("button", { name: /^Quad9/ }));
     // Its upstreams, with who runs each, and where to open it.
     expect(screen.getByRole("list", { name: "Upstreams of Quad9" })).toHaveTextContent("Quad9 DoT · DNS over TLS · 9.9.9.9:853 · dns.quad9.net · run by quad9");
     expect(screen.getByRole("link", { name: "Open the group Quad9" })).toHaveAttribute("href", "/upstream-groups/quad9");
@@ -531,7 +538,7 @@ describe("the tabs", () => {
     expect(choice).toHaveTextContent("A shared upstream group");
     expect(await screen.findByRole("list", { name: "Upstreams of Quad9" }, T)).toHaveTextContent("Quad9 DoT · DNS over TLS · 9.9.9.9:853");
     expect(screen.getByRole("link", { name: "Open the group Quad9" })).toHaveAttribute("href", "/upstream-groups/quad9");
-    expect(screen.getByRole("link", { name: "New upstream group" })).toHaveAttribute("href", "/new/upstream-group");
+    expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Quad9 · 1 upstream, encrypted");
     // No endpoint is typed here any more: the group holds it.
     expect(screen.queryByLabelText("IP address")).toBeNull();
     expect(screen.queryByLabelText("Certificate authorities")).toBeNull();
@@ -545,12 +552,50 @@ describe("the tabs", () => {
     await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
     await save(user);
     expect(await screen.findByText("Choose the upstream group core asks, or use the host's resolver.", { selector: "[role=alert]" }, T)).toBeInTheDocument();
-    await user.click(screen.getByRole("combobox", { name: "Upstream group core asks" }));
-    expect(await screen.findByRole("option", { name: /^Home router.*not taken, it holds plain DNS upstreams/ }, T)).toHaveAttribute("aria-disabled", "true");
-    await user.click(screen.getByRole("option", { name: /^Quad9/ }));
+    await user.click(screen.getByRole("button", { name: "Upstream group core asks" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
+    expect(dialog.getByRole("button", { name: /^Home router.*not taken: it holds plain DNS upstreams/ })).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: /^Quad9/ }));
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toEqual({ resolver: { group: "quad9" } });
+  });
+
+  it("makes a new upstream group from the picker without leaving the page, and chooses it (#11)", async () => {
+    const user = userEvent.setup();
+    let groups = [...(fixtures["/upstream-groups"] as { items: Record<string, unknown>[] }).items, ...GROUPS];
+    const { calls } = mockApi([
+      { method: "PUT", path: "/settings", body: VIEW },
+      { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: groups, next_cursor: null }) },
+      {
+        method: "POST",
+        path: "/upstream-groups",
+        status: 201,
+        body: (c: Call) => {
+          groups = [...groups, c.body as Record<string, unknown>];
+          return { id: (c.body as { id: string }).id, entity: c.body, warnings: [] };
+        },
+      },
+      NET[1]!,
+    ]);
+    renderApp("/settings?tab=feeds");
+    await user.click(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T));
+    await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
+    await user.click(screen.getByRole("button", { name: "Upstream group core asks" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T)).getByRole("button", { name: "New upstream group" }));
+    const dialog = await screen.findByRole("dialog", { name: "New upstream group" }, T);
+    const form = within(dialog).getByRole("form", { name: "New upstream group" });
+    await user.type(within(form).getByLabelText(/^Name/), "Quad9 again");
+    await user.click(within(form).getByRole("combobox", { name: /Upstreams/ }));
+    await user.click(await screen.findByRole("option", { name: /^Quad9 DoT/ }, T));
+    await user.click(within(form).getByRole("button", { name: "Create upstream group" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+    expect(mutations(calls).find((c) => c.path === "/upstream-groups")!.body).toMatchObject({ id: "quad9-again", name: "Quad9 again", upstreams: ["q9-dot"] });
+    // Chosen, still on Settings, with the draft as it was.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Upstream group core asks" })).toHaveTextContent("Quad9 again · 1 upstream, encrypted"), T);
+    await save(user);
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toEqual({ resolver: { group: "quad9-again" } });
   });
 
   it("leads the old page's tabs on to where they are now", async () => {

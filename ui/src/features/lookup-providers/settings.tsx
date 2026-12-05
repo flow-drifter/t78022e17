@@ -133,19 +133,27 @@ export function groupSetting(schema: SchemaRoot): string | null {
   return null;
 }
 
+/** A value a word says: a string, a number or a switch. */
+const isScalar = (x: unknown): x is string | number | boolean => typeof x === "string" || typeof x === "number" || typeof x === "boolean";
+
+const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** A list in words: servers by their addresses, anything else by how many entries it has. */
+function listWords(v: unknown[]): string {
+  if (v.length === 0) return "none";
+  const ips = v.map((x) => (isPlain(x) && typeof x.ip === "string" ? x.ip : null));
+  return ips.every((x) => x !== null) ? `${counted(v.length, "server", "servers")} (${ips.join(", ")})` : counted(v.length, "entry", "entries");
+}
+
 /** A module setting's value in words, for what Reset brings back. */
 export function configWords(v: unknown): string {
   if (typeof v === "string") return v || "empty";
-  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (isScalar(v)) return String(v);
   if (v === null || v === undefined) return "not set";
   if (isGroupRef(v)) return `the upstream group ${v.group}`;
-  if (Array.isArray(v)) {
-    const ips = v.map((x) => (isPlain(x) && typeof x.ip === "string" ? x.ip : null));
-    if (v.length > 0 && ips.every((x) => x !== null)) return `${v.length} ${v.length === 1 ? "server" : "servers"} (${ips.join(", ")})`;
-    return v.length === 0 ? "none" : `${v.length} ${v.length === 1 ? "entry" : "entries"}`;
-  }
+  if (Array.isArray(v)) return listWords(v);
   return Object.entries(v as Record<string, unknown>)
-    .filter(([, x]) => typeof x === "string" || typeof x === "number" || typeof x === "boolean")
+    .filter(([, x]) => isScalar(x))
     .map(([k, x]) => `${humanize(k).toLowerCase()} ${String(x)}`)
     .join(", ");
 }
@@ -199,6 +207,7 @@ function ServersField({ p, module, origin }: { p: FieldRenderProps; module?: Loo
         <GroupPicker
           label="Upstream group"
           help={`Plain or encrypted, with at most ${MAX_ASKED_MEMBERS} upstreams. The provider's transport doesn't apply: each upstream keeps its own protocol, and the provider is encrypted when the group is.`}
+          purpose={`The provider sends its verdict queries to the group's upstreams, in the group's order, each over its own protocol. Plain or encrypted groups of at most ${MAX_ASKED_MEMBERS} upstreams are offered.`}
           field={{ id: `${id}-group`, error: null }}
           value={group || null}
           onChange={(g) => onChange({ group: g ?? "" })}

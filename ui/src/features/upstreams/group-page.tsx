@@ -196,7 +196,53 @@ function Impact({ saved, namers, namersKnown }: { saved: UpstreamGroupDef | unde
   );
 }
 
-function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; onSaved: (id: string) => void; onDeleted?: () => void }) {
+/** What the order of a group's upstreams means, under its list. */
+const membersHelp = (strategy: Strategy) =>
+  strategy === "failover" ? "Tried from the top: the first one that answers gets the queries. All encrypted or all plain." : "The resolvers this group asks. With Fastest their order does not matter. All encrypted or all plain.";
+
+const TRANSPORT_NOTE: Partial<Record<ReturnType<typeof groupTransport>, string>> = {
+  plain: "Plain group: queries leave the edge unencrypted, and a device's DNSSEC request is passed on as the device sent it.",
+  encrypted: "Encrypted group: queries leave the edge encrypted, and the edge always asks for DNSSEC records.",
+};
+
+/** What the group's upstreams being plain or encrypted means for the edges, once that is known. */
+function TransportNote({ ids, all }: { ids: string[]; all: UpstreamDef[] | undefined }) {
+  const note = all && ids.length > 0 ? TRANSPORT_NOTE[groupTransport(ids, all)] : undefined;
+  return note ? <p className="text-small text-muted-foreground">{note}</p> : null;
+}
+
+/** Core's refusal, said before a save, of upstreams something that uses the group would not take (#11). */
+function RefusalsNote({ refusals }: { refusals: string[] }) {
+  if (refusals.length === 0) return null;
+  return (
+    <AttentionCallout
+      item={{
+        tone: "critical",
+        title: "Core refuses these upstreams for what uses this group",
+        effect: `${refusals.map((r) => r.replace(/^./, (c) => c.toUpperCase())).join(". ")}. Change those first, or keep this group to at most ${MAX_ASKED_MEMBERS} upstreams of the kind they take.`,
+      }}
+    />
+  );
+}
+
+/** The words of the group's form: editing a saved group or making a new one. */
+const formWords = (saved: UpstreamGroupDef | undefined) => (saved ? { label: "Edit upstream group", save: "Save upstream group" } : { label: "New upstream group", save: "Create upstream group" });
+
+/** The save bar's other action: Delete for a saved group (none for the built-in one), Cancel for a new one made in place. */
+function GroupFormActions({ saved, system, del, onCancel }: { saved?: UpstreamGroupDef; system: boolean; del: React.ReactNode; onCancel?: () => void }) {
+  if (saved) return system ? <span className="text-small text-muted-foreground">Built in: it can be changed, not deleted.</span> : del;
+  return onCancel ? (
+    <Button type="button" variant="outline" onClick={onCancel}>
+      Cancel
+    </Button>
+  ) : null;
+}
+
+/**
+ * An upstream group's form: on its page, and in the group picker for a group made at the point
+ * of use (`onCancel`: the picker's dialog closes; `onSaved` gets the new group's id).
+ */
+export function GroupForm({ saved, onSaved, onDeleted, onCancel }: { saved?: UpstreamGroupDef; onSaved: (id: string) => void; onDeleted?: () => void; onCancel?: () => void }) {
   const upstreams = useEntities("upstreams");
   const profiles = useEntities("profiles");
   const zones = useEntities("forward-zones");
@@ -247,17 +293,17 @@ function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; on
       onDeleted?.();
     },
   });
-  const transport = all ? groupTransport(v.upstreams, all) : "unknown";
   const refusals = saved && all ? consumerRefusals(saved.id ?? "", v.upstreams, all, namers.settings, namers.lookupProviders) : [];
+  const words = formWords(saved);
   return (
     <>
       <FormShell
         form={form}
-        label={saved ? "Edit upstream group" : "New upstream group"}
+        label={words.label}
         labels={LABELS}
-        saveLabel={saved ? "Save upstream group" : "Create upstream group"}
+        saveLabel={words.save}
         guard={guard}
-        actions={saved && (system ? <span className="text-small text-muted-foreground">Built in: it can be changed, not deleted.</span> : del.button)}
+        actions={<GroupFormActions saved={saved} system={system} del={del.button} onCancel={onCancel} />}
       >
         <FormSection title="Basics">
           <Field label="Name" required help="How profiles and forward zones list the group." {...form.field("name")}>
@@ -267,35 +313,13 @@ function GroupForm({ saved, onSaved, onDeleted }: { saved?: UpstreamGroupDef; on
           <Field
             label="Upstreams"
             required
-            help={
-              v.strategy === "failover"
-                ? "Tried from the top: the first one that answers gets the queries. All encrypted or all plain."
-                : "The resolvers this group asks. With Fastest their order does not matter. All encrypted or all plain."
-            }
+            help={membersHelp(v.strategy)}
             {...form.field("upstreams")}
-            after={
-              all && v.upstreams.length > 0 && transport !== "mixed" ? (
-                <p className="text-small text-muted-foreground">
-                  {transport === "plain"
-                    ? "Plain group: queries leave the edge unencrypted, and a device's DNSSEC request is passed on as the device sent it."
-                    : transport === "encrypted"
-                      ? "Encrypted group: queries leave the edge encrypted, and the edge always asks for DNSSEC records."
-                      : null}
-                </p>
-              ) : null
-            }
+            after={<TransportNote ids={v.upstreams} all={all} />}
           >
             {(control) => (all ? <Members value={v.upstreams} onChange={(x) => form.set("upstreams", x)} all={all} strategy={v.strategy} control={control} /> : <p className="text-small text-muted-foreground">Reading the upstreams…</p>)}
           </Field>
-          {refusals.length > 0 && (
-            <AttentionCallout
-              item={{
-                tone: "critical",
-                title: "Core refuses these upstreams for what uses this group",
-                effect: `${refusals.map((r) => r.replace(/^./, (c) => c.toUpperCase())).join(". ")}. Change those first, or keep this group to at most ${MAX_ASKED_MEMBERS} upstreams of the kind they take.`,
-              }}
-            />
-          )}
+          <RefusalsNote refusals={refusals} />
           <Choice
             legend="How an upstream is picked"
             options={options(GROUP_STRATEGY).map((o) => ({ value: o.value as Strategy, label: o.label, help: o.help }))}

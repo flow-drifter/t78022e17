@@ -532,6 +532,8 @@ describe("what uses a Network object", () => {
     expect([...forwarding.keys()].sort()).toEqual(["cf", "q9", "zone-up"]);
     expect(crosscheckConflicts(["q9b"], all, forwarding)).toEqual(["q9b is run by Quad9, who also runs q9 (group main)"]);
     expect(crosscheckConflicts(["cf"], all, forwarding)).toEqual(["cf also forwards your devices' queries (group main)"]);
+    // A forwarding group chosen as the checker: each upstream is said once, not compared with the others.
+    expect(crosscheckConflicts(["cf", "q9"], all, forwarding)).toEqual(["cf also forwards your devices' queries (group main)", "q9 also forwards your devices' queries (group main)"]);
     expect(crosscheckConflicts(["same-ip"], all, forwarding)).toEqual(["same-ip has the IP address of cf (group main)"]);
     expect(crosscheckConflicts(["q9b"], all, forwardingUpstreams([profile("p", "checker")], [], [{ id: "checker", upstreams: ["q9b"] }]))).toEqual(["q9b also forwards your devices' queries (group checker)"]);
   });

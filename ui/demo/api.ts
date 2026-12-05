@@ -447,7 +447,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     const preset = (body as { preset?: { id?: string } | null } | undefined)?.preset;
     const key = preset?.id === "quad9" ? "POST /lookup-providers/resolve (quad9)" : "POST /lookup-providers/resolve (dns)";
     const captured = s.fixtures[key] as { body: Record<string, unknown> } | undefined;
-    if (captured) return ok({ ...captured.body, stored: body ?? {} });
+    // Core puts the module named by the path among the draft's managed fields (lookups/api.rs `resolve_draft`).
+    if (captured) return ok({ ...captured.body, stored: { ...((body as Record<string, unknown> | undefined) ?? {}), module: seg[1] } });
   }
   if (method === "PUT" && seg[0] === "bundles" && seg.length === 2) {
     const b = s.bundles.find((x) => x.def.id === seg[1]);

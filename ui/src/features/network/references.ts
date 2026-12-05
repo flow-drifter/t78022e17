@@ -141,21 +141,38 @@ export function crosscheckConflicts(ids: string[], upstreams: UpstreamDef[], for
   for (const id of ids) {
     const c = by.get(id);
     if (!c) continue;
-    const name = c.name || id;
+    // One that forwards queries itself is said so, alone: comparing it with its own group's other
+    // upstreams would only repeat that.
+    const own = forwarding.get(id);
+    if (own) {
+      out.push(`${c.name || id} also forwards your devices' queries (group ${own.join(", ")})`);
+      continue;
+    }
     for (const [fid, via] of forwarding) {
       const f = by.get(fid);
-      if (!f) continue;
-      const groups = via.join(", ");
-      if (fid === id) {
-        out.push(`${name} also forwards your devices' queries (group ${groups})`);
-        continue;
-      }
-      const op = (c.operator ?? "").trim().toLowerCase();
-      if (op && (f.operator ?? "").trim().toLowerCase() === op) out.push(`${name} is run by ${c.operator}, who also runs ${f.name || fid} (group ${groups})`);
-      if (canonicalIp(f.ip ?? "") !== null && canonicalIp(f.ip ?? "") === canonicalIp(c.ip ?? "")) out.push(`${name} has the IP address of ${f.name || fid} (group ${groups})`);
+      if (f) out.push(...pairConflicts({ ...c, id }, { ...f, id: fid }, via.join(", ")));
     }
   }
   return [...new Set(out)];
+}
+
+const sameOperator = (a: UpstreamDef, b: UpstreamDef) => {
+  const op = (a.operator ?? "").trim().toLowerCase();
+  return op !== "" && (b.operator ?? "").trim().toLowerCase() === op;
+};
+
+const sameIp = (a: UpstreamDef, b: UpstreamDef) => {
+  const ip = canonicalIp(a.ip ?? "");
+  return ip !== null && ip === canonicalIp(b.ip ?? "");
+};
+
+/** Why cross-check upstream `c` is not independent of forwarding upstream `f` (through `groups`), in words. */
+function pairConflicts(c: UpstreamDef & { id: string }, f: UpstreamDef & { id: string }, groups: string): string[] {
+  const name = c.name || c.id;
+  const out: string[] = [];
+  if (sameOperator(c, f)) out.push(`${name} is run by ${c.operator}, who also runs ${f.name || f.id} (group ${groups})`);
+  if (sameIp(f, c)) out.push(`${name} has the IP address of ${f.name || f.id} (group ${groups})`);
+  return out;
 }
 
 /** The profiles that list a forward zone. A zone no profile lists routes nothing. */

@@ -22,7 +22,7 @@ import { deepEqual, mergeKeepingMine } from "@/lib/merge";
 import { schemaDefault, schemaProvenance } from "@/lib/provenance";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { OVERRIDES, at, changedLeaves, intentOf, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, under as inside, type Layers, type Origin } from "./inherit";
+import { OVERRIDES, at, byPath, changedLeaves, intentOf, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, under as inside, type Layers, type Origin } from "./inherit";
 
 export type ListsKind = "bundles" | "feeds" | "feed-providers" | "lookup-providers";
 
@@ -184,6 +184,48 @@ export const inheritedFrom = (o: Origin) => (o.source === "preset" ? `The preset
 type WriteArgs<K extends ListsKind> = { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void> };
 
 /**
+ * Each problem's field in words, for the error summary: the label of the longest field path it
+ * is under (a problem inside a list the form shows entry by entry, `files[1]`, says which
+ * entry), else its last key.
+ */
+function problemLabels(paths: string[], fieldLabels: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const path of paths) {
+    const known = Object.keys(fieldLabels)
+      .filter((p) => under(path, p))
+      .sort((a, b) => b.length - a.length)[0];
+    out[path] = known === undefined ? humanize(path.split(".").pop() ?? path) : entryLabel(fieldLabels[known] ?? known, path.slice(known.length));
+  }
+  return out;
+}
+
+/** A field's label, with the list entry a problem is in (`.1`, `[1]`) when it is in one. */
+function entryLabel(label: string, rest: string): string {
+  const entry = /^[.[](\d+)/.exec(rest);
+  return entry ? `${label}, entry ${Number(entry[1]) + 1}` : label;
+}
+
+/**
+ * What the draft follows (inheritance mode): a new entity what it inherits now; a saved one the
+ * draft's own view while it names another preset, else the saved entity's ("saved"). Empty
+ * outside the inheritance mode.
+ */
+function followedInheritance(layers: Layers | undefined, creating: boolean, inheritedValues: Values | undefined, draftView: ResolvedView | undefined): string {
+  if (!layers) return "";
+  if (creating) return JSON.stringify(inheritedValues ?? null);
+  return draftView ? JSON.stringify(draftView.inherited) : "saved";
+}
+
+/** A form's starting values: the entity, or in the inheritance mode what it runs with (over what the controls show where nothing is inherited) with the paths its intent sets. */
+function startingValues<T>(begin: T, saved: T | undefined, inherit: Inherit | undefined): T {
+  const layers = inherit?.layers;
+  if (!layers) return saved ?? begin;
+  const view = inherit.view;
+  if (saved && view) return { ...(overlay(inherit.display ?? {}, view.effective) as Values), [OVERRIDES]: [...overridesOf(view, layers)].sort(byPath) } as T;
+  return { ...(begin as Values), [OVERRIDES]: [] } as T;
+}
+
+/**
  * The form of one entity of the Lists area. `start` is what a new one begins as. `followKey` is
  * the key its way to the edges is followed under. `flags` are sent with a replace (a lookup
  * provider's "clear cached verdicts", a feed provider's confirmed feed deletion). `inherit` puts
@@ -243,15 +285,9 @@ export function useListsForm<K extends ListsKind>({
   const layers = inherit?.layers;
   const display = inherit?.display;
   const begin = React.useMemo(() => start ?? (schemaDefault(component) as EntityTypes[K]), [start, component]);
-  // Inheritance mode: a saved entity's values are what it runs with (over what the controls
-  // show where nothing is inherited), with the paths its intent sets; a new one starts from
-  // `start` with none set, and takes what it inherits as its draft view comes (below), so its
-  // starting values stay put under what is typed.
-  const initial = React.useMemo(() => {
-    if (!layers) return saved ?? begin;
-    if (saved && view) return { ...(overlay(display ?? {}, view.effective) as Values), [OVERRIDES]: overridesOf(view, layers) } as EntityTypes[K];
-    return { ...(begin as Values), [OVERRIDES]: [] } as EntityTypes[K];
-  }, [saved, begin, view, layers, display]);
+  // Inheritance mode: a new entity starts from `start` with nothing set, and takes what it
+  // inherits as its draft view comes (below), so its starting values stay put under what is typed.
+  const initial = React.useMemo(() => startingValues(begin, saved, inherit), [saved, begin, inherit]);
   const [warnings, setWarnings] = React.useState<Issue[]>([]);
 
   const form = useFormState<EntityTypes[K], unknown>({
@@ -378,7 +414,7 @@ export function useListsForm<K extends ListsKind>({
   // The draft follows what it inherits, under every path set here: a new entity's module or
   // preset chosen, a saved entity's preset changed (or changed back). A saved entity's own
   // reads are not followed here: the form adopts them, or says they came under an edit.
-  const following = !layers ? "" : creating ? JSON.stringify(inheritedValues ?? null) : draftView ? JSON.stringify(draftView.inherited) : "saved";
+  const following = followedInheritance(layers, creating, inheritedValues, draftView);
   const followed = React.useRef(creating ? "" : following);
   React.useEffect(() => {
     if (!following || !layers || !inheritedValues || followed.current === following) return;
@@ -391,16 +427,7 @@ export function useListsForm<K extends ListsKind>({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [following]);
 
-  const labels: Record<string, string> = {};
-  for (const path of Object.keys(form.errors)) {
-    const known = Object.keys(fieldLabels)
-      .filter((p) => under(path, p))
-      .sort((a, b) => b.length - a.length)[0];
-    // A problem inside a list the form shows entry by entry (`files[1]`) says which entry.
-    const entry = known ? /^[.[](\d+)/.exec(path.slice(known.length)) : null;
-    const knownLabel = known ? (fieldLabels[known] ?? known) : undefined;
-    labels[path] = knownLabel ? (entry ? `${knownLabel}, entry ${Number(entry[1]) + 1}` : knownLabel) : humanize(path.split(".").pop() ?? path);
-  }
+  const labels = problemLabels(Object.keys(form.errors), fieldLabels);
   // Text a control holds is unsaved work too, and Discard changes drops it with the rest.
   const shown: FormApi<EntityTypes[K]> = {
     ...form,

@@ -56,6 +56,14 @@ set the transport here too, › Discard changes on a new provider puts the modul
 back; in `features/upstreams/upstreams.test.tsx` › never says nothing uses a group while the
 settings or the lookup providers are unread.
 
+The group picker became a searchable dialog with a new group made in place, as the proxy picker
+(#38): the tests that chose a group from a select (`features/settings/settings.test.tsx`: the
+cross-check, core's resolver; `features/lookup-providers/pages.test.tsx`: a dns provider's
+servers) open the dialog and choose a group's button; a group not offered is a disabled button
+with why. Added: `settings.test.tsx` › makes a new upstream group from the picker without leaving
+the page, and chooses it; the cross-check test also searches by an upstream's address and checks
+that the error summary's link lands on the group while the cross-check is on. `features/upstreams/upstreams.test.tsx` › finds cross-check upstreams that are not independent… also checks that an upstream which forwards queries itself is said once, not compared with its own group's other upstreams.
+
 ## Interface inventory on the edge page, in the pickers and for saved listeners — #7
 
 Tests whose expectations changed because the pages now say more of what core reports. The

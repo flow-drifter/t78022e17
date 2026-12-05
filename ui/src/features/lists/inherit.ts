@@ -29,6 +29,9 @@ export const segment = (key: string) => key.replace(/~/g, "~0").replace(/\./g, "
 /** The keys of a dotted path (see `segment`). */
 export const keysOf = (path: string) => path.split(".").map((k) => k.replace(/~1/g, ".").replace(/~0/g, "~"));
 
+/** Paths in one order wherever a list of them is kept or compared (a form's paths set here). */
+export const byPath = (a: string, b: string) => a.localeCompare(b);
+
 /** `path` itself, or a path inside it. */
 export const under = (path: string, root: string) => path === root || path.startsWith(`${root}.`);
 
@@ -119,7 +122,7 @@ export function normalize(overrides: Iterable<string>, values: unknown): string[
   return [...new Set(overrides)].filter((p) => {
     const x = at(values, p);
     return x !== undefined && !isBranch(x);
-  }).sort();
+  }).sort(byPath);
 }
 
 /** What a kind keeps out of the layers: fields core manages, and of those the ones a save sends. */
@@ -201,7 +204,7 @@ export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, laye
     const v = sameJson(m[p], b[p]) ? t[p] : m[p];
     if (v !== undefined) merged[p] = v;
   }
-  const paths = Object.keys(merged).sort();
+  const paths = Object.keys(merged).sort(byPath);
   const keep = paths.filter((p) => {
     const clash = paths.find((q) => q !== p && (under(q, p) || under(p, q)));
     return clash === undefined || (Object.hasOwn(m, p) && sameJson(m[p], merged[p]));
