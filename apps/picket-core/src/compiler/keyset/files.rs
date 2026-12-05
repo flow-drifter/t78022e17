@@ -19,8 +19,7 @@ use picket_bundle::writer::KeyChange;
 use picket_rules::compile::Part;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::super::store::{parse_part, part_text};
-use super::sql::SqlKeys;
+use super::work::BuildWork;
 use super::{
     Assembled, BuildKeys, CommitPlan, KeySet, KeyState, Keys, Op, Prepared, Scanned, Seed, ShardOps,
 };
@@ -345,10 +344,8 @@ impl<'c> KvBuild<'c> {
         r.map_err(|e| store_err(&self.keys.reg, &self.view, e))
     }
 
-    /// Runs `f` with the work tables of the build's work file.
-    fn with<T>(&self, f: impl FnOnce(&SqlKeys<'_>, &Connection) -> Result<T>) -> Result<T> {
-        let work = self.keys.scratch.get(self.bundle)?;
-        work.with(|wc| f(&SqlKeys::work(wc, self.bundle, self.fresh), wc))
+    fn work(&self) -> Arc<BuildWork> {
+        self.keys.scratch.work_of(self.bundle)
     }
 
     /// Adds the keys of the head that `keep` takes to the changed keys, in one pass.
@@ -374,12 +371,7 @@ impl<'c> KvBuild<'c> {
 
 impl BuildKeys for KvBuild<'_> {
     fn add_changed(&self, keys: &[String]) -> Result<usize> {
-        self.with(|s, wc| {
-            let tx = wc.unchecked_transaction()?;
-            let added = s.add_changed(keys)?;
-            tx.commit()?;
-            Ok(added)
-        })
+        self.work().add_changed(keys)
     }
 
     fn seed(&self, what: Seed<'_>) -> Result<usize> {
@@ -405,53 +397,52 @@ impl BuildKeys for KvBuild<'_> {
     }
 
     fn changed_after(&self, after: &str, limit: usize) -> Result<Vec<String>> {
-        self.with(|s, _| s.changed_after(after, limit))
+        self.work().changed_after(after, limit)
     }
 
     fn is_changed(&self, key: &str) -> Result<bool> {
-        self.with(|s, _| s.is_changed(key))
+        self.work().is_changed(key)
+    }
+
+    fn release_changed(&self) {
+        if let Some(work) = self.keys.scratch.existing_work(self.bundle) {
+            work.release_changed();
+        }
     }
 
     fn write(&self, ops: &[Op]) -> Result<()> {
-        self.with(|s, wc| {
-            let tx = wc.unchecked_transaction()?;
-            s.write(ops)?;
-            tx.commit()?;
-            Ok(())
-        })
+        self.work().write(self.fresh, ops)
     }
 
     fn kept(&self, key: &str) -> Result<Option<(Part, u64)>> {
         if self.fresh {
-            return self.with(|s, _| {
-                Ok(s.state_in("bundle_build_fresh", key)?
-                    .map(|st| (st.part, st.value)))
-            });
+            return self.work().fresh_kept(key);
         }
-        if let Some(op) = self.with(|s, _| s.op_new(key))? {
+        if let Some(op) = self.work().op_new(key)? {
             return Ok(op);
         }
         Ok(self.r(self.view.get(key))?.map(|r| (r.part, r.value)))
     }
 
     fn changed_values(&self, limit: usize) -> Result<Vec<String>> {
-        self.with(|s, _| s.changed_values(limit))
+        self.work().changed_values(limit)
     }
 
     fn staged_counts(&self, part: Part) -> Result<Vec<(i64, i64)>> {
-        self.with(|s, _| s.staged_counts(part))
+        Ok(self.work().staged_counts(part))
     }
 
     fn renumber_staged(&self, part: Part, from: i64, to: i64, shard: u32) -> Result<()> {
-        self.with(|s, _| s.renumber_staged(part, from, to, shard))
+        self.work().renumber_staged(part, from, to, shard);
+        Ok(())
     }
 
     fn op_counts(&self, part: Part) -> Result<ShardOps> {
-        self.with(|s, _| s.op_counts(part))
+        Ok(self.work().op_counts(part))
     }
 
     fn touched(&self) -> Result<std::collections::HashMap<(Part, u32), super::TouchedKeys>> {
-        self.with(|s, _| s.touched())
+        Ok(self.work().touched())
     }
 
     fn shard_hashes(&self, part: Part, shards: &[u32], f: &mut dyn FnMut(u32, KeyHash)) -> Result<()> {
@@ -462,36 +453,39 @@ impl BuildKeys for KvBuild<'_> {
         let view = self.view.clone();
         let reg = self.keys.reg.clone();
         let r = |e| store_err(&reg, &view, e);
-        let bundle = self.bundle;
-        self.with(|_, wc| {
-            // Unchanged keys: the head's keys of the shards without an op.
-            let mut has_op =
-                wc.prepare_cached("SELECT 1 FROM bundle_build_ops WHERE bundle_id = ?1 AND key = ?2")?;
-            let mut w = view.walk("").map_err(r)?;
-            while let Some((k, rec)) = w.pull().map_err(r)? {
-                if rec.part != part {
-                    continue;
+        let mut ops = self.work().op_cursor()?;
+        let mut w = view.walk("").map_err(r)?;
+        let mut head = w.pull().map_err(r)?;
+        let mut op = ops.next()?;
+        loop {
+            match (&head, &op) {
+                (None, None) => break,
+                (Some((hk, hrec)), None) => {
+                    emit_head_hash(&view, part, &want, hk, hrec, f);
+                    head = w.pull().map_err(r)?;
                 }
-                let hash = view.hash(k.as_bytes());
-                let s = view.shard_of(part, hash);
-                if want.contains(&s) && !has_op.exists(params![bundle, k])? {
-                    f(s, hash);
+                (None, Some((ok, o))) => {
+                    emit_op_hash(&view, part, &want, ok, o, f);
+                    op = ops.next()?;
                 }
+                (Some((hk, hrec)), Some((ok, o))) => match hk.cmp(ok) {
+                    Ordering::Less => {
+                        emit_head_hash(&view, part, &want, hk, hrec, f);
+                        head = w.pull().map_err(r)?;
+                    }
+                    Ordering::Greater => {
+                        emit_op_hash(&view, part, &want, ok, o, f);
+                        op = ops.next()?;
+                    }
+                    Ordering::Equal => {
+                        emit_op_hash(&view, part, &want, ok, o, f);
+                        head = w.pull().map_err(r)?;
+                        op = ops.next()?;
+                    }
+                },
             }
-            let mut st = wc.prepare_cached(
-                "SELECT new_shard, hash128 FROM bundle_build_ops WHERE bundle_id = ?1 AND new_part = ?2",
-            )?;
-            let mut rows = st.query(params![bundle, part_text(part)])?;
-            while let Some(row) = rows.next()? {
-                let s = u32::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
-                if want.contains(&s) {
-                    let h: Vec<u8> = row.get(1)?;
-                    let h = <[u8; 16]>::try_from(h.as_slice()).map_or(0, u128::from_be_bytes);
-                    f(s, KeyHash(h));
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     fn prefetch_bases(&self, part: Part, sources: &[u32]) -> Result<()> {
@@ -500,47 +494,8 @@ impl BuildKeys for KvBuild<'_> {
         }
         let view = self.view.clone();
         let reg = self.keys.reg.clone();
-        let r = |e| store_err(&reg, &view, e);
-        let (bundle, pt) = (self.bundle, part_text(part));
-        self.with(|_, wc| {
-            let mut missing: BTreeSet<u32> = BTreeSet::new();
-            {
-                let mut st = wc.prepare_cached(
-                    "SELECT 1 FROM bundle_build_based WHERE bundle_id = ?1 AND part = ?2 AND shard = ?3",
-                )?;
-                for s in sources {
-                    if !st.exists(params![bundle, pt, i64::from(*s)])? {
-                        missing.insert(*s);
-                    }
-                }
-            }
-            if missing.is_empty() {
-                return Ok(());
-            }
-            let tx = wc.unchecked_transaction()?;
-            {
-                let mut ins = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO bundle_build_base(bundle_id, part, shard, key, value) VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-                let mut w = view.walk("").map_err(r)?;
-                while let Some((k, rec)) = w.pull().map_err(r)? {
-                    if rec.part != part {
-                        continue;
-                    }
-                    let s = view.shard_of(part, view.hash(k.as_bytes()));
-                    if missing.contains(&s) {
-                        ins.execute(params![bundle, pt, i64::from(s), k, rec.value.cast_signed()])?;
-                    }
-                }
-                let mut done =
-                    tx.prepare_cached("INSERT OR IGNORE INTO bundle_build_based(bundle_id, part, shard) VALUES (?1, ?2, ?3)")?;
-                for s in &missing {
-                    done.execute(params![bundle, pt, i64::from(*s)])?;
-                }
-            }
-            tx.commit()?;
-            Ok(())
-        })
+        self.work()
+            .prefetch_bases(&view, part, sources, |e| store_err(&reg, &view, e))
     }
 
     fn shard_keys(
@@ -549,75 +504,78 @@ impl BuildKeys for KvBuild<'_> {
         sources: &[u32],
         f: &mut dyn FnMut(&str, u64) -> Result<()>,
     ) -> Result<()> {
-        self.prefetch_bases(part, sources)?;
-        self.with(|s, _| s.shard_keys(part, sources, f))
+        if self.fresh {
+            return self.work().fresh_shard_keys(part, sources, f);
+        }
+        let view = self.view.clone();
+        let reg = self.keys.reg.clone();
+        self.work()
+            .merged_shard_keys(&view, part, sources, |e| store_err(&reg, &view, e), f)
     }
 
     fn shard_changes(&self, part: Part, shard: u32) -> Result<Vec<KeyChange>> {
-        self.with(|s, _| s.shard_changes(part, shard))
+        self.work().shard_changes(part, shard)
     }
 
     fn rich_values(&self) -> Result<Vec<u64>> {
         if self.fresh {
-            return self.with(|s, _| s.rich_values());
+            return Ok(self.work().fresh_rich_values());
         }
-        let mut counts = self.view.counts.rich.clone();
-        let bundle = self.bundle;
-        let news = self.with(|_, wc| {
-            let mut st = wc.prepare_cached(
-                "SELECT old_value FROM bundle_build_ops WHERE bundle_id = ?1 AND old_value IS NOT NULL
-                   AND (old_value & 256) <> 0",
-            )?;
-            let mut rows = st.query([bundle])?;
-            while let Some(r) = rows.next()? {
-                let v = r.get::<_, i64>(0)?.cast_unsigned();
-                if let Some(n) = counts.get_mut(&v) {
-                    *n = n.saturating_sub(1);
-                }
-            }
-            let mut st = wc.prepare_cached(
-                "SELECT DISTINCT new_value FROM bundle_build_ops WHERE bundle_id = ?1 AND new_value IS NOT NULL
-                   AND (new_value & 256) <> 0",
-            )?;
-            let v = st
-                .query_map([bundle], |r| Ok(r.get::<_, i64>(0)?.cast_unsigned()))?
-                .collect::<rusqlite::Result<Vec<u64>>>()?;
-            Ok(v)
-        })?;
-        let mut out: Vec<u64> = counts
-            .into_iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|(v, _)| v)
-            .collect();
-        out.extend(news);
-        Ok(out)
+        self.work().ops_rich_values(&self.view.counts.rich)
     }
 
     fn stage_ip_runs(&self, shards: &[(IpShardId, Vec<Run>)]) -> Result<()> {
-        self.with(|s, wc| {
-            let tx = wc.unchecked_transaction()?;
-            s.stage_ip_runs(shards)?;
-            tx.commit()?;
-            Ok(())
-        })
+        self.work().stage_ip_runs(shards)
     }
 
     fn new_ip_runs(&self, shard: IpShardId) -> Result<Vec<Run>> {
-        self.with(|s, _| s.runs_from("bundle_build_ip_runs", shard))
+        self.work().new_ip_runs(shard)
     }
 
     fn new_ip_rich_values(&self) -> Result<Vec<u64>> {
-        self.with(|s, _| s.new_ip_rich_values())
+        self.work().new_ip_rich_values()
     }
 
     fn masked_changes(&self, mask: u64) -> Result<Vec<(String, Option<u64>)>> {
-        // Both kinds of build keep what this reads in the work file: a fresh build's staged
-        // keys, another's ops.
-        self.with(|s, _| s.masked_changes(mask))
+        self.work().masked_changes(self.fresh, mask)
     }
 }
 
 // --- commit ------------------------------------------------------------------------------------
+
+fn emit_head_hash(
+    view: &KeySetView,
+    part: Part,
+    want: &BTreeSet<u32>,
+    key: &str,
+    rec: &KeyRec,
+    f: &mut dyn FnMut(u32, KeyHash),
+) {
+    if rec.part != part {
+        return;
+    }
+    let hash = view.hash(key.as_bytes());
+    let s = view.shard_of(part, hash);
+    if want.contains(&s) {
+        f(s, hash);
+    }
+}
+
+fn emit_op_hash(
+    view: &KeySetView,
+    part: Part,
+    want: &BTreeSet<u32>,
+    key: &str,
+    op: &super::work::CompactOp,
+    f: &mut dyn FnMut(u32, KeyHash),
+) {
+    if let Some((np, ns, _)) = op.new
+        && np == part
+        && want.contains(&ns)
+    {
+        f(ns, view.hash(key.as_bytes()));
+    }
+}
 
 /// A commit's swap, once its transaction committed ([`Prepared::commit`]).
 pub struct Staged {
@@ -715,8 +673,12 @@ struct NewFile {
 
 impl NewFile {
     fn create(reg: &KeyRegistry, kind: KvKind) -> Result<NewFile> {
+        Self::create_with_hint(reg, kind, None)
+    }
+
+    fn create_with_hint(reg: &KeyRegistry, kind: KvKind, expected: Option<u64>) -> Result<NewFile> {
         let tmp = Temp::at(reg.fs(), reg.staging().join(temp_name("kv")));
-        let w = KvWriter::create(reg.fs(), tmp.path(), &reg.staging(), kind)?;
+        let w = KvWriter::create_with_hint(reg.fs(), tmp.path(), &reg.staging(), kind, expected)?;
         Ok(NewFile { tmp, w: Some(w) })
     }
 
@@ -742,16 +704,15 @@ struct Written {
 }
 
 impl Written {
-    fn place(
+    fn place_temp(
         &mut self,
         reg: &KeyRegistry,
         dir: u64,
-        f: NewFile,
+        tmp: Temp,
         meta: &KvMeta,
         name: String,
     ) -> Result<Arc<KvFile>> {
-        let mut placed =
-            control::place_at(reg.fs(), &reg.bundles_root(), &reg.bundle_dir(dir), f.tmp, &name)?;
+        let mut placed = control::place_at(reg.fs(), &reg.bundles_root(), &reg.bundle_dir(dir), tmp, &name)?;
         // A commit that fails takes a directory it made with its last file.
         if let Some(first) = self.placed.first() {
             placed.share_dir(first);
@@ -762,6 +723,17 @@ impl Written {
         self.rows.push(row);
         Ok(file)
     }
+
+    fn place(
+        &mut self,
+        reg: &KeyRegistry,
+        dir: u64,
+        f: NewFile,
+        meta: &KvMeta,
+        name: String,
+    ) -> Result<Arc<KvFile>> {
+        self.place_temp(reg, dir, f.tmp, meta, name)
+    }
 }
 
 /// Writes a base of the keys `next` gives (key order), without the cold ones when `drop_cold`;
@@ -769,10 +741,11 @@ impl Written {
 fn write_base(
     reg: &KeyRegistry,
     drop_cold: bool,
+    expected: Option<u64>,
     counts: &mut Counts,
     next: &mut dyn FnMut() -> Result<Option<(String, KeyRec)>>,
 ) -> Result<Option<(NewFile, KvMeta)>> {
-    let mut f = NewFile::create(reg, KvKind::Base)?;
+    let mut f = NewFile::create_with_hint(reg, KvKind::Base, expected)?;
     let mut buf = Vec::new();
     while let Some((k, rec)) = next()? {
         if drop_cold && rec.part == Part::Cold {
@@ -787,20 +760,6 @@ fn write_base(
     Ok((meta.records > 0).then_some((f, meta)))
 }
 
-fn rec_of(
-    part: Option<String>,
-    value: Option<i64>,
-    tier: Option<String>,
-    rank_at: Option<String>,
-) -> Option<KeyRec> {
-    Some(KeyRec {
-        part: parse_part(part.as_deref()?)?,
-        value: value?.cast_unsigned(),
-        tier,
-        rank_at,
-    })
-}
-
 /// Writes a commit's files under `staging/`, places them in the key set's directory, and makes
 /// its row and view (module docs of [`super`]).
 fn write_commit(
@@ -812,8 +771,10 @@ fn write_commit(
 ) -> Result<Prepared> {
     let reg = &keys.reg;
     let view = reg.view(&plan.bundle);
-    let work = keys.scratch.get(&plan.bundle)?;
-    let b = plan.bundle.as_str();
+    let work = keys.scratch.work_of(&plan.bundle);
+    // Reclaim assembly-only spools (prefetched head bases and per-shard delta spools) before
+    // commit allocates space for the new base/delta files.
+    work.release_assembly_spools();
     let fresh = plan.fresh;
     let assembled = plan.assembled.as_ref();
     let drop_cold = assembled.is_some_and(|a| a.drop_cold);
@@ -841,56 +802,38 @@ fn write_commit(
     let mut kept_keys: Vec<Arc<KvFile>> = Vec::new();
 
     if fresh {
-        counts = Counts::default();
-        let base = work.with(|wc| {
-            let mut st = wc.prepare(
-                "SELECT key, part, value, tier, rank_at FROM bundle_build_fresh WHERE bundle_id = ?1 ORDER BY key",
-            )?;
-            let mut rows = st.query([b])?;
-            write_base(reg, drop_cold, &mut counts, &mut || {
-                Ok(match rows.next()? {
-                    Some(row) => {
-                        let key: String = row.get(0)?;
-                        rec_of(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?).map(|r| (key, r))
-                    }
-                    None => None,
-                })
-            })
-        })?;
-        if let Some((f, meta)) = base {
-            new_keys.push(out.place(reg, dir, f, &meta, KvKind::Base.file_name(seq))?);
+        let (base, fresh_counts) = work.take_fresh_for_commit(drop_cold)?;
+        counts = fresh_counts;
+        if let Some((tmp, meta)) = base {
+            new_keys.push(out.place_temp(reg, dir, tmp, &meta, KvKind::Base.file_name(seq))?);
         }
     } else {
         // The delta: every op's key, its new record or a tombstone.
-        let delta = work.with(|wc| {
-            let mut st = wc.prepare(
-                "SELECT key, old_part, old_value, new_part, new_value, tier, rank_at FROM bundle_build_ops
-                 WHERE bundle_id = ?1 ORDER BY key",
-            )?;
-            let mut rows = st.query([b])?;
-            let mut f = NewFile::create(reg, KvKind::Delta)?;
-            let mut buf = Vec::new();
-            while let Some(row) = rows.next()? {
-                let key: String = row.get(0)?;
-                let old_part: Option<String> = row.get(1)?;
-                let old_value: Option<i64> = row.get(2)?;
-                if let (Some(p), Some(v)) = (old_part.as_deref().and_then(parse_part), old_value) {
-                    counts.count(p, v.cast_unsigned(), false);
-                }
-                match rec_of(row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?) {
-                    Some(rec) => {
-                        counts.count(rec.part, rec.value, true);
-                        buf.clear();
-                        encode_rec(&rec, &mut buf);
-                        f.add(key.as_bytes(), Some(&buf))?;
-                    }
-                    None => f.add(key.as_bytes(), None)?,
-                }
+        let mut f = NewFile::create_with_hint(reg, KvKind::Delta, Some(work.op_count()))?;
+        let mut buf = Vec::new();
+        work.for_each_op(|key, op| {
+            if let Some((p, _, v)) = op.old {
+                counts.count(p, v, false);
             }
-            let meta = f.finish()?;
-            Ok((f, meta))
+            match op.new {
+                Some((part, _, value)) => {
+                    let rec = KeyRec {
+                        part,
+                        value,
+                        tier: op.tier.clone(),
+                        rank_at: op.rank_at.clone(),
+                    };
+                    counts.count(rec.part, rec.value, true);
+                    buf.clear();
+                    encode_rec(&rec, &mut buf);
+                    f.add(key.as_bytes(), Some(&buf))?;
+                }
+                None => f.add(key.as_bytes(), None)?,
+            }
+            Ok(true)
         })?;
-        let (delta, delta_meta) = delta;
+        let delta_meta = f.finish()?;
+        let delta = f;
         let base_bytes = view.keys.first().map_or(0, |f| f.meta().bytes);
         let deltas = view.keys.len().saturating_sub(1) + usize::from(delta_meta.records > 0);
         let delta_bytes: u64 =
@@ -909,17 +852,24 @@ fn write_commit(
             }
             let merged = reg.view_of_files(&plan.bundle, files)?;
             let mut walk = merged.walk("")?;
+            let expected = counts.hot + if drop_cold { 0 } else { counts.cold };
             let mut fresh_counts = Counts {
                 ip_rich: counts.ip_rich.clone(),
                 ..Counts::default()
             };
-            let base = write_base(reg, drop_cold, &mut fresh_counts, &mut || match walk.pull() {
-                Ok(next) => Ok(next),
-                Err(e) if walk.failed_in() == Some(delta_path.as_path()) => {
-                    Err(anyhow::Error::new(e).context("a commit's new delta"))
-                }
-                Err(e) => Err(r(e)),
-            })?;
+            let base = write_base(
+                reg,
+                drop_cold,
+                Some(expected),
+                &mut fresh_counts,
+                &mut || match walk.pull() {
+                    Ok(next) => Ok(next),
+                    Err(e) if walk.failed_in() == Some(delta_path.as_path()) => {
+                        Err(anyhow::Error::new(e).context("a commit's new delta"))
+                    }
+                    Err(e) => Err(r(e)),
+                },
+            )?;
             counts = fresh_counts;
             drop(delta);
             if let Some((f, meta)) = base {
@@ -938,7 +888,7 @@ fn write_commit(
     let ip_changed: Vec<IpShardId> = assembled.map(|a| a.ip_changed.clone()).unwrap_or_default();
     let runs = if fresh || !ip_changed.is_empty() {
         let changed: BTreeSet<String> = ip_changed.iter().map(ToString::to_string).collect();
-        let (file, ip_rich) = write_runs(reg, &view, &work, b, fresh, &changed)?;
+        let (file, ip_rich) = write_runs(reg, &view, &work, fresh, &changed)?;
         counts.ip_rich = ip_rich;
         match file {
             Some((f, meta)) => Some(out.place(reg, dir, f, &meta, KvKind::Runs.file_name(seq + 2))?),
@@ -1006,8 +956,7 @@ fn write_commit(
 fn write_runs(
     reg: &KeyRegistry,
     view: &Arc<KeySetView>,
-    work: &super::scratch::WorkDb,
-    bundle: &str,
+    work: &BuildWork,
     fresh: bool,
     changed: &BTreeSet<String>,
 ) -> Result<(Option<(NewFile, KvMeta)>, Vec<(String, u64)>)> {
@@ -1052,42 +1001,22 @@ fn write_runs(
             }
             Ok(())
         };
-    work.with(|wc| {
-        let mut st = wc.prepare_cached(
-            "SELECT \"first\", \"last\", value FROM bundle_build_ip_runs WHERE bundle_id = ?1 AND ip_shard = ?2
-             ORDER BY \"first\"",
-        )?;
-        let mut val = Vec::with_capacity(24);
-        for name in changed {
-            // A shard's runs come after those of every shard whose name is before its own.
-            let mut prefix = name.as_bytes().to_vec();
-            prefix.push(0);
-            copy_old(&mut f, &mut rich, Some(&prefix))?;
-            let Ok(shard) = name.parse::<IpShardId>() else {
-                return Err(anyhow!("address shard {name} does not parse"));
-            };
-            let mut rows = st.query(params![bundle, name])?;
-            while let Some(row) = rows.next()? {
-                let first: Vec<u8> = row.get(0)?;
-                let last: Vec<u8> = row.get(1)?;
-                let v: i64 = row.get(2)?;
-                let (Ok(first), Ok(last)) = (<[u8; 16]>::try_from(first.as_slice()), <[u8; 16]>::try_from(last.as_slice()))
-                else {
-                    continue;
-                };
-                let run = Run {
-                    first: u128::from_be_bytes(first),
-                    last: u128::from_be_bytes(last),
-                    value: picket_bundle::Value::from_stored(v.cast_unsigned()),
-                };
-                note(&mut rich, shard, &run);
-                val.clear();
-                run_value(run.last, run.value.0, &mut val);
-                f.add(&run_key(name, run.first), Some(&val))?;
-            }
-        }
-        Ok(())
-    })?;
+    let mut val = Vec::with_capacity(24);
+    for name in changed {
+        // A shard's runs come after those of every shard whose name is before its own.
+        let mut prefix = name.as_bytes().to_vec();
+        prefix.push(0);
+        copy_old(&mut f, &mut rich, Some(&prefix))?;
+        let Ok(shard) = name.parse::<IpShardId>() else {
+            return Err(anyhow!("address shard {name} does not parse"));
+        };
+        work.for_each_ip_run(shard, |run| {
+            note(&mut rich, shard, &run);
+            val.clear();
+            run_value(run.last, run.value.0, &mut val);
+            f.add(&run_key(name, run.first), Some(&val))
+        })?;
+    }
     copy_old(&mut f, &mut rich, None)?;
     let meta = f.finish()?;
     let file = (meta.records > 0).then_some((f, meta));

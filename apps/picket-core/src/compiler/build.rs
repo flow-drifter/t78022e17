@@ -427,22 +427,7 @@ impl BuildJob {
                     Phase::Cancellations
                 }
             }
-            Phase::Warnings => {
-                let state = self.state.clone();
-                if !self.ctx()?.warn_started {
-                    let check = super::warn::WarnCheck::new(&state, self.ctx()?).await?;
-                    let ctx = self.ctx()?;
-                    ctx.warn = check;
-                    ctx.warn_started = true;
-                }
-                if !super::warn::check_step(&state, self.ctx()?).await? {
-                    Phase::Warnings
-                } else if self.ctx()?.spec.has_edge_bundle() {
-                    Phase::Assemble(super::assemble::Stage::Plan)
-                } else {
-                    Phase::Commit
-                }
-            }
+            Phase::Warnings => self.warnings_step().await?,
             Phase::Assemble(stage) => {
                 let state = self.state.clone();
                 match super::assemble::step(&state, self.ctx()?, stage).await? {
@@ -461,6 +446,38 @@ impl BuildJob {
             Step::Done
         } else {
             Step::More
+        })
+    }
+
+    /// Runs one warning-check step and releases the changed-key set once warnings finish.
+    async fn warnings_step(&mut self) -> Result<Phase> {
+        let state = self.state.clone();
+        if !self.ctx()?.warn_started {
+            let check = super::warn::WarnCheck::new(&state, self.ctx()?).await?;
+            let ctx = self.ctx()?;
+            ctx.warn = check;
+            ctx.warn_started = true;
+        }
+        if !super::warn::check_step(&state, self.ctx()?).await? {
+            return Ok(Phase::Warnings);
+        }
+        // Compilation, cancellations and warning checks have finished reading the changed-key set;
+        // release any spilled changed-key files for every bundle kind (edge, warn, reference)
+        // before base assembly and commit.
+        let b = self.bundle.clone();
+        let fresh = self.ctx()?.mode == Mode::Fresh;
+        let keyset = state.keys.clone();
+        state
+            .db
+            .read(move |c| {
+                keyset.build(c, &b, fresh).release_changed();
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        Ok(if self.ctx()?.spec.has_edge_bundle() {
+            Phase::Assemble(super::assemble::Stage::Plan)
+        } else {
+            Phase::Commit
         })
     }
 
