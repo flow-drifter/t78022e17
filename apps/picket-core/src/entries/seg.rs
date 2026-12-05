@@ -110,6 +110,143 @@ impl<'c> SegEntries<'c> {
         r.map_err(|e| self.fail(v, e))
     }
 
+    /// [`EntrySource::feed_keys`], stopping after `scan` merged records
+    /// ([`EntrySource::feed_keys_bounded`]). Records count as a key's (or an address and key's)
+    /// group is read, so a page ends on a whole group: its cursor names the group with the
+    /// largest id, which skips the rest of it on resume.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "feed_keys' arguments and the scan budget"
+    )]
+    fn feed_keys_scan(
+        &self,
+        (feed, run): FeedRun<'_>,
+        rule_type: RuleType,
+        range: Option<(&str, &str)>,
+        filter: KeyFilter,
+        cursor: Option<&KeyCursor>,
+        limit: usize,
+        scan: usize,
+    ) -> Result<Page<KeyCursor>> {
+        let Some(v) = self.view(feed, run)? else {
+            return Ok(empty());
+        };
+        let mut entries = Vec::new();
+        let mut group: Vec<Rec> = Vec::new();
+        let mut scanned = 0usize;
+        // The entries without an address, by (key, id): the sections hold a key's entries
+        // together, in the order of their identities, so each key's are put in id order here.
+        if cursor.is_none_or(|c| c.ip.is_none()) {
+            let mut walk = Keyed::new(&v.segs, rule_type);
+            let start = cursor
+                .map(|c| c.key.as_str())
+                .or(range.map(|(lo, _)| lo))
+                .unwrap_or("");
+            self.st(&v, walk.seek(start.as_bytes()))?;
+            while let Some(key) = self.st(&v, walk.next_key(&mut group, None))? {
+                if range.is_some_and(|(_, hi)| key.as_str() >= hi) {
+                    break;
+                }
+                // The group at the cursor's key was examined by the page before: it neither
+                // counts nor ends this one, so every bounded page moves its cursor forward.
+                let past = cursor.is_none_or(|c| key.as_str() > c.key.as_str());
+                if past {
+                    scanned = scanned.saturating_add(group.len());
+                }
+                group.retain(|r| r.rule_type == rule_type && r.addr.is_none() && v.live(r, run));
+                group.sort_by_key(|r| r.id);
+                for r in group.drain(..) {
+                    let id = signed(r.id);
+                    if cursor.is_some_and(|c| (key.as_str(), id) <= (c.key.as_str(), c.id))
+                        || !filter.takes(r.kind, r.flags)
+                    {
+                        continue;
+                    }
+                    entries.push(entry(&v, r, false));
+                    if entries.len() >= limit {
+                        return Ok(Page {
+                            entries,
+                            next: Some(KeyCursor { ip: None, key, id }),
+                        });
+                    }
+                }
+                if past && scanned >= scan {
+                    return Ok(Page {
+                        entries,
+                        next: Some(KeyCursor {
+                            ip: None,
+                            key,
+                            id: i64::MAX,
+                        }),
+                    });
+                }
+            }
+            if rule_type != RuleType::Ip {
+                return Ok(Page { entries, next: None });
+            }
+        }
+        // The address rules, by (first address, last address, key, id).
+        let after = cursor.and_then(|c| c.ip.map(|ip| (ip, c.key.as_str(), c.id)));
+        let mut m = Merge::with_features(&v.segs, Sect::Addr, feature::IP);
+        if let Some(((first, _), _, _)) = &after {
+            self.st(&v, m.seek(first))?;
+        }
+        while let Some(head) = self.st(&v, m.pull())? {
+            let Some(addr) = head.addr else {
+                scanned = scanned.saturating_add(1);
+                continue;
+            };
+            let key = head.key.clone();
+            group.clear();
+            group.push(head);
+            while self
+                .st(&v, m.peek())?
+                .is_some_and(|r| r.addr == Some(addr) && r.key == key)
+            {
+                group.extend(self.st(&v, m.pull())?);
+            }
+            // The seek lands on the first address: the groups up to the cursor's were examined
+            // by the pages before, so they neither count nor end this one.
+            let past = after.is_none_or(|(ip, k, _)| (addr, key.as_str()) > (ip, k));
+            if past {
+                scanned = scanned.saturating_add(group.len());
+            }
+            group.retain(|r| r.rule_type == RuleType::Ip && v.live(r, run));
+            group.sort_by_key(|r| r.id);
+            for r in group.drain(..) {
+                let id = signed(r.id);
+                if after.is_some_and(|at| (addr, key.as_str(), id) <= at)
+                    || !filter.takes(r.kind, r.flags)
+                    || range.is_some_and(|(lo, hi)| key.as_str() < lo || key.as_str() >= hi)
+                {
+                    continue;
+                }
+                entries.push(entry(&v, r, false));
+                if entries.len() >= limit {
+                    return Ok(Page {
+                        entries,
+                        next: Some(KeyCursor {
+                            ip: Some(addr),
+                            key,
+                            id,
+                        }),
+                    });
+                }
+            }
+            if past && scanned >= scan {
+                return Ok(Page {
+                    entries,
+                    next: Some(KeyCursor {
+                        ip: Some(addr),
+                        key,
+                        id: i64::MAX,
+                    }),
+                });
+            }
+        }
+        Ok(Page { entries, next: None })
+    }
+
     /// The store that answers for `feed` at `run`; `None` when none does (nothing is live).
     fn view(&self, feed: &str, run: i64) -> Result<Option<Arc<FeedView>>> {
         resolve_view(&self.reg, feed, run)
@@ -1030,6 +1167,13 @@ impl Keyed {
         Ok(())
     }
 
+    /// Parks the merges ([`Merge::park`]) while the walk stands idle.
+    fn park(&mut self) {
+        for m in &mut self.merges {
+            m.park();
+        }
+    }
+
     fn peek_key(&mut self) -> store::Result<Option<String>> {
         let mut key: Option<String> = None;
         for m in &mut self.merges {
@@ -1233,96 +1377,27 @@ impl EntrySource for SegEntries<'_> {
 
     fn feed_keys(
         &self,
-        (feed, run): FeedRun<'_>,
+        feed: FeedRun<'_>,
         rule_type: RuleType,
         range: Option<(&str, &str)>,
         filter: KeyFilter,
         cursor: Option<&KeyCursor>,
         limit: usize,
     ) -> Result<Page<KeyCursor>> {
-        let Some(v) = self.view(feed, run)? else {
-            return Ok(empty());
-        };
-        let mut entries = Vec::new();
-        let mut group: Vec<Rec> = Vec::new();
-        // The entries without an address, by (key, id): the sections hold a key's entries
-        // together, in the order of their identities, so each key's are put in id order here.
-        if cursor.is_none_or(|c| c.ip.is_none()) {
-            let mut walk = Keyed::new(&v.segs, rule_type);
-            let start = cursor
-                .map(|c| c.key.as_str())
-                .or(range.map(|(lo, _)| lo))
-                .unwrap_or("");
-            self.st(&v, walk.seek(start.as_bytes()))?;
-            while let Some(key) = self.st(&v, walk.next_key(&mut group, None))? {
-                if range.is_some_and(|(_, hi)| key.as_str() >= hi) {
-                    break;
-                }
-                group.retain(|r| r.rule_type == rule_type && r.addr.is_none() && v.live(r, run));
-                group.sort_by_key(|r| r.id);
-                for r in group.drain(..) {
-                    let id = signed(r.id);
-                    if cursor.is_some_and(|c| (key.as_str(), id) <= (c.key.as_str(), c.id))
-                        || !filter.takes(r.kind, r.flags)
-                    {
-                        continue;
-                    }
-                    entries.push(entry(&v, r, false));
-                    if entries.len() >= limit {
-                        return Ok(Page {
-                            entries,
-                            next: Some(KeyCursor { ip: None, key, id }),
-                        });
-                    }
-                }
-            }
-            if rule_type != RuleType::Ip {
-                return Ok(Page { entries, next: None });
-            }
-        }
-        // The address rules, by (first address, last address, key, id).
-        let after = cursor.and_then(|c| c.ip.map(|ip| (ip, c.key.as_str(), c.id)));
-        let mut m = Merge::with_features(&v.segs, Sect::Addr, feature::IP);
-        if let Some(((first, _), _, _)) = &after {
-            self.st(&v, m.seek(first))?;
-        }
-        while let Some(head) = self.st(&v, m.pull())? {
-            let Some(addr) = head.addr else {
-                continue;
-            };
-            let key = head.key.clone();
-            group.clear();
-            group.push(head);
-            while self
-                .st(&v, m.peek())?
-                .is_some_and(|r| r.addr == Some(addr) && r.key == key)
-            {
-                group.extend(self.st(&v, m.pull())?);
-            }
-            group.retain(|r| r.rule_type == RuleType::Ip && v.live(r, run));
-            group.sort_by_key(|r| r.id);
-            for r in group.drain(..) {
-                let id = signed(r.id);
-                if after.is_some_and(|at| (addr, key.as_str(), id) <= at)
-                    || !filter.takes(r.kind, r.flags)
-                    || range.is_some_and(|(lo, hi)| key.as_str() < lo || key.as_str() >= hi)
-                {
-                    continue;
-                }
-                entries.push(entry(&v, r, false));
-                if entries.len() >= limit {
-                    return Ok(Page {
-                        entries,
-                        next: Some(KeyCursor {
-                            ip: Some(addr),
-                            key,
-                            id,
-                        }),
-                    });
-                }
-            }
-        }
-        Ok(Page { entries, next: None })
+        self.feed_keys_scan(feed, rule_type, range, filter, cursor, limit, usize::MAX)
+    }
+
+    fn feed_keys_bounded(
+        &self,
+        feed: FeedRun<'_>,
+        rule_type: RuleType,
+        range: Option<(&str, &str)>,
+        filter: KeyFilter,
+        cursor: Option<&KeyCursor>,
+        limit: usize,
+        scan: usize,
+    ) -> Result<Page<KeyCursor>> {
+        self.feed_keys_scan(feed, rule_type, range, filter, cursor, limit, scan.max(1))
     }
 
     fn keys_between(
@@ -1944,12 +2019,15 @@ impl RangeHeap {
         }
     }
 
+    /// Seeks every stream to `after` for its first key. A stream that waits in the heap is
+    /// parked ([`Keyed::park`]): one subtree query over a bundle of hundreds of feeds would
+    /// otherwise pin a decoded block per segment cursor of every feed, outside the shared block
+    /// cache (#64). The stream reads its block again when the heap pops it.
     fn initialize(&mut self, reg: &Registry, report_damage: bool, after: &str) -> Result<()> {
         for (idx, s) in self.streams.iter_mut().enumerate() {
-            if let Some((k, tag)) = s
-                .init_at(after)
-                .map_err(|e| fail_view(reg, report_damage, &s.view, e))?
-            {
+            let first = s.init_at(after);
+            s.keyed.park();
+            if let Some((k, tag)) = first.map_err(|e| fail_view(reg, report_damage, &s.view, e))? {
                 self.heap.push(Reverse((k, tag, idx)));
             }
         }
@@ -1967,10 +2045,9 @@ impl RangeHeap {
         hi: &str,
     ) -> Result<()> {
         let s = &mut self.streams[idx];
-        if let Some((k, tag)) = s
-            .advance_bounded(after, hi)
-            .map_err(|e| fail_view(reg, report_damage, &s.view, e))?
-        {
+        let next = s.advance_bounded(after, hi);
+        s.keyed.park();
+        if let Some((k, tag)) = next.map_err(|e| fail_view(reg, report_damage, &s.view, e))? {
             self.heap.push(Reverse((k, tag, idx)));
         }
         Ok(())
@@ -3273,6 +3350,33 @@ mod tests {
         }
     }
 
+    /// Every page of a [`EntrySource::feed_keys_bounded`] read: a page may be short, or empty,
+    /// before the end. Returns the entries and the number of pages.
+    fn drain_bounded(
+        limit: usize,
+        mut read: impl FnMut(Option<&KeyCursor>) -> Page<KeyCursor>,
+    ) -> (Vec<Entry>, usize) {
+        let mut out = Vec::new();
+        let mut cursor: Option<KeyCursor> = None;
+        let mut pages = 0;
+        loop {
+            let page = read(cursor.as_ref());
+            pages += 1;
+            assert!(page.entries.len() <= limit);
+            if page.entries.len() == limit {
+                assert!(page.next.is_some(), "a full page is never the last");
+            }
+            out.extend(page.entries);
+            match page.next {
+                Some(c) => {
+                    assert!(cursor.as_ref() != Some(&c), "a bounded page must move its cursor");
+                    cursor = Some(c);
+                }
+                None => return (out, pages),
+            }
+        }
+    }
+
     fn compare(w: &World, rng: &mut Rng) {
         let feeds = ["a", "b", "nope"];
         let last = signed(w.next_run);
@@ -3343,6 +3447,21 @@ mod tests {
                                         drain(limit, |c| s.feed_keys(at, t, range, filter, c, limit).unwrap())
                                     },
                                 );
+                                // Bounded pages end early, but together they hold the same.
+                                for scan in [1, 3] {
+                                    w.same(
+                                        &format!(
+                                            "feed_keys_bounded {at:?} {t:?} {filter:?} {range:?} {limit} {scan}"
+                                        ),
+                                        |s| {
+                                            drain_bounded(limit, |c| {
+                                                s.feed_keys_bounded(at, t, range, filter, c, limit, scan)
+                                                    .unwrap()
+                                            })
+                                            .0
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -3478,6 +3597,59 @@ mod tests {
             w.run(&mut rng, "a", 5, true);
             compare(&w, &mut rng);
         }
+    }
+
+    /// #64: an `ip` feed of plain addresses holds no keyed block, so an unbounded keyed-blocks
+    /// page reads the whole address section to say so. A bounded one stops at its budget with
+    /// an empty page and a cursor, and its pages together find the one literal.
+    #[test]
+    fn a_bounded_key_scan_yields_on_an_address_feed_without_keyed_blocks() {
+        use crate::store::record::tests::cidr;
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, _mem) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let mut recs: Vec<Rec> = (0..1000u64)
+            .map(|i| cidr(i + 1, &format!("10.{}.{}.0/24", i / 256, i % 256), 1))
+            .collect();
+        let mut lit = cidr(5000, "192.0.2.7", 1);
+        lit.kind = Kind::IpLiteral;
+        lit.raw = "||192.0.2.7^".to_string();
+        recs.push(lit);
+        write(&fs, "/d/staging/addrs.seg", recs);
+        let seg = Segment::open(&fs, Path::new("/d/staging/addrs.seg"), None).unwrap();
+        let row = control::ensure_store(&w.c, "ips").unwrap();
+        reg.install(row.view(vec![seg]));
+        let s = SegEntries::new(&w.c, reg);
+        let at = ("ips", HEAD);
+
+        let first = s
+            .feed_keys_bounded(at, RuleType::Ip, None, KeyFilter::KeyedBlocks, None, 50, 100)
+            .unwrap();
+        assert!(
+            first.entries.is_empty(),
+            "no keyed block among the first 100 addresses"
+        );
+        assert!(
+            first.next.is_some(),
+            "the budget ends the page before the feed does"
+        );
+
+        let (got, pages) = drain_bounded(50, |c| {
+            s.feed_keys_bounded(at, RuleType::Ip, None, KeyFilter::KeyedBlocks, c, 50, 100)
+                .unwrap()
+        });
+        let all = s
+            .feed_keys(at, RuleType::Ip, None, KeyFilter::KeyedBlocks, None, 50)
+            .unwrap();
+        assert_eq!(got, all.entries);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, Kind::IpLiteral);
+        assert!(
+            (10..=12).contains(&pages),
+            "1001 records at 100 a page took {pages} pages"
+        );
     }
 
     #[test]
@@ -4555,5 +4727,73 @@ mod tests {
             !reader.range.as_ref().unwrap().streams[0].ended,
             "RangeHeap must stop at hi instead of scanning closed keys to EOF"
         );
+    }
+
+    /// #64: the range heap seeks every feed's stream for its first key, but a stream waiting in
+    /// the heap pins no decoded block: one subtree query over many feeds holds none of theirs
+    /// once it returns, and the next query reads them again with the same answers.
+    #[test]
+    fn range_heap_streams_waiting_in_the_heap_pin_no_blocks() {
+        use crate::store::record::tests::name;
+        use crate::store::segment::tests::write;
+
+        let w = World::new();
+        let (fs, _mem) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let mut pairs = Vec::new();
+        let mut next_id = 1u64;
+        for f in 0..40u64 {
+            let feed = format!("f{f:02}");
+            let mut segs = Vec::new();
+            for s in 0..3u64 {
+                let recs: Vec<Rec> = (0..300u64)
+                    .map(|k| {
+                        next_id += 1;
+                        name(next_id, &format!("h{k:03}-{f}-{s}.sub.example"), 1)
+                    })
+                    .collect();
+                let path = format!("/d/staging/{feed}-{s}.seg");
+                write(&fs, &path, recs);
+                segs.push(Segment::open(&fs, Path::new(&path), None).unwrap());
+            }
+            let row = control::ensure_store(&w.c, &feed).unwrap();
+            reg.install(row.view(segs));
+            pairs.push(feed);
+        }
+        let feeds: Vec<FeedRun<'_>> = pairs.iter().map(|f| (f.as_str(), HEAD)).collect();
+        let mut reader = OrderedEntries::open(reg, &feeds, true).unwrap();
+        let pinned = |reader: &OrderedEntries| {
+            reader
+                .range
+                .as_ref()
+                .unwrap()
+                .streams
+                .iter()
+                .filter(|s| s.keyed.merges.iter().any(Merge::holds_blocks))
+                .count()
+        };
+
+        let first = reader.keys_between("example.sub.", "example.sub/", 1).unwrap();
+        assert_eq!(first, vec!["example.sub.h000-0-0"]);
+        assert_eq!(reader.range.as_ref().unwrap().streams.len(), 40);
+        assert_eq!(pinned(&reader), 0, "no idle stream keeps a decoded block");
+
+        // Paging on from the parked positions gives what one long query gives.
+        let mut paged = first;
+        loop {
+            let after = paged.last().unwrap().clone();
+            let page = reader.keys_between(&after, "example.sub/", 500).unwrap();
+            assert_eq!(pinned(&reader), 0);
+            if page.is_empty() {
+                break;
+            }
+            paged.extend(page);
+        }
+        let mut fresh = OrderedEntries::open(reader.reg.clone(), &feeds, true).unwrap();
+        let all = fresh
+            .keys_between("example.sub.", "example.sub/", 100_000)
+            .unwrap();
+        assert_eq!(all.len(), 40 * 3 * 300);
+        assert_eq!(paged, all);
     }
 }

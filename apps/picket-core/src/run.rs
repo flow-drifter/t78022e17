@@ -98,13 +98,58 @@ pub async fn start(
     start_with(data_dir, shutdown, StartOptions::default()).await
 }
 
-/// Opens a Core data directory and builds [`SharedState`] without starting background schedulers,
+/// A core's state opened without its background work ([`open_headless`]): no heavy-lane worker,
+/// no periodic watches, no listeners.
+///
+/// Nothing closes the heavy lane of such a state when its work stops, as the worker does in a
+/// running core. A job queued there can hold the state (the stores' maintenance a publish past
+/// [`crate::store::maintain::MAX_DELTAS`] queues does), and the state holds the lane: a cycle
+/// that would keep the state, and the data directory's lock with it, until the process exits.
+/// Dropping a `Headless` closes the lane first ([`crate::scheduler::HeavyLane::close`]), on every
+/// path: a finished run, an error, a cancellation. Its queued jobs are dropped, and the state
+/// and the lock go with the last other reference.
+pub struct Headless {
+    state: SharedState,
+    close_on_drop: bool,
+}
+
+impl Headless {
+    /// The state, for the caller's own references; a clone that outlives the `Headless` keeps
+    /// the state (and the lock) until it is dropped too.
+    pub fn state(&self) -> &SharedState {
+        &self.state
+    }
+
+    /// Lets go without closing the lane: its worker runs now, and closes it when it stops
+    /// ([`start_with`]).
+    fn worker_started(mut self) {
+        self.close_on_drop = false;
+    }
+}
+
+impl std::ops::Deref for Headless {
+    type Target = SharedState;
+
+    fn deref(&self) -> &SharedState {
+        &self.state
+    }
+}
+
+impl Drop for Headless {
+    fn drop(&mut self) {
+        if self.close_on_drop {
+            self.state.scheduler.heavy.close();
+        }
+    }
+}
+
+/// Opens a Core data directory and builds its state without starting background schedulers,
 /// periodic watches, or network listeners (used by [`start_with`] and headless benchmarks/tools).
 pub async fn open_headless(
     data_dir: &Path,
     shutdown: CancellationToken,
     opts: StartOptions,
-) -> Result<SharedState, ExitError> {
+) -> Result<Headless, ExitError> {
     let _ = instance::require_marker(data_dir)?;
     // Before anything changes: another process (an older core still running, a CLI) may use
     // the directory.
@@ -119,7 +164,7 @@ pub async fn open_headless_locked(
     shutdown: CancellationToken,
     opts: StartOptions,
     dir_lock: instance::DataDirLock,
-) -> Result<SharedState, ExitError> {
+) -> Result<Headless, ExitError> {
     instance::verify_held_lock(&dir_lock, data_dir)?;
     let marker = instance::require_marker(data_dir)?;
     instance::clean_at_start(data_dir)
@@ -224,53 +269,56 @@ pub async fn open_headless_locked(
         tracing::error!(bundle = %d.bundle, why = %d.why, "a bundle's key set is damaged; the bundle builds in full");
     }
     let entries = crate::entries::Entries::new(stores);
-    Ok(Arc::new(AppState {
-        data_dir: data_dir.to_path_buf(),
-        marker,
-        config: ConfigStore::with_modules(
-            db.clone(),
-            secrets_key.map(Arc::new),
-            settings,
-            opts.modules.clone(),
-        ),
-        auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
-        alerts,
-        scheduler: Scheduler::new(),
-        retention: crate::retention::Retention::default(),
-        events,
-        identity: Arc::new(identity),
-        lanca: ArcSwap::from_pointee(lanca),
-        lanca_rt: Default::default(),
-        core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
-        web_cert: std::sync::OnceLock::new(),
-        clock: clock.clone(),
-        dir_lock,
-        edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone()),
-        logs: Arc::new(crate::logs::Ingest::new(log_writer)),
-        analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
-        metrics: Arc::new(crate::metrics::Metrics::default()),
-        feeds: Arc::new(crate::feeds::Feeds::with_clock(
-            opts.feed_http.clone(),
-            opts.modules.downloads.as_ref().clone(),
-            opts.transport.clone(),
-            clock,
-        )),
-        entries,
-        keys: crate::compiler::keyset::Keys::new(key_sets, &data_dir.join("staging")),
-        compiler: crate::compiler::Compiler::default(),
-        lists: crate::lists::Lists::default(),
-        lookups: Arc::new(crate::lookups::Lookups::with_registry(
-            opts.modules.lookups.clone(),
-        )),
-        dnssec: Arc::new(crate::dnssec::Dnssec::default()),
-        browser_extension: Arc::new(crate::web::browser_extension::Builds::new(
-            opts.browser_extension_dir.clone(),
-        )),
-        restore: Arc::default(),
-        shutdown,
-        metrics_db,
-        db,
-    }))
+    Ok(Headless {
+        state: Arc::new(AppState {
+            data_dir: data_dir.to_path_buf(),
+            marker,
+            config: ConfigStore::with_modules(
+                db.clone(),
+                secrets_key.map(Arc::new),
+                settings,
+                opts.modules.clone(),
+            ),
+            auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
+            alerts,
+            scheduler: Scheduler::new(),
+            retention: crate::retention::Retention::default(),
+            events,
+            identity: Arc::new(identity),
+            lanca: ArcSwap::from_pointee(lanca),
+            lanca_rt: Default::default(),
+            core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
+            web_cert: std::sync::OnceLock::new(),
+            clock: clock.clone(),
+            dir_lock,
+            edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone()),
+            logs: Arc::new(crate::logs::Ingest::new(log_writer)),
+            analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
+            metrics: Arc::new(crate::metrics::Metrics::default()),
+            feeds: Arc::new(crate::feeds::Feeds::with_clock(
+                opts.feed_http.clone(),
+                opts.modules.downloads.as_ref().clone(),
+                opts.transport.clone(),
+                clock,
+            )),
+            entries,
+            keys: crate::compiler::keyset::Keys::new(key_sets, &data_dir.join("staging")),
+            compiler: crate::compiler::Compiler::default(),
+            lists: crate::lists::Lists::default(),
+            lookups: Arc::new(crate::lookups::Lookups::with_registry(
+                opts.modules.lookups.clone(),
+            )),
+            dnssec: Arc::new(crate::dnssec::Dnssec::default()),
+            browser_extension: Arc::new(crate::web::browser_extension::Builds::new(
+                opts.browser_extension_dir.clone(),
+            )),
+            restore: Arc::default(),
+            shutdown,
+            metrics_db,
+            db,
+        }),
+        close_on_drop: true,
+    })
 }
 
 /// [`start`] with other options (tests: a test release and its key).
@@ -279,7 +327,9 @@ pub async fn start_with(
     shutdown: CancellationToken,
     opts: StartOptions,
 ) -> Result<(SharedState, RunInfo), ExitError> {
-    let state = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
+    // Until the heavy lane's worker starts, a failed start closes the lane as it drops.
+    let headless = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
+    let state = headless.state().clone();
 
     // `job` UI events from the first job on, and the coalesced ones (api.md §7).
     // Live defaults (#12): lookup providers' effective definitions as this release resolves them,
@@ -308,6 +358,7 @@ pub async fn start_with(
     crate::web::events::forward_jobs(&state);
     crate::web::events::forward_coalesced(&state);
     state.scheduler.start(shutdown.clone());
+    headless.worker_started();
     state.clock.clone().spawn(shutdown.clone());
     state.retention.register(Arc::new(crate::logs::LogRetention));
     state

@@ -107,6 +107,20 @@ impl Merge {
         }
     }
 
+    /// Parks every cursor ([`Cursor::park`]): the merge keeps its place and pins no decoded
+    /// block until it moves again.
+    pub fn park(&mut self) {
+        for c in &mut self.cursors {
+            c.park();
+        }
+    }
+
+    /// True when some cursor holds a decoded block (tests).
+    #[cfg(test)]
+    pub(crate) fn holds_blocks(&self) -> bool {
+        self.cursors.iter().any(Cursor::holds_block)
+    }
+
     /// The cursor on the next entry's newest record.
     fn best(&self) -> Option<usize> {
         let mut best: Option<(usize, &Rec)> = None;

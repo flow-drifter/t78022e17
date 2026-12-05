@@ -1163,3 +1163,90 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
         "pattern-only reference recheck must not match plain IpRange: {open:?}"
     );
 }
+
+/// The `by_feed_id` of the open warning of block feed `feed` on `value`.
+async fn by_feed(c: &Core, value: &str, feed: &str) -> Option<String> {
+    let (value, feed) = (value.to_string(), feed.to_string());
+    c.state
+        .db
+        .read(move |db| {
+            let mut st = db.prepare(
+                "SELECT by_feed_id FROM warnings WHERE status = 'open' AND value = ?1 AND feed_id = ?2",
+            )?;
+            let v = st
+                .query_map([value, feed], |r| r.get::<_, Option<String>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(v.len() <= 1, "one open warning per value and feed: {v:?}");
+            Ok::<_, anyhow::Error>(v.into_iter().next().flatten())
+        })
+        .await
+        .unwrap()
+}
+
+/// #64: an IPv4 literal (`||1.2.3.4^`) that a reference bundle matches both by name (`||3.4^`
+/// in one feed) and by address (`1.2.3.0/24` in another) names the same matching feed whichever
+/// path saw it last: a fresh build (keys, then IP rules), an incremental build touching only DNS
+/// rules or only IP rules, and a recheck from scratch. The keyed match comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dual_matched_ipv4_literal_names_one_matching_feed_on_every_path() {
+    let c = core().await;
+    manual_feed(&c, "ref_ip", json!({"format": "plain"})).await;
+    manual_feed(&c, "ref_dns", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "ref-mix",
+        json!({
+            "id": "ref-mix",
+            "name": "ref-mix",
+            "purpose": "reference",
+            "feeds": [{"feed": "ref_ip"}, {"feed": "ref_dns"}]
+        }),
+    )
+    .await;
+    save(&c, "ref_ip", "1.2.3.0/24\n").await;
+    save(&c, "ref_dns", "||3.4^\n").await;
+    build(&c, "ref-mix").await;
+
+    manual_feed(&c, "f_dns", json!({"safety_check_against": ["ref-mix"]})).await;
+    manual_feed(&c, "f_ip", json!({"safety_check_against": ["ref-mix"]})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "wb",
+        json!({"id": "wb", "name": "wb", "feeds": [{"feed": "f_dns"}, {"feed": "f_ip"}]}),
+    )
+    .await;
+    save(&c, "f_dns", "||unrelated.example^\n").await;
+    save(&c, "f_ip", "||1.2.3.4^\n").await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    let want = Some("ref_dns".to_string());
+    assert_eq!(by_feed(&c, "1.2.3.4", "f_ip").await, want, "the first build");
+
+    // DNS rules only: the literal is revisited by key (`||3.4^` puts it in a changed subtree).
+    save(&c, "f_dns", "||unrelated.example^\n||3.4^\n").await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    assert_eq!(by_feed(&c, "1.2.3.4", "f_ip").await, want, "a DNS-only build");
+
+    // IP rules: the literal's own feed changes, so its IP rows are checked again.
+    save(&c, "f_ip", "||1.2.3.4^\n||5.6.7.8^\n").await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    assert_eq!(by_feed(&c, "1.2.3.4", "f_ip").await, want, "an IP build");
+
+    // A recheck from an empty table: keys, then IP rules.
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM warnings", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::compiler::warn::recheck(&c.state, Some("ref-mix"))
+        .await
+        .unwrap();
+    assert_eq!(by_feed(&c, "1.2.3.4", "f_ip").await, want, "a fresh recheck");
+}

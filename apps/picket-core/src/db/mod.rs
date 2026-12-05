@@ -152,12 +152,17 @@ pub fn wal_bytes(db: &Path) -> u64 {
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send>;
 
+/// Told how long each [`Db::write`] held the writer, on the writer's thread before the write
+/// answers; it must not block.
+pub type WriteTimer = Arc<dyn Fn(Duration) + Send + Sync>;
+
 struct Inner {
     path: PathBuf,
     opts: DbOptions,
     writer: mpsc::Sender<WriteJob>,
     readers: Mutex<Vec<Connection>>,
     reader_permits: Arc<Semaphore>,
+    timer: Arc<Mutex<Option<WriteTimer>>>,
 }
 
 /// A database handle: cheap to clone, shared by every module.
@@ -213,12 +218,22 @@ impl Db {
                 writer: tx,
                 readers: Mutex::new(readers),
                 reader_permits: Arc::new(Semaphore::new(n)),
+                timer: Arc::default(),
             }),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// Times every later write job ([`WriteTimer`]): how long each held the writer, which is
+    /// how long its transaction kept every other writer waiting. `None` stops the timing.
+    /// Benchmarks use it; core itself does not.
+    pub fn time_writes(&self, timer: Option<WriteTimer>) {
+        if let Ok(mut t) = self.inner.timer.lock() {
+            *t = timer;
+        }
     }
 
     /// Writes queued for the writer and not yet started (tests use it to order their steps).
@@ -246,12 +261,20 @@ impl Db {
         E: From<anyhow::Error> + Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
+        let timer = self.inner.timer.clone();
         let job: WriteJob = Box::new(move |c| {
+            // Timed before the answer goes out: the caller sees its write timed once it returns.
+            let timer = timer.lock().ok().and_then(|t| t.clone());
+            let started = timer.as_ref().map(|_| std::time::Instant::now());
+            let r = f(c);
+            if let (Some(timer), Some(started)) = (timer, started) {
+                timer(started.elapsed());
+            }
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort channel send; receiver may have dropped"
             )]
-            let _ = tx.send(f(c));
+            let _ = tx.send(r);
         });
         self.inner
             .writer
@@ -417,6 +440,28 @@ mod tests {
             })
             .await;
         assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn timed_writes_are_told_before_they_answer() {
+        let (_d, db) = db();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        db.write(|c| Ok::<_, anyhow::Error>(c.execute_batch("CREATE TABLE t(x INTEGER)")?))
+            .await
+            .unwrap();
+        db.time_writes(Some(Arc::new(move |d| log.lock().unwrap().push(d))));
+        for i in 0..3 {
+            db.write(move |c| Ok::<_, anyhow::Error>(c.execute("INSERT INTO t VALUES (?1)", [i])?))
+                .await
+                .unwrap();
+            assert_eq!(seen.lock().unwrap().len(), i + 1, "timed before it answered");
+        }
+        db.time_writes(None);
+        db.write(|c| Ok::<_, anyhow::Error>(c.execute("INSERT INTO t VALUES (9)", [])?))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

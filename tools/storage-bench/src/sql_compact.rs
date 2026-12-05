@@ -18,6 +18,7 @@
 //! generation is deleted in bounded batches afterwards. Option 2 instead stages the keys in the
 //! scratch database and copies them in one transaction, as core does today.
 
+use picket_core::instance::DataDirLock;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::net::IpAddr;
@@ -151,6 +152,8 @@ pub struct SqlCompact {
     txns: TxnLog,
     generations: bool,
     patterns: HashMap<(String, u64), u64>,
+    /// The directory's lock ([`crate::scratch::prepare`]), released after everything above.
+    _lock: DataDirLock,
 }
 
 struct Member {
@@ -229,7 +232,7 @@ impl Row {
 }
 
 impl SqlCompact {
-    pub fn open(root: &Path, generations: bool) -> Result<SqlCompact> {
+    pub fn open(root: &Path, generations: bool, lock: DataDirLock) -> Result<SqlCompact> {
         std::fs::create_dir_all(root.join("tmp"))?;
         std::fs::create_dir_all(root.join("sources"))?;
         let c = control::open(&root.join("core.db"), 32 * 1024, true)?;
@@ -256,6 +259,7 @@ impl SqlCompact {
             txns: TxnLog::default(),
             generations,
             patterns: HashMap::new(),
+            _lock: lock,
         })
     }
 
@@ -403,6 +407,7 @@ impl SqlCompact {
             for (first, last) in self.ranges(m.id, m.run)? {
                 let mut lo = first;
                 while lo <= last {
+                    crate::progress::checkpoint()?;
                     let hi = (lo + chunk_rows() - 1).min(last);
                     self.c.execute(
                         "INSERT OR IGNORE INTO stage.build_keys(key)
@@ -436,6 +441,7 @@ impl SqlCompact {
         let mut keys = 0u64;
         let mut cursor = String::new();
         loop {
+            crate::progress::checkpoint()?;
             let chunk = self.next_keys(&cursor, KEYS_PER_STEP)?;
             let Some(last) = chunk.back().cloned() else { break };
             let mut step = || -> Result<()> {
@@ -478,6 +484,7 @@ impl SqlCompact {
         let mut ids = Vec::new();
         let mut refs = Vec::new();
         for group in shards.chunks(BASE_GROUP) {
+            crate::progress::checkpoint()?;
             let mut bw = BaseWriters::new(b, &sdir, Some(group));
             let mut st = if self.generations {
                 self.c.prepare_cached(
@@ -512,6 +519,8 @@ impl SqlCompact {
         let mut blobs = head_blobs(&head, &self.blobs)?;
         blobs.push(head_id.clone());
         crash_if(CrashPoint::BuildBeforePublish);
+        // A head past the deadline is never published (#64).
+        crate::progress::checkpoint()?;
         let v = control::Version {
             version,
             head_id: head_id.clone(),
@@ -608,6 +617,7 @@ impl SqlCompact {
             for m in members {
                 let prev_run = prev.feed_runs.get(&m.name).copied().unwrap_or(0) as i64;
                 for run in control::runs_after(&self.c, m.id, prev_run)? {
+                    crate::progress::checkpoint()?;
                     for st in [&mut added, &mut closed] {
                         let mut q = st.query([run])?;
                         while let Some(r) = q.next()? {
@@ -639,6 +649,7 @@ impl SqlCompact {
             .join(",");
         let mut cursor = String::new();
         loop {
+            crate::progress::checkpoint()?;
             let mut chunk = self.next_keys(&cursor, KEYS_PER_STEP)?;
             if chunk.is_empty() {
                 break;
@@ -707,6 +718,7 @@ impl SqlCompact {
         let c = &self.c;
         let mut next_shard = || -> Result<Option<(u32, Vec<KeyChange>)>> {
             let Some(shard) = it.next() else { return Ok(None) };
+            crate::progress::checkpoint()?;
             let mut st =
                 c.prepare_cached("SELECT key, old, new FROM stage.build_ops WHERE shard = ?1 ORDER BY key")?;
             let v = st
@@ -733,6 +745,8 @@ impl SqlCompact {
         let mut blobs = head_blobs(&head, &self.blobs)?;
         blobs.push(head_id.clone());
         crash_if(CrashPoint::BuildBeforePublish);
+        // A head past the deadline is never published (#64).
+        crate::progress::checkpoint()?;
         let keys = prev.keys + inserts - deletes;
         let v = control::Version {
             version: prev.version + 1,

@@ -13,6 +13,7 @@ mod model;
 mod prod;
 mod progress;
 mod report;
+mod scratch;
 mod segstore;
 mod sql_compact;
 mod sql_current;
@@ -41,27 +42,34 @@ pub enum StoreMode {
     Recover,
 }
 
-/// Opens a layout's store under `dir`.
-pub fn open_store(layout: &str, dir: &std::path::Path, mode: StoreMode) -> Result<Box<dyn store::Store>> {
-    if layout == "core" {
-        return Ok(Box::new(core::CoreStore::open(dir, mode)?));
+impl StoreMode {
+    /// How the store's directory is opened ([`scratch::prepare`]): only a fresh store resets it.
+    pub fn scratch(self) -> scratch::Open {
+        match self {
+            StoreMode::Fresh => scratch::Open::Fresh,
+            StoreMode::Existing | StoreMode::Recover => scratch::Open::Existing,
+        }
     }
+}
+
+/// Opens a layout's store under `dir`. Every layout locks `dir` and checks it is the
+/// benchmark's before anything in it is read or removed ([`scratch::prepare`]), and holds the
+/// lock while the store is open.
+pub fn open_store(layout: &str, dir: &std::path::Path, mode: StoreMode) -> Result<Box<dyn store::Store>> {
     if !LAYOUTS.contains(&layout) {
         bail!("unknown layout {layout:?} (one of {LAYOUTS:?})");
     }
-    if mode == StoreMode::Fresh {
-        if dir.exists() {
-            std::fs::remove_dir_all(dir)?;
-        }
-        std::fs::create_dir_all(dir)?;
+    if layout == "core" {
+        return Ok(Box::new(core::CoreStore::open(dir, mode)?));
     }
+    let lock = scratch::prepare(dir, mode.scratch())?;
     Ok(match layout {
-        "sql-current" => Box::new(sql_current::SqlCurrent::open(dir)?),
-        "sql-compact" => Box::new(sql_compact::SqlCompact::open(dir, false)?),
-        "sql-gen" => Box::new(sql_compact::SqlCompact::open(dir, true)?),
-        "snapshots" => Box::new(files::FileStore::open(dir, files::Mode::Snapshots, false)?),
-        "segments" => Box::new(files::FileStore::open(dir, files::Mode::Segments, false)?),
-        "segments-z" => Box::new(files::FileStore::open(dir, files::Mode::Segments, true)?),
+        "sql-current" => Box::new(sql_current::SqlCurrent::open(dir, lock)?),
+        "sql-compact" => Box::new(sql_compact::SqlCompact::open(dir, false, lock)?),
+        "sql-gen" => Box::new(sql_compact::SqlCompact::open(dir, true, lock)?),
+        "snapshots" => Box::new(files::FileStore::open(dir, files::Mode::Snapshots, false, lock)?),
+        "segments" => Box::new(files::FileStore::open(dir, files::Mode::Segments, false, lock)?),
+        "segments-z" => Box::new(files::FileStore::open(dir, files::Mode::Segments, true, lock)?),
         other => bail!("unknown layout {other:?} (one of {LAYOUTS:?})"),
     })
 }
@@ -142,10 +150,13 @@ const USAGE: &str = "storage-bench <command>
   prod-build --workload DIR --dir STORE --out FILE
              [--bundles B1,B2] [--stop-after PHASE] [--phase-timeout-secs N]
              [--timeout-secs N] [--progress-secs N] [--no-probe] [--allow-partial]
+                                                Core's own compiler on a Core instance in STORE/core
   crash      --layout L --workload DIR --dir STORE --out FILE
   step       --layout L --workload DIR --dir STORE --what ingest|build|recover --rev N   (used by crash)
   compare    FILE...                            check the layouts agree, print the tables
-layouts: sql-current sql-compact sql-gen snapshots segments segments-z core";
+layouts: sql-current sql-compact sql-gen snapshots segments segments-z core
+STORE is the benchmark's scratch directory: created when missing, claimed when empty, and reset
+only when it holds the .storage-bench marker the benchmark left there; locked while in use.";
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -186,4 +197,58 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::model::BuildMode;
+    use crate::workload::rev_path;
+
+    /// #64: the SQL layouts' builds check the deadlines between their chunks and before they
+    /// publish, so a build past its deadline stops with a timeout and leaves the published head
+    /// as it was, fresh or incremental.
+    #[test]
+    fn sql_builds_past_their_deadline_publish_nothing() {
+        let _serial = progress::test_serial_lock();
+        let base = std::env::temp_dir().join(picket_core::store::sort::temp_name("bench-sql-deadline"));
+        let wdir = base.join("workload");
+        let w = workload::generate(&wdir, 4, 149, 1000).unwrap();
+        let bundle = &w.bundles[0];
+        let ingest = |store: &mut dyn store::Store, rev: usize| {
+            for f in &w.feeds {
+                if let Some(p) = rev_path(&wdir, f, rev) {
+                    store.ingest(&f.spec, &p).unwrap();
+                }
+            }
+        };
+        let expired = |store: &mut dyn store::Store, mode: BuildMode| {
+            let _scope = progress::enter("build", Some(Instant::now()), None, None);
+            let err = store
+                .build(bundle, mode)
+                .err()
+                .expect("the deadline stops the build");
+            assert!(progress::is_timeout(&err), "{err:#}");
+        };
+        for layout in ["sql-current", "sql-compact", "sql-gen"] {
+            let mut store = open_store(layout, &base.join(layout), StoreMode::Fresh).unwrap();
+            ingest(store.as_mut(), 0);
+            expired(store.as_mut(), BuildMode::Fresh);
+            assert_eq!(store.head(&bundle.id).unwrap(), None, "{layout}");
+            let first = store.build(bundle, BuildMode::Fresh).unwrap().head_id;
+            assert_eq!(store.head(&bundle.id).unwrap().as_deref(), Some(first.as_str()));
+            ingest(store.as_mut(), 1);
+            expired(store.as_mut(), BuildMode::Incremental);
+            assert_eq!(
+                store.head(&bundle.id).unwrap().as_deref(),
+                Some(first.as_str()),
+                "{layout}"
+            );
+            let second = store.build(bundle, BuildMode::Incremental).unwrap().head_id;
+            assert_ne!(second, first, "{layout}: revision 1 changed the bundle");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

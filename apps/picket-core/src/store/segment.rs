@@ -1706,6 +1706,33 @@ impl Cursor {
         Ok(true)
     }
 
+    /// Lets go of the decoded block the cursor reads from, keeping its place in it: what it
+    /// still holds is its current record and the key it decodes the next one against. The next
+    /// [`Self::advance`] or [`Self::seek`] reads the block again (through the shared block cache,
+    /// when the cursor caches blocks). A reader with many cursors standing idle parks them so
+    /// they pin no blocks outside that cache.
+    pub fn park(&mut self) {
+        self.block = None;
+    }
+
+    /// True while the cursor holds a decoded block (tests).
+    #[cfg(test)]
+    pub(crate) fn holds_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// Reads the block a parked cursor stands in again ([`Self::park`]); does nothing when the
+    /// cursor holds its block or has no record left in it.
+    fn unpark(&mut self) -> Result<()> {
+        if self.block.is_none()
+            && self.left > 0
+            && let Some(idx) = self.next_block.checked_sub(1)
+        {
+            self.block = Some(self.seg.read_block(self.sect, idx, self.cache_blocks)?);
+        }
+        Ok(())
+    }
+
     /// Moves to the next record; false at the end.
     pub fn advance(&mut self) -> Result<bool> {
         while self.left == 0 {
@@ -1713,6 +1740,7 @@ impl Cursor {
                 return Ok(false);
             }
         }
+        self.unpark()?;
         let Some(blk) = self.block.as_ref() else {
             return corrupt("cursor missing active block");
         };
@@ -1771,6 +1799,7 @@ impl Cursor {
                     return Ok(false);
                 }
             }
+            self.unpark()?;
             let Some(blk) = self.block.as_ref() else {
                 return corrupt("cursor missing active block");
             };
