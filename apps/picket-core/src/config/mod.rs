@@ -99,6 +99,62 @@ pub struct ConfigStore {
     /// with the settings after each commit (#11, [`shared`]).
     refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
+    /// Reads the shared references again after a publication failed to ([`Publisher`]).
+    refs_retry: Arc<RefsRetry>,
+}
+
+/// Reading the shared references again, in the background, after a commit's publication failed
+/// to read them: until a read succeeds, core's resolver and the cross-check stay stopped (fail
+/// closed), and a transient fault mustn't outlast itself until the next commit or a restart.
+struct RefsRetry {
+    /// The runtime the store was made on (the writer thread has none of its own).
+    rt: Option<tokio::runtime::Handle>,
+    running: std::sync::atomic::AtomicBool,
+}
+
+impl RefsRetry {
+    /// Starts the retry unless one runs: 1 s, doubling to a minute, until a read succeeds. A read
+    /// stores the references only while they are still unread (a later commit's publication may
+    /// have read them first), then moves the generation on, so the runtime follows.
+    fn start(
+        self: &Arc<Self>,
+        db: Db,
+        refs: Arc<ArcSwap<shared::Refs>>,
+        generation: Arc<watch::Sender<u64>>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let Some(rt) = self.rt.clone() else {
+            return;
+        };
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = self.clone();
+        rt.spawn(async move {
+            let mut wait = std::time::Duration::from_secs(1);
+            loop {
+                tokio::time::sleep(wait).await;
+                if refs.load().loaded {
+                    break;
+                }
+                match db.read(|c| shared::load_refs(c).map_err(CoreError::Other)).await {
+                    Ok(r) => {
+                        if !refs.load().loaded {
+                            refs.store(Arc::new(r));
+                            generation.send_modify(|g| *g = g.wrapping_add(1));
+                            tracing::info!("the shared references were read again; core's resolver and the cross-check resume");
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reading the shared references again failed; retrying");
+                        wait = (wait * 2).min(std::time::Duration::from_secs(60));
+                    }
+                }
+            }
+            me.running.store(false, Ordering::Release);
+        });
+    }
 }
 
 impl ConfigStore {
@@ -125,6 +181,10 @@ impl ConfigStore {
             settings: Arc::new(ArcSwap::from_pointee(settings)),
             refs: Default::default(),
             generation: Arc::new(tx),
+            refs_retry: Arc::new(RefsRetry {
+                rt: tokio::runtime::Handle::try_current().ok(),
+                running: Default::default(),
+            }),
         }
     }
 
@@ -180,6 +240,8 @@ impl ConfigStore {
             settings: self.settings.clone(),
             refs: self.refs.clone(),
             generation: self.generation.clone(),
+            db: self.db.clone(),
+            retry: self.refs_retry.clone(),
         }
     }
 
@@ -529,6 +591,8 @@ struct Publisher {
     settings: Arc<ArcSwap<Settings>>,
     refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
+    db: Db,
+    retry: Arc<RefsRetry>,
 }
 
 impl Publisher {
@@ -547,11 +611,14 @@ impl Publisher {
             }
             // The commit stands, but what it resolves to is unknown: fail closed. Not-loaded
             // references build no resolver client (`core_resolver`) and give the cross-check no
-            // member, so nothing keeps using the route the commit may have replaced; the next
-            // commit's publication reads them again.
+            // member, so nothing keeps using the route the commit may have replaced. They are
+            // read again in the background until a read succeeds ([`RefsRetry`]), and by the
+            // next commit's publication.
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed; core's resolver and the cross-check stop until they are read again");
                 self.refs.store(Arc::new(shared::Refs::default()));
+                self.retry
+                    .start(self.db.clone(), self.refs.clone(), self.generation.clone());
             }
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
@@ -601,6 +668,44 @@ mod tests {
         assert_eq!(stored(&c).await.web.allow_cidrs, vec!["10.0.0.0/8"]);
         assert_eq!(c.settings().web.allow_cidrs, vec!["10.0.0.0/8"]);
         assert!(gen_rx.has_changed().unwrap(), "subscribers are told");
+    }
+
+    /// A publication that can't read the shared references fails closed, and they are read
+    /// again in the background once they can be: a transient fault doesn't outlast itself.
+    #[tokio::test]
+    async fn a_failed_reference_read_fails_closed_and_is_read_again() {
+        let (_d, c) = store();
+        c.load_refs().await.unwrap();
+        assert!(c.refs().loaded);
+        let rename = |from: &'static str, to: &'static str| {
+            c.db().write(move |db| {
+                db.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+                Ok::<_, anyhow::Error>(())
+            })
+        };
+        rename("upstream_groups", "saved_groups").await.unwrap();
+        let p = c.publisher();
+        c.db()
+            .write(move |db| {
+                p.publish(db, None);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            !c.refs().loaded,
+            "unread: core's resolver and the cross-check stop"
+        );
+        let generation = *c.subscribe().borrow();
+        rename("saved_groups", "upstream_groups").await.unwrap();
+        for _ in 0..50 {
+            if c.refs().loaded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(c.refs().loaded, "read again without another commit");
+        assert!(*c.subscribe().borrow() > generation, "the runtime is told");
     }
 
     #[tokio::test]

@@ -872,13 +872,16 @@ impl Publisher {
                     out.push((p, decision));
                 }
                 let retired = retire_in(&tx, &retire)?;
+                // The served map is held across the commit and the swap: no reader sees the old
+                // manifest (with a request already retired in core.db) between the two.
+                let mut cur = current.lock().ok();
                 tx.commit()?;
                 if retired > 0 {
                     tracing::info!(requests = retired, "edge requests that no longer apply were retired");
                 }
                 // Right after the commit, in commit order (module docs).
                 let mut names = Vec::new();
-                if let Ok(mut cur) = current.lock() {
+                if let Some(cur) = cur.as_mut() {
                     for (p, decision) in out {
                         hub.notify_changed(&p.edge, &p.id);
                         names.push((p.edge.clone(), p.config_id.clone(), p.envelope.as_ref().map(|e| e.id.clone())));

@@ -115,9 +115,11 @@ async fn serve(
     // A client that hangs up first (a provider's route rebuilt mid-request) ends the
     // connection: a broken pipe here is the client's choice, not a proxy fault.
     if authorization != expected.as_deref() {
-        let _ = stream
+        // Whether the refusal reached the client changes nothing here.
+        stream
             .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
-            .await;
+            .await
+            .ok();
         return;
     }
     tunnels.lock().unwrap().push(authority.to_string());
