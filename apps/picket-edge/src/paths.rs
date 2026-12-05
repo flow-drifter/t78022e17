@@ -123,6 +123,10 @@ impl DataLayout {
     pub fn allows_json(&self) -> PathBuf {
         self.root.join("allows.json")
     }
+    /// How the service's last run ended, as systemd told `picket-edge note-exit` ([`crate::oom`]).
+    pub fn exit_note(&self) -> PathBuf {
+        self.root.join("exit.json")
+    }
     pub fn ssd_id(&self) -> PathBuf {
         self.root.join("ssd-id")
     }

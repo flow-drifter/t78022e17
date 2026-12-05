@@ -104,6 +104,7 @@ async fn activate_with(edge: &Edge, log: &str, n: u8, limits: serde_json::Value,
         config_changed: true,
         from_disk: false,
         attempt_id: None,
+        cautious: false,
     };
     assert_eq!(
         picket_edge::dns::activation::DnsActivator

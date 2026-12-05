@@ -117,6 +117,31 @@ impl Dirty {
             sink.build(&bundle, feeds.into_iter().collect());
         }
     }
+
+    /// Temporarily detaches the build sink so tests can save feeds without debounced automatic
+    /// dispatch racing a manual build job; dropping the guard restores the sink.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn suppress_dispatch(&self) -> DispatchGuard {
+        let prev = self.sink.swap(None);
+        DispatchGuard {
+            dirty: self.clone(),
+            prev,
+        }
+    }
+}
+
+/// Restores [`Dirty`]'s build sink when dropped after suppressing automatic dispatch in tests.
+#[cfg(any(test, feature = "testkit"))]
+pub struct DispatchGuard {
+    dirty: Dirty,
+    prev: Option<Arc<Box<dyn BuildSink>>>,
+}
+
+#[cfg(any(test, feature = "testkit"))]
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        self.dirty.sink.store(self.prev.take());
+    }
 }
 
 #[cfg(test)]

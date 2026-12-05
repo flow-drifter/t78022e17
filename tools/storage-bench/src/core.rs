@@ -768,6 +768,8 @@ impl CoreStore {
                 build_keys.write(&ops_batch)?;
                 ops_batch.clear();
             }
+            // Done reading changed keys: release any spilled files before delta/commit peak.
+            build_keys.release_changed();
         }
         drop(src);
 
@@ -1133,6 +1135,8 @@ impl CoreStore {
                 build_keys.write(&ops_batch)?;
                 ops_batch.clear();
             }
+            // Done reading changed keys: release any spilled files before delta/commit peak.
+            build_keys.release_changed();
         }
 
         // 4. Special parts, IP-runs diff, shard deltas, and head.
@@ -1393,15 +1397,7 @@ impl Store for CoreStore {
         if let Some(err) = stage_err {
             return Err(err);
         }
-        let mut collapse = stage.finish()?;
-        let staged_set = loop {
-            crate::progress::checkpoint()?;
-            if let Some(set) = collapse.step(200_000)? {
-                break set;
-            }
-        };
-        let staged_count = staged_set.rows;
-
+        let collapse = stage.finish()?;
         // Join against the feed's current view.
         let cur_view = self
             .feeds
@@ -1424,19 +1420,44 @@ impl Store for CoreStore {
             replayed_listing: None,
             policy_drops: Box::new(|_| false),
         };
-        let mut join = Join::start(
-            &self.fs,
-            &self.feeds.staging(),
-            cur_view.clone(),
-            Some(&staged_set),
-            plan,
-        )?;
+        // Stream Collapse -> Join without `staged-*.tmp` when dateless and bounded; fall back to
+        // materialized collapse for MISP dates or duplicate-heavy replacements over a larger head.
+        let existing_head_bytes: u64 = cur_view.segs.iter().map(|s| s.meta().bytes).sum();
+        let can_stream = collapse.should_stream_for_head(existing_head_bytes);
+        let (staged_set, mut join) = match if can_stream {
+            collapse.try_into_stream()
+        } else {
+            Err(Box::new(collapse))
+        } {
+            Ok(stream) => (
+                None,
+                Join::start_streaming(&self.fs, &self.feeds.staging(), cur_view.clone(), stream, plan)?,
+            ),
+            Err(mut collapse) => {
+                let set = loop {
+                    crate::progress::checkpoint()?;
+                    if let Some(s) = collapse.step(200_000)? {
+                        break s;
+                    }
+                };
+                let join = Join::start(
+                    &self.fs,
+                    &self.feeds.staging(),
+                    cur_view.clone(),
+                    Some(&set),
+                    plan,
+                )?;
+                (Some(set), join)
+            }
+        };
         let joined = loop {
             crate::progress::checkpoint()?;
             if let Some(j) = join.step(200_000)? {
                 break j;
             }
         };
+        drop(staged_set);
+        let staged_count: u64 = joined.staged_by_type.iter().sum();
         let ch = joined.changes.clone();
         let added: u64 = ch.added.iter().sum();
         let removed: u64 = ch.removed.iter().sum();
@@ -1489,6 +1510,7 @@ impl Store for CoreStore {
                     }
                 }
             };
+            drop(dw);
             let placed = control::place(&self.feeds, tmp, dir, &file_name)?;
             let seg_row = SegRow::of(file_name, kind, run_u64, &meta);
             let seg = self.feeds.open_segment(dir, &seg_row.file, seg_row.expect())?;

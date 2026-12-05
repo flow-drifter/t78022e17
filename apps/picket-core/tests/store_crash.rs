@@ -787,6 +787,102 @@ async fn a_full_build_of_a_damaged_key_set_interrupted_anywhere_is_whole_or_abse
     build_matrix(Build::Fresh).await;
 }
 
+/// Spilled build scratch under tight disk quota (ENOSPC) and with a live reader held across
+/// fresh-base zero-copy placement: ENOSPC fails the build without marking the healthy key set
+/// damaged or leaving staging files behind, the retry succeeds, and an open reader keeps its old
+/// view intact until dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
+    let base = bundle_baseline().await;
+    let s = build_prepared(&base, Build::Routine).await;
+    s.c.state.keys.set_test_limits(512, 512);
+    let before = key_seen(&s).await;
+
+    // 1. Tight quota derived from MemFs's live+open-handle allocation accounting forces ENOSPC
+    //    specifically on spilled build scratch writes.
+    let used_now = s.mem.used_bytes();
+    let qf_before = s.mem.quota_failures().len();
+    s.mem.set_quota(Some(used_now + 256));
+    assert!(
+        !perform_build(&s, Build::Routine, false).await,
+        "build under tight quota must fail"
+    );
+    s.mem.set_quota(None);
+    assert!(
+        s.mem.quota_failures()[qf_before..]
+            .iter()
+            .any(|p| p.to_string_lossy().contains("keyset-scratch")),
+        "expected StorageFull quota failure on keyset-scratch writes, got {:?}",
+        &s.mem.quota_failures()[qf_before..]
+    );
+    let build_err: Option<String> = s
+        .c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT error FROM bundle_builds WHERE bundle_id = ?1",
+                [BUNDLE],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        build_err
+            .as_deref()
+            .is_some_and(|e| e.contains("no space left") || e.contains("StorageFull")),
+        "expected StorageFull error recorded on failed build, got {build_err:?}"
+    );
+    assert!(
+        !s.c.state.keys.registry().is_damaged(BUNDLE),
+        "ENOSPC on spilled build must not mark healthy key set damaged"
+    );
+    assert_eq!(staged(&s.mem), Vec::<PathBuf>::new(), "staging clean after ENOSPC");
+    assert_eq!(s.c.state.keys.work_files(), 0);
+    assert_eq!(key_seen(&s).await.keys, before.keys);
+
+    // Retry with quota lifted succeeds cleanly.
+    assert!(perform_build(&s, Build::Routine, true).await);
+    assert_eq!(staged(&s.mem), Vec::<PathBuf>::new());
+    let after_routine = key_seen(&s).await;
+    assert_ne!(after_routine.keys, before.keys);
+
+    // 2. Hold an old reader view across a spilled Fresh build (zero-copy fresh-base placement).
+    let old_view = s.c.state.keys.registry().view(BUNDLE);
+    let old_files: Vec<PathBuf> = old_view.files().map(|f| f.path().to_path_buf()).collect();
+    assert!(!old_files.is_empty());
+    assert!(perform_build(&s, Build::Fresh, false).await);
+    assert_eq!(staged(&s.mem), Vec::<PathBuf>::new());
+    // Replaced file paths must remain present while the old reader is pinned.
+    for old_f in &old_files {
+        assert!(
+            s.mem.read(old_f).is_some(),
+            "replaced file must stay live while old reader is pinned: {}",
+            old_f.display()
+        );
+    }
+    // Old reader still reads every previous key from its pinned files.
+    let mut old_count = 0usize;
+    let mut w = old_view.walk("").unwrap();
+    while w.pull().unwrap().is_some() {
+        old_count += 1;
+    }
+    assert_eq!(old_count, after_routine.keys.len());
+    drop(w);
+    drop(old_view);
+    let now = key_seen(&s).await;
+    assert_eq!(now.keys, after_routine.keys);
+    assert_eq!(key_files_on_disk(&s.mem), now.named);
+    for old_f in old_files {
+        assert!(
+            s.mem.read(&old_f).is_none(),
+            "replaced file must unlink once last reader drops: {}",
+            old_f.display()
+        );
+    }
+}
+
 /// Lead review note 4 (decision 0060 §8): a key-set file that a start finds missing, short or
 /// not the file its row's hash names is damage, never a failed start. The bundle builds in full
 /// at once: its keys as they were, every shard a new base of a new version, the mark gone. Its

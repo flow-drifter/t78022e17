@@ -94,6 +94,10 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
     effect: "The edge cannot open the secrets core sent it. Its lookup providers keep the values they had; one that has none makes no calls.",
     next: "Core encrypts the secrets to the edge's key again as soon as the edge reports a new one.",
   },
+  edge_oom_killed: {
+    effect: "The edge's process was killed because memory ran out, so the edge answered nothing until it restarted. It names the configuration it was activating, if any.",
+    next: "After three such kills during the same configuration and bundle versions the edge stops trying them and keeps filtering with what it ran before; a smaller bundle budget, or fewer bundles, lets it try again.",
+  },
   edge_cold_unchecked: { effect: "The edge could not read part of a bundle from its disk, so names only that part blocks were let through until the read works again." },
   edge_page_file_refetched: { effect: "The edge could not read or verify a page file used by a bundle or verdict set." },
   edge_panic: { effect: "A task on the edge failed with an internal error. The alert names the task: a query's failure answers that query with an error; other tasks restart, or stop the edge if it cannot run without them. The edge's status shows whether it is running." },

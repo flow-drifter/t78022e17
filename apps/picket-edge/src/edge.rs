@@ -164,6 +164,9 @@ pub struct Edge {
     pub fetch_now: Arc<Notify>,
     /// Wakes the session loop to send a heartbeat now (tests, `status` freshness).
     pub heartbeat_now: Notify,
+    /// A clean stop began: no activation attempt is marked under way from then (#56,
+    /// [`crate::oom::stop`]).
+    pub stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Edge {

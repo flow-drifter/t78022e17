@@ -10,6 +10,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 ExecStart={{INSTALL_DIR}}/bin/current/picket-edge run --config {{CONFIG_FILE}} --data-dir {{DATA_DIR}}
+# How each run ended (SERVICE_RESULT: oom-kill, watchdog, …), for the next start to report (#56).
+ExecStopPost=-{{INSTALL_DIR}}/bin/current/picket-edge note-exit --data-dir {{DATA_DIR}}
 User=picket
 Group=picket
 AmbientCapabilities=CAP_NET_BIND_SERVICE

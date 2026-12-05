@@ -102,11 +102,20 @@ fn split(dir: &ShardDir, at: usize, next: &mut u32) -> (ShardDir, Option<u32>) {
 
 impl World {
     fn new(seed: u64) -> World {
+        Self::with_limits(seed, None)
+    }
+
+    fn with_limits(seed: u64, limits: Option<(usize, usize)>) -> World {
         let mem = MemFs::new();
         mem.create_dir_all(Path::new("/d/staging")).unwrap();
         let fs: FsRef = Arc::new(mem.clone());
         let tmp = tempfile::tempdir().unwrap();
-        let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path());
+        let keys = match limits {
+            Some((changed, ops)) => {
+                Keys::with_test_limits(KeyRegistry::new(fs, Path::new("/d")), tmp.path(), changed, ops)
+            }
+            None => Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path()),
+        };
         let mut universe = Vec::new();
         for a in 0..12 {
             universe.push(format!("com.ex{a}"));
@@ -396,6 +405,10 @@ impl World {
             Ok(Decision::Publish(()))
         })
         .unwrap();
+        assert!(
+            self.keys.scratch.existing_work(B).is_none_or(|w| !w.has_sql_db()),
+            "routine domain/IP builds must not open a SQLite WorkDb"
+        );
         self.keys.end_build(B);
         self.built = true;
         self.compare_head();
@@ -522,6 +535,13 @@ fn compare_build(
     for id in ip_changed {
         assert_eq!(oracle.new_ip_runs(*id).unwrap(), kv.new_ip_runs(*id).unwrap());
     }
+    for mask in [1u64, 256, 256 | 3, u64::MAX] {
+        assert_eq!(
+            oracle.masked_changes(mask).unwrap(),
+            kv.masked_changes(mask).unwrap(),
+            "masked_changes {mask}"
+        );
+    }
     for (part, dir) in [(Part::Hot, prev_hot), (Part::Cold, cold)] {
         let a = oracle.op_counts(part).unwrap();
         let b = kv.op_counts(part).unwrap();
@@ -560,7 +580,15 @@ fn compare_build(
             );
         }
         let all: Vec<u32> = dir.entries().iter().map(|e| e.shard).collect();
+        // Exercise direct-walk path before prefetching, then prefetched spool path (including
+        // duplicate source IDs to confirm deduplication).
         assert_eq!(keys_of(oracle, &all), keys_of(kv, &all));
+        if !all.is_empty() {
+            let mut dup_all = all.clone();
+            dup_all.push(all[0]);
+            kv.prefetch_bases(part, &dup_all).unwrap();
+            assert_eq!(keys_of(oracle, &all), keys_of(kv, &dup_all));
+        }
     }
 }
 
@@ -637,6 +665,14 @@ fn a_routine_build_walks_the_head_a_bounded_number_of_times() {
             kv.shard_changes(Part::Hot, shard).unwrap();
             kv.rich_values().unwrap();
             kv.changed_values(100).unwrap();
+            assert!(
+                w.mem.files().iter().all(|p| !p.starts_with("/d/staging")),
+                "routine incremental build {i} touched no scratch disk"
+            );
+            assert!(
+                !w.keys.scratch.work_of(B).has_sql_db(),
+                "routine incremental build {i} never opens WorkDb"
+            );
         }
         let prepared = prepare_on(
             &w.keys,
@@ -685,4 +721,886 @@ fn a_routine_build_walks_the_head_a_bounded_number_of_times() {
     }
     assert!(walks.get(&0).copied().unwrap_or(0) > 0, "{walks:?}");
     w.compare_head();
+}
+
+/// Forced-spill differential test: tiny in-memory limits spill `ChangedKeys` and `OpStage` on
+/// every build and exercise multi-shard `BaseSpools` prefetching, `masked_changes`, and zero
+/// SQLite `WorkDb` creation across all build kinds.
+#[test]
+fn the_files_read_what_the_tables_read_when_scratch_spills() {
+    for seed in [17u64, 4242] {
+        let mut w = World::with_limits(seed, Some((512, 512)));
+        // Split hot into ≥ 3 shards so `prefetch_bases` exercises compressed `BaseSpools`.
+        for i in 0..25 {
+            let kind = match i {
+                0 => Kind::Fresh,
+                1 => Kind::Full,
+                2 => Kind::DropCold,
+                _ => match w.rng.below(6) {
+                    0 => Kind::Fresh,
+                    1 => Kind::Full,
+                    2 => Kind::DropCold,
+                    _ => Kind::Incremental,
+                },
+            };
+            w.build(kind);
+        }
+        assert!(
+            w.mem.files().iter().all(|p| !p.starts_with("/d/staging")),
+            "staging is empty after spilled builds"
+        );
+        assert_eq!(w.keys.work_files(), 0);
+    }
+}
+
+/// ASCII ordering regression for `AncestorWindow`: `'-'` (0x2D) sorts before `'.'` (0x2E), so
+/// `"com.a-b"` lies between `"com.a"` and `"com.a.sub"`. Verifies exact `kept()` parity against
+/// `SqlKeys` across chunk boundaries during both fresh streaming writes and spilled op writes
+/// (including tombstones suppressing old-head fallback).
+#[test]
+fn ancestor_window_matches_oracle_across_hyphen_and_chunk_boundaries() {
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let keys = Keys::with_test_limits(KeyRegistry::new(fs, Path::new("/d")), tmp.path(), 256, 256);
+    let mut oracle_conn = sql::oracle_db();
+    let mut core = crate::store::control::tests::db();
+    let seed = bundle_hash_seed(B);
+    let deep = (0..18).map(|i| format!("l{i:02}")).collect::<Vec<_>>().join(".");
+    let mut names = vec![
+        "com.a".to_string(),
+        "com.a-0".to_string(),
+        "com.a-b".to_string(),
+        "com.a-b-c".to_string(),
+        "com.a-z".to_string(),
+        "com.a.sub".to_string(),
+        "com.a.sub-x".to_string(),
+        "com.a.sub.deep".to_string(),
+        "com.ab".to_string(),
+        "com.b".to_string(),
+        deep.clone(),
+        format!("{deep}-dash"),
+        format!("{deep}.leaf"),
+    ];
+    names.sort();
+
+    // 1. Fresh build: stream key by key and check strict ancestors BEFORE sealing.
+    let dir = ShardDir::single(0);
+    {
+        let oracle = SqlKeys::new(&oracle_conn, B, true);
+        let kv = keys.build(&core, B, true);
+        for (idx, k) in names.iter().enumerate() {
+            let mut s = k.as_str();
+            while let Some(dot) = s.rfind('.') {
+                s = &s[..dot];
+                assert_eq!(
+                    oracle.kept(s).unwrap(),
+                    kv.kept(s).unwrap(),
+                    "fresh ancestor {s} of {k}"
+                );
+            }
+            let h = KeyHash::of(seed, k.as_bytes());
+            let op = Op {
+                key: k.clone(),
+                hash128: h.0.to_be_bytes(),
+                old: None,
+                // Leave `com.a-0` absent (pruned) to exercise negative window lookups.
+                new: (k != "com.a-0").then_some((
+                    Part::Hot,
+                    PROVISIONAL + u32::from(h.dir_index()),
+                    1 + idx as u64,
+                )),
+                tier: Some("hot".into()),
+                rank_at: None,
+            };
+            oracle.write(std::slice::from_ref(&op)).unwrap();
+            kv.write(std::slice::from_ref(&op)).unwrap();
+        }
+        oracle
+            .renumber_staged(Part::Hot, i64::from(PROVISIONAL), i64::from(PROVISIONAL) + 256, 0)
+            .unwrap();
+        kv.renumber_staged(Part::Hot, i64::from(PROVISIONAL), i64::from(PROVISIONAL) + 256, 0)
+            .unwrap();
+    }
+    let plan = CommitPlan {
+        bundle: B.into(),
+        fresh: true,
+        assembled: Some(Assembled {
+            renumber: vec![(Part::Hot, dir.clone(), Vec::new())],
+            drop_cold: true,
+            ip_changed: Vec::new(),
+        }),
+    };
+    let tx = oracle_conn.transaction().unwrap();
+    sql::commit(&tx, plan.clone()).unwrap();
+    tx.execute("DELETE FROM bundle_build_fresh WHERE bundle_id = ?1", [B])
+        .unwrap();
+    tx.commit().unwrap();
+    let prepared = prepare_on(&keys, &mut core, plan).unwrap();
+    publish(&mut core, Vec::new(), |tx, swaps| {
+        prepared.commit(tx)?.into_swaps(swaps);
+        Ok(Decision::Publish(()))
+    })
+    .unwrap();
+    keys.end_build(B);
+
+    // 2. Non-fresh spilled op build: delete `com.a` (must suppress old-head fallback on `com.a.sub`
+    //    even after intervening `com.a-b` spills `OpStage`), update `com.a-b`, leave `deep` untouched.
+    {
+        let oracle = SqlKeys::new(&oracle_conn, B, false);
+        let kv = keys.build(&core, B, false);
+        for (idx, k) in names.iter().enumerate() {
+            let mut s = k.as_str();
+            while let Some(dot) = s.rfind('.') {
+                s = &s[..dot];
+                assert_eq!(
+                    oracle.kept(s).unwrap(),
+                    kv.kept(s).unwrap(),
+                    "op-stage ancestor {s} of {k}"
+                );
+            }
+            let old = oracle.get(k).unwrap().map(|st| (st.part, st.shard, st.value));
+            let new = if k == "com.a" {
+                None // Tombstone: must hide old head for `com.a.sub`
+            } else if k == &deep {
+                continue; // Unchanged: must fall back to old head for `{deep}.leaf`
+            } else {
+                Some((Part::Hot, 0, 100 + idx as u64))
+            };
+            let h = KeyHash::of(seed, k.as_bytes());
+            let op = Op {
+                key: k.clone(),
+                hash128: h.0.to_be_bytes(),
+                old,
+                new,
+                tier: Some("hot".into()),
+                rank_at: None,
+            };
+            oracle.write(std::slice::from_ref(&op)).unwrap();
+            kv.write(std::slice::from_ref(&op)).unwrap();
+        }
+        // Arbitrary out-of-window lookups after writes must still match the oracle.
+        for k in &names {
+            assert_eq!(
+                oracle.kept(k).unwrap(),
+                kv.kept(k).unwrap(),
+                "post-write kept {k}"
+            );
+        }
+    }
+    keys.end_build(B);
+    assert!(
+        mem.files().iter().all(|p| !p.starts_with("/d/staging")),
+        "staging clean after end_build"
+    );
+}
+
+/// Verifies `OpStage` upserts (`ON CONFLICT DO UPDATE` preserving original `old` while updating
+/// `new`/`tier`/`rank_at`) across spilled runs, `release_changed` unlinking spilled changed-key
+/// files early, `FreshStage` filtered commit when `drop_cold = true` with cold keys present, and
+/// `IpRunsStage` delta-encoded spool spilling.
+#[test]
+fn op_upserts_release_changed_cold_drop_and_ip_spills_match_oracle() {
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let keys = Keys::with_test_limits(KeyRegistry::new(fs, Path::new("/d")), tmp.path(), 256, 256);
+    let mut oracle_conn = sql::oracle_db();
+    let mut core = crate::store::control::tests::db();
+    let seed = bundle_hash_seed(B);
+    let dir = ShardDir::single(0);
+
+    // 1. Fresh build with both hot and cold keys, committed with `drop_cold = true` (filtered path)
+    //    and spilled `ChangedKeys` released via `release_changed`.
+    let changed: Vec<String> = (0..40).map(|i| format!("com.k{i:03}")).collect();
+    {
+        let oracle = SqlKeys::new(&oracle_conn, B, true);
+        let kv = keys.build(&core, B, true);
+        assert_eq!(
+            oracle.add_changed(&changed).unwrap(),
+            kv.add_changed(&changed).unwrap()
+        );
+        assert!(
+            mem.files()
+                .iter()
+                .any(|p| p.to_string_lossy().contains("keyset-scratch-keys")),
+            "expected changed keys to spill under 256-byte cap"
+        );
+        let ops: Vec<Op> = changed
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let h = KeyHash::of(seed, k.as_bytes());
+                let part = if i % 2 == 0 { Part::Hot } else { Part::Cold };
+                Op {
+                    key: k.clone(),
+                    hash128: h.0.to_be_bytes(),
+                    old: None,
+                    new: Some((part, PROVISIONAL + u32::from(h.dir_index()), 1 + i as u64)),
+                    tier: Some("hot".into()),
+                    rank_at: None,
+                }
+            })
+            .collect();
+        oracle.write(&ops).unwrap();
+        kv.write(&ops).unwrap();
+        for p in [Part::Hot, Part::Cold] {
+            oracle
+                .renumber_staged(p, i64::from(PROVISIONAL), i64::from(PROVISIONAL) + 256, 0)
+                .unwrap();
+            kv.renumber_staged(p, i64::from(PROVISIONAL), i64::from(PROVISIONAL) + 256, 0)
+                .unwrap();
+        }
+        kv.release_changed();
+        assert!(
+            mem.files()
+                .iter()
+                .all(|p| !p.to_string_lossy().contains("keyset-scratch-keys")),
+            "release_changed must unlink spilled changed-key files immediately"
+        );
+    }
+    let plan = CommitPlan {
+        bundle: B.into(),
+        fresh: true,
+        assembled: Some(Assembled {
+            renumber: vec![(Part::Hot, dir.clone(), Vec::new())],
+            drop_cold: true,
+            ip_changed: Vec::new(),
+        }),
+    };
+    let tx = oracle_conn.transaction().unwrap();
+    sql::commit(&tx, plan.clone()).unwrap();
+    for t in ["bundle_build_keys", "bundle_build_fresh"] {
+        tx.execute(&format!("DELETE FROM {t} WHERE bundle_id = ?1"), [B])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    let prepared = prepare_on(&keys, &mut core, plan).unwrap();
+    publish(&mut core, Vec::new(), |tx, swaps| {
+        prepared.commit(tx)?.into_swaps(swaps);
+        Ok(Decision::Publish(()))
+    })
+    .unwrap();
+    keys.end_build(B);
+    assert_eq!(
+        keys.head(&core, B).scan("", 100).unwrap().len(),
+        20,
+        "cold keys dropped on commit"
+    );
+
+    // 2. Non-fresh build with duplicate-key upserts spanning spilled OpStage runs.
+    {
+        let oracle = SqlKeys::new(&oracle_conn, B, false);
+        let kv = keys.build(&core, B, false);
+        let first_pass: Vec<Op> = changed
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let h = KeyHash::of(seed, k.as_bytes());
+                let old = oracle.get(k).unwrap().map(|st| (st.part, st.shard, st.value));
+                Op {
+                    key: k.clone(),
+                    hash128: h.0.to_be_bytes(),
+                    old,
+                    new: Some((Part::Hot, 0, 256 | (10 + i as u64))),
+                    tier: Some("auto".into()),
+                    rank_at: Some(TIMES[0].into()),
+                }
+            })
+            .collect();
+        oracle.write(&first_pass).unwrap();
+        kv.write(&first_pass).unwrap();
+        // Second write upserts several already-spilled keys (some deleted, some updated).
+        let upserts: Vec<Op> = [0usize, 5, 10, 20, 39]
+            .into_iter()
+            .map(|i| {
+                let k = &changed[i];
+                let h = KeyHash::of(seed, k.as_bytes());
+                Op {
+                    key: k.clone(),
+                    hash128: h.0.to_be_bytes(),
+                    // Deliberately different `old`: SQL ON CONFLICT keeps the first write's `old`.
+                    old: Some((Part::Cold, 99, 999)),
+                    new: (i != 10).then_some((Part::Hot, 0, 500 + i as u64)),
+                    tier: Some("hot".into()),
+                    rank_at: None,
+                }
+            })
+            .collect();
+        oracle.write(&upserts).unwrap();
+        kv.write(&upserts).unwrap();
+        compare_build(&oracle, &kv, &changed, &dir, &dir, &[]);
+    }
+    // Commit the spilled upsert build on both sides and compare full KeyState (including `tier`
+    // and `rank_at`) to ensure stale metadata never survives an upsert across spilled runs.
+    let upsert_plan = CommitPlan {
+        bundle: B.into(),
+        fresh: false,
+        assembled: None,
+    };
+    let tx = oracle_conn.transaction().unwrap();
+    sql::commit(&tx, upsert_plan.clone()).unwrap();
+    tx.execute("DELETE FROM bundle_build_ops WHERE bundle_id = ?1", [B])
+        .unwrap();
+    tx.commit().unwrap();
+    let prepared = prepare_on(&keys, &mut core, upsert_plan).unwrap();
+    publish(&mut core, Vec::new(), |tx, swaps| {
+        prepared.commit(tx)?.into_swaps(swaps);
+        Ok(Decision::Publish(()))
+    })
+    .unwrap();
+    keys.end_build(B);
+    {
+        let oracle_head = SqlKeys::new(&oracle_conn, B, false);
+        let kv_head = keys.head(&core, B);
+        for k in &changed {
+            assert_eq!(
+                oracle_head.get(k).unwrap(),
+                kv_head.get(k).unwrap(),
+                "committed KeyState mismatch after spilled upsert for {k}"
+            );
+        }
+        let k0 = kv_head.get(&changed[0]).unwrap().unwrap();
+        assert_eq!(k0.tier.as_deref(), Some("hot"));
+        assert_eq!(k0.rank_at, None);
+        let k1 = kv_head.get(&changed[1]).unwrap().unwrap();
+        assert_eq!(k1.tier.as_deref(), Some("auto"));
+        assert_eq!(k1.rank_at.as_deref(), Some(TIMES[0]));
+        assert!(kv_head.get(&changed[10]).unwrap().is_none());
+    }
+
+    // 3. Large IP shard stage (> 65,536 runs) exercises delta-encoded compressed IP run spooling.
+    let v6_shard: IpShardId = "v6".parse().unwrap();
+    let big_runs: Vec<Run> = (0u128..70_000)
+        .map(|i| {
+            let first = (0x2001_0db8u128 << 96) + (i * 100);
+            Run {
+                first,
+                last: first + (i % 17),
+                value: Value::from_stored(if i % 1000 == 0 { 256 | 7 } else { 1 }),
+            }
+        })
+        .collect();
+    {
+        let kv = keys.build(&core, B, true);
+        kv.stage_ip_runs(&[(v6_shard, big_runs.clone())]).unwrap();
+        assert!(
+            mem.files()
+                .iter()
+                .any(|p| p.to_string_lossy().contains("keyset-scratch-ip")),
+            "expected >65,536 IP runs to spill to compressed spool"
+        );
+        assert_eq!(kv.new_ip_runs(v6_shard).unwrap(), big_runs);
+        assert_eq!(kv.new_ip_rich_values().unwrap(), vec![256 | 7]);
+    }
+    keys.end_build(B);
+    assert!(
+        mem.files().iter().all(|p| !p.starts_with("/d/staging")),
+        "staging clean after IP run spill cleanup"
+    );
+}
+
+#[test]
+fn tiered_compaction_scan_counts_and_safety_guards() {
+    use crate::store::fs::{Fault, Op as FsOp};
+
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem.clone());
+    let work_dir = tempfile::tempdir().unwrap();
+    let mut core = crate::store::control::tests::db();
+    let reg = KeyRegistry::new(fs, Path::new("/d"));
+    let keys = Keys::with_test_limits(reg.clone(), work_dir.path(), 512, 512);
+    keys.set_ip_runs_limit(16);
+    let seed = bundle_hash_seed(B);
+
+    // 1. Tiered compaction write amplification stays sub-quadratic across 32 distinct flushes,
+    // and sequential changed_after(cursor, 1) (like descendant expansion) matches every key.
+    {
+        let kv = keys.build(&core, B, false);
+        let all_keys: Vec<String> = (0..1024usize).map(|i| format!("com.tier.k{i:04}")).collect();
+        for chunk in all_keys.chunks(16) {
+            kv.add_changed(chunk).unwrap();
+        }
+        // Step 1-by-1 using the cached forward cursor across spilled runs.
+        let mut cursor = String::new();
+        let mut stepped = Vec::new();
+        loop {
+            let batch = kv.changed_after(&cursor, 1).unwrap();
+            let Some(k) = batch.into_iter().next() else {
+                break;
+            };
+            cursor = k.clone();
+            stepped.push(k);
+        }
+        assert_eq!(stepped, all_keys);
+        // Empty-string edge case: changed_after("", 1) must skip "" if ever stored.
+        kv.add_changed(&[String::new()]).unwrap();
+        assert_eq!(kv.changed_after("", 1).unwrap(), vec![all_keys[0].clone()]);
+
+        let (changed_compacted, _, _, _) = keys.scratch.work_of(B).test_counters();
+        assert!(changed_compacted > 0, "expected tiered compaction to run");
+        // 1,024 keys is ~10-15 KiB compressed; O(log_4) compaction stays well under 80 KiB
+        // (whereas quadratic rewrite of 32 flushes would exceed 180+ KiB).
+        assert!(
+            changed_compacted < 80 * 1024,
+            "compaction wrote too many bytes ({changed_compacted}), possible quadratic rewrite"
+        );
+    }
+    keys.end_build(B);
+
+    // 2. FreshStage: rejects duplicate keys, scans in O(ceil(S/16)) passes across 32 shards,
+    // and rejects a second prepare_on after fresh base consumption.
+    let dir20 = ShardDir::new(
+        (0..32u32)
+            .map(|i| ShardEntry {
+                prefix: i,
+                prefix_bits: 5,
+                shard: i,
+            })
+            .collect(),
+    )
+    .unwrap();
+    {
+        let kv = keys.build(&core, B, true);
+        let ops: Vec<Op> = (0..400usize)
+            .map(|i| {
+                let k = format!("com.fresh20.host{i:04}");
+                let h = KeyHash::of(seed, k.as_bytes());
+                Op {
+                    key: k,
+                    hash128: h.0.to_be_bytes(),
+                    old: None,
+                    new: Some((Part::Hot, PROVISIONAL + u32::from(h.dir_index()), 1)),
+                    tier: None,
+                    rank_at: None,
+                }
+            })
+            .collect();
+        kv.write(&ops).unwrap();
+        // Duplicate fresh key must fail cleanly.
+        assert!(
+            kv.write(&ops[..1]).is_err(),
+            "duplicate fresh key must be rejected"
+        );
+        for e in dir20.entries() {
+            let (lo, hi) = e.index_range().unwrap();
+            kv.renumber_staged(
+                Part::Hot,
+                i64::from(PROVISIONAL) + i64::try_from(lo).unwrap(),
+                i64::from(PROVISIONAL) + i64::try_from(hi).unwrap(),
+                e.shard,
+            )
+            .unwrap();
+        }
+        let mut total = 0usize;
+        for e in dir20.entries() {
+            kv.shard_keys(Part::Hot, &[e.shard], &mut |_, _| {
+                total += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(total, 400);
+        let (_, _, fresh_scans, _) = keys.scratch.work_of(B).test_counters();
+        assert!(
+            fresh_scans <= 3,
+            "20 fresh shards must scan in O(ceil(20/16))=2 passes, took {fresh_scans}"
+        );
+    }
+    let plan = CommitPlan {
+        bundle: B.into(),
+        fresh: true,
+        assembled: Some(Assembled {
+            renumber: vec![(Part::Hot, dir20.clone(), Vec::new())],
+            drop_cold: true,
+            ip_changed: Vec::new(),
+        }),
+    };
+    let prepared = prepare_on(&keys, &mut core, plan.clone()).unwrap();
+    // A second prepare on the same consumed FreshStage must error rather than publish empty.
+    assert!(
+        prepare_on(&keys, &mut core, plan).is_err(),
+        "retrying prepare on consumed FreshStage must fail"
+    );
+    publish(&mut core, Vec::new(), |tx, swaps| {
+        prepared.commit(tx)?.into_swaps(swaps);
+        Ok(Decision::Publish(()))
+    })
+    .unwrap();
+    keys.end_build(B);
+
+    // 3. OpStage: 20 touched shards scan in O(ceil(20/16)) passes (not 20), rich_values handles
+    // 2,000 distinct rich values cleanly, and BaseSpools EIO on staging never marks bundle damaged.
+    {
+        let kv = keys.build(&core, B, false);
+        let mut ops = Vec::new();
+        for i in 0..2000usize {
+            let k = format!("com.op20.host{i:04}");
+            let h = KeyHash::of(seed, k.as_bytes());
+            let s = dir20.shard_of(h);
+            ops.push(Op {
+                key: k,
+                hash128: h.0.to_be_bytes(),
+                old: None,
+                new: Some((Part::Hot, s, 256 | ((i as u64 + 1) << 9))),
+                tier: None,
+                rank_at: None,
+            });
+        }
+        kv.write(&ops).unwrap();
+        assert_eq!(kv.rich_values().unwrap().len(), 2000);
+        let mut changes_total = 0usize;
+        for e in dir20.entries() {
+            changes_total += kv.shard_changes(Part::Hot, e.shard).unwrap().len();
+        }
+        assert_eq!(changes_total, 2000);
+        let (_, _, _, op_scans) = keys.scratch.work_of(B).test_counters();
+        assert!(
+            op_scans <= 3,
+            "20 delta shards must scan OpStage in O(ceil(20/16))=2 passes, took {op_scans}"
+        );
+
+        // Inject EIO on staging spool creation during prefetch_bases: build fails WITHOUT
+        // marking the healthy bundle key set damaged!
+        mem.count_only(&[FsOp::Create]);
+        mem.fail_at(0, Fault::Device);
+        let err = kv.prefetch_bases(Part::Hot, &[0, 1, 2]).unwrap_err();
+        mem.heal();
+        assert!(
+            !reg.is_damaged(B),
+            "staging EIO in prefetch_bases must never mark healthy bundle damaged: {err:#}"
+        );
+    }
+    keys.end_build(B);
+
+    // 4. IpRunsStage streaming spill + merge across ::/0 (0..=u128::MAX) and overwriting batch.
+    {
+        let kv = keys.build(&core, B, false);
+        let v6: IpShardId = "v6".parse().unwrap();
+        let mut batch1: Vec<Run> = (0u128..30)
+            .map(|i| Run {
+                first: i * 10,
+                last: i * 10 + 5,
+                value: Value::from_stored(if i == 0 { 256 | 3 } else { 1 }),
+            })
+            .collect();
+        batch1.push(Run {
+            first: 1000,
+            last: u128::MAX,
+            value: Value::from_stored(256 | 9),
+        });
+        kv.stage_ip_runs(&[(v6, batch1)]).unwrap();
+        assert!(
+            mem.files()
+                .iter()
+                .any(|p| p.to_string_lossy().contains("keyset-scratch-ip")),
+            "expected IP runs above test limit 16 to spill"
+        );
+        // Second batch overwrites first=0 (replacing rich 256|3 with plain 2) and inserts first=5.
+        let batch2 = vec![
+            Run {
+                first: 0,
+                last: 2,
+                value: Value::from_stored(2),
+            },
+            Run {
+                first: 5,
+                last: 7,
+                value: Value::from_stored(256 | 11),
+            },
+        ];
+        kv.stage_ip_runs(&[(v6, batch2)]).unwrap();
+        let got = kv.new_ip_runs(v6).unwrap();
+        assert_eq!(got.len(), 32);
+        assert_eq!(
+            got[0],
+            Run {
+                first: 0,
+                last: 2,
+                value: Value::from_stored(2)
+            }
+        );
+        assert_eq!(
+            got[1],
+            Run {
+                first: 5,
+                last: 7,
+                value: Value::from_stored(256 | 11)
+            }
+        );
+        assert_eq!(got.last().unwrap().last, u128::MAX);
+        assert_eq!(kv.new_ip_rich_values().unwrap(), vec![256 | 9, 256 | 11]);
+    }
+    keys.end_build(B);
+}
+
+/// Regression tests for Stage 3 edge cases:
+/// 1. `FreshStage::kept` flushing the open writer must preserve duplicate rejection and keep open
+///    runs bounded under alternating writes + out-of-window lookups.
+/// 2. Zero-copy adoption of a sealed `FreshStage` base must verify its BLAKE3 before publishing so
+///    a corrupt scratch file fails cleanly without marking or replacing the healthy head.
+/// 3. `OpStage` and `IpRunsStage` rich-value tracking stays bounded in RAM and produces exact
+///    sorted results via external sorting once `rich_limit` overflows.
+#[test]
+fn stage3_fresh_dup_after_flush_verify_and_rich_overflow() {
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem.clone());
+    let work_dir = tempfile::tempdir().unwrap();
+    let mut core = crate::store::control::tests::db();
+    let reg = KeyRegistry::new(fs, Path::new("/d"));
+    let keys = Keys::with_test_limits(reg.clone(), work_dir.path(), 512, 512);
+    keys.set_ip_runs_limit(8);
+    let seed = bundle_hash_seed(B);
+    let dir = ShardDir::single(0);
+
+    let make_fresh_op = |key: &str, value: u64| -> Op {
+        let h = KeyHash::of(seed, key.as_bytes());
+        Op {
+            key: key.to_string(),
+            hash128: h.0.to_be_bytes(),
+            old: None,
+            new: Some((Part::Hot, PROVISIONAL + u32::from(h.dir_index()), value)),
+            tier: Some("hot".into()),
+            rank_at: None,
+        }
+    };
+
+    // 1. FreshStage: write -> out-of-window kept() flush -> duplicate write must fail;
+    //    alternating writes + flushes must keep open runs capped (< MAX_OPEN_RUNS = 12).
+    {
+        let kv = keys.build(&core, B, true);
+        kv.write(&[make_fresh_op("com.a", 1)]).unwrap();
+        assert_eq!(kv.kept("aaa").unwrap(), None);
+        assert!(
+            kv.write(&[make_fresh_op("com.a", 2)]).is_err(),
+            "duplicate fresh key after kept() flush must be rejected"
+        );
+        for i in 0..20u64 {
+            let k = format!("com.b{i:02}");
+            kv.write(&[make_fresh_op(&k, 10 + i)]).unwrap();
+            assert_eq!(kv.kept("aaa").unwrap(), None);
+            assert!(
+                keys.scratch.work_of(B).fresh_run_count() < 12,
+                "open fresh runs must stay capped by tiered compaction"
+            );
+        }
+        assert_eq!(kv.kept("com.a").unwrap(), Some((Part::Hot, 1)));
+        assert_eq!(kv.kept("com.b19").unwrap(), Some((Part::Hot, 29)));
+    }
+    keys.end_build(B);
+
+    // 2. Commit a healthy initial head with rich values (for both corrupt-adopt & rich-overflow).
+    let r0 = 256 | (1 << 9);
+    let r1 = 256 | (2 << 9);
+    let r2 = 256 | (3 << 9);
+    {
+        let kv = keys.build(&core, B, true);
+        let init = vec![
+            make_fresh_op("com.h0", r0),
+            make_fresh_op("com.h1", r0),
+            make_fresh_op("com.h2", r1),
+            make_fresh_op("com.h3", r2),
+        ];
+        kv.write(&init).unwrap();
+        kv.renumber_staged(Part::Hot, i64::from(PROVISIONAL), i64::from(PROVISIONAL) + 256, 0)
+            .unwrap();
+    }
+    let commit_plan = CommitPlan {
+        bundle: B.into(),
+        fresh: true,
+        assembled: Some(Assembled {
+            renumber: vec![(Part::Hot, dir.clone(), Vec::new())],
+            drop_cold: true,
+            ip_changed: Vec::new(),
+        }),
+    };
+    let prepared = prepare_on(&keys, &mut core, commit_plan.clone()).unwrap();
+    publish(&mut core, Vec::new(), |tx, swaps| {
+        prepared.commit(tx)?.into_swaps(swaps);
+        Ok(Decision::Publish(()))
+    })
+    .unwrap();
+    keys.end_build(B);
+
+    // 3. Corrupt a byte in a sealed FreshStage file before zero-copy prepare_on:
+    //    verify() must reject it without damaging or replacing the published head.
+    {
+        let kv = keys.build(&core, B, true);
+        let ops: Vec<Op> = (0..20u64)
+            .map(|i| make_fresh_op(&format!("com.corrupt.k{i:03}"), 1 + i))
+            .collect();
+        kv.write(&ops).unwrap();
+        // Flush writer into a single sealed scratch base file under /d/staging.
+        assert_eq!(kv.kept("aaa").unwrap(), None);
+        let fresh_file = mem
+            .files()
+            .into_iter()
+            .find(|p| p.to_string_lossy().contains("keyset-scratch-fresh"))
+            .expect("expected sealed fresh scratch file");
+        let mut bytes = mem.read(&fresh_file).unwrap();
+        assert!(bytes.len() > 64);
+        bytes[32] ^= 0xff;
+        mem.overwrite(&fresh_file, &bytes);
+    }
+    let err = prepare_on(&keys, &mut core, commit_plan).unwrap_err();
+    assert!(
+        !reg.is_damaged(B),
+        "corrupt fresh scratch file must never mark published head damaged: {err:#}"
+    );
+    keys.end_build(B);
+    // Original head must still be completely intact.
+    assert_eq!(keys.head(&core, B).scan("", 10).unwrap().len(), 4);
+
+    // 4. OpStage & IpRunsStage rich-value overflow fallback with tiny rich_limit = 2.
+    {
+        let kv = keys.build(&core, B, false);
+        keys.scratch.work_of(B).set_rich_limit(2);
+        let make_inc = |key: &str, old: Option<u64>, new: Option<u64>| -> Op {
+            let h = KeyHash::of(seed, key.as_bytes());
+            Op {
+                key: key.to_string(),
+                hash128: h.0.to_be_bytes(),
+                old: old.map(|v| (Part::Hot, 0, v)),
+                new: new.map(|v| (Part::Hot, 0, v)),
+                tier: Some("hot".into()),
+                rank_at: None,
+            }
+        };
+        // Delete 1 of 2 keys holding r0 (r0 survives), delete sole key holding r1 (r1 dropped),
+        // leave r2 untouched (r2 survives), add 10 new rich values (r10..r19), and upsert r19->r20.
+        let mut ops = vec![
+            make_inc("com.h0", Some(r0), None),
+            make_inc("com.h2", Some(r1), None),
+        ];
+        for i in 10u64..20 {
+            ops.push(make_inc(&format!("com.new{i:02}"), None, Some(256 | (i << 9))));
+        }
+        kv.write(&ops).unwrap();
+        kv.write(&[make_inc(
+            "com.new19",
+            Some(256 | (19 << 9)),
+            Some(256 | (20 << 9)),
+        )])
+        .unwrap();
+        assert!(
+            keys.scratch.work_of(B).rich_overflowed().0,
+            "expected OpStage rich tracking to overflow limit 2"
+        );
+        let mut expected = vec![r0, r2];
+        for i in 10u64..19 {
+            expected.push(256 | (i << 9));
+        }
+        expected.push(256 | (20 << 9));
+        expected.sort_unstable();
+        assert_eq!(kv.rich_values().unwrap(), expected);
+
+        // IpRunsStage overflow across spilled runs + overwrite replacing one rich value with plain.
+        let v6: IpShardId = "v6".parse().unwrap();
+        let batch1: Vec<Run> = (0u128..12)
+            .map(|i| Run {
+                first: i * 10,
+                last: i * 10 + 4,
+                value: Value::from_stored(256 | (((i as u64) + 1) << 9)),
+            })
+            .collect();
+        kv.stage_ip_runs(&[(v6, batch1)]).unwrap();
+        // Replace first=0 (rich 1<<9) with plain value 1, and add duplicate of rich 2<<9.
+        kv.stage_ip_runs(&[(
+            v6,
+            vec![
+                Run {
+                    first: 0,
+                    last: 2,
+                    value: Value::from_stored(1),
+                },
+                Run {
+                    first: 200,
+                    last: 205,
+                    value: Value::from_stored(256 | (2 << 9)),
+                },
+            ],
+        )])
+        .unwrap();
+        assert!(
+            keys.scratch.work_of(B).rich_overflowed().1,
+            "expected IpRunsStage rich tracking to overflow limit 2"
+        );
+        let expected_ip: Vec<u64> = (2u64..=12).map(|i| 256 | (i << 9)).collect();
+        assert_eq!(kv.new_ip_rich_values().unwrap(), expected_ip);
+    }
+    keys.end_build(B);
+}
+
+/// Verifies spilled-run key-range pruning and bounded resident Bloom filter RAM:
+/// 1. Strictly sorted `add_changed` across spilled runs loads zero Bloom filters.
+/// 2. Interleaved probes under a tight filter budget keep resident filter RAM within the budget
+///    via eviction, and a zero budget falls back to unfiltered index lookups with exact answers.
+#[test]
+fn spilled_runs_bound_resident_filter_memory() {
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem);
+    let work_dir = tempfile::tempdir().unwrap();
+    let core = crate::store::control::tests::db();
+    let reg = KeyRegistry::new(fs, Path::new("/d"));
+    let keys = Keys::with_test_limits(reg, work_dir.path(), 256, 256);
+    let seed = bundle_hash_seed(B);
+
+    // 1. Strictly sorted changed keys across spilled runs never load a single Bloom filter.
+    {
+        let kv = keys.build(&core, B, false);
+        let sorted: Vec<String> = (0..400usize).map(|i| format!("com.sorted.{i:04}")).collect();
+        for chunk in sorted.chunks(10) {
+            kv.add_changed(chunk).unwrap();
+        }
+        assert_eq!(
+            keys.scratch.work_of(B).loaded_filter_bytes().0,
+            0,
+            "sorted add_changed must skip out-of-range runs without loading filters"
+        );
+        // Tight filter budget (128 bytes = 2 filter blocks): probing every key across all runs
+        // must evict filters to stay <= 128 bytes and still answer every lookup accurately.
+        keys.scratch.work_of(B).set_filter_budget(128);
+        for k in &sorted {
+            assert!(kv.is_changed(k).unwrap());
+            assert!(
+                keys.scratch.work_of(B).loaded_filter_bytes().0 <= 128,
+                "resident changed-run filters exceeded 128-byte cap"
+            );
+        }
+        assert!(!kv.is_changed("com.sorted.9999").unwrap());
+
+        // Zero filter budget forces unfiltered index lookups on OpStage without loading filters.
+        keys.scratch.work_of(B).set_filter_budget(0);
+        let ops: Vec<Op> = (0..200usize)
+            .map(|i| {
+                let k = format!("com.op.k{i:04}");
+                let h = KeyHash::of(seed, k.as_bytes());
+                Op {
+                    key: k,
+                    hash128: h.0.to_be_bytes(),
+                    old: None,
+                    new: Some((Part::Hot, 0, 1 + i as u64)),
+                    tier: Some("hot".into()),
+                    rank_at: None,
+                }
+            })
+            .collect();
+        kv.write(&ops).unwrap();
+        for i in [0usize, 50, 125, 199] {
+            let k = format!("com.op.k{i:04}");
+            assert_eq!(kv.kept(&k).unwrap(), Some((Part::Hot, 1 + i as u64)));
+        }
+        assert_eq!(kv.kept("com.op.missing").unwrap(), None);
+        assert_eq!(
+            keys.scratch.work_of(B).loaded_filter_bytes().2,
+            0,
+            "zero filter budget must never load OpStage filters"
+        );
+    }
+    keys.end_build(B);
 }

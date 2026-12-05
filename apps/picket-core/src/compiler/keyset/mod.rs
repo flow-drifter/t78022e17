@@ -10,10 +10,10 @@
 //!
 //! The head is in key-set files ([`crate::store::keys`], merge B): a base, the deltas after it
 //! and the address runs, named by the bundle's `bundle_store` row, read through the view the
-//! registry holds. A build's work is in a work file of its own ([`scratch`]), read and written
-//! through the work tables' statements ([`sql::SqlKeys::work`]); the reads that join the head
-//! with the work walk the head in key order beside an ordered read of the work, once for every
-//! shard they need ([`files`]).
+//! registry holds. A build's work lives in its per-build [`work::BuildWork`] ([`scratch`]), with
+//! bounded-RAM file-backed staging and a lazily opened SQLite work file for `ipfold` and `tier`;
+//! the reads that join the head with the work walk the head in key order beside an ordered read of
+//! the work, once for every shard they need ([`files`]).
 //!
 //! The reads that rank keys join the head with the hits (`bundle_key_hits`, which stays in
 //! `core.db`): they need no build, so they are [`KeySet`]'s and read through the connection of
@@ -27,9 +27,11 @@
 
 mod files;
 pub mod scratch;
+#[cfg(test)]
 pub(crate) mod sql;
 #[cfg(test)]
 mod tests;
+mod work;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -165,6 +167,10 @@ pub trait BuildKeys {
     /// True when `key` is a changed key.
     fn is_changed(&self, key: &str) -> Result<bool>;
 
+    /// Releases the changed-key set once compilation, cancellations and warning checks have
+    /// finished reading it, freeing scratch disk before base assembly and commit.
+    fn release_changed(&self) {}
+
     /// Records the key pass's ops (a fresh build: stages the keys they leave).
     fn write(&self, ops: &[Op]) -> Result<()>;
 
@@ -264,10 +270,25 @@ pub struct Keys {
 impl Keys {
     /// The key sets of `reg`; builds' work files under `work_dir` (`<data dir>/staging`).
     pub fn new(reg: KeyRegistry, work_dir: &Path) -> Keys {
-        Keys {
-            reg,
-            scratch: Scratch::new(work_dir),
-        }
+        let scratch = Scratch::new_on(work_dir, reg.fs().clone(), reg.staging());
+        Keys { reg, scratch }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_limits(reg: KeyRegistry, work_dir: &Path, changed: usize, ops: usize) -> Keys {
+        let scratch = Scratch::new_on(work_dir, reg.fs().clone(), reg.staging());
+        scratch.set_test_limits(changed, ops);
+        Keys { reg, scratch }
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_test_limits(&self, changed: usize, ops: usize) {
+        self.scratch.set_test_limits(changed, ops);
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_ip_runs_limit(&self, ip_runs: usize) {
+        self.scratch.set_ip_runs_limit(ip_runs);
     }
 
     pub fn registry(&self) -> &KeyRegistry {
@@ -404,18 +425,12 @@ impl Keys {
         Ok(())
     }
 
-    /// The rows of work table `table` in the work file of `bundle`'s build (0 without one).
+    /// The rows of work table `table` in the work state of `bundle`'s build (0 without one).
     pub fn work_rows(&self, bundle: &str, table: &str) -> Result<i64> {
-        let Some(work) = self.scratch.existing(bundle) else {
+        let Some(work) = self.scratch.existing_work(bundle) else {
             return Ok(0);
         };
-        work.with(|c| {
-            Ok(c.query_row(
-                &format!("SELECT count(*) FROM {table} WHERE bundle_id = ?1"),
-                [bundle],
-                |r| r.get(0),
-            )?)
-        })
+        work.table_rows(bundle, table)
     }
 }
 

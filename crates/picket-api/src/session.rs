@@ -115,6 +115,8 @@ pub struct InterfaceReport {
 
 /// Most interfaces one report carries (README §2 Bounded).
 pub const MAX_INTERFACES: usize = 128;
+/// The conditions core keeps of a hello or heartbeat, in the order sent: the rest are dropped.
+pub const MAX_CONDITIONS: usize = 256;
 /// Most addresses one interface carries in a report.
 pub const MAX_INTERFACE_ADDRESSES: usize = 16;
 /// Most addresses one report carries over all its interfaces.
@@ -244,7 +246,10 @@ pub struct ActivationFailure {
     pub head: Option<String>,
     /// The part of the head (`shards/3`, `cold_shards/0`, `set`, …).
     pub part: Option<String>,
-    /// `fetch`, `verify`, `load`, `budget`, `store`, `build`, `firewall` or `parse`.
+    /// `fetch`, `verify`, `load`, `budget`, `store`, `build`, `firewall`, `parse`, or `killed`:
+    /// the edge didn't live through attempts on this object's config and heads (#56), so it
+    /// waits before the next (`retrying`) or, after three, refuses them until core sends others
+    /// (`blocked`).
     pub stage: String,
     pub reason: String,
     /// Attempts that failed on this component at this head, over every config object since
@@ -319,6 +324,11 @@ pub struct Heartbeat {
     pub spool: SpoolInfo,
     pub logs: LogsInfo,
     pub rss: Option<u64>,
+    /// The memory the bundle budget accounts for now (`bundle_budget_mib`, #153 §5.2): active
+    /// bundles, running and retired verdict directories, replaced parts held past their deadline
+    /// and a staged group, for comparing with `rss` (#56). `None` from an edge that doesn't say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_mem: Option<u64>,
     pub mem_available: Option<u64>,
     pub cpu_ms: CpuMs,
     pub cgroup_mem: CgroupMem,
@@ -565,7 +575,18 @@ pub mod condition_kind {
     /// can't be read; nothing is replaced), `unopened` (core's newest envelope doesn't open with
     /// the edge's key), `fetch` (it can't be fetched), with `envelope` when one is concerned.
     pub const SECRETS_UNAVAILABLE: &str = "secrets_unavailable";
+    /// The edge's previous run was killed for want of memory (#56): the kernel's out-of-memory
+    /// killer, the unit's `MemoryMax` included. Held for an hour from the start that found it.
+    /// Detail `{at, source, during?}`: `at`, when the edge found it (the start after); `source`,
+    /// how it knows (`systemd`: the unit's result was `oom-kill`; `cgroup` or `vmstat`: the
+    /// kernel's count of such kills grew during an activation attempt the edge didn't finish);
+    /// `during`, the config of that attempt, when there was one.
+    pub const OOM_KILLED: &str = "oom_killed";
 }
+
+/// Activation attempts on the same targets the edge may not live through before it refuses
+/// them until core sends others (stage `killed`, #56).
+pub const KILLED_REFUSE_AFTER: u32 = 3;
 
 /// The request ids the edge last applied, each `None` until it has applied one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

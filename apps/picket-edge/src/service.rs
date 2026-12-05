@@ -1,7 +1,8 @@
 //! `picket-edge run` (edge.md §3): the startup order, the supervised tasks and shutdown.
 //!
-//! 1. Load `state.json`, set `ready_version` null (written before anything else), count the start,
-//!    and verify the stored configs against their BLAKE3 hashes.
+//! 1. Load `state.json`, record how the previous run ended ([`crate::oom`]), set `ready_version`
+//!    null (written before anything else changes), count the start, and verify the stored
+//!    configs against their BLAKE3 hashes.
 //! 2. If the newest stored config needs the helper, seed the firewall shadow map from it
 //!    ([`crate::firewall`]).
 //! 3. `READY=1`.
@@ -191,6 +192,17 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
 
     // Step 1.
     let state = Arc::new(StateStore::load_or_reset(&layout.state_json())?);
+    // How the previous run ended: a kill for memory, an activation attempt it cut short (#56).
+    // Before the start is recorded, which clears `ready_version`: a start that dies in between
+    // finds the same note and the same release that ran next time.
+    let ran = state.get().ready_version.clone();
+    let ended = crate::oom::at_start(&layout, &state, ran.as_deref()).unwrap_or_else(|e| {
+        tracing::warn!(
+            "recording how the previous run ended: {}",
+            crate::diag::cap_chain(&e)
+        );
+        crate::oom::Ended::default()
+    });
     state.record_start().context("writing state.json at start")?;
     let unusable = convergence::unusable_stored(&layout, &state.get());
     if !unusable.is_empty() {
@@ -328,7 +340,23 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         fetch_now,
         heartbeat_now: Notify::new(),
         secrets,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
+
+    // `oom_killed` before any task runs, so the first hello carries it: its welcome is how the
+    // edge knows core has it (#56). The memory task keeps it from then on.
+    if crate::oom::oom_held(
+        state.get().oom_kill.as_ref(),
+        ended.oom.is_some(),
+        Duration::ZERO,
+        None,
+    ) {
+        conditions.set(
+            condition_kind::OOM_KILLED,
+            None,
+            state.get().oom_kill.as_ref().map(crate::oom::OomKill::detail),
+        );
+    }
 
     // The data path's seams: the firewall ensure point and the recent-blocks ring.
     edge.dns
@@ -422,7 +450,13 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
             firmware::self_check(Arc::clone(&e), ft)
         });
         let e = Arc::clone(&edge);
-        sup.spawn("memory", Kind::Background, move || memory_monitor(Arc::clone(&e)));
+        // A kill for memory (#56): `oom_killed` holds for an hour of uptime when this start found
+        // it, and until core has had it (as it stood before any session could deliver it).
+        let found = ended.oom.is_some();
+        let undelivered = state.get().oom_kill.as_ref().is_some_and(|o| !o.delivered);
+        sup.spawn("memory", Kind::Background, move || {
+            memory_monitor(Arc::clone(&e), found, undelivered)
+        });
         // UniFi features that fight Picket, checked in files (edge-unifi.md §7).
         if platform == HostPlatform::Unifi {
             let c = Arc::clone(&edge.conditions);
@@ -576,6 +610,8 @@ impl Running {
     /// Stops every task and flushes the log buffer to the spool.
     pub async fn shutdown(self) {
         systemd::notify_stopping();
+        // An attempt this stop cuts short wasn't killed (#56).
+        crate::oom::stop(&self.edge);
         // Pending `tls_version_refused` counts go out with the buffer (listeners::handshake).
         self.edge.dns.listeners.tls_refusals.drain_and_log(&self.edge);
         #[expect(
@@ -619,10 +655,29 @@ impl Running {
     }
 }
 
-/// `memory_low` while MemAvailable is under 512 MiB (with 32 MiB of hysteresis).
-async fn memory_monitor(edge: Arc<Edge>) -> Result<()> {
+/// `memory_low` while MemAvailable is under 512 MiB (with 32 MiB of hysteresis); `oom_killed`
+/// for the first [`crate::oom::OOM_HOLD`] of uptime when this start (`found`) found a kill for
+/// memory, and until a report carrying it reached core (#56, [`crate::oom::oom_held`]).
+async fn memory_monitor(edge: Arc<Edge>, found: bool, undelivered: bool) -> Result<()> {
     let mut low = false;
+    // When this run saw the kill delivered: it was undelivered at start, or seen so since.
+    let mut undelivered = undelivered;
+    let mut delivered_at: Option<Instant> = None;
     loop {
+        let oom = edge.state.get().oom_kill.clone();
+        match &oom {
+            Some(o) if !o.delivered => undelivered = true,
+            Some(_) if undelivered && delivered_at.is_none() => delivered_at = Some(Instant::now()),
+            _ => {}
+        }
+        let hold = crate::oom::oom_held(
+            oom.as_ref(),
+            found,
+            edge.started.elapsed(),
+            delivered_at.map(|t| t.elapsed()),
+        );
+        edge.conditions
+            .set_if(hold, condition_kind::OOM_KILLED, None, oom.map(|o| o.detail()));
         if let (_, Some(avail)) = sysinfo::meminfo() {
             if !low && avail < MEMORY_LOW {
                 low = true;

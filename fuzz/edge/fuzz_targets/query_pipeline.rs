@@ -74,6 +74,7 @@ fn world() -> &'static World {
                 config_changed: true,
                 from_disk: false,
                 attempt_id: None,
+                cautious: false,
             };
             let r = picket_edge::dns::activation::DnsActivator;
             use picket_edge::hooks::Activator;

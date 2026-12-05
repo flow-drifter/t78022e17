@@ -2,7 +2,8 @@
 //! envelopes, the one in use first (decision record 0131); `ready_version`; starts
 //! since the last core session; the release last rolled back from and the latest update outcome
 //! with its `result_id` (§14); the request ids last applied (§13); the firmware string last run
-//! on and the last self-check result (edge-unifi.md §1).
+//! on and the last self-check result (edge-unifi.md §1); the activation attempt under way and the
+//! attempts and kills for memory the edge didn't live through (#56, [`crate::oom`]).
 //!
 //! Readers take a lock-free snapshot ([`StateStore::get`]); writers serialise through
 //! [`StateStore::update`], which persists with tmp → fsync → rename before publishing.
@@ -49,6 +50,16 @@ pub struct State {
     /// nothing again (a core restored from a backup offers its old requests anew, #184).
     pub installs_seen: Vec<String>,
     pub firmware: FirmwareState,
+    /// The activation attempt under way (#56, [`crate::oom`]): one found at start ended with the
+    /// process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<crate::oom::AttemptMark>,
+    /// Attempts on one set of targets the edge didn't live through (#56).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killed: Option<crate::oom::KilledAttempts>,
+    /// The last kill for memory the edge found (#56).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oom_kill: Option<crate::oom::OomKill>,
     /// Fields this release doesn't know, kept as they were: an edge rolled back to N−1 and
     /// forward again keeps what N wrote (README §2 Compatibility).
     #[serde(flatten)]

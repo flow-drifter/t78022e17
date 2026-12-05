@@ -1190,8 +1190,8 @@ async fn alert_kinds_say_which_delays_apply_and_settings_refuse_the_rest() {
         .filter(|v| v["delay"]["applicable"] == true)
         .map(|v| v["kind"].as_str().unwrap())
         .collect();
-    // #122 added `edge_secrets_unavailable` (raised at once by default).
-    assert_eq!(applicable.len(), 26, "{applicable:?}");
+    // #122 added `edge_secrets_unavailable` and #56 `edge_oom_killed` (raised at once by default).
+    assert_eq!(applicable.len(), 27, "{applicable:?}");
     let off = by("edge_offline");
     assert_eq!(off["area"], "health");
     assert_eq!(off["type"], "operational");

@@ -21,7 +21,7 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 /// Bounds on what one message may carry (README §2, Bounded).
 pub const MAX_HAVE_IDS: usize = 8;
 pub const MAX_HAVE_TARGETS: usize = 512;
-pub const MAX_CONDITIONS: usize = 256;
+pub const MAX_CONDITIONS: usize = picket_api::session::MAX_CONDITIONS;
 pub const MAX_ALLOWED_BINDS: usize = 1024;
 pub const MAX_FLUSH_LOOKUPS: usize = 256;
 pub const MAX_UPSTREAMS: usize = 64;
@@ -465,6 +465,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         spool: _,
         logs: LogsInfo { dropped },
         rss: _,
+        bundle_mem: _,
         mem_available: _,
         cpu_ms: _,
         cgroup_mem: _,

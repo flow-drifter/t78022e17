@@ -1039,11 +1039,13 @@ async fn plan_parts(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
         }
     }
     // The head keys every base reads, in one pass over the head per part rather than one per
-    // base (decision 0060 §8).
+    // base (decision 0060 §8). Skip prefetching when a part has only one base task (single direct
+    // walk, zero spool disk).
     if !fresh {
         let wanted: Vec<(Part, Vec<u32>)> = [a.hot.as_ref(), a.cold.as_ref()]
             .into_iter()
             .flatten()
+            .filter(|pp| pp.bases.len() >= 2)
             .map(|pp| {
                 let src: BTreeSet<u32> = pp.bases.values().flatten().copied().collect();
                 (pp.part, src.into_iter().collect())

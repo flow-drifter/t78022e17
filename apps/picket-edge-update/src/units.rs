@@ -321,6 +321,7 @@ mod tests {
         let edge = &units[EDGE];
         for line in [
             "ExecStart=/data/picket/bin/current/picket-edge run --config /data/picket/etc/edge.json --data-dir /data/picket/var",
+            "ExecStopPost=-/data/picket/bin/current/picket-edge note-exit --data-dir /data/picket/var",
             "ReadWritePaths=/data/picket/var",
             "ReadWritePaths=-/volume1",
             "Environment=MALLOC_ARENA_MAX=4",
@@ -439,6 +440,9 @@ mod tests {
         let units = render(&layout, &s);
         let edge = &units[EDGE];
         assert!(edge.contains("ExecStart=/opt/picket/bin/current/picket-edge run --config /etc/picket/edge.json --data-dir /var/lib/picket"));
+        assert!(edge.contains(
+            "ExecStopPost=-/opt/picket/bin/current/picket-edge note-exit --data-dir /var/lib/picket"
+        ));
         assert!(edge.contains("RequiresMountsFor=/opt/picket /var/lib/picket"));
         assert!(edge.lines().any(|l| l == "Environment=MALLOC_ARENA_MAX=4"));
         assert!(!edge.contains("OOMScoreAdjust"));
