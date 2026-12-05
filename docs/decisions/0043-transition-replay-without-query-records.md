@@ -87,10 +87,10 @@ it only for the check.
   allow-side coverage" wording.
 - **Help.** The field's help ends: "Checks always receive what they need, including every query
   during a rule update (of those the log doesn't keep, up to 100,000 per update; the check reports
-  the rest as not kept). Anything the log doesn't keep is dropped once checked, at the latest with
-  the query log retention, except the copies an alert keeps as evidence until the alert is
-  deleted." The alert kinds say the replay checks up to 100,000 of a window's queries the log
-  doesn't keep, and counts the rest as not kept. The
+  the rest as not kept). Anything the log doesn't keep is dropped once checked; while a late report
+  about the update could still change its check, it stays until the query log retention. Copies an
+  alert keeps as evidence stay until the alert is deleted." The alert kinds say the replay checks up
+  to 100,000 of a window's queries the log doesn't keep, and counts the rest as not kept. The
   `blocked_and_problems` and `none` choices say what crosses during an update (below).
 
 ## Consequences
