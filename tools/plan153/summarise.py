@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Every figure section7.md quotes, computed from the raw campaign output under results/.
 
-    python3 tools/plan153/summarise.py > tools/plan153/results/summary.md
+    python3 tools/plan153/summarise.py --write
 
 It reads every run directory under results/ beside it, in name order; naming runs on the command
-line (`2026-12-05-x86`) limits it to those. It reads nothing outside results/.
+line (`2026-12-05-x86`) limits it to those. It reads nothing outside results/. With --write it
+replaces results/summary.md, and only once the whole summary is rendered, so a bad input leaves
+the old one as it was; without, it prints the summary.
 
 The write-up's tables are this script's output, so a figure there that disagrees with a file
 here is a bug in one of the two, not a transcription. Times are median [min-max]; counts are as
 the run wrote them. Standard library only.
 """
 
+import contextlib
+import io
 import json
+import os
 import statistics
 import sys
 from pathlib import Path
@@ -326,7 +331,22 @@ def missing(d):
 
 
 def main():
-    wanted = set(sys.argv[1:])
+    args = sys.argv[1:]
+    write = "--write" in args
+    wanted = {a for a in args if a != "--write"}
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        render(wanted)
+    if not write:
+        sys.stdout.write(text.getvalue())
+        return
+    out = RESULTS / "summary.md"
+    tmp = RESULTS / "summary.md.part"
+    tmp.write_text(text.getvalue())
+    os.replace(tmp, out)
+
+
+def render(wanted):
     # A hosted run's directory holds machine.txt; a gateway run's (run_unifi_arm.sh) doesn't, and
     # its files aren't read here.
     runs = sorted(
