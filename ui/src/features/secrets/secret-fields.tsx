@@ -239,7 +239,11 @@ export function SecretField({ control, label, value, onChange, optional, disable
   const schemed = scheme ? schemedSecretOf(value) : null;
   const name = schemed?.name ?? secretNameOf(value);
   const [word, setWord] = React.useState(schemed?.scheme ?? "");
-  const store = (w: string, n: string | null) => onChange(n === null ? null : schemedReference(scheme ? w : "", n));
+  const store = (w: string, n: string | null) => {
+    if (n === null) return onChange(null);
+    const prefix = scheme ? w : "";
+    onChange(schemedReference(prefix, n));
+  };
   // Text a setting holds that is not one reference (written before this field, or by hand in an import).
   const other = name === null && typeof value === "string" && value.trim() !== "";
   return (
