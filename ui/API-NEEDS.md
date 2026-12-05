@@ -318,6 +318,10 @@ DHCP` and its age.
 and `/devices`; it cannot see module-config references and says "references inside provider
 settings are not checked".
 
+Trust stores (#11) do too (`features/trust-stores/usage.ts`): the upstreams, feed providers, lookup
+providers and HTTPS proxies whose `trust_store` names the store; core's references list the same
+(role `trust`), refuse the delete while any does (409, naming them), and the page names them first.
+
 The Lists pages work out "used by" the same way (`features/lists/delete.tsx`,
 `features/bundles/delivery.tsx`): the bundles a feed is in, the profiles that block with, allow
 with, try or scope a lookup by a bundle, the profiles that ask a lookup provider or alert on its
@@ -510,7 +514,8 @@ all 58 kinds it listed; #160's `lanca_listener_other_root` is `health`.
 - `resolves`: `{how, condition, when}`. `how` is `condition` (core resolves the alert when the
   condition it reports stops holding: every kind with a delay, and `edge_crash_loop`,
   `edge_fw_repairs`, `edge_tls_version_refused`, `edge_firmware_unsupported`,
-  `feed_limit_reached`, `alert_evidence_full`), `event` (a later event resolves it: a build, an
+  `feed_limit_reached`, `alert_evidence_full`, `trust_store_certificate_expiring`,
+  `trust_store_certificate_expired`), `event` (a later event resolves it: a build, an
   install, a run, a change; e.g. `bundle_build_failed`, `edge_update_failed`, `feed_stale`,
   `feed_added`, `feed_held`) or `by_hand` (only an admin: the 14 kinds `dnssec_bogus`,
   `upstream_disagrees`, `category_answered`, `category_blocked`, `edge_key_mismatch`,

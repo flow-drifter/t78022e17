@@ -113,12 +113,16 @@ async fn feed_downloads_resolve_through_cores_resolver_group() {
         },
     )
     .await;
-    let upstream = |id: &str, srv: &TestServer, tls_host: &str, ca: &str| {
+    // Each member trusts its own CA alone (a named trust store each, #11).
+    for (id, ca) in [("ca-1", &ca1), ("ca-2", &ca2)] {
+        send(&c, Method::POST, "/trust-stores", json!({"id": id, "name": id, "pem": ca})).await;
+    }
+    let upstream = |id: &str, srv: &TestServer, tls_host: &str, store: &str| {
         json!({"id": id, "name": id, "protocol": "doh", "ip": srv.addr.ip(), "port": srv.addr.port(),
-               "tls_host": tls_host, "path": "/dns-query", "trust_store": ca, "operator": id})
+               "tls_host": tls_host, "path": "/dns-query", "trust_store": store, "operator": id})
     };
-    send(&c, Method::POST, "/upstreams", upstream("doh-1", &d1, "resolver-one.example", &ca1)).await;
-    send(&c, Method::POST, "/upstreams", upstream("doh-2", &d2, "resolver-two.example", &ca2)).await;
+    send(&c, Method::POST, "/upstreams", upstream("doh-1", &d1, "resolver-one.example", "ca-1")).await;
+    send(&c, Method::POST, "/upstreams", upstream("doh-2", &d2, "resolver-two.example", "ca-2")).await;
     let group = |members: &[&str]| json!({"id": "core-dns", "name": "Core DNS", "upstreams": members, "strategy": "failover"});
     send(&c, Method::POST, "/upstream-groups", group(&["doh-1"])).await;
     send(&c, Method::PUT, "/settings", json!({"resolver": {"group": "core-dns"}})).await;
@@ -143,7 +147,7 @@ async fn feed_downloads_resolve_through_cores_resolver_group() {
 
     // doh-2's upstream now names doh-1's CA: each member keeps its own roots, so the member's
     // certificate is refused, and nothing falls back to the host's resolver.
-    send(&c, Method::PUT, "/upstreams/doh-2", upstream("doh-2", &d2, "resolver-two.example", &ca1)).await;
+    send(&c, Method::PUT, "/upstreams/doh-2", upstream("doh-2", &d2, "resolver-two.example", "ca-1")).await;
     let asked = asked_for_lists(&d2);
     provider(&c, "p3").await;
     assert!(eventually(|| async { checks(&c, "p3").await >= 1 && !c.state.feeds.is_checking("p3") }).await);

@@ -161,6 +161,11 @@ fn changed(before: &Model, after: &Model) -> BTreeSet<(EntityKind, String)> {
         after.clients.iter().map(|c| c.name.clone()).collect(),
     );
     ids(K::Proxy, keys(&before.proxies), keys(&after.proxies));
+    ids(
+        K::TrustStore,
+        keys(&before.trust_stores),
+        keys(&after.trust_stores),
+    );
     ids(K::Profile, keys(&before.profiles), keys(&after.profiles));
     ids(K::Upstream, keys(&before.upstreams), keys(&after.upstreams));
     ids(

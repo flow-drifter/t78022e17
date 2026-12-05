@@ -179,6 +179,7 @@ Rules:
 | `/lookup-providers`, `/lookup-providers/$providerId` | Lookup providers (tabs: Overview, Settings, Activity) | Lists |
 | `/edges`, `/edges/$edgeId` | Edges | Network |
 | `/listeners`, `/upstreams`, `/lan-ca` | Network objects | Network |
+| `/trust-stores`, `/trust-stores/$storeId` | Trust stores: each store's certificates, first expiry and what uses it; a store's page shows the certificates as core read them, "Used by" and the PEM form (`/new/trust-store` creates one) | Network |
 | `/dnssec` | DNSSEC audit (`?outcome=`, `?result=` opens a result); in the Network group of the navigation | Investigate |
 | `/system`, `/system/queues`, `/system/logs` | Status, queues, application logs | System |
 | `/secrets` | Secrets: which have a value, what uses each, names used but not stored | System |
@@ -979,7 +980,16 @@ keeps `useWindowState` for the old pages that still import it).
   list or such a group (plain or encrypted, at most 8, with the plain-DNS warning for a plain one;
   its `transport` does not apply then and is not shown), and an upstream group's page lists core's
   resolver, the cross-check and those providers among what uses it, and warns before a save that
-  one of them would refuse a plain upstream or more than 8. Password and Backup and restore sit after a divider in the
+  one of them would refuse a plain upstream or more than 8. A trust store (#11, decision record
+  0220; `features/trust-stores/trust-store-picker.tsx`) is chosen the same way where something
+  checks a certificate: a searchable dialog with the default, "Public certificate authorities
+  (Mozilla's list)", first, the saved stores (each with its certificates and first expiry), and a
+  new store made in place with the store's own form, which is then the one chosen. It sits in an
+  upstream's Advanced section (DoT and DoH only), beside a feed provider's proxy, in an HTTP lookup
+  provider's Connection section (not a `dns` provider's: its servers carry their own trust; a
+  managed field, never shown as inherited) and in an HTTPS proxy's dialog (for the proxy's own
+  certificate only). Under the chosen store: a warning when one of its certificates has expired
+  or expires within 30 days, and a link to open it. Password and Backup and restore sit after a divider in the
   tab row and outside the save bar. At phone width the tabs are one row that scrolls.
 - **Delay before alerting** (Settings → Alerts) offers a typed duration for the kinds that honour
   one, with the default and Reset; see API-NEEDS A-9 for how the kinds are known today.

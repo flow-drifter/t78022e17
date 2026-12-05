@@ -16,6 +16,7 @@ pub mod shared;
 pub mod sources;
 pub mod store;
 pub mod system;
+pub mod trust;
 pub mod validate;
 
 use std::sync::Arc;

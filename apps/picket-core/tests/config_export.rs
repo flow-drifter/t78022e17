@@ -363,6 +363,60 @@ async fn an_sqs_provider_is_restored_without_its_keys() {
     );
 }
 
+/// Trust stores export as entities and restore with the references to them; a document whose
+/// store holds a key, or that names a store it lacks, is refused before anything is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_stores_roundtrip_and_bad_ones_refuse_the_document() {
+    let (srv, _) = server().await;
+    let c = core_with(&srv).await;
+    let (_, mut doc) = export(&c).await;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["lan-ca.example".to_string()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let pem = params.self_signed(&key).unwrap().pem();
+    doc["configuration"]["trust_stores"] = json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem}]);
+    doc["configuration"]["upstreams"].as_array_mut().unwrap().push(json!({"id": "lan-dot", "name": "LAN DoT",
+        "protocol": "dot", "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan",
+        "trust_store": "lan-ca"}));
+    doc["configuration"]["feed_providers"] = json!([{"id": "news", "name": "News", "module": "http", "enabled": false,
+        "trust_store": "lan-ca", "config": {"url": "https://lists.example/news.txt"},
+        "files": [{"match": "response", "feed": {"format": "plain"}}]}]);
+    let response = restore(&c, &doc).await;
+    assert_eq!(response.status(), StatusCode::OK, "{}", response.text().await.unwrap());
+    let (_, exported) = export(&c).await;
+    assert_eq!(
+        exported["configuration"]["trust_stores"],
+        json!([{"id": "lan-ca", "name": "LAN CA", "pem": pem}]),
+        "the entity as stored, without the read-only summaries"
+    );
+    let up = exported["configuration"]["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "lan-dot")
+        .unwrap();
+    assert_eq!(up["trust_store"], "lan-ca");
+    assert_eq!(exported["configuration"]["feed_providers"][0]["trust_store"], "lan-ca");
+    let private = key.serialize_pem();
+    for (path, invalid) in [
+        ("/configuration/trust_stores/0/pem", json!(format!("{pem}{private}"))),
+        ("/configuration/feed_providers/0/trust_store", json!("absent")),
+        ("/configuration/trust_stores", json!([])),
+    ] {
+        let mut bad = exported.clone();
+        *bad.pointer_mut(path).unwrap() = invalid;
+        let response = restore(&c, &bad).await;
+        assert!(response.status().is_client_error(), "{path}");
+        let body = response.text().await.unwrap();
+        assert!(!body.contains(private.lines().nth(1).unwrap()), "{path}: the key never comes back");
+    }
+    assert_eq!(
+        export(&c).await.1["configuration"]["trust_stores"],
+        exported["configuration"]["trust_stores"],
+        "nothing was replaced"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn proxy_references_roundtrip_and_unsupported_routes_fail_import() {
     let (srv, _) = server().await;

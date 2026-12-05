@@ -63,6 +63,7 @@ test_modules!(
     shared_resolver,
     store_crash,
     transition_check,
+    trust_stores,
     ui_backend,
     ui_followups,
     validation,

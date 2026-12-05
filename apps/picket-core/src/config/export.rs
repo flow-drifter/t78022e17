@@ -81,7 +81,7 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     BundleDef, ClientDef, EdgeDef, FeedDef, FeedProviderDef, ForwardZoneDef, ListenerDef, LookupProviderDef,
-    Model, ProfileDef, ProxyDef, SecretMeta, UpstreamDef, UpstreamGroupDef,
+    Model, ProfileDef, ProxyDef, SecretMeta, TrustStoreDef, UpstreamDef, UpstreamGroupDef,
 };
 use super::{EntityKind, store, validate};
 
@@ -151,6 +151,9 @@ pub struct Configuration {
     pub upstream_groups: Vec<UpstreamGroupDef>,
     #[serde(default)]
     pub proxies: Vec<ProxyDef>,
+    /// Named trust stores (PEM certificates only); upstreams and providers name them by id.
+    #[serde(default)]
+    pub trust_stores: Vec<TrustStoreDef>,
     #[serde(default)]
     pub forward_zones: Vec<ForwardZoneDef>,
     #[serde(default)]
@@ -311,6 +314,7 @@ pub const TABLES: &[(&str, Fate)] = &[
     ("profiles", Fate::Restored),
     ("upstreams", Fate::Restored),
     ("proxies", Fate::Restored),
+    ("trust_stores", Fate::Restored),
     ("upstream_groups", Fate::Restored),
     ("forward_zones", Fate::Restored),
     ("feed_providers", Fate::Restored),
@@ -1068,6 +1072,7 @@ pub fn write_export_checked<W: std::io::Write>(
             .cloned()
             .collect(),
         proxies: m.proxies.values().cloned().collect(),
+        trust_stores: m.trust_stores.values().cloned().collect(),
         upstream_groups: m.upstream_groups.values().cloned().collect(),
         upstream_intents: m
             .upstreams
@@ -1381,6 +1386,16 @@ fn check_head_with(
     unique("listener", &cfg.listeners, |e| e.id.clone(), &mut m.listeners)?;
     unique("profile", &cfg.profiles, |e| e.id.clone(), &mut m.profiles)?;
     unique("proxy", &cfg.proxies, |e| e.id.clone(), &mut m.proxies)?;
+    unique(
+        "trust store",
+        &cfg.trust_stores,
+        |e| e.id.clone(),
+        &mut m.trust_stores,
+    )?;
+    // Read-only: a document's certificate summaries are worked out again, never stored.
+    for t in m.trust_stores.values_mut() {
+        t.certificates.clear();
+    }
     unique("upstream", &cfg.upstreams, |e| e.id.clone(), &mut m.upstreams)?;
     unique(
         "upstream group",
@@ -1500,6 +1515,7 @@ fn check_head_with(
         EntityKind::Profile,
         EntityKind::Upstream,
         EntityKind::Proxy,
+        EntityKind::TrustStore,
         EntityKind::UpstreamGroup,
         EntityKind::ForwardZone,
         EntityKind::FeedProvider,
@@ -1944,6 +1960,9 @@ pub fn restore_in(
     }
     for p in m.proxies.values() {
         store::write_proxy(tx, p)?;
+    }
+    for t in m.trust_stores.values() {
+        store::write_trust_store(tx, t)?;
     }
     for g in m.upstream_groups.values() {
         store::write_group(tx, g)?;

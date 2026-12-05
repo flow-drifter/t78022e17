@@ -16,6 +16,7 @@ import * as lookupProviders from "./lookup-providers";
 import * as edges from "./edges";
 import * as listeners from "./listeners";
 import * as upstreams from "./upstreams";
+import * as trustStores from "./trust-stores";
 import * as lanCa from "./lan-ca";
 import * as dnssec from "./dnssec";
 import * as system from "./system";
@@ -39,6 +40,7 @@ export const routes = [
   ...edges.routes,
   ...listeners.routes,
   ...upstreams.routes,
+  ...trustStores.routes,
   ...lanCa.routes,
   ...dnssec.routes,
   ...system.routes,
@@ -61,6 +63,7 @@ export const navEntries: NavEntry[] = [
   ...edges.nav,
   ...listeners.nav,
   ...upstreams.nav,
+  ...trustStores.nav,
   ...lanCa.nav,
   ...dnssec.nav,
   ...system.nav,

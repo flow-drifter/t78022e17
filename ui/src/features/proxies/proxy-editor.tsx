@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { IdField, useDerivedId } from "@/features/lists/id-field";
 import { NewSecretDialog, secretReference } from "@/features/secrets/secret-picker";
 import { ErrorState } from "@/components/patterns/states";
+import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 
 const NEW_SECRET = "new-secret";
 
@@ -37,6 +38,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
   const [newSecret, setNewSecret] = React.useState<"username" | "password" | null>(null);
   const [protocol, setProtocol] = React.useState<NonNullable<ProxyDef["protocol"]>>(saved?.protocol ?? "socks5");
   const [tlsName, setTlsName] = React.useState(saved?.tls_server_name ?? "");
+  const [trustStore, setTrustStore] = React.useState<string | null>(saved?.trust_store ?? null);
   const [address, setAddress] = React.useState(saved?.address ?? "");
   const [authenticated, setAuthenticated] = React.useState(Boolean(saved?.authentication));
   const initial = initialUsername(saved?.authentication);
@@ -62,6 +64,8 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
     if (!address.trim()) return;
     const body: ProxyDef = { name: name.trim(), id: id.id, address: address.trim(), protocol };
     if (protocol === "https" && tlsName.trim()) body.tls_server_name = tlsName.trim();
+    // Only an HTTPS proxy has a certificate of its own to check (core refuses a store on the others).
+    if (protocol === "https" && trustStore) body.trust_store = trustStore;
     if (authenticated) {
       if (!validUsername || !password) return;
       body.authentication = isPlain
@@ -95,8 +99,13 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
           </div>
           <p className="text-small text-muted-foreground">Use an IPv4 or bracketed IPv6 address and port reachable from core.</p>
           {protocol === "https" &&
-            <Field label="TLS server name" help="Verified against public CA roots. Leave blank to verify the IP address.">
+            <Field label="TLS server name" help="The name on the proxy's certificate. Leave blank to verify the IP address.">
               {(c) => <Input {...c} placeholder="proxy.example.com" autoComplete="off" spellCheck={false} value={tlsName} onChange={(e) => setTlsName(e.target.value)} />}
+            </Field>}
+          {protocol === "https" &&
+            <Field label="Trust store" help="The certificate authorities that vouch for this proxy's own certificate.">
+              {(c) => <TrustStorePicker {...c} value={trustStore} onChange={setTrustStore}
+                purpose="The certificate authorities that vouch for this proxy's own certificate. They never vouch for the servers reached through it." />}
             </Field>}
           <label className="flex items-center gap-2 text-body font-medium">
             <Switch checked={authenticated} onCheckedChange={setAuthenticated} />
